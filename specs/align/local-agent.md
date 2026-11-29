@@ -1,13 +1,13 @@
 ---
 name: Local agent
-summary: The `align` CLI, its Claude Code and Codex hooks and the one-pass sync that meter usage locally, share chosen sessions toward goals, and deliver goal changes, requests, stops and goal holds into running sessions.
+summary: The `align` CLI, its shared hooks and one-pass workspace sync, and opt-in local supervision.
 kind: area
 ---
 
 # Local agent
 
 The local agent is the package `@liminal/align-agent` (version `0.2.0`, Node 24 or later, no runtime
-dependencies; see "Unsupported Node is refused with one message"). It has three jobs:
+dependencies; see "Unsupported Node is refused with one message"). Its workspace functions have three jobs:
 
 1. **Meter locally.** It reads Claude Code transcripts and Codex rollouts on the user's machine and keeps one
    ledger row per provider request, with token counts, a list-price estimate and a billing basis. This works
@@ -26,8 +26,45 @@ Everything the agent shows to people or to agents says **team** where earlier ve
 still stores the value `pod`). The commands are `align team` and `::align team`; the earlier names `align pod` and
 `::align pod` remain as aliases.
 
-There is **no daemon** and no telemetry receiver. Hooks answer from local files only. At most every 10 to 30
-seconds (always at the end of a turn) a hook starts a detached `align sync --hook` that makes one pass and exits.
+Workspace hooks enforce workspace decisions from local files. At most every 10 to 30 seconds (always at the end of
+a turn) a hook starts a detached `align sync --hook` that makes one pass and exits. Workspace pairing, sharing and
+sync work without a running supervisor.
+
+### Requirement: Local supervision runs through the existing CLI
+
+`align supervise` SHALL expose the local execution ledger, briefs, spend, retention and supervision controls.
+Starting the supervisor SHALL require an explicit foreground start or service activation. It SHALL use an owned
+private directory, defaulting to `~/.align-local`, separate from workspace credentials and state. The local
+supervisor SHALL work without workspace sign-in. Local MCP SHALL use the `align-supervise` registration and expose
+read-only inspection through the user's private socket, with a token-protected loopback bridge for configured
+HTTP-only adapters. The supervisor's captured prompts, tool arguments and results SHALL stay in its local ledger.
+
+The shared Claude Code and Codex hooks SHALL apply workspace stops and goal holds before local rules or steering.
+They SHALL preserve a stop's existing read-only permissions and recheck workspace decisions if the hook deadline
+expires during a supervision check. Capture SHALL work with the local Antigravity and OpenCode adapters and mapped
+custom hooks. Guardrails, steering and terminal wake SHALL each require an explicit runtime opt-in. A terminal
+pause SHALL persist while the supervisor is offline. A terminal wake SHALL identify the exact queued message and
+respect workspace stops, goal holds and local pauses. Hooks SHALL acknowledge steering after writing the response
+or after the harness client accepts the request.
+
+Provider passthrough and OTLP SHALL require separate opt-ins and accept traffic only through their authenticated
+loopback listener. Provider credentials supplied to that listener SHALL be forwarded to the selected upstream
+without being stored in the local ledger. This listener SHALL exclude MCP and supervision control.
+
+#### Scenario: Workspace authority and private observation coexist
+
+- **WHEN** a paired device shares a session, its installed hook observes a tool call, and the workspace stops that
+  session while a local rule is active
+- **THEN** the local MCP client can read the tool event, workspace sync excludes the raw tool data, and the hook
+  returns the workspace stop. A goal hold blocks read-only tools until released.
+
+#### Scenario: Upgrade and rollback preserve the device
+
+- **WHEN** the operator retires the stopped v0.3.2 supervisor's recorded registrations and installs the
+  consolidated runtime and hooks
+- **THEN** the new supervisor can read the existing ledger and the workspace pairing remains usable. After the
+  new registrations are removed, rollback restores the recorded prior bytes if the affected files still match
+  the recovery record.
 
 ### Commands
 
@@ -60,6 +97,7 @@ seconds (always at the end of a turn) a hook starts a detached `align sync --hoo
 | `align uninstall [--purge]` | Remove Align's hooks; `--purge` also deletes `ALIGN_HOME` | no |
 | `align sync [--hook] [--settle <ms>]` | One pass: spool, transcripts, outbox, directives, usage, feeds, activity | uploads need it |
 | `align doctor` | Health checks and hook latency | no |
+| `align supervise --help` | Local supervision, installation and runtime controls | no |
 
 `<session>` is a local id, a native session id, a unique prefix of either, or `latest`. Prefixes match exactly, case
 included.
@@ -3909,16 +3947,12 @@ next to a session shared in the same folder in the last 24 hours, `Align: this f
 
 ## Open questions
 
-1. **Stale "daemon" leftovers.** The code has no daemon or login item (the only background work is the one-pass
-   `align sync` that hooks start), yet `package.json` still describes "CLI, daemon, Claude Code and Codex hooks", and
-   `paths.ts` resolves an unused `launchAgents` path (`ALIGN_LAUNCH_AGENTS_DIR`). Should these leftovers be removed?
 3. **Latency budget.** The harness `timeout` is 5 s, the internal deadline is 300 ms, and `align doctor` and the
    tests use p95 < 150 ms as the bar. Which number is the requirement?
 4. **The team activity label.** The report that `align team` prints covers related goals rather than one team's
    members. Is "team activity" the right label for a feed that crosses teams?
-5. **Waking idle agents.** No watcher runs beside a session, so goal changes, requests, stops and holds reach it only
-   at its next hook; an idle session hears nothing until its user returns (the stop latch and a goal hold still block
-   its first tool call). Waking idle agents is an open owner decision.
+5. **Workspace delivery to idle agents.** Goal changes, requests, stops and holds reach a session at its next
+   hook. Should a workspace be able to wake an idle session to deliver these updates?
 6. **Should the word-rule drift notice stay on by default?** Owner decision D5 made the local drift notice a word rule
    (no model), on by default. Measured in real `claude -p` sessions of the three alignment E2E cycles ("cross"
    reports): acycle1, 2 notices, both false (a refusal and a goal's title), and the 1 stated violation missed;

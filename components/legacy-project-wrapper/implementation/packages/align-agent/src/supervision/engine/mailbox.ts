@@ -1,0 +1,302 @@
+// Cross-session steering: the supervisor's mailbox, delivery drains, pause latches, and worker escalations.
+//
+// Delivery writes use an immediate transaction so concurrent callers cannot consume a pending message twice.
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { Db } from "../db/open.ts";
+import { tx, stmt } from "../db/open.ts";
+import { MIN } from "../time.ts";
+import { addGuardrail, guardrailsInScope, type AddGuardrailInput, type GuardrailRow } from "./guardrails.ts";
+import { sha256 } from "./steering.ts";
+import { pauseFile, verifyPausePath } from "../pause.ts";
+import { writeAtomic } from "../install/fsx.ts";
+
+export type Mode = "mid_turn_advisory" | "mid_turn_interrupt" | "stop_gate" | "next_turn";
+export const MODES: ReadonlySet<string> = new Set(["mid_turn_advisory", "mid_turn_interrupt", "stop_gate", "next_turn"]);
+export const MAX_ROUNDS = 2;
+export const ROUND_WINDOW_MS = 10 * MIN;
+export const DEFAULT_TTL_MIN = 60;
+const MAX_BODY_CHARS = 8000;
+
+export interface SteerInput {
+  target: { session_id: string } | { workstream_id: string };
+  mode: Mode;
+  message: string;
+  priority?: "low" | "normal" | "high" | "urgent";
+  ttl_minutes?: number;
+  reply_to_escalation_id?: string;
+  guardrails?: Omit<AddGuardrailInput, "scope" | "target_id">[] | (AddGuardrailInput)[];
+  force?: boolean;
+  from_session_id?: string;
+}
+
+export interface MessageRow {
+  message_id: string;
+  from_session_id: string | null;
+  to_session_id: string | null;
+  to_workstream_id: string | null;
+  reply_to_escalation_id: string | null;
+  mode: Mode;
+  priority: string;
+  body: string;
+  body_sha256: string;
+  round_num: number;
+  status: string;
+  created_at: number;
+  delivered_at: number | null;
+  delivery_channel: string | null;
+  expires_at: number | null;
+}
+
+export class SteerError extends Error {
+  code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+const LIVE = "('active','waiting_for_input','paused','idle')";
+
+function roundsFor(db: Db, session_id: string, now: number): number {
+  return (
+    stmt(db, "SELECT COUNT(*) AS n FROM mailbox_messages WHERE to_session_id = ? AND created_at > ? AND status <> 'cancelled'")
+      .get(session_id, now - ROUND_WINDOW_MS) as { n: number }
+  ).n;
+}
+
+export function steer(db: Db, s: SteerInput, now = Date.now()): { messages: MessageRow[]; guardrails: GuardrailRow[]; escalation_resolved: string | null } {
+  if (!MODES.has(s.mode)) throw new SteerError("invalid_mode", `invalid mode "${s.mode}"`);
+  const body = String(s.message ?? "").trim();
+  if (!body) throw new SteerError("empty_message", "message is required");
+  if (body.length > MAX_BODY_CHARS) throw new SteerError("message_too_long", `message exceeds ${MAX_BODY_CHARS} characters`);
+  const ttl = s.ttl_minutes ?? DEFAULT_TTL_MIN;
+  if (!(ttl > 0 && ttl <= 7 * 24 * 60)) throw new SteerError("invalid_ttl", "ttl_minutes must be between 1 and 10080");
+  return tx(db, () => {
+    let sessions: { session_id: string; workstream_id: string; repo_root: string | null }[];
+    let workstream: string | null = null;
+    if ("session_id" in s.target) {
+      const row = stmt(db, "SELECT session_id, workstream_id, repo_root FROM sessions WHERE session_id = ?").get(s.target.session_id) as any;
+      if (!row) throw new SteerError("unknown_session", `no session "${s.target.session_id}"`);
+      sessions = [row];
+    } else {
+      workstream = s.target.workstream_id;
+      sessions = stmt(db, `SELECT session_id, workstream_id, repo_root FROM sessions WHERE workstream_id = ? AND status IN ${LIVE}`).all(workstream) as any[];
+    }
+    if (!s.force) {
+      for (const x of sessions) {
+        const n = roundsFor(db, x.session_id, now);
+        if (n >= MAX_ROUNDS) {
+          throw new SteerError("round_limit", `session ${x.session_id} already received ${n} steering messages in the last 10 minutes; pass force: true to send anyway`);
+        }
+      }
+    }
+    let escalation_resolved: string | null = null;
+    if (s.reply_to_escalation_id) {
+      const esc = stmt(db, "SELECT * FROM escalations WHERE escalation_id = ?").get(s.reply_to_escalation_id) as any;
+      if (!esc) throw new SteerError("unknown_escalation", `no escalation "${s.reply_to_escalation_id}"`);
+      if (esc.status !== "open") throw new SteerError("escalation_closed", `escalation ${esc.escalation_id} is already ${esc.status}`);
+      if (!sessions.some((x) => x.session_id === esc.session_id)) {
+        const row = stmt(db, "SELECT session_id, workstream_id, repo_root FROM sessions WHERE session_id = ?").get(esc.session_id) as any;
+        if (row) sessions.push(row);
+      }
+    }
+    const sha = sha256(body);
+    const ins = stmt(db,
+      `INSERT INTO mailbox_messages (message_id, from_session_id, to_session_id, to_workstream_id, reply_to_escalation_id, mode, priority, body, body_sha256, round_num, status, created_at, expires_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?, 'pending', ?, ?)`,
+    );
+    const messages: MessageRow[] = [];
+    const targets: (typeof sessions[number] | null)[] = sessions.length ? sessions : [null];
+    for (const x of targets) {
+      const id = `m_${crypto.randomBytes(8).toString("hex")}`;
+      const round = x ? roundsFor(db, x.session_id, now) + 1 : 1;
+      ins.run(id, s.from_session_id ?? null, x?.session_id ?? null, workstream ?? x?.workstream_id ?? null, s.reply_to_escalation_id ?? null, s.mode, s.priority ?? "normal", body, sha, round, now, now + ttl * MIN);
+      messages.push(stmt(db, "SELECT * FROM mailbox_messages WHERE message_id = ?").get(id) as unknown as MessageRow);
+    }
+    if (s.reply_to_escalation_id) {
+      const escSession = (stmt(db, "SELECT session_id FROM escalations WHERE escalation_id = ?").get(s.reply_to_escalation_id) as { session_id: string }).session_id;
+      const answer = messages.find((m) => m.to_session_id === escSession) ?? messages[0];
+      stmt(db, "UPDATE escalations SET status = 'answered', answer_message_id = ?, resolved_at = ? WHERE escalation_id = ?").run(answer.message_id, now, s.reply_to_escalation_id);
+      refreshWaiting(db, escSession);
+      escalation_resolved = s.reply_to_escalation_id;
+    }
+    const guardrails: GuardrailRow[] = [];
+    for (const g of s.guardrails ?? []) {
+      const scoped = g as AddGuardrailInput;
+      if (scoped.scope && scoped.target_id) guardrails.push(addGuardrail(db, scoped, now));
+      else if ("session_id" in s.target) guardrails.push(addGuardrail(db, { ...g, scope: "session", target_id: s.target.session_id }, now));
+      else guardrails.push(addGuardrail(db, { ...g, scope: "workstream", target_id: s.target.workstream_id }, now));
+    }
+    return { messages, guardrails, escalation_resolved };
+  });
+}
+
+/** Pending messages for a compatible hook, including unclaimed workstream messages. */
+export function pendingForHook(db: Db, session_id: string, modes: readonly Mode[], now: number): MessageRow[] {
+  if (!modes.length) return [];
+  const ws = (stmt(db, "SELECT workstream_id FROM sessions WHERE session_id = ?").get(session_id) as { workstream_id: string } | undefined)?.workstream_id ?? null;
+  const ph = modes.map(() => "?").join(",");
+  return stmt(db,
+        `SELECT * FROM mailbox_messages WHERE status = 'pending' AND mode IN (${ph}) AND (expires_at IS NULL OR expires_at > ?)
+           AND (to_session_id = ? OR (to_session_id IS NULL AND to_workstream_id = ?))
+         ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, created_at`,
+      )
+      .all(...modes, now, session_id, ws ?? "\u0000") as unknown as MessageRow[];
+}
+
+export function acknowledgeHookMessage(db: Db, msg: MessageRow, sessionId: string, channel: string, now: number): boolean {
+  return Number(stmt(db,
+    `UPDATE mailbox_messages SET status = 'delivered', delivered_at = ?, delivery_channel = ?, delivery_state = 'delivered_hook',
+       delivery_note = NULL, to_session_id = ? WHERE message_id = ? AND status = 'pending'
+       AND (expires_at IS NULL OR expires_at > ?)
+       AND (to_session_id = ? OR (to_session_id IS NULL AND to_workstream_id = (SELECT workstream_id FROM sessions WHERE session_id = ?)))`,
+  ).run(now, channel, sessionId, msg.message_id, now, sessionId, sessionId).changes) === 1;
+}
+
+/** Claim and mark delivered every eligible message for the legacy hook path. */
+export function drain(db: Db, session_id: string, modes: readonly Mode[], channel: string, now = Date.now()): MessageRow[] {
+  if (!modes.length) return [];
+  return tx(db, () => {
+    const rows = pendingForHook(db, session_id, modes, now);
+    // A hook delivery is final: whatever a push wrote earlier ("waking", "queued_for_busy_turn") is replaced.
+    const upd = stmt(
+      db,
+      "UPDATE mailbox_messages SET status = 'delivered', delivered_at = ?, delivery_channel = ?, delivery_state = 'delivered_hook', delivery_note = NULL, to_session_id = ? WHERE message_id = ? AND status = 'pending'",
+    );
+    const out: MessageRow[] = [];
+    for (const r of rows) {
+      if (Number(upd.run(now, channel, session_id, r.message_id).changes) === 1) out.push({ ...r, status: "delivered", delivered_at: now, delivery_channel: channel, to_session_id: session_id });
+    }
+    return out;
+  });
+}
+
+/** Align message ids quoted in text a session received ("[Align supervisor message, normal priority, id m_...]"). */
+export function quotedMessageIds(text: string | null | undefined): string[] {
+  if (!text || !text.includes("Align supervisor")) return [];
+  return [...new Set([...text.matchAll(/\[Align supervisor[^\]]*?,\s*id\s+(m_[0-9a-f]+)\]/g)].map((m) => m[1]))];
+}
+
+/**
+ * A message the SendMessage relay already put in front of the session arrived with its prompt: mark it delivered once,
+ * here, so the prompt hook does not inject it a second time. True when this call made the transition.
+ */
+export function confirmRelayDelivery(db: Db, session_id: string, message_id: string, now = Date.now()): boolean {
+  return (
+    Number(
+      stmt(
+        db,
+        `UPDATE mailbox_messages SET status = 'delivered', delivered_at = ?, delivery_channel = 'claude:send_message', delivery_state = 'pushed_live',
+           delivery_note = 'relayed via SendMessage; confirmed on prompt intake (peer-session authority)', to_session_id = COALESCE(to_session_id, ?)
+         WHERE message_id = ? AND status = 'pending' AND (to_session_id = ? OR (to_session_id IS NULL AND to_workstream_id = (SELECT workstream_id FROM sessions WHERE session_id = ?)))`,
+      ).run(now, session_id, message_id, session_id, session_id).changes,
+    ) === 1
+  );
+}
+
+export function pendingFor(db: Db, session_id: string, now = Date.now()): MessageRow[] {
+  return stmt(db, "SELECT * FROM mailbox_messages WHERE status = 'pending' AND to_session_id = ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at")
+    .all(session_id, now) as unknown as MessageRow[];
+}
+
+/** Text the worker sees. Supervisor messages are labeled as such; they are instructions from the user's supervisor. */
+export function formatMessages(msgs: MessageRow[]): string {
+  return msgs
+    .map((m) => {
+      const head = m.mode === "mid_turn_interrupt" ? "Align supervisor interrupt" : m.mode === "stop_gate" ? "Align supervisor: before you stop" : "Align supervisor message";
+      const reply = m.reply_to_escalation_id ? ` (answer to your question ${m.reply_to_escalation_id})` : "";
+      return `[${head}${reply}, ${m.priority} priority, id ${m.message_id}]\n${m.body}`;
+    })
+    .join("\n\n");
+}
+
+// ---- Latches -----------------------------------------------------------------------------------------------------
+
+/** File mirror of a pause latch, so hook.js can fail closed even while align-d is unreachable. */
+export const latchFile = pauseFile;
+
+export function control(db: Db, home: string | null, c: { session_id: string; action: "pause" | "resume" | "cancel_pending_steer"; reason?: string }, now = Date.now(), localTerminal = false) {
+  const exists = stmt(db, "SELECT 1 FROM sessions WHERE session_id = ?").get(c.session_id);
+  if (!exists) throw new SteerError("unknown_session", `no session "${c.session_id}"`);
+  return tx(db, () => {
+    if (c.action === "cancel_pending_steer") {
+      const n = Number(stmt(db, "UPDATE mailbox_messages SET status = 'cancelled' WHERE status = 'pending' AND to_session_id = ?").run(c.session_id).changes);
+      return { session_id: c.session_id, action: c.action, cancelled: n };
+    }
+    const paused = c.action === "pause" ? 1 : 0;
+    stmt(db, "INSERT INTO latches (session_id, paused, reason, updated_at) VALUES (?,?,?,?) ON CONFLICT DO UPDATE SET paused = excluded.paused, reason = excluded.reason, updated_at = excluded.updated_at").run(
+      c.session_id, paused, c.reason ?? null, now,
+    );
+    stmt(db, "UPDATE sessions SET status = ? WHERE session_id = ?").run(paused ? "paused" : "active", c.session_id);
+    if (home) {
+      const f = latchFile(home, c.session_id);
+      if (localTerminal) verifyPausePath(f);
+      if (paused) {
+        fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
+        writeAtomic(f, JSON.stringify({ session_id: c.session_id, reason: c.reason ?? null, at: now, ...(localTerminal ? { local_supervision: true } : {}) }));
+      } else fs.rmSync(f, { force: true });
+    }
+    if (!paused) refreshWaiting(db, c.session_id);
+    return { session_id: c.session_id, action: c.action, paused: !!paused, reason: c.reason ?? null };
+  });
+}
+
+export function latchFor(db: Db, session_id: string): { paused: boolean; reason: string | null } {
+  const r = stmt(db, "SELECT paused, reason FROM latches WHERE session_id = ?").get(session_id) as { paused: number; reason: string | null } | undefined;
+  return { paused: !!r?.paused, reason: r?.reason ?? null };
+}
+
+// ---- Escalations -------------------------------------------------------------------------------------------------
+
+export type EscalationKind = "decision_fork" | "permission_block" | "clarification";
+
+export function openEscalation(
+  db: Db,
+  e: { session_id: string; harness: string; workstream_id: string; kind: EscalationKind; question: string; options?: unknown[]; context_span_id?: string | null; id?: string },
+  now = Date.now(),
+): string {
+  const id = e.id ?? `esc_${crypto.randomBytes(8).toString("hex")}`;
+  const opts = (e.options ?? []).slice(0, 12).map((o) => (typeof o === "string" ? o.slice(0, 300) : o));
+  stmt(db,
+    `INSERT OR IGNORE INTO escalations (escalation_id, session_id, harness, workstream_id, kind, question_text, options_json, context_span_id, status, created_at)
+     VALUES (?,?,?,?,?,?,?,?, 'open', ?)`,
+  ).run(id, e.session_id, e.harness, e.workstream_id, e.kind, e.question.slice(0, 4000), opts.length ? JSON.stringify(opts) : null, e.context_span_id ?? null, now);
+  stmt(db, "UPDATE sessions SET status = 'waiting_for_input' WHERE session_id = ? AND status <> 'paused'").run(e.session_id);
+  return id;
+}
+
+/** The worker got its answer some other way (the user replied in the harness UI): close its open escalations. */
+export function resolveOpenEscalations(db: Db, session_id: string, how: "answered" | "dismissed", now = Date.now(), onlyId?: string): number {
+  const n = Number(
+    (onlyId
+      ? stmt(db, "UPDATE escalations SET status = ?, resolved_at = ? WHERE session_id = ? AND status = 'open' AND escalation_id = ?").run(how, now, session_id, onlyId)
+      : stmt(db, "UPDATE escalations SET status = ?, resolved_at = ? WHERE session_id = ? AND status = 'open'").run(how, now, session_id)
+    ).changes,
+  );
+  refreshWaiting(db, session_id);
+  return n;
+}
+
+function refreshWaiting(db: Db, session_id: string): void {
+  const open = stmt(db, "SELECT 1 FROM escalations WHERE session_id = ? AND status = 'open' LIMIT 1").get(session_id);
+  if (!open) stmt(db, "UPDATE sessions SET status = 'active' WHERE session_id = ? AND status = 'waiting_for_input'").run(session_id);
+}
+
+export function guardrailContext(db: Db, session_id: string): { rules: GuardrailRow[]; text: string } {
+  const s = stmt(db, "SELECT workstream_id, repo_root FROM sessions WHERE session_id = ?").get(session_id) as { workstream_id: string; repo_root: string | null } | undefined;
+  if (!s) return { rules: [], text: "" };
+  const rules = guardrailsInScope(db, session_id, s.workstream_id, s.repo_root);
+  const lines = rules.map((g) => {
+    const spec = JSON.parse(g.rule_spec_json);
+    if (g.rule_type === "intent_note") return `- Note: ${spec.note}`;
+    const what =
+      g.rule_type === "deny_git_push" ? "git push" :
+      g.rule_type === "deny_cmd_pattern" ? `commands matching "${spec.pattern}"` :
+      g.rule_type === "deny_path_glob" ? `${spec.ops.join("/")} of ${spec.globs.join(", ")}` :
+      `harness/model ${[...spec.harnesses, ...spec.models].join(", ")}`;
+    return `- ${g.enforcement === "block" ? "Blocked" : "Watched"}: ${what}${g.label ? ` (${g.label})` : ""}`;
+  });
+  return { rules, text: lines.length ? `Align guardrails for this session:\n${lines.join("\n")}` : "" };
+}

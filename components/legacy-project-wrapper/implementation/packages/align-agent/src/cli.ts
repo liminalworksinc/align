@@ -128,6 +128,7 @@ const HELP = `align ${VERSION}: Align local agent
   align uninstall [--purge]
   align sync                   (hooks also run this in the background, one pass each)
   align doctor
+  align supervise --help      local session briefs, spend and execution logs
 
 <session> is a local id, a native session id prefix, or "latest".`;
 
@@ -2057,12 +2058,18 @@ export async function main(argv: string[]): Promise<void> {
   // `align <command> --help` (before any `--`): that command's lines of the help, never "no session matches" (cycle 11,
   // section 5).
   const opts = rest.includes("--") ? rest.slice(0, rest.indexOf("--")) : rest;
-  if (opts.includes("--help") || opts.includes("-h")) return out(commandHelp(cmd));
+  if (cmd !== "supervise" && (opts.includes("--help") || opts.includes("-h"))) return out(commandHelp(cmd));
   // One clear message on an unsupported Node, before anything else runs (and before node:sqlite loads).
   const old = unsupportedNode(process.env);
   if (old) {
     process.exitCode = 1;
     return err(`align: ${old}. Install Node ${MIN_NODE} or later, then run \`align install\` with it so the hooks use it too.`);
+  }
+  if (cmd === "supervise") {
+    const { supervise } = await import("./supervision/cli.ts");
+    const code = await supervise(rest);
+    if (code) process.exitCode = code;
+    return;
   }
   // `align install --dry-run` writes nothing, not even ALIGN_HOME (E2E-AGENT cycle 14 C14-5).
   if (cmd === "install" && opts.includes("--dry-run")) return installLines(resolvePaths(process.env), process.env, rest);
