@@ -1066,3 +1066,89 @@ git diff --check
   - [ ] Resolve ownership and record an upstream issue before changing parent authority if applicable
 - **Evidence:**
   - [ ] A fixture reports the complete aggregate and still rejects a failure in any stage
+
+### [ ] ALIGN-004: Consolidate local supervision into the Align CLI
+
+- **Priority:** P0
+- **Owner:** Align local agent
+- **Direction:** Port the standalone local supervision runtime into the primary Align checkout and support it through the existing CLI.
+- **Conclusion:** Ship one built agent with opt-in local supervision. Preserve the supervision ledger and workspace pairing independently so both modes can run on the same machine.
+- **Depends on:** none
+- **Completion prerequisites:** none
+- **Implementation:**
+  - [x] Port the tracked runtime and tests from align-local v0.3.2.
+  - [x] Connect the observation commands, installer lifecycle, and local MCP registration to the existing agent build.
+  - [x] Document upgrades and how workspace sharing and supervision coexist.
+  - [x] Add opt-in local guardrails to the four built-in harness adapters.
+  - [x] Deliver acknowledged local steering through the shared Claude Code and Codex hooks.
+  - [x] Deliver acknowledged local steering through the Antigravity and OpenCode adapters.
+  - [x] Integrate persistent local pause, resume and cancellation.
+  - [x] Bring the supervisor's wake transports into the primary CLI.
+  - [x] Register custom adapters, including authenticated loopback MCP for HTTP-only callers.
+  - [x] Integrate opt-in provider passthrough and OTLP trace ingestion.
+- **Evidence:**
+  - [x] Pass the imported local supervision suite and the primary agent suite.
+  - [x] Verify one built CLI can use an existing supervision ledger, preserve workspace pairing, and remove only supervision registrations.
+  - [x] Rehearse retirement, installation, ingress and exact registration rollback against the pinned standalone build.
+  - [x] Verify the app test gate and prepare the change for review.
+
+The port uses the recorded v0.3.2 source revision. The built CLI runs the
+observation daemon on a user-owned socket and serves local stdio MCP. Scratch
+tests verified workspace denial, ledger preservation, ownership-checked cutover
+and exact registration rollback. The new installer preserves hosted MCP and
+other hook entries. It registers passive Antigravity and OpenCode adapters,
+which recorded completed tool calls over the socket in scratch tests. The
+diagnostics reported healthy registrations and detected a missing plugin.
+The v2, OAuth, live-agent and agent package suites passed. The diagnostics
+change was checked with the focused installer, hook timing and imported
+supervision suites.
+
+The foreground daemon and the user service definition accept an explicit
+guardrail option. The shared Claude and Codex hooks apply a local denial only
+after the workspace permits the tool. Antigravity and OpenCode return the local
+denial in their native hook format. Scratch checks covered workspace stop
+precedence, passive mode, rule management, a disconnected or slow daemon, and
+the private MCP surface. The shared hook rechecks workspace stops and holds if
+its deadline expires while waiting for local supervision. A stopped session
+keeps the workspace's existing read-only tool permissions.
+
+The shared hooks can receive queued steering with a separate opt-in. An offer
+expires without consuming its message if the hook skips it. The ledger records
+delivery after the hook acknowledges writing its output.
+Scratch fixtures verified native Antigravity output, OpenCode context append,
+tool interruption and stop-gate handling. An OpenCode client rejection kept the
+offer queued. A local client receipt completed delivery, and the continuation's
+next idle event kept a second gate queued.
+
+Local control reuses the per-session ledger and a private file that the hooks
+read even when the supervisor is offline. Scratch checks exercised both
+workspace and local stops, legacy pause adoption, adapter pause behavior, and
+cancellation of queued steering.
+
+Terminal wake requires a separate supervisor opt-in and an exact queued
+message ID. Hook delivery and wake share message reservations. Before sending,
+wake checks the persisted pause and workspace authorization state. The
+workspace and custom harness directories are carried into opted-in user service
+definitions.
+
+Managed adapter registration expands the legacy manifests inside each
+adapter's config. Stdio goes through the Unix socket. The optional HTTP
+bridge serves the same restricted MCP surface over loopback. The custom
+hook command uses the manifest mappings and the supervisor's delivery
+receipts. Retirement and uninstall preserve unrelated config entries.
+
+Provider passthrough and OTLP share a separately authenticated loopback
+listener. Both are opt-in and use the same local ledger. The proxy filters
+forwarded metadata and delivers streaming responses. OTLP accepts bounded JSON
+or gzip and records duplicate tool and spend identifiers once.
+
+A scratch cutover used the pinned standalone package to create the old
+registrations and ledger. Retirement removed only its empty Claude plugin
+directories. The primary workspace hooks installed successfully, the new
+supervisor read the old ledger and accepted a trace, and uninstall removed
+empty configs created by the new installer. Rollback restored the old
+registration bytes and preserved the workspace key.
+
+The full application gate passed 2,831 checks on Node 24, including the v2,
+OAuth, live-agent and agent package suites. The packed CLI installed offline
+in a clean scratch home and exposed both workspace and supervision commands.
