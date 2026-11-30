@@ -45,10 +45,10 @@ unconsumed authorization when anything that could change the answer changes.
 | Capability | Tier | Recipient | What the digest covers |
 | --- | --- | --- | --- |
 | `activity_names` | 1 | Align | The canonical body of one `POST .../activity` batch |
-| `finding` | 2 | Align (Mode L only) | The canonical list of `Wire` bodies sent in one flush (one grant per batch; each `POST .../analysis` in the batch carries it, and the grant is consumed when the last one is written) |
+| `finding` | 2 | Align, Mode L and hosted (founder ruling Nov 25: "Allowed on hosted"; visible per the goal's "visible to" line within the ceiling; under Regulated, the goal owner only) | The canonical list of `Wire` bodies sent in one flush (one grant per batch; each `POST .../analysis` in the batch carries it, and the grant is consumed when the last one is written) |
 | `finding_delete` | 2 | Align | The canonical query of one `DELETE .../analysis` |
-| `model_check` | 3 | Workspace decision service | The canonical request body sent to the service |
-| `suggestion` | 3 | Chosen provider (workspace, typesafe, openai, google) | The canonical request body sent to the provider |
+| `model_check` | 3 | The independent model the workspace owner picked: Anthropic, OpenAI or Google under Liminal's account, or the workspace's own key. Off until picked; no default provider (founder ruling Nov 25) | The canonical request body sent to the provider |
+| `suggestion` | 3 | **No vendor recipient.** Goal suggestions come from the agent's own session through MCP and the person confirms them (founder ordering ruling Nov 25: "yes send that ordering"); TypeSafe and any default provider are removed. Whether the own-session result needs a grant or is metadata is an open founder question (ADR 0006, PR #123) | The structured suggestion, if it is ruled to need a grant |
 | `excerpt` | 4 | Align, for named readers | The canonical `POST .../excerpts` body |
 
 Out of scope, with reasons: command measure readings and budget-request reasons are explicit, per-run human
