@@ -13,14 +13,25 @@ excerpts.
 
 ## The rule for anything above metadata
 
-Every send above metadata needs a valid server-issued grant (PR #117). A grant is single use, names its recipient, and is
-consumed in the same transaction as the write. A grant comes from one of two places:
+Every send above metadata needs a valid server-issued grant (PR #117). A grant is single use and names its recipient.
+There are two flows:
+
+- **A write to Align** (activity names, findings, excerpts): the grant is consumed in the same transaction as the write.
+- **A direct send to an outside provider** (model checks, and any vendor suggestion): the device gets the grant, sends to
+  the provider, then **redeems** the grant with the digest. The answer is used only after a successful redeem. The send
+  is logged for the receipt when the grant is issued and the payload leaves, even if the redeem later fails, because the
+  provider already has it.
+
+A grant comes from one of two places:
 
 - **A person in the browser.** Consent is turned on only by a person, signed in to Align in a browser, with a recent
   sign-in. A command-line confirmation, an MCP elicitation or a hook answer is not proof of a person, because hooks can
   answer them in headless runs. (Decided 2026-11-25.)
 - **A standing rule a person set.** A goal default or "Always for this goal" issues the per-send grants with no click,
-  for **metadata and findings only**. Excerpts and vendor sends always need their author. (Decided 2026-11-25.)
+  for **metadata and findings** (decided 2026-11-25). Excerpts always need their author, one grant per excerpt. Whether a
+  rule the author set may cover **their own** vendor sends is **open** (see Open questions): the relayed ruling says
+  metadata and findings only, while the limit-check ruling ("the author's opt-in or a goal rule") and the founder's mock
+  ("Always for this goal" on AI analysis) allow it.
 
 An agent can ask but never approve. A refused request becomes an outbox item (`202 awaiting_author`) that **expires after
 72 hours**. When the owner's ceiling is the reason, the owner also gets an item, and that item can only widen the
@@ -38,7 +49,7 @@ person check as any other "on". (Decided 2026-11-25; test: `packages/align-agent
 | --- | --- | --- |
 | Metadata default | Keep tier 0 as the session-sharing default. Each higher tier needs a grant as above. | Change the default after a separate decision. |
 | Findings (derived results) | **Allowed on hosted.** Findings may go to hosted Align, visible to whoever the goal's "visible to" line allows, within the owner's ceiling. Under the Regulated preset only the goal owner sees them. (Decided 2026-11-25; replaces "Hosted Align refuses it".) | Keep findings local, or Mode L only. |
-| Owner ceiling | Three presets: **Private by default** (findings to the goal owner only, no excerpts, no AI analysis), **Open team** (findings flow to the team; words still need their author), **Regulated** (nothing leaves unless someone says so; vendor sends off). The ceiling only narrows. (Decided 2026-11-25.) | A free-form policy editor. |
+| Owner ceiling | Three presets. **Private by default:** findings go to the goal owner only; no excerpts; no AI analysis. **Open team:** findings go to whoever the goal's "visible to" line names; excerpts and vendor sends still need their author. **Regulated:** vendor sends are off and **no author consent overrides that**; findings go to the goal owner only; excerpts need their author. The ceiling only narrows; an author can never exceed it. (Decided 2026-11-25. PR #117 must encode the three presets, not only a veto.) | A free-form policy editor. |
 | Model input within the session | The agent's own session does the analysis and hands Align only the structured result. See ADR 0007. (Decided 2026-11-25.) | Omit it. |
 | Model input to an outside provider | Allowed under the vendor rules below. See ADR 0007 and ADR 0008. (Decided 2026-11-25.) | Keep everything in the existing session. |
 | Deliberate excerpt | Kept as written in ADR 0008: named readers, a purpose, an expiry, a preview, author-only consent. | Keep excerpts outside Align. |
@@ -55,15 +66,29 @@ All of these were decided on 2026-11-25:
   kept after the answer".
 - **Every send appears on the weekly receipt**, with an honest undo. Undo on a vendor send stops future sends and says
   the sent one can't be recalled.
-- The author consents, or a goal rule covers it; the owner's ceiling can switch vendor sends off.
+- The author consents (whether an author's goal rule may stand in is open, above). The owner's ceiling can switch vendor
+  sends off, and under Regulated they are off.
 
-## Release gate (decided 2026-11-25)
+## Release order (decided 2026-11-25)
 
-No build containing PRs 104, 107, 108 or 110 is deployed until, in order: the PR #117 grant model is built on both sides;
-the third review's 22 findings on PR 110 are closed or closed by the redesign; an independent reviewer who did not write
-each side has reviewed it; tests pass on main; and the founder has approved ADRs 0006, 0007 and 0008. Deploying and
-cutting a release are each a separate founder go. (Founder ruling, LIM-2529, Nov 25 1:48 PM PT; restated by Sean on
-Nov 25. Production today is Fly release 30, commit `9e618da3`, which contains none of those PRs.)
+The founder's order on LIM-2529 (Nov 25, 1:48 PM PT): (1) the shared spec, PR #117; (2) her ratification of it before
+any code; (3) build both sides; (4) close the 22 third-review findings from PR 110 the redesign doesn't close; (5) an
+independent review of each side by someone who didn't write it, then re-review; (6) her approval of ADRs 0006, 0007
+and 0008; (7) deploy main, a separate go; (8) cut the align CLI v0.2.1 from main.
+
+Engineering prerequisite, not part of her wording: the full test gate passes on main before (7). Sean restated the same
+hold on Nov 25. When this was written (Nov 30), production was Fly release 30, commit `9e618da3`, which contains none of
+PRs 104, 107, 108 or 110.
+
+## Open questions (founder)
+
+1. **Standing rules for vendor sends.** May a goal rule the author set cover their own vendor sends (model checks)? See
+   above; the rulings disagree.
+2. **Training.** May session content, excerpts, findings or vendor payloads ever be used to train, tune or evaluate a
+   model, by Liminal or a subprocessor? No ruling covers it. "Not kept after the answer" is a retention promise, not a
+   training promise.
+3. **The own-session suggestion.** Is the structured suggestion an agent hands Align through MCP (ADR 0007) a metadata
+   transfer, or does it need a grant? PR #117's `suggestion` capability models a vendor send, not this path.
 
 Unbound-time aggregation, expectation responsibility and reading-source permissions belong to their own packets.
 

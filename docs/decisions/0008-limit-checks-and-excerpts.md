@@ -9,7 +9,7 @@ The November 12 metadata default stays in force.
 
 | Decision | Ruling | Alternatives considered |
 | --- | --- | --- |
-| Decision 3, model limit check | **Kept, under the new rules.** It needs the author's opt-in or a goal rule, secrets removed on the machine first, a named recipient, an entry on the weekly receipt, and an owner veto. It uses the **independent model** from ADR 0007 (Liminal's account, owner-picked provider, off until picked, bring-your-own key allowed), never the agent grading itself. Send only the bounded final reply and up to ten applicable limit types and statements. A finding it produces follows ADR 0006's findings rule. (Decided 2026-11-25.) | Keep deterministic checks only, or ask the existing session. |
+| Decision 3, model limit check | **Kept, under the new rules.** It needs the author's opt-in or a goal rule (her words; whether that goal rule may cover a vendor send is open, ADR 0006 open question 1), secrets removed on the machine first, a named recipient, an entry on the weekly receipt, and an owner veto. It uses the **independent model** from ADR 0007 (Liminal's account, owner-picked provider, off until picked, bring-your-own key allowed), never the agent grading itself. Send only the bounded final reply and up to ten applicable limit types and statements. A finding it produces follows ADR 0006's findings rule. (Decided 2026-11-25.) | Keep deterministic checks only, or ask the existing session. |
 | Decision 4, readers | **Kept as written.** One to five named current workspace members, including viewers if chosen. The sharer keeps access. An owner has access only when named or when sharing their own excerpt. (Decided 2026-11-25.) | One reader only, team audiences, or keep excerpts outside Align. |
 | Decision 4, purpose | **Kept as written.** A short purpose written by the sharer, shown to readers. (Decided 2026-11-25.) | Preset purposes, or a blank reason. |
 | Decision 4, lifetime | **Kept as written.** An explicit expiry of 1 to 168 hours. The sharer can revoke at any time. Text and grants are deleted on revocation or expiry cleanup. The opaque share id is kept until the workspace is purged, to prevent replay. (Decided 2026-11-25.) | A fixed lifetime, a longer maximum, or keeping redacted text. |
@@ -19,8 +19,11 @@ The November 12 metadata default stays in force.
 
 The provider the owner picks is listed as a subprocessor and disclosed before hosted use.
 
-## Timing (unchanged, restated against PR #117)
+## Timing (under the PR #117 grant model)
 
-A successful restriction, stop, role or recipient change voids outstanding grants. A window uses elapsed time, so a clock
-step cannot release a save early. A final transcript record supplies the model reply. Excerpt confirmation stays tied to
-the original selection and expires during lookup or refresh if ten minutes pass.
+The old dispatch window is gone: PR #117 replaces it with short-lived server-issued grants (60 seconds) and removes the
+migration 35 blocking triggers. A limit check's grant is issued for the digest of exactly what is sent; the device sends
+to the provider and then redeems it, and the answer is used only after a successful redeem. A successful restriction,
+stop, role or recipient change voids outstanding grants, so a late redeem fails and the answer is discarded. A final
+transcript record supplies the model reply. The excerpt preview keeps its own expiry: confirmation stays tied to the
+original selection and expires during lookup or refresh if ten minutes pass.
