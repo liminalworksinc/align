@@ -6,7 +6,7 @@ import { DEFAULT_PORT } from "./version.ts";
 import { endpointName, requestOptions, type Endpoint } from "./endpoint.ts";
 import { ago } from "./engine/status.ts";
 
-function post(port: Endpoint, body: unknown, sid: string | null): Promise<{ status: number; sid: string | null; json: any }> {
+function post(port: Endpoint, body: unknown, sid: string | null): Promise<{ sid: string | null; result: unknown }> {
   return new Promise((resolve, reject) => {
     const data = Buffer.from(JSON.stringify(body));
     const r = http.request(
@@ -15,7 +15,24 @@ function post(port: Endpoint, body: unknown, sid: string | null): Promise<{ stat
         let t = "";
         res.setEncoding("utf8");
         res.on("data", (c) => (t += c));
-        res.on("end", () => resolve({ status: res.statusCode ?? 0, sid: (res.headers["mcp-session-id"] as string) ?? sid, json: t ? JSON.parse(t) : null }));
+        res.on("error", reject);
+        res.on("end", () => {
+          const status = res.statusCode ?? 0;
+          if (status < 200 || status >= 300) return reject(new Error(`Supervisor returned HTTP ${status}.`));
+          let reply: { result?: unknown; error?: { message?: unknown } } | null;
+          try {
+            reply = JSON.parse(t);
+          } catch {
+            return reject(new Error("Supervisor returned an invalid JSON response."));
+          }
+          if (reply?.error) {
+            const message = reply.error.message;
+            return reject(new Error(typeof message === "string" && message ? message : "Supervisor rejected the request."));
+          }
+          if (reply?.result === undefined) return reject(new Error("Supervisor returned no result."));
+          const session = res.headers["mcp-session-id"];
+          resolve({ sid: typeof session === "string" ? session : sid, result: reply.result });
+        });
       },
     );
     r.on("timeout", () => r.destroy(new Error("timeout")));
@@ -24,17 +41,26 @@ function post(port: Endpoint, body: unknown, sid: string | null): Promise<{ stat
   });
 }
 
+function closeSession(port: Endpoint, sid: string): Promise<void> {
+  return new Promise((resolve) => {
+    const r = http.request({ ...requestOptions(port), path: "/mcp", method: "DELETE", timeout: 15_000, headers: { "mcp-session-id": sid } }, (res) => res.resume());
+    r.once("close", () => resolve());
+    r.on("error", () => resolve());
+    r.on("timeout", () => r.destroy());
+    r.end();
+  });
+}
+
 /** Call one supervisor tool on the running align-d (as MCP client "align-cli") and return its parsed JSON result. */
 export async function callAlignTool(port: Endpoint, name: string, args: Record<string, unknown>): Promise<any> {
   const init = await post(port, { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "align-cli", version: "1" } } }, null);
-  const res = await post(port, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: args } }, init.sid);
-  await new Promise<void>((resolve) => {
-    const r = http.request({ ...requestOptions(port), path: "/mcp", method: "DELETE", headers: init.sid ? { "mcp-session-id": init.sid } : {} }, (x) => x.resume().on("end", resolve));
-    r.on("error", () => resolve());
-    r.end();
-  });
-  const result = res.json?.result;
-  const text = result?.content?.[0]?.text ?? "{}";
+  const sid = init.sid;
+  if (!sid) throw new Error("Supervisor did not open an MCP session.");
+  const res = await post(port, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: args } }, sid)
+    .finally(() => closeSession(port, sid));
+  const result = res.result as { content?: { text?: unknown }[]; isError?: boolean } | null;
+  const text = result?.content?.[0]?.text;
+  if (typeof text !== "string") throw new Error("Supervisor returned no tool output.");
   let payload: any;
   try {
     payload = JSON.parse(text);

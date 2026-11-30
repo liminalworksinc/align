@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -15,6 +16,59 @@ import type { RunResult, WakeDeps } from "../src/supervision/engine/wake.ts";
 import { layout, localId } from "../src/shared/layout.ts";
 
 const exec = promisify(execFile);
+
+test("the packaged project command fails when the supervisor rejects a request", async (t) => {
+  const fixtures = [
+    { phase: "initialize", status: 403, reply: "", message: /HTTP 403/ },
+    { phase: "initialize", status: 200, reply: '{"jsonrpc":"2.0","id":1,"result":{}}', message: /did not open an MCP session/ },
+    { phase: "tools/call", status: 404, reply: "", message: /HTTP 404/ },
+    { phase: "tools/call", status: 200, reply: '{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"invalid arguments"}}', message: /invalid arguments/ },
+    { phase: "tools/call", status: 200, reply: "invalid JSON", message: /invalid JSON response/ },
+    { phase: "tools/call", status: 200, reply: '{"jsonrpc":"2.0","id":2,"result":{}}', message: /no tool output/ },
+  ];
+  for (const fixture of fixtures) {
+    await t.test(fixture.phase + " rejects " + fixture.message.source, async (t) => {
+      const home = fs.mkdtempSync("/tmp/align-rpc-");
+      const supervision = path.join(home, ".align-local");
+      fs.mkdirSync(supervision, { mode: 0o700 });
+      const socket = path.join(supervision, "supervise.sock");
+      const methods: string[] = [];
+      const server = http.createServer(async (req, res) => {
+        if (req.method === "DELETE") {
+          methods.push(req.method);
+          return res.writeHead(200).end();
+        }
+        let body = "";
+        req.setEncoding("utf8");
+        for await (const chunk of req) body += chunk;
+        const { method, id } = JSON.parse(body);
+        methods.push(method);
+        if (method === fixture.phase) return res.writeHead(fixture.status).end(fixture.reply);
+        res.writeHead(200, { "mcp-session-id": "test-session" }).end(JSON.stringify({ jsonrpc: "2.0", id, result: {} }));
+      });
+      server.listen(socket);
+      await once(server, "listening");
+      fs.chmodSync(socket, 0o600);
+      t.after(async () => {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        fs.rmSync(home, { recursive: true, force: true });
+      });
+      const env = { ...process.env, HOME: home, ALIGN_HOME: path.join(home, ".align"), ALIGN_SUPERVISION_HOME: supervision };
+      await assert.rejects(
+        exec(process.execPath, ["dist/cli.js", "supervise", "project", "assign", "fixture@main", "fixture"], { env, timeout: 5000 }),
+        (error: unknown) => {
+          const failure = error as { code: number; stderr: string; stdout: string };
+          assert.equal(failure.code, 1);
+          assert.match(failure.stderr, fixture.message);
+          assert.equal(failure.stdout, "");
+          return true;
+        },
+      );
+      assert.deepEqual(methods, fixture.phase === "initialize" ? ["initialize"] : ["initialize", "tools/call", "DELETE"]);
+    });
+  }
+});
 
 function runWithInput(args: string[], input: unknown, env: NodeJS.ProcessEnv) {
   return new Promise<string>((resolve, reject) => {
