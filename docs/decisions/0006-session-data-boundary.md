@@ -57,6 +57,14 @@ All of these were decided on 2026-11-25:
   the sent one can't be recalled.
 - The author consents, or a goal rule covers it; the owner's ceiling can switch vendor sends off.
 
+## Release gate (decided 2026-11-25)
+
+No build containing PRs 104, 107, 108 or 110 is deployed until, in order: the PR #117 grant model is built on both sides;
+the third review's 22 findings on PR 110 are closed or closed by the redesign; an independent reviewer who did not write
+each side has reviewed it; tests pass on main; and the founder has approved ADRs 0006, 0007 and 0008. Deploying and
+cutting a release are each a separate founder go. (Founder ruling, LIM-2529, Nov 25 1:48 PM PT; restated by Sean on
+Nov 25. Production today is Fly release 30, commit `9e618da3`, which contains none of those PRs.)
+
 Unbound-time aggregation, expectation responsibility and reading-source permissions belong to their own packets.
 
 ## Ordering and offline choices (unchanged)
