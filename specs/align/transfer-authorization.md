@@ -83,12 +83,30 @@ outbox and the receipt SHALL state "secrets removed on this machine first" and t
 is mostly redactions (more than half its characters) SHALL NOT be sent. Redaction SHALL have its own test corpus, and a
 missed pattern is a release blocker.
 
+#### Scenario: A key in the prompt is removed before the digest
+
+- **WHEN** a session's first prompt contains an API key and an email address, and its author allowed a model check
+- **THEN** the CLI replaces both with `[redacted]` before computing the digest, the request carries the redacted text, and
+  the outbox and receipt say "Secrets removed on this machine first" with the count
+
+#### Scenario: A mostly redacted payload is refused
+
+- **WHEN** more than half of a vendor payload's characters are redactions
+- **THEN** nothing is sent, no grant is requested, and the CLI says the payload was mostly secrets
+
 ### Requirement: The recipient is named on every grant
 
 Each grant SHALL carry a recipient record: the provider, the account it is sent under, and the retention it states.
 For example: "Claude via Anthropic, under Liminal's account, not kept after the answer". The workspace decision service
 is named by its owner-set address and revision. The outbox, the standing rule and the receipt SHALL show this record.
 A change to a provider's record SHALL void standing rules that named the old one.
+
+#### Scenario: A provider's retention changes
+
+- **WHEN** a standing rule names "Claude via Anthropic, under Liminal's account, not kept after the answer" and the
+  provider record's retention changes
+- **THEN** the rule is void, its outstanding grants are void, and the next request becomes an outbox item that shows the
+  new record
 
 ### Requirement: A person's standing rule issues grants without a click
 
@@ -101,6 +119,17 @@ in the browser with a recent sign-in, from a goal default or "Always for this go
 While a rule matches and the ceiling allows it, a grant request SHALL be issued with no further click. Every other check
 in this spec still applies. The author can remove a rule at any time from the receipt or the goal; removal voids that
 rule's outstanding grants.
+
+#### Scenario: Findings flow under the author's goal rule
+
+- **WHEN** the author chose "Always for this goal" for findings on a goal, and their agent flushes findings for a session
+  bound to that goal
+- **THEN** a grant is issued with no click and the findings are written; removing the rule voids any grant not yet used
+
+#### Scenario: No rule covers an excerpt, and Regulated refuses a model check
+
+- **WHEN** a standing rule names `excerpt`, or a rule for `model_check` matches in a Regulated workspace
+- **THEN** the excerpt rule is rejected when created, and the model check is refused under the ceiling whatever the rule says
 
 ### Requirement: A refused request becomes an outbox item
 
@@ -116,13 +145,37 @@ When the refusal is because of the **ceiling**, the server SHALL also record an 
 request to allow that capability and recipient at the ceiling. The owner's "allow" only widens the ceiling. The author
 still decides about their own content, through their own item, which stays open until the ceiling allows it or it expires.
 
+#### Scenario: An agent's request waits for its author
+
+- **WHEN** an agent requests a grant for findings that no consent or rule covers
+- **THEN** the server answers `202 awaiting_author` with an outbox item id; the agent keeps working without sharing; the
+  author's **Allow once** lets exactly that digest be granted once, and after 72 hours with no decision the item expires
+  and the CLI drops the payload
+
+#### Scenario: The ceiling is the reason
+
+- **WHEN** the owner's ceiling has a capability off and the author's agent requests it
+- **THEN** the owner gets an item that can only widen the ceiling, and the author's own item stays open until the ceiling
+  allows it or it expires
+
 ### Requirement: Every transfer is logged for the receipt
 
-Each consumed or redeemed grant SHALL add a transfer log row: author, workspace, goal, capability, recipient record,
-time, byte count and redaction count, never the content. The weekly receipt lists the author's rows. Undo SHALL delete
-stored excerpts and findings and remove standing rules. For a vendor send, undo SHALL say plainly that the request was
-already sent and can't be recalled, and offer to stop future ones. Owners see counts per capability and recipient, not
-other authors' rows.
+Each consumed grant SHALL add a transfer log row: author, workspace, goal, capability, recipient record, time, byte count
+and redaction count, never the content. A direct send to a provider SHALL be logged once the payload has left the
+machine, even if its redeem later fails, because the provider already has it (ADR 0006, accepted Nov 30). The weekly
+receipt lists the author's rows. Undo SHALL delete stored excerpts and findings and remove standing rules. For a vendor
+send, undo SHALL say plainly that the request was already sent and can't be recalled, and offer to stop future ones.
+Owners see counts per capability and recipient, not other authors' rows.
+
+#### Scenario: A vendor send whose redeem fails is still on the receipt
+
+- **WHEN** a model check is sent to the provider and the redeem returns `409 grant_void`
+- **THEN** the answer is discarded and the send still appears on the author's receipt, marked as sent
+
+#### Scenario: Undo on a vendor send
+
+- **WHEN** the author chooses Undo on a model check in the receipt
+- **THEN** the receipt says the request was already sent and can't be recalled, and future sends like it are stopped
 
 ### Requirement: Released only when switched on
 
