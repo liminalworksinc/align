@@ -1,3 +1,9 @@
+---
+name: Transfer authorization
+summary: The server authorizes every transfer above metadata once, for exactly what is sent - a server-issued, single-use grant bound to a digest, consent only by a person in the browser, standing rules, the author's outbox, owner ceiling presets and the weekly receipt.
+kind: area
+---
+
 # Transfer authorization (LIM-2529)
 
 Status: **Ratified by the founder, Wed Nov 25, 2026** ("1. yes with hooks 2. yes 3. yes diagnose", relayed by the
