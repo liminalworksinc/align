@@ -1,6 +1,6 @@
 # ADR 0006: Session data boundary
 
-- Status: Proposed, founder-reviewed 2026-11-25; awaiting her sign-off on the PR.
+- Status: Accepted 2026-11-30. Founder sign-off ("sign it off"), after the ChatGPT review on PR #123 and her Nov 30 rulings.
 - Packet: LIM-2526. Rewritten under LIM-2529.
 - Contract: `specs/align/transfer-authorization.md` on PR #117 (not yet on main), the grant model
   every row below relies on.

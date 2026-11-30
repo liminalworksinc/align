@@ -1,6 +1,6 @@
 # ADR 0007: Consent for goal suggestions
 
-- Status: Proposed, founder-reviewed 2026-11-25; awaiting her sign-off on the PR.
+- Status: Accepted 2026-11-30. Founder sign-off ("sign it off"), after the ChatGPT review on PR #123 and her Nov 30 rulings.
 - Packet: LIM-2527. Rewritten under LIM-2529.
 - Builds on [ADR 0006](0006-session-data-boundary.md) and the PR #117 grant model.
 
