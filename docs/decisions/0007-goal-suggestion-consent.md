@@ -30,9 +30,9 @@ The founder's words: "yes send that ordering".
 | Own-session route (formerly "tier 3, session question") | **Kept, and first.** The agent's own session analyses its own work and returns a structured suggestion through MCP; the person confirms it. (Decided 2026-11-25. Her interview answer "Keep it" kept the route; the later ordering ruling removed its abstain gate for goal suggestions.) | Ask a separate fork, or omit this route. |
 | Independent model (formerly "tier 3, decision provider") | **Liminal's account by default.** Off until the workspace owner picks a provider from a Liminal-supported list: Anthropic, OpenAI or Google. It then runs under Liminal's account, with Liminal as processor and the provider named as subprocessor. A workspace may bring its own key instead. **No default provider.** (Decided 2026-11-25; replaces "the person's own provider and key" and the TypeSafe Jev default.) | The person's own key; a default provider. |
 | When the independent model is used | For anything a person relies on to judge an agent (ADR 0008's limit check). Goal suggestions use the own-session route. (Decided 2026-11-25.) | Use it for suggestions too. |
-| Vendor rules | The author opts in (whether an author's goal rule may stand in is open, ADR 0006); secrets removed on the machine first; mostly-redacted payloads refused; the recipient named on the grant; every send on the receipt; the owner can veto, and under Regulated vendor sends are off. (Decided 2026-11-25; ADR 0006.) | |
+| Vendor rules | The author opts in, in the outbox or by a goal rule they set for their own sends (decided 2026-11-30, ADR 0006); secrets removed on the machine first; mostly-redacted payloads refused; the recipient named on the grant; every send on the receipt; the owner can veto, and under Regulated vendor sends are off. (Decided 2026-11-25; ADR 0006.) | |
 | Dispatch permission (independent model) | A server-issued, single-use grant per PR #117, bound to the digest of exactly what is sent. The device sends to the provider, then redeems the grant; the answer is used only after a successful redeem. A policy change voids the grant. | A cached policy. |
-| Own-session suggestion: what reaches Align | The structured result only (the suggested goal, from the person's bindable goals, or none), handed over through the MCP tool. No prompt or transcript text. Whether this result is a metadata transfer or needs a grant is **open** (ADR 0006, open question 3). | |
+| Own-session suggestion: what reaches Align | The structured result only (the suggested goal, from the person's bindable goals, or none), handed over through the MCP tool. No prompt or transcript text. **Metadata, no grant:** it is treated like a binding, and the person's confirmation is the check. (Decided 2026-11-30, her answer "Metadata, no grant".) | A grant per suggestion. |
 | Branch provenance | Use the local Git snapshot from the turn, with unknown branch when a snapshot is missing. (Unchanged.) | Send only the saved repo alias and prompt. |
 | Abstention | **Retired for goal suggestions** (the ordering ruling: the person's confirmation is the check). The earlier independent fit answer and minimum score and margin do not apply to the own-session route. Any future independent suggestion workflow needs its own decision. (Decided 2026-11-25.) | Keep the gate. |
 
@@ -45,6 +45,7 @@ The founder's words: "yes send that ordering".
 > ask an independent model whether an agent's bounded final reply crosses the limits set on the goal. It runs under
 > Liminal's account; Liminal is the processor and the provider is a subprocessor. Your workspace may use its own key
 > instead. Secrets are removed on your machine first, each send names who receives it, and every send is on your weekly
-> receipt. Nothing of yours is sent unless you allow it.
+> receipt. Nothing of yours is sent unless you allow it, once or for your own sessions on a goal. None of it is used to
+> train or tune a model unless you opt in.
 
 Tier 2, deliberate excerpts and central transcripts stay under ADR 0006 and ADR 0008.

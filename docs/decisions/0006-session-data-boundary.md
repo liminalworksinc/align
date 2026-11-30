@@ -28,10 +28,11 @@ A grant comes from one of two places:
   sign-in. A command-line confirmation, an MCP elicitation or a hook answer is not proof of a person, because hooks can
   answer them in headless runs. (Decided 2026-11-25.)
 - **A standing rule a person set.** A goal default or "Always for this goal" issues the per-send grants with no click,
-  for **metadata and findings** (decided 2026-11-25). Excerpts always need their author, one grant per excerpt. Whether a
-  rule the author set may cover **their own** vendor sends is **open** (see Open questions): the relayed ruling says
-  metadata and findings only, while the limit-check ruling ("the author's opt-in or a goal rule") and the founder's mock
-  ("Always for this goal" on AI analysis) allow it.
+  for **metadata and findings** (decided 2026-11-25), and for **the author's own vendor sends** when the author set the
+  rule: "Always for this goal" on their own AI analysis covers their own sends only. No owner's or other person's rule
+  covers anyone's vendor sends, and the Regulated preset blocks them whatever the rule says. (Decided 2026-11-30, her
+  answer "Yes, author's own only", reconciling the Nov 25 limit-check answer and her mock.) Excerpts always need their
+  author, one grant per excerpt, and no standing rule covers them.
 
 An agent can ask but never approve. A refused request becomes an outbox item (`202 awaiting_author`) that **expires after
 72 hours**. When the owner's ceiling is the reason, the owner also gets an item, and that item can only widen the
@@ -66,8 +67,13 @@ All of these were decided on 2026-11-25:
   kept after the answer".
 - **Every send appears on the weekly receipt**, with an honest undo. Undo on a vendor send stops future sends and says
   the sent one can't be recalled.
-- The author consents (whether an author's goal rule may stand in is open, above). The owner's ceiling can switch vendor
-  sends off, and under Regulated they are off.
+- The author consents, in the outbox or by a goal rule they set for their own sends. The owner's ceiling can switch
+  vendor sends off, and under Regulated they are off.
+- **No training without opt-in.** Session content, excerpts, findings and vendor payloads are not used to train, tune or
+  evaluate any model, by Liminal or a provider, unless a person explicitly opts in. The opt-in is separate, off by
+  default, per workspace, and can be withdrawn. (Decided 2026-11-30, her answer "Only with explicit opt-in".)
+  Before hosted use, the provider accounts Liminal sends from must be configured for no training, so the default holds on
+  the provider side too.
 
 ## Release order (decided 2026-11-25)
 
@@ -80,15 +86,15 @@ Engineering prerequisite, not part of her wording: the full test gate passes on 
 hold on Nov 25. When this was written (Nov 30), production was Fly release 30, commit `9e618da3`, which contains none of
 PRs 104, 107, 108 or 110.
 
-## Open questions (founder)
+## Questions raised in review, ruled 2026-11-30
 
-1. **Standing rules for vendor sends.** May a goal rule the author set cover their own vendor sends (model checks)? See
-   above; the rulings disagree.
-2. **Training.** May session content, excerpts, findings or vendor payloads ever be used to train, tune or evaluate a
-   model, by Liminal or a subprocessor? No ruling covers it. "Not kept after the answer" is a retention promise, not a
-   training promise.
-3. **The own-session suggestion.** Is the structured suggestion an agent hands Align through MCP (ADR 0007) a metadata
-   transfer, or does it need a grant? PR #117's `suggestion` capability models a vendor send, not this path.
+The ChatGPT review on this PR (Nov 30) raised three questions; the founder ruled the same day:
+
+1. **Standing rules for vendor sends:** an author's own goal rule may cover their own vendor sends ("Yes, author's own
+   only"). Written above.
+2. **Training:** only with explicit opt-in ("Only with explicit opt-in"). Written under Vendor rules.
+3. **The own-session suggestion:** metadata, no grant ("Metadata, no grant"). The suggested goal an agent hands Align
+   through MCP is treated like a binding; the person's confirmation is the check. ADR 0007.
 
 Unbound-time aggregation, expectation responsibility and reading-source permissions belong to their own packets.
 
