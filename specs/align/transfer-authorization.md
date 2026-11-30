@@ -48,7 +48,7 @@ unconsumed authorization when anything that could change the answer changes.
 | `finding` | 2 | Align, Mode L and hosted (founder ruling Nov 25: "Allowed on hosted"; visible per the goal's "visible to" line within the ceiling; under Regulated, the goal owner only) | The canonical list of `Wire` bodies sent in one flush (one grant per batch; each `POST .../analysis` in the batch carries it, and the grant is consumed when the last one is written) |
 | `finding_delete` | 2 | Align | The canonical query of one `DELETE .../analysis` |
 | `model_check` | 3 | The independent model the workspace owner picked: Anthropic, OpenAI or Google under Liminal's account, or the workspace's own key. Off until picked; no default provider (founder ruling Nov 25) | The canonical request body sent to the provider |
-| `suggestion` | 3 | **No vendor recipient.** Goal suggestions come from the agent's own session through MCP and the person confirms them (founder ordering ruling Nov 25: "yes send that ordering"); TypeSafe and any default provider are removed. Whether the own-session result needs a grant or is metadata is an open founder question (ADR 0006, PR #123) | The structured suggestion, if it is ruled to need a grant |
+| `suggestion` | 3 | **No vendor recipient.** Goal suggestions come from the agent's own session through MCP and the person confirms them (founder ordering ruling Nov 25: "yes send that ordering"); TypeSafe and any default provider are removed. The own-session result is **tier 0 metadata, no grant**, like a binding; the person's confirmation is the check (founder ruling Nov 30: "Metadata, no grant") | Not applicable: no grant is issued for this capability |
 | `excerpt` | 4 | Align, for named readers | The canonical `POST .../excerpts` body |
 
 Out of scope, with reasons: command measure readings and budget-request reasons are explicit, per-run human
@@ -91,6 +91,10 @@ is named by its owner-set address and revision. The outbox, the standing rule an
 A change to a provider's record SHALL void standing rules that named the old one.
 
 ### Requirement: A person's standing rule issues grants without a click
+
+A standing rule SHALL NOT cover `excerpt`: every excerpt needs its author's decision in the browser, one grant per
+excerpt. A rule for `model_check` covers only its author's own sessions (founder ruling Nov 30: "Yes, author's own
+only"), and the Regulated preset refuses `model_check` whatever any rule says.
 
 A standing rule is `{author, workspace, goal (or "all my sessions"), capability, recipient}`. Only the author creates it,
 in the browser with a recent sign-in, from a goal default or "Always for this goal". It never comes from a device token.
