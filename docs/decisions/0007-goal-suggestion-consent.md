@@ -1,16 +1,51 @@
 # ADR 0007: Consent for goal suggestions
 
-- Status: Proposed. Founder approval is pending.
-- Packet: LIM-2527
+- Status: Accepted 2026-11-30. Founder sign-off ("sign it off"), after the ChatGPT review on PR #123 and her Nov 30 rulings.
+- Packet: LIM-2527. Rewritten under LIM-2529.
+- Builds on [ADR 0006](0006-session-data-boundary.md) and the PR #117 grant model.
 
-| Decision | Proposal | Alternatives |
+## The ordering (decided 2026-11-25)
+
+The founder's words: "yes send that ordering".
+
+1. **Goal suggestions: the agent's own session first.** The agent does the analysis in its existing session and account,
+   and hands Align only the structured result through the MCP tool. No new vendor, no Liminal model cost. The person
+   confirms the suggestion, and **that confirmation is the check**, so the earlier "abstain until the harness can prove
+   the provider and account" gate is dropped for this use.
+2. **Anything a person relies on to judge an agent uses an independent model, never the same agent grading itself.**
+   That covers model limit checks (ADR 0008). It runs under the vendor rules below.
+3. **No subscription login.** Align never offers Claude.ai login or routes through a person's Pro or Max credentials.
+   Anthropic's terms forbid this for third-party apps
+   ([legal and compliance, "Authentication and credential use"](https://code.claude.com/docs/en/legal-and-compliance.md)).
+   MCP sampling: revisit when Claude Code or Codex documents support for it. As of 2026-11-25 the Claude Code MCP
+   documentation does not mention it.
+4. **Elicitation is not proof of a person,** because hooks can answer it in headless runs. Consent stays browser-only
+   (ADR 0006).
+
+## Decisions
+
+| Decision | Ruling | Alternatives considered |
 | --- | --- | --- |
-| Metadata default | Keep the November 12 default. Compute rules on this machine. Require independent, explicit opt-ins for a session question or an external decision. | Keep goal suggestions entirely local, or revisit the default in a separate decision. |
-| Tier 3, session question | Ask a schema-constrained fork under the session's existing provider and account. Include the ids and titles of goals the person can bind to. Leave the live session alone. Let the workspace forbid tier 3. Abstain unless the harness can show and pin the original provider and account. Current harness integrations do not supply that proof. | Use the worker's current account, ask inside the live session, or omit this level. |
-| Tier 3, decision provider | Use TypeSafe Jev when the machine owner enables external decisions without choosing another provider. Support OpenAI Decisions, Google Gemini Decisions and a workspace-provided endpoint. Name the configured recipient when enabling this choice and let the workspace forbid tier 3. The owner sets the workspace address, and a change expires the machine consent. Named vendors use the person's own provider choice and key. | Use only the existing session, use only a workspace-operated endpoint, let a member choose an arbitrary address under a separate consent, or choose another default after collecting labelled cases. |
-| Proposed trust wording | TypeSafe, OpenAI or Google acts as a subprocessor for decision suggestions when selected. With your permission, your device sends the first prompt, branch, your saved repo alias if present, and eligible goal ids and titles directly to the selected service. A workspace-provided endpoint receives those same fields when you choose it. Align does not receive these inputs or store your provider key. Turn the choice off on this machine at any time. | Forbid external decisions, or negotiate a workspace-specific processing agreement before permitting them. |
-| Dispatch permission | Authorize the current bindable goal set and workspace policy together. End dispatch permission before saving a block and discard answers that arrive after the block, even if the owner later clears it. | Require a relay that mediates each dispatch, or allow decisions using a cached policy. |
-| Branch provenance | Use the local Git snapshot from the turn, with unknown branch when a snapshot is missing. | Send only the saved repo alias and prompt. |
-| Abstention | Start with an independent fit answer, a choice including none and a conservative minimum score and margin. Keep any correction on the machine. | Require labelled calibration before enabling the option, or use a label-only fork. |
+| Metadata default | Keep the November 12 default. Rules are computed on this machine. | Revisit in a separate decision. |
+| Own-session route (formerly "tier 3, session question") | **Kept, and first.** The agent's own session analyses its own work and returns a structured suggestion through MCP; the person confirms it. (Decided 2026-11-25. Her interview answer "Keep it" kept the route; the later ordering ruling removed its abstain gate for goal suggestions.) | Ask a separate fork, or omit this route. |
+| Independent model (formerly "tier 3, decision provider") | **Liminal's account by default.** Off until the workspace owner picks a provider from a Liminal-supported list: Anthropic, OpenAI or Google. It then runs under Liminal's account, with Liminal as processor and the provider named as subprocessor. A workspace may bring its own key instead. **No default provider.** (Decided 2026-11-25; replaces "the person's own provider and key" and the TypeSafe Jev default.) | The person's own key; a default provider. |
+| When the independent model is used | For anything a person relies on to judge an agent (ADR 0008's limit check). Goal suggestions use the own-session route. (Decided 2026-11-25.) | Use it for suggestions too. |
+| Vendor rules | The author opts in, in the outbox or by a goal rule they set for their own sends (decided 2026-11-30, ADR 0006); secrets removed on the machine first; mostly-redacted payloads refused; the recipient named on the grant; every send on the receipt; the owner can veto, and under Regulated vendor sends are off. (Decided 2026-11-25; ADR 0006.) | |
+| Dispatch permission (independent model) | A server-issued, single-use grant per PR #117, bound to the digest of exactly what is sent. The device sends to the provider, then redeems the grant; the answer is used only after a successful redeem. A policy change voids the grant. | A cached policy. |
+| Own-session suggestion: what reaches Align | The structured result only (the suggested goal, from the person's bindable goals, or none), handed over through the MCP tool. No prompt or transcript text. **Metadata, no grant:** it is treated like a binding, and the person's confirmation is the check. (Decided 2026-11-30, her answer "Metadata, no grant".) | A grant per suggestion. |
+| Branch provenance | Use the local Git snapshot from the turn, with unknown branch when a snapshot is missing. (Unchanged.) | Send only the saved repo alias and prompt. |
+| Abstention | **Retired for goal suggestions** (the ordering ruling: the person's confirmation is the check). The earlier independent fit answer and minimum score and margin do not apply to the own-session route. Any future independent suggestion workflow needs its own decision. (Decided 2026-11-25.) | Keep the gate. |
 
-Tier 2, deliberate excerpts and central logs stay under ADR 0006. The model limit check is a separate capability.
+## Trust wording (proposed future behavior, not shipped; for the trust page and the consent screen once built)
+
+> **Goal suggestions.** Your own coding agent reads its session and suggests which goal it serves. Align receives the
+> suggested goal, not your prompts or transcript, and you confirm it.
+>
+> **Limit checks.** When your workspace owner turns them on and picks a provider (Anthropic, OpenAI or Google), Align can
+> ask an independent model whether an agent's bounded final reply crosses the limits set on the goal. It runs under
+> Liminal's account; Liminal is the processor and the provider is a subprocessor. Your workspace may use its own key
+> instead. Secrets are removed on your machine first, each send names who receives it, and every send is on your weekly
+> receipt. Nothing of yours is sent unless you allow it, once or for your own sessions on a goal. None of it is used to
+> train or tune a model unless you opt in.
+
+Tier 2, deliberate excerpts and central transcripts stay under ADR 0006 and ADR 0008.
