@@ -178,6 +178,20 @@ function cli(args, env = agentEnv, cwd = ROOT) {
   outputs.push(r.stdout ?? "", r.stderr ?? "");
   return { code: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
 }
+/** A person at a terminal (LIM-2529, spec #117): only a person turns a consent on, so the agent refuses "on" commands
+ *  and `share --signals` from a pipe. Runs the CLI inside a pseudo-terminal via `script`, as
+ *  packages/align-agent/test/helpers.ts runCliAsPerson does; stderr arrives merged into stdout. */
+function person(args, env = agentEnv, cwd = ROOT) {
+  const command = [process.execPath, CLI, ...args];
+  const quote = (s) => `'${s.replaceAll("'", "'\\''")}'`;
+  const [file, scriptArgs] = process.platform === "darwin"
+    ? ["script", ["-q", "/dev/null", ...command]]
+    : ["script", ["-qec", command.map(quote).join(" "), "/dev/null"]];
+  const r = spawnSync(file, scriptArgs, { env, cwd, encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] });
+  const stdout = (r.stdout ?? "").replace(/^\^D\x08\x08/, "").replaceAll("\r\n", "\n") + (r.stderr ?? "");
+  outputs.push(stdout);
+  return { code: r.status, stdout, stderr: "" };
+}
 function hook(event, input, env = agentEnv) {
   const r = spawnSync(process.execPath, [HOOK, "claude", event], { input: JSON.stringify({ hook_event_name: event, ...input }), env, encoding: "utf8", timeout: 10_000 });
   outputs.push(r.stdout ?? "");
@@ -530,7 +544,7 @@ try {
   spawnSync("git", ["init", "-q", sibRepo]);
   spawnSync("git", ["-C", sibRepo, "remote", "add", "origin", "https://github.example.test/ledger/siblings.git"]);
   writeFileSync(path.join(sibRepo, "docs", "r.md"), "base\n");
-  const sibShare = cli(["share", "--dir", sibRepo, "--workspace", W, "--goal", G.id, "--signals", "--yes"]);
+  const sibShare = person(["share", "--dir", sibRepo, "--workspace", W, "--goal", G.id, "--signals", "--yes"]);
   const [SA, SB] = [randomUUID(), randomUUID()];
   for (const sid of [SA, SB]) {
     hook("SessionStart", { session_id: sid, source: "startup", cwd: sibRepo });
@@ -1730,14 +1744,14 @@ try {
         && wrong.json?.reason?.includes("false alarm") && missed.json?.reason?.includes("missed limit check")
         && feedback.some((f) => f.kind === "wrong" && f.version === 1) && feedback.some((f) => f.kind === "missed" && f.version === 1),
       JSON.stringify({ shown, feedback }));
-    cli(["data-sharing", "signals", sid, "on"]);
+    person(["data-sharing", "signals", sid, "on"]);
     turn("signals", "I will leave invoice serialization alone.", true);
     sync();
     check("LIM-2526: work signals opt-in sends a repo-relative path and no derived results",
       activity().some((item) => item.path === "services/billing/signals.ts") && serverFindings().length === 0,
       JSON.stringify(activity()));
     cli(["data-sharing", "signals", sid, "off"]);
-    const on = cli(["data-sharing", "results", "on"]);
+    const on = person(["data-sharing", "results", "on"]);
     turn("derived", "I will replace invoice serialization.", true);
     sync();
     const sent = inspect();
@@ -1787,7 +1801,7 @@ try {
         && compatibilityFeedback[0].root === compatibilityFeedback[1].root
         && compatibilityFeedback.some((f) => f.kind === "wrong" && f.finding),
       JSON.stringify({ compatibility, compatibilityFeedback }));
-    cli(["data-sharing", "results", "on"]);
+    person(["data-sharing", "results", "on"]);
     turn("before-history-delete", "I will replace invoice serialization.", true);
     sync();
     const uploaded = serverFindings().length;
