@@ -15406,7 +15406,8 @@ try {
       onExcerpts.status === 200 && onRoster.json?.enabled === true && onExcerptDispatch.status === 200 && onExcerptDispatch.json?.enabled === true && onExcerpt.status === 200 && before.excerpts === 1,
       `${said(onExcerpts, onRoster, onExcerptDispatch, onExcerpt)} ${JSON.stringify(before)}`);
     check("release switch, every capability listed: a model limit check and a goal suggestion each get a send permission",
-      onModel.status === 200 && onModel.json?.enabled === true && onSuggestion.status === 200 && onSuggestion.json?.enabled === true && before.window > 0,
+      onModel.status === 200 && onModel.json?.enabled === true && onSuggestion.status === 200 && onSuggestion.json?.enabled === true
+        && [onModel, onSuggestion].every((r) => typeof r.json?.revision === "string" && r.json?.send_for_ms > 0),
       `${said(onModel, onSuggestion)} ${JSON.stringify(before)}`);
 
     // -- the same data, a server that lists nothing --
@@ -15437,7 +15438,8 @@ try {
       `${said(offRoster, offExcerptDispatch, offExcerpt)} ${JSON.stringify({ before, after })}`);
     check("release switch, nothing listed: a model limit check gets no send permission (403 capability_not_released)", notReleased(offModel), said(offModel));
     check("LIM-2529: with ALIGN_TRANSFER_CAPABILITIES unset, a vendor suggestion is not released (403 capability_not_released)", notReleased(offSuggestion), said(offSuggestion));
-    check("release switch, nothing listed: no send window is opened or extended", after.window === before.window, JSON.stringify({ before, after }));
+    // Not "unchanged": the first server clears a window 751 ms after granting it, which can land before it stops.
+    check("release switch, nothing listed: no send window is opened or extended", after.window <= before.window, JSON.stringify({ before, after }));
 
     // -- what must keep working on a server that has released nothing: metadata, deletion and every "off" --
     const offShare = await kShare(RD, "claude-code", "release-b", 1, [[RG?.id, 1]], [[1, 0.5]], RW);
