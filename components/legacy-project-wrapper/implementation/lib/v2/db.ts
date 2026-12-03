@@ -1839,6 +1839,92 @@ const MIGRATIONS: string[] = [
     END;
   `).join("\n")}
   `,
+  // 36: Pilot 1 lifecycle metadata only. No content, artifacts or execution inputs are stored here.
+  `
+  CREATE TABLE v2_coord_workstreams (
+    id TEXT PRIMARY KEY,
+    ws_id TEXT NOT NULL REFERENCES v2_workspaces(id) ON DELETE CASCADE,
+    owner_id TEXT NOT NULL REFERENCES ba_user(id) ON DELETE CASCADE,
+    adapter_id TEXT NOT NULL REFERENCES v2_devices(id) ON DELETE CASCADE,
+    repo_id TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    fixture_kind TEXT NOT NULL CHECK (fixture_kind IN ('docs_typo','unit_test','wait_for_stop'))
+  );
+  CREATE TABLE v2_coord_grants (
+    id TEXT PRIMARY KEY,
+    workstream_id TEXT NOT NULL REFERENCES v2_coord_workstreams(id) ON DELETE CASCADE,
+    oauth_grant_id TEXT NOT NULL REFERENCES v2_oauth_grants(id) ON DELETE CASCADE,
+    grantee_id TEXT NOT NULL REFERENCES ba_user(id) ON DELETE CASCADE,
+    scope_mask INTEGER NOT NULL CHECK (scope_mask BETWEEN 1 AND 15),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked_at INTEGER,
+    CHECK (expires_at > created_at)
+  );
+  CREATE INDEX v2_coord_grants_oauth ON v2_coord_grants(oauth_grant_id, expires_at);
+  CREATE TABLE v2_coord_tasks (
+    id TEXT PRIMARY KEY,
+    grant_id TEXT NOT NULL REFERENCES v2_coord_grants(id) ON DELETE CASCADE,
+    active_attempt_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued','running','awaiting_review','accepted','aborted','failed','stopped')),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    FOREIGN KEY (id, active_attempt_id) REFERENCES v2_coord_attempts(task_id, id) DEFERRABLE INITIALLY DEFERRED
+  );
+  CREATE INDEX v2_coord_tasks_grant ON v2_coord_tasks(grant_id, expires_at);
+  CREATE TABLE v2_coord_attempts (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES v2_coord_tasks(id) ON DELETE CASCADE,
+    number INTEGER NOT NULL CHECK (number > 0),
+    parent_id TEXT,
+    status TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed','stopped')),
+    created_at INTEGER NOT NULL,
+    UNIQUE (task_id, id), UNIQUE (task_id, number),
+    FOREIGN KEY (task_id, parent_id) REFERENCES v2_coord_attempts(task_id, id)
+  );
+  CREATE TABLE v2_coord_receipts (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT UNIQUE NOT NULL,
+    attempt_id TEXT NOT NULL REFERENCES v2_coord_attempts(id) ON DELETE CASCADE,
+    stage TEXT NOT NULL CHECK (stage IN ('queued','dispatched','delivered','acknowledged','rejected')),
+    recorded_at INTEGER NOT NULL,
+    UNIQUE (attempt_id, stage)
+  );
+  CREATE TABLE v2_coord_controls (
+    id TEXT PRIMARY KEY,
+    attempt_id TEXT UNIQUE NOT NULL REFERENCES v2_coord_attempts(id) ON DELETE CASCADE,
+    issuer_id TEXT NOT NULL REFERENCES ba_user(id) ON DELETE CASCADE,
+    requested_at INTEGER NOT NULL
+  );
+  CREATE TABLE v2_coord_control_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    command_id TEXT NOT NULL REFERENCES v2_coord_controls(id) ON DELETE CASCADE,
+    state TEXT NOT NULL CHECK (state IN ('requested','dispatched','interrupt_sent','process_reaped','confirmed','unconfirmed')),
+    recorded_at INTEGER NOT NULL,
+    observed_at INTEGER,
+    evidence TEXT,
+    UNIQUE (command_id, state)
+  );
+  CREATE TABLE v2_coord_reviews (
+    id TEXT PRIMARY KEY,
+    attempt_id TEXT UNIQUE NOT NULL REFERENCES v2_coord_attempts(id) ON DELETE CASCADE,
+    reviewer_id TEXT NOT NULL REFERENCES ba_user(id) ON DELETE CASCADE,
+    verdict TEXT NOT NULL CHECK (verdict IN ('accepted','changes_requested','aborted')),
+    idempotency_key TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL
+  );
+  CREATE TABLE v2_coord_requests (
+    oauth_grant_id TEXT NOT NULL REFERENCES v2_oauth_grants(id) ON DELETE CASCADE,
+    actor_id TEXT NOT NULL REFERENCES ba_user(id) ON DELETE CASCADE,
+    operation TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES v2_coord_tasks(id) ON DELETE CASCADE,
+    attempt_id TEXT NOT NULL,
+    PRIMARY KEY (oauth_grant_id, actor_id, operation, idempotency_key),
+    FOREIGN KEY (task_id, attempt_id) REFERENCES v2_coord_attempts(task_id, id) ON DELETE CASCADE
+  );
+  `,
 ];
 
 // The operator script (scripts/align-admin.mjs) accepts only a database at SCHEMA_VERSION (lib/v2/core.mts).
