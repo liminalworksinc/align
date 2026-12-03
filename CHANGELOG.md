@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Sharing above metadata is off unless the server setting `ALIGN_TRANSFER_CAPABILITIES` lists it: file names and
+  labels, derived findings, model limit checks, model goal suggestions and excerpts. The default is empty, and a
+  hosted server refuses to start with it set. A refused request answers `403 capability_not_released`. Metadata,
+  turning a choice off, deleting findings, revoking an excerpt and stopping a share work as before.
+
 - Buffered activity keeps the goal it belonged to when it was recorded. Turning off work signals still lets
   eligible file hashes through. Derived results respect a new consent period after an offline opt-out, and queued
   deletions keep their original cutoff. Earlier clients leave the new sharing queue intact.

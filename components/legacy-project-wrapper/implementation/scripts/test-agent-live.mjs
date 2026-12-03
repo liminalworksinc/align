@@ -253,7 +253,8 @@ if (!existsSync(path.join(ROOT, ".next/BUILD_ID"))) {
 
 try {
   const dataDir = path.join(tmpRoot, "data");
-  await startServer({ ALIGN_DATA_DIR: dataDir, ALIGN_TEST_IDP: "1" });
+  // LIM-2529: the CLI's sharing flows above metadata need their capabilities switched on (lib/v2/transfer-release.ts).
+  await startServer({ ALIGN_DATA_DIR: dataDir, ALIGN_TEST_IDP: "1", ALIGN_TRANSFER_CAPABILITIES: "activity_names,finding,finding_delete,model_check,suggestion,excerpt" });
   dbFile = path.join(dataDir, "v2", "align.sqlite");
 
   // ======== setup through the HTTP API ========

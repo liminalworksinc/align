@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Gate runner. Usage: scripts/test-all.sh <port>   (run from a worktree; test-v2 also uses <port>+1)
-# Runs in fixed order: lint, typecheck, syntax (node --check on every script), paste-lines, test-admin, invite-races and budgets (no server), test-v2,
+# Runs in fixed order: lint, typecheck, syntax (node --check on every script), paste-lines, test-admin, invite-races, budgets, transfer-preview and transfer-routes (no server), test-v2,
 # test-oauth and test-agent-live (each starts its own production servers on <port>; the last two reuse the build test-v2
 # made), then the align-agent package tests.
 # One summary line per step; exits non-zero if any step fails.
@@ -38,6 +38,8 @@ step invite-races node scripts/test-invite-races.mjs
 step budgets node scripts/test-budgets.mjs
 # LIM-2529 outbox and receipt preview: off by default, stand-in data keeps the spec's rules (no server).
 step transfer-preview node scripts/test-transfer-preview.mjs
+# LIM-2529 release switch: every route a device token can call, and every MCP tool, is classed by what it may carry (no server).
+step transfer-routes node scripts/test-transfer-routes.mjs
 
 # ---- servers: each test starts its own production servers on <port> ----
 # The v2 server (docs/v2/WIRE.md): Mode L sign-in and local owner, the edge, Mode L with the test identity provider, hosted.
@@ -52,7 +54,7 @@ step test-agent-live node scripts/test-agent-live.mjs "$PORT" --no-build
 step align-agent bash -c 'cd packages/align-agent && { [ -d node_modules ] || npm ci; } && npm test' # a fresh copy has no node_modules
 
 # ---- one node:test-style total (so `npm test` reports an exact count to tools that read it, e.g. litai) ----
-# Each static step counts as one test; paste-lines, test-admin, invite-races, budgets, test-v2, test-oauth, test-agent-live and align-agent contribute their
+# Each static step counts as one test; paste-lines, test-admin, invite-races, budgets, transfer-preview, transfer-routes, test-v2, test-oauth, test-agent-live and align-agent contribute their
 # own counts from their logs.
 TOTAL_PASS=0; TOTAL_FAIL=0
 for s in lint typecheck syntax; do
@@ -69,6 +71,7 @@ count "$LOGDIR/paste-lines.log" '^test-paste-lines: ([0-9]+) passed, ([0-9]+) fa
 count "$LOGDIR/test-admin.log" '^test-admin: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/budgets.log" '^test-budgets: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/transfer-preview.log" '^test-transfer-preview: ([0-9]+) passed, ([0-9]+) failed$'
+count "$LOGDIR/transfer-routes.log" '^test-transfer-routes: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/invite-races.log" '^test-invite-races: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/test-agent-live.log" '^([0-9]+) passed, ([0-9]+) failed$'
 AGENT_PASS="$(grep -Eo '^(#|ℹ) pass [0-9]+' "$LOGDIR/align-agent.log" 2>/dev/null | awk '{s+=$3} END {print s+0}')"

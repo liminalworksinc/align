@@ -1,5 +1,6 @@
 import path from "node:path";
 import { v2Problems } from "./v2/config";
+import { transferReleaseProblems } from "./v2/transfer-release";
 
 // Server settings, read from the environment only (never from request headers).
 // Mode L (loopback) is the default. HOSTED=1 is the hosted mode: one server behind Fly's HTTPS proxy, an explicit
@@ -56,6 +57,7 @@ export function hostedProblems(env: NodeJS.ProcessEnv = process.env, cwd = proce
   else if (!path.relative(path.resolve(cwd), path.resolve(dir)).startsWith("..")) p.push("ALIGN_DATA_DIR must be outside the app directory");
   if (env.ALIGN_PUBLIC === "1") p.push("Public mode is not supported in this build"); // also behind proxy.ts's 503
   p.push(...v2Problems(env)); // Better Auth, the public origin and sign-in (lib/v2/config.ts)
+  p.push(...transferReleaseProblems(env)); // LIM-2529: nothing above metadata is released when hosted
   return p;
 }
 
@@ -71,5 +73,9 @@ export function assertStartupConfig() {
   if (process.env.HOSTED === "1") {
     const p = hostedProblems();
     if (p.length) throw new Error(`HOSTED=1 refused to start:\n- ${p.join("\n- ")}`);
+  } else {
+    // Mode L: a misspelt capability would otherwise read as "switched on" to the operator and stay off.
+    const p = transferReleaseProblems();
+    if (p.length) throw new Error(`Refused to start:\n- ${p.join("\n- ")}`);
   }
 }

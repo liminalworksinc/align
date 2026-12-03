@@ -1679,7 +1679,9 @@ try {
   const net = { NODE_OPTIONS: `--import ${pathToFileURL(path.join(ROOT, "scripts/oauth-test-net.mjs")).href}`, ALIGN_TEST_DOC_PORT: String(await startDocServer(tmp)) };
   const dataDir = path.join(tmp, "data");
   const common = { ...net, ALIGN_DATA_DIR: dataDir, BETTER_AUTH_SECRET, ALIGN_SECRET };
-  await local({ ...common, ALIGN_TEST_IDP: "1" });
+  // LIM-2529: the goal-activity tool is checked on a session that shares file names, so this server switches that one
+  // capability on (lib/v2/transfer-release.ts). Everything else here, evidence included, runs with it off.
+  await local({ ...common, ALIGN_TEST_IDP: "1", ALIGN_TRANSFER_CAPABILITIES: "activity_names" });
   const hostedEnv = {
     ...common,
     HOSTED: "1",

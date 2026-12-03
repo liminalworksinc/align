@@ -8,6 +8,8 @@ import { expireOptionalSessionData, scheduleOptionalSessionExpiry } from "./rete
 import { bindableFor, goalObj, goalRow, visibleGoals } from "./goals";
 import { authorize, canReadGoal, type PolicyPrincipal } from "./policy";
 import { ownSession, sessionRow, wasSessionDeleted } from "./sessions";
+import { needReleased, unreleased } from "./transfer-gate";
+import { released } from "./transfer-release";
 import type { Body } from "./validate";
 import { memberPrincipal, need } from "./workspaces";
 
@@ -182,6 +184,7 @@ export async function suggestionSendWindow(pp: PolicyPrincipal, dev: DevicePrinc
   return tx(() => {
     const current = currentDeviceWorkspace(pp, dev);
     need(current, "session.share");
+    if (unreleased("suggestion", phase === "dispatch")) return { enabled: false };
     const decision_service = decisionService(pp.wsId);
     if (workspaceRecipient && !decision_service) return { enabled: false };
     if (phase === "answer") return { ...modelPermission(pp.wsId, "suggestion", phase, revision), decision_service };
@@ -199,6 +202,7 @@ export async function modelSendWindow(pp: PolicyPrincipal, dev: DevicePrincipal,
     const current = currentDeviceWorkspace(pp, dev);
     const session = ownSession(current, dev, key);
     need(current, "session.share");
+    if (unreleased("model_check", phase === "dispatch")) return { enabled: false };
     const decision_service = decisionService(pp.wsId);
     if (session.state !== "shared" || !decision_service || !epoch) return { enabled: false };
     const binding = get<{ goal_id: string | null }>(
@@ -215,7 +219,10 @@ export async function setWorkSignals(pp: PolicyPrincipal, dev: DevicePrincipal, 
     const current = currentDeviceWorkspace(pp, dev);
     const session = ownSession(current, dev, key);
     if (typeof b.enabled !== "boolean" || Object.keys(b).length !== 1) throw badRequest("Choose whether to share work signals.");
-    if (b.enabled) need(current, "session.share");
+    if (b.enabled) {
+      need(current, "session.share");
+      needReleased("activity_names");
+    }
     const allowed = !tierBlocked(pp.wsId, 1);
     if (b.enabled && (!allowed || session.state !== "shared")) return { enabled: false };
     if (session.work_signals !== Number(b.enabled)) {
@@ -229,7 +236,7 @@ export async function setWorkSignals(pp: PolicyPrincipal, dev: DevicePrincipal, 
 }
 
 function resultsStart(pp: PolicyPrincipal, dev: DevicePrincipal, session: ReturnType<typeof ownSession>) {
-  if (config().hosted || !authorize(pp, "session.share", workspaceObject).ok
+  if (config().hosted || !released("finding") || !authorize(pp, "session.share", workspaceObject).ok
     || session.state !== "shared" || tierBlocked(pp.wsId, 2)) return null;
   return deviceConsent(dev);
 }
@@ -247,6 +254,7 @@ export async function resultSendWindow(pp: PolicyPrincipal, dev: DevicePrincipal
     const session = ownSession(current, dev, key);
     if (!epoch || !findingGoal(current, key, epoch)) throw notFound();
     const available = !config().hosted;
+    if (available && unreleased("finding", phase === "dispatch")) return { available, enabled: false };
     const enabledSince = resultsStart(current, dev, session);
     if (!enabledSince) return { available, enabled: false };
     const permission = phase === "dispatch" ? grantDispatchWindow(pp.wsId, "derived_results")
@@ -295,6 +303,7 @@ export async function putFinding(pp: PolicyPrincipal, dev: DevicePrincipal, key:
     const session = ownSession(current, dev, key);
     need(current, "session.share");
     if (config().hosted) throw hostedRefusal();
+    needReleased("finding");
     const enabledSince = deviceConsent(dev);
     if (!enabledSince || session.state !== "shared") throw forbidden("results_off", "Sharing derived results is off.");
     const finding = findingIn(b);

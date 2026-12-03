@@ -7,6 +7,7 @@ import { sessionRow } from "./sessions";
 import type { DevicePrincipal } from "./devices";
 import { need } from "./workspaces";
 import { currentDeviceWorkspace, tierBlocked } from "./data-sharing";
+import { released } from "./transfer-release";
 import { cleanProse, isBlankText } from "./text-core.mts";
 import { personName } from "./retention";
 import { SESSION_KEY_RE, type Body } from "./validate";
@@ -70,7 +71,9 @@ export async function ingestActivity(pp: PolicyPrincipal, dev: DevicePrincipal, 
     touchWs(pp.wsId);
     const legacy = b.work_signals_version === undefined;
     const wasPaired = legacy && !!get("SELECT 1 FROM v2_devices WHERE id = ? AND legacy_work_signals = 1", dev.deviceId);
-    const blocked = tierBlocked(pp.wsId, 1);
+    // LIM-2529: with names not released, a named item is refused like an owner's block. The reason stays
+    // `work_signals_off` because that is the one the CLI resends as hashes only, so metadata keeps arriving.
+    const blocked = tierBlocked(pp.wsId, 1) || !released("activity_names");
     for (const [index, raw] of items.entries()) {
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw badRequest("each item must be an object");
       const it = raw as Body;
