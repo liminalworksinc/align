@@ -28,6 +28,9 @@ interface ManagedInstall {
   antigravity?: boolean;
   antigravityCreated?: boolean;
   antigravityCreatedHooks?: boolean;
+  antigravityMcp?: boolean;
+  antigravityMcpCreated?: boolean;
+  antigravityMcpCreatedServers?: boolean;
   opencode?: boolean;
   adapters?: ManagedAdapter[];
   adapterBridgeSha?: string;
@@ -64,6 +67,10 @@ function command(record: ManagedInstall): string[] {
 
 function claudeEntry(record: ManagedInstall) {
   return { type: "stdio", command: record.node, args: command(record) };
+}
+
+function antigravityMcpEntry(record: ManagedInstall) {
+  return { command: record.node, args: command(record) };
 }
 
 function codexBlock(record: ManagedInstall): string {
@@ -159,6 +166,11 @@ export function inspectUnified(home: string, env: NodeJS.ProcessEnv) {
     const count = stripHooks(doc.hooks, commands);
     checks.push({ name: "antigravity", file, present: count === commands.size });
   }
+  if (record.antigravityMcp) {
+    const file = path.join(paths.geminiConfig, "mcp_config.json");
+    const doc = jsonConfig(regular(file), file);
+    checks.push({ name: "antigravity MCP", file, present: same(doc.mcpServers?.[NAME], antigravityMcpEntry(record)) });
+  }
   if (record.opencode) {
     const file = path.join(paths.opencodeDir, "plugins", NAME + ".ts");
     checks.push({ name: "opencode", file, present: regular(file)?.toString("utf8") === observationPlugin(record) });
@@ -197,7 +209,7 @@ export async function installUnified(home: string, env: NodeJS.ProcessEnv, dist:
   const next: ManagedInstall = {
     schema: 1, home, node: process.execPath, cli: installedCli(home),
     claude: opts.mcp && found.claude, codex: opts.mcp && found.codex,
-    antigravity: found.antigravity, opencode: found.opencode, service: null,
+    antigravity: found.antigravity, antigravityMcp: opts.mcp && found.antigravity, opencode: found.opencode, service: null,
   };
   const service = serviceFile(p.home, process.platform, UNIFIED_LABEL);
   if (service.file && regular(service.file)) throw new Error("Service path already exists: " + service.file);
@@ -206,6 +218,16 @@ export async function installUnified(home: string, env: NodeJS.ProcessEnv, dist:
   const codexBefore = next.codex ? regular(codex) : null;
   const geminiHooks = path.join(p.geminiConfig, "hooks.json");
   const geminiBefore = next.antigravity ? regular(geminiHooks) : null;
+  const geminiMcp = path.join(p.geminiConfig, "mcp_config.json");
+  const geminiMcpBefore = next.antigravityMcp ? regular(geminiMcp) : null;
+  const geminiMcpDoc = jsonConfig(geminiMcpBefore, geminiMcp);
+  if (next.antigravityMcp && Object.hasOwn(geminiMcpDoc, "mcpServers")) {
+    const servers = geminiMcpDoc.mcpServers;
+    if (!servers || typeof servers !== "object" || Array.isArray(servers)) {
+      throw new Error("Antigravity MCP configuration is not an object.");
+    }
+    if (Object.hasOwn(servers, NAME)) throw new Error("Antigravity already has an " + NAME + " registration.");
+  }
   const plugin = path.join(p.opencodeDir, "plugins", NAME + ".ts");
   if (next.opencode && regular(plugin)) throw new Error("OpenCode already has an " + NAME + " plugin.");
   const claudeDoc = next.claude ? readJsonObject(p.claudeJson) : {};
@@ -280,6 +302,12 @@ export async function installUnified(home: string, env: NodeJS.ProcessEnv, dist:
         doc.hooks[event] = [...(current ?? []), ...groups];
       }
       set(geminiHooks, geminiBefore, Buffer.from(jsonText(doc)));
+    }
+    if (next.antigravityMcp) {
+      next.antigravityMcpCreated = geminiMcpBefore === null;
+      next.antigravityMcpCreatedServers = !Object.hasOwn(geminiMcpDoc, "mcpServers");
+      geminiMcpDoc.mcpServers = { ...geminiMcpDoc.mcpServers, [NAME]: antigravityMcpEntry(next) };
+      set(geminiMcp, geminiMcpBefore, Buffer.from(jsonText(geminiMcpDoc)));
     }
     if (next.opencode) set(plugin, null, Buffer.from(observationPlugin(next)));
     for (const adapter of custom) {
@@ -402,6 +430,13 @@ export async function uninstallUnified(home: string, env: NodeJS.ProcessEnv): Pr
     if (record.antigravityCreatedHooks && !Object.keys(gemini.doc.hooks).length) delete gemini.doc.hooks;
     gemini.changed = true;
     gemini.created = record.antigravityCreated;
+  }
+  const geminiMcp = record.antigravityMcp ? jsonUpdate(path.join(p.geminiConfig, "mcp_config.json")) : undefined;
+  if (geminiMcp && same(geminiMcp.doc.mcpServers?.[NAME], antigravityMcpEntry(record))) {
+    delete geminiMcp.doc.mcpServers[NAME];
+    if (record.antigravityMcpCreatedServers && !Object.keys(geminiMcp.doc.mcpServers).length) delete geminiMcp.doc.mcpServers;
+    geminiMcp.changed = true;
+    geminiMcp.created = record.antigravityMcpCreated;
   }
   for (const adapter of [...(record.adapters ?? [])].reverse()) {
     const update = jsonUpdate(adapter.file);

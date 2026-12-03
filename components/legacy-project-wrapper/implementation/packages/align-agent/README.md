@@ -22,8 +22,9 @@ Supervision stores its ledger in `~/.align-local` by default. Set
 `ALIGN_SUPERVISION_HOME` to use another directory, including when launching the
 agent harness. The supervision CLI and the optional stdio MCP command
 `align supervise mcp-stdio` connect through the user's private Unix socket.
-The local MCP registration is named `align-supervise` so it can run alongside
-the hosted `align` MCP.
+The installer registers local MCP as `align-supervise` in detected Claude Code,
+Codex and Antigravity installs, alongside any existing hosted `align` MCP.
+Use `--no-mcp` to skip registration.
 
 The workspace hooks decide stop and hold first, then forward a passive
 observation when supervision is running. The supervision installer also registers

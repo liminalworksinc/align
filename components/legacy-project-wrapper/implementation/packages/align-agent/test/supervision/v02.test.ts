@@ -20,6 +20,7 @@ import { callTool } from "../../src/supervision/mcp/server.ts";
 import { LISTED, SUPERVISOR_TOOL_NAMES, WORKER_TOOL_NAMES } from "../../src/supervision/mcp/listed.ts";
 import { agentActivity, findOnPath, pushMessage, realWakeDeps, withWakePath, type WakeDeps } from "../../src/supervision/engine/wake.ts";
 import { install, uninstall } from "../../src/supervision/install/install.ts";
+import { serviceFile } from "../../src/supervision/install/service.ts";
 import { SCHEMA_VERSION } from "../../src/supervision/db/schema.ts";
 
 const ws = (b: any, id: string) => b.workstreams.find((w: any) => w.id === id);
@@ -330,11 +331,23 @@ test("install writes Codex enabled_tools and Claude crossSessionInbound, and uni
   assert.match(toml, /enabled_tools = \["align_brief", "align_exec_log", .*"align_project"\]/);
   assert.ok(!toml.includes("align_checkin"));
   assert.equal(JSON.parse(fs.readFileSync(path.join(home, ".claude", "settings.json"), "utf8")).crossSessionInbound, "accept");
-  const plist = fs.readFileSync(path.join(home, "Library", "LaunchAgents", "align-d.plist"), "utf8").replace(/\s+/g, "");
-  assert.match(plist, /<key>ALIGN_WAKE<\/key><string>1<\/string>/);
-  // launchd starts services with a bare PATH; the plist carries one that finds claude and codex.
-  const pathVal = plist.match(/<key>PATH<\/key><string>([^<]*)<\/string>/)![1].split(":");
-  for (const d of [path.join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]) assert.ok(pathVal.includes(d), d);
+  const svc = serviceFile(home);
+  let pathValue: string | undefined;
+  if (svc.kind === "launchd" && svc.file) {
+    const plist = fs.readFileSync(svc.file, "utf8");
+    assert.match(plist, /<key>ALIGN_WAKE<\/key>\s*<string>1<\/string>/);
+    pathValue = /<key>PATH<\/key>\s*<string>([^<]*)<\/string>/.exec(plist)?.[1];
+  } else if (svc.kind === "systemd" && svc.file) {
+    const unit = fs.readFileSync(svc.file, "utf8");
+    assert.match(unit, /^Environment="ALIGN_WAKE=1"$/m);
+    pathValue = /^Environment="PATH=(.*)"$/m.exec(unit)?.[1];
+  }
+  if (svc.kind !== "none") {
+    assert.ok(pathValue, "the service includes a PATH for harness CLIs");
+    for (const dir of [path.join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]) {
+      assert.ok(pathValue.split(path.delimiter).includes(dir), dir);
+    }
+  }
   uninstall({ env, purge: true, unloadService: false });
   assert.equal(fs.readFileSync(path.join(home, ".claude", "settings.json"), "utf8"), '{"theme": "dark"}');
   // A stricter user choice is kept.

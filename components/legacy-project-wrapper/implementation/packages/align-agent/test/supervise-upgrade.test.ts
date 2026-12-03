@@ -221,6 +221,7 @@ test("the unified installer keeps hosted MCP and registers passive hooks for Ant
   fs.mkdirSync(env.CLAUDE_CONFIG_DIR!, { recursive: true });
   fs.mkdirSync(env.CODEX_HOME!, { recursive: true });
   const gemini = path.join(home, ".gemini", "config", "hooks.json");
+  const geminiMcp = path.join(path.dirname(gemini), "mcp_config.json");
   const opencode = path.join(env.XDG_CONFIG_HOME!, "opencode");
   const pluginFile = path.join(opencode, "plugins", "align-supervise.ts");
   fs.mkdirSync(path.dirname(gemini), { recursive: true });
@@ -233,11 +234,17 @@ test("the unified installer keeps hosted MCP and registers passive hooks for Ant
   const hostedToml = '[mcp_servers.align]\nurl = "https://workspace.synthetic.invalid/mcp"\n';
   fs.writeFileSync(claude, JSON.stringify({ mcpServers: { align: hosted } }));
   fs.writeFileSync(codex, hostedToml);
+  const existingGemini = { mcpServers: { align: { url: hosted.url } } };
+  fs.writeFileSync(geminiMcp, JSON.stringify(existingGemini));
   const run = (...args: string[]) => execFileSync(process.execPath, ["dist/cli.js", "supervise", ...args], { env, encoding: "utf8", stdio: "pipe" });
   assert.match(run("install", "--guardrails", "--steering", "--wake"), /Start with align supervise up --guardrails --steering --wake/);
   assert.equal(fs.existsSync(workspace), false);
   const mcp = JSON.parse(fs.readFileSync(claude, "utf8")).mcpServers;
   assert.deepEqual(mcp.align, hosted);
+  const launch = { command: mcp["align-supervise"].command, args: mcp["align-supervise"].args };
+  assert.deepEqual(JSON.parse(fs.readFileSync(geminiMcp, "utf8")), {
+    mcpServers: { ...existingGemini.mcpServers, "align-supervise": launch },
+  });
   assert.match(fs.readFileSync(codex, "utf8"), /\[mcp_servers\.align-supervise\]/);
   const record = JSON.parse(fs.readFileSync(path.join(supervisor, "supervise-install.json"), "utf8"));
   const unit = fs.readFileSync(record.service.file, "utf8");
@@ -252,7 +259,6 @@ test("the unified installer keeps hosted MCP and registers passive hooks for Ant
 
   const daemon = await startDaemon({ home: supervisor, env, workers: false, privateSocket: true, guardrails: true, steering: true });
   try {
-    const launch = mcp["align-supervise"];
     const reply = await new Promise<string>((resolve, reject) => {
       const child = execFile(launch.command, launch.args, { env: { ...env, ALIGN_SUPERVISION_HOME: "" }, timeout: 4000 }, (error, stdout) => {
         if (error) reject(error);
@@ -380,6 +386,7 @@ test("the unified installer keeps hosted MCP and registers passive hooks for Ant
     const doctor = () => promisify(execFile)(process.execPath, ["dist/cli.js", "supervise", "doctor"], { env });
     const healthy = await doctor();
     assert.match(healthy.stdout, /ok\s+antigravity\s/);
+    assert.match(healthy.stdout, /ok\s+antigravity MCP\s/);
     assert.match(healthy.stdout, /ok\s+opencode\s/);
     const pluginBytes = fs.readFileSync(pluginFile);
     fs.unlinkSync(pluginFile);
@@ -394,6 +401,7 @@ test("the unified installer keeps hosted MCP and registers passive hooks for Ant
   assert.deepEqual(JSON.parse(fs.readFileSync(claude, "utf8")).mcpServers, { align: hosted });
   assert.equal(fs.readFileSync(codex, "utf8"), hostedToml + "\n# newer user edit\n");
   assert.deepEqual(JSON.parse(fs.readFileSync(gemini, "utf8")).hooks, userHooks);
+  assert.deepEqual(JSON.parse(fs.readFileSync(geminiMcp, "utf8")), existingGemini);
   assert.equal(fs.existsSync(pluginFile), false);
   assert.equal(fs.existsSync(record.service.file), false);
   assert.equal(fs.existsSync(path.join(supervisor, "align.db")), true);

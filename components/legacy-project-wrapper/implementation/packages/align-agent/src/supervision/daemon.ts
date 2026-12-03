@@ -423,7 +423,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   every(10 * 60_000, () => db.exec("PRAGMA optimize;"), "optimize");
   // Live Claude sessions silent for 15 minutes: ask `claude agents` whether they are still mid-turn (a wedged turn
   // has no open call to stall on). Only with active push on, and only when such a session exists.
-  if (ctx.wake && !opts.privateSocket) {
+  if (ctx.wake) {
     let probing = false;
     every(opts.probeMs ?? 120_000, () => {
       if (probing || stopped || !ctx.wake) return;

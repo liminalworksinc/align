@@ -418,6 +418,46 @@ test("local control persists pauses offline and resume preserves a workspace sto
   assert.equal(await hook("PreToolUse"), "");
 });
 
+test("private supervision probes quiet Claude sessions only with wake enabled", async () => {
+  for (const enableWake of [false, true]) {
+    const home = fs.mkdtempSync("/tmp/align-probe-");
+    const sid = "fixture-quiet-claude";
+    const env = { ...process.env, HOME: home, ALIGN_WAKE: "1" };
+    const runs: string[][] = [];
+    const wake: WakeDeps = {
+      env,
+      run: async (cmd, args) => {
+        runs.push([cmd, ...args]);
+        return { code: 0, stderr: "", stdout: JSON.stringify([{ sessionId: sid, kind: "interactive", status: "busy" }]) };
+      },
+      start: async () => assert.fail("the probe must not start a session"),
+      post: async () => assert.fail("the probe must not post a prompt"),
+    };
+    try {
+      const supervisor = await startDaemon({ home, env, workers: false, privateSocket: true, enableWake, wake, probeMs: 10 });
+      try {
+        await request(supervisor.socketPath!, "/hook/claude/SessionStart", { session_id: sid, cwd: home });
+        const db = supervisor.ctx.db;
+        db.prepare("UPDATE sessions SET status = 'active', last_active_at = ? WHERE session_id = ?").run(Date.now() - 20 * 60_000, sid);
+        const busyAt = () => db.prepare("SELECT agent_busy_at FROM sessions WHERE session_id = ?").get(sid)?.agent_busy_at;
+        if (enableWake) {
+          for (let i = 0; i < 100 && !busyAt(); i++) await delay(10);
+          assert.equal(typeof busyAt(), "number");
+          assert.deepEqual(runs[0], ["claude", "agents", "--json"]);
+        } else {
+          await delay(60);
+          assert.deepEqual(runs, []);
+          assert.equal(busyAt(), null);
+        }
+      } finally {
+        await supervisor.close();
+      }
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
+});
+
 test("explicit terminal wake respects private delivery, holds, and races with other hooks", async (t) => {
   const home = fs.mkdtempSync("/tmp/align-wake-");
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));

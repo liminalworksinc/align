@@ -1086,7 +1086,10 @@ git diff --check
   - [x] Bring the supervisor's wake transports into the primary CLI.
   - [x] Register custom adapters, including authenticated loopback MCP for HTTP-only callers.
   - [x] Integrate opt-in provider passthrough and OTLP trace ingestion.
+  - [x] Make the legacy service fixture portable and retain Antigravity MCP registration and opt-in quiet-session probing in the consolidated CLI (PR #124 follow-up).
 - **Evidence:**
+  - [x] Verify the follow-up on macOS: typecheck and build passed, as did 68 focused checks and all 206 imported supervision tests (overlapping suites).
+  - [ ] Rerun the Linux app gate; the draft PR's previous Linux run failed.
   - [x] Pass the imported local supervision suite and the primary agent suite.
   - [x] Verify one built CLI can use an existing supervision ledger, preserve workspace pairing, and remove only supervision registrations.
   - [x] Rehearse retirement, installation, ingress and exact registration rollback against the pinned standalone build.
