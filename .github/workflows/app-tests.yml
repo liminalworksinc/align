@@ -58,6 +58,8 @@ jobs:
           for log in "$TMPDIR"/align-test-all.*/*.log; do
             [ -f "$log" ] || continue
             echo "::group::$(basename "$log")"
+            # The failing checks first: a failure in the middle of a long log is not in its last 100 lines.
+            grep -n -E '^(FAIL|PEND)  ' "$log" | cut -c1-3000 || true
             tail -n 100 "$log"
             echo "::endgroup::"
           done
