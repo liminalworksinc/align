@@ -6,7 +6,7 @@ import { observeOwnedStop, ownedFixtureDriver } from "./reaper.ts";
 import { FIXTURE_KINDS } from "./types.ts";
 import type { Attempt, AttemptResult, ControlCommand, ControlProgress, DeliveryReceipt, FixtureKind, HarnessDriver,
   HarnessHandle, HarnessResult, StopScopeEvidence, Task, WorkstreamGrant } from "./types.ts";
-import { provisionWorktree } from "./worktree.ts";
+import { generatedScratch, provisionWorktree } from "./worktree.ts";
 import type { OwnerRepository } from "./worktree.ts";
 
 export interface Dispatch {
@@ -19,11 +19,14 @@ export interface OwnerApproval {
   readonly repository: OwnerRepository;
   readonly fixtures: readonly FixtureKind[];
 }
-interface RunnerOptions {
+export interface RunnerOptions {
   readonly journal: BridgeJournal;
   readonly approval: (task: Readonly<Task>) => OwnerApproval | undefined;
   /** Locally composed, trusted synthetic driver; not a wire field or a production launcher. */
   readonly driver?: HarnessDriver;
+  /** Explicit trusted, local composition only; a policy/dispatch cannot activate a live harness. */
+  readonly live?: { readonly driver: HarnessDriver; readonly accountId: string };
+  readonly relayScope?: string;
   readonly now?: () => number;
 }
 interface Live {
@@ -32,6 +35,7 @@ interface Live {
   readonly abort: AbortController;
   readonly handle: Promise<HarnessHandle>;
   stopping?: Promise<ControlCommand>;
+  completion?: Promise<LocalAttempt>;
 }
 export interface StartResult {
   readonly record: LocalAttempt;
@@ -41,13 +45,14 @@ export interface StartResult {
 
 const STOP_MS = 5_000;
 const RUN_MS = 35_000;
+const LIVE_RUN_MS = 125_000;
 const ID = /^[A-Za-z0-9._:@+-]{1,160}$/;
 function id(value: unknown): boolean { return typeof value === "string" && ID.test(value); }
 function timestamp(value: unknown): value is number { return Number.isSafeInteger(value) && (value as number) >= 0; }
 function allowedKeys(value: object, keys: string): boolean {
   return value !== null && typeof value === "object" && Object.keys(value).every((key) => keys.split(" ").includes(key));
 }
-function checkedDispatch(dispatch: Dispatch, now: number): Dispatch {
+export function checkedDispatch(dispatch: Dispatch, now: number): Dispatch {
   if (!allowedKeys(dispatch, "task attempt receipt")) throw new Error("Invalid fixture dispatch");
   const { task: t, attempt: a, receipt: r } = dispatch;
   if (!t || !a || !r || !allowedKeys(t, "taskId workstreamId grantId requesterPrincipal ownerPrincipal adapterId repoId baseSha fixtureKind activeAttemptId status createdAt expiresAt") ||
@@ -76,7 +81,7 @@ function approved(approval: OwnerApproval | undefined, task: Task, now: number):
     repository.repoId === task.repoId && repository.baseSha === task.baseSha && id(grant.oauthGrantId) &&
     /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(task.baseSha) && grant.scopes.includes("delegate") && fixtures.includes(task.fixtureKind);
 }
-function checkedCommand(command: ControlCommand): ControlCommand {
+export function checkedCommand(command: ControlCommand): ControlCommand {
   if (!allowedKeys(command, "commandId taskId attemptId issuerPrincipal adapterId verb idempotencyKey requestedAt state recordedAt") ||
       ![command.commandId, command.taskId, command.attemptId, command.issuerPrincipal, command.adapterId, command.idempotencyKey].every(id) ||
       !timestamp(command.requestedAt) || !timestamp(command.recordedAt) || command.verb !== "stop" ||
@@ -97,7 +102,16 @@ export class BridgeRunner {
   readonly #opts: RunnerOptions;
   readonly #live = new Map<string, Live>();
   readonly #now: () => number;
-  constructor(options: RunnerOptions) { this.#opts = options; this.#now = options.now ?? Date.now; }
+  constructor(options: RunnerOptions) {
+    if (options.live && (options.driver || options.relayScope || !id(options.live.accountId) ||
+        !["claude_agent_sdk", "codex_app_server"].includes(options.live.driver.kind))) {
+      throw new Error("Live fixture composition requires an explicit local harness and account");
+    }
+    this.#opts = { ...options, ...(options.live ? { live: Object.freeze({ ...options.live }) } : {}) };
+    this.#now = options.now ?? Date.now;
+  }
+  async drain(): Promise<void> { await Promise.allSettled([...this.#live.values()].map((run) => run.completion)); }
+  cancel(): void { for (const live of this.#live.values()) live.abort.abort(); }
   recover(): number { return this.#opts.journal.recoverExpired(this.#now()); }
 
   start(input: Dispatch): StartResult {
@@ -108,7 +122,7 @@ export class BridgeRunner {
     if (!approved(approval, task, now)) throw new Error("Local owner approval does not cover this fixture");
     const { journal } = this.#opts;
     this.recover();
-    const { record, lease } = journal.claim(task, attempt, receipt, this.#now());
+    const { record, lease } = journal.claim(task, attempt, receipt, this.#now(), this.#opts.relayScope);
     if (!lease) return { record, started: false };
     const abort = new AbortController();
     const handle = Promise.resolve().then(() => {
@@ -116,17 +130,42 @@ export class BridgeRunner {
       const latest = this.#opts.approval(task);
       if (abort.signal.aborted || !journal.owns(lease, before) || !approved(latest, task, before)) throw new Error("Fixture lease inactive");
       const repository = { ...latest.repository };
-      const worktreePath = provisionWorktree(repository, task.repoId, task.baseSha, journal.stateDirectory);
+      const selected = this.#opts.live;
+      let resumeSessionId: string | undefined;
+      let scratch: ReturnType<typeof generatedScratch> | undefined;
+      let worktreePath: string;
+      if (repository.checkoutPolicy === "generated_fixture_checkout") {
+        if (!selected) throw new Error("Generated checkout requires trusted live fixture composition");
+        let previous: ReturnType<BridgeJournal["parentLaunch"]>;
+        if (attempt.parentAttemptId) {
+          previous = journal.parentLaunch(lease, attempt.parentAttemptId, before);
+          if (!previous || previous.launch.harness !== selected.driver.kind ||
+              previous.launch.accountId !== selected.accountId || previous.launch.repoId !== task.repoId ||
+              previous.launch.baseSha !== task.baseSha) throw new Error("No matching completed owned parent launch");
+          resumeSessionId = previous.sessionId;
+        }
+        scratch = generatedScratch(repository, task.repoId, task.baseSha, journal.stateDirectory, previous?.launch.scratch);
+        worktreePath = scratch.worktreePath;
+      } else {
+        if (selected || (repository.checkoutPolicy !== undefined && repository.checkoutPolicy !== "no_checkout")) {
+          throw new Error("Live fixture needs approved generated scratch");
+        }
+        worktreePath = provisionWorktree(repository, task.repoId, task.baseSha, journal.stateDirectory);
+      }
       const checkedAt = this.#now();
       const rechecked = this.#opts.approval(task);
-      if (!journal.owns(lease, checkedAt) || !approved(rechecked, task, checkedAt) || rechecked.repository.root !== repository.root) {
+      if (!journal.owns(lease, checkedAt) || !approved(rechecked, task, checkedAt) || rechecked.repository.root !== repository.root ||
+          rechecked.repository.checkoutPolicy !== repository.checkoutPolicy) {
         throw new Error("Fixture launch no longer authorized");
       }
-      return (this.#opts.driver ?? ownedFixtureDriver).start({ task, attempt, worktreePath, signal: abort.signal });
+      if (scratch && selected && !journal.recordLaunch(lease, { harness: selected.driver.kind, accountId: selected.accountId,
+        repoId: task.repoId, baseSha: task.baseSha, scratch, resumeSessionId }, checkedAt)) throw new Error("Live launch fence lost");
+      return (selected?.driver ?? this.#opts.driver ?? ownedFixtureDriver).start({ task, attempt, worktreePath, signal: abort.signal,
+        ...(selected && resumeSessionId ? { resumeSessionId } : {}) });
     });
-    const live = { dispatch, lease, abort, handle };
+    const live: Live = { dispatch, lease, abort, handle };
     this.#live.set(attempt.attemptId, live);
-    const completion = this.#run(live);
+    const completion = live.completion = this.#run(live);
     return { record, started: true, completion };
   }
 
@@ -140,15 +179,18 @@ export class BridgeRunner {
         if (!approved(this.#opts.approval(task), task, now) || !journal.renew(lease, now)) abort.abort();
       } catch { abort.abort(); }
     }, HEARTBEAT_MS);
-    const timeout = setTimeout(() => abort.abort(), RUN_MS);
+    const timeout = setTimeout(() => abort.abort(), this.#opts.live ? LIVE_RUN_MS : RUN_MS);
     let result: HarnessResult = { status: "failed" };
     try {
       // Attach handlers to both driver promises immediately; a failed start cannot become a positive ACK.
       const handle = await abortable(live.handle, abort.signal);
       const ack = handle.acknowledged.then((value) => {
         const now = this.#now();
+        const observed = acknowledgement(value);
+        const prior = this.#opts.live && attempt.parentAttemptId ? journal.parentLaunch(lease, attempt.parentAttemptId, now) : undefined;
         if (abort.signal.aborted || !approved(this.#opts.approval(task), task, now) ||
-            !journal.acknowledge(lease, acknowledgement(value), now)) throw new Error("Stale fixture ACK");
+            (this.#opts.live && attempt.parentAttemptId && (!prior || observed.harnessSessionId !== prior.sessionId)) ||
+            !journal.acknowledge(lease, observed, now)) throw new Error("Stale fixture ACK");
       });
       const terminal = handle.result;
       [, result] = await abortable(Promise.all([ack, terminal]), abort.signal);
