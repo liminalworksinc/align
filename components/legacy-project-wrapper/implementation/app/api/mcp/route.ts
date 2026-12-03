@@ -1,9 +1,11 @@
 import type { AuthInfo } from "@modelcontextprotocol/server";
 import { createMcpHandler, withMcpAuth } from "mcp-handler";
+import { registerCoordination } from "@/lib/mcp/coordination";
 import { EVIDENCE_INSTRUCTIONS, registerAlign, SERVER_INSTRUCTIONS } from "@/lib/mcp/register";
 import { noteGrantUse } from "@/lib/oauth/grants";
 import { EVIDENCE_SCOPE, originOf, PRM_PATH, readMcpToken, resourceFor, SCOPE } from "@/lib/oauth/server";
 import { deviceFromAccessToken } from "@/lib/v2/devices";
+import { appHasWorkstreamGrant } from "@/lib/v2/grants";
 import { ready } from "@/lib/v2/init";
 
 // Read-only MCP server by default (specs/align/mcp.md): a connected AI app or a paired device reads, as one person, the
@@ -15,8 +17,19 @@ const serverInfo = { name: "align", version: "0.2.0" };
 const EVIDENCE_TOOL = "align_add_change_request_evidence";
 const readOnly = createMcpHandler((s) => registerAlign(s, { evidence: false }), { serverInfo, instructions: SERVER_INSTRUCTIONS });
 const withEvidence = createMcpHandler((s) => registerAlign(s, { evidence: true }), { serverInfo, instructions: EVIDENCE_INSTRUCTIONS });
-/** withMcpAuth has verified the token and put its AuthInfo on the request: the server follows its scopes. */
-const byScope = (req: Request) => ((req as Request & { auth?: AuthInfo }).auth?.scopes.includes(EVIDENCE_SCOPE) ? withEvidence : readOnly)(req);
+const coordinationHandler = (evidence: boolean) => createMcpHandler((s) => {
+  registerAlign(s, { evidence });
+  registerCoordination(s);
+}, { serverInfo, instructions: `${evidence ? EVIDENCE_INSTRUCTIONS : SERVER_INSTRUCTIONS}
+Pilot 1 adds owner-granted coordination for built-in fixtures; it never transfers content.` });
+const withCoordination = coordinationHandler(false);
+const withEvidenceAndCoordination = coordinationHandler(true);
+/** withMcpAuth verified the token. Gate the optional registration on the exact app's live workstream grant. */
+const byScope = (req: Request) => {
+  const info = (req as Request & { auth?: AuthInfo }).auth;
+  const evidence = info?.scopes.includes(EVIDENCE_SCOPE);
+  return (info?.extra?.coordination === true ? (evidence ? withEvidenceAndCoordination : withCoordination) : (evidence ? withEvidence : readOnly))(req);
+};
 
 /**
  * Two kinds of bearer token, in Mode L and hosted alike:
@@ -34,7 +47,8 @@ async function verifyToken(req: Request, bearerToken?: string): Promise<AuthInfo
     // Connected, not read: initialize and tools/list land here too. A goal read is noted by the tools that return goal
     // content (lib/mcp/register.ts readGoals).
     noteGrantUse(app.grant);
-    return { token: bearerToken, clientId: app.client_id, scopes: app.scopes, expiresAt: app.exp, extra: { kind: "app", uid: app.uid, workspaces: [app.ws], grant: app.grant } };
+    const coordination = app.scopes.includes(SCOPE) && appHasWorkstreamGrant({ principal: app.uid, workspaceId: app.ws, oauthGrantId: app.grant, expiresAt: app.exp * 1000 });
+    return { token: bearerToken, clientId: app.client_id, scopes: app.scopes, expiresAt: app.exp, extra: { kind: "app", uid: app.uid, workspaces: [app.ws], grant: app.grant, coordination } };
   }
   const dev = deviceFromAccessToken(bearerToken);
   if (!dev) return undefined;
