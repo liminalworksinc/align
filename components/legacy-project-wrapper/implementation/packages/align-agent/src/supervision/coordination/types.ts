@@ -141,11 +141,31 @@ export interface HarnessResult {
   readonly artifacts?: readonly ArtifactRef[];
 }
 
+/** Owner-local only. Omission is no-checkout; never accept this choice from a dispatch. */
+export type OwnerCheckoutPolicy = "no_checkout" | "generated_fixture_checkout";
+
+/** Local preparation only. Never serialize this object as coordination metadata. */
+export type RedactionResult =
+  | {
+      readonly status: "redacted";
+      /** Exact canonical UTF-8 bytes; treat the buffer as immutable and never reserialize it. */
+      readonly canonicalBytes: Uint8Array;
+      readonly sha256: string;
+      readonly redactionCount: number;
+    }
+  | {
+      readonly status: "refused";
+      readonly reason: "mostly_redacted" | "unsupported_data";
+      readonly redactionCount: number;
+    };
+
 export interface HarnessStartContext {
   readonly task: Task;
   readonly attempt: Attempt;
   readonly worktreePath: string;
   readonly signal: AbortSignal;
+  /** Local-only, reconstructed from the exact verified completed parent in the owned journal. */
+  readonly resumeSessionId?: string;
 }
 export interface HarnessHandle {
   /** Positive turn acceptance/start evidence; just launching a worker must not resolve this. */
