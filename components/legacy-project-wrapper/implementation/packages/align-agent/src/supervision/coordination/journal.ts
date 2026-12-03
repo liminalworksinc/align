@@ -186,8 +186,9 @@ export class BridgeJournal {
   beginControl(lease: Lease, command: ControlCommand, now: number): void {
     this.#atomic(() => {
       const attempt = this.get(lease.attemptId);
-      if (!this.owns(lease, now) || !attempt || attempt.taskId !== command.taskId || attempt.attemptId !== command.attemptId) {
-        throw new Error("STOP does not target the owned active attempt");
+      if (!this.owns(lease, now) || !attempt || attempt.delivery !== "acknowledged" ||
+          attempt.taskId !== command.taskId || attempt.attemptId !== command.attemptId) {
+        throw new Error("STOP does not target an acknowledged, owned active attempt");
       }
       this.#db.prepare("INSERT INTO controls(command_id,attempt_id,identity,history) VALUES(?,?,?,?)").run(command.commandId,
         command.attemptId, JSON.stringify(controlIdentity(command)), JSON.stringify([{ state: "dispatched", recordedAt: now }]));
