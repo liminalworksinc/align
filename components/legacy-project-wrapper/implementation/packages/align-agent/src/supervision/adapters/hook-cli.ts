@@ -1,0 +1,46 @@
+import fs from "node:fs";
+import { loadManifests } from "./manifest.ts";
+import { layout } from "../paths.ts";
+import { acknowledgeSteering, observeHook } from "../workspace-hook.ts";
+import { parseHookInput } from "../hooks/handler.ts";
+import { localPauseReason } from "../pause.ts";
+
+export async function adapterHook(home: string, operatorHome: string, args: string[]): Promise<void> {
+  if (args.length !== 2) throw new Error("Usage: align supervise adapter-hook <adapter-id> <event>");
+  const [id, event] = args;
+  const state = layout(home);
+  const { manifests } = loadManifests(state.adapters, operatorHome);
+  const manifest = manifests.get(id);
+  if (!manifest?.hooks || !Object.hasOwn(manifest.hooks.events, event)) throw new Error("Unknown adapter hook mapping.");
+  const chunks: Buffer[] = [];
+  let length = 0;
+  for await (const chunk of process.stdin) {
+    length += (chunk as Buffer).length;
+    if (length > 4 * 1024 * 1024) throw new Error("Adapter hook input is too large.");
+    chunks.push(chunk as Buffer);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8") || "{}";
+  const body: unknown = JSON.parse(raw);
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Adapter hook input must be a JSON object.");
+  const normalized = parseHookInput(id, event, body as Record<string, unknown>, manifests)!;
+  const preTool = normalized.event === "pre_tool";
+  const recordsCompletion = Object.values(manifest.hooks.events).some((event) => event === "post_tool" || event === "post_tool_failure");
+  let output: Record<string, unknown> = {};
+  let paused = localPauseReason(home, normalized.session_id);
+  let reply;
+  try {
+    reply = await observeHook(state.socket, id, event, raw, paused ? "pause" : null, recordsCompletion, preTool, !paused);
+  } catch {
+    /* An offline supervisor cannot add context to the hook. */
+  }
+  paused ||= localPauseReason(home, normalized.session_id);
+  const offer = paused || reply?.denial ? undefined : reply?.offer;
+  const denial = reply?.denial || ((preTool || normalized.event === "prompt") ? paused : null)
+    || (preTool && offer?.mode === "mid_turn_interrupt" ? offer.text : null);
+  const context = (normalized.event === "pre_invocation" ? paused : null) || offer?.text;
+  if (denial) output = { decision: "deny", deny: true, reason: denial };
+  else if (offer?.mode === "stop_gate") output = { decision: "continue", wake_prompt: offer.text, reason: offer.text };
+  else if (context) output = { context, append_system: [context] };
+  const encoded = JSON.stringify(output);
+  if (fs.writeSync(1, encoded) === Buffer.byteLength(encoded) && offer) await acknowledgeSteering(state.socket, offer.token);
+}

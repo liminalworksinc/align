@@ -1,13 +1,16 @@
 // Hook entry point: `node <ALIGN_HOME>/bin/current/hook.js <claude|codex> <Event>`.
-// Contract: offline, local files only, internal 300 ms deadline, exit 0 silently on any failure, EXCEPT PreToolUse,
+// Contract: offline, internal 300 ms deadline, exit 0 silently on any failure, EXCEPT PreToolUse,
 // which denies when a stop latch or a goal hold exists for the session (or cannot be ruled out) and fails closed. Before the input is
 // read, any latch on the machine denies; after, only this session's.
 import fs from "node:fs";
+import path from "node:path";
 import { alignHomeForHook, layout, localId } from "./shared/layout.ts";
 import type { Harness } from "./shared/types.ts";
 import { kickSync } from "./hooks/autostart.ts";
 import { denyOutput, failureDeny, failureDenyUncounted, latchDenyUncounted, latchedOnFailure, postToolUse, preToolUse, sessionStart, settleTurn, stop, userPromptSubmit, type HookInput, type HookOutput } from "./hooks/handlers.ts";
 import { MIN_NODE, unsupportedNode } from "./node-version.ts";
+import { localPauseReason } from "./supervision/pause.ts";
+import type { HookDenial, SteeringOffer } from "./supervision/workspace-hook.ts";
 
 const DEADLINE_MS = Number(process.env.ALIGN_HOOK_DEADLINE_MS || 300);
 const MAX_INPUT = 8 * 1024 * 1024;
@@ -18,31 +21,123 @@ const event = process.argv[3] || "";
 const postInstalled = process.argv.slice(4).includes("--post-tool-use");
 const harness: Harness | null = harnessArg === "claude" || harnessArg === "claude-code" ? "claude-code" : harnessArg === "codex" ? "codex" : null;
 const home = alignHomeForHook(process.argv[1] || "", process.env);
+const supervisionHome = process.env.ALIGN_SUPERVISION_HOME || path.join(process.env.HOME || "/", ".align-local");
 let settled = false;
 /** The session this PreToolUse call is for, once its input has been read. */
 let sessionId: string | null = null;
 /** Output already decided; a later deadline or failure emits it rather than dropping it. */
 let decided: HookOutput | undefined;
+let supervisionInput: string | undefined;
+let pendingWorkspaceInput: HookInput | undefined;
 
-function emit(out: HookOutput): never {
+function supervisionSocket(): string | undefined {
+  const socketPath = path.join(supervisionHome, "supervise.sock");
+  if (fs.existsSync(socketPath)) return socketPath;
+}
+
+function deniedByWorkspace(out: HookOutput): boolean {
+  const specific = out?.hookSpecificOutput as { permissionDecision?: string } | undefined;
+  return out?.decision === "block" || specific?.permissionDecision === "deny";
+}
+
+function emit(out: HookOutput, observe = true, acknowledge?: () => Promise<void>, denied: HookDenial = deniedByWorkspace(out) ? "workspace" : null): void {
+  if (settled) process.exit(0);
   settled = true;
   if (out) {
     try {
-      fs.writeSync(1, JSON.stringify(out));
+      const data = JSON.stringify(out);
+      if (fs.writeSync(1, data) === Buffer.byteLength(data) && acknowledge) {
+        void acknowledge().then(() => process.exit(0), () => process.exit(0));
+        return;
+      }
     } catch {
       /* stdout closed */
+    }
+  }
+  if (observe && harness && supervisionInput !== undefined) {
+    const socketPath = supervisionSocket();
+    if (socketPath) {
+      const body = supervisionInput;
+      const observerHarness = harness === "codex" ? "codex" : "claude";
+      void import("./supervision/workspace-hook.ts")
+        .then(({ observeHook }) => observeHook(socketPath, observerHarness, event, body, denied, postInstalled))
+        .then(() => process.exit(0), () => process.exit(0));
+      return;
     }
   }
   process.exit(0);
 }
 
-function failure(): never {
-  if (decided !== undefined) emit(decided);
+function pausedOutput(out: HookOutput, reason: string): HookOutput {
+  if (event === "PreToolUse") return localDeny(out, reason);
+  if (event === "UserPromptSubmit") return { ...out, decision: "block", reason };
+  return out;
+}
+
+function localDeny(out: HookOutput, reason: string): HookOutput {
+  const denied = denyOutput(reason);
+  const existing = out?.hookSpecificOutput as Record<string, unknown> | undefined;
+  const decision = denied.hookSpecificOutput as Record<string, unknown>;
+  return { ...out, ...denied, hookSpecificOutput: { ...existing, ...decision } };
+}
+
+function steeringOutput(out: HookOutput, offer: SteeringOffer): HookOutput {
+  if (event === "Stop") return offer.mode === "stop_gate" ? { decision: "block", reason: offer.text } : null;
+  if (event === "PreToolUse" && offer.mode === "mid_turn_interrupt") return localDeny(out, offer.text);
+  const advisory = event === "SessionStart" ? offer.mode === "next_turn"
+    : offer.mode === "mid_turn_advisory" || (event === "UserPromptSubmit" && offer.mode === "next_turn");
+  if (!advisory) return null;
+  const current = out?.hookSpecificOutput as Record<string, unknown> | undefined;
+  const previous = typeof current?.additionalContext === "string" ? current.additionalContext : "";
+  const combined = previous ? previous + "\n\n" + offer.text : offer.text;
+  if (combined.length > (harness === "codex" ? 9000 : 9500)) return null;
+  return { ...out, hookSpecificOutput: { ...current, hookEventName: event, additionalContext: combined } };
+}
+
+async function finishWithSupervision(out: HookOutput, input: HookInput & { stop_hook_active?: boolean }): Promise<void> {
+  if (!harness || supervisionInput === undefined || deniedByWorkspace(out)) return emit(out);
+  const paused = localPauseReason(supervisionHome, sessionId);
+  if (paused) return emit(pausedOutput(out, paused), true, undefined, "pause");
+  const socketPath = supervisionSocket();
+  if (!socketPath) return emit(out);
+  const preTool = event === "PreToolUse";
+  if (preTool) pendingWorkspaceInput = input;
+  try {
+    const requestSteering = !input.agent_id && !input.stop_hook_active
+      && !latchDenyUncounted(home, harness, { ...input, tool_name: undefined }, { record: false });
+    const { observeHook, acknowledgeSteering } = await import("./supervision/workspace-hook.ts");
+    const reply = await observeHook(socketPath, harness === "codex" ? "codex" : "claude", event, supervisionInput, null, postInstalled, preTool, requestSteering);
+    // A workspace stop or hold may arrive while the hook waits.
+    const blocked = preTool && latchDenyUncounted(home, harness, input);
+    if (blocked) return emit(blocked, false);
+    const pausedWhileWaiting = localPauseReason(supervisionHome, sessionId);
+    if (pausedWhileWaiting) return emit(pausedOutput(out, pausedWhileWaiting), false);
+    if (preTool && reply?.denial) return emit(localDeny(out, reply.denial), false);
+    if (requestSteering && reply?.offer && !latchDenyUncounted(home, harness, { ...input, tool_name: undefined }, { record: false })) {
+      const { offer } = reply;
+      const steered = steeringOutput(out, offer);
+      if (steered) return emit(steered, false, () => acknowledgeSteering(socketPath, offer.token));
+    }
+  } catch {
+    /* Local supervisor failure retains the workspace output. */
+  }
+  return emit(out, false);
+}
+
+function failure(): void {
+  if (decided !== undefined && deniedByWorkspace(decided)) return emit(decided, false);
   // Fail open everywhere except the stop latch and goal holds.
-  if (event === "PreToolUse" && !settled) {
+  if (event === "PreToolUse" && !settled && (decided === undefined || pendingWorkspaceInput)) {
     let latched = true;
     try {
-      latched = harness ? latchedOnFailure(home, harness, sessionId) : true;
+      if (harness && pendingWorkspaceInput) {
+        // A stop or hold can arrive after the original decision while supervision is pending.
+        const blocked = latchDenyUncounted(home, harness, pendingWorkspaceInput);
+        if (blocked) return emit(blocked, false);
+        latched = false;
+      } else {
+        latched = harness ? latchedOnFailure(home, harness, sessionId) : true;
+      }
     } catch {
       latched = true;
     }
@@ -53,10 +148,11 @@ function failure(): never {
       } catch {
         /* the stop wording below */
       }
-      emit(out || denyOutput());
+      return emit(out || denyOutput(), false);
     }
   }
-  emit(null);
+  const paused = localPauseReason(supervisionHome, sessionId);
+  emit(paused ? pausedOutput(decided ?? null, paused) : decided ?? null, false);
 }
 
 process.on("uncaughtException", () => failure());
@@ -78,15 +174,21 @@ async function readStdin(): Promise<string> {
 async function main(): Promise<void> {
   if (!harness) return emit(null);
   const raw = await readStdin();
-  let input: HookInput;
+  let input: HookInput & { stop_hook_active?: boolean };
   try {
     input = JSON.parse(raw || "{}");
   } catch {
     return failure();
   }
   if (!input || typeof input !== "object") return failure();
+  sessionId = typeof input.session_id === "string" && input.session_id ? input.session_id : null;
   const old = unsupportedNode(process.env);
-  if (old) return emit(oldNode(old, input));
+  if (old) {
+    const out = oldNode(old, input);
+    const paused = !deniedByWorkspace(out) && localPauseReason(supervisionHome, sessionId);
+    return emit(paused ? pausedOutput(out, paused) : out);
+  }
+  supervisionInput = raw || "{}";
   switch (event) {
     case "SessionStart": {
       const out = (decided = sessionStart(home, harness, input, process.env));
@@ -95,18 +197,18 @@ async function main(): Promise<void> {
       // A folder rule shared it just now: a pass always runs (waiting for one already running), so its share is made
       // within seconds even when another session's pass just started (A2-local-7).
       await kickSync(home, process.argv[1] || "", process.env, startedShare(input) ? "Command" : event).catch(() => undefined);
-      return emit(out);
+      return finishWithSupervision(out, input);
     }
     case "UserPromptSubmit": {
       settleQuietly(input);
       const out = (decided = userPromptSubmit(home, harness, input));
       const command = typeof input.prompt === "string" && /^\s*::align\b/i.test(input.prompt);
       await kickSync(home, process.argv[1] || "", process.env, command ? "Command" : event).catch(() => undefined);
-      return emit(out);
+      return finishWithSupervision(out, input);
     }
     case "Stop":
     case "StopFailure": {
-      decided = null; // the turn is over: add nothing to context and never continue it
+      decided = null;
       settleQuietly(input);
       if (event === "Stop") {
         try {
@@ -116,13 +218,12 @@ async function main(): Promise<void> {
         }
       }
       await kickSync(home, process.argv[1] || "", process.env, event).catch(() => undefined);
-      return emit(null);
+      return event === "Stop" ? finishWithSupervision(null, input) : emit(null);
     }
     case "PreToolUse": {
-      sessionId = typeof input.session_id === "string" && input.session_id ? input.session_id : null;
       const out = (decided = preToolUse(home, harness, input, { post: postInstalled }));
       await kickSync(home, process.argv[1] || "", process.env, event).catch(() => undefined);
-      return emit(out);
+      return finishWithSupervision(out, input);
     }
     case "PostToolUse":
     case "PostToolUseFailure": {
