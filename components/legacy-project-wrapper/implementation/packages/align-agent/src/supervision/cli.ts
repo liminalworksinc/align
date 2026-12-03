@@ -30,6 +30,7 @@ const USAGE = `usage: align supervise <command>
   steer <json>               queue a local steering message for a session or workstream
   wake <message-id>          attempt delivery of one queued message through its harness
   control <json>             pause, resume or cancel a session's queued steering
+  bridge status              show local-only Pilot 1 journal counts (no worker or transport starts)
   retention status           raw-event retention windows, rows per class, and where raw history is complete from
   compact                    checkpoint the write-ahead log and rewrite the database to return free space
   mcp-stdio                  stdio MCP shim for clients without HTTP MCP support
@@ -86,6 +87,12 @@ export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = p
   const explicitHome = hasHome ? rest.splice(-2)[1] : undefined;
   const env = supervisionEnv(explicitHome ? { ...parentEnv, ALIGN_SUPERVISION_HOME: explicitHome } : parentEnv);
   const lay = layout(env.ALIGN_HOME);
+  if (cmd === "bridge") {
+    if (rest.length !== 1 || rest[0] !== "status") throw new Error("Usage: align supervise bridge status");
+    const { bridgeStatus } = await import("./coordination/journal.ts");
+    process.stdout.write(JSON.stringify(bridgeStatus(path.join(lay.home, "coordination"))) + "\n");
+    return 0;
+  }
   const workspaceHome = path.resolve(resolvePaths(parentEnv).alignHome);
   const ingress = { proxy: rest.includes("--proxy"), otlp: rest.includes("--otlp") };
   switch (cmd) {
