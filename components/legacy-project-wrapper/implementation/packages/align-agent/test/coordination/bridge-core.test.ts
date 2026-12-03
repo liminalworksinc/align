@@ -72,6 +72,7 @@ test("durable claim deduplicates across journal handles; positive ACK and revisi
     assert.equal(independent.start(f.dispatch).started, false);
     await running.promise;
     assert.equal(other.get(first.record.attemptId)?.delivery, "delivered", "start alone does not ACK");
+    assert.throws(() => runner.stop(f.command), /acknowledged/);
     assert.equal(spawns, 1);
     assert.throws(() => independent.start({ ...f.dispatch, receipt: { ...f.dispatch.receipt, receiptId: "conflicting" } }), /Conflicting replay/);
     ready.resolve();
@@ -126,6 +127,9 @@ test("protocol-only interruption without owned OS scope remains unconfirmed", as
     } };
     const runner = new BridgeRunner({ journal, approval: () => f.local, now: f.clock, driver });
     const started = runner.start(f.dispatch);
+    const deadline = Date.now() + 4_000;
+    while (journal.get(started.record.attemptId)?.delivery !== "acknowledged" && Date.now() < deadline) await setImmediate();
+    assert.equal(journal.get(started.record.attemptId)?.delivery, "acknowledged");
     const stop = await runner.stop(f.command);
     assert.equal(stop.state, "unconfirmed");
     if (stop.state === "unconfirmed") assert.equal(stop.evidence.reason, "scope_unknown");
@@ -146,7 +150,6 @@ test("expired launch lease survives restart and fences all writes without implic
   assert.equal(journal.renew({ ...lease, token: "wrong-token" }, f.clock()), false);
   f.advance(HEARTBEAT_MS);
   assert.equal(journal.renew(lease, f.clock()), true);
-  journal.beginControl(lease, f.command, f.clock());
   journal.close();
   journal = new BridgeJournal(f.state);
   try {
@@ -158,8 +161,16 @@ test("expired launch lease survives restart and fences all writes without implic
     assert.equal(journal.finish(lease, { taskId: task.taskId, attemptId: attempt.attemptId, status: "failed" }, f.clock()), false);
     assert.equal(journal.claim(task, attempt, receipt, f.clock()).lease, undefined);
     assert.equal(journal.get(attempt.attemptId)?.state, "orphaned_timeout");
-    assert.equal(journal.getControl(f.command)?.state, "unconfirmed");
-    assert.equal(journal.pending(f.clock()).length, 1);
+    assert.equal(journal.getControl(f.command), undefined);
+    const [entry] = journal.pending(f.clock());
+    assert.equal(entry.result.status, "failed");
+    assert.equal(journal.get(entry.result.attemptId)?.delivery, "delivered");
+    assert.equal(journal.get(entry.result.attemptId)?.dispatchSeq, receipt.deliverySeq);
+    // Relay reports the terminal `rejected` receipt using this dispatch seq. Only after the
+    // exact receipt response is accepted should the local key be committed (no Result POST/ACK).
+    assert.equal(journal.retry(entry, f.clock()), true);
+    f.advance(1_000);
+    assert.equal(journal.pending(f.clock())[0].deliveryKey, entry.deliveryKey);
     assert.ok(!fs.existsSync(path.join(f.state, "worktrees")), "recovery never spawns or provisions");
   } finally { journal.close(); }
 });
