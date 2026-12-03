@@ -1,0 +1,260 @@
+// `align brief [--window 2h|24h|7d|30d] [--group-by project|workstream|repo|harness] [--json]`: asks the running align-d for
+// align_brief over MCP and prints it for a human: attention first, then one block per workstream led by its narrative.
+import http from "node:http";
+import { readRecord, alignHomeFor } from "./install/install.ts";
+import { DEFAULT_PORT } from "./version.ts";
+import { endpointName, requestOptions, type Endpoint } from "./endpoint.ts";
+import { ago } from "./engine/status.ts";
+
+function post(port: Endpoint, body: unknown, sid: string | null): Promise<{ sid: string | null; result: unknown }> {
+  return new Promise((resolve, reject) => {
+    const data = Buffer.from(JSON.stringify(body));
+    const r = http.request(
+      { ...requestOptions(port), path: "/mcp", method: "POST", timeout: 15_000, headers: { "content-type": "application/json", "content-length": data.length, ...(sid ? { "mcp-session-id": sid } : {}) } },
+      (res) => {
+        let t = "";
+        res.setEncoding("utf8");
+        res.on("data", (c) => (t += c));
+        res.on("error", reject);
+        res.on("end", () => {
+          const status = res.statusCode ?? 0;
+          if (status < 200 || status >= 300) return reject(new Error(`Supervisor returned HTTP ${status}.`));
+          let reply: { result?: unknown; error?: { message?: unknown } } | null;
+          try {
+            reply = JSON.parse(t);
+          } catch {
+            return reject(new Error("Supervisor returned an invalid JSON response."));
+          }
+          if (reply?.error) {
+            const message = reply.error.message;
+            return reject(new Error(typeof message === "string" && message ? message : "Supervisor rejected the request."));
+          }
+          if (reply?.result === undefined) return reject(new Error("Supervisor returned no result."));
+          const session = res.headers["mcp-session-id"];
+          resolve({ sid: typeof session === "string" ? session : sid, result: reply.result });
+        });
+      },
+    );
+    r.on("timeout", () => r.destroy(new Error("timeout")));
+    r.on("error", reject);
+    r.end(data);
+  });
+}
+
+function closeSession(port: Endpoint, sid: string): Promise<void> {
+  return new Promise((resolve) => {
+    const r = http.request({ ...requestOptions(port), path: "/mcp", method: "DELETE", timeout: 15_000, headers: { "mcp-session-id": sid } }, (res) => res.resume());
+    r.once("close", () => resolve());
+    r.on("error", () => resolve());
+    r.on("timeout", () => r.destroy());
+    r.end();
+  });
+}
+
+/** Call one supervisor tool on the running align-d (as MCP client "align-cli") and return its parsed JSON result. */
+export async function callAlignTool(port: Endpoint, name: string, args: Record<string, unknown>): Promise<any> {
+  const init = await post(port, { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "align-cli", version: "1" } } }, null);
+  const sid = init.sid;
+  if (!sid) throw new Error("Supervisor did not open an MCP session.");
+  const res = await post(port, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: args } }, sid)
+    .finally(() => closeSession(port, sid));
+  const result = res.result as { content?: { text?: unknown }[]; isError?: boolean } | null;
+  const text = result?.content?.[0]?.text;
+  if (typeof text !== "string") throw new Error("Supervisor returned no tool output.");
+  let payload: any;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    payload = { message: text };
+  }
+  if (result?.isError) throw new Error(payload.message ?? payload.error ?? JSON.stringify(payload));
+  return payload;
+}
+
+export const fetchBrief = (port: Endpoint, args: Record<string, unknown>): Promise<any> => callAlignTool(port, "align_brief", args);
+
+export const cliPort = (env: NodeJS.ProcessEnv): number => Number(env.ALIGN_PORT) || readRecord(alignHomeFor(env))?.port || DEFAULT_PORT;
+
+/** Text out of an <untrusted-text> envelope, for display to a human. */
+export const plain = (v: unknown): string => String(v ?? "").replace(/^<untrusted-text source="[^"]*">([\s\S]*)<\/untrusted-text>$/, "$1").replace(/&lt;\/untrusted-text/g, "</untrusted-text");
+
+const money = (n: number) => `$${n.toFixed(2)}`;
+const short = (s: string, n: number) => (s.length > n ? s.slice(0, n - 3) + "..." : s);
+const hhmm = (isoTs: string) => new Date(isoTs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+function attentionLine(a: any): string {
+  const who = a.session_id ?? (a.sessions ? a.sessions.join(" + ") : "");
+  const d = a.detail ?? {};
+  const what =
+    a.type === "waiting_for_input" ? `"${short(plain(d.question), 90)}"${d.options?.length ? ` [${d.options.join(" / ")}]` : ""}` :
+    a.type === "spin_loop" ? plain(d.reason) :
+    a.type === "file_collision" ? `${plain(d.file)} edited by ${d.edits ?? 2}+ edits from ${a.sessions?.length ?? 2} sessions` :
+    a.type === "guardrail_violation" ? `${d.label ?? d.rule_type} (${d.hits} hits, ${d.blocked} blocked)` :
+    a.type === "steering_drift" ? `rules changed on disk: ${(d.changed ?? []).map((c: any) => c.label).join(", ")}` :
+    a.type === "stalled_session" ? `${d.reason === "tool_call_open" ? `tool call open ${d.minutes}m (${d.oldest_tool ?? "tool"})` : `interrupt undelivered ${d.minutes}m`}` :
+    a.type === "promote_to_asset" ? `${d.steers_7d} steers in 7d${d.project_id ? ` to ${d.project_id}` : ""}: ${d.hint}` :
+    a.type === "spend_spike" ? (d.reason === "session_30m_over_threshold" ? `${money(d.peak_30m_usd)} in 30m` : `span ${money(d.cost_usd)} vs median ${money(d.median_usd)}`) :
+    JSON.stringify(d);
+  return `  ${a.severity === "high" ? "HIGH" : a.severity === "medium" ? "med " : "low "}  ${a.type.padEnd(19)} ${short(who, 24).padEnd(24)} ${what}`;
+}
+
+export function renderBrief(b: any): string {
+  const out: string[] = [];
+  const s = b.summary;
+  out.push(`Align brief, ${b.window.label === "custom" ? "custom window" : `last ${b.window.label}`} (${hhmm(b.window.from)} to ${hhmm(b.window.to)})`);
+  if (s) {
+    const sp = s.spend;
+    out.push(
+      `${s.sessions.total} sessions (${s.sessions.live} live), ${s.exec_events} exec events, ${s.exec_spans} work spans. ` +
+        `Spend ${money(sp.estimated_usd)} estimated${sp.metered_usd ? ` + ${money(sp.metered_usd)} metered` : ""}` +
+        `${sp.unpriced_requests ? `, ${sp.unpriced_requests} requests unpriced` : ""}${sp.checkpoint_requests ? `, ${sp.checkpoint_requests} Antigravity checkpoints (no model name, not priced)` : ""}. Waste ${money(s.waste_usd)}${s.waste_unpriced_spans ? " (lower bound)" : ""}.`,
+    );
+  }
+  const d = b.since_last_brief;
+  if (d) {
+    out.push("", `Since your last brief (${hhmm(d.since)})`);
+    for (const c of d.commits ?? []) out.push(`  committed  ${c.workstream_id} ${c.sha.slice(0, 7)} "${short(plain(c.subject), 70)}"`);
+    for (const p of d.now_passing ?? []) out.push(`  passing    ${p.workstream_id}${p.outcome_tail ? ` "${short(plain(p.outcome_tail), 70)}"` : ""}`);
+    for (const p of d.now_failing ?? []) out.push(`  failing    ${p.workstream_id}${p.outcome_tail ? ` "${short(plain(p.outcome_tail), 70)}"` : ""}`);
+    for (const p of d.went_idle ?? []) out.push(`  idle       ${p.workstream_id} (${String(p.session_id).slice(0, 8)})`);
+    for (const m of d.steers_delivered ?? []) out.push(`  delivered  ${m.message_id} via ${m.delivery_channel ?? "?"}`);
+  }
+  if (b.attention) {
+    out.push("", b.attention.length ? "Needs attention" : "Needs attention: nothing");
+    for (const a of b.attention) out.push(attentionLine(a));
+    if (b.attention_more) out.push(`  (+ ${Object.entries(b.attention_more).map(([k, v]) => `${v} more ${k}`).join(", ")})`);
+  }
+  if (b.workstreams) {
+    out.push("", b.workstreams.length ? `${b.group_by === "project" ? "Projects" : `Workstreams (by ${b.group_by})`}` : "Nothing active in this window");
+    for (const w of b.workstreams) {
+      out.push(`  ${w.label ? `${w.label} (${w.id})` : w.id}  [${w.verification_state}]  ${w.projection ?? ""}`.trimEnd());
+      out.push(`    ${w.narrative}`);
+      if (w.session_goal) out.push(`    Goal: "${short(plain(w.session_goal), 160)}"`);
+      if (w.latest_pivot) out.push(`    Now: "${short(plain(w.latest_pivot), 160)}"${w.pivot_at ? ` (${ago(Date.parse(w.pivot_at), Date.parse(b.generated_at))})` : ""}`);
+      if (w.top_edited_files?.length) out.push(`    Files: ${w.top_edited_files.map((f: any) => `${f.path.split("/").slice(-2).join("/")} x${f.edits}`).join(", ")}`);
+    }
+    if (b.workstreams_more) out.push(`  (+ ${b.workstreams_more} more)`);
+    if (b.unclassified_workstreams?.length) out.push(`  Not yet in a project: ${b.unclassified_workstreams.join(", ")} (align supervise project assign <workstream> <project>)`);
+  }
+  if (b.pending_deliveries?.length) out.push("", `Pending steering: ${b.pending_deliveries.length} message(s) not yet delivered`);
+  return out.join("\n");
+}
+
+function health(port: Endpoint): Promise<any> {
+  return new Promise((resolve) => {
+    const r = http.request({ ...requestOptions(port), path: "/health", timeout: 3000 }, (res) => {
+      let t = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => (t += c));
+      res.on("end", () => {
+        try {
+          resolve(JSON.parse(t));
+        } catch {
+          resolve(null);
+        }
+      });
+    });
+    r.on("error", () => resolve(null));
+    r.on("timeout", () => r.destroy());
+    r.end();
+  });
+}
+
+/** A note when transcript backfill has not yet reached the start of the window (the brief would undercount). */
+export function backfillNote(b: any, h: any, now = Date.now()): string | null {
+  const t = h?.tailer;
+  if (!t || t.caught_up) return null;
+  const from = Date.parse(b.window.from);
+  if (t.complete_since != null && t.complete_since <= from) return null;
+  const since = t.complete_since == null ? "nothing yet" : `${new Date(t.complete_since).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })} (${Math.round((now - t.complete_since) / 3_600_000)}h ago)`;
+  return `Note: transcript history is still loading (complete back to ${since}); counts before that are partial. Hook-captured activity is complete.`;
+}
+
+export async function briefCommand(argv: string[], env: NodeJS.ProcessEnv = process.env, endpoint?: Endpoint): Promise<number> {
+  const opt = (name: string) => {
+    const i = argv.indexOf(name);
+    return i >= 0 ? argv[i + 1] : undefined;
+  };
+  const window = opt("--window") ?? "24h";
+  const group_by = opt("--group-by");
+  const port = endpoint ?? cliPort(env);
+  let b: any;
+  try {
+    b = await fetchBrief(port, { window, ...(group_by ? { group_by } : {}) });
+  } catch (err) {
+    process.stderr.write(`align supervise brief: ${(err as Error).message} (is align-d running on ${endpointName(port)}? try \`align supervise doctor\`)\n`);
+    return 1;
+  }
+  const note = backfillNote(b, await health(port));
+  if (argv.includes("--json")) process.stdout.write(JSON.stringify(note ? { ...b, ingest_note: note } : b, null, 2) + "\n");
+  else process.stdout.write(renderBrief(b) + (note ? `\n\n${note}` : "") + "\n");
+  return 0;
+}
+
+const PROJECT_USAGE = `usage: align supervise project list
+       align supervise project assign <workstream_id> <project_id> [--path-prefix <dir>/]
+       align supervise project create <project_id> --label <label> --description <text> [--workstream <id>]... [--path-prefix <dir>/]...
+       align supervise project merge <from_project_id> <into_project_id>
+       align supervise project rename <project_id> [--label <label>] [--description <text>]
+       align supervise project auto on|off      (off by default: projects are named after their repository, no external calls)
+`;
+
+/** `align supervise project ...`: inspect and correct the project enum (a human's choice is recorded with source "human"). */
+export async function projectCommand(argv: string[], env: NodeJS.ProcessEnv = process.env, write: (s: string) => void = (s) => void process.stdout.write(s), endpoint?: Endpoint): Promise<number> {
+  const [action, ...rest] = argv;
+  const many = (name: string) => rest.flatMap((x, i) => (x === name && rest[i + 1] ? [rest[i + 1]] : []));
+  const one = (name: string) => many(name)[0];
+  const pos = rest.filter((x, i) => !x.startsWith("--") && !(i > 0 && rest[i - 1].startsWith("--")));
+  let args: Record<string, unknown>;
+  switch (action) {
+    case "list":
+      args = { action };
+      break;
+    case "assign":
+      if (pos.length !== 2) return (process.stderr.write(PROJECT_USAGE), 2);
+      args = { action, workstream_id: pos[0], project_id: pos[1], ...(one("--path-prefix") ? { path_prefix: one("--path-prefix") } : {}) };
+      break;
+    case "create":
+      if (pos.length !== 1 || !one("--label") || !one("--description")) return (process.stderr.write(PROJECT_USAGE), 2);
+      args = { action, project_id: pos[0], label: one("--label"), description: one("--description"), workstream_ids: many("--workstream"), path_prefixes: many("--path-prefix") };
+      break;
+    case "merge":
+      if (pos.length !== 2) return (process.stderr.write(PROJECT_USAGE), 2);
+      args = { action, from_project_id: pos[0], into_project_id: pos[1] };
+      break;
+    case "rename":
+      if (pos.length !== 1 || (one("--label") === undefined && one("--description") === undefined)) return (process.stderr.write(PROJECT_USAGE), 2);
+      args = { action, project_id: pos[0], ...(one("--label") !== undefined ? { label: one("--label") } : {}), ...(one("--description") !== undefined ? { description: one("--description") } : {}) };
+      break;
+    case "auto":
+      if (pos.length !== 1 || !["on", "off"].includes(pos[0])) return (process.stderr.write(PROJECT_USAGE), 2);
+      args = { action, enabled: pos[0] === "on" };
+      break;
+    default:
+      process.stderr.write(PROJECT_USAGE);
+      return 2;
+  }
+  const port = endpoint ?? cliPort(env);
+  let r: any;
+  try {
+    r = await callAlignTool(port, "align_project", args);
+  } catch (err) {
+    process.stderr.write(`align supervise project: ${(err as Error).message}\n`);
+    return 1;
+  }
+  if (argv.includes("--json") || action !== "list") {
+    write(JSON.stringify(r, null, 2) + "\n");
+    return 0;
+  }
+  const out: string[] = [];
+  for (const p of r.projects ?? []) {
+    out.push(`${p.project_id}  ${p.label}  (${p.workstreams} workstream${p.workstreams === 1 ? "" : "s"})`);
+    out.push(`    ${p.description}`);
+    if (p.path_prefixes.length) out.push(`    paths: ${p.path_prefixes.join(", ")}`);
+  }
+  if (!out.length) out.push("No projects yet.");
+  if (r.unclassified_workstreams?.length) out.push("", `Not yet in a project: ${r.unclassified_workstreams.join(", ")}`);
+  out.push("", r.auto ? "Auto classification: on (new workstreams go to the OpenAI classifier once)" : "Auto classification: off (projects are named after their repository; align supervise project auto on to change)");
+  write(out.join("\n") + "\n");
+  return 0;
+}

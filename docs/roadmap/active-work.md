@@ -1066,3 +1066,111 @@ git diff --check
   - [ ] Resolve ownership and record an upstream issue before changing parent authority if applicable
 - **Evidence:**
   - [ ] A fixture reports the complete aggregate and still rejects a failure in any stage
+
+### [ ] ALIGN-004: Consolidate local supervision into the Align CLI
+
+- **Priority:** P0
+- **Owner:** Align local agent
+- **Direction:** Port the standalone local supervision runtime into the primary Align checkout and support it through the existing CLI.
+- **Conclusion:** Ship one built agent with opt-in local supervision. Preserve the supervision ledger and workspace pairing independently so both modes can run on the same machine.
+- **Depends on:** none
+- **Completion prerequisites:** none
+- **Implementation:**
+  - [x] Port the tracked runtime and tests from align-local v0.3.2.
+  - [x] Connect the observation commands, installer lifecycle, and local MCP registration to the existing agent build.
+  - [x] Document upgrades and how workspace sharing and supervision coexist.
+  - [x] Add opt-in local guardrails to the four built-in harness adapters.
+  - [x] Deliver acknowledged local steering through the shared Claude Code and Codex hooks.
+  - [x] Deliver acknowledged local steering through the Antigravity and OpenCode adapters.
+  - [x] Integrate persistent local pause, resume and cancellation.
+  - [x] Bring the supervisor's wake transports into the primary CLI.
+  - [x] Register custom adapters, including authenticated loopback MCP for HTTP-only callers.
+  - [x] Integrate opt-in provider passthrough and OTLP trace ingestion.
+  - [x] Make the legacy service fixture portable and retain Antigravity MCP registration and opt-in quiet-session probing in the consolidated CLI (PR #124 follow-up).
+- **Evidence:**
+  - [x] Verify the follow-up on macOS: typecheck and build passed, as did 68 focused checks and all 206 imported supervision tests (overlapping suites).
+  - [ ] Rerun the Linux app gate; the draft PR's previous Linux run failed.
+  - [x] Pass the imported local supervision suite and the primary agent suite.
+  - [x] Verify one built CLI can use an existing supervision ledger, preserve workspace pairing, and remove only supervision registrations.
+  - [x] Rehearse retirement, installation, ingress and exact registration rollback against the pinned standalone build.
+  - [x] Verify the app test gate and prepare the change for review.
+
+The port uses the recorded v0.3.2 source revision. The built CLI runs the
+observation daemon on a user-owned socket and serves local stdio MCP. Scratch
+tests verified workspace denial, ledger preservation, ownership-checked cutover
+and exact registration rollback. The new installer preserves hosted MCP and
+other hook entries. It registers passive Antigravity and OpenCode adapters,
+which recorded completed tool calls over the socket in scratch tests. The
+diagnostics reported healthy registrations and detected a missing plugin.
+The v2, OAuth, live-agent and agent package suites passed. The diagnostics
+change was checked with the focused installer, hook timing and imported
+supervision suites.
+
+The foreground daemon and the user service definition accept an explicit
+guardrail option. The shared Claude and Codex hooks apply a local denial only
+after the workspace permits the tool. Antigravity and OpenCode return the local
+denial in their native hook format. Scratch checks covered workspace stop
+precedence, passive mode, rule management, a disconnected or slow daemon, and
+the private MCP surface. The shared hook rechecks workspace stops and holds if
+its deadline expires while waiting for local supervision. A stopped session
+keeps the workspace's existing read-only tool permissions.
+
+The shared hooks can receive queued steering with a separate opt-in. An offer
+expires without consuming its message if the hook skips it. The ledger records
+delivery after the hook acknowledges writing its output.
+Scratch fixtures verified native Antigravity output, OpenCode context append,
+tool interruption and stop-gate handling. An OpenCode client rejection kept the
+offer queued. A local client receipt completed delivery, and the continuation's
+next idle event kept a second gate queued.
+
+Local control reuses the per-session ledger and a private file that the hooks
+read even when the supervisor is offline. Scratch checks exercised both
+workspace and local stops, legacy pause adoption, adapter pause behavior, and
+cancellation of queued steering.
+
+Terminal wake requires a separate supervisor opt-in and an exact queued
+message ID. Hook delivery and wake share message reservations. Before sending,
+wake checks the persisted pause and workspace authorization state. The
+workspace and custom harness directories are carried into opted-in user service
+definitions.
+
+Managed adapter registration expands the legacy manifests inside each
+adapter's config. Stdio goes through the Unix socket. The optional HTTP
+bridge serves the same restricted MCP surface over loopback. The custom
+hook command uses the manifest mappings and the supervisor's delivery
+receipts. Retirement and uninstall preserve unrelated config entries.
+
+Provider passthrough and OTLP share a separately authenticated loopback
+listener. Both are opt-in and use the same local ledger. The proxy filters
+forwarded metadata and delivers streaming responses. OTLP accepts bounded JSON
+or gzip and records duplicate tool and spend identifiers once.
+
+A scratch cutover used the pinned standalone package to create the old
+registrations and ledger. Retirement removed only its empty Claude plugin
+directories. The primary workspace hooks installed successfully, the new
+supervisor read the old ledger and accepted a trace, and uninstall removed
+empty configs created by the new installer. Rollback restored the old
+registration bytes and preserved the workspace key.
+
+The full application gate passed 2,831 checks on Node 24, including the v2,
+OAuth, live-agent and agent package suites. The packed CLI installed offline
+in a clean scratch home and exposed both workspace and supervision commands.
+
+### [ ] ALIGN-005: Rehearse Pilot 1 coordination without activating it
+
+- **Owner:** Local bridge and workspace control plane.
+- **Authority:** [Gate 0 audit](../GATE0_AUDIT.md), frozen at `daafbd78b5d09362fddf0d0186c0cee4a7cf5210` over baseline `d081ede4650d16d199a2c054564a01a0d989a483`. The local `pilot1/integration` branch merges the pinned control-plane, bridge, and three driver lanes. This is not a supervision cutover or a release.
+- **Local acceptance, 2026-12-03 (macOS, Node 26.3.0):** From the implementation worktree, `node scripts/test-pilot1-integration.mjs` passed seven groups and `node scripts/test-coordination.mjs` passed five. The rehearsal uses two synthetic people and workspaces, exact Test-IDP OAuth/PKCE app grants, distinct paired devices and workstreams, and distinct in-memory ACP and Codex protocol fixtures. Claude's SDK-shaped driver is covered separately. REST and MCP calls use actual loopback HTTP and isolated SQLite; only the test script pumps the outbox.
+  - Forward and reverse handoff separated `queued`, `dispatched`, `delivered`, and positive `acknowledged` receipts. On the forward path, the server committed a metadata-only result; the test discarded the HTTP response at the pump boundary, reopened SQLite, retried the same outbox key after backoff, and checked the accepted tombstone on a second reopen. Duplicate offers/reopen produced one initial synthetic launch. A pre-ACK refusal produced no launch or ACK, reconciled its durable failed outbox entry via a matching `rejected` receipt with the original dispatch sequence, and survived the same discarded-response replay.
+  - Review kept the same task ID and created attempt 2 with the exact parent attempt ID. It used fresh scratch and a new fixture session; this is not live same-session continuation. Wrong OAuth grant/workspace, wrong device/workstream, stale attempt, expired and revoked grants, and default-off access failed closed. Content fields and the export endpoint were independently refused.
+  - STOP followed `requested → dispatched → interrupt_sent → process_reaped → confirmed` only for the fixed owned child with observed OS exit. The injected Codex fixture reached `unconfirmed` after protocol interrupt, with no reaping or stopped result. No arbitrary process, descendant, or live adapter stop was established.
+- **Compatibility:** Agent typecheck/build, 252 focused supervision and coordination checks, server Next type generation and TypeScript check, focused lint, and whitespace checks passed. The three existing size/quiet checks passed. The supervision `tools/list` MCP `result` still contains 9 tools and is 4,399 UTF-8 bytes (cap 4,400); the full JSON-RPC envelope is 4,433 bytes. Routine hooks injected 0 context bytes: 10 Claude/Codex calls returned empty stdout; 6 Antigravity/OpenCode calls returned the 2-byte no-op `{}`. These match the exact baseline.
+- **Open gates:** Hosted disable is enforced in code; the hosted runtime and production-shaped hosted suite were not exercised here. Linux and the LitAI gate were not run. Real stock cross-harness execution, live resume / tool-free STOP with OS scope verification, second-host and cross-account operation, historical trace attribution, and cutover/release all remain open. There is no production sender, live provider execution, or above-metadata egress. Any future above-metadata capability is a separate gate under the [transfer-authorization spec](../../specs/align/transfer-authorization.md): release enablement, real author consent, owner ceiling, exact locally redacted payload digest, and single-use authorization with its required transaction/redemption boundary.
+
+#### Phase 2: Standalone relay, hosted-shaped checks, and transfer design
+
+- **Local merge:** `pilot1/v2-integration` from contract `64a653d96d84928e5aa37e57351ea44f53ed53c0`. The integrated code tip before this evidence note is `06cf25685a837e67b8d31f3d5719df1025737a4b`; it includes the hosted allowlist, opt-in metadata relay, bounded driver seams, and local transfer prototype. Nothing was pushed or deployed.
+- **macOS / Node 26.3.0:** Server Next type generation, TypeScript, focused lint, and a fresh production build passed. `node scripts/test-pilot1-integration.mjs` passed 7/7 groups, `node scripts/test-coordination.mjs` 5/5, and `node scripts/test-coordination-hosted.mjs` 5/5. The last suite used a local production build, real local browser session, OAuth/PKCE, pairing, and SQLite, but a simulated hosted edge and email service. It checked startup flag and allowlist denial, Mode H Test-IDP refusal, and a restart narrowing authorization to one exact workspace. The standalone relay used a synthetic loopback peer; the existing end-to-end rehearsal still uses its test-only pump.
+- **Agent checks and local boundaries:** `npm run typecheck` and `npm test` passed, including the package build: 1,064 passes, zero failures, and three TODOs (856 concurrent, two serial, 206 supervision). The separate `node --test --test-timeout=15000 --test-concurrency=4 test/coordination/*.test.ts` run passed 99/99, including synthetic stdio, relay replay and STOP evidence, and the redaction and in-memory transfer model. Defaults remain nine supervisor tools, 4,399 bytes for the MCP result (4,433 for the full envelope), and zero injected context bytes across 16 normal hooks (10 empty outputs and six `{}`). Hosted export is absent. SQLite schema remains 36, the LIM-2529 spec is unchanged, and no runtime sender or route is wired to the proposed content capabilities. The stock smoke preflight refused without opt-in (exit 2) and with opt-in but no owner-approved isolated profile manifest (exit 1); both refusals preceded provider startup.
+- **Live stock smoke (2026-12-03):** With owner-provisioned isolated profiles (stock Claude Code 2.1.336 on a claude.ai login, stock Codex CLI 0.171.0 on a ChatGPT login, each in its own private `HOME`), `ALIGN_PILOT1_LIVE_SMOKE=1 node scripts/test-pilot1-live-smoke.mjs` passed all five steps: fixed-child STOP confirmed by owned exit; the Codex model chose Claude and the Claude model chose Codex, each through a fixed localhost grant with a durable metadata-only result; a script-triggered review resumed the same Claude protocol session as attempt 2 in the same scratch directory; and a live Codex STOP sent the interrupt and ended `unconfirmed` with no stopped result. Before this run, Codex answered `retain_local` to the original docs-typo routing prompt in 4 of 4 probes, so the prompt now states the workstream's second-reviewer policy; `retain_local` still fails the smoke. On macOS the Claude profile needs its own keychain under its `HOME`, or the login cannot be saved. After the prompt change, typecheck and the 305 supervision and coordination checks passed again.
+- **Open gates:** No live process-tree STOP scope was established for a stock provider; Codex STOP stays `unconfirmed` by design. Do not fall back to personal profiles for the smoke. Actual hosting, Ubuntu 24/Node 24, and LitAI remain unverified. The [content proposal](../PILOT1_CONTENT_TRANSFER_PROPOSAL.md) remains default off and requires founder ratification and Sean's server review before production implementation. The local fixtures and in-memory model are not evidence of real browser transfer consent, durable transfer transactions, or permission to export. Keep cutover and activation separate.

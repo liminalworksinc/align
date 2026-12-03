@@ -1,0 +1,260 @@
+// Map any harness's tool call (Claude Code, Codex, Antigravity, OpenCode, manifest adapters, OTLP spans, proxy
+// tool_use blocks) onto Align's exec event kinds. Names and argument keys differ per harness; this is the one place
+// that knows them.
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { EventKind } from "./ingest.ts";
+import { gitSubcommands, segments, shellWriteTargets, tokens } from "./commands.ts";
+
+export interface ToolItem {
+  kind: EventKind;
+  target: string | null;
+  /** "shell": a file the command writes (redirection, tee, sed -i), confirmed by content, not by the tool's status. */
+  via?: "shell";
+}
+
+export interface NormalizedTool {
+  /** One item per file for multi-file edits (apply_patch) and per nested call in a Codex code-mode script. */
+  items: ToolItem[];
+  escalation: { question: string; options: unknown[] } | null;
+}
+
+const one = (kind: EventKind, target: string | null, escalation: NormalizedTool["escalation"] = null): NormalizedTool => ({ items: [{ kind, target }], escalation });
+
+// Claude Code AskUserQuestion, Antigravity ask_question, Codex request_user_input(_async).
+const ESCALATION_TOOLS = /^(askuserquestion|ask_user_question|ask_question|askquestion|ask_user|question|request_user_input|request_user_input_async)$/i;
+
+function first(obj: Record<string, unknown>, keys: string[]): unknown {
+  for (const k of keys) if (obj[k] != null && obj[k] !== "") return obj[k];
+  return undefined;
+}
+
+const PATH_KEYS = ["file_path", "filePath", "path", "Path", "TargetFile", "targetFile", "target_file", "AbsolutePath", "absolutePath", "notebook_path", "file", "filename", "uri"];
+const CMD_KEYS = ["command", "cmd", "CommandLine", "commandLine", "command_line", "script"];
+const QUERY_KEYS = ["pattern", "query", "Query", "regex", "glob", "SearchPath", "url", "q"];
+
+export function commandText(input: Record<string, unknown>): string | null {
+  const v = first(input, CMD_KEYS);
+  if (Array.isArray(v)) {
+    // Codex style ["bash", "-lc", "npm test"]: the script after -c/-lc is the real command.
+    const arr = v.map(String);
+    const i = arr.findIndex((a) => /^-[a-z]*c$/.test(a));
+    return i >= 0 && arr[i + 1] ? arr[i + 1] : arr.join(" ");
+  }
+  return typeof v === "string" ? v : null;
+}
+
+/** Files named in an apply_patch envelope (*** Update File / Add File / Delete File / Move to). */
+export function patchFiles(patch: string): string[] {
+  const out: string[] = [];
+  for (const m of patch.matchAll(/^\*\*\* (?:Update|Add|Delete) File: (.+)$|^\*\*\* Move to: (.+)$/gm)) {
+    const f = (m[1] ?? m[2]).trim();
+    if (f && !out.includes(f)) out.push(f);
+  }
+  return out;
+}
+
+function resolvePath(p: string | null, cwd: string | null | undefined): string | null {
+  if (!p) return null;
+  const s = p.replace(/^file:\/\//, "");
+  return cwd && !path.isAbsolute(s) ? path.resolve(cwd, s) : s;
+}
+
+function isGitCommand(cmd: string): boolean {
+  const segs = segments(cmd).map((s) => tokens(s));
+  const main = segs.find((t) => t.length && !["cd", "export", "source", "."].includes(t[0]));
+  return !!main && gitSubcommands(main.join(" ")).length > 0;
+}
+
+/** A shell command plus a file_edit item for every file it writes. */
+function shellItems(cmd: string | null, cwd?: string | null): ToolItem[] {
+  const items: ToolItem[] = [{ kind: cmd && isGitCommand(cmd) ? "git" : "shell", target: cmd }];
+  for (const f of shellWriteTargets(cmd, cwd)) {
+    const p = f.startsWith("~/") ? path.join(process.env.HOME ?? "", f.slice(2)) : resolvePath(f, cwd);
+    if (p && !items.some((it) => it.target === p)) items.push({ kind: "file_edit", target: p, via: "shell" });
+  }
+  return items;
+}
+
+/** Read a JS string literal (or array of them) that starts at text[i]. Template literals are kept raw. */
+function readLiteral(text: string, i: number): string | null {
+  const c = text[i];
+  if (c === '"' || c === "'" || c === "`") {
+    let j = i + 1;
+    while (j < text.length && text[j] !== c) j += text[j] === "\\" ? 2 : 1;
+    if (j >= text.length) return null;
+    const body = text.slice(i + 1, j);
+    if (c === '"') {
+      try {
+        return JSON.parse(text.slice(i, j + 1));
+      } catch {
+        return body;
+      }
+    }
+    // Single-quoted and template literals: interpret the common escapes in one pass (${...} stays as written).
+    return body.replace(/\\(n|t|r|`|'|"|\\|\$)/g, (_m, e: string) => ({ n: "\n", t: "\t", r: "\r" } as Record<string, string>)[e] ?? e);
+  }
+  if (c === "[") {
+    const parts: string[] = [];
+    let j = i + 1;
+    for (;;) {
+      while (j < text.length && /[\s,]/.test(text[j])) j++;
+      if (text[j] === "]" || j >= text.length) break;
+      const v = readLiteral(text, j);
+      if (v == null) return null;
+      parts.push(v);
+      // skip past this literal
+      const q = text[j];
+      j++;
+      while (j < text.length && text[j] !== q) j += text[j] === "\\" ? 2 : 1;
+      j++;
+    }
+    const k = parts.findIndex((a) => /^-[a-z]*c$/.test(a));
+    return k >= 0 && parts[k + 1] ? parts[k + 1] : parts.join(" ");
+  }
+  return null;
+}
+
+function literalFor(argText: string, keys: string[]): string | null {
+  const end = argText.indexOf("})");
+  const scope = end >= 0 ? argText.slice(0, end + 1) : argText.slice(0, 4000);
+  const m = new RegExp(`\\b(?:${keys.join("|")})\\s*:\\s*`).exec(scope);
+  return m ? readLiteral(scope, m.index + m[0].length) : null;
+}
+
+/**
+ * Codex "code mode": the model calls one `exec` tool whose input is a JavaScript script calling tools.exec_command,
+ * tools.apply_patch and others. Each nested call becomes its own item, in script order.
+ */
+export function codeModeItems(script: string, cwd?: string | null): ToolItem[] {
+  const items: ToolItem[] = [];
+  let patchesUnparsed = false;
+  for (const m of script.matchAll(/tools\.(\w+)\(/g)) {
+    const name = m[1];
+    const rest = script.slice((m.index ?? 0) + m[0].length, (m.index ?? 0) + m[0].length + 20_000);
+    if (name === "exec_command" || name === "shell" || name === "local_shell") {
+      items.push(...shellItems(literalFor(rest, ["cmd", "command"]), literalFor(rest, ["workdir", "cwd"]) ?? cwd));
+    } else if (name === "view_image" || /read/.test(name)) {
+      items.push({ kind: "file_read", target: resolvePath(literalFor(rest, ["path", "file_path"]), cwd) });
+    } else if (/^web|search|find/.test(name)) {
+      items.push({ kind: "search", target: name });
+    } else if (name === "apply_patch") {
+      const lead = rest.length - rest.trimStart().length;
+      const patch = readLiteral(rest, lead) ?? literalFor(rest, ["input", "patch"]);
+      if (patch == null) {
+        patchesUnparsed = true;
+        continue;
+      }
+      for (const f of patchFiles(patch)) items.push({ kind: "file_edit", target: resolvePath(f, cwd) });
+    }
+  }
+  // A patch passed through a variable: fall back to the file headers anywhere in the script.
+  if (patchesUnparsed) for (const f of patchFiles(script)) items.push({ kind: "file_edit", target: resolvePath(f, cwd) });
+  return items;
+}
+
+export function isCodeModeScript(toolName: string | null | undefined, input: unknown): input is string {
+  return toolName === "exec" && typeof input === "string" && input.includes("tools.");
+}
+
+/**
+ * Per-item outcome of a code-mode script from its output text: exit codes ("exit_code": N) map onto the shell items in
+ * order when the counts match; otherwise only the last shell item gets the last code. "Script failed" fails the rest.
+ */
+export function codeModeOutcomes(items: ToolItem[], output: string): { status: "ok" | "error" | "unconfirmed"; exit_code: number | null }[] {
+  const failed = /^Script failed/m.test(output.slice(0, 200));
+  const codes = [...output.matchAll(/\\?"exit_code\\?"\s*:\s*(-?\d+)/g)].map((m) => Number(m[1]));
+  const shellIdx = items.map((it, i) => (it.kind === "shell" || it.kind === "git" ? i : -1)).filter((i) => i >= 0);
+  return items.map((it, i) => {
+    if (it.kind === "shell" || it.kind === "git") {
+      const k = shellIdx.indexOf(i);
+      const code = codes.length === shellIdx.length ? codes[k] : k === shellIdx.length - 1 && codes.length ? codes[codes.length - 1] : null;
+      if (code != null) return { status: code === 0 ? "ok" : "error", exit_code: code };
+      return { status: failed ? "error" : "unconfirmed", exit_code: null };
+    }
+    if (it.via === "shell") return { status: "unconfirmed", exit_code: null };
+    return { status: failed ? "error" : "ok", exit_code: null };
+  });
+}
+
+export function normalizeTool(toolName: string | null | undefined, rawInput: unknown, cwd?: string | null, opts: { expandCodeMode?: boolean } = {}): NormalizedTool {
+  const name = String(toolName ?? "");
+  if (isCodeModeScript(name, rawInput)) {
+    if (!opts.expandCodeMode) return one("control", "code_mode_script");
+    const items = codeModeItems(rawInput, cwd);
+    return { items: items.length ? items : [{ kind: "control", target: "code_mode_script" }], escalation: null };
+  }
+  const input = (rawInput && typeof rawInput === "object" && !Array.isArray(rawInput) ? rawInput : { value: rawInput }) as Record<string, unknown>;
+  const lower = name.toLowerCase();
+
+  if (ESCALATION_TOOLS.test(name)) {
+    const qs = input.questions;
+    let question = "";
+    let options: unknown[] = [];
+    if (Array.isArray(qs) && qs.length) {
+      // Claude Code AskUserQuestion: { questions: [{ question, header, options: [{label, description}] }] }
+      question = qs.map((q: any) => String(q?.question ?? "")).filter(Boolean).join("\n");
+      options = qs.flatMap((q: any) => (Array.isArray(q?.options) ? q.options.map((o: any) => (typeof o === "string" ? o : o?.label ?? JSON.stringify(o))) : []));
+    } else {
+      question = String(first(input, ["question", "Question", "prompt", "text", "message"]) ?? "");
+      const o = first(input, ["options", "Options", "choices"]);
+      if (Array.isArray(o)) options = o.map((x: any) => (typeof x === "string" ? x : x?.label ?? JSON.stringify(x)));
+    }
+    return one("control", name, { question: question || "(question text not captured)", options });
+  }
+
+  // Antigravity routes MCP calls through one tool naming the server and tool in its arguments.
+  if (lower === "call_mcp_tool" && (typeof input.ServerName === "string" || typeof input.server === "string")) {
+    return one("mcp", `${input.ServerName ?? input.server}/${input.ToolName ?? input.tool ?? "?"}`);
+  }
+  if (/^mcp__|^mcp_|^mcp\./.test(lower)) {
+    const parts = name.replace(/^mcp(__|_|\.)/i, "").split(/__|\./);
+    return one("mcp", parts.length > 1 ? `${parts[0]}/${parts.slice(1).join("/")}` : parts[0]);
+  }
+
+  if (/apply_?patch/.test(lower)) {
+    const patch = String(first(input, ["input", "patch", "command", "value"]) ?? "");
+    const files = patchFiles(Array.isArray(input.command) ? (input.command as unknown[]).join("\n") : patch);
+    return { items: (files.length ? files : [null]).map((f) => ({ kind: "file_edit" as const, target: resolvePath(f, cwd) })), escalation: null };
+  }
+
+  if (/(^|_)(bash|shell|sh|exec|exec_command|local_shell|run_command|run_terminal_cmd|terminal|command|execute_command)$|^bash$|^shell/.test(lower)) {
+    const cmd = commandText(input);
+    return { items: shellItems(cmd, cwd), escalation: null };
+  }
+
+  if (/(^|_)(task|agent|subagent|spawn_agent|dispatch_agent|delegate)$/.test(lower)) {
+    const d = first(input, ["subagent_type", "description", "agent", "name"]);
+    return one("subagent_spawn", d == null ? null : String(d));
+  }
+
+  const p = first(input, PATH_KEYS);
+  const filePath = typeof p === "string" ? resolvePath(p, cwd) : null;
+
+  if (/(edit|write|replace|create_file|str_replace|insert|notebookedit|multiedit|patch|delete_file|rename)/.test(lower)) {
+    return one("file_edit", filePath);
+  }
+  if (/(^read$|read_file|view_file|^view$|open_file|^cat$|read_many|view_code)/.test(lower) || (lower === "read" && filePath)) {
+    return one("file_read", filePath);
+  }
+  if (/(grep|glob|search|find|list_dir|^ls$|list|codebase_search|webfetch|web_fetch|websearch)/.test(lower)) {
+    const q = first(input, QUERY_KEYS);
+    return one("search", q == null ? filePath : String(q));
+  }
+  return one("control", name || null);
+}
+
+const MAX_HASH_BYTES = 8 * 1024 * 1024;
+
+/** SHA-256 of a file's bytes, "absent" when it does not exist, null when it cannot be read or is too large. */
+export function hashFile(p: string | null): string | null {
+  if (!p) return null;
+  try {
+    const st = fs.statSync(p);
+    if (!st.isFile() || st.size > MAX_HASH_BYTES) return null;
+    return crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : null;
+  }
+}
