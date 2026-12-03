@@ -7,7 +7,7 @@ import type {
 import { all, get, run, tx } from "./db";
 import { conflict, forbidden, notFound, V2Error } from "./errors";
 import {
-  coordId, coordinationId, grantForAdapter, grantForApp, requireCoordination, requireWorkstreamAdapter, strictInput,
+  coordId, coordinationId, grantForAdapter, grantForApp, requireCoordination, requireLoopbackCoordination, requireWorkstreamAdapter, strictInput,
   workstreamGrantIdSchema, workstreamIdSchema, type AdapterActor, type AppActor, type GrantBinding,
 } from "./grants";
 
@@ -313,6 +313,6 @@ export async function reportResult(actor: AdapterActor, raw: unknown): Promise<A
 }
 
 export function denyCoordinationTransfer(): never {
-  requireCoordination();
+  requireLoopbackCoordination();
   throw forbidden("transfer_disabled", "Pilot 1 does not authorize above-metadata transfers");
 }
