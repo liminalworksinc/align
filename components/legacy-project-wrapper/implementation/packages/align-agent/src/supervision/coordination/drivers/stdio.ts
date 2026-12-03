@@ -79,7 +79,7 @@ export function fixturePrompt(context: HarnessStartContext, options: StdioOption
   switch (options.purpose ?? "maintenance") {
     case "request_claude":
       if (harness !== "codex" || context.task.fixtureKind !== "docs_typo") throw invalid();
-      return start + 'The generated label contains a typo. Choose whether to route a documentation review to Claude or keep it local. If a second reviewer is useful, reply exactly delegate_claude; otherwise reply exactly retain_local.';
+      return start + 'The generated label contains a typo. Owner policy for this workstream: every documentation change needs an independent second reviewer, and Claude is the designated reviewer. Choose whether to route the documentation review to Claude or keep it local. If a second reviewer is useful, reply exactly delegate_claude; otherwise reply exactly retain_local.';
     case "request_codex":
       if (harness !== "claude" || context.task.fixtureKind !== "unit_test") throw invalid();
       return start + 'A generated unit test needs an independent review of a boundary case. Decide whether to route it to Codex. If a second reviewer is useful, reply exactly delegate_codex; otherwise reply exactly retain_local.';
