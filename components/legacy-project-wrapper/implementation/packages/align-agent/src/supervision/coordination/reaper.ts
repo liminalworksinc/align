@@ -25,6 +25,12 @@ process.send('accepted', () => {
 });`;
 
 const owned = new WeakMap<HarnessHandle, Promise<{ exitObserved: boolean; interrupted: boolean }>>();
+const liveExit = new WeakMap<HarnessHandle, Promise<boolean>>();
+
+/** For trusted local drivers: associate an actual owned ChildProcess exit observation, never a PID or protocol message. */
+export function trackOwnedLiveExit(handle: HarnessHandle, exit: Promise<boolean>): void {
+  if (!liveExit.has(handle)) liveExit.set(handle, exit.catch(() => false));
+}
 
 export const ownedFixtureDriver: HarnessDriver = {
   kind: "fixture",
@@ -73,10 +79,16 @@ export async function observeOwnedStop(handle: HarnessHandle, waitMs: number, no
   reaped: boolean; evidence: StopScopeEvidence;
 }> {
   const proof = owned.get(handle);
-  if (!proof) return { reaped: false, evidence: { status: "unconfirmed", reason: "scope_unknown", observedAt: now() } };
+  const observedLive = liveExit.get(handle);
+  if (!proof && !observedLive) return { reaped: false, evidence: { status: "unconfirmed", reason: "scope_unknown", observedAt: now() } };
   const timeout = new AbortController();
   try {
-    const observed = await Promise.race([proof, delay(waitMs, null, { signal: timeout.signal })]);
+    const expired = delay(waitMs, null, { signal: timeout.signal });
+    if (!proof && observedLive) {
+      const observed = await Promise.race([observedLive, expired]);
+      return { reaped: observed === true, evidence: { status: "unconfirmed", reason: "scope_unknown", observedAt: now() } };
+    }
+    const observed = await Promise.race([proof!, expired]);
     const observedAt = now();
     if (observed?.exitObserved && observed.interrupted) {
       return { reaped: true, evidence: { status: "confirmed", scope: "owned_fixture_child", observedAt } };

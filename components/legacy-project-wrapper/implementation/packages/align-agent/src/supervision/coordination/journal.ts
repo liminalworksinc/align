@@ -6,6 +6,7 @@ import { acceptResult, pendingResults, putResult, retryResult } from "./outbox.t
 import type { PendingResult } from "./outbox.ts";
 import type { Attempt, AttemptResult, ControlCommand, ControlProgress, DeliveryReceipt, HarnessAcknowledgement, ModelProvenance, Task } from "./types.ts";
 import { privateDirectory } from "./worktree.ts";
+import type { ScratchIdentity } from "./worktree.ts";
 
 export const HEARTBEAT_MS = 15_000;
 export const LEASE_MS = 45_000;
@@ -26,7 +27,29 @@ CREATE TABLE IF NOT EXISTS controls (
 CREATE TABLE IF NOT EXISTS result_outbox (
   attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id), result TEXT NOT NULL,
   retry_at INTEGER NOT NULL, failures INTEGER NOT NULL DEFAULT 0, accepted_at INTEGER
+) STRICT;
+CREATE TABLE IF NOT EXISTS live_launches (
+  attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id), binding TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS relay_attempts (
+  attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id), scope TEXT NOT NULL,
+  receipt_seq INTEGER, receipt_stage TEXT, control_steps INTEGER NOT NULL DEFAULT 0
 ) STRICT;`;
+
+export interface LiveLaunch {
+  readonly harness: string;
+  readonly accountId: string;
+  readonly repoId: string;
+  readonly baseSha: string;
+  readonly scratch: ScratchIdentity;
+  readonly resumeSessionId?: string;
+}
+export interface RelayAttempt {
+  readonly local: LocalAttempt;
+  readonly receiptSeq?: number;
+  readonly receiptStage?: "delivered" | "acknowledged" | "rejected";
+  readonly controlSteps: number;
+}
 
 export interface Lease { readonly attemptId: string; readonly token: string }
 export interface LocalAttempt {
@@ -107,12 +130,14 @@ export class BridgeJournal {
     const row = this.#db.prepare("SELECT * FROM attempts WHERE attempt_id=?").get(attemptId) as Row | undefined;
     return row ? project(row) : undefined;
   }
-  claim(task: Task, attempt: Attempt, dispatch: DeliveryReceipt, now: number): { record: LocalAttempt; lease?: Lease } {
+  claim(task: Task, attempt: Attempt, dispatch: DeliveryReceipt, now: number, relayScope?: string): { record: LocalAttempt; lease?: Lease } {
     const key = fingerprint(task, attempt, dispatch);
     return this.#atomic(() => {
       const prior = this.#db.prepare("SELECT * FROM attempts WHERE attempt_id=?").get(attempt.attemptId) as Row | undefined;
       if (prior) {
         if (prior.fingerprint !== key) throw new Error("Conflicting replay of existing attempt");
+        if (relayScope && !this.#db.prepare("SELECT 1 FROM relay_attempts WHERE attempt_id=? AND scope=?")
+          .get(attempt.attemptId, relayScope)) throw new Error("Attempt is not bound to this relay policy");
         return { record: project(prior) };
       }
       const latest = this.#db.prepare(`SELECT * FROM attempts WHERE task_id=? ORDER BY attempt_number DESC LIMIT 1`)
@@ -125,8 +150,71 @@ export class BridgeJournal {
       this.#db.prepare(`INSERT INTO attempts(attempt_id,task_id,attempt_number,idem,dispatch_seq,fingerprint,lease_token,lease_until,delivery,state)
         VALUES(?,?,?,?,?,?,?,?,'delivered','active')`).run(attempt.attemptId, task.taskId, attempt.attemptNumber,
         attempt.idempotencyKey, dispatch.deliverySeq, key, token, now + LEASE_MS);
+      if (relayScope) this.#db.prepare("INSERT INTO relay_attempts(attempt_id,scope) VALUES(?,?)").run(attempt.attemptId, relayScope);
       return { record: this.get(attempt.attemptId)!, lease: { attemptId: attempt.attemptId, token } };
     });
+  }
+  parentLaunch(lease: Lease, parentId: string, now: number): { launch: LiveLaunch; sessionId: string } | undefined {
+    if (!this.owns(lease, now)) return;
+    const row = this.#db.prepare(`SELECT p.acknowledgment,l.binding FROM attempts a JOIN attempts p
+      ON a.task_id=p.task_id AND a.attempt_number=p.attempt_number+1
+      JOIN live_launches l ON p.attempt_id=l.attempt_id
+      WHERE a.attempt_id=? AND p.attempt_id=? AND json_extract(a.fingerprint,'$[4]')=p.attempt_id
+        AND p.state='completed' AND p.delivery='acknowledged'`).get(lease.attemptId, parentId);
+    if (!row) return;
+    const sessionId = (JSON.parse(String(row.acknowledgment)) as HarnessAcknowledgement).harnessSessionId;
+    return sessionId ? { launch: JSON.parse(String(row.binding)) as LiveLaunch, sessionId } : undefined;
+  }
+  recordLaunch(lease: Lease, launch: LiveLaunch, now: number): boolean {
+    return !!this.#db.prepare(`INSERT INTO live_launches(attempt_id,binding) SELECT attempt_id,? FROM attempts
+      WHERE attempt_id=? AND lease_token=? AND lease_until>? AND state='active' AND delivery='delivered'`)
+      .run(JSON.stringify(launch), lease.attemptId, lease.token, now).changes;
+  }
+  relayAttempt(attemptId: string, scope: string): RelayAttempt | undefined {
+    const row = this.#db.prepare(`SELECT receipt_seq,receipt_stage,control_steps FROM relay_attempts WHERE attempt_id=? AND scope=?`)
+      .get(attemptId, scope);
+    if (!row) return;
+    return { local: this.get(attemptId)!, receiptSeq: row.receipt_seq === null ? undefined : Number(row.receipt_seq),
+      receiptStage: (row.receipt_stage ?? undefined) as RelayAttempt["receiptStage"], controlSteps: Number(row.control_steps) };
+  }
+  relayPending(scope: string, now: number): RelayAttempt[] {
+    const rows = this.#db.prepare(`SELECT r.attempt_id FROM relay_attempts r JOIN attempts a USING(attempt_id)
+      LEFT JOIN result_outbox o USING(attempt_id)
+      WHERE r.scope=? AND (a.state='active' OR (o.accepted_at IS NULL AND o.retry_at<=?))
+      ORDER BY a.dispatch_seq LIMIT 100`).all(scope, now);
+    return rows.map((row) => this.relayAttempt(String(row.attempt_id), scope)!);
+  }
+  relayReceipt(scope: string, attemptId: string, stage: NonNullable<RelayAttempt["receiptStage"]>, seq: number): boolean {
+    return !!this.#db.prepare(`UPDATE relay_attempts SET receipt_stage=?,receipt_seq=? WHERE scope=? AND attempt_id=?
+      AND ? > COALESCE(receipt_seq,(SELECT dispatch_seq FROM attempts WHERE attempt_id=?))
+      AND ((?='delivered' AND receipt_stage IS NULL) OR
+        (?='acknowledged' AND receipt_stage='delivered' AND EXISTS(SELECT 1 FROM attempts WHERE attempt_id=? AND delivery='acknowledged')) OR
+        (?='rejected' AND (receipt_stage IS NULL OR receipt_stage='delivered') AND EXISTS(SELECT 1 FROM attempts WHERE attempt_id=? AND delivery='delivered' AND state IN ('failed','orphaned_timeout'))))`)
+      .run(stage, seq, scope, attemptId, seq, attemptId, stage, stage, attemptId, stage, attemptId).changes;
+  }
+  relayControl(attemptId: string): ControlCommand[] {
+    const row = this.#db.prepare("SELECT identity,history FROM controls WHERE attempt_id=?").get(attemptId);
+    return row ? (JSON.parse(String(row.history)) as ControlProgress[])
+      .map((progress) => ({ ...JSON.parse(String(row.identity)), ...progress })) : [];
+  }
+  relayMarkOrphanStop(scope: string, command: ControlCommand, now: number): void {
+    this.#db.prepare(`INSERT OR IGNORE INTO controls(command_id,attempt_id,identity,history)
+      SELECT ?,a.attempt_id,?,? FROM attempts a JOIN relay_attempts r USING(attempt_id)
+      WHERE a.attempt_id=? AND a.task_id=? AND r.scope=? AND r.receipt_stage='acknowledged' AND a.state='orphaned_timeout'`)
+      .run(command.commandId, JSON.stringify(controlIdentity(command)), JSON.stringify([
+        { state: "dispatched", recordedAt: now },
+        { state: "unconfirmed", recordedAt: now, evidence: { status: "unconfirmed", reason: "identity_lost", observedAt: now } },
+      ]), command.attemptId, command.taskId, scope);
+  }
+  relayControlSent(scope: string, attemptId: string, expected: number): boolean {
+    return !!this.#db.prepare(`UPDATE relay_attempts SET control_steps=control_steps+1 WHERE scope=? AND attempt_id=?
+      AND control_steps=? AND receipt_stage='acknowledged'`).run(scope, attemptId, expected).changes;
+  }
+  relayResult(scope: string, attemptId: string, now: number): PendingResult | undefined {
+    const row = this.#db.prepare(`SELECT o.result,o.failures,o.retry_at FROM result_outbox o JOIN relay_attempts r USING(attempt_id)
+      WHERE r.scope=? AND o.attempt_id=? AND o.accepted_at IS NULL AND o.retry_at<=?`).get(scope, attemptId, now);
+    return row ? { deliveryKey: `result:${attemptId}`, result: JSON.parse(String(row.result)) as AttemptResult,
+      failures: Number(row.failures), retryAt: Number(row.retry_at) } : undefined;
   }
   owns(lease: Lease, now: number): boolean {
     return !!this.#db.prepare(`SELECT 1 FROM attempts WHERE attempt_id=? AND lease_token=? AND state='active' AND lease_until>?`)
