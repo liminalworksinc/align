@@ -6,6 +6,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { createCoordinationFixture } from "./fixtures/coordination.mjs";
+import { runRetention } from "../lib/v2/retention-core.mts";
 
 const scope = "coordination:relay";
 const baseline = ["align_list_goals", "align_get_goal", "align_list_change_requests", "align_get_decision_record",
@@ -43,7 +44,7 @@ test("v3 relay rehearsal", { timeout: 120_000 }, async (t) => {
   };
   const decide = (r, user, decision) => write(`/consent/${r.id}`, { decision, digest: content(r.kind).digest }, user);
   const redeem = (r, device, override = {}, grant = r.grant_id) => write(`/grants/${grant}/redeem`, { request_id: r.id, ...content(r.kind), ...override }, device);
-  const transition = (r, device, action) => write("/sessions", { id: r.id, action }, device);
+  const transition = (r, device, action, target = {}) => write("/sessions", { id: r.id, action, ...target }, device);
   const dbRead = (query, ...args) => {
     const db = new DatabaseSync(path.join(fixture.data, "v2", "align.sqlite"), { readOnly: true });
     try { return db.prepare(query).all(...args); } finally { db.close(); }
@@ -180,10 +181,49 @@ test("v3 relay rehearsal", { timeout: 120_000 }, async (t) => {
     expect(await decide(old, alice, "allow_author"), 200);
     const accepted = expect(await decide(old, bob, "accept"), 200);
     assert.equal(accepted.status, "accepted_awaiting_payload"); assert.equal(accepted.grant_id, undefined);
+    assert.equal(accepted.consent_source, "explicit_accept");
     const grant = (await on(author, old.id)).grant_id;
     expect(await decide(old, bob, "deny"), 200);
     assert.ok(grantRow(old).voided_at);
     expect(await redeem(old, A, {}, grant), 409);
+  });
+
+  await t.test("either participant can withdraw before delivery, without any recalled delivery", async () => {
+    const pending = await propose(targetB.id);
+    assert.equal(pending.consent_source, null);
+    assert.equal(expect(await decide(pending, alice, "withdraw"), 200).status, "cancelled");
+    state(pending, "cancelled"); assert.equal(grantRow(pending), undefined);
+
+    const queued = await propose(targetB.id);
+    assert.equal(expect(await decide(queued, bob, "accept"), 200).consent_source, "explicit_accept");
+    const held = expect(await decide(queued, alice, "allow_author"), 200);
+    expect(await redeem(held, A), 200);
+    const inbox = expect(await get(`${url}/consent?workspace_id=${ws}`, bob), 200);
+    const metadata = inbox.requests.find(r => r.id === queued.id);
+    assert.equal(metadata?.status, "queued");
+    assert.equal(metadata.consent_source, "explicit_accept");
+    assert.equal(metadata.recipient_accepted, true);
+    assert.equal(metadata.digest, content(queued.kind).digest);
+    for (const field of ["payload", "payload_json", "fixture", "grant_id"]) assert.ok(!(field in metadata));
+    const cancelled = expect(await decide(queued, bob, "withdraw"), 200);
+    assert.equal(cancelled.status, "cancelled"); assert.equal(cancelled.grant_id, undefined);
+    state(queued, "cancelled"); assert.ok(grantRow(queued).consumed_at); assert.ok(grantRow(queued).voided_at);
+    expect(await transition(queued, B, "claim"), 409);
+
+    const delivered = await propose(targetB.id);
+    expect(await decide(delivered, bob, "accept"), 200);
+    expect(await redeem(expect(await decide(delivered, alice, "allow_author"), 200), A), 200);
+    const binding = { target_session_id: targetB.id, target_epoch: targetB.epoch };
+    const otherSession = expect(await write("/sessions", { action: "register", harness: "agy", opted_in: false }, B), 200);
+    expect(await transition(delivered, B, "claim", { target_session_id: targetB.id }), 400);
+    expect(await transition(delivered, B, "claim", { ...binding, target_session_id: otherSession.id }), 404);
+    state(delivered, "queued", payloads.message);
+    assert.equal(expect(await transition(delivered, B, "claim", binding), 200).fixture, "hello");
+    expect(await decide(delivered, bob, "withdraw"), 409);
+    assert.equal(grantRow(delivered).voided_at, null);
+    const ack = expect(await transition(delivered, B, "acknowledge", binding), 200);
+    assert.equal(ack.status, "acknowledged"); assert.equal(ack.fixture, undefined);
+    assert.equal(expect(await transition(delivered, B, "handback", binding), 200).status, "completed");
   });
 
   await t.test("standing rules cover receipt only; revoke or epoch change blocks delivery", async () => {
@@ -194,6 +234,10 @@ test("v3 relay rehearsal", { timeout: 120_000 }, async (t) => {
     state(first, "pending_consent"); assert.equal(grantRow(first), undefined);
     let held = expect(await decide(first, alice, "allow_author"), 200);
     assert.equal(grantRow(first).rule_id, rule.id); state(first, "accepted_awaiting_payload");
+    assert.equal(held.consent_source, "standing_rule");
+    assert.equal(expect(await decide(first, bob, "accept"), 409).error, "relay_rule_bound");
+    assert.equal((await on(author, first.id)).grant_id, held.grant_id);
+    assert.equal((await on(author, first.id)).consent_source, "standing_rule");
     expect(await revoke(rule.id), 200);
     state(first, "cancelled"); assert.ok(grantRow(first).voided_at);
     expect(await redeem(held, A), 409);
@@ -204,9 +248,26 @@ test("v3 relay rehearsal", { timeout: 120_000 }, async (t) => {
     held = expect(await decide(first, alice, "allow_author"), 200);
     expect(await redeem(held, A), 200);
     state(first, "queued", payloads.message);
+    const explicit = await propose(targetB.id);
+    expect(await decide(explicit, bob, "accept"), 200);
+    const explicitGrant = expect(await decide(explicit, alice, "allow_author"), 200);
+    assert.equal(explicitGrant.consent_source, "explicit_accept"); assert.equal(grantRow(explicit).rule_id, null);
     expect(await revoke(rule.id), 200);
     state(first, "cancelled"); assert.ok(grantRow(first).voided_at);
     expect(await transition(first, B, "claim"), 409);
+    expect(await redeem(explicitGrant, A), 200);
+    await finish(explicit, B, "hello");
+    rule = await add(); first = await propose(targetB.id);
+    held = expect(await decide(first, alice, "allow_author"), 200);
+    expect(await redeem(held, A), 200);
+    assert.equal(expect(await transition(first, B, "claim"), 200).consent_source, "standing_rule");
+    expect(await revoke(rule.id), 200);
+    assert.equal(grantRow(first).voided_at, null);
+    for (const action of ["acknowledge", "handback"]) {
+      const ack = expect(await transition(first, B, action), 200);
+      assert.equal(ack.fixture, undefined); assert.equal(ack.consent_source, "standing_rule");
+    }
+    assert.equal((await tool(author, "handback", { id: first.id })).status, "completed");
     const stale = await propose(targetB.id);
     expect(await decide(stale, bob, "accept"), 200);
     const staleGrant = expect(await decide(stale, alice, "allow_author"), 200);
@@ -218,6 +279,9 @@ test("v3 relay rehearsal", { timeout: 120_000 }, async (t) => {
     expect(await redeem(staleGrant, A), 404);
     expect(await transition(stale, B, "claim"), 404);
     state(stale, "accepted_awaiting_payload"); assert.equal(grantRow(stale).consumed_at, null);
+    assert.equal(expect(await decide(stale, bob, "withdraw"), 200).status, "cancelled");
+    assert.ok(grantRow(stale).voided_at);
+    targetB = fresh;
   });
 
   await t.test("browser writes require cookie, same origin and recorded identity", async () => {
@@ -239,5 +303,57 @@ test("v3 relay rehearsal", { timeout: 120_000 }, async (t) => {
     }
     expect(await request("DELETE", `${url}/standing-rules`, { workspace_id: ws, id: rule.id }, alice), 404);
     state(r, "pending_consent"); assert.equal(grantRow(r), undefined);
+  });
+
+  await t.test("proposal cap is shared across apps; existing retry and withdrawal remain available", async () => {
+    const { digest, bytes } = content("message");
+    const options = () => ({ target_id: targetB.id, digest, bytes, idempotency_key: key() });
+    const first = options();
+    const r = await tool(author, "send", first);
+    const failures = [];
+    for (let i=0; i<32; i++) {
+      const { result } = await call(otherApp, "send", options());
+      if (result.isError) failures.push(result.structuredContent?.error);
+    }
+    assert.ok(failures.length > 0);
+    assert.ok(failures.every(e => e === "relay_conflict"));
+    assert.deepEqual(await tool(author, "send", first), r);
+    const outstanding = () => dbRead(`SELECT count(*) AS n FROM v3_relay_requests WHERE ws_id=? AND sender_id=?
+      AND status IN ('pending_consent','accepted_awaiting_payload','queued')`, ws, alice.id)[0].n;
+    assert.equal(outstanding(), 32);
+    assert.equal(expect(await decide(r, alice, "withdraw"), 200).status, "cancelled");
+    assert.equal((await tool(otherApp, "send", options())).status, "pending_consent");
+    assert.equal(outstanding(), 32);
+  });
+
+  await t.test("retention expires fixture rows and grants, with read-only preview and no FK damage", async () => {
+    await stop();
+    const db = new DatabaseSync(path.join(fixture.data, "v2", "align.sqlite"));
+    try {
+      db.exec("PRAGMA foreign_keys=ON");
+      const sql = {
+        all: (s, ...params) => db.prepare(s).all(...params),
+        get: (s, ...params) => db.prepare(s).get(...params),
+        run: (s, ...params) => Number(db.prepare(s).run(...params).changes),
+      };
+      const tx = (fn) => {
+        db.exec("BEGIN IMMEDIATE");
+        try { const result = fn(); db.exec("COMMIT"); return result; }
+        catch (err) { db.exec("ROLLBACK"); throw err; }
+      };
+      const count = table => sql.get(`SELECT count(*) AS n FROM ${table}`).n;
+      const before = count("v3_relay_requests");
+      assert.ok(before > 32); assert.ok(count("v3_transfer_grants") > 0);
+      const now = new Date(Date.now() + 25*60*60_000);
+      const preview = await runRetention(sql,tx,now,{ dryRun:true,secret:"synthetic-retention-test" });
+      assert.equal(preview.relay_requests_deleted,before);
+      assert.equal(count("v3_relay_requests"),before);
+      assert.ok(count("v3_transfer_grants") > 0);
+      const swept = await runRetention(sql,tx,now,{ secret:"synthetic-retention-test" });
+      assert.equal(swept.relay_requests_deleted,before);
+      for (const table of ["v3_relay_requests","v3_transfer_grants","v3_standing_rules","v3_relay_sessions"]) assert.equal(count(table),0);
+      assert.deepEqual(sql.all("PRAGMA foreign_key_check"),[]);
+      assert.equal((await runRetention(sql,tx,now,{ secret:"synthetic-retention-test" })).relay_requests_deleted,0);
+    } finally { db.close(); }
   });
 });

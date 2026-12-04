@@ -1926,6 +1926,8 @@ const MIGRATIONS: string[] = [
   );
   `,
   // 37: additive v3 relay rehearsal schema. The runtime is independently gated.
+  // Keep this applied SQL immutable. The app checks cross-row participant, session, grant and lineage coherence;
+  // persistent relational backstops and expiry indexes require a separately reviewed, forward-only migration.
   `
   CREATE TABLE v3_relay_sessions (
     id TEXT PRIMARY KEY, ws_id TEXT NOT NULL REFERENCES v2_workspaces(id) ON DELETE CASCADE,
