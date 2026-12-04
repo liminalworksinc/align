@@ -26,10 +26,18 @@ export type BudgetEligibility = "under_metered_threshold" | "budget_unavailable"
 const integer = (v: unknown, min: number, max = Number.MAX_SAFE_INTEGER): v is number =>
   typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max;
 
+export function isGateWorkstreamId(value: unknown): value is string {
+  return typeof value === "string" && value.length <= LOCAL_V3_LIMITS.idBytes && /^ws_[A-Za-z0-9][A-Za-z0-9_-]*$/.test(value);
+}
+
+function validBudgetScope(value: unknown): value is BudgetScope {
+  const scope = object(value);
+  return !!scope && isGateWorkstreamId(scope.workstream_id) && integer(scope.budget_epoch, 1, LOCAL_V3_LIMITS.maxEpoch);
+}
+
 /** Threshold evidence only. The managed caller owns current binding, launch authority and reservation. */
 export function evaluateManagedBudget(scope: BudgetScope, snapshot: BudgetSnapshot | null, now: number, maxAge: number): BudgetEligibility {
-  if (!snapshot || !/^ws_[A-Za-z0-9][A-Za-z0-9_-]{0,92}$/.test(scope.workstream_id) || !integer(scope.budget_epoch, 1, LOCAL_V3_LIMITS.maxEpoch)
-      || snapshot.workstream_id !== scope.workstream_id || snapshot.budget_epoch !== scope.budget_epoch
+  if (!snapshot || !validBudgetScope(scope) || snapshot.workstream_id !== scope.workstream_id || snapshot.budget_epoch !== scope.budget_epoch
       || !integer(now, 0) || !integer(maxAge, 1) || !integer(snapshot.as_of, 0, now)
       || now - snapshot.as_of > maxAge || !integer(snapshot.hard_budget_micros, 1, LOCAL_V3_LIMITS.maxMicros)) return "budget_unavailable";
   const s = snapshot.spend;
@@ -137,6 +145,9 @@ export function runAlignGateHook(input: Uint8Array, deps: GateDependencies): str
     if (budget) {
       const mode = applicable(budget.mode);
       if (hasName(budget.managedLaunchTools, tool)) {
+        // The caller's scope and clock are policy, not evidence. A malformed
+        // policy degrades; valid policy with unavailable evidence can deny.
+        if (!validBudgetScope(budget.scope) || !integer(budget.now, 0) || !integer(budget.maxAge, 1)) throw new Error("invalid budget policy");
         const eligibility = evaluateManagedBudget(budget.scope, budget.snapshot, budget.now, budget.maxAge);
         if (eligibility !== "under_metered_threshold" && (out = deny("budget", mode, eligibility))) return out;
       }

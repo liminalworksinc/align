@@ -10,13 +10,13 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"syscall"
 	"unicode/utf16"
 	"unicode/utf8"
 )
 
 const limit = 128 * 1024
 const maxSafe = 9007199254740991
+const maxEpoch = 2147483647
 
 type obj = map[string]any
 
@@ -81,17 +81,13 @@ func containsName(v any, name string) (bool, bool) {
 	}
 	return found, true
 }
-func budget(g obj) string {
+func budget(g obj, scope obj, now, age float64) string {
 	const unavailable = "budget_unavailable"
-	scope, snap := object(g["scope"]), object(g["snapshot"])
-	now, t := integer(g["now"], 0, maxSafe)
-	age, a := integer(g["maxAge"], 1, maxSafe)
+	snap := object(g["snapshot"])
 	asOf, d := integer(snap["as_of"], 0, now)
 	hard, h := integer(snap["hard_budget_micros"], 1, 1e12)
-	epoch, e := integer(scope["budget_epoch"], 1, 2147483647)
-	se, k := integer(snap["budget_epoch"], 1, 2147483647)
-	ws := text(scope["workstream_id"])
-	if !t || !a || !d || !h || !e || !k || epoch != se || !workstream.MatchString(ws) || ws != text(snap["workstream_id"]) || now-asOf > age {
+	se, k := integer(snap["budget_epoch"], 1, maxEpoch)
+	if !d || !h || !k || scope["budget_epoch"] != se || scope["workstream_id"] != text(snap["workstream_id"]) || now-asOf > age {
 		return unavailable
 	}
 	s := object(snap["spend"])
@@ -106,7 +102,7 @@ func budget(g obj) string {
 	return ""
 }
 
-func decide(policy obj, tool, call string, args obj) string {
+func decide(policy obj, tool, call string, args obj, expectedWorkstream string, now float64) string {
 	var cmd *classification
 	shell := func() classification {
 		if cmd == nil {
@@ -141,7 +137,15 @@ func decide(policy obj, tool, call string, args obj) string {
 			if matches && key == "routing" {
 				result = "native_delegation"
 			} else if matches {
-				result = budget(g)
+				scope := object(g["scope"])
+				_, epochOK := integer(scope["budget_epoch"], 1, maxEpoch)
+				_, clockOK := integer(g["now"], 0, maxSafe)
+				age, ageOK := integer(g["maxAge"], 1, maxSafe)
+				if !epochOK || !clockOK || !ageOK || scope["workstream_id"] != expectedWorkstream {
+					diag("internal_error")
+					return ""
+				}
+				result = budget(g, scope, now, age)
 			}
 		case "planning":
 			art := object(g["constrainedArtifactWrite"])
@@ -227,52 +231,21 @@ func main() {
 		diag("invalid_input")
 		return
 	}
-	path := os.Getenv("ALIGN_GATE_POLICY_FILE")
-	if path == "" {
+	if os.Getenv("ALIGN_GATE_FIXTURE_DIR") == "" {
 		return
 	}
-	root, err := os.Lstat(path)
-	if err != nil || !root.Mode().IsRegular() || root.Mode().Perm()&0o077 != 0 || root.Size() > limit {
-		diag("internal_error")
-		return
-	}
-	f, err := openPrivate(path, root)
-	if err != nil {
-		diag("internal_error")
-		return
-	}
-	defer f.Close()
-	policy := decode(f)
+	policy, expectedWorkstream, now := readFixturePolicy(session, call, tool)
 	if policy == nil {
 		diag("internal_error")
 		return
 	}
-	if reason := decide(policy, tool, call, args); reason != "" {
+	if reason := decide(policy, tool, call, args, expectedWorkstream, now); reason != "" {
 		out, _ := json.Marshal(struct {
 			Decision string `json:"decision"`
 			Reason   string `json:"reason"`
 		}{"deny", reason})
 		_, _ = os.Stdout.Write(out)
 	}
-}
-
-// A private regular file is necessary, but not sufficient for authority: the
-// trusted adapter must select the current scoped snapshot for this invocation.
-func openPrivate(path string, before os.FileInfo) (*os.File, error) {
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
-	}
-	f := os.NewFile(uintptr(fd), path)
-	info, err := f.Stat()
-	if err == nil {
-		stat, ok := info.Sys().(*syscall.Stat_t)
-		if ok && int(stat.Uid) == os.Geteuid() && os.SameFile(before, info) && info.Mode().IsRegular() && info.Mode().Perm()&0o077 == 0 && info.Size() <= limit {
-			return f, nil
-		}
-	}
-	f.Close()
-	return nil, fmt.Errorf("invalid policy file")
 }
 
 type stage struct {

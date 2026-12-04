@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { evaluateManagedBudget, GATE_HOOK_BYTES, runAlignGateHook, type BudgetSnapshot, type GatePolicy, type GateRecord } from "../../src/supervision/hooks/align-hook.ts";
+import { evaluateManagedBudget, GATE_HOOK_BYTES, isGateWorkstreamId, runAlignGateHook, type BudgetSnapshot, type GatePolicy, type GateRecord } from "../../src/supervision/hooks/align-hook.ts";
 import { classifyGateShell, GATE_SHELL_BYTES, GATE_SHELL_STAGES } from "../../src/supervision/hooks/gate-shell.ts";
 import { inspectStagedGatePlugin } from "../../src/supervision/install/gate-doctor.ts";
 
@@ -133,6 +134,11 @@ test("metered budget refuses unknown, partial, stale, mismatched and malformed e
   assert.equal(invocation(input("view_file"), { budget }).output, "");
 });
 
+test("workstream scope is ASCII, noncoercing, and limited to the local 96-byte ID", () => {
+  assert.equal(isGateWorkstreamId("ws_" + "a".repeat(93)), true);
+  for (const id of ["ws_" + "a".repeat(94), "ws_é", "ws_", ["ws_plan"], null]) assert.equal(isGateWorkstreamId(id), false);
+});
+
 test("must-not compares exact literal argv and never discloses arguments or rule contents", () => {
   const mustNot = { mode: "enforce" as const, rules: [{ tool: "run_command", argvPrefix: ["cat", "fixture-notes.md"] }] };
   const { output, events } = invocation(input("run_command", { CommandLine: "pwd && cat 'fixture-notes.md'" }), { mustNot });
@@ -175,10 +181,14 @@ test("bad input and internal errors degrade with no context and static health co
 
 test("staged plugin is disabled, partial or changed bundles fail doctor, and no output is injected", t => {
   const pkg = fileURLToPath(new URL("../../", import.meta.url));
-  const label = `test-${process.pid}`;
-  const root = path.join(pkg, "dist", "fixture-plugins", label, "align-gate-preview");
-  t.after(() => fs.rmSync(path.dirname(root), { recursive: true, force: true }));
-  const cmd = (verb: string) => spawnSync(process.execPath, ["scripts/stage-gate-plugin.mjs", verb, label], { cwd: pkg, encoding: "utf8" });
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), "align-preview-test-")));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  for (const name of ["dist", "plugins/align-gate-preview", "scripts/stage-gate-plugin.mjs", "package.json"]) {
+    fs.cpSync(path.join(pkg, name), path.join(scratch, name), { recursive: true });
+  }
+  const label = "test";
+  const root = path.join(scratch, "dist", "fixture-plugins", label, "align-gate-preview");
+  const cmd = (verb: string) => spawnSync(process.execPath, ["scripts/stage-gate-plugin.mjs", verb, label], { cwd: scratch, encoding: "utf8" });
   const stage = cmd("stage");
   assert.equal(stage.status, 0, stage.stderr);
   assert.equal(cmd("stage").status, 1, "existing bundle must not be replaced");
