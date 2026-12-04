@@ -1,8 +1,22 @@
 # v3 real transfer: Sean's pre-build review draft
 
-**Status: design direction approved; local pre-build draft.** On December 4, 2026, Sean said he reviewed and ratified the proposed direction and asked for the harness-native design to be written. This records sign-off on the two proposals below as design direction, not a reviewed server-half contract pinned to a revision, renewed founder ratification, or authority to build or activate real transfers. [LIM-2529](../../specs/align/transfer-authorization.md) remains unchanged. Build, merge, deploy, release and capability activation are separate decisions. The [fixture review packet](v3-release-review-packet.md) does not close these gates.
+**Status: design direction approved; local pre-build draft.** On December 4, 2026, Sean said he reviewed and ratified the proposed direction and asked for the harness-native design to be written. This records sign-off on the two proposals below as design direction, not a reviewed server-half contract pinned to a revision, renewed founder ratification, or authority to build or activate real transfers. The ratified [LIM-2529 rules](../../specs/align/transfer-authorization.md) remain unchanged; the new appendix is a proposal only. Build, merge, deploy, release and capability activation are separate decisions. The [fixture review packet](v3-release-review-packet.md) does not close these gates.
 
 Start with the [harness-native design](../design/v3-harness-native-ux.md), [conversation walkthroughs](../design/v3-magic-ux-flows.md), and [UX-to-contract map](../design/v3-ux-to-contract-map.md). They are not enforcement evidence or a request to start a build.
+
+### Wave 0: local contract and fixture handoff
+
+This refines existing [v3 hardened rehearsal work](active-work.md#align-v3-hardened-rehearsal-integrated-fixed-fixture-evidence), not a new release goal. Base design: `04f6cc55`. Pin the [non-authoritative amendment draft](../../specs/align/transfer-authorization.md#proposed-harness-native-amendment-non-authoritative) and the [type-only fixture contract](../../components/legacy-project-wrapper/implementation/packages/align-agent/src/supervision/types/harness-v3-contract.ts) in source control. A future server-half sign-off must name the exact revision reviewed and disposition; the source pin is not itself sign-off.
+
+| Rehearsal lane | Fixture boundary (inputs → outcomes) |
+| --- | --- |
+| Trusted decision | `ConfirmChallenge` → inert rendering of the same displayed statement; that statement plus `ConfirmAttestation` and independently supplied current context/freshness state → refused or a one-use fixture decision. No real presence check, privileged approval, or production proof. |
+| Policy and bounded review | Independently authenticated `PolicyRevision`, observed binding, and fixture decision → prepared/active/terminal `ReviewLease`; fixed redaction input → refusal or frozen canonical fixture bytes; evidence → content-free `ReceiptRecord`. An egress decision is separate; `ProviderGrant` is only a fixture shape for an independently authorized, exact request, not lease output. |
+| Relay and Pause | Current person/workspace, ordered controls and exact request state → `PauseState` and content-free receipt. Resume never clears holds. Only a fresh applicable human decision for that held request plus current independent receipt authority (or fresh one-time approval in place of an ineligible rule, if policy permits), sender authority and binding can clear one live hold; no enqueue or claim follows from reconfirmation itself. Disposable database only. |
+
+The shared types are not a wire format or an authority boundary. Consumers validate at runtime and must keep fixture trust and inputs disconnected from default and production paths. Do not add a host hook, require a new daily UI, start a provider or existing harness, or migrate hosted storage to exercise the contract.
+
+**Wave 0 checks:** macOS, Node 26.3.0, TypeScript 7.0.2: the agent package's `tsc` check passed with `--noEmit` using existing local dependencies. The base transfer spec prefix matched byte for byte; relative links, Markdown anchors and whitespace passed. `litai` was not on `PATH`; no formal validation/verification receipt or external peer survey was produced. No runtime, provider, OS presence, containment, database, rendered/UI or hosted verification was run for this pin.
 
 ## Proposed amendments
 
@@ -31,6 +45,17 @@ On the origin, a person selects the exact source and revision, redaction runs lo
 ### Pause and resume (proposed, not implemented)
 
 Review the [state transitions and proof requirements](../design/v3-ux-to-contract-map.md#pause-and-resume-proposed-transitions). Pause blocks new requests locally at once; a shared pause for this person in this workspace is confirmed only after the server establishes it. Pending, accepted-awaiting-payload, and queued items that have not been claimed are held without changing their deadlines: no upload, redemption, or claim; withdrawal remains available. Already claimed/delivered items and in-flight provider calls are unaffected by Pause itself. Resume enables new handoffs only. A held item needs fresh explicit human confirmation and current applicable consent and policy checks to continue; no automatic release or replay, and no revival after expiry. Require evidence that pause and delivery transitions are ordered and enforced at the server, not just reflected in the UI.
+
+### Schema 37 options and rollback (SPEC-001)
+
+**No hosted option selected.** The relay feature flag controls routes, not ordinary startup's schema migration. Keep hosted relay hard-off and local default-off whichever option is eventually chosen. Existing disposable schema 36 → 37 → restore evidence is not a hosted backup, restore, older-binary or operator-tool proof.
+
+| Option for review | What the operator and reviewers must verify |
+| --- | --- |
+| Isolate schema 37 from hosted startup | Keep hosted storage at schema 36 under a reviewed, supported release path while the migration remains disposable/local. Prove release artifact and startup behavior on populated and fresh hosted-shaped copies and that a restart or mixed fleet cannot apply or depend on 37. Review migration ordering and compatibility before changing any release mechanism; do not rewrite existing history as a workaround. |
+| Approve a separate schema-only hosted rollout | Approve the migration independently of capability activation, keep relay hard-off before and after, and verify the authorized artifact can upgrade fresh and populated copies without opening routes or changing existing auth. Test startup, upgrade, backup, restore, schema-36 binary and operator tooling against recovered data on a hosted-shaped storage topology. Assess RELAY-05 separately; this does not authorize migration 38. |
+
+For either option, require a named owner and rollback trigger, a consistent backup/restore mechanism covering the database and relevant journal state, verified restore point and integrity/compatibility checks, an ordered write freeze (all writers, including old nodes), and an explicit decision for post-backup writes and in-flight work. Before resuming, ensure restored state cannot resurrect revoked authority or duplicate delivery and verify existing service and restrictions. Record the recovery point, acceptable data loss and evidence in the separately reviewed runbook. No hosted writes or backup/restore operation are part of Wave 0.
 
 ## Evidence and decisions still required
 
