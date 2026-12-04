@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runAlignGateHook, type GateDependencies } from "../../../src/supervision/hooks/align-hook.ts";
 
@@ -15,6 +18,9 @@ const deps: GateDependencies = {
     mustNot: { mode: "enforce", rules: [{ tool: "run_command", argvPrefix: ["cat", "fixture-private.md"] }] },
   }), record: () => assert.fail("unexpected fixture finding"),
 };
+const denyInput = Buffer.from(JSON.stringify({ hookEventName: "PreToolUse", conversationId: "fixture-benchmark",
+  toolCall: { id: "call-deny", name: "delegate_fixture", args: {} } }));
+const denyOutput = runAlignGateHook(denyInput, { ...deps, record: () => {} });
 const percentile = (times: number[], percent: number) => times[Math.ceil(times.length * percent) - 1];
 function check(times: number[], label: string) {
   times.sort((a, b) => a - b);
@@ -47,4 +53,26 @@ test("1,000 cold process invocations through the built plugin preview entrypoint
     return ms;
   });
   check(times, "cold preview (no policy resolver)");
+});
+
+test("1,000 cold compiled preview calls with a private four-gate snapshot", {
+  skip: process.env.ALIGN_GATE_SHIM_COLD_BENCH !== "1" && "set ALIGN_GATE_SHIM_COLD_BENCH=1 after building the native preview",
+}, t => {
+  const cli = fileURLToPath(new URL("../../../dist/bin/align-gate-shim", import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), "align-gate-bench-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const policyPath = join(dir, "policy.json");
+  writeFileSync(policyPath, JSON.stringify(deps.resolvePolicy({ conversationId: "fixture-benchmark", toolCallId: "call-bench", tool: "run_command" })), { mode: 0o600 });
+  const times = Array.from({ length: iterations }, (_, i) => {
+    // Exercise both the normal read-only path and a covered deny-only decision.
+    const denied = i % 10 === 0;
+    const bytes = denied ? denyInput : input;
+    const start = performance.now();
+    const result = spawnSync(cli, [], { input: bytes, env: { ALIGN_GATE_POLICY_FILE: policyPath }, encoding: "utf8", timeout: 1_000 });
+    const ms = performance.now() - start;
+    assert.ifError(result.error);
+    assert.deepEqual([result.status, result.stdout, result.stderr], [0, denied ? denyOutput : "", ""]);
+    return ms;
+  });
+  check(times, "cold compiled preview (four gates configured)");
 });

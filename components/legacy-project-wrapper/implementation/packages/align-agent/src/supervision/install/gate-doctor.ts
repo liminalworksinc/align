@@ -54,6 +54,21 @@ function hasOnlyExpectedEntries(dir: string, permitted: readonly string[]): bool
   } catch { return false; }
 }
 
+/** Inspects the separately built native preview; it is not part of the default staged plugin. */
+export function inspectCompiledGateShim(packageRoot: string): Check {
+  const name = "compiled gate preview";
+  const relative = "dist/bin/align-gate-shim";
+  try {
+    const bytes = regularFile(packageRoot, relative, 8 * 1024 * 1024);
+    const magic = bytes?.subarray(0, 4).toString("hex");
+    const executable = !!bytes && (fs.lstatSync(path.join(packageRoot, relative)).mode & 0o100) !== 0;
+    if (executable && (magic === "cffaedfe" || magic === "7f454c46")) {
+      return { name, level: "ok", detail: "native preview present; no activation or authority inferred" };
+    }
+  } catch { /* Optional artifact; leave the existing preview untouched. */ }
+  return { name, level: "action", detail: "native preview missing or invalid; run the separate build on a supported host" };
+}
+
 export function inspectStagedGatePlugin(root: string): Check[] {
   const m = readJson(root, "plugin.json") as { name?: unknown; disabled?: unknown } | undefined;
   const manifest = m?.name === GATE_PREVIEW_NAME && m.disabled === true;
