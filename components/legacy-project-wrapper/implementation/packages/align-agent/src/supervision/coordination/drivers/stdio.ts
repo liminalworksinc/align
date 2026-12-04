@@ -14,7 +14,7 @@ export interface StdioProfile {
   readonly home: string;
   /** Owner-local binding, not identity inferred from provider text or sent to a provider. */
   readonly accountId: string;
-  /** Operator attestation of a preauthorized isolated, no-tools profile. Not an OS sandbox. */
+  /** Operator attestation only: path/mode validation does not enforce process, tool, filesystem or network isolation. */
   readonly isolatedNoTools: true;
 }
 export interface StdioOptions {

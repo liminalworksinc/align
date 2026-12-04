@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { tmpdir } from "node:os";
 import type { DatabaseSync } from "node:sqlite";
 import {
   LOCAL_V3_LIMITS, parseLocalV3ContextPack,
@@ -158,6 +159,84 @@ export type LocalV3ContextRound = LocalV3ContextScope & {
   /** Independently measured local counts, never from an agent handback. */
   readonly diff_stat: LocalV3ContextPack["diff_stat"];
 };
+
+/** Bounded filesystem evidence for the Codex mock only, not a sandbox or a Git commit/index audit. */
+export function inventoryLocalV3CodexFixture(workspace: LocalV3ScratchWorkspace): ReadonlyMap<string, { text: string; mode: number }> {
+  const bound = scratch.get(workspace);
+  if (!bound) return fail("refused");
+  const temp = fs.realpathSync(tmpdir());
+  const relative = path.relative(temp, workspace.root);
+  if (!relative || path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`)) return fail("refused");
+  for (let parent = path.dirname(workspace.root); ; parent = path.dirname(parent)) {
+    if (fs.lstatSync(path.join(parent, ".git"), { throwIfNoEntry: false })) return fail("refused");
+    if (parent === path.dirname(parent)) break;
+  }
+  // Recheck registered root/.git identity constraints via the fixed metadata reader.
+  readLocalV3FixtureHead(workspace);
+  const dirs = new Set<string>();
+  for (const file of bound.files) {
+    for (let dir = path.posix.dirname(file); dir !== "."; dir = path.posix.dirname(dir)) dirs.add(dir);
+  }
+  if (dirs.size + bound.files.size > 256) return fail("limit");
+  const observed = new Map<string, { text: string; mode: number }>();
+  let visited = 0;
+  function walk(directory: string): void {
+    const dir = fs.opendirSync(path.join(workspace.root, directory));
+    try {
+      for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
+        if (++visited > 257) return fail("limit");
+        if (!directory && entry.name === ".git") continue;
+        const child = directory ? `${directory}/${entry.name}` : entry.name;
+        if (dirs.has(child)) {
+          const stat = fs.lstatSync(path.join(workspace.root, child));
+          if (!stat.isDirectory() || stat.uid !== bound!.uid || stat.dev !== bound!.identity.dev || (stat.mode & 0o022)) return fail("refused");
+          walk(child);
+        } else if (bound!.files.has(child)) {
+          const mode = safeNode(workspace, child).stat.mode & 0o7777;
+          const text = readLocalV3FixtureFile(workspace, child);
+          if (text.includes("\0") || text.split("\n", 513).length > 512) return fail("limit");
+          observed.set(child, { text, mode });
+        } else {
+          // Git status/ignore settings and provider events do not decide whether a path is expected.
+          return fail("refused");
+        }
+      }
+    } finally { dir.closeSync(); }
+  }
+  walk("");
+  if (observed.size !== bound.files.size) return fail("stale");
+  return observed;
+}
+
+export type LocalV3FixtureDiff = Readonly<{ files: number; additions: number; deletions: number }>;
+
+export function diffLocalV3CodexFixture(
+  before: ReturnType<typeof inventoryLocalV3CodexFixture>, after: ReturnType<typeof inventoryLocalV3CodexFixture>,
+): LocalV3FixtureDiff {
+  if (before.size !== after.size) return fail("stale");
+  let files = 0, additions = 0, deletions = 0;
+  let comparisons = 0;
+  const lines = (text: string) => text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  for (const [file, old] of before) {
+    const next = after.get(file);
+    if (!next || next.mode !== old.mode) return fail("refused");
+    if (old.text === next.text) continue;
+    const a = lines(old.text), b = lines(next.text);
+    comparisons += a.length * b.length;
+    if (comparisons > 2_000_000) return fail("limit");
+    const row = new Uint16Array(b.length + 1);
+    for (const line of a) {
+      let previous = 0;
+      for (let j = 1; j <= b.length; j++) {
+        const diagonal = previous;
+        previous = row[j];
+        row[j] = line === b[j - 1] ? diagonal + 1 : Math.max(row[j], row[j - 1]);
+      }
+    }
+    files++; additions += b.length - row[b.length]; deletions += a.length - row[b.length];
+  }
+  return Object.freeze({ files, additions, deletions });
+}
 
 /** Explicitly requested, ephemeral round delta; no automatic injection, content, hashes or command fields.
  * `current` is independently resolved at invocation from the authorized fixture—not from the request.
