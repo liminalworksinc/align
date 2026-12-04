@@ -33,6 +33,7 @@ step syntax bash -c 'for f in scripts/*.mjs packages/align-connect/*.mjs; do nod
 
 # The Apps tab's terminal lines in sh, bash and zsh (no server).
 step paste-lines node scripts/test-paste-lines.mjs
+step mcp-authority node --test --test-reporter=tap scripts/test-mcp-authority.mjs
 step test-admin node scripts/test-admin.mjs
 step invite-races node scripts/test-invite-races.mjs
 step budgets node scripts/test-budgets.mjs
@@ -71,6 +72,13 @@ count "$LOGDIR/budgets.log" '^test-budgets: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/transfer-preview.log" '^test-transfer-preview: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/invite-races.log" '^test-invite-races: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/test-agent-live.log" '^([0-9]+) passed, ([0-9]+) failed$'
+MCP_PASS="$(sed -nE 's/^# pass ([0-9]+)$/\1/p' "$LOGDIR/mcp-authority.log")"
+MCP_FAIL="$(sed -nE 's/^# fail ([0-9]+)$/\1/p' "$LOGDIR/mcp-authority.log")"
+if [[ -n "$MCP_PASS" && -n "$MCP_FAIL" ]]; then
+  TOTAL_PASS=$((TOTAL_PASS + MCP_PASS)); TOTAL_FAIL=$((TOTAL_FAIL + MCP_FAIL))
+else
+  TOTAL_FAIL=$((TOTAL_FAIL + 1))
+fi
 AGENT_PASS="$(grep -Eo '^(#|ℹ) pass [0-9]+' "$LOGDIR/align-agent.log" 2>/dev/null | awk '{s+=$3} END {print s+0}')"
 AGENT_FAIL="$(grep -Eo '^(#|ℹ) fail [0-9]+' "$LOGDIR/align-agent.log" 2>/dev/null | awk '{s+=$3} END {print s+0}')"
 if [ "$AGENT_PASS" -eq 0 ]; then TOTAL_FAIL=$((TOTAL_FAIL + 1)); fi

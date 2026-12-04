@@ -46,9 +46,7 @@ Claude Code: `claude mcp add --transport http --scope user align 'https://<host>
 Codex: `codex mcp add align --url 'https://<host>/api/mcp'`. The Apps tab shows both lines, built from the URL alone by
 `lib/paste-lines.ts`: every value single-quoted, no workspace or company name, and no line at all for a URL Align
 couldn't have made. They only add the server: no hooks and no AGENTS.md rule (goal context inside sessions comes from
-the `align` CLI, `align install`). The URL's origin comes from the request's `Host`; a Host that is more than a DNS name
-or bracketed IPv6 address and a numeric port gives `http(s)://invalid.invalid` (`lib/oauth/server.ts`
-`originFromHost`), in Mode L too, where the edge checks only the name. Claude Desktop or any stdio-only client:
+the `align` CLI, `align install`). The URL's origin comes from the validated, allowlisted request `Host`, not a forwarded header. The same origin names the issuer, resource and discovery documents. Invalid hosts give `http(s)://invalid.invalid` in discovery and cannot issue or use a credential. Verified caller identity and scope reach tools; the raw bearer does not. Claude Desktop or any stdio-only client:
 `packages/align-connect/align-connect.mjs <align url>` (see its README).
 
 Grants live in the v2 database (`v2_oauth_grants`), one per app, person and workspace (at most 20 per person per

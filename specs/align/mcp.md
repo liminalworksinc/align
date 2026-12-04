@@ -151,7 +151,7 @@ The MCP server SHALL refuse every `/api/mcp` request that carries an `Origin` he
 
 ### Requirement: MCP bearer authentication
 
-The MCP server SHALL reject with HTTP `401` every request whose bearer token is missing or does not verify as an `alm.` OAuth access token or an `alnd_` v2 device access token. Every other token, including any `agt.` token and any value of a former static token, SHALL get `401`. Align wraps the handler in `mcp-handler`'s `withMcpAuth` with `required: true`, `requiredScopes: ["goals:read"]`, `resourceMetadataPath: "/.well-known/oauth-protected-resource/api/mcp"` and `resourceUrl: <origin>`, where `<origin>` comes from the request's `Host` header: `http://<host>` in Mode L and `https://<host>` when hosted, where `<host>` SHALL be the lowercased `Host` only when it is a DNS name or a bracketed IPv6 address with an optional numeric port, and `invalid.invalid` otherwise, in both modes (Mode L's edge checks only the name before `:`). The same origin gives the token audience, the metadata documents and the URL on the Apps tab. The `WWW-Authenticate` challenge SHALL point at `<origin>/.well-known/oauth-protected-resource/api/mcp` (Align supplies the two parts; `mcp-handler` joins them into the header). For a request that sent no bearer token, the challenge SHALL carry no `error` and no `error_description` parameter (RFC 6750 section 3.1: a request without credentials gets no error information), only `scope` and `resource_metadata`; Align removes the two parameters `mcp-handler` adds, and the JSON body keeps its words. The exact error body, the header's form and the other challenge parameters are produced by `mcp-handler`, not Align code.
+The MCP server SHALL reject with HTTP `401` every request whose bearer token is missing or does not verify as an `alm.` OAuth access token or an `alnd_` v2 device access token. Every other token, including any `agt.` token and any value of a former static token, SHALL get `401`. Align wraps the handler in `mcp-handler`'s `withMcpAuth` with `required: true`, `requiredScopes: ["goals:read"]`, `resourceMetadataPath: "/.well-known/oauth-protected-resource/api/mcp"` and `resourceUrl: <origin>`, where `<origin>` comes from the request's `Host` header: `http://<host>` in Mode L and `https://<host>` when hosted. A valid `<host>` is the lowercased Host, on the existing host allowlist, with valid DNS or bracketed IPv6 syntax and an optional valid numeric port. Use `invalid.invalid` otherwise in discovery and challenges, but never accept or issue a credential at that fallback. Do not derive the origin from forwarded headers or the request URL. The same origin gives the token audience, the metadata documents and the URL on the Apps tab. The `WWW-Authenticate` challenge SHALL point at `<origin>/.well-known/oauth-protected-resource/api/mcp` (Align supplies the two parts; `mcp-handler` joins them into the header). For a request that sent no bearer token, the challenge SHALL carry no `error` and no `error_description` parameter (RFC 6750 section 3.1: a request without credentials gets no error information), only `scope` and `resource_metadata`; Align removes the two parameters `mcp-handler` adds, and the JSON body keeps its words. The exact error body, the header's form and the other challenge parameters are produced by `mcp-handler`, not Align code.
 
 #### Scenario: A refused token
 
@@ -163,15 +163,17 @@ The MCP server SHALL reject with HTTP `401` every request whose bearer token is 
 - **WHEN** a client sends `POST /api/mcp` with no `Authorization` header
 - **THEN** the response is `401` and its `WWW-Authenticate` header contains `<origin>/.well-known/oauth-protected-resource/api/mcp` and `scope="goals:read"` (the header is built by `mcp-handler` from `resourceUrl` and `resourceMetadataPath`; its parameter name and exact form are `mcp-handler`'s), with no `error="invalid_token"` and no `error_description`
 
-#### Scenario: A Host with more than a port
+#### Scenario: Invalid authority
 
-- **WHEN** a Mode L request carries `Host: 127.0.0.1:3100;touch${IFS}x`, which passes the loopback-name check
-- **THEN** every origin Align derives from it is `http://invalid.invalid` (the authorization server's `issuer`, the protected resource and the `401` challenge's metadata URL), no response carries the rest of that Host, and `Host: 127.0.0.1:3100` gives `http://127.0.0.1:3100`
+- **WHEN** a Mode L request reaches a discovery or MCP handler with a loopback Host and a port outside the URL port range
+- **THEN** the discovery documents and challenge use `http://invalid.invalid`, the MCP request is not authenticated, and OAuth does not issue credentials at that origin
 
 #### Scenario: Forged or retired token
 
 - **WHEN** a client sends `Authorization: Bearer not-a-token`, an `alm.` token with a tampered signature, or an `agt.…` token
 - **THEN** the response is `401`
+
+After authentication, Align SHALL pass the verified caller identity and scopes to MCP handling but SHALL NOT pass the bearer token to the protocol or tool handler, whether in the authorization header or in the authentication context.
 
 ### Requirement: OAuth access token validation
 
@@ -179,7 +181,7 @@ The MCP server SHALL accept an `alm.<payload>.<HMAC>` access token only when all
 
 - The HMAC, keyed with `ALIGN_SECRET` (or, when it is unset, the generated `<data>/.secret`) and domain-separated with the `alm.` prefix, verifies.
 - `kind` is `mcp`, `ws` is a `ws_` workspace id and `uid` is a user id.
-- `aud` equals `<origin>/api/mcp`, with `<origin>` taken from the request's `Host`.
+- `aud` equals `<origin>/api/mcp`, with `<origin>` validated from the request Host. The signed audience binds the resource and its origin (the effective issuer); existing access tokens have no standalone issuer claim.
 - `exp` is in the future. Access tokens last 3600 seconds.
 - The grant `gid` is live (not revoked, refresh expiry not passed, made under the current `ALIGN_SECRET`) and belongs to the same client id `cid`, person `uid` and workspace `ws`.
 - The person is still a member of the workspace.
@@ -605,7 +607,7 @@ The authorization server SHALL validate requests at `/oauth/authorize` and again
 
 - `response_type` other than `code` returns `unsupported_response_type`.
 - A missing or malformed `code_challenge` (must match `^[A-Za-z0-9._~-]{43,128}$`), or a `code_challenge_method` other than `S256`, returns `invalid_request` with `PKCE with S256 is required`.
-- A `resource`, when present, other than `<origin>/api/mcp` (a trailing slash is allowed) returns `invalid_target`. A missing `resource` is accepted and bound to `<origin>/api/mcp`.
+- A `resource`, when present, must be exactly one nonempty `<origin>/api/mcp` (a trailing slash is allowed); an empty, repeated or mismatched value returns `invalid_target`. A missing `resource` is accepted and bound to `<origin>/api/mcp`.
 
 The request's `scope` SHALL decide what the person is asked to allow: `goals:read` always, plus `changes:evidence` only when the space-separated `scope` names it. A missing `scope` means `goals:read`, and names Align does not know SHALL be ignored, not refused.
 
@@ -717,7 +719,7 @@ The authorization server SHALL accept `POST /oauth/token` with `application/x-ww
 It SHALL then create a grant for that person and workspace and return `200 {access_token: "alm.…", token_type: "Bearer", expires_in: 3600, refresh_token: "alr.…", scope}`, where `scope` is the grant's scopes, space-separated (`goals:read`, or `goals:read changes:evidence`). All errors other than the rate limit (`429`, see "OAuth endpoint rate limits") and an internal failure (`500 {"error":"server_error"}`) SHALL be `400` with `{error, error_description}`:
 
 - `invalid_grant` for an unknown or expired code, another client, a mismatched `redirect_uri`, failed PKCE, a deleted workspace, or a person who is no longer a member.
-- `invalid_target` for a wrong resource.
+- `invalid_target` for an invalid request authority or an empty, repeated or mismatched resource.
 - `unsupported_grant_type` for any other grant type.
 - `invalid_request` for a wrong content type, a body over 8 KB or invalid JSON.
 
