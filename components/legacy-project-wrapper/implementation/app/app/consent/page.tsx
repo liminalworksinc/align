@@ -19,5 +19,5 @@ async function ConsentGate({ searchParams }: ConsentProps) {
   if (!isV3RelayEnabled()) notFound();
   const { workspace_id } = await searchParams;
   if (typeof workspace_id !== "string" || !/^ws_[A-Za-z0-9_-]{1,90}$/.test(workspace_id)) notFound();
-  return <ConsentInbox workspace={workspace_id} />;
+  return <ConsentInbox key={workspace_id} workspace={workspace_id} />;
 }
