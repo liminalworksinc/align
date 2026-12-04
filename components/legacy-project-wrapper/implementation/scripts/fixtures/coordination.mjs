@@ -27,10 +27,10 @@ export async function createCoordinationFixture({ production = false } = {}) {
     ALIGN_DATA_DIR: data, ALIGN_TEST_IDP: "1", ALIGN_SECRET: randomBytes(48).toString("hex"), BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
   };
   let server, exit, logs, rpcId = 0;
-  async function start(enabled = false) {
+  async function start(enabled = false, { relay = false } = {}) {
     logs = "";
     server = spawn(process.execPath, ["node_modules/next/dist/bin/next", mode, "-H", "127.0.0.1", "-p", String(port)], {
-      detached: true, env: { ...env, ALIGN_PILOT1_COORDINATION: enabled ? "1" : "" }, stdio: ["ignore", "pipe", "pipe"],
+      detached: true, env: { ...env, ALIGN_PILOT1_COORDINATION: enabled ? "1" : "", ALIGN_V3_RELAY: relay ? "1" : "" }, stdio: ["ignore", "pipe", "pipe"],
     });
     exit = once(server, "exit");
     for (const s of [server.stdout, server.stderr]) s.on("data", (c) => { logs = (logs + c).slice(-12000); });
@@ -50,18 +50,19 @@ export async function createCoordinationFixture({ production = false } = {}) {
     }
     server = undefined;
   }
-  async function post(route, body, { cookie, token, site = Boolean(cookie), headers = {} } = {}) {
+  async function request(method, route, body, { cookie, token, site = Boolean(cookie), headers = {} } = {}) {
     const form = body instanceof URLSearchParams;
-    const r = await fetch(origin + route, { redirect: "manual", method: "POST", signal: AbortSignal.timeout(60_000), headers: {
+    const r = await fetch(origin + route, { redirect: "manual", method, signal: AbortSignal.timeout(60_000), headers: {
       "content-type": form ? "application/x-www-form-urlencoded" : "application/json", ...headers,
       ...(cookie ? { cookie } : {}), ...(site ? { origin } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}),
-    }, body: form ? body : JSON.stringify(body) });
+    }, body: body === undefined ? undefined : form ? body : JSON.stringify(body) });
     const text = await r.text();
     const jsonText = text.startsWith("event:") ? text.split("\n").find((s) => s.startsWith("data:"))?.slice(5) : text;
     let json;
     try { json = JSON.parse(jsonText); } catch { /* error pages may not be JSON */ }
     return { status: r.status, headers: r.headers, json, text };
   }
+  const post = (route, body, auth) => request("POST", route, body, auth);
   function expect(r, status) {
     assert.equal(r.status, status, `${r.status} ${r.json?.error ?? r.text.slice(0, 300)}`);
     return r.json;
@@ -81,11 +82,11 @@ export async function createCoordinationFixture({ production = false } = {}) {
     const t = expect(await post("/api/v2/device/token", { grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code }), 200);
     return { token: t.access_token, adapterId: t.device_id };
   }
-  async function connect(who, workspaceId) {
+  async function connect(who, workspaceId, { scope } = {}) {
     const { client_id } = expect(await post("/oauth/register", { client_name: "Fixture OAuth app", redirect_uris: [redirect] }), 201);
     const v = randomBytes(32).toString("base64url");
     const params = { response_type: "code", client_id, redirect_uri: redirect, code_challenge_method: "S256",
-      code_challenge: createHash("sha256").update(v).digest("base64url"), state: "fixture", resource };
+      code_challenge: createHash("sha256").update(v).digest("base64url"), state: "fixture", resource, ...(scope ? { scope } : {}) };
     const ap = expect(await post("/api/oauth/approve", { params, decision: "approve", workspace_id: workspaceId }, who), 200);
     const code = new URL(ap.redirect).searchParams.get("code");
     const t = expect(await post("/oauth/token", new URLSearchParams({ grant_type: "authorization_code", code,
@@ -117,5 +118,5 @@ export async function createCoordinationFixture({ production = false } = {}) {
     try { await stop(); }
     finally { rmSync(data, { recursive: true, force: true }); }
   }
-  return { data, origin, start, stop, post, expect, signup, pair, connect, rest, list, callOk, callDenied, key, cleanup, logs: () => logs };
+  return { data, origin, start, stop, request, post, expect, signup, pair, connect, rest, rpc, list, callOk, callDenied, key, cleanup, logs: () => logs };
 }

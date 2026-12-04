@@ -1925,6 +1925,51 @@ const MIGRATIONS: string[] = [
     FOREIGN KEY (task_id, attempt_id) REFERENCES v2_coord_attempts(task_id, id) ON DELETE CASCADE
   );
   `,
+  // 37: additive v3 relay rehearsal schema. The runtime is independently gated.
+  `
+  CREATE TABLE v3_relay_sessions (
+    id TEXT PRIMARY KEY, ws_id TEXT NOT NULL REFERENCES v2_workspaces(id) ON DELETE CASCADE,
+    owner_id TEXT NOT NULL REFERENCES ba_user(id) ON DELETE CASCADE,
+    device_id TEXT NOT NULL REFERENCES v2_devices(id) ON DELETE CASCADE,
+    harness TEXT NOT NULL CHECK (harness IN ('agy','codex','claude')),
+    opted_in INTEGER NOT NULL CHECK (opted_in IN (0,1)), epoch INTEGER NOT NULL CHECK (epoch > 0),
+    last_seen_at INTEGER NOT NULL, created_at INTEGER NOT NULL,
+    UNIQUE(ws_id,id), UNIQUE(ws_id,device_id,harness)
+  ) STRICT;
+  CREATE TABLE v3_relay_requests (
+    id TEXT PRIMARY KEY, ws_id TEXT NOT NULL REFERENCES v2_workspaces(id) ON DELETE CASCADE,
+    sender_id TEXT NOT NULL REFERENCES ba_user(id) ON DELETE CASCADE,
+    recipient_id TEXT NOT NULL REFERENCES ba_user(id) ON DELETE CASCADE,
+    oauth_grant_id TEXT NOT NULL REFERENCES v2_oauth_grants(id) ON DELETE CASCADE,
+    target_session_id TEXT NOT NULL, target_epoch INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('message','plan')),
+    status TEXT NOT NULL CHECK (status IN ('pending_consent','accepted_awaiting_payload','denied','queued','delivered','acknowledged','completed','cancelled')),
+    payload_digest TEXT NOT NULL CHECK (length(payload_digest) = 64),
+    payload_bytes INTEGER NOT NULL CHECK (payload_bytes BETWEEN 1 AND 4096), payload_json TEXT,
+    idempotency_key TEXT NOT NULL, task_id TEXT NOT NULL, round INTEGER NOT NULL CHECK (round BETWEEN 1 AND 100),
+    parent_request_id TEXT REFERENCES v3_relay_requests(id) ON DELETE CASCADE,
+    policy_revision INTEGER NOT NULL, author_authorized_at INTEGER, recipient_accepted_at INTEGER,
+    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, decided_at INTEGER, decided_by TEXT,
+    FOREIGN KEY(ws_id,target_session_id) REFERENCES v3_relay_sessions(ws_id,id) ON DELETE CASCADE,
+    UNIQUE(ws_id,sender_id,kind,idempotency_key), UNIQUE(ws_id,task_id,round),
+    CHECK ((status IN ('queued','delivered','acknowledged','completed')) = (payload_json IS NOT NULL))
+  ) STRICT;
+  CREATE INDEX v3_relay_inbox ON v3_relay_requests(ws_id,recipient_id,status,expires_at);
+  CREATE TABLE v3_standing_rules (
+    id TEXT PRIMARY KEY, ws_id TEXT NOT NULL REFERENCES v2_workspaces(id) ON DELETE CASCADE,
+    owner_id TEXT NOT NULL REFERENCES ba_user(id) ON DELETE CASCADE,
+    sender_id TEXT NOT NULL REFERENCES ba_user(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('message','plan')),
+    max_payload_bytes INTEGER NOT NULL CHECK (max_payload_bytes BETWEEN 1 AND 4096),
+    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER
+  ) STRICT;
+  CREATE TABLE v3_transfer_grants (
+    id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE REFERENCES v3_relay_requests(id) ON DELETE CASCADE,
+    payload_digest TEXT NOT NULL CHECK (length(payload_digest) = 64), policy_revision INTEGER NOT NULL,
+    rule_id TEXT REFERENCES v3_standing_rules(id) ON DELETE CASCADE,
+    issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, consumed_at INTEGER, voided_at INTEGER
+  ) STRICT;
+  `,
 ];
 
 // The operator script (scripts/align-admin.mjs) accepts only a database at SCHEMA_VERSION (lib/v2/core.mts).

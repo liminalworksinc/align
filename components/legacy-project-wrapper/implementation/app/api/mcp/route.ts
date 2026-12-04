@@ -1,9 +1,11 @@
 import type { AuthInfo } from "@modelcontextprotocol/server";
 import { createMcpHandler, withMcpAuth } from "mcp-handler";
+import { registerV3Relay } from "@/lib/mcp/v3-relay";
+import { isV3RelayEnabled } from "@/lib/v2/v3-relay-policy.mts";
 import { registerCoordination } from "@/lib/mcp/coordination";
 import { EVIDENCE_INSTRUCTIONS, registerAlign, SERVER_INSTRUCTIONS } from "@/lib/mcp/register";
 import { noteGrantUse } from "@/lib/oauth/grants";
-import { authorityOf, EVIDENCE_SCOPE, PRM_PATH, readMcpToken, SCOPE } from "@/lib/oauth/server";
+import { authorityOf, EVIDENCE_SCOPE, PRM_PATH, readMcpToken, RELAY_SCOPE, SCOPE } from "@/lib/oauth/server";
 import { deviceFromAccessToken } from "@/lib/v2/devices";
 import { appHasWorkstreamGrant } from "@/lib/v2/grants";
 import { ready } from "@/lib/v2/init";
@@ -25,10 +27,21 @@ const coordinationHandler = (evidence: boolean) => createMcpHandler((s) => {
 Pilot 1 adds owner-granted coordination for built-in fixtures; it never transfers content.` });
 const withCoordination = coordinationHandler(false);
 const withEvidenceAndCoordination = coordinationHandler(true);
+const relayHandler = (evidence: boolean, pilot: boolean) => createMcpHandler((s) => {
+  registerAlign(s, { evidence });
+  if (pilot) registerCoordination(s);
+  registerV3Relay(s);
+}, { serverInfo, instructions: `${evidence ? EVIDENCE_INSTRUCTIONS : SERVER_INSTRUCTIONS}
+An isolated rehearsal also allows fixed synthetic relay proposals. Apps cannot authorize consent or start execution.` });
+const relayHandlers = [relayHandler(false, false), relayHandler(true, false), relayHandler(false, true), relayHandler(true, true)];
 /** withMcpAuth verified the token. Gate the optional registration on the exact app's live workstream grant. */
 const byScope = (req: Request) => {
   const info = (req as Request & { auth?: AuthInfo }).auth;
   const evidence = info?.scopes.includes(EVIDENCE_SCOPE);
+  const pilot = info?.extra?.coordination === true;
+  if (isV3RelayEnabled() && info?.extra?.kind === "app" && info.scopes.includes(RELAY_SCOPE)) {
+    return relayHandlers[(evidence ? 1 : 0) + (pilot ? 2 : 0)](withoutMcpBearer(req, info));
+  }
   return (info?.extra?.coordination === true ? (evidence ? withEvidenceAndCoordination : withCoordination) : (evidence ? withEvidence : readOnly))(withoutMcpBearer(req, info));
 };
 

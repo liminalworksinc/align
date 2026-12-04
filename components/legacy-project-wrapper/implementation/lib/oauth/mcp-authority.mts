@@ -1,9 +1,12 @@
+import { isV3RelayEnabled } from "../v2/v3-relay-policy.mts";
+
 export const MCP_PATH = "/api/mcp";
 export const PRM_PATH = "/.well-known/oauth-protected-resource/api/mcp";
 export const SCOPE = "goals:read";
 /** Opt-in: add evidence links to change requests through MCP. */
 export const EVIDENCE_SCOPE = "changes:evidence";
-export const SCOPES: readonly string[] = [SCOPE, EVIDENCE_SCOPE];
+export const RELAY_SCOPE = "coordination:relay";
+export const supportedScopes = () => [SCOPE, EVIDENCE_SCOPE, ...(isV3RelayEnabled() ? [RELAY_SCOPE] : [])];
 
 // Preserve the lowercased Host spelling, including its port, for existing credential audiences.
 const HOST_HEADER = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|\[[0-9a-f:.]{2,45}\])(?::\d{1,5})?$/;
@@ -50,7 +53,7 @@ export function authServerMetadata({ origin }: McpAuthority) {
     grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none"],
-    scopes_supported: [...SCOPES],
+    scopes_supported: supportedScopes(),
     client_id_metadata_document_supported: true,
     authorization_response_iss_parameter_supported: true,
   };
@@ -60,7 +63,7 @@ export function protectedResourceMetadata({ origin, resource }: McpAuthority) {
   return {
     resource,
     authorization_servers: [origin],
-    scopes_supported: [...SCOPES],
+    scopes_supported: supportedScopes(),
     bearer_methods_supported: ["header"],
     resource_name: "Align",
   };

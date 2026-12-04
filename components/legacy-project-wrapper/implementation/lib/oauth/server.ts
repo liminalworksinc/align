@@ -1,11 +1,11 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { signPayload } from "../secret";
 import { config } from "../config";
-import { accessAudienceMatches, mcpAuthority, resourceIndicatorsMatch, SCOPE, SCOPES } from "./mcp-authority.mts";
+import { accessAudienceMatches, mcpAuthority, resourceIndicatorsMatch, SCOPE, supportedScopes } from "./mcp-authority.mts";
 import { ClientUnreachable, redirectAllowed, resolveClient, type OAuthClient } from "./clients";
 import { createGrant, grantScope, liveGrant, newGrantId, parseRefresh, removeGrant, rotateGrant } from "./grants";
 
-export { authServerMetadata, protectedResourceMetadata, MCP_PATH, PRM_PATH, SCOPE, EVIDENCE_SCOPE } from "./mcp-authority.mts";
+export { authServerMetadata, protectedResourceMetadata, MCP_PATH, PRM_PATH, SCOPE, EVIDENCE_SCOPE, RELAY_SCOPE } from "./mcp-authority.mts";
 
 // The OAuth 2.1 authorization server for Align's MCP endpoint (MCP authorization spec 2026-07-28): authorization code
 // with PKCE S256 only, public clients (CIMD or DCR, lib/oauth/clients.ts), refresh token rotation, RFC 8707 resource
@@ -21,7 +21,7 @@ export { authServerMetadata, protectedResourceMetadata, MCP_PATH, PRM_PATH, SCOP
  *  named. Unknown scopes are ignored (RFC 6749 section 3.3 lets a server grant less than asked). */
 export function grantedScopes(asked: string | null | undefined): string[] {
   const names = (asked ?? "").split(" ").filter(Boolean);
-  return SCOPES.filter((s) => s === SCOPE || names.includes(s));
+  return supportedScopes().filter((s) => s === SCOPE || names.includes(s));
 }
 const ACCESS_TTL_S = 60 * 60;
 const CODE_TTL_MS = 60 * 1000;

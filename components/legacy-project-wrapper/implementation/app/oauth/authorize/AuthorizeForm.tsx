@@ -29,8 +29,9 @@ export default function AuthorizeForm(props: {
   person: Person | null;
   /** The app asked for changes:evidence (adding evidence links), not only goals:read. */
   evidence: boolean;
+  relay: boolean;
 }) {
-  const { params, here, clientName, selfNamed, redirectHost, loopback, provider, person, evidence } = props;
+  const { params, here, clientName, selfNamed, redirectHost, loopback, provider, person, evidence, relay } = props;
   // Someone with no workspace to connect (a viewer everywhere) is told so at once, never asked to sign in again first (U7).
   const [stale, setStale] = useState(!!person && !person.recent && person.workspaces.length > 0);
   const [ws, setWs] = useState(person?.workspaces.length === 1 ? person.workspaces[0].id : "");
@@ -108,7 +109,7 @@ export default function AuthorizeForm(props: {
           <Card title="What it can do">
             <ul className="list-disc space-y-1 pl-5 text-[15px]">
               <li>It reads goals and their limits, change requests, decision records, directives, asks between teams and agent activity counts in the workspace you choose, as you and with your role.</li>
-              <li>It can’t propose, approve or change anything. Those stay with the people in the workspace.</li>
+              <li>{relay ? "It may propose synthetic session requests. People alone authorize transfers, and a proposal never starts a session." : "It can’t propose, approve or change anything. Those stay with the people in the workspace."}</li>
               {evidence && <li>It may also attach links to change requests you can act on, as evidence. Align labels them agent reported.</li>}
               <li>It never sees captured prompts.</li>
               <li>What it reads is sent to {provider}.</li>
@@ -135,7 +136,7 @@ export default function AuthorizeForm(props: {
           <div className="flex flex-wrap gap-2">
             {person.workspaces.length > 0 && (
               <Btn onClick={() => void answer("approve")} disabled={busy || !ws}>
-                {evidence ? "Allow access" : "Allow read-only access"}
+                {evidence || relay ? "Allow access" : "Allow read-only access"}
               </Btn>
             )}
             {cancel}
