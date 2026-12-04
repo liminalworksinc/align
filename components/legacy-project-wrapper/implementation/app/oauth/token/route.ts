@@ -1,6 +1,6 @@
 import { config } from "@/lib/config";
 import { clientOf } from "@/lib/ratelimit";
-import { exchange, originOf, TokenError } from "@/lib/oauth/server";
+import { authorityOf, exchange, TokenError } from "@/lib/oauth/server";
 import { takeOAuthCall } from "@/lib/oauth/limits";
 import { ready } from "@/lib/v2/init";
 
@@ -10,6 +10,8 @@ const headers = { "cache-control": "no-store", pragma: "no-cache" };
 
 export async function POST(req: Request) {
   try {
+    const authority = authorityOf(req);
+    if (!authority.valid) throw new TokenError("invalid_target", "Use the server’s public address to connect Align.");
     takeOAuthCall(clientOf(req), "token");
     const type = (req.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
     if (Number(req.headers.get("content-length") || 0) > 8 * 1024) throw new TokenError("invalid_request", "Request too large");
@@ -22,7 +24,7 @@ export async function POST(req: Request) {
       form = new URLSearchParams(Object.entries(raw && typeof raw === "object" ? raw : {}).map(([k, v]) => [k, String(v)]));
     } else throw new TokenError("invalid_request", "Send application/x-www-form-urlencoded");
     await ready(); // grants live in the v2 database
-    return Response.json(await exchange(form, originOf(req)), { headers });
+    return Response.json(await exchange(form, authority), { headers });
   } catch (e) {
     if (e instanceof TokenError) return Response.json({ error: e.error, error_description: e.message }, { status: e.status, headers });
     if (e instanceof SyntaxError) return Response.json({ error: "invalid_request", error_description: "Send valid JSON" }, { status: 400, headers });

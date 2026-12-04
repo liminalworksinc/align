@@ -1159,6 +1159,7 @@ in a clean scratch home and exposed both workspace and supervision commands.
 ### [ ] ALIGN-005: Rehearse Pilot 1 coordination without activating it
 
 - **Follow-on prototype:** [MVP v3 local coordination contract](local-mvp-v3-contract.md). Freeze replay, bounded schemas, and local-only storage before isolated operator-authorized fixture work; do not activate Pilot 1 or add consent authority.
+- **Hosted MCP boundary follow-up:** [MCP and OAuth authority](../../specs/align/mcp.md) governs the existing Host-based origin, signed app audience, discovery, and refusal of browser `Origin`. Verify those boundaries and stop bearer credentials at ingress; do not activate hosted dispatch, Tasks or polling. [LIM-2529](../../specs/align/transfer-authorization.md) remains unchanged and no content transfer is enabled. Local evidence: seven in-memory MCP authority/SDK checks and 33 existing Apps connect-line checks passed; Next route type generation, TypeScript, and targeted lint also passed. No live hosted or full OAuth suite was run. The MCP spec governs existing discovery; neither it nor the local prototype authorizes a hosted Tasks or polling surface.
 
 - **Owner:** Local bridge and workspace control plane.
 - **Authority:** [Gate 0 audit](../GATE0_AUDIT.md), frozen at `daafbd78b5d09362fddf0d0186c0cee4a7cf5210` over baseline `d081ede4650d16d199a2c054564a01a0d989a483`. The local `pilot1/integration` branch merges the pinned control-plane, bridge, and three driver lanes. This is not a supervision cutover or a release.
