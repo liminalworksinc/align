@@ -1206,3 +1206,31 @@ The user directed Align to update the specs, build the local Codex handoff and c
 - [x] SPEC-002: Record deferred protocol and production behaviors in the MCP spec and the [v3 release review packet](v3-release-review-packet.md).
 - [ ] SPEC-003: Record LitAI evidence only after a real run with reviewed output for the candidate; direct retained-tree checks are not a LitAI receipt.
 - **Direct retained-tree checks (macOS arm64 / Node 26.3.0):** Next type generation, TypeScript, scoped ESLint, standard Next production build (two existing filesystem tracing warnings), and loopback relay HTTP checks passed (7/7 counting the parent and six subtests). The HTTP checks use the base relay API and do not verify integrated withdrawal or rendered interactions.
+
+#### Align v3 synthetic preparation: five-lane integration
+
+- **Candidate:** `mvp/v3-prep-integration`, code `00c326a86e44e1e32eb6b951926e49e2c8e4fcbb` on `9ac3a4386cf093d0124f1d8ee4de50862616742a`. Applied without conflicts, in order: native hook fixture hardening (`a7d6531a`), synthetic Codex authority/accounting (`86d662e9`), relay consent/retention (`49177592`), opt-in paired relay bridge (`dfb5ced0`), and consent inbox/schema restore rehearsal (`00c326a8`).
+- **Invariants:** Migration 37 SQL is byte-for-byte unchanged from the base (SHA-256 `7176383b2886fe8e0dd2929197cce527f0b04c403bdb45629c77b54596b9463c`). Relay payloads remain exactly `{"fixture":"hello"}` and `{"fixture":"docs_review"}`. Loopback HTTP tests confirmed that the relay is default off, hosted mode cannot enable it, and the default MCP catalog remains exactly nine tools. Ordinary startup can still apply schema 37 with the relay off.
+- **Server/bridge seam:** Compared server handlers and bridge contract, then ran the loopback server and mocked bridge suites separately. They agree on numeric `opted_in` and session/epoch registration and heartbeat; MCP proposal/poll metadata and consent provenance; conditional `grant_id` on a redeemable author poll; separate paired-device redemption by exact fixture bytes, digest and length; and claim/acknowledge/handback with the bridge always supplying both target session and epoch. Only claim returns a fixture identifier. The bridge requires explicit cross-owner acceptance and takes the exact queued receipt out of band; it does not discover a queue, substitute a standing rule for explicit acceptance, or launch a turn. The integrated HTTP suite exercised pre-delivery withdrawal and no recall after delivery. No common server/bridge/browser end-to-end flow was run.
+
+**Sequential verification on macOS arm64, Node 26.3.0**
+
+| Gate | Result |
+| --- | --- |
+| Next type generation; TypeScript `--noEmit`; targeted ESLint on all 12 changed application/server source and test files (the agent package has its own typecheck/tests) | Passed |
+| `npm run build` | Passed; two existing dynamic-filesystem tracing warnings in server config |
+| `node --test scripts/test-mcp-authority.mjs` | 7/7 |
+| `node --test scripts/test-v3-relay-consent.mjs` | 10/10 (parent plus nine subtests) |
+| `node scripts/test-budgets.mjs` | 69/69 |
+| `node --test scripts/test-migration-upgrade.mjs` | 1/1; populated schema 36 → 37, WAL-aware backup, cold restore into fresh scratch, and re-upgrade using production `migrate()` |
+| `node scripts/test-admin.mjs` | 88/88 |
+| `node scripts/test-coordination.mjs --production` | 5/5 groups |
+| `node scripts/test-pilot1-integration.mjs` | 7/7 groups |
+| `node scripts/test-coordination-hosted.mjs` | 5/5 groups on the local production build with a simulated hosted edge |
+| Agent offline typecheck; offline build | Passed |
+| Agent offline `test:gate-shim` | 16/16 required, zero skips; fixture-only preview/install/cleanup, not actual harness installation |
+| Agent serial focused supervision: Codex protocol and ledger, relay bridge, local v3 contract, Codex fixture, rehearsal and trace/budget | 58/58, zero skips (includes 10 mocked bridge tests) |
+
+The budget and migration commands ran unchanged from the candidate's archived implementation in a disposable **non-Git** OS temp directory, with cached dependencies copied using `cp -cR` (no symlinking into the worktree or downloads). Both harnesses derive scratch paths from their script location. The copy was removed afterward. Both emitted Node's module-type warning; budgets also logged two handled `unused test dependency` fixture-stub errors from the workspace-home apps section and exited 0 with zero test failures. All scheduled integration checks passed first run. For context, the separate hook lane reported a concurrent 2 s spawn timeout before isolated and sequential passes; the separate relay lane reported one hosted-fixture final-group expected-404/got-500 during an overlapping build before an isolated 5/5 rerun (cause unproven). Neither flake occurred in this sequential integration run. The native performance run belongs to the hook lane and was not rerun here.
+
+**Open gates:** No live Codex/provider, actual harness hook install, profile edits, real content transfer, push or deployment. No rendered desktop/mobile consent review, shared end-to-end relay flow, live STOP, OS containment or Linux runtime verification; inventory and metering remain fixture evidence, not containment or billing. Trusted issuer and real subagent interception, origin redaction and preview (including Claude Web), real transfer/provider authorization and isolation, owner ceilings, RELAY-05 database backstops, and SPEC-001 hosted schema rollout/rollback remain open. Sean's pre-build review, renewed founder ratification, independent review, full release checks and separate activation decisions remain required; see the [v3 release review packet](v3-release-review-packet.md). `litai` was not on `PATH`: no LitAI receipt, marker update, or external peer survey was performed. This record does not approve live activation, a hosted migration, or release.
