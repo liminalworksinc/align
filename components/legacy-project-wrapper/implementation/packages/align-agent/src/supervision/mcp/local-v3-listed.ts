@@ -1,4 +1,5 @@
 import { LOCAL_V3_LIMITS, LOCAL_V3_SEND_KINDS, type LocalV3ToolName } from "../coordination/local-v3.ts";
+import { REVIEW_OBSERVATION_STATES } from "../harness/local-review-session.ts";
 
 const S = { type: "string" } as const;
 const O = { type: "object" } as const;
@@ -65,4 +66,32 @@ const wire = JSON.stringify({ tools: LOCAL_V3_TOOL_NAMES.map((name) => ({ name, 
 /** Fresh copy of the stand-alone proposed tools/list result. Does not opt in or register a tool. */
 export function localV3ToolsListResult(): { tools: Array<{ name: LocalV3ToolName } & typeof definitions[LocalV3ToolName]> } {
   return JSON.parse(wire);
+}
+
+// Separate, disconnected local synthetic stdio catalog. Do not add these to either default tool list.
+
+export const REVIEW_ID_PATTERN = "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$";
+const reviewId = { ...S, minLength: 36, maxLength: 36, pattern: REVIEW_ID_PATTERN };
+const draftFields = {
+  review_id: reviewId, mode: { const: "synthetic_local" }, draft: { const: "prepared" }, grants_authority: { const: false },
+};
+const statusFields = Object.fromEntries(Object.entries(REVIEW_OBSERVATION_STATES).map(([key, states]) => [key, properties({
+  last_confirmed: { enum: [null, ...states] }, observation: { enum: ["confirmed", "unavailable", "not_checked"] },
+}, ["last_confirmed", "observation"])]));
+
+const reviewCatalog = JSON.stringify({ tools: [{
+  name: "align_review_prepare",
+  description: "Stage one inert synthetic review draft locally. Does not request or grant approval and sends nothing.",
+  annotations: annotations("Prepare synthetic review", false),
+  inputSchema: properties({}), outputSchema: properties(draftFields, Object.keys(draftFields)),
+}, {
+  name: "align_review_poll",
+  description: "Read last-confirmed synthetic status for this connection's draft. Not approval, delivery, or runtime STOP evidence.",
+  annotations: annotations("Poll synthetic review status", true),
+  inputSchema: properties({ review_id: reviewId }, ["review_id"]),
+  outputSchema: properties({ ...draftFields, status: properties(statusFields, Object.keys(statusFields)) }, [...Object.keys(draftFields), "status"]),
+}] });
+
+export function localV3HarnessToolsListResult() {
+  return JSON.parse(reviewCatalog) as { tools: { name: string; description: string; annotations: object; inputSchema: object; outputSchema: object }[] };
 }
