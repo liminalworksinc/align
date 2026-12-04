@@ -1,10 +1,12 @@
 # Align confirmation helper — offline rehearsal only
 
-This directory reserves the native helper's design boundary; it contains no native
-executable, entitlements, launch configuration, prompt, approval IPC, or trust root.
-The harness/CLI/MCP, service installers and approval routes do not call this work.
-Existing browser consent under LIM-2529 is unchanged. Nothing here can establish a
-person's identity, activate a policy, authorize execution, or permit disclosure.
+This standalone Swift executable is a **synthetic, offline candidate**, not the trusted
+macOS route described in the [LIM-2529 amendment](../../../../../../../specs/align/transfer-authorization.md#december-4-2026-amendment-bounded-same-owner-v3).
+It has no signer, provisioning, LocalAuthentication, approval IPC, trust root, or runtime
+registration. The harness/CLI/MCP, service installers and approval routes do not call this
+work. Existing browser consent is unchanged. `--preview` opens a non-authorizing window
+with one default action, Cancel. Closing it never produces a receipt or grants authority.
+Do not run the window as part of unattended tests or feed these commands private data.
 
 ## Display and decision statement
 
@@ -32,24 +34,49 @@ The versioned statement digest uses SHA-256 over the UTF-8 domain tag
 validated challenge plus the exact rendered text (LF separators, no final LF).
 It binds the full typed scope, policy digest/revision, consent sequence, person,
 device, audience, nonce, issue time and expiry, including structured fields not
-spelled out in the plain-text prompt. It is not a wire or cross-language standard.
-The digest identifies bytes; it is not proof of a decision.
+spelled out in the plain-text prompt. The Swift and TypeScript fixture implementations
+also hash the exact rendered text with `align-confirm-os-preview-fixture/v1` followed
+by NUL. Neither digest is evidence of a human decision or of displayed source bytes.
 
-Only the test tree can generate and verify fixture attestations. A per-test,
-in-memory authority uses a disposable random key, and an independently supplied
-expected challenge, current person/device/workspace, policy, consent sequence,
-verifier audience and clock. A matching fresh attestation can close the challenge
-once in that authority instance; an approval produces only a fixture observation,
-and cancellation produces no observation. Invalid checks do not spend the valid
-fixture. The expiry is exclusive. These tests make no claims about multi-process
-serialization, persistence, revocation ordering, OS-backed keys or production
-cryptography.
+## Local build and verification
 
-Run the isolated rehearsal from the agent package with Node 26:
+Run from the agent package on macOS with Swift and Node 26:
 
 ```sh
-node --test test/supervision/confirm-fixture.test.ts
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+swift build --package-path native/align-confirm-helper --scratch-path "$scratch"
+ALIGN_CONFIRM_HELPER_BINARY="$scratch/debug/align-confirm-helper" \
+  node --test test/supervision/confirm-os-helper.test.ts test/supervision/confirm-fixture.test.ts
+npm run typecheck
 ```
+
+| Switch | Input and output |
+| --- | --- |
+| `--self-check` | No input; checks fixed public Ed25519 and SHA-256 vectors and reports no authority. |
+| `--format-challenge` | One `ConfirmChallenge` on stdin; returns the exact rendered text and both digests. |
+| `--verify-receipt` | One `{challenge, publicKeyHex, receipt}` object on stdin; returns signature/statement match only and no authority. The supplied raw 32-byte Ed25519 public key is not an identity. This checks a decision's time against the challenge window, not the current clock, and does not consume anything. |
+| `--preview` | Same fixture as `--format-challenge`; displays the rendered, read-only fields. The accessible Cancel button is the default and only action. Returns closure and no authority, never a receipt. |
+
+Inputs are local fixture-only, canonical sorted-key UTF-8 JSON with no whitespace
+outside strings or terminal newline, at most 16 KiB, with stdin closed within three
+seconds. Challenge lifetime is at most two minutes with exclusive expiry. The CLI
+uses no secret or persistent state. This is a private conformance protocol, not an
+approved runtime or network wire format.
+
+[`os-helper.ts`](../../src/supervision/confirm/os-helper.ts) adds a separate,
+TypeScript-only fixture recheck of the independently expected Ed25519 public key,
+actor, device, workspace and audience; current scope, scope owner, policy and consent;
+exact statement and preview; clock; and single use of both nonce and challenge ID.
+It accepts only a local review lease, separate egress decision or one held-item
+reconfirmation. An approval returns a fixture observation, not authority; a cancel
+closes the fixture and grants nothing. Invalid checks do not spend the nonce. Each
+fixture verifier holds at most 1,024 consumed challenge IDs/nonces and then fails
+closed; it has no cross-process/restart state or atomic production revocation evidence.
+Only the focused test creates disposable keypairs and new receipts. The receipt
+signature covers the NUL-separated domain `align-confirm-os-receipt-fixture/v1`, mode,
+challenge ID, nonce, statement digest, preview digest, decision and integer decision
+time, in that order, with no terminal NUL. The native helper never signs.
 
 ## What still needs authentic evidence
 
@@ -61,5 +88,6 @@ node --test test/supervision/confirm-fixture.test.ts
 | User-facing and privacy evidence | Independently review on supported surfaces that people can identify **From**, **To**, **Scope**, limits, disclosure/account/retention and next action, and can cancel without side effects. Verify keyboard and assistive-technology access, focus return, lock-screen privacy, unsupported/cancelled/unknown states and no private text leaking to agent or notification surfaces. A successful click or a passing string test does not show comprehension. |
 
 If any of these checks is unavailable, the route stays unavailable; it does not
-fall back to an agent or terminal decision. Review and ratification of the pinned
-contract, real build authorization, and separate activation remain open.
+fall back to an agent or terminal decision. The pinned choices were ratified for
+local build and verification only. Independent review of the candidate, any live
+trust design, and separate activation remain open.
