@@ -1,0 +1,10 @@
+{
+  "align-gate-preview": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [{ "type": "command", "command": "node ./runtime/supervision/hooks/gate-preview.js", "timeout": 1 }]
+      }
+    ]
+  }
+}
