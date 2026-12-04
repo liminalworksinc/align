@@ -55,3 +55,42 @@ For either option, record a named rollout/rollback owner and trigger, artifact/s
 | Hosted schema, merge, deploy, release, capability activation | Distinct decisions, each with its own exact candidate/artifact/config, scope, approver and evidence. Apply only the relevant separately approved schema plan; prove CX-01/CX-02 for provider, RELAY-05 for relay, and SPEC-001 for hosted schema/rollback as applicable. Verify rendered/origin/runtime and full release gates, including actual LitAI output on the reviewed candidate. No change of default catalogs, flags, host profiles or protected data on the strength of rehearsal receipts. | Open; no go inferred. |
 
 For each future decision record the exact commit/blob or artifact identity, decision owner, date, scope and outcome (`approved`, `approved with named conditions`, `rejected`, or `deferred`), with evidence and unresolved conditions. This packet records questions and static findings only; no outgoing packet or decision is implied.
+
+## December 4, 2026 decision record
+
+The preceding packet is retained as the pre-decision record. This disposition refines existing
+[ALIGN-005](active-work.md#L1159); it does not close that
+work item. The [LIM-2529 amendment](../../specs/align/transfer-authorization.md#december-4-2026-amendment-bounded-same-owner-v3)
+records the resulting boundary.
+
+**Reviewed input:** code `7f9a46282ddc37d3af90288fda6534c7046651c3`, roadmap
+`8fb00e9f424000961fe65578df438370e093888c`. At the roadmap pin the LIM-2529 blob is
+`7fbc6a8de734a8890d6e952fceb978660743f49a` and this packet's blob is
+`7eaf6945815c06ba94e432006000fab4ef6a501f`. These identify the inputs summarized to Sean, not a review of this
+new text or of a future implementation/artifact.
+
+After the pinned packet summary, Sean said **“yes that is ratified”** on December 4, 2026. He then explicitly
+selected the brokered OpenAI API with a dedicated key (no reuse of OAuth), keeping migration 37 out of hosted
+startup and relay database checks disposable-only, and recording the choices before building and verifying locally,
+with no hosted deploy or activation. This records Sean's server-half disposition and renewed ratification **for the
+choices below on those inputs**, followed by his scoped local build/verification go. It does not record a separate
+signer's decision, independent approval of the amendment, or review or verification of anything newly authored.
+
+| Decision block | Disposition on the pinned inputs |
+| --- | --- |
+| Human authority | Use an independently verified trusted macOS decision only for the first verified same-owner route: its explicitly scoped local lease, distinct bounded author egress, and fresh reconfirmation of a held same-owner item. Cross-owner consent, standing rules and ceilings stay on their existing recent-browser paths. No trust is provisioned or demonstrated by this decision. |
+| Local review and disclosure | Read-only, no-tools, bounded private lease; no Goal or second-person receipt required. A distinct author egress decision cannot replace a fresh independent short-lived exact-byte, single-use grant for each transfer after on-origin redaction. Cloud return requires separate disclosure authority and grant; otherwise permissible status only. |
+| CX-01 / CX-02 | Select a brokered OpenAI Responses API integration with a dedicated API key, not stock Codex and not reused OAuth/profile credentials. The broker is the sole external send path; no redirect, direct worker egress, or destination/account fallback. Production containment, current authority at dispatch and authorized result use remain to be specified where open and independently proven. |
+| Origin and recipient | New route is origin-local only before author approval: no remote `pending_consent` row, notification, content or content-derived metadata, and no allowlist or wire schema approved. Preserve existing outbox and consent flows. Keep Claude Web omitted. Separate author authority from recipient acceptance or an eligible receipt-only rule. |
+| RELAY-05 and SPEC-001 | Build and check canonical relay behavior and database backstops only against local disposable databases. Select the schema-36 cap for hosted startup; never apply 37 there, and refuse an already-37-or-newer database rather than downgrade it. No hosted migration or other hosted change is authorized. Route hard-off is not proof of the schema cap. |
+| Local build and verification | Record first, then build and verify the selected scope locally with synthetic inputs, offline/mock provider exercise and disposable databases. This is not a go for hosted or release work, rollout, install/activation, real credentials, protected content or live calls. |
+
+**Next gate:** Review and pin the newly authored contract and candidate; keep operational paths fail-closed where
+authority or enforcement is unproven. The earlier independent critique is static evidence for its own pin only;
+independent review of the amendment and implementation is not recorded. In particular, the macOS helper's trust
+and lifecycle, accessibility and origin proof, provider account/model/terms and CX-01/CX-02 evidence, the precise
+broker consume/redemption/use protocol, any relay envelope and exact claim boundary, RELAY-05 constraints and
+transaction/restore proof, and the hosted artifact/startup/rollback proof for SPEC-001 remain open where not fixed
+by this decision. Re-pin and obtain explicit disposition for any material choice or change beyond it. Hosted schema
+rollout, merge, deploy, release and capability activation remain separate and unapproved; local verification is not
+runtime or release evidence for those gates.

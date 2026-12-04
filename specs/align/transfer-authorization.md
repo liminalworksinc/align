@@ -369,3 +369,62 @@ Resume permits new eligible work only. Clearing one hold requires a fresh, expli
 ### Unresolved enforcement and rollout decisions
 
 RELAY-05 needs database backstops for scoped relations and immutable lineage, single consumable grant, legal transitions and status/payload consistency, with disposable proof of consume/revoke/claim ordering, failed enqueue rollback, cleanup and upgrade/restore. No trigger should hold back policy changes while authority is outstanding. SPEC-001 remains a **separate hosted schema decision**: ordinary startup can apply schema 37 even with relay disabled. Either isolate migration 37 from hosted startup in a separately reviewed release design, or separately approve a schema-only hosted rollout while relay remains hard-off and rollback is proven. There is no decision between options, migration rewrite, migration 38, hosted write, or release here. See the [schema/rollback review](../../docs/roadmap/v3-sean-prebuild-review.md#schema-37-options-and-rollback-spec-001).
+
+## December 4, 2026 amendment: bounded same-owner v3
+
+Sean's dated disposition and renewed ratification of the **pinned choices** are recorded in the
+[December 4 decision record](../../docs/roadmap/v3-pinned-review-packet.md#december-4-2026-decision-record).
+This amendment records those choices for the first harness-native v3 candidate only. The earlier proposal and fixture
+amendment are retained as historical/rehearsal material, not authority for other behavior. Existing LIM-2529 transfer,
+release, outbox and consent requirements remain in force except for the narrowly enumerated decision channel and
+pre-author boundary for this new route. The separate go was to record, then build and verify locally; no real transfer,
+live provider call, credentials, install, merge, deployment, release, capability activation or schema rollout is approved.
+
+- **Trusted macOS decisions.** The trusted local channel SHALL be available only when the same owner and the device are
+  independently verified. It SHALL cover only an explicit scoped local review lease, a distinct bounded author egress
+  decision, or fresh reconfirmation for one held same-owner item. Verify the helper and invocation independently of the
+  harness; bind the deliberate human decision to the exact rendered scope and, where applicable, preview, under a fresh
+  one-use challenge and current policy/consent. Refuse stale, mismatched, replayed or unverifiable decisions; Cancel
+  grants nothing. Neither mere presence, an agent, nor a device/app credential is approval. Cross-owner human consent,
+  standing rules and owner ceiling decisions remain on their applicable recent-browser routes. A ceiling only narrows.
+- **Bounded review lease.** Bind the read-only, no-tools lease to the verified owner/device, origin and executor
+  harness/session or thread and epoch, workstream/purpose and attempt lineage, exact checkout/revision and selected
+  snapshot, approved input scope, and explicit time, turn and resource limits. No Goal or second person's receipt is
+  required for this same-owner lease. No implicit history, shell, tools, live checkout traversal, writes or delegation.
+  Recheck current scope and authority at start, resume, each turn and result use; deny when they cannot be verified.
+  Expiry, revocation or exhaustion ends future authorization, not necessarily an in-flight runtime. A closed lease
+  cannot revive; a wider scope needs a new decision and lease.
+- **Separate author egress and grants.** A lease never authorizes egress. Bind the distinct author decision to that lease,
+  permitted input classes, purpose and limits, named destination/account/retention and current policy/consent. Redact the
+  complete canonicalizable request at origin before freezing, hashing and granting; no raw traces. Each transfer SHALL
+  have a fresh, independent, short-lived single-use grant for the exact redacted bytes and their length, bound to the
+  applicable actor, destination, attempt, decision and current policy/consent. Recheck authority and the actual bytes at
+  the dispatch boundary. Uncertain sends are not retried automatically. A result is untrusted; do not accept or use it
+  without the applicable redemption and current-authority checks. Returning above-metadata output to a cloud-backed
+  origin needs its own authority and exact-byte grant; otherwise return permissible status only.
+- **Provider path.** Use a brokered OpenAI Responses API integration with a dedicated API key, not stock Codex. The
+  broker is the sole external send path; no redirect, profile credential or OAuth reuse, direct worker egress, or
+  provider/account fallback. This is a choice of integration, not a configured account, a sanctioned live exercise, or
+  proof of containment, trusted authorization, or result-use enforcement. Local verification uses a mock and synthetic
+  input; no real credential or live request.
+- **Pre-author boundary.** For the new route, stage only at the origin before author approval. Do not create a remote
+  `pending_consent` row or notification, or disclose text, previews, source names/paths, artifact references, digests or
+  exact lengths, including through logs or telemetry. No coordination allowlist or wire schema is approved. Preserve
+  existing outbox and consent flows; do not apply a rehearsal envelope to the new route. After author approval, author
+  and recipient authority remain independent; a receipt rule permits receipt only. Claude Web is omitted.
+- **Held work.** Resume permits new eligible work but does not clear holds or extend deadlines. A held same-owner item
+  needs a fresh explicit decision for that live request, target binding, hold generation and original deadline under
+  current consent, policy and ceiling. Reconfirmation cannot enqueue, reuse a grant or claim. Cross-owner reconfirmation
+  uses the applicable recent-browser channel. A newer Pause, withdrawal, claim or expiry defeats an older decision.
+- **Canonical relay and schema.** Develop and check canonical relay and RELAY-05 only locally with disposable databases.
+  Recheck current scope and exact bytes, consume the relay grant and enqueue the matching payload atomically, and check
+  authority, hold and expiry again at claim. Take no hosted action. Hosted relay stays hard-off; hosted startup SHALL
+  enforce schema at most 36, never apply migration 37, and refuse schema 37 or greater without downgrading it. A route
+  flag is not a schema cap. This does not authorize rewriting migration history or rolling out a schema change.
+
+No trust is provisioned, independent approval supplied, or runtime evidence established by this text. Leave real paths
+unavailable wherever enforcement is unproven. Helper identity/provisioning and lifecycle, exact provider configuration
+and terms, broker dispatch/redemption and result-use protocol, any permitted relay fields and exact claim boundary,
+RELAY-05 database design/proof and SPEC-001 startup/rollback proof remain open where not fixed above. The newly authored
+contract and any material implementation choices need their own pinned review and disposition; do not infer those from
+Sean's decision on the earlier inputs.
