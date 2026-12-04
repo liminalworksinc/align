@@ -10,6 +10,8 @@ const R = "[REDACTED]";
 // Suffix match: "github_token" and "client_secret" are secret, "max_tokens" and "secretary" are not.
 const SECRET_KEY = /(?:api[_-]?key|apikey|secret|secret[_-]?key|token|passw(?:or)?d|private[_-]?key|access[_-]?key|credentials?|auth|authorization|session[_-]?key|cookie)$/i;
 
+export function isSecretField(key: string): boolean { return SECRET_KEY.test(key); }
+
 const PATTERNS: [RegExp, string | ((m: string, ...g: string[]) => string)][] = [
   // PEM private key blocks.
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, R],
@@ -74,7 +76,7 @@ export function scrubValue(v: unknown, depth = 0): unknown {
   if (v && typeof v === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
-      out[k] = SECRET_KEY.test(k) && val != null && val !== "" ? R : scrubValue(val, depth + 1);
+      out[k] = isSecretField(k) && val != null && val !== "" ? R : scrubValue(val, depth + 1);
     }
     return out;
   }
