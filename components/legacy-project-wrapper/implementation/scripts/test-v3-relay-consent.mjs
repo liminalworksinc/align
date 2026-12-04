@@ -234,6 +234,32 @@ test("v3 relay rehearsal", { timeout: 120_000 }, async (t) => {
     }
   });
 
+  await t.test("concurrent claim and sender withdrawal yield one terminal outcome", async () => {
+    const r = await propose(targetB.id);
+    expect(await decide(r, bob, "accept"), 200);
+    expect(await redeem(expect(await decide(r, alice, "allow_author"), 200), A), 200);
+    const [delivery, withdrawal] = await Promise.all([
+      transition(r, B, "claim"), decide(r, alice, "withdraw"),
+    ]);
+    const disclosed = delivery.status === 200;
+    if (disclosed) {
+      assert.equal(expect(delivery, 200).fixture, "hello");
+      expect(withdrawal, 409);
+      state(r, "delivered", payloads.message);
+      assert.equal(grantRow(r).voided_at, null);
+    } else {
+      expect(delivery, 409);
+      assert.equal(delivery.json.fixture, undefined);
+      assert.equal(expect(withdrawal, 200).status, "cancelled");
+      state(r, "cancelled");
+      assert.ok(grantRow(r).voided_at);
+    }
+    assert.ok(grantRow(r).consumed_at);
+    const replay = await transition(r, B, "claim");
+    expect(replay, 409);
+    assert.equal(replay.json.fixture, undefined);
+  });
+
   await t.test("standing rules cover receipt only; revoke or epoch change blocks delivery", async () => {
     const add = async () => expect(await write("/standing-rules", { sender_id: alice.id, kind: "message", max_payload_bytes: 64 }, bob), 200);
     const revoke = (id) => request("DELETE", `${url}/standing-rules`, { workspace_id: ws, id }, bob);
