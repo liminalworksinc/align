@@ -1158,6 +1158,8 @@ in a clean scratch home and exposed both workspace and supervision commands.
 
 ### [ ] ALIGN-005: Rehearse Pilot 1 coordination without activating it
 
+- **Follow-on prototype:** [MVP v3 local coordination contract](local-mvp-v3-contract.md). Freeze replay, bounded schemas, and local-only storage before isolated operator-authorized fixture work; do not activate Pilot 1 or add consent authority.
+
 - **Owner:** Local bridge and workspace control plane.
 - **Authority:** [Gate 0 audit](../GATE0_AUDIT.md), frozen at `daafbd78b5d09362fddf0d0186c0cee4a7cf5210` over baseline `d081ede4650d16d199a2c054564a01a0d989a483`. The local `pilot1/integration` branch merges the pinned control-plane, bridge, and three driver lanes. This is not a supervision cutover or a release.
 - **Local acceptance, 2026-12-03 (macOS, Node 26.3.0):** From the implementation worktree, `node scripts/test-pilot1-integration.mjs` passed seven groups and `node scripts/test-coordination.mjs` passed five. The rehearsal uses two synthetic people and workspaces, exact Test-IDP OAuth/PKCE app grants, distinct paired devices and workstreams, and distinct in-memory ACP and Codex protocol fixtures. Claude's SDK-shaped driver is covered separately. REST and MCP calls use actual loopback HTTP and isolated SQLite; only the test script pumps the outbox.
