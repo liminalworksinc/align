@@ -100,7 +100,13 @@ test("credential removal preserves scopes and SDK initialize without giving the 
     assert.equal(bearer, fixture);
     return { token: fixture, clientId: "fixture-client", scopes: requiredScopes };
   }, { required: true, requiredScopes });
-  const response = await handle(req);
+  const wrapped = new Proxy(req, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const response = await handle(wrapped);
   assert.equal(response.status, 200);
   const text = await response.text();
   assert.match(text, /"serverInfo"\s*:\s*\{\s*"name"\s*:\s*"test"/);
