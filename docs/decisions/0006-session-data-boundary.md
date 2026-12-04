@@ -11,6 +11,14 @@ product ("we need outside vendors, otherwise no point") and that every transfer 
 grant model. This ADR sets the boundary; ADR 0007 covers goal suggestions and ADR 0008 covers model limit checks and
 excerpts.
 
+## v3 addendum (2026-12-03, local integration branch)
+
+User-directed local implementation and synthetic verification only; the accepted production decision below is unchanged. See the [v3 transfer amendment](../../specs/align/transfer-authorization.md#v3-amendment-2026-12-03-local-integration-branch).
+
+- Existing raw trace collection stays local. Handoffs use scoped references and verified summaries, not automatic transcript injection. Spend, token budgets, and rule alerts reuse the local evidence; estimates and unknown usage are not metered amounts.
+- Same-owner orchestration is local only as long as the data stays on the machine. A stock Codex App Server handshake does not authorize provider input. Any above-metadata plan, file contents, or handback leaving the machine must satisfy the transfer decision below; a session, budget, or execution approval is not consent to share.
+- The Migration 37 relay proposal holds only metadata, a digest, and byte count while consent is pending. The sender retains redacted bytes at the source until independently authorized by the author and, across owners, the recipient. A recipient's browser Accept or standing rule permits receipt, not author egress. Exact, single-use grant consumption and content storage are atomic. Queued content is not raw trace storage. Deny, expired grants, revoked rules, and stale policy cannot make pending bytes visible.
+
 ## The rule for anything above metadata
 
 Every send above metadata needs a valid server-issued grant (PR #117). A grant is single use and names its recipient.
