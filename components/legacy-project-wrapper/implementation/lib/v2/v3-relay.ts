@@ -5,6 +5,7 @@ import { all, get, run, tx } from "./db";
 import { badRequest, conflict, notFound, V2Error } from "./errors";
 import type { DevicePrincipal } from "./devices";
 import { memberPrincipal } from "./workspaces";
+import { isUndelivered, undeliveredSql as undelivered } from "./v3-relay-lifecycle.mts";
 import { deleteExpiredRelayRequests } from "./v3-relay-retention.mts";
 import { isV3RelayEnabled } from "./v3-relay-policy.mts";
 
@@ -17,8 +18,7 @@ export type Kind = typeof kinds[number];
 // Exact allowlist replaces heuristic redaction in this rehearsal: no arbitrary text crosses the boundary.
 const fixtures = { message: '{"fixture":"hello"}', plan: '{"fixture":"docs_review"}' } as const;
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
-const undelivered = "'pending_consent','accepted_awaiting_payload','queued'";
-export const isUndelivered = (status: string) => ["pending_consent", "accepted_awaiting_payload", "queued"].includes(status);
+export { isUndelivered };
 export const ref = (prefix: string) => `${prefix}_${randomUUID()}`;
 export const needRelay = () => { if (!isV3RelayEnabled()) throw notFound(); };
 export function member(ws: string, user: string) {
@@ -213,11 +213,11 @@ function ruleBoundToRequest(r: RelayRequest, g: TransferGrant) {
 }
 
 export async function transitionV3Request(p: DevicePrincipal,ws:string,id:string,action:"claim"|"acknowledge"|"handback",
-  target?: { id:string; epoch:number }) {
+  target: { id:string; epoch:number }) {
   return tx(()=>{
     const now = Date.now();
     const r = relayRequest(ws,id,now);
-    if (target && (target.id !== r.target_session_id || target.epoch !== r.target_epoch)) throw notFound();
+    if (target.id !== r.target_session_id || target.epoch !== r.target_epoch) throw notFound();
     const s = boundTarget(r,now);
     if (p.deviceId !== s.device_id || p.user.id !== r.recipient_id || !p.grants.has(ws)) throw notFound();
     const expected={claim:"queued",acknowledge:"delivered",handback:"acknowledged"}[action];
