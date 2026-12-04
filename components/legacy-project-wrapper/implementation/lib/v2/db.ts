@@ -4,7 +4,7 @@ import path from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { config } from "../config";
 import { readChangeset, type CsChange, type CsRecord } from "./changeset.mts";
-import { SCHEMA_VERSION, type Sql } from "./core.mts";
+import { SCHEMA_VERSION, testIdpEnabled, type Sql } from "./core.mts";
 import { count } from "./plural.mts";
 import { flushExcerptStorage } from "./excerpt-retention.mts";
 import { backfillChangeElements } from "./change-elements.mts";
@@ -39,10 +39,29 @@ function lockDown(file: string) {
   }
 }
 
+// Schema 37 remains available only for explicitly configured local rehearsal startup, not ordinary startup.
+// Keep both ceilings independent of MIGRATIONS.length and of ALIGN_V3_RELAY (a route flag).
+const STABLE_SCHEMA_MAX = 36;
+const DISPOSABLE_SCHEMA_MAX = 37;
+const startupSchemaMax = () => testIdpEnabled() ? DISPOSABLE_SCHEMA_MAX : STABLE_SCHEMA_MAX;
+
+function supportedVersion(d: DatabaseSync, max: number): number {
+  const { user_version: version } = d.prepare("PRAGMA user_version").get() as { user_version: number };
+  if (version > max || version < 0) throw new Error(`Align database schema ${version} is not supported by this startup (maximum ${max}); database was not downgraded`);
+  return version;
+}
+
 function connect(file: string, busyMs: number): DatabaseSync {
   const d = new DatabaseSync(file, { enableForeignKeyConstraints: true, timeout: busyMs });
-  d.exec(`PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${busyMs}; PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON;`);
-  return d;
+  try {
+    // Refuse unsupported files before changing journal mode or running either set of migrations.
+    supportedVersion(d, startupSchemaMax());
+    d.exec(`PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${busyMs}; PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON;`);
+    return d;
+  } catch (error) {
+    d.close();
+    throw error;
+  }
 }
 
 /** Open both connections once per process (shared across route bundles through globalThis). */
@@ -54,10 +73,15 @@ export function openDb(): V2Db {
   const file = dbFile();
   const auth = connect(file, 5000);
   lockDown(file);
-  const domain = connect(file, 0);
-  lockDown(file);
-  g.__alignV2Db = { file, domain, auth, stmts: new Map() };
-  return g.__alignV2Db;
+  try {
+    const domain = connect(file, 0);
+    lockDown(file);
+    g.__alignV2Db = { file, domain, auth, stmts: new Map() };
+    return g.__alignV2Db;
+  } catch (error) {
+    auth.close();
+    throw error;
+  }
 }
 
 export const authDb = () => openDb().auth;
@@ -1979,14 +2003,20 @@ if (MIGRATIONS.length !== SCHEMA_VERSION) throw new Error(`lib/v2/core.mts SCHEM
 
 export function migrate() {
   const d = openDb().domain;
-  const current = Number((d.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
-  if (current >= MIGRATIONS.length) return lockDown(openDb().file);
+  const max = Math.min(startupSchemaMax(), MIGRATIONS.length);
+  if (supportedVersion(d, max) === max) return lockDown(openDb().file);
   // Rebuilding a table (drop, then rename the copy) needs foreign keys off; it can't change inside a transaction.
   d.exec("PRAGMA foreign_keys = OFF");
   try {
-    for (let v = current; v < MIGRATIONS.length; v++) {
+    for (;;) {
       d.exec("BEGIN IMMEDIATE");
       try {
+        // Re-read under the writer lock: a previous startup may have already committed a step.
+        const v = supportedVersion(d, max);
+        if (v === max) {
+          d.exec("COMMIT");
+          break;
+        }
         const migration = MIGRATIONS[v];
         d.exec(migration);
         const skippedBases = /\bCREATE TABLE v2_change_request_elements\s*\(/.test(migration) ? backfillChangeElements(d) : 0;
