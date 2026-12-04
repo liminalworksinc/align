@@ -19,6 +19,7 @@
     "build:gate-shim": "mkdir -p native/align-gate-shim/bin && GOENV=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 go build -C native/align-gate-shim -trimpath -ldflags='-s -w' -o bin/align-gate-shim .",
     "test:gate-shim": "npm run build:gate-shim && npm run build && ALIGN_GATE_SHIM_REQUIRED=1 node --test --test-concurrency=1 test/supervision/align-hook.test.ts test/supervision/gate-shim-parity.test.ts test/supervision/gate-install.test.ts",
     "test:gate-shim:perf": "npm run build:gate-shim && ALIGN_GATE_SHIM_COLD_BENCH=1 node --expose-gc --test --test-concurrency=1 test/supervision/perf/gate-hook.bench.test.ts",
+    "gate:rehearse": "node dist/supervision/install/gate-live-install.js",
     "gate:fixture": "node dist/supervision/install/gate-install.js",
     "prepack": "npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",

@@ -47,4 +47,6 @@ The directory and launch environment are trusted same-UID test inputs; mode bits
 and verified descriptors do not enforce immutability against the owner or
 constitute authorization. Repeated calls with the same synthetic binding are
 possible before expiry (used for benchmarking); this is not a replay ledger.
-Production activation and live hook/subagent coverage remain open.
+Production activation and live hook/subagent coverage remain open. See the
+[disposable installation rehearsal](REHEARSAL.md) for staging, rollback, and
+the documented host-contract gaps.
