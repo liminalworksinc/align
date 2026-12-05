@@ -15209,7 +15209,13 @@ try {
           new URL(page.url()).hash === "#change-requests" && await fits());
         await openReview();
         await click(`[data-goal-review-question="${idle.id}"] a`, "Drop this goal");
-        await click("#drop-goal button", "Drop this goal");
+        // The button shows while the page is still loading and scrolling to it, and a click in that moment can miss.
+        // So the click is repeated until the confirmation is there. Only the button that opens it is ever clicked.
+        const confirming = () => page.$eval("#drop-goal", (e) => e.innerText.includes("Confirm: drop the goal")).catch(() => false);
+        for (let tries = 0; tries < 10 && !(await confirming()); tries++) {
+          await click("#drop-goal button", "Drop this goal").catch(() => null);
+          await page.waitForFunction(() => document.querySelector("#drop-goal")?.innerText.includes("Confirm: drop the goal"), { timeout: 1500 }).catch(() => null);
+        }
         check("LIM-2525 (390px): the existing drop confirmation opens without a goal write",
           (await text("#drop-goal")).includes("Confirm: drop the goal") && await fits());
         await page.goto(`${app}/goals?review=1#goal-list-review`, { waitUntil: "domcontentloaded" });

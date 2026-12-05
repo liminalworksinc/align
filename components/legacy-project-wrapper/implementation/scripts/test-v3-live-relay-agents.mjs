@@ -7,7 +7,7 @@
 // its windows from a script. It proves the signed format end to end and nothing about a person at a Mac. No model is
 // called and nothing leaves loopback.
 //
-// Run after `next build`, from a worktree:  node --test scripts/test-v3-live-relay-agents.mjs
+// Run after `next build`:  node --test scripts/test-v3-live-relay-agents.mjs
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";

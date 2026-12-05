@@ -12,7 +12,11 @@ import path from "node:path";
 const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
 
 export async function createCoordinationFixture({ production = false } = {}) {
-  assert.notEqual(git("rev-parse", "--absolute-git-dir"), git("rev-parse", "--path-format=absolute", "--git-common-dir"), "Run in an isolated Git worktree");
+  // A dev server writes into the checkout and holds its lock, so it needs a worktree of its own. A production start
+  // only reads the build that is already there, as the other gate steps do, so it also runs in a plain clone.
+  if (!production) {
+    assert.notEqual(git("rev-parse", "--absolute-git-dir"), git("rev-parse", "--path-format=absolute", "--git-common-dir"), "Run in an isolated Git worktree");
+  }
   const data = mkdtempSync(path.join(tmpdir(), "align-coordination-"));
   const portServer = createServer().listen(0, "127.0.0.1");
   await once(portServer, "listening");
