@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Gate runner. Usage: scripts/test-all.sh <port>   (run from a worktree; test-v2 also uses <port>+1)
-# Runs in fixed order: lint, typecheck, syntax (node --check on every script), paste-lines, test-admin, invite-races and budgets (no server), test-v2,
-# test-oauth and test-agent-live (each starts its own production servers on <port>; the last two reuse the build test-v2
+# Runs in fixed order: lint, typecheck, syntax (node --check on every script), paste-lines, test-admin, invite-races, budgets, the live relay's
+# schema test and the migration drill (no server), test-v2, test-oauth, the live relay end to end (twice: scripted clients, then the agent's own client) and test-agent-live (each starts its own production servers on <port>; the last three reuse the build test-v2
 # made), then the align-agent package tests.
 # One summary line per step; exits non-zero if any step fails.
 set -u
@@ -39,12 +39,21 @@ step invite-races node scripts/test-invite-races.mjs
 step budgets node scripts/test-budgets.mjs
 # LIM-2529 outbox and receipt preview: off by default, stand-in data keeps the spec's rules (no server).
 step transfer-preview node scripts/test-transfer-preview.mjs
+# The live relay's database rules and approval format against the local agent's own code, and the schema 36 to 37 to 38
+# backup, migrate and restore drill (no server).
+step live-relay-schema node --test --test-reporter=tap scripts/test-v3-live-relay-schema.mjs
+step migration-drill node --test --test-reporter=tap scripts/test-migration-upgrade.mjs
 
 # ---- servers: each test starts its own production servers on <port> ----
 # The v2 server (docs/v2/WIRE.md): Mode L sign-in and local owner, the edge, Mode L with the test identity provider, hosted.
 step test-v2 node scripts/test-v2.mjs "$PORT"
 # Connected AI apps: the OAuth server and the MCP endpoint, Mode L and hosted (reuses the build test-v2 made).
 step test-oauth node scripts/test-oauth.mjs "$PORT" --no-build
+# The live relay between two people's computers, on a production server at schema 38 (reuses the build; picks its own port).
+step live-relay node --test --test-reporter=tap scripts/test-v3-live-relay.mjs
+# The same relay with nothing stubbed between the two computers: each person signs in with the real `align login` and
+# each computer runs the agent's own relay client over HTTP (reuses the build; picks its own port).
+step live-relay-agents node --test --test-reporter=tap scripts/test-v3-live-relay-agents.mjs
 # The real align CLI and hooks (packages/align-agent) against a real Mode L server: limits, accepted asks, the asks feed,
 # the drift notice, share --past, requests and goal holds (reuses the build test-v2 made; builds the agent's dist/).
 step test-agent-live node scripts/test-agent-live.mjs "$PORT" --no-build
@@ -72,13 +81,15 @@ count "$LOGDIR/budgets.log" '^test-budgets: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/transfer-preview.log" '^test-transfer-preview: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/invite-races.log" '^test-invite-races: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/test-agent-live.log" '^([0-9]+) passed, ([0-9]+) failed$'
-MCP_PASS="$(sed -nE 's/^# pass ([0-9]+)$/\1/p' "$LOGDIR/mcp-authority.log")"
-MCP_FAIL="$(sed -nE 's/^# fail ([0-9]+)$/\1/p' "$LOGDIR/mcp-authority.log")"
-if [[ -n "$MCP_PASS" && -n "$MCP_FAIL" ]]; then
-  TOTAL_PASS=$((TOTAL_PASS + MCP_PASS)); TOTAL_FAIL=$((TOTAL_FAIL + MCP_FAIL))
-else
-  TOTAL_FAIL=$((TOTAL_FAIL + 1))
-fi
+for s in mcp-authority live-relay-schema migration-drill live-relay live-relay-agents; do # node:test steps report "# pass N" and "# fail N"
+  TAP_PASS="$(sed -nE 's/^# pass ([0-9]+)$/\1/p' "$LOGDIR/$s.log" 2>/dev/null)"
+  TAP_FAIL="$(sed -nE 's/^# fail ([0-9]+)$/\1/p' "$LOGDIR/$s.log" 2>/dev/null)"
+  if [[ -n "$TAP_PASS" && -n "$TAP_FAIL" ]]; then
+    TOTAL_PASS=$((TOTAL_PASS + TAP_PASS)); TOTAL_FAIL=$((TOTAL_FAIL + TAP_FAIL))
+  else
+    TOTAL_FAIL=$((TOTAL_FAIL + 1))
+  fi
+done
 AGENT_PASS="$(grep -Eo '^(#|ℹ) pass [0-9]+' "$LOGDIR/align-agent.log" 2>/dev/null | awk '{s+=$3} END {print s+0}')"
 AGENT_FAIL="$(grep -Eo '^(#|ℹ) fail [0-9]+' "$LOGDIR/align-agent.log" 2>/dev/null | awk '{s+=$3} END {print s+0}')"
 if [ "$AGENT_PASS" -eq 0 ]; then TOTAL_FAIL=$((TOTAL_FAIL + 1)); fi

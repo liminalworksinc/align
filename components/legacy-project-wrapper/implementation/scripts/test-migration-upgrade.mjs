@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Disposable schema 36 → 37 and cold restore from a pre-upgrade SQLite backup. No server, account, or hosted volume.
+// Disposable schema 36 → 37 → 38, with a WAL-aware backup before each step and a cold restore from each. No server,
+// account, or hosted volume. Each step is the production migrate() under an explicit ALIGN_SCHEMA_MAX.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { registerHooks } from "node:module";
@@ -12,8 +13,11 @@ import { runInNewContext } from "node:vm";
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const LIB = new URL("../lib/", import.meta.url).href;
 const SOURCE = 36;
-const TARGET = 37;
+const MID = 37;
+const TARGET = 38;
 const RELAY_TABLES = ["v3_relay_requests", "v3_relay_sessions", "v3_standing_rules", "v3_transfer_grants"];
+const LIVE_TABLES = ["v3_approval_key_requests", "v3_approval_keys", "v3_delivery_grants", "v3_handoffs", "v3_person_rules",
+  "v3_relay_accounts", "v3_relay_decisions", "v3_relay_seq"];
 
 const hook = registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -27,7 +31,7 @@ const hook = registerHooks({
 });
 const { dbFile, migrate, openDb } = await import("../lib/v2/db.ts");
 const { SCHEMA_VERSION } = await import("../lib/v2/core.mts");
-const { isV3RelayEnabled } = await import("../lib/v2/v3-relay-policy.mts");
+const { isV3RelayEnabled, isV3LiveRelayOn } = await import("../lib/v2/v3-relay-policy.mts");
 hook.deregister();
 
 function query(db, sql) {
@@ -44,6 +48,9 @@ function verifyDb(db, version) {
 }
 function legacySchema(db) {
   return query(db, "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE tbl_name NOT GLOB 'v3_*' ORDER BY name");
+}
+function schemaOf(db, tables) {
+  return query(db, `SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE tbl_name IN (${tables.map(t => `'${t}'`).join(",")}) ORDER BY name`);
 }
 function relayTables(db) {
   return query(db, "SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'v3_*' ORDER BY name").map(row => row.name);
@@ -69,7 +76,7 @@ function seed36(db) {
   assert.ok(literals, "expected migration literals from the retained runner");
   const migrations = runInNewContext(literals[1]);
   assert.equal(migrations.length, SCHEMA_VERSION);
-  // Schema 36 fixture bootstrap only. The actual 36→37 step uses migrate(), not this extraction.
+  // Schema 36 fixture bootstrap only. The actual 36→37 and 37→38 steps use migrate(), not this extraction.
   db.exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA foreign_keys=OFF;
     CREATE TABLE ba_user (id TEXT PRIMARY KEY, name TEXT, email TEXT);
     CREATE TABLE ba_passkey (id TEXT PRIMARY KEY);
@@ -100,17 +107,34 @@ function seed36(db) {
     COMMIT;`);
 }
 
-test("populated v36 upgrade is additive, repeatable, and recoverable from a WAL-aware backup", async () => {
+async function restore(from, dir, version) {
+  process.env.ALIGN_DATA_DIR = dir;
+  const file = dbFile();
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const saved = new DatabaseSync(from, { readOnly: true });
+  try {
+    verifyDb(saved, version);
+    await backup(saved, file);
+  } finally { saved.close(); }
+  return file;
+}
+
+test("populated v36 upgrades to 37 and then 38: additive, repeatable, and recoverable from a backup taken before each step", async () => {
   assert.equal(SCHEMA_VERSION, TARGET);
   assert.equal(globalThis.__alignV2Db, undefined);
   const dir = mkdtempSync(join(ROOT, ".migration-test-"));
-  const env = { ALIGN_DATA_DIR: process.env.ALIGN_DATA_DIR, HOSTED: process.env.HOSTED, ALIGN_V3_RELAY: process.env.ALIGN_V3_RELAY };
-  const previousVersionBackup = join(dir, "schema36-backup.sqlite");
+  const env = { ALIGN_DATA_DIR: process.env.ALIGN_DATA_DIR, HOSTED: process.env.HOSTED, ALIGN_V3_RELAY: process.env.ALIGN_V3_RELAY,
+    ALIGN_SCHEMA_MAX: process.env.ALIGN_SCHEMA_MAX, ALIGN_TEST_IDP: process.env.ALIGN_TEST_IDP };
+  const backup36 = join(dir, "schema36-backup.sqlite");
+  const backup37 = join(dir, "schema37-backup.sqlite");
   process.env.ALIGN_DATA_DIR = join(dir, "original");
   process.env.HOSTED = "";
   process.env.ALIGN_V3_RELAY = "";
+  delete process.env.ALIGN_TEST_IDP;
+  delete process.env.ALIGN_SCHEMA_MAX;
   try {
     assert.equal(isV3RelayEnabled(), false);
+    assert.equal(isV3LiveRelayOn(), false);
     const original = dbFile();
     mkdirSync(dirname(original), { recursive: true, mode: 0o700 });
     const seed = new DatabaseSync(original);
@@ -122,40 +146,76 @@ test("populated v36 upgrade is additive, repeatable, and recoverable from a WAL-
       before = snapshot(seed);
       schema = legacySchema(seed);
       // Do not copy the .sqlite file while its uncheckpointed transactions are in the WAL.
-      await backup(seed, previousVersionBackup);
+      await backup(seed, backup36);
     } finally { seed.close(); }
 
-    function verifyUpgrade() {
+    let relaySchema;
+    /** Start under a ceiling and check the result: nothing older changed, and only the expected tables were added. */
+    function verifyUpgrade(max, version = max) {
+      if (max === undefined) delete process.env.ALIGN_SCHEMA_MAX;
+      else process.env.ALIGN_SCHEMA_MAX = String(max);
       migrate();
       const db = openDb().domain;
-      verifyDb(db, TARGET);
+      verifyDb(db, version);
       assert.deepEqual(legacySchema(db), schema);
       assert.deepEqual(snapshot(db), before);
-      assert.deepEqual(relayTables(db), RELAY_TABLES);
-      for (const table of RELAY_TABLES) assert.equal(db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n, 0);
+      const expected = version >= TARGET ? [...RELAY_TABLES, ...LIVE_TABLES].sort() : version >= MID ? RELAY_TABLES : [];
+      assert.deepEqual(relayTables(db), expected);
+      for (const table of expected) {
+        assert.equal(db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n, table === "v3_relay_seq" ? 1 : 0, table);
+      }
+      if (version === MID) relaySchema ??= schemaOf(db, RELAY_TABLES);
+      if (version >= TARGET) assert.deepEqual(schemaOf(db, RELAY_TABLES), relaySchema, "migration 38 leaves the schema 37 tables as they were");
       assert.equal(isV3RelayEnabled(), false, "migrating does not enable the relay");
+      assert.equal(isV3LiveRelayOn(), false, "migrating does not enable the relay");
+      return db;
     }
-    verifyUpgrade();
+
+    // Ordinary startup stays on the stable schema.
+    verifyUpgrade(undefined, SOURCE);
     closeAppDb();
-    verifyUpgrade(); // startup with schema 37 is a no-op and preserves all rows after reopen
+    // 36 → 37.
+    const at37 = verifyUpgrade(MID);
+    await backup(at37, backup37);
+    closeAppDb();
+    verifyUpgrade(MID); // startup with schema 37 is a no-op and preserves all rows after reopen
+    closeAppDb();
+    // 37 → 38.
+    verifyUpgrade(TARGET);
+    closeAppDb();
+    verifyUpgrade(TARGET); // and so is startup with schema 38
+    closeAppDb();
+    // A lower ceiling refuses the newer file and leaves it as it is.
+    process.env.ALIGN_SCHEMA_MAX = String(MID);
+    assert.throws(() => migrate(), /database was not downgraded/);
+    assert.equal(globalThis.__alignV2Db, undefined);
+    const untouched = new DatabaseSync(original, { readOnly: true });
+    try { verifyDb(untouched, TARGET); } finally { untouched.close(); }
+
+    // Restore the backup taken before 38: the file is schema 37 again, runs at 37, and can take the step again.
+    const restored37 = await restore(backup37, join(dir, "restored37"), MID);
+    const cold37 = new DatabaseSync(restored37, { readOnly: true });
+    try {
+      verifyDb(cold37, MID);
+      assert.deepEqual(relayTables(cold37), RELAY_TABLES);
+      assert.deepEqual(legacySchema(cold37), schema);
+      assert.deepEqual(snapshot(cold37), before);
+    } finally { cold37.close(); }
+    verifyUpgrade(MID);
+    closeAppDb();
+    verifyUpgrade(TARGET);
     closeAppDb();
 
-    process.env.ALIGN_DATA_DIR = join(dir, "restored");
-    const restoredFile = dbFile();
-    mkdirSync(dirname(restoredFile), { recursive: true, mode: 0o700 });
-    const saved = new DatabaseSync(previousVersionBackup, { readOnly: true });
+    // Restore the backup taken before 37: schema 36 again, and one start can take both steps.
+    const restored36 = await restore(backup36, join(dir, "restored36"), SOURCE);
+    const cold36 = new DatabaseSync(restored36, { readOnly: true });
     try {
-      verifyDb(saved, SOURCE);
-      await backup(saved, restoredFile);
-    } finally { saved.close(); }
-    const restored = new DatabaseSync(restoredFile, { readOnly: true });
-    try {
-      verifyDb(restored, SOURCE);
-      assert.deepEqual(relayTables(restored), []);
-      assert.deepEqual(legacySchema(restored), schema);
-      assert.deepEqual(snapshot(restored), before);
-    } finally { restored.close(); }
-    verifyUpgrade(); // recovered database can take the production migration again
+      verifyDb(cold36, SOURCE);
+      assert.deepEqual(relayTables(cold36), []);
+      assert.deepEqual(legacySchema(cold36), schema);
+      assert.deepEqual(snapshot(cold36), before);
+    } finally { cold36.close(); }
+    verifyUpgrade(TARGET);
   } finally {
     closeAppDb();
     for (const [key, value] of Object.entries(env)) {

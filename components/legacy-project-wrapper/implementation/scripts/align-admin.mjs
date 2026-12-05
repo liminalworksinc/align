@@ -40,6 +40,7 @@ import {
   V1_CODE_RE,
   RESTORE_DAYS,
   SCHEMA_VERSION,
+  STABLE_SCHEMA_VERSION,
   accessRequest,
   approveAccessRequest,
   codeEmail,
@@ -155,12 +156,13 @@ if (hosted && process.env.ALIGN_TEST_NOW) fail("ALIGN_TEST_NOW is not allowed wh
 const d = new DatabaseSync(file, { enableForeignKeyConstraints: true, timeout: 5000 });
 d.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA secure_delete = ON;");
 const version = Number(d.prepare("PRAGMA user_version").get().user_version);
-if (version !== SCHEMA_VERSION) {
+// Hosted startup stops at STABLE_SCHEMA_VERSION; local rehearsal startup goes to SCHEMA_VERSION. Both are supported.
+if (version < STABLE_SCHEMA_VERSION || version > SCHEMA_VERSION) {
   d.close();
   fail(
-    version < SCHEMA_VERSION
-      ? "This database has not been migrated by this version of Align. Start the current server once so it migrates the database, then try again."
-      : "This database is newer than this script. Run the script from the same version of Align as the server.",
+    version < STABLE_SCHEMA_VERSION
+      ? `This database is at schema ${version} and has not been migrated by this version of Align, which supports ${STABLE_SCHEMA_VERSION} through ${SCHEMA_VERSION}. Start the current server once so it migrates the database, then try again.`
+      : `This database is at schema ${version}, newer than this script supports (${STABLE_SCHEMA_VERSION} through ${SCHEMA_VERSION}). Run the script from the same version of Align as the server.`,
   );
 }
 /** The same three helpers lib/v2/db.ts gives the app (lib/v2/core.mts's Sql). */

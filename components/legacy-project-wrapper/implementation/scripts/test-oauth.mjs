@@ -1678,7 +1678,8 @@ try {
   // Every server in this test loads the network stand-ins (scripts/oauth-test-net.mjs) and reaches the document server.
   const net = { NODE_OPTIONS: `--import ${pathToFileURL(path.join(ROOT, "scripts/oauth-test-net.mjs")).href}`, ALIGN_TEST_DOC_PORT: String(await startDocServer(tmp)) };
   const dataDir = path.join(tmp, "data");
-  const common = { ...net, ALIGN_DATA_DIR: dataDir, BETTER_AUTH_SECRET, ALIGN_SECRET };
+  // The hosted phase continues on the local phase's database, so both stay at the schema hosted startup accepts.
+  const common = { ...net, ALIGN_DATA_DIR: dataDir, BETTER_AUTH_SECRET, ALIGN_SECRET, ALIGN_SCHEMA_MAX: "36" };
   await local({ ...common, ALIGN_TEST_IDP: "1" });
   const hostedEnv = {
     ...common,

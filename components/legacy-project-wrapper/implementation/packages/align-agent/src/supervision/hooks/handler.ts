@@ -4,6 +4,8 @@ import { stmt } from "../db/open.ts";
 // closed (the call is denied).
 import type { Db } from "../db/open.ts";
 import { checkGuardrails } from "../engine/guardrails.ts";
+import { gateArmed } from "../v3/armed.ts";
+import { gateCall } from "../v3/gate-local.ts";
 import { ingestEvent, markIdle, recordPrompt, touchSession, type EventStatus } from "../engine/ingest.ts";
 import { confirmRelayDelivery, drain, formatMessages, guardrailContext, latchFor, openEscalation, quotedMessageIds, resolveOpenEscalations, type Mode, type MessageRow } from "../engine/mailbox.ts";
 import { hashFile, isCodeModeScript, normalizeTool } from "../engine/normalize.ts";
@@ -263,7 +265,7 @@ export function recordSteeringInterrupt(db: Db, input: HookInput, now: number): 
   recordToolAttempt(db, input, tool, now, "denied", "supervisor interrupt");
 }
 
-function preTool(db: Db, home: string | null, input: HookInput, now: number, observeOnly: boolean, deniedReason: string | null, enforceGuardrails: boolean): HookOutput {
+function preTool(db: Db, home: string | null, input: HookInput, now: number, observeOnly: boolean, deniedReason: string | null, enforceGuardrails: boolean, enforceGate: boolean): HookOutput {
   const session = ensureSession(db, input, now);
   captureRulesIfNew(db, input, now);
   const tool = normalizeTool(input.tool_name, input.tool_input, session.cwd);
@@ -287,6 +289,17 @@ function preTool(db: Db, home: string | null, input: HookInput, now: number, obs
         record("denied", "supervisor interrupt");
         return denyOutput(input.flavor, `${formatMessages(interrupts)}\n\nThis tool call was not run. Follow the supervisor's message before continuing.`);
       }
+    }
+  }
+  // The v3 gate: an agent started in a shell is pointed at the Align tools, the directory holding Align's keys is
+  // closed, and the commands that widen what Align may do are left to the person. The hook client has applied it
+  // already and reported a denial above. This is the same check for a client that asks the daemon to decide. With
+  // v3 never turned on it is one look at one path.
+  if (enforceGate && home && gateArmed(home)) {
+    const gate = gateCall(home, { tool_name: input.tool_name, tool_input: input.tool_input, cwd: input.cwd ?? session.cwd ?? null });
+    if (gate) {
+      record("denied", "v3 gate");
+      return denyOutput(input.flavor, gate);
     }
   }
   if (!observeOnly || enforceGuardrails) {
@@ -367,7 +380,8 @@ function recordUsage(db: Db, input: HookInput, now: number): number {
   return n;
 }
 
-export function handleHook(db: Db, home: string | null, input: HookInput, now = Date.now(), observeOnly = false, deniedReason: string | null = null, enforceGuardrails = false): HookOutput {
+export function handleHook(db: Db, home: string | null, input: HookInput, now = Date.now(), observeOnly = false, deniedReason: string | null = null, enforceGuardrails = false,
+  enforceGate = !observeOnly || enforceGuardrails): HookOutput {
   if (!input.session_id) return input.flavor === "claude" || input.flavor === "codex" ? ok() : json({});
   switch (input.event) {
     case "ignore":
@@ -405,7 +419,7 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       return contextOutput(input, formatMessages(deliver(db, input, ["next_turn", "mid_turn_advisory"], now)));
     }
     case "pre_tool":
-      return preTool(db, home, input, now, observeOnly, deniedReason, enforceGuardrails);
+      return preTool(db, home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate);
     case "post_tool":
     case "post_tool_failure":
       return postTool(db, input, now, observeOnly);

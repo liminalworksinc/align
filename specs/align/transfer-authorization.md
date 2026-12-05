@@ -428,3 +428,415 @@ and terms, broker dispatch/redemption and result-use protocol, any permitted rel
 RELAY-05 database design/proof and SPEC-001 startup/rollback proof remain open where not fixed above. The newly authored
 contract and any material implementation choices need their own pinned review and disposition; do not infer those from
 Sean's decision on the earlier inputs.
+
+## December 4, 2026 amendment: live review, change and requests between people
+
+**Status: user-directed local build, verified locally.** Later on December 4 Sean directed that v3 be made code complete
+on real content: a same-owner review, changes to the local repository with undo, and requests between two people. For
+this build every reviewer's sign-off was assumed, and a dedicated provider key was supplied for opt-in live checks with
+the cheapest model. This amendment records what that build does, after a review of the first build found gaps that
+were then closed: what a signed decision is held to, who may turn v3 on, where the hook rules are decided, which
+folder a session may ask about, and which session a person's words may reach. For the live path it replaces the parts of the bounded
+same-owner amendment named below. The fixture and rehearsal modules stay as test doubles. Push, pull requests, merge,
+deployment, raising the hosted schema cap, enabling requests between people on a hosted server, and the first
+`align v3 on` on a real profile each still need their own decision.
+
+The friction budget is part of this contract: one approval window per repository, one per person and direction, one
+tool call per ask, and no setting after `align v3 on`.
+
+### What this replaces
+
+- **Per-lease approval becomes a rule.** The first ask in a repository shows one window. "Always for this repo" creates
+  a standing rule signed by the Mac's approval key; "Allow once" covers that one ask; Cancel creates nothing. Later asks
+  under a valid rule show no window.
+- **"No tools, no writes" becomes two paths.** A review still has no tools and runs in the daemon. A change runs the
+  executor in a sealed container, and its only product is a checked patch.
+- **Provider path.** The live transport posts to `https://api.openai.com/v1/responses` with a dedicated key. The owned
+  mock remains the test transport. Live checks are opt-in and use the cheapest model.
+- **Trusted macOS decisions cover a person.** The same approval key signs a rule for one person, one workspace and one
+  direction. Its public half is registered with the server only after its owner confirms it in a recently signed-in
+  browser session.
+- **Schema.** The live relay's tables are migration 38. Migration 37 is unchanged. Ordinary startup still stops at 36.
+
+### Requirement: One command turns it on, and off
+
+`align v3 on` SHALL enroll the approval key, take the provider key once (a file, the environment, or a hidden prompt)
+and store it with mode 0600, check the key with one small fixed request that carries no code, choose the first model the
+account offers from the shipped list, fetch the container image, and write the switch last so a failed setup leaves v3
+off. When the computer is signed in to an Align server it SHALL also turn requests between people on, unless
+`--no-requests` is given. `align v3 off` SHALL remove the switch first, end every rule, stop containers, end each
+person's rule on the server, and keep the record of what was sent. It keeps the provider key and approval key unless
+`--forget-keys` is given. With v3 off the tool catalog is unchanged and nothing is written.
+
+Turning v3 on takes a person at the Mac. The first time, the window is the one that creates the approval key. Later,
+when the key exists and v3 is off, `align v3 on` shows a window that the key signs. The provider key is stored and the
+switch is written only after that window is approved: closed, run out or not shown, it changes nothing.
+
+Each check of the provider key leaves this machine, so each is recorded as a transfer before its first byte is
+written, with the model it tried, the outcome, and tokens and cost when the provider reports them. When the record
+cannot be written, nothing is sent.
+
+Shipped defaults: a daily limit of $5, 512 KB of input per request, 20 turns and 30 minutes per conversation, 20 model
+steps and 10 minutes per change. A model with no price row is costed at the highest shipped rate.
+
+#### Scenario: First review after setup
+
+- **WHEN** a person runs `align v3 on` in a new Align home and then asks their coding app for a review
+- **THEN** the review needs no further setting and shows exactly one window
+
+### Requirement: A rule is one signed decision, checked on every use
+
+The window SHALL show the text the decision signs: the repository, what the executor may do, the provider host and
+path, account label, model and retention, that secrets are removed first, which coding apps results return to, today's
+limit, and the size of the first request. The rule binds the owner's approval key, the repository identity, the
+destination, a fingerprint of the provider key, the allowed actions, the change scope and the policy revision. The
+daemon SHALL verify the signature and bindings on every ask. A change of provider, account label, retention or model,
+or a replaced provider key, suspends the rule until the window is shown again. The fingerprint is checked once more
+against the key in the request at the moment it is written. `align v3 revoke`, `align v3 off` and a new approval key end rules at once. No rule widens by itself, and no
+tool argument, model output or received request can create one.
+
+Each window is a challenge with a nonce, a 120 second expiry and the hash of the statement. Its id is derived, not
+random: SHA-256 over the nonce, over what the decision is for, and over the one request it answers when there is one.
+What a decision is for is a rule's kind, subject and binding, or a limit and its amount, or the pause it lifts. The
+helper signs canonical JSON of the decision, which carries that id. A signed decision moved to another repository,
+destination, person, amount or request no longer matches its own id, and "Allow once" covers the exact request that
+was shown and no other. The Align server computes the same value for a person rule. The daemon SHALL refuse a stale,
+replayed, edited, moved or wrong-key decision and SHALL consume the challenge in the transaction that creates the
+rule. The kinds of decision are `enroll`, `repo_rule`, `person_rule`, `raise_limit`, `scope` and `resume`. An
+enrollment is signed only by the key it creates, and the helper never lets a key already in use sign one.
+
+The window SHALL come up within 500 ms of the request and in front. A request builds its snapshot and chooses its
+files before the first window, because the window states the size of the first request and "Allow once" binds the
+exact request. The window program reports when it put its window in front, and `align v3 status` shows the time from
+the request for the last window, so the figure can be read after any real window. See the verification status for
+what was measured.
+
+Work nobody asked for at the keyboard never opens a window. It runs only under a standing rule that already covers it.
+
+#### Scenario: A decision is presented a second time
+
+- **WHEN** a signed decision that already created a rule is presented again
+- **THEN** it is refused as used and no second rule is created
+
+#### Scenario: A decision is moved to something else
+
+- **WHEN** a decision signed for one repository, person, amount or request is presented for another
+- **THEN** it is refused, because it no longer matches the id it signed
+
+#### Scenario: The provider key is replaced
+
+- **WHEN** the provider key is replaced after a repository was approved
+- **THEN** the next ask shows the window again, and nothing is sent with the new key under the old approval
+
+### Requirement: One call does the whole ask
+
+`align_review` and `align_change` SHALL each take the request in one call and return the finished result. The
+repository is the one the coding app's session works in: the program a coding app starts to reach Align reports the
+folder it was started in, so the agent passes nothing. `cwd` is optional there. Given, it must be inside that folder or
+in the same repository, linked worktrees included, and any other folder is refused with `outside_session` before
+anything is read. A client that reports no folder must pass an absolute `cwd` and is refused with `folder_unknown`
+without one. A call still running after its wait (45 seconds unless the caller asks otherwise)
+returns a handle, and `align_wait` returns the rest. A later ask in the same coding app session and repository
+continues the same conversation for 30 minutes with a fresh snapshot each time. Remembered turns are compact: the files
+are sent again as they are now, not repeated from history, and resent history is at most a quarter of the input limit.
+
+When input exceeds the limit the daemon SHALL keep the uncommitted diff, then files named in the ask, then other files
+by relevance, and SHALL say what it left out. Files nobody changed or named share 128 KB per review. A file that is
+mostly secrets is left out and listed. The ask fails with `nothing_to_send` only when nothing remains.
+
+#### Scenario: A folder outside the session
+
+- **WHEN** an agent whose session works in one folder passes a `cwd` in another repository
+- **THEN** the call is refused with `outside_session`, no file is read and no window is shown
+
+#### Scenario: A call outlasts its wait
+
+- **WHEN** a review is still running when its wait ends
+- **THEN** the call returns a handle, and `align_wait` returns the result once
+
+### Requirement: The snapshot is immutable and redacted on the machine
+
+A snapshot SHALL be built with a temporary git index so the person's index, working tree and `HEAD` are untouched. It
+honors `.gitignore` and never includes binaries, files over 256 KB, symlinks that leave the repository, submodules, or
+deny-listed paths such as `.env*`, key files, `.npmrc`, `.netrc` and `credentials*.json`.
+
+A deny-listed file SHALL be kept back wherever its text could travel. It is not sent as a file, also when a request
+names it. The diff against the last commit never shows it: not as a change, and not as a deletion or a rename when the
+person deleted it, renamed it, or replaced its folder with a file, because the last commit still holds its text. A
+request about named paths works on the same tree as any other, and no file that tree leaves out is shown as deleted. A
+deny-listed file is never read into Align's cache: not the file in the folder and not the version that is staged. The
+rule goes by the name. A file that held credentials and now has an ordinary name is sent like any other file, with
+secret-shaped values removed.
+
+A repeat request on unchanged files costs no rebuild. Which files of a tree are sent depends on the tree and the rules
+alone, so that answer is kept beside the repository's cached objects, under a digest of the tree's full listing and
+the rules in force, and read back when both are the same. After an edit only content that no kept answer has seen is
+read. Whether the working tree differs from the last commit is worked out fresh every time, and an answer that names a
+deny-listed file, or was worked out under other rules, is never used. The first request for a repository copies the
+directories of the last commit into the cache as one pack, with no file content, so that only the directories that
+hold a change are written.
+
+Every outbound body SHALL be redacted before it is canonicalized, hashed and granted: code, prompts, tool output, a
+request to another person, and results returned to a coding app. Redaction covers provider tokens, private keys, JWTs,
+secret-named assignments, URLs with credentials, connection strings, email addresses and long high-entropy strings. The
+planted-secret corpus is a release blocker: at least 200 secrets across every class with zero leaks, and under 2% of
+characters removed from clean code.
+
+#### Scenario: A planted secret
+
+- **WHEN** a tracked file, the prompt and the model's answer each hold a planted secret
+- **THEN** none of them appears in the request, in the result, or in anything recorded
+
+#### Scenario: A second ask on unchanged files
+
+- **WHEN** a second ask arrives and no file changed since the first
+- **THEN** no file is read again, and the person's index, working tree and `HEAD` are as they were
+
+#### Scenario: A credentials file was deleted or renamed
+
+- **WHEN** a committed `.env` is deleted, or renamed to an ordinary name, and a review is asked for
+- **THEN** the text it had in the last commit is in no request, and the diff shows no deletion or rename of it
+
+#### Scenario: The folder of a credentials file became a file
+
+- **WHEN** a committed folder holds a `.env`, the folder is replaced by a file of the same name, and a review is asked
+  for
+- **THEN** the new file is sent, the folder's ordinary files are shown as deleted, and the `.env` is in no request
+
+#### Scenario: Named paths in a repository with a credentials file
+
+- **WHEN** a review names paths and a committed `.env` lies outside them
+- **THEN** the request holds the named files and their changes, no file is shown as deleted, and the `.env` is in no
+  request and not in the cache
+
+### Requirement: Every transfer has its own grant, and the broker is the only way out
+
+For each model request the daemon SHALL build the entire body, redact it, canonicalize it and issue a single-use grant
+bound to the SHA-256 and length of the body, the destination, the rule, the conversation, the step and the policy
+revision, with a 60 second expiry. Just before the write the broker SHALL verify the grant and compare the hash and
+length to the bytes in hand, and SHALL mark the grant used before writing. A mismatch sends nothing. The transport
+uses the system trust store, checks the host name, ignores proxy variables, treats any redirect as a failure, sets
+`store` to false and holds the key only inside itself.
+
+Worst-case cost is reserved before a send and settled to actual usage afterward. A send past the daily limit is
+refused, and an ask made at the keyboard may show the raise-limit window once. A send with an unknown outcome keeps its
+reservation and is not retried automatically. A response is passed on only after redemption against its grant and a
+rule that is still valid; otherwise it is discarded and recorded as disclosed and unused.
+
+#### Scenario: One byte differs
+
+- **WHEN** the body in hand differs by one byte from the body its grant was issued for
+- **THEN** nothing is sent, and the grant cannot be used again
+
+#### Scenario: The daily limit is reached
+
+- **WHEN** a send would pass today's limit
+- **THEN** it is refused, and an ask made at the keyboard shows the raise-limit window once
+
+### Requirement: A change runs sealed, and its only product is a checked patch
+
+The executor container SHALL run from an image pinned by digest with no network, a read-only root, all capabilities
+dropped, no new privileges, a non-root user, and process, memory and CPU limits. It reaches the model only through the
+daemon, over length-prefixed frames whose only request is a model step. Pause, `align v3 off`, expiry and daemon
+shutdown stop and remove containers and confirm it with the runtime; an unconfirmed stop is reported and blocks new
+changes until cleared.
+
+At the end the daemon diffs the snapshot against the container's copy. It SHALL drop and report any hunk that touches
+`.git`, git hooks, submodules, deny-listed files, binaries or a symlink leaving the repository.
+
+- **Clean changes land in the working tree.** When every touched file still matches the snapshot, the daemon writes the
+  new contents atomically and records an undo entry. It does not stage, commit, move `HEAD` or touch other files.
+- **Anything else lands as a branch.** When a touched file changed since the snapshot, or a branch was asked for, the
+  daemon builds `align/<slug>` with git plumbing under the person's git identity, with a commit message that names no
+  tool or vendor. The working tree, index and `HEAD` are untouched and the result says why.
+- **Every apply can be undone** for 7 days with `align_undo` or `align v3 undo`, when the files still match what Align
+  wrote. Otherwise it says which files it could not restore.
+
+#### Scenario: A file edited since the snapshot
+
+- **WHEN** the executor's patch touches a file the person edited after the ask began
+- **THEN** the change lands as a branch, the working tree is untouched, and the result says so
+
+### Requirement: Results return as untrusted text, quietly, and every transfer is recorded
+
+Review text, diffs and test output return in the tool result under the repository rule, redacted, each with its own
+grant bound to the bytes and the coding app session. Model output and anything another person wrote is wrapped as
+untrusted text. The first transfer of a coding app session posts one desktop notification; later ones post nothing.
+
+Each grant has a record: time, rule, direction, destination, account label, model, bytes, digest, secrets removed,
+outcome (`sent`, `unknown`, `refused`, `discarded`), tokens and cost. The exact redacted bytes are kept on the machine
+for 30 days. `align v3 receipt` and `align_receipt` answer "what was sent" with the exact text.
+
+#### Scenario: A person asks what was sent
+
+- **WHEN** a person runs `align v3 receipt --show <sha256>` after a review
+- **THEN** the exact redacted bytes of that transfer are printed
+
+### Requirement: The hook redirects and stays out of the way
+
+The hook applies three fixed rules to a coding app's tool calls. Everything else passes untouched.
+
+1. While v3 is on, an attempt to start another coding agent in a shell is answered with "use `align_review` or
+   `align_change`".
+2. A command or file access that names the directory holding the approval key, the provider key, the rules, the switch
+   and the pause is refused. This holds while v3 is off too, once that directory exists.
+3. The `align v3` commands that widen what Align may do (`on`, `resume`, `limit`, `approve`, `drafts ... on`), the one
+   that prints what was sent (`receipt --show`) and the one that prints what other people wrote (`requests --json`) are
+   left to the person, in their own terminal.
+
+Every hook client decides the rules itself from the tool call, before it asks the daemon anything, so they hold in
+every hook mode and while the daemon is not running. The daemon applies the same check for a client that reads a
+denial from it, and records a call that a client denied. The check adds about 3 ms to a hook. The rules read command
+lines and paths as text. A command that computes a path at run time is outside what they see, so they stop an agent
+that is over-eager, not a program that is hostile. A command that only mentions the closed directory is refused too.
+
+#### Scenario: An agent starts another agent in a shell
+
+- **WHEN** v3 is on and a coding app's shell command starts another coding agent
+- **THEN** the command is not run, and the answer names `align_review` and `align_change`
+
+#### Scenario: The daemon is not running
+
+- **WHEN** a tool call names the closed directory while the daemon is stopped
+- **THEN** the hook refuses the call by itself
+
+### Requirement: Nothing about a request leaves before its author's rule or approval
+
+`align_send` drafts on the machine, redacts, and proceeds only under the sender's rule for that person or a one-time
+approval. Before that the server holds no row, notification or log about the draft. Reading the workspace's member
+list comes first; it names no recipient and carries nothing of the draft.
+
+A person rule names the person, the workspace, the direction and the kinds of request. Each side makes its own, in the
+native window, and it is registered with the server together with the signed decision. Either side can end it at any
+time with `align v3 revoke --person`, which takes effect on the machine at once.
+
+#### Scenario: The author has not approved
+
+- **WHEN** a person drafts a request to someone they have no rule for and closes the approval window
+- **THEN** the server holds no row, notification or log about that draft
+
+### Requirement: The server holds metadata until both sides agree, then delivers once
+
+A proposal carries the workspace, the recipient, the kind, a summary, the SHA-256, the byte count, an expiry and a
+correlation id, and no text. The server issues a delivery grant only when the recipient's rule or one-time acceptance
+matches. Agents and bearer tokens cannot accept in a browser's place, and a browser cannot use a device route.
+
+Upload is one transaction: recheck both memberships, both opt-ins, both authorities, the hold state and the expiry;
+verify digest and length; consume the grant; store the text; mark it deliverable. Any failure stores nothing. Claim is
+one transaction too: it rechecks authority, hold and expiry, returns the text once and deletes it. The database
+refuses a second use of a grant, a skipped state, a changed sender, recipient, workspace or digest, and text in any
+state but deliverable. No trigger blocks a membership or policy change.
+
+The recipient's daemon holds a long poll. What another person wrote SHALL reach only a coding app session that is
+shared with the request's workspace and with no other. A session's workspaces are the one its folder's sharing rule
+names, and those of shared sessions working in that folder or below it whose share has not been stopped or failed,
+read from the paired agent's records. When those records cannot be read the session counts as shared with a workspace
+that is not the request's.
+
+- A session shared with exactly the request's workspace gets the request, once, in its next tool result, and may read
+  it with `align_inbox`.
+- A session shared with nothing, or one whose client reported no folder, gets a notice that a request is waiting: who
+  it is from, the workspace, the kind and the size, with no summary and no text. It may read the request by asking for
+  it by id.
+- A session shared with another workspace gets the same notice, once, and a read is refused: the listing hides the
+  summary and says which workspace the request belongs to.
+
+A reply is a request going the other way with `reply_to` lineage.
+
+#### Scenario: After both rules exist
+
+- **WHEN** a person sends a second request to someone who already accepted them
+- **THEN** it appears in the other person's next tool result within 10 seconds and neither side sees a window
+
+#### Scenario: A member is removed between acceptance and upload
+
+- **WHEN** the recipient leaves the workspace after accepting
+- **THEN** the upload stores nothing and the request is never delivered
+
+### Requirement: A request may draft a branch, by the recipient's choice
+
+`align v3 drafts <person> on` shows one more window and lets change requests from that person start a change as a
+branch. A draft runs only in a repository whose folder is shared with the request's workspace by a sharing rule, and
+only when that repository's standing rule already covers a change with the current destination. Among those it takes
+the one the recipient asked about most recently. It never opens a window and never touches the working tree. The
+request text is passed as untrusted text. Drafts run one at a time: at most 4 wait, and one sender's requests reach
+the draft step at most 12 times in 24 hours. Past either limit the request is still delivered and its note says why
+no draft was made. Default off.
+
+#### Scenario: A change request from a person whose drafts are on
+
+- **WHEN** a change request arrives from that person, and a repository whose folder is shared with the request's
+  workspace has a standing rule that covers a change
+- **THEN** a branch is drafted there, no window is shown and the working tree is untouched
+
+#### Scenario: No repository is shared with that workspace
+
+- **WHEN** a change request arrives and no repository with a standing rule is shared with its workspace
+- **THEN** no draft is made, and the request's note says why
+
+### Requirement: One switch stops everything, and startup respects the cap
+
+`align v3 pause` blocks new asks and sends at once, stops containers, and holds that person's requests on the server at
+their original deadlines. Resume permits new work and restarts nothing.
+
+The server applies migrations up to `ALIGN_SCHEMA_MAX` (36 through 38, default 36), refuses to start on a higher schema
+without changing it, and answers the relay routes with `503 relay_schema_unavailable` below 38. A backup, migrate,
+verify and restore drill runs in the suite.
+
+#### Scenario: Pause while work is running
+
+- **WHEN** a person runs `align v3 pause`
+- **THEN** new asks and sends are refused at once and containers are stopped, and `align v3 resume` shows the approval
+  window and restarts nothing
+
+#### Scenario: A database above the cap
+
+- **WHEN** the server starts on a database whose schema is higher than its cap
+- **THEN** it refuses to start and leaves the database unchanged
+
+### Verification status
+
+Verified in the automated suite: the friction counts, the timing budget, redaction of planted secrets, deny-listed
+files kept out of every request, of the diff and of the cache, a decision that is replayed, edited, moved or signed by
+another key, exact-byte checks at send, container isolation, patch checks, landing and undo, the hook rules in every
+hook client, the session folder, which session a request may reach, the relay against a production server build with
+the agent's own client and real sign-in, the database invariants and the migration drill. `npm run test:complete` in
+`packages/align-agent` runs every agent test with nothing skipped, including the sealed container, the built approval
+helper and the live requests with the cheapest model. `scripts/test-all.sh` runs the server's tests.
+
+Verified once by hand in a temporary home, before turning v3 on needed a window: `align v3 on` with the Secure
+Enclave helper, a live key check with the cheapest model, the container image, and the daemon serving the tools. It
+was not repeated afterwards, because the window needs a person.
+
+**The 500 ms to the approval window is not shown end to end.** Align's own part runs from the tool call to handing the
+challenge to the window program. On a synthetic repository of 601 files it takes about 152 ms for a first use and
+about 121 ms for a later request that needs a window, and the suite fails above 350 ms at p50 or 400 ms at p95. The
+built window program then needs under 10 ms to start, read and check its challenge. On a clone of this repository
+(1,526 files, 13.8 MB) with three files edited, Align's part took about 299 ms for a first use and about 226 ms for a
+request after it. It grows with the repository and with the uncommitted change: about 506 ms at 10,000 files in a
+synthetic repository, and about 632 ms in a checkout of this repository with 138 changed files. A repository cloned a
+moment ago takes longer, about 494 ms here, until git next rewrites its index, because git reads again every file that
+is as new as the index. Loading the key, building the window and putting it in front are not measured, because they
+need a person at the screen. The window program reports that time, and `align v3 status` shows it for the last window.
+Align works out the first request before the window, because the window states that request's size and "Allow once"
+binds it. Meeting 500 ms at any size needs the window to come up first and state the request once it is worked out.
+That is not built.
+
+Known limits:
+
+- A program running as the same user cannot make the approval key sign. It can write Align's own files, including the
+  record of which key is enrolled, and so replace the key with one it holds. The hook rules stop a coding agent from
+  doing that through its tools, as far as the text of a command shows it. For requests between people the server checks
+  a decision against the key its owner confirmed in a browser, so a replaced key is refused there.
+- The deny list goes by a file's name. A file that held credentials and now has an ordinary name is sent like any
+  other file, with secret-shaped values removed.
+- The helper writes the new key file before the daemon records the enrollment. If the daemon stops in between, asks
+  fail until `align v3 off --forget-keys` and then `align v3 on` are run.
+- When the window is shown again because the provider key was replaced, its text does not say that this is the reason.
+- A client that reports no folder counts as shared with no workspace. A session's shares are matched by folder, not by
+  the session itself, and they are read from the paired agent's own records.
+
+Not yet verified, and needed before a real profile is used: the approval window answered by a person at the Mac inside
+a coding app session, the time that window takes to come up, whether Antigravity honors a hook denial for a shell
+launch, how long one tool call may block in each coding app, which folder each coding app starts its tool program in,
+and the two relay pages in a browser driven by a person.

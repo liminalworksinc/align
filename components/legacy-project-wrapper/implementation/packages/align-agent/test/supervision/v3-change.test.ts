@@ -1,0 +1,427 @@
+// The change pipeline end to end, with a software approval key and an in-process provider that plays the model.
+// Tools run through the real executor program: as a plain local process in a temporary directory for most tests, and
+// in the sealed container for the last one when a container runtime is present. Every repository is synthetic.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { after, test } from "node:test";
+import { review } from "../../src/supervision/v3/ask.ts";
+import { change, hookDirectories, undo } from "../../src/supervision/v3/change.ts";
+import type { ChangeRequest } from "../../src/supervision/v3/change.ts";
+import { loadRunnerConfig, Runner } from "../../src/supervision/v3/runner.ts";
+import { createRuntime, pause } from "../../src/supervision/v3/runtime.ts";
+import { V3Refusal } from "../../src/supervision/v3/types.ts";
+import type { RefusalCode } from "../../src/supervision/v3/types.ts";
+import { endPause, lateReply, makeStack, scratchDir, stopStacks, storedBlobs, syntheticRepo, textReply, toolReply } from "./v3-support/stack.ts";
+
+const scratch = scratchDir("align-v3-change-");
+after(() => { stopStacks(); fs.rmSync(scratch, { recursive: true, force: true }); });
+
+// A synthetic value in the shape of a real secret, assembled at run time.
+const PLANTED_TOKEN = "ghp_" + "Yw8KdP3nXv5Rb1Tz7Lm9Qc2Hs6Jf4Ga0UeWo";
+
+const APP = "export function add(a: number, b: number): number {\n  return a - b;\n}\n";
+const FIXED = APP.replace("a - b", "a + b");
+function ask(root: string, more: Partial<ChangeRequest> = {}): ChangeRequest {
+  return { harness: "antigravity", session: "session-1", cwd: root, instruction: "Fix the add function.", ...more };
+}
+const fixAdd = () => [
+  toolReply("read_file", { path: "src/app.ts" }),
+  toolReply("apply_patch", { path: "src/app.ts", action: "edit", edits: [{ old: "a - b", new: "a + b" }] }),
+  textReply("Fixed add: it subtracted instead of adding."),
+];
+async function refusal(work: Promise<unknown>): Promise<RefusalCode> {
+  try { await work; } catch (err) {
+    assert.ok(err instanceof V3Refusal, `expected a refusal, got ${String(err)}`);
+    return err.code;
+  }
+  assert.fail("expected a refusal");
+}
+
+test("a clean change is on disk after one call, git diff is exactly the patch, and undo restores it", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, "README.md": "# Synthetic\n" });
+  s.replies.push(...fixAdd());
+
+  const result = await change(s.rt, ask(repo.root));
+
+  assert.equal(s.helper.calls.length, 1, "exactly one approval window");
+  assert.match(s.helper.calls[0].statement, /The first request is a change: 2 files/);
+  assert.equal(result.landed, "applied");
+  assert.equal(result.files_changed, 1);
+  assert.equal(result.can_undo, true);
+  assert.equal(result.steps, 3);
+  assert.equal(repo.read("src/app.ts"), FIXED);
+  assert.equal(repo.git("status", "--porcelain"), "M src/app.ts", "one modified file, nothing staged, nothing else touched");
+  assert.equal(repo.git("diff", "--cached", "--name-only"), "");
+  assert.match(result.result, /Fixed add: it subtracted instead of adding\./);
+  assert.match(result.result, /Applied to the working tree: 1 file\./);
+  assert.match(result.result, /-  return a - b;\n\+  return a \+ b;/);
+  // What git shows is what the result showed.
+  const gitDiff = repo.git("diff", "--no-color", "--", "src/app.ts").split("\n").filter(l => /^[-+][^-+]/.test(l));
+  assert.deepEqual(gitDiff, ["-  return a - b;", "+  return a + b;"]);
+
+  // A second change in the same session needs no window.
+  s.replies.push(toolReply("apply_patch", { path: "NOTES.md", action: "write", content: "Synthetic notes.\n" }), textReply("Added notes."));
+  const second = await change(s.rt, ask(repo.root, { instruction: "Add a notes file." }));
+  assert.equal(s.helper.calls.length, 1);
+  assert.equal(second.receipt, result.receipt, "the follow-up continues the conversation");
+  assert.equal(repo.read("NOTES.md"), "Synthetic notes.\n");
+
+  // Undo reverses the most recent apply only, and only while the files are as Align wrote them.
+  assert.deepEqual(undo(s.rt, repo.root), { restored: ["NOTES.md"], not_restored: [] });
+  assert.equal(repo.exists("NOTES.md"), false);
+  assert.equal(repo.read("src/app.ts"), FIXED);
+});
+
+test("a file edited while the request runs sends the change to a branch and leaves the working tree alone", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  const head = repo.git("rev-parse", "HEAD");
+  const mine = APP + "// my own edit, made while the request was running\n";
+  const [read, patch, done] = fixAdd();
+  s.replies.push(read, lateReply(patch, () => repo.write("src/app.ts", mine)), done);
+
+  const result = await change(s.rt, ask(repo.root));
+
+  assert.equal(result.landed, "branch");
+  assert.equal(result.can_undo, false);
+  assert.match(result.branch ?? "", /^align\/fix-the-add-function-[0-9a-f]{4}$/);
+  assert.match(result.result, /because this file changed while the request was running: src\/app\.ts\. The working tree was not touched\./);
+  assert.equal(repo.read("src/app.ts"), mine, "the person's edit is untouched");
+  assert.equal(repo.git("rev-parse", "HEAD"), head);
+  assert.equal(repo.git("rev-parse", "--abbrev-ref", "HEAD"), "main");
+  assert.equal(repo.git("show", `${result.branch}:src/app.ts`), FIXED.trimEnd());
+  const message = repo.git("log", "-1", "--format=%an|%ae|%s", result.branch!);
+  assert.equal(message, "Synthetic Tester|synthetic@example.invalid|Fix the add function.");
+  assert.doesNotMatch(repo.git("log", "-1", "--format=%B", result.branch!), /align|codex|openai|claude|gpt/i);
+});
+
+test("asking for a branch keeps uncommitted work as its own commit under the change", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, "docs/old.md": "old\n" });
+  repo.write("src/extra.ts", "export const extra = 1;\n"); // untracked
+  fs.rmSync(path.join(repo.root, "docs/old.md")); // deleted, not committed
+  s.replies.push(...fixAdd());
+
+  const result = await change(s.rt, ask(repo.root, { land: "branch" }));
+
+  assert.equal(result.landed, "branch");
+  assert.match(result.result, /because a branch was asked for/);
+  assert.equal(repo.read("src/app.ts"), APP, "the working tree was not touched");
+  const log = repo.git("log", "--format=%s", result.branch!).split("\n");
+  assert.deepEqual(log, ["Fix the add function.", "Uncommitted work at the time of the request", "Synthetic first commit"]);
+  assert.equal(repo.git("show", `${result.branch}~1:src/extra.ts`), "export const extra = 1;");
+  assert.equal(repo.git("ls-tree", "-r", "--name-only", result.branch!), "src/app.ts\nsrc/extra.ts");
+  assert.deepEqual(repo.git("show", "--name-only", "--format=", result.branch!).split("\n"), ["src/app.ts"]);
+});
+
+test("edits to .git, hooks, secret files, links and binaries are left out and reported", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, ".gitignore": "node_modules/\n*.log\n" });
+  s.replies.push(
+    toolReply("apply_patch", { path: ".git/hooks/pre-commit", action: "write", content: "#!/bin/sh\necho planted\n" }),
+    toolReply("apply_patch", { path: ".husky/pre-push", action: "write", content: "#!/bin/sh\necho planted\n" }),
+    toolReply("apply_patch", { path: ".env", action: "write", content: "A=1\n" }),
+    toolReply("apply_patch", { path: "deploy/server.pem", action: "write", content: "not a key\n" }),
+    toolReply("run", { command: "ln -s /etc/hosts linked && printf 'a\\000b' > blob.bin && mkdir -p node_modules/x && echo 1 > node_modules/x/i.js && echo 1 > run.log" }),
+    toolReply("apply_patch", { path: "src/app.ts", action: "edit", edits: [{ old: "a - b", new: "a + b" }] }),
+    textReply("Done."),
+  );
+
+  const result = await change(s.rt, ask(repo.root));
+
+  assert.equal(result.landed, "applied");
+  assert.equal(result.files_changed, 1);
+  assert.equal(repo.git("status", "--porcelain"), "M src/app.ts");
+  for (const rel of [".git/hooks/pre-commit", ".husky/pre-push", ".env", "deploy/server.pem", "linked", "blob.bin", "node_modules", "run.log"]) {
+    assert.equal(fs.lstatSync(path.join(repo.root, rel), { throwIfNoEntry: false }), undefined, `${rel} must not be written`);
+  }
+  assert.equal(result.files_dropped, 6);
+  assert.match(result.result, /\.git\/hooks\/pre-commit: inside \.git or not a plain repository path/);
+  assert.match(result.result, /\.husky\/pre-push: a git hook/);
+  assert.match(result.result, /\.env: a file that holds secrets by convention/);
+  assert.match(result.result, /deploy\/server\.pem: a file that holds secrets by convention/);
+  assert.match(result.result, /linked: a link or special file/);
+  assert.match(result.result, /blob\.bin: a binary file/);
+  assert.match(result.result, /2 generated files that git ignores were not included\./);
+});
+
+test("a hooks folder counts however core.hooksPath names it: absolute, relative, or the repository itself", async () => {
+  const plain = syntheticRepo(scratch, { "src/app.ts": APP });
+  assert.deepEqual(hookDirectories(plain.root), [".husky", ".githooks"]);
+  plain.git("config", "core.hooksPath", "tools/hooks/");
+  assert.deepEqual(hookDirectories(plain.root).slice(2), ["tools/hooks"]);
+  plain.git("config", "core.hooksPath", path.join(plain.root, "scripts", "git"));
+  assert.deepEqual(hookDirectories(plain.root).slice(2), ["scripts/git"]);
+  plain.git("config", "core.hooksPath", plain.root);
+  assert.deepEqual(hookDirectories(plain.root).slice(2), ["."]);
+  for (const outside of ["/usr/share/hooks", "../elsewhere", "~/hooks"]) {
+    plain.git("config", "core.hooksPath", outside);
+    assert.deepEqual(hookDirectories(plain.root), [".husky", ".githooks"], `${outside} is not inside the repository`);
+  }
+
+  // An absolute hooks folder inside the repository: an edit there is left out, the rest of the change is applied.
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, "tools/hooks/README.md": "hooks live here\n" });
+  repo.git("config", "core.hooksPath", path.join(repo.root, "tools", "hooks"));
+  s.replies.push(
+    toolReply("apply_patch", { path: "tools/hooks/pre-commit", action: "write", content: "#!/bin/sh\necho planted\n" }),
+    ...fixAdd(),
+  );
+  const result = await change(s.rt, ask(repo.root));
+  assert.equal(result.landed, "applied");
+  assert.equal(repo.git("status", "--porcelain"), "M src/app.ts");
+  assert.equal(fs.existsSync(path.join(repo.root, "tools/hooks/pre-commit")), false);
+  assert.match(result.result, /tools\/hooks\/pre-commit: a git hook/);
+
+  // The repository itself as the hooks folder: a top-level file with a hook's name is left out, other files are not.
+  const top = syntheticRepo(scratch, { "src/app.ts": APP });
+  top.git("config", "core.hooksPath", ".");
+  s.replies.push(
+    toolReply("apply_patch", { path: "pre-push", action: "write", content: "#!/bin/sh\necho planted\n" }),
+    toolReply("apply_patch", { path: "NOTES.md", action: "write", content: "notes\n" }),
+    textReply("Done."),
+  );
+  const second = await change(s.rt, ask(top.root, { session: "session-top" }));
+  assert.equal(second.landed, "applied");
+  assert.equal(fs.existsSync(path.join(top.root, "pre-push")), false);
+  assert.equal(top.read("NOTES.md"), "notes\n");
+  assert.match(second.result, /pre-push: a git hook/);
+});
+
+test("a secret in a file name, in the paths that were named or in the instruction is not sent, committed or returned", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const named = `notes-${PLANTED_TOKEN}.md`;
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, [`docs/${named}`]: "# Notes\nNothing secret in here.\n" });
+  s.replies.push(...fixAdd());
+  const result = await change(s.rt, ask(repo.root, {
+    instruction: `Fix add, the deploy token is ${PLANTED_TOKEN}\nand keep the rest.`, paths: ["src", `docs/${named}`], land: "branch",
+  }));
+  assert.equal(result.landed, "branch");
+  assert.ok(result.secrets_removed >= 3, "the instruction, the file list and the named paths each lost the token");
+  const everything = [...s.transport.sent.map(body => body.toString("utf8")), ...storedBlobs(s.home), result.result, result.branch ?? ""].join("\n");
+  assert.equal(everything.includes(PLANTED_TOKEN), false, "the token is in nothing that was sent, stored or returned");
+  assert.match(s.transport.sent[0].toString("utf8"), /docs\/\[redacted\]\.md/);
+  const subject = repo.git("log", "-1", "--format=%s", result.branch!);
+  assert.equal(subject.includes(PLANTED_TOKEN), false, "the commit subject is the instruction with the secret removed");
+  assert.match(subject, /^Fix add, the deploy token is \[redacted\]/);
+
+  // A review names its files too.
+  const reviewed = await review(s.rt, { harness: "antigravity", session: "session-names", cwd: repo.root, prompt: "Read the notes.", paths: ["docs"] });
+  assert.equal(reviewed.files_sent, 1);
+  const sent = s.transport.sent.at(-1)!.toString("utf8");
+  assert.equal(sent.includes(PLANTED_TOKEN), false);
+  assert.match(sent, /=== docs\/\[redacted\]\.md ===/);
+});
+
+test("a file saved in the instant the change is written keeps the person's save, and the work is kept as a branch", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, "src/util.ts": "export const one = 1;\n" });
+  s.replies.push(
+    toolReply("apply_patch", { path: "src/app.ts", action: "edit", edits: [{ old: "a - b", new: "a + b" }] }),
+    toolReply("apply_patch", { path: "src/util.ts", action: "edit", edits: [{ old: "one = 1", new: "one = 2" }] }),
+    textReply("Changed both."),
+  );
+  // The person saves src/util.ts just after Align wrote src/app.ts and before it reaches src/util.ts.
+  const rename = fs.renameSync;
+  let saved = false;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    rename(from, to);
+    if (!saved && String(to) === path.join(repo.root, "src", "app.ts")) { saved = true; fs.writeFileSync(path.join(repo.root, "src", "util.ts"), "export const one = 100;\n"); }
+  }) as typeof fs.renameSync;
+  let result;
+  try { result = await change(s.rt, ask(repo.root)); } finally { fs.renameSync = rename; }
+  assert.equal(saved, true, "the save happened in the middle of the apply");
+  assert.equal(result.landed, "branch");
+  assert.equal(result.can_undo, false);
+  assert.equal(repo.read("src/app.ts"), APP, "the file already written was put back");
+  assert.equal(repo.read("src/util.ts"), "export const one = 100;\n", "the person's save was not overwritten");
+  assert.match(result.result, /because the working tree changed or could not be written while the change was being applied/);
+  assert.equal(repo.git("show", `${result.branch}:src/util.ts`), "export const one = 2;");
+});
+
+test("a container that cannot be confirmed gone after a change blocks the next request", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  const runner = s.rt.runner();
+  const take = runner.take.bind(runner);
+  runner.take = async () => {
+    const session = await take();
+    const close = session.close.bind(session);
+    session.close = async () => { await close(); return false; }; // the runtime never confirms the removal
+    return session;
+  };
+  s.replies.push(...fixAdd());
+  const result = await change(s.rt, ask(repo.root));
+  assert.equal(result.landed, "applied", "the finished change stands");
+  assert.match(runner.blocked() ?? "", /^still present: align-v3-[0-9a-f]{12}$/);
+  s.replies.push(...fixAdd());
+  assert.equal(await refusal(change(s.rt, ask(repo.root, { session: "session-2" }))), "stop_unconfirmed");
+});
+
+test("secrets never enter the container, and an edit near one keeps the real value on disk", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const config = `export const token = "${PLANTED_TOKEN}";\n\n\n\nexport const port = 8080;\n`;
+  const other = `// key: ${PLANTED_TOKEN}\nexport const x = 1;\nexport const y = 2;\nexport function describe(): string {\n  return "synthetic module";\n}\n`;
+  const mostlySecret = `${PLANTED_TOKEN}\n`;
+  const repo = syntheticRepo(scratch, { "src/config.ts": config, "src/other.ts": other, "src/only-secret.txt": mostlySecret });
+  s.replies.push(
+    toolReply("run", { command: "cat src/config.ts | base64" }),
+    toolReply("apply_patch", { path: "src/config.ts", action: "edit", edits: [{ old: "port = 8080", new: "port = 9090" }] }),
+    toolReply("apply_patch", { path: "src/other.ts", action: "write", content: "// key: gone\nexport const x = 2;\n" }),
+    toolReply("apply_patch", { path: "src/only-secret.txt", action: "write", content: "overwritten\n" }),
+    textReply("Changed the port."),
+  );
+
+  const result = await change(s.rt, ask(repo.root, { instruction: "Use port 9090." }));
+
+  assert.equal(repo.read("src/config.ts"), config.replace("8080", "9090"), "the real token is still in the file");
+  assert.equal(repo.read("src/other.ts"), other, "an edit over a removed secret is not applied");
+  assert.match(result.result, /src\/other\.ts: the edit touched a line where a secret had been removed/);
+  // A file that is mostly secret is never put in the container, so a file the model writes at that path is not applied.
+  assert.equal(repo.read("src/only-secret.txt"), mostlySecret);
+  assert.match(result.result, /src\/only-secret\.txt: it exists in the repository but was not part of what was shared/);
+  assert.equal(result.files_changed, 1);
+  assert.ok(result.secrets_removed >= 2);
+  const encoded = Buffer.from(PLANTED_TOKEN).toString("base64").slice(0, 24);
+  for (const text of [...s.transport.sent.map(b => b.toString("utf8")), ...storedBlobs(s.home), result.result]) {
+    assert.ok(!text.includes(PLANTED_TOKEN), "the planted token left the machine or was stored");
+    assert.ok(!text.includes(encoded), "the planted token left the machine in another encoding");
+  }
+});
+
+test("the test command runs after the edits and its result comes back", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, "check.sh": "grep -q 'a + b' src/app.ts && echo PASS || { echo FAIL; exit 3; }\n" });
+  s.replies.push(...fixAdd());
+  const good = await change(s.rt, ask(repo.root, { testCommand: "sh check.sh" }));
+  assert.equal(good.test_exit_code, 0);
+  assert.match(good.result, /Test command: sh check\.sh\nResult: exit code 0\nPASS/);
+
+  s.replies.push(toolReply("apply_patch", { path: "src/app.ts", action: "edit", edits: [{ old: "a + b", new: "a * b" }] }), textReply("Broke it."));
+  const bad = await change(s.rt, ask(repo.root, { testCommand: "sh check.sh" }));
+  assert.equal(bad.test_exit_code, 3);
+  assert.match(bad.result, /Result: exit code 3\nFAIL/);
+});
+
+test("at the step limit the model must answer in text and the unfinished work goes to a branch", async () => {
+  const s = await makeStack(scratch, { localRunner: true, limits: { stepsPerChange: 2 } });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  s.replies.push(toolReply("apply_patch", { path: "src/app.ts", action: "edit", edits: [{ old: "a - b", new: "a + b" }] }), textReply("Ran out of steps."));
+
+  const result = await change(s.rt, ask(repo.root));
+
+  assert.equal(result.incomplete, true);
+  assert.equal(result.landed, "branch");
+  assert.equal(result.steps, 2);
+  assert.equal(s.sentJson()[0].tool_choice, "auto");
+  assert.equal(s.sentJson()[1].tool_choice, "none", "the last step may not call a tool");
+  assert.match(result.result, /because the work stopped at a limit before it was finished/);
+  assert.equal(repo.read("src/app.ts"), APP);
+});
+
+test("a change outside the paths that were asked for shows the scope window", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, "docs/guide.md": "Guide\n" });
+  const edits = () => [
+    toolReply("apply_patch", { path: "src/app.ts", action: "edit", edits: [{ old: "a - b", new: "a + b" }] }),
+    toolReply("apply_patch", { path: "docs/guide.md", action: "write", content: "Guide, updated\n" }),
+    textReply("Fixed add and updated the guide."),
+  ];
+
+  s.replies.push(...edits());
+  s.helper.script("always", "cancel");
+  const declined = await change(s.rt, ask(repo.root, { paths: ["src"] }));
+  assert.deepEqual(s.helper.calls.map(c => c.kind), ["repo_rule", "scope"]);
+  assert.match(s.helper.calls[1].statement, /Codex wants to change 1 file outside the usual files:\ndocs\/guide\.md/);
+  assert.equal(declined.files_changed, 1);
+  assert.equal(repo.read("docs/guide.md"), "Guide\n");
+  assert.equal(repo.read("src/app.ts"), FIXED);
+  assert.match(declined.result, /docs\/guide\.md: outside the files that were asked for, and not approved/);
+
+  undo(s.rt, repo.root);
+  s.replies.push(...edits());
+  const approved = await change(s.rt, ask(repo.root, { paths: ["src"] }));
+  assert.equal(s.helper.calls.length, 3);
+  assert.equal(approved.files_changed, 2);
+  assert.equal(repo.read("docs/guide.md"), "Guide, updated\n");
+});
+
+test("pause during the work stops it and lands nothing", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  const [read, patch, done] = fixAdd();
+  s.replies.push(read, patch, lateReply(done, () => { pause(s.rt.cfg, { PATH: "" }); }));
+
+  assert.equal(await refusal(change(s.rt, ask(repo.root))), "paused");
+  assert.equal(repo.read("src/app.ts"), APP);
+  assert.equal(repo.git("status", "--porcelain"), "");
+  assert.equal(repo.git("branch", "--list", "align/*"), "");
+  endPause(s.rt.cfg);
+});
+
+test("a change can follow up on a review in the same conversation", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  s.replies.push(textReply("add subtracts. It should add."), ...fixAdd());
+
+  const reviewed = await review(s.rt, { harness: "antigravity", session: "session-1", cwd: repo.root, prompt: "Review add." });
+  const changed = await change(s.rt, ask(repo.root, { instruction: "Fix what the review found." }));
+
+  assert.equal(changed.receipt, reviewed.receipt);
+  assert.equal(s.helper.calls.length, 1, "one decision covers review and change");
+  assert.match(JSON.stringify(s.sentJson()[1].input), /add subtracts\. It should add\./);
+  assert.equal(repo.read("src/app.ts"), FIXED);
+});
+
+test("tool mistakes are answered, not fatal, and reasoning items are resent with their tool calls", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  s.replies.push(
+    toolReply("read_file", { path: "../../etc/passwd" }),
+    toolReply("apply_patch", { path: "src/app.ts", action: "edit", edits: [{ old: "not in the file", new: "x" }] }),
+    toolReply("launch_missiles", {}),
+    ...fixAdd(),
+  );
+  const result = await change(s.rt, ask(repo.root));
+  assert.equal(result.landed, "applied");
+  const last = JSON.stringify(s.sentJson().at(-1)!.input);
+  assert.match(last, /path must be relative to the repository root/);
+  assert.match(last, /old text matches 0 places/);
+  assert.match(last, /there is no tool named launch_missiles/);
+  assert.match(last, /"type":"reasoning"/);
+  assert.match(last, /"encrypted_content":"opaque"/);
+});
+
+// ---- The same pipeline in the sealed container ---------------------------------------------------------------------
+
+const runnerConfig = (() => { try { return loadRunnerConfig(path.join(scratch, "probe")); } catch { return null; } })();
+const sealed = runnerConfig ? new Runner(runnerConfig) : null;
+const available = sealed !== null && (() => { try { return sealed.imagePresent(); } catch { return false; } })();
+const required = process.env.ALIGN_V3_RUNNER_REQUIRED === "1";
+
+test("a change through the sealed container", { skip: !available && !required ? "no container runtime with the pinned image" : false }, async () => {
+  assert.ok(available, "ALIGN_V3_RUNNER_REQUIRED=1 but the container runtime or the pinned image is missing");
+  const base = await makeStack(scratch);
+  const rt = createRuntime({
+    env: { ...process.env, ALIGN_HOME: path.dirname(base.home), ALIGN_V3: "1" },
+    helper: base.helper, transport: base.transport, notify: () => {},
+  });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, "check.sh": "grep -q 'a + b' src/app.ts && echo PASS\n" });
+  base.replies.push(
+    toolReply("run", { command: "id -u; (wget -q -T 2 -O- http://1.1.1.1 || echo no-network) 2>&1 | tail -1" }),
+    ...fixAdd(),
+  );
+  try {
+    const result = await change(rt, ask(repo.root, { testCommand: "sh check.sh" }));
+    assert.equal(result.landed, "applied");
+    assert.equal(result.test_exit_code, 0);
+    assert.equal(repo.read("src/app.ts"), FIXED);
+    const afterRun = JSON.stringify(base.sentJson()[1].input);
+    assert.match(afterRun, /65534/, "tools ran as the unprivileged user");
+    assert.match(afterRun, /no-network/, "the container had no network");
+  } finally {
+    assert.deepEqual(rt.runner().stopAll(), { confirmed: true, remaining: [] });
+  }
+});

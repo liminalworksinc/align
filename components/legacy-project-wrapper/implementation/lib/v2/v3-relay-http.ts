@@ -13,7 +13,7 @@ export async function input<T>(req:Request,schema:z.ZodType<T>):Promise<T> {
 }
 export async function consentWriter(req:Request) {
   needRelay();
-  if (req.headers.get("origin")===null) throw forbidden("browser_required","Use a signed-in browser");
+  if (req.headers.get("origin")===null) throw forbidden("browser_required","Use a signed-in browser.");
   const p=await webWrite(req); requireRecentSignIn(p,"authorize a relay action"); return p;
 }
 export const noStore = (data:unknown) => Response.json(data,{headers:{"Cache-Control":"no-store"}});

@@ -2,11 +2,14 @@
 // notifications or a batch; DELETE ends an MCP session; GET is 405 because Align never pushes unsolicited messages.
 import crypto from "node:crypto";
 import type http from "node:http";
+import path from "node:path";
 import type { Db } from "../db/open.ts";
 import { SteerError } from "../engine/mailbox.ts";
 import { VERSION } from "../version.ts";
 import { pendingFooter, TOOL_MAP, type ToolCtx } from "./tools.ts";
 import { LISTED, SUPERVISOR_TOOL_NAMES, WORKER_TOOL_NAMES } from "./listed.ts";
+import { v3EnabledAt } from "../v3/config.ts";
+import { v3Instructions } from "../v3/gate.ts";
 import type { WakeDeps } from "../engine/wake.ts";
 import { validate } from "./validate.ts";
 
@@ -44,9 +47,20 @@ export function toolsFor(role: Role, observeOnly = false): string[] {
   return SUPERVISOR_TOOL_NAMES;
 }
 
+// The live v3 tools load only while v3 is on. With v3 off this imports nothing, so the catalog, the listing size and the
+// startup path are exactly what they were. The installed daemon serves its MCP endpoint in observation mode, so the v3
+// tools are offered there too: `align v3 on` is their own switch, and every transfer still needs a signed decision.
+// The worker endpoint never sees them.
+type V3Catalog = typeof import("../v3/tools.ts");
+async function v3Catalog(role: Role, home: string | null): Promise<V3Catalog | null> {
+  if (role !== "supervisor" || !v3EnabledAt(home)) return null;
+  return import("../v3/tools.ts");
+}
+
 export async function callTool(ctx: ToolCtx, name: string, args: unknown, role: Role = "supervisor"): Promise<{ content: { type: "text"; text: string }[]; structuredContent?: unknown; isError?: boolean }> {
-  const tool = TOOL_MAP.get(name);
-  if (!tool || !toolsFor(role).includes(name)) return { content: [{ type: "text", text: `unknown tool "${name}"${tool ? ` on the ${role} endpoint` : ""}` }], isError: true };
+  const v3 = await v3Catalog(role, ctx.home);
+  const tool = TOOL_MAP.get(name) ?? v3?.V3_TOOL_MAP.get(name);
+  if (!tool || !(toolsFor(role).includes(name) || v3?.V3_TOOL_MAP.has(name))) return { content: [{ type: "text", text: `unknown tool "${name}"${tool ? ` on the ${role} endpoint` : ""}` }], isError: true };
   const a = args ?? {};
   const errs = validate(tool.inputSchema, a, "arguments");
   if (errs.length) return { content: [{ type: "text", text: JSON.stringify({ error: "invalid_arguments", details: errs.slice(0, 10) }) }], isError: true };
@@ -54,7 +68,9 @@ export async function callTool(ctx: ToolCtx, name: string, args: unknown, role: 
     const result = (await tool.handler(ctx, a)) as Record<string, unknown>;
     // Pending supervisor messages ride along only on the worker surface (supervisors never pay for them).
     const footer = role === "worker" && name !== "align_checkin" ? pendingFooter(ctx) : null;
-    const out = footer ? { ...result, _pending_steer: footer } : result;
+    const withFooter = footer ? { ...result, _pending_steer: footer } : result;
+    // A request another person sent rides along on this session's next result, once (v3, supervisor endpoint only).
+    const out = v3 ? v3.attachArrivals(ctx, withFooter) : withFooter;
     return { content: [{ type: "text", text: JSON.stringify(out) }], structuredContent: out };
   } catch (err) {
     const code = err instanceof SteerError ? err.code : "tool_error";
@@ -62,7 +78,8 @@ export async function callTool(ctx: ToolCtx, name: string, args: unknown, role: 
   }
 }
 
-export async function handleRpc(db: Db, home: string | null, mcpSession: string | null, req: RpcRequest, now = Date.now(), role: Role = "supervisor", wake: WakeDeps | null = null, observeOnly = false): Promise<{ response: unknown | null; newSession?: string }> {
+export async function handleRpc(db: Db, home: string | null, mcpSession: string | null, req: RpcRequest, now = Date.now(), role: Role = "supervisor", wake: WakeDeps | null = null, observeOnly = false,
+  sessionCwd: string | null = null): Promise<{ response: unknown | null; newSession?: string }> {
   if (!req || req.jsonrpc !== "2.0" || typeof req.method !== "string") return { response: rpcError((req as any)?.id, -32600, "invalid request") };
   const isNotification = req.id === undefined;
   if (isNotification) return { response: null };
@@ -80,26 +97,45 @@ export async function handleRpc(db: Db, home: string | null, mcpSession: string 
             protocolVersion: PROTOCOL_VERSIONS.includes(requested) ? requested : PROTOCOL_VERSIONS[0],
             capabilities: { tools: { listChanged: false } },
             serverInfo: { name: observeOnly ? "align-supervise" : "align", version: VERSION },
-            instructions: role === "worker" ? WORKER_INSTRUCTIONS : SUPERVISOR_INSTRUCTIONS,
+            instructions: role === "worker" ? WORKER_INSTRUCTIONS : SUPERVISOR_INSTRUCTIONS + (v3EnabledAt(home) ? v3Instructions(sessionCwd !== null) : ""),
           },
         },
       };
     }
     case "ping":
       return { response: { jsonrpc: "2.0", id: req.id, result: {} } };
-    case "tools/list":
-      return { response: { jsonrpc: "2.0", id: req.id, result: { tools: toolsFor(role, observeOnly).map((n) => ({ name: n, ...LISTED[n] })) } } };
+    case "tools/list": {
+      const v3 = await v3Catalog(role, home);
+      const tools = toolsFor(role, observeOnly).map((n) => ({ name: n, ...LISTED[n] }));
+      if (v3) for (const n of v3.v3ToolNames(home)) tools.push({ name: n, ...v3.v3Listed(n, sessionCwd !== null) });
+      return { response: { jsonrpc: "2.0", id: req.id, result: { tools } } };
+    }
     case "tools/call": {
       const name = req.params?.name;
       if (typeof name !== "string") return { response: rpcError(req.id, -32602, "params.name is required") };
-      if (observeOnly && (!toolsFor(role, true).includes(name) || (name === "align_project" && req.params?.arguments?.action === "auto"))) {
+      const live = observeOnly && !toolsFor(role, true).includes(name) ? await v3Catalog(role, home) : null;
+      if (observeOnly && !live?.V3_TOOL_MAP.has(name) && (!toolsFor(role, true).includes(name) || (name === "align_project" && req.params?.arguments?.action === "auto"))) {
         return { response: { jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text: "This tool action is unavailable in observation mode." }], isError: true } } };
       }
       if (mcpSession) db.prepare("UPDATE mcp_clients SET last_seen_at = ? WHERE mcp_session_id = ?").run(now, mcpSession);
-      return { response: { jsonrpc: "2.0", id: req.id, result: await callTool({ db, home, mcp_session_id: mcpSession, now, wake }, name, req.params?.arguments, role) } };
+      return { response: { jsonrpc: "2.0", id: req.id, result: await callTool({ db, home, mcp_session_id: mcpSession, now, wake, session_cwd: sessionCwd }, name, req.params?.arguments, role) } };
     }
     default:
       return { response: rpcError(req.id, -32601, `method not found: ${req.method}`) };
+  }
+}
+
+/**
+ * The folder an MCP client says its session works in: the x-align-cwd header the stdio program sends. It is set by the
+ * program the coding app started, not by the agent, which has no say over a header. Null when absent or not a full path.
+ */
+export function sessionFolder(header: string | string[] | undefined): string | null {
+  if (typeof header !== "string" || header.length === 0 || header.length > 8192) return null;
+  try {
+    const folder = decodeURIComponent(header);
+    return path.isAbsolute(folder) && !folder.includes("\0") && folder.length <= 4096 ? path.normalize(folder) : null;
+  } catch {
+    return null;
   }
 }
 
@@ -111,6 +147,7 @@ export async function handleMcp(db: Db, home: string | null, req: http.IncomingM
     return;
   }
   const sid = typeof req.headers["mcp-session-id"] === "string" ? (req.headers["mcp-session-id"] as string) : null;
+  const sessionCwd = sessionFolder(req.headers["x-align-cwd"]);
   if (req.method === "GET") {
     res.writeHead(405, { allow: "POST, DELETE" }).end();
     return;
@@ -150,7 +187,7 @@ export async function handleMcp(db: Db, home: string | null, req: http.IncomingM
   const responses: unknown[] = [];
   let newSession: string | undefined;
   for (const r of reqs) {
-    const out = await handleRpc(db, home, sid ?? newSession ?? null, r, Date.now(), role, wake, observeOnly);
+    const out = await handleRpc(db, home, sid ?? newSession ?? null, r, Date.now(), role, wake, observeOnly, sessionCwd);
     if (out.newSession) newSession = out.newSession;
     if (out.response) responses.push(out.response);
   }

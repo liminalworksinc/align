@@ -23,6 +23,11 @@ export interface ToolCtx {
   /** Active push transports; null means queue only (hooks deliver). */
   wake?: WakeDeps | null;
   localTerminal?: boolean;
+  /**
+   * The folder the calling session works in, when its MCP client was started there and said so (the stdio program
+   * does). Null for a client that speaks to the daemon directly.
+   */
+  session_cwd?: string | null;
 }
 
 export interface Tool {

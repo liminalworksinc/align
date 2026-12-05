@@ -94,6 +94,19 @@ The inbox SHALL be available only in the enabled local synthetic rehearsal and r
 - **WHEN** either party withdraws an eligible pending, awaiting-payload, or queued request before delivery wins the transition
 - **THEN** the request is cancelled and cannot be delivered; the inbox never offers to recall already delivered bytes
 
+### Live requests between people use device routes, not this endpoint (2026-12-04)
+
+The live path for requests between two people does not go through the hosted MCP endpoint or the
+`coordination:relay` scope. Each person's local supervisor talks to `/api/v2/v3/relay/*` as a paired device, and the
+coding app reaches it through the local supervisor's own `align_send` and `align_inbox` tools. Those two local tools
+share a name with the rehearsal tools in the table above and are a different surface: the hosted ones stay behind
+their default-off capability and still carry no content. The local tool catalog is specified in
+[local agent](local-agent.md), and the authority rules in [transfer authorization](transfer-authorization.md).
+
+The device routes are available only when the relay is switched on for the server and its schema is 38 or higher.
+Switched off they answer 404, and below schema 38 they answer `503 relay_schema_unavailable`. A browser session cannot
+call a device route, and a device token cannot confirm an approval key or accept a request in a browser's place.
+
 ### Deferred relay behavior (SPEC-002)
 
 This rehearsal does not implement standard MCP Tasks, server-pushed delivery or general MCP inbox/queue discovery, general workstream-bound plan dispatch, real plan/payload transfer, or generic provider STOP. The prototype tracks task and round lineage, not general workstream identity. Inspection of a handback is not a tool that publishes its outcome. Accept plus standing-rule creation is deferred until there is one atomic service action; the UI must not compose two independent writes and present them as one. A live connector, isolated provider execution with independently approved egress, author-side preview/redaction for real bytes, owner ceilings, and hosted enablement need separate review and evidence. See the [v3 release review packet](../../docs/roadmap/v3-release-review-packet.md).

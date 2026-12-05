@@ -35,8 +35,8 @@ export type RelayRequest = { id: string; ws_id: string; sender_id: string; recip
 type TransferGrant = { id: string; payload_digest: string; policy_revision: number; rule_id: string | null;
   issued_at: number; consumed_at: number | null; voided_at: number | null; expires_at: number };
 export type ConsentSource = "explicit_accept" | "standing_rule" | "same_owner";
-const grantVoid = () => conflict("grant_void", "Transfer grant is no longer redeemable");
-const wrongState = () => conflict("relay_conflict", "Unexpected relay state");
+const grantVoid = () => conflict("grant_void", "Transfer grant is no longer redeemable.");
+const wrongState = () => conflict("relay_conflict", "Unexpected relay state.");
 const grantActive = (g: TransferGrant, now: number) => g.consumed_at === null && g.voided_at === null && g.expires_at > now;
 const requestGrant = (r: RelayRequest) => get<TransferGrant>("SELECT * FROM v3_transfer_grants WHERE request_id=?", r.id);
 
@@ -140,9 +140,9 @@ export async function enqueueV3Request(a: App, kind: Kind, target: string, hash:
       "SELECT id,oauth_grant_id,target_session_id,target_epoch,parent_request_id,expires_at FROM v3_relay_requests WHERE ws_id=? AND sender_id=? AND kind=? AND idempotency_key=?",
       a.ws,a.user,kind,key);
     if (existing) {
-      if (existing.oauth_grant_id!==a.grant || existing.target_session_id!==target || existing.target_epoch!==s.epoch || existing.parent_request_id!==(parent??null) || existing.expires_at<=now) throw conflict("relay_conflict","Conflicting relay request");
+      if (existing.oauth_grant_id!==a.grant || existing.target_session_id!==target || existing.target_epoch!==s.epoch || existing.parent_request_id!==(parent??null) || existing.expires_at<=now) throw conflict("relay_conflict","Conflicting relay request.");
       const r = relayRequest(a.ws, existing.id, now);
-      if (r.payload_digest !== hash || r.payload_bytes !== size) throw conflict("relay_conflict","Conflicting relay request");
+      if (r.payload_digest !== hash || r.payload_bytes !== size) throw conflict("relay_conflict","Conflicting relay request.");
       requireDeliveryAuthority(r, now);
       return receipt(r);
     }
@@ -151,11 +151,11 @@ export async function enqueueV3Request(a: App, kind: Kind, target: string, hash:
       if (kind!=="plan" || previous.kind!==kind || previous.status!=="completed" || previous.sender_id!==a.user || previous.oauth_grant_id!==a.grant ||
           previous.target_session_id!==target || previous.target_epoch!==s.epoch || previous.round>=100) throw notFound();
       requireDeliveryAuthority(previous, now);
-      if (get("SELECT 1 FROM v3_relay_requests WHERE ws_id=? AND task_id=? AND round=?",a.ws,previous.task_id,previous.round+1)) throw conflict("relay_conflict","Round already proposed");
+      if (get("SELECT 1 FROM v3_relay_requests WHERE ws_id=? AND task_id=? AND round=?",a.ws,previous.task_id,previous.round+1)) throw conflict("relay_conflict","Round already proposed.");
     }
     const counts = get<{total:number; outstanding:number}>(`SELECT count(*) AS total,
       coalesce(sum(status IN (${undelivered})),0) AS outstanding FROM v3_relay_requests WHERE ws_id=? AND sender_id=? AND expires_at>?`,a.ws,a.user,now)!;
-    if (counts.outstanding >= outstandingCap || counts.total >= proposalCap) throw conflict("relay_conflict", "Too many recent relay proposals");
+    if (counts.outstanding >= outstandingCap || counts.total >= proposalCap) throw conflict("relay_conflict", "Too many recent relay proposals.");
     const id=ref("req");
     // One TTL per lineage: descendants never extend the lifetime of an ancestor or revive an expired idempotency key.
     run(`INSERT INTO v3_relay_requests(id,ws_id,sender_id,recipient_id,oauth_grant_id,target_session_id,target_epoch,kind,status,payload_digest,payload_bytes,idempotency_key,task_id,round,parent_request_id,policy_revision,created_at,expires_at)

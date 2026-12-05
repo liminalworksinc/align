@@ -1,8 +1,9 @@
 import { revokeGrantsFor } from "../oauth/grants";
-import { all, run } from "./db";
+import { all, run, sql } from "./db";
 import { nowIso } from "./ids";
 import { endSessions } from "./sessions";
 import { deleteOrphanDirectives } from "./retention";
+import { closeLiveHandoffsFor } from "./v3-relay-lifecycle.mts";
 
 // What ends when a person stops being a member of a workspace. It runs inside the caller's tx(), so the change and its
 // effects commit together. Every route that removes a member (an owner removing them, leaving, deleting an account)
@@ -23,6 +24,8 @@ export function onMemberRemoved(wsId: string, userId: string) {
   endSessions(all<{ ws_id: string; session_key: string }>("SELECT ws_id, session_key FROM v2_sessions WHERE ws_id = ? AND user_id = ? AND state <> 'stopped'", wsId, userId), "member_removed", nowIso());
   run("DELETE FROM v2_pod_members WHERE ws_id = ? AND user_id = ?", wsId, userId);
   run("DELETE FROM v2_device_grants WHERE ws_id = ? AND device_id IN (SELECT id FROM v2_devices WHERE user_id = ?)", wsId, userId);
+  // Requests between people (the live relay): nothing of theirs stays in flight here, and no rule names them.
+  closeLiveHandoffsFor(sql, wsId, userId, userId, Date.now());
 }
 
 /** Delete a person's shared sessions in one workspace now (their epochs, usage, deliveries and receipts cascade).

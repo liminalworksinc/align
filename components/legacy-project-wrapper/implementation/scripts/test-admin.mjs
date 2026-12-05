@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { runInNewContext } from "node:vm";
-import { SCHEMA_VERSION } from "../lib/v2/core.mts";
+import { SCHEMA_VERSION, STABLE_SCHEMA_VERSION } from "../lib/v2/core.mts";
 import { runRetention } from "../lib/v2/retention-core.mts";
 
 const ROOT = process.cwd();
@@ -19,6 +19,9 @@ const testDir = mkdtempSync(path.join(tmpdir(), "align-admin-test-"));
 const source = readFileSync(path.join(ROOT, "lib/v2/db.ts"), "utf8");
 const migrations = runInNewContext(/const MIGRATIONS: string\[\] = (\[[\s\S]*?\n\]);/.exec(source)[1]);
 if (migrations.length !== SCHEMA_VERSION) throw new Error("Test migrations do not match the operator schema version");
+
+// migrateFixture runs ordinary startup, which stops at the stable schema; the newer migration is rehearsal-only.
+const MIGRATED = STABLE_SCHEMA_VERSION;
 
 let passed = 0;
 let failed = 0;
@@ -63,6 +66,67 @@ function admin(args, dir, { script = "align-admin.mjs", preload } = {}) {
     env: { PATH: process.env.PATH, ALIGN_DATA_DIR: dir, ALIGN_SECRET: "test-data-only-admin-secret", ALIGN_TEST_IDP: "1", ALIGN_TEST_NOW: NOW },
   });
   return { status: r.status, out: r.stdout ?? "", err: r.stderr ?? "", error: r.error };
+}
+
+// The runtime image copies the operator script and a fixed list of modules. Every relative import reachable from the
+// script must be in that list, or the script fails on the hosted machine with a module-not-found error.
+function testImageCarriesOperatorImports() {
+  const dockerfile = readFileSync(path.join(ROOT, "Dockerfile"), "utf8");
+  const copied = new Set();
+  for (const line of dockerfile.split("\n")) {
+    const m = /^COPY\s+(?!--from)(.+?)\s+(\S+)\s*$/.exec(line);
+    if (!m) continue;
+    for (const src of m[1].split(/\s+/)) if (/^(scripts|lib)\//.test(src)) copied.add(path.normalize(src));
+  }
+  const missing = new Set();
+  const seen = new Set();
+  const walk = (file) => {
+    if (seen.has(file)) return;
+    seen.add(file);
+    if (!copied.has(file)) missing.add(file);
+    const text = readFileSync(path.join(ROOT, file), "utf8");
+    // Type-only imports are erased at run time and need no file.
+    for (const m of text.matchAll(/^\s*(?:import|export)\s+(?!type\s)(?:[^"';]*?\sfrom\s+)?["'](\.{1,2}\/[^"']+)["']/gm)) {
+      walk(path.normalize(path.join(path.dirname(file), m[1])));
+    }
+  };
+  walk(path.normalize("scripts/align-admin.mjs"));
+  check("image: every module the operator script imports is copied by the Dockerfile", missing.size === 0, [...missing].join(", "));
+  check("image: the import walk found the operator script's modules", seen.size >= 4, [...seen].join(", "));
+}
+
+// Hosted startup stops at STABLE_SCHEMA_VERSION, so the operator script must accept that schema and SCHEMA_VERSION, and
+// refuse anything outside that range without touching the database.
+function testSupportedSchemaRange() {
+  for (const [version, accepted] of [[STABLE_SCHEMA_VERSION - 1, false], [STABLE_SCHEMA_VERSION, true], [SCHEMA_VERSION + 1, false]]) {
+    const dir = path.join(testDir, `schema-${version}`);
+    mkdirSync(path.join(dir, "v2"), { recursive: true });
+    const d = new DatabaseSync(path.join(dir, "v2/align.sqlite"));
+    let before;
+    try {
+      d.exec("PRAGMA foreign_keys = OFF; CREATE TABLE ba_user (id TEXT PRIMARY KEY); CREATE TABLE ba_passkey (id TEXT PRIMARY KEY);");
+      for (const sql of migrations.slice(0, Math.min(version, migrations.length))) d.exec(sql);
+      d.exec(`PRAGMA user_version = ${version}; PRAGMA foreign_keys = ON;`);
+      before = snapshot(d);
+    } finally {
+      d.close();
+    }
+    const r = admin(["retention", "run"], dir);
+    const after = new DatabaseSync(path.join(dir, "v2/align.sqlite"));
+    try {
+      if (accepted) {
+        check(`schema ${version}: the operator script runs retention`, r.status === 0, `${r.status} ${r.err}`);
+        check(`schema ${version}: the schema version is left unchanged`, after.prepare("PRAGMA user_version").get().user_version === version);
+      } else {
+        check(`schema ${version}: the operator script refuses`, r.status !== 0 && r.err.includes(`schema ${version}`) &&
+          r.err.includes(`${STABLE_SCHEMA_VERSION} through ${SCHEMA_VERSION}`), `${r.status} ${r.err}`);
+        check(`schema ${version}: a refused database is unchanged`, snapshot(after) === before &&
+          after.prepare("PRAGMA user_version").get().user_version === version);
+      }
+    } finally {
+      after.close();
+    }
+  }
 }
 
 function migrateFixture(dir, shift = 0) {
@@ -114,7 +178,7 @@ function testReadingUpgrade() {
     d.exec("PRAGMA foreign_keys = ON;");
     const rows = d.prepare("SELECT id, value_num, source, source_ref, goal_version FROM v2_measure_readings ORDER BY rowid DESC").all();
     const version = d.prepare("PRAGMA user_version").get().user_version;
-    check("LIM-2524: a schema 29 database upgrades through 30 to 35", version === SCHEMA_VERSION, version);
+    check("LIM-2524: a schema 29 database upgrades through 30 to 35", version === MIGRATED, version);
     check("LIM-2524: migration 30 preserves legacy reading order and keeps unknown source details and version",
       rows.map((r) => r.id).join() === "mr_later,mr_one" && rows[0].value_num === 2 &&
       rows.every((r) => r.source === "self" && r.source_ref === null && r.goal_version === null) &&
@@ -149,7 +213,7 @@ function testDataBoundaryUpgrade() {
     migrateFixture(dir);
     db.exec("PRAGMA foreign_keys = ON;");
     check("LIM-2526: a schema 31 upgrade keeps review and credential records with clean foreign keys",
-      db.prepare("PRAGMA user_version").get().user_version === SCHEMA_VERSION &&
+      db.prepare("PRAGMA user_version").get().user_version === MIGRATED &&
       db.prepare("SELECT reviewed_at FROM v2_goal_list_reviews WHERE ws_id = 'ws_review'").get()?.reviewed_at === OLD &&
       db.prepare("SELECT token_hash FROM v2_reading_credentials WHERE id = 'rc_old'").get()?.token_hash === "test-hash" &&
       db.prepare("PRAGMA foreign_key_check").all().length === 0);
@@ -204,7 +268,7 @@ function testExcerptUpgrade() {
     const upgrade = migrateFixture(dir);
     check("LIM-2528: populated schema 33 upgrades through 34 to 35 without losing existing findings and choices",
       excerptMigration === 33 && upgrade.status === 0 && records() === before
-        && legacy.prepare("PRAGMA user_version").get().user_version === SCHEMA_VERSION
+        && legacy.prepare("PRAGMA user_version").get().user_version === MIGRATED
         && legacy.prepare("PRAGMA foreign_key_check").all().length === 0
         && legacy.prepare("PRAGMA integrity_check").get().integrity_check === "ok", upgrade.stderr);
     legacy.exec("UPDATE v2_analysis_findings SET evidence = 'model' WHERE id = 'finding_old'");
@@ -248,7 +312,7 @@ function testDecisionDispatchUpgrade() {
     migrateFixture(dir);
     check("LIM-2527: schema 35 expires earlier dispatch windows and preserves sharing choices",
       dispatchMigration === 34 && choices() === before && !legacy.prepare("SELECT 1 FROM v2_model_send_windows").get()
-      && legacy.prepare("PRAGMA user_version").get().user_version === SCHEMA_VERSION
+      && legacy.prepare("PRAGMA user_version").get().user_version === MIGRATED
       && legacy.prepare("PRAGMA foreign_key_check").all().length === 0
       && legacy.prepare("PRAGMA integrity_check").get().integrity_check === "ok");
   } finally {
@@ -287,7 +351,7 @@ function testChangeElementUpgrade(name, shift) {
     const version = legacy.prepare("PRAGMA user_version").get().user_version;
     const keys = legacy.prepare("SELECT ws_id, goal_id, revision, kind, element_key, change FROM v2_change_request_elements ORDER BY revision, element_key").all();
     check(`LIM-2522 (${name}): backfills each revision, counts one missing base and keeps both sides of a measure replacement`,
-      elementMigration === 28 && version === SCHEMA_VERSION + shift &&
+      elementMigration === 28 && version === MIGRATED &&
         upgrade.stderr.includes(`migration ${elementMigration + 1 + shift} skipped 1 change request revision with missing base versions`) &&
         keys.map((k) => Object.values(k).join(":")).join(",") ===
         "ws_old:g_old:1:measure:m_after:added,ws_old:g_old:1:measure:m_before:removed,ws_old:g_old:2:field:title:changed" &&
@@ -358,7 +422,7 @@ function testSuggestionOriginUpgrade() {
       refused = true;
     }
     check("LIM-2527: migration 33 preserves spending period origins, captured teams, dependent rows, reviews, events and sharing choices",
-      d.prepare("PRAGMA user_version").get().user_version === SCHEMA_VERSION && before === after && refused && d.prepare("PRAGMA foreign_key_check").all().length === 0 &&
+      d.prepare("PRAGMA user_version").get().user_version === MIGRATED && before === after && refused && d.prepare("PRAGMA foreign_key_check").all().length === 0 &&
       d.prepare("SELECT origin FROM v2_epochs WHERE epoch_id='ep'").get().origin === "suggested_rule");
     check("LIM-2527: upgrade clears suggestion origins on unallocated epochs and starts with no configured service",
       d.prepare("SELECT origin FROM v2_epochs WHERE epoch_id='ep_missing_goal'").get().origin === null &&
@@ -376,6 +440,8 @@ function testSuggestionOriginUpgrade() {
 }
 
 try {
+  testImageCarriesOperatorImports();
+  testSupportedSchemaRange();
   testReadingUpgrade();
   testDataBoundaryUpgrade();
   testChangeElementUpgrade("schema 28 to 29", 0);
@@ -420,7 +486,7 @@ try {
     const ci = legacyDb.get("SELECT value_text, source, source_ref, stale_after FROM v2_measure_readings WHERE id = 'mr_ci'");
     const command = legacyDb.get("SELECT value_text, source, source_ref FROM v2_measure_readings WHERE id = 'mr_command'");
     check("LIM-2525 (schema 30 to 31): upgrade keeps automated readings with clean foreign keys",
-      legacyDb.get("PRAGMA user_version").user_version === SCHEMA_VERSION &&
+      legacyDb.get("PRAGMA user_version").user_version === MIGRATED &&
       ci?.value_text === "9007199254740993" && ci.source === "ci" && JSON.parse(ci.source_ref).run === "7" && ci.stale_after === NOW &&
       command?.value_text === null && command.source === "command" && JSON.parse(command.source_ref).exit_status === 7 &&
       legacyDb.all("PRAGMA foreign_key_check").length === 0);

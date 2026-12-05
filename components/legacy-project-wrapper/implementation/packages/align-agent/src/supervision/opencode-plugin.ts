@@ -1,7 +1,8 @@
 // OpenCode plugin runtime (~/.align/bin/current/opencode-plugin.js). `align install --opencode` writes a one-line
 // ~/.config/opencode/plugins/align.ts that re-exports this file, so upgrades never touch OpenCode's config folder.
 //
-// - tool.execute.before: guardrails, pause latch and supervisor interrupts (throwing denies the call)
+// - tool.execute.before: the v3 gate (decided in this process), guardrails, pause latch and supervisor interrupts
+//   (throwing denies the call)
 // - tool.execute.after: records the outcome
 // - experimental.chat.system.transform: captures the exact system prompt and appends pending steering
 // - event session.idle: forwards per-step token usage from client.session.messages() and wakes the idle session with
@@ -12,17 +13,19 @@ import os from "node:os";
 import path from "node:path";
 import { safeWakeUrl } from "./endpoint.ts";
 import { localPauseReason } from "./pause.ts";
+import { gateArmed } from "./v3/armed.ts";
+import { gateCall } from "./v3/gate-local.ts";
 import { acknowledgeSteering, observeHook, type SteeringOffer } from "./workspace-hook.ts";
 
 const PORT = Number(process.env.ALIGN_PORT) || 4199;
 const SELF = /^(.*)[\\/]bin[\\/]current[\\/]opencode-plugin\.js$/.exec(new URL(import.meta.url).pathname);
 const HOME = process.env.ALIGN_HOME || (SELF ? SELF[1] : path.join(process.env.HOME || os.homedir(), ".align"));
 
-async function legacyCall(event: string, body: unknown): Promise<any | null> {
+async function legacyCall(event: string, body: unknown, _steering = false, gated = false): Promise<any | null> {
   try {
     const r = await fetch(`http://127.0.0.1:${PORT}/hook/opencode/${event}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...(gated ? { "x-align-v3-gate": "1" } : {}) },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(2500),
     });
@@ -50,11 +53,13 @@ interface PluginContext {
 
 function pluginHooks({ client, directory, serverUrl }: PluginContext, observationHome?: string) {
   const socketPath = observationHome ? path.join(observationHome, "supervise.sock") : null;
-  const call = socketPath && observationHome ? async (event: string, body: { session_id: string } & Record<string, unknown>, steering = false) => {
+  /** The Align home whose v3 directory this plugin guards: the one its daemon serves. */
+  const gateHome = observationHome ?? HOME;
+  const call = socketPath && observationHome ? async (event: string, body: { session_id: string } & Record<string, unknown>, steering = false, gated = false) => {
     let paused = localPauseReason(observationHome, body.session_id);
     let reply;
     try {
-      reply = await observeHook(socketPath, "opencode", event, JSON.stringify(body), paused ? "pause" : null, true, event === "PreToolUse", steering && !paused);
+      reply = await observeHook(socketPath, "opencode", event, JSON.stringify(body), paused ? "pause" : gated ? "gate" : null, true, event === "PreToolUse", steering && !paused && !gated);
     } catch {
       /* The agent keeps working if its collector is down. */
     }
@@ -85,9 +90,16 @@ function pluginHooks({ client, directory, serverUrl }: PluginContext, observatio
   }
   return {
     "tool.execute.before": async (input: { tool: string; sessionID: string; callID: string }, output: { args: unknown }) => {
+      const body = { session_id: input.sessionID, tool_name: input.tool, tool_input: output.args, call_id: input.callID, cwd: directory };
+      // The v3 gate is decided here, so it holds while align-d is down. align-d is told, so the call is on record.
+      const gate = gateArmed(gateHome) ? gateCall(gateHome, { tool_name: input.tool, tool_input: output.args, cwd: directory }) : null;
+      if (gate) {
+        await call("PreToolUse", body, false, true).catch(() => null);
+        throw new Error(gate);
+      }
       args.set(input.callID, output.args);
       if (args.size > 500) args.delete(args.keys().next().value as string);
-      const r = await call("PreToolUse", { session_id: input.sessionID, tool_name: input.tool, tool_input: output.args, call_id: input.callID, cwd: directory }, true);
+      const r = await call("PreToolUse", body, true);
       if (r === null) {
         if (!observationHome && paused(input.sessionID)) throw new Error("Align: this session is paused by the supervisor. Wait for it to be resumed.");
         return;

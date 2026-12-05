@@ -242,9 +242,10 @@ try {
   const future = join(root, "future-disposable");
   await copyDb(donor, future);
   const db = new DatabaseSync(dbFile(future));
-  try { db.exec("PRAGMA user_version = 38"); } finally { db.close(); }
-  await refuseDonor(future, 38, savedWorkspace);
-  console.log("PASS hosted refuses future schema 38 unchanged");
+  // One past the newest schema this build knows (lib/v2/core.mts SCHEMA_VERSION is 38).
+  try { db.exec("PRAGMA user_version = 39"); } finally { db.close(); }
+  await refuseDonor(future, 39, savedWorkspace);
+  console.log("PASS hosted refuses future schema 39 unchanged");
 } catch (error) {
   if (server?.logs) console.error(server.logs);
   throw error;

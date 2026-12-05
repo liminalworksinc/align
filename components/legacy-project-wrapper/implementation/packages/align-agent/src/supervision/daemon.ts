@@ -28,6 +28,7 @@ import { foldBackfillSlice, KEEP_FREE_PAGES, vacuumSlice } from "./engine/mainte
 import { loadPolicy, newRetentionState, retentionSlice, type RetentionPolicy, type RetentionState } from "./engine/retention.ts";
 import { ensureHome, layout, lockFile, type Layout } from "./paths.ts";
 import { DEFAULT_PORT, VERSION } from "./version.ts";
+import { v3EnabledAt } from "./v3/config.ts";
 
 export type Handler = (req: http.IncomingMessage, res: http.ServerResponse, url: URL, ctx: DaemonContext) => Promise<void> | void;
 
@@ -163,11 +164,16 @@ function routeTable(observeOnly: boolean, guardrails: boolean, steering: boolean
       const workspaceDenied = observeOnly && req.headers["x-align-workspace-denied"] === "1";
       const localPaused = observeOnly && (req.headers["x-align-local-paused"] === "1"
         || (input.flavor !== "manifest" && localPauseReason(ctx.layout.home, input.session_id)));
-      const deniedReason = workspaceDenied ? "workspace hook denied the tool call" : localPaused ? "local supervisor paused the session" : null;
-      const enforceGuardrails = guardrails && req.headers["x-align-guardrails"] === "1";
+      // The hook client applies the v3 gate itself, in every mode, and says so here: the call is recorded as denied.
+      const gateDenied = req.headers["x-align-v3-gate"] === "1";
+      const deniedReason = workspaceDenied ? "workspace hook denied the tool call" : localPaused ? "local supervisor paused the session" : gateDenied ? "v3 gate" : null;
+      // A client that sends this header reads a denial from the reply. One that does not only reports what happened.
+      const readsDenial = req.headers["x-align-guardrails"] === "1";
+      const enforceGuardrails = guardrails && readsDenial;
+      const enforceGate = !observeOnly || readsDenial;
       const now = Date.now();
-      const result = handleHook(ctx.db, ctx.layout.home, input, now, observeOnly, deniedReason, enforceGuardrails);
-      const adapterDenied = input.event === "pre_tool" && enforceGuardrails && result.stdout && JSON.parse(result.stdout).decision === "deny";
+      const result = handleHook(ctx.db, ctx.layout.home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate);
+      const adapterDenied = input.event === "pre_tool" && (enforceGuardrails || enforceGate) && result.stdout && JSON.parse(result.stdout).decision === "deny";
       const offer = steering && !deniedReason && !result.stderr && !adapterDenied && req.headers["x-align-steering"] === "1"
         ? delivery?.offer(ctx.db, input, now) : undefined;
       return sendJson(res, 200, offer ? { ...result, offer } : result);
@@ -333,8 +339,25 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   const bound = opts.privateSocket ? 0 : (server.address() as net.AddressInfo).port;
   fs.writeFileSync(lay.pidFile, `${process.pid}\n`, { mode: 0o600 });
   lockFile(lay.pidFile);
-
   const timers: NodeJS.Timeout[] = [];
+  // Live v3, when `align v3 on` turned it on for this home: recover interrupted work, keep one sealed container
+  // ready and poll for requests from other people. With v3 off this loads nothing: it only looks for the switch file
+  // every 30 seconds, so `align v3 on` takes effect without restarting the daemon.
+  let v3Started = false;
+  if (opts.privateSocket) {
+    const startV3 = (): boolean => {
+      if (!v3EnabledAt(lay.home)) return false;
+      v3Started = true;
+      void import("./v3/tools.ts").then((m) => m.startV3Runtime(lay.home)).catch(() => {});
+      return true;
+    };
+    if (!startV3()) {
+      const watch = setInterval(() => { if (startV3()) clearInterval(watch); }, 30_000);
+      watch.unref?.();
+      timers.push(watch);
+    }
+  }
+
   const closers: (() => void)[] = [];
   // Background async work in flight; close() waits for it so nothing touches the database after it is closed.
   let stopped = false;
@@ -497,6 +520,11 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       stopped = true;
       for (const t of timers) clearInterval(t);
       for (const c of closers) c();
+      // Sealed containers and the request poll of the live v3 path end with the daemon. If v3 was never on while
+      // this daemon ran, this loads nothing.
+      if (v3Started || v3EnabledAt(lay.home)) {
+        try { (await import("./v3/tools.ts")).stopV3Runtime(); } catch { /* reported at the next start */ }
+      }
       await Promise.allSettled([...inflight]);
       server.closeAllConnections?.();
       adapterServer?.closeAllConnections?.();

@@ -3,14 +3,17 @@
 // one path, so upgrading Align never edits a hook config (Codex re-requires trust for any edited hooks.json).
 //
 // Forwards stdin to align-d and prints what it returns. If align-d is unreachable the hook fails open, except that a
-// pause latch mirrored to ~/.align/latches still denies tool calls and prompts (fail closed).
-// Imports only Node built-ins so it starts fast.
+// pause latch mirrored to ~/.align/latches still denies tool calls and prompts (fail closed), and the v3 gate, which
+// is decided in this process, still stops the few tool calls it is about.
+// Imports only Node built-ins so it starts fast. The gate's own modules are loaded for a tool call only, and only
+// once v3 has a directory in this Align home.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { localPauseReason } from "./pause.ts";
+import { gateArmed } from "./v3/armed.ts";
 
 const [harness = "", event = "", mode, observationHome] = process.argv.slice(2);
 const PORT = Number(process.env.ALIGN_PORT) || 4199;
@@ -33,10 +36,10 @@ function readStdin(): Promise<Buffer> {
   });
 }
 
-function post(body: Buffer): Promise<{ stdout?: string; stderr?: string; exit_code?: number }> {
+function post(body: Buffer, gated = false): Promise<{ stdout?: string; stderr?: string; exit_code?: number }> {
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { host: "127.0.0.1", port: PORT, path: `/hook/${encodeURIComponent(harness)}/${encodeURIComponent(event)}${process.env.ALIGN_LEGACY_HOOK === "1" ? "?legacy=1" : ""}`, method: "POST", headers: { "content-type": "application/json", "content-length": body.length }, timeout: TIMEOUT },
+      { host: "127.0.0.1", port: PORT, path: `/hook/${encodeURIComponent(harness)}/${encodeURIComponent(event)}${process.env.ALIGN_LEGACY_HOOK === "1" ? "?legacy=1" : ""}`, method: "POST", headers: { ...(gated ? { "x-align-v3-gate": "1" } : {}), "content-type": "application/json", "content-length": body.length }, timeout: TIMEOUT },
       (res) => {
         let text = "";
         res.setEncoding("utf8");
@@ -78,8 +81,23 @@ function pausedReason(session: string | null): string | null {
   }
 }
 
+/** The v3 gate's answer for this tool call, decided here. Null for any other event, and when it has nothing to do. */
+async function gateReason(home: string, input: Buffer): Promise<string | null> {
+  if (event.toLowerCase() !== "pretooluse" || !input.length || !gateArmed(home)) return null;
+  try {
+    const { localGate } = await import("./v3/gate-local.ts");
+    return localGate(home, input.toString("utf8"), process.cwd());
+  } catch {
+    return null; // a gate that cannot be loaded stops nothing
+  }
+}
+
 function failClosed(reason: string): never {
-  const msg = `Align: this session is paused by the supervisor (${reason}). Do not retry; wait for it to be resumed.`;
+  deny(`Align: this session is paused by the supervisor (${reason}). Do not retry; wait for it to be resumed.`);
+}
+
+/** Refuse this tool call or prompt in the words the harness reads. */
+function deny(msg: string): never {
   const ev = event.toLowerCase();
   if (harness === "claude" || harness === "codex") {
     if (ev === "pretooluse") {
@@ -102,20 +120,22 @@ if (mode === "--observe" && harness === "antigravity" && observationHome) {
   const socketPath = path.join(observationHome, "supervise.sock");
   const sessionId = sessionOf(body);
   let paused = localPauseReason(observationHome, sessionId);
+  // Decided before the collector is asked anything, so it holds when the collector is down or slow.
+  const gate = await gateReason(observationHome, body);
   let reply;
   try {
     const { observeHook, acknowledgeSteering } = await import("./workspace-hook.ts");
     const preTool = event === "PreToolUse";
     const steerable = preTool || event === "PreInvocation" || event === "Stop";
-    reply = await observeHook(socketPath, harness, event, body.length ? body.toString("utf8") : "{}", paused ? "pause" : null, true, preTool, steerable && !paused);
+    reply = await observeHook(socketPath, harness, event, body.length ? body.toString("utf8") : "{}", paused ? "pause" : gate ? "gate" : null, true, preTool, steerable && !paused && !gate);
     if (reply?.offer) confirm = acknowledgeSteering.bind(null, socketPath, reply.offer.token);
   } catch {
     /* The agent keeps working if its collector is down. */
   }
   paused ||= localPauseReason(observationHome, sessionId);
   const preTool = event === "PreToolUse";
-  const offer = !paused && reply?.offer && reply.offer.text.length <= 9000 ? reply.offer : null;
-  const reason = paused || reply?.denial || (preTool && offer?.mode === "mid_turn_interrupt" ? offer.text : null);
+  const offer = !paused && !gate && reply?.offer && reply.offer.text.length <= 9000 ? reply.offer : null;
+  const reason = paused || gate || reply?.denial || (preTool && offer?.mode === "mid_turn_interrupt" ? offer.text : null);
   if (preTool && reason) output = { decision: "deny", reason };
   const context = paused || (offer?.mode !== "stop_gate" ? offer?.text : null);
   if (event === "PreInvocation" && context) output = { injectSteps: [{ systemMessage: { systemMessage: context } }] };
@@ -127,6 +147,12 @@ if (mode === "--observe" && harness === "antigravity" && observationHome) {
     /* Receipt stays pending if the hook could not write the response. */
   }
   process.exit(0);
+}
+// Decided here, so it holds while align-d is down. align-d is still told, so the call is on record as denied.
+const gate = await gateReason(HOME, body);
+if (gate) {
+  await post(body, true).catch(() => undefined);
+  deny(gate);
 }
 try {
   const out = await post(body.length ? body : Buffer.from("{}"));

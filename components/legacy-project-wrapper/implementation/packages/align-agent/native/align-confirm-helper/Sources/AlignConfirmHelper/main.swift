@@ -68,6 +68,10 @@ private func selfCheck() throws {
     try emit(["mode": fixtureMode, "selfCheck": "pass", "authority": "none"])
 }
 
+// The approval modes (--enroll, --public-key, --decide, --self-test) live in ApprovalModes.swift and exit on
+// their own. The rehearsal modes below are unchanged.
+runApprovalModeIfRequested(Array(CommandLine.arguments.dropFirst()))
+
 do {
     switch Array(CommandLine.arguments.dropFirst()) {
     case ["--self-check"]:
@@ -85,6 +89,7 @@ do {
         try emit(["mode": fixtureMode, "status": "preview_closed", "authority": "none"])
     default:
         try FileHandle.standardError.write(contentsOf: Data("Usage: align-confirm-helper --self-check|--format-challenge|--verify-receipt|--preview\n".utf8))
+        try FileHandle.standardError.write(contentsOf: Data("Approval modes: --enroll, --public-key, --decide, --self-test. See README.md.\n".utf8))
         exit(2)
     }
 } catch {

@@ -66,6 +66,91 @@ without being stored in the local ledger. This listener SHALL exclude MCP and su
   new registrations are removed, rollback restores the recorded prior bytes if the affected files still match
   the recovery record.
 
+### Requirement: Live v3 runs in the local supervisor, off until turned on
+
+The authority rules for this path are in [transfer authorization](transfer-authorization.md), December 4 live-path
+amendment. This requirement covers where it runs and what the person types.
+
+`align v3 on` SHALL be the only step that turns the live path on for an Align supervision home. Until then the
+supervisor lists no v3 tool, creates no v3 file or table, and loads no v3 code; it only looks for the switch file, so
+turning v3 on takes effect within 30 seconds without restarting the supervisor. All v3 state lives in the `v3` folder
+of the supervision home: the approval key handle, the provider key (mode 0600), the local store, the exact bytes of
+what was sent, undo copies and a snapshot cache. No workspace credential is copied there. For requests between people
+the supervisor records only the path of the paired agent's home and reads the sign-in from it at each server call.
+
+| Command | Does |
+| --- | --- |
+| `align v3 on [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]` | Sets up and turns on, after one approval window |
+| `align v3 off [--forget-keys]` | Ends every rule, stops containers, turns requests off; keeps the record |
+| `align v3 status [--json]` | Model, account label, retention, limit and spend, rules, container, hook state, requests, and how long the last approval window took to come up |
+| `align v3 pause`, `align v3 resume` | Stops everything at once; resume shows the approval window, then allows new work and restarts nothing |
+| `align v3 receipt [--since <Nh\|Nd>] [--conversation <id>] [--show <sha256>] [--json]` | What was sent, with the exact text |
+| `align v3 undo [--cwd <folder>]` | Reverses the most recent applied change in that repository |
+| `align v3 revoke <folder> \| --person <name or email> \| --all` | Ends a repository's rule, a person's rules, or all of them |
+| `align v3 limit <dollars>` | Sets the daily limit; raising it shows the approval window |
+| `align v3 requests [--json]` | Requests received and sent, and the people with a standing rule |
+| `align v3 approve <id>`, `decline <id>`, `withdraw <id>` | Answers a waiting request, or takes back one that was sent |
+| `align v3 drafts <name or email> on\|off` | Lets change requests from one person be drafted as a branch |
+
+While v3 is on, the supervisor's MCP endpoint adds these tools, in observation mode too. The worker endpoint never
+lists them. No tool takes an argument that names a harness, a session, a rule or a destination.
+
+| Tool | Input | Result |
+| --- | --- | --- |
+| `align_review` | `prompt`, `cwd?`, `paths?`, `wait_sec?` | review text as untrusted text, files sent and left out, secrets removed, cost |
+| `align_change` | `instruction`, `cwd?`, `paths?`, `test_command?`, `land?` (`auto` or `branch`), `wait_sec?` | summary, files changed, test result, `applied` or the branch name, cost |
+| `align_undo` | `cwd?` | files restored, files not restored |
+| `align_wait` | `handle` | the result of a call that outlasted its wait, once |
+| `align_receipt` | `receipt?`, `limit?` | transfers, counts, cost |
+| `align_send` | `action`, `body`, `to?`, `workspace?`, `summary?`, `reply_to?` | request id and where it stands |
+| `align_inbox` | `request_id?` | requests received and sent, or one request's text as untrusted text |
+
+The supervisor SHALL take the folder a session works in from the program the coding app started, not from the agent.
+The stdio program sends the folder it was started in with every call (`x-align-cwd`, percent-encoded). The supervisor
+accepts one absolute path there and ignores anything else. For such a client the listing and the instructions leave
+`cwd` out, and a `cwd` that is given must be inside the session folder or in the same repository. A client that
+connects without the stdio program reports no folder and must pass an absolute `cwd`. The refusals are
+`folder_unknown` and `outside_session`, and neither reads a file or shows a window.
+
+`align_send` and `align_inbox` are listed only once requests between people are set up on that computer. A request
+that arrived rides along once on the next tool result of a session shared with that request's workspace and no other.
+Every other session gets a notice with no summary and no text. The rule is in
+[transfer authorization](transfer-authorization.md).
+
+The hook's three fixed rules for this path are decided by each hook client itself, in every hook mode and while the
+supervisor is not running. They are listed in the same amendment.
+
+The supervisor SHALL keep nothing past its time. At start and every six hours it removes the exact bytes of
+transfers and requests older than 30 days, undo copies older than 7 days, and the snapshot cache of repositories
+nobody asked about for 30 days. The record rows stay. This runs after `align v3 off` too.
+
+#### Scenario: v3 was never turned on
+
+- **WHEN** the supervisor runs in a home where `align v3 on` was never run
+- **THEN** the tool catalog and its size are unchanged, a v3 tool name is an unknown tool, and the home gains no file
+
+#### Scenario: Turned on while the supervisor runs
+
+- **WHEN** a person runs `align v3 on` and then starts a new coding app session
+- **THEN** the tools are listed, and within 30 seconds the supervisor keeps a sealed container ready and polls for requests
+
+### Requirement: Agent tests never touch the real home
+
+Every agent test file SHALL run with a home directory of its own in a temporary folder, inherited by every program
+the test starts. A file system call from a test process that names the real home's Align folders or a coding app's
+data folder SHALL throw and SHALL fail that test file at exit, even when the code under test swallows the error. A
+developer who opts in to a live test names the real files it may read.
+
+`npm run test:complete` in `packages/align-agent` SHALL run every test of the package with nothing skipped: it builds
+the package, the approval helper and the gate shim, requires the sealed container, the built helper and the gate shim,
+makes the live requests with the cheap test model from a key file the developer names, runs the timing bench alone, and
+fails when a test fails or was skipped.
+
+#### Scenario: Code under test swallows the error
+
+- **WHEN** a test reaches `~/.codex` in the real home inside a `try` that ignores failures
+- **THEN** the test file still exits with a failure that names the path
+
 ### Commands
 
 | Command | Purpose | Needs sign-in |
@@ -98,6 +183,7 @@ without being stored in the local ledger. This listener SHALL exclude MCP and su
 | `align sync [--hook] [--settle <ms>]` | One pass: spool, transcripts, outbox, directives, usage, feeds, activity | uploads need it |
 | `align doctor` | Health checks and hook latency | no |
 | `align supervise --help` | Local supervision, installation and runtime controls | no |
+| `align v3 --help` | Have the executor review or change code from a coding app, and send requests to people; off until `align v3 on` | no |
 
 `<session>` is a local id, a native session id, a unique prefix of either, or `latest`. Prefixes match exactly, case
 included.

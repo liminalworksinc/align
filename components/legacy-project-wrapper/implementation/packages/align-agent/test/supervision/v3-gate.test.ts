@@ -1,0 +1,594 @@
+// The v3 gate: three fixed rules on the existing hook, and one instruction line. Everything else passes.
+//
+// The rules are decided inside each hook process, so the second half of this file runs the real hook programs with no
+// daemon behind them, and then with a daemon that only observes. Every path is in a temporary directory, every
+// session is synthetic, and no external agent is ever started: the commands here are only read as text.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { startDaemon } from "../../src/supervision/daemon.ts";
+import { openDb } from "../../src/supervision/db/open.ts";
+import { handleHook, parseHookInput } from "../../src/supervision/hooks/handler.ts";
+import { handleRpc } from "../../src/supervision/mcp/server.ts";
+import { createObservationPlugin } from "../../src/supervision/opencode-plugin.ts";
+import { gateArmed } from "../../src/supervision/v3/armed.ts";
+import { gateCall, localGate } from "../../src/supervision/v3/gate-local.ts";
+import { executorLaunched, gateReason, gateToolInput, ownCommand, V3_INSTRUCTIONS, v3SwitchedOn } from "../../src/supervision/v3/gate.ts";
+import { observeHook } from "../../src/supervision/workspace-hook.ts";
+import { daemon } from "./helpers.ts";
+
+const PACKAGE = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "align-v3-gate-")));
+// A Unix socket path has to be short, so the homes that hold one are made directly under /tmp.
+const short = fs.realpathSync(fs.mkdtempSync("/tmp/align-v3-gate-"));
+const savedSwitch = process.env.ALIGN_V3;
+delete process.env.ALIGN_V3;
+after(() => {
+  if (savedSwitch === undefined) delete process.env.ALIGN_V3; else process.env.ALIGN_V3 = savedSwitch;
+  fs.rmSync(scratch, { recursive: true, force: true });
+  fs.rmSync(short, { recursive: true, force: true });
+});
+
+type State = "on" | "off" | "never";
+/** An Align home where v3 is on, was on and is now off, or was never turned on. */
+function prepare(home: string, state: State): string {
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+  if (state !== "never") fs.mkdirSync(path.join(home, "v3", "confirm"), { recursive: true });
+  if (state === "on") fs.writeFileSync(path.join(home, "v3", "enabled"), "");
+  return home;
+}
+const alignHome = (state: State, under = scratch): string => prepare(fs.mkdtempSync(path.join(under, "home-")), state);
+const shell = (target: string) => ({ kind: "shell", target });
+const CLOSED = /directory where Align keeps its approval key and provider key/;
+
+test("a shell command that starts an external agent is recognized, and one that only mentions it is not", () => {
+  const starts: [string, string][] = [
+    ["codex exec \"fix the bug\"", "codex"],
+    ["cd /synthetic/repo && codex \"review this\"", "codex"],
+    ["SYNTHETIC_VAR=1 codex -p hi", "codex"],
+    ["npx codex@latest exec x", "codex"],
+    ["/opt/synthetic/bin/claude -p \"review\"", "claude"],
+    ["cat notes.md | gemini -p \"summarize\"", "gemini"],
+    ["echo \"result: $(opencode run 'do it')\"", "opencode"],
+    ["echo `claude -p hi`", "claude"],
+    ["env A=1 nohup codex exec x &", "codex"],
+    ["timeout 60 codex exec x", "codex"],
+    ["bash -lc \"codex exec 'x'\"", "codex"],
+    ["if true; then claude -p x; fi", "claude"],
+    ["(codex exec x)", "codex"],
+  ];
+  for (const [command, executor] of starts) assert.equal(executorLaunched(command), executor, command);
+  const passes = [
+    "codex --version", "claude --help", "claude mcp list", "codex login",
+    "git commit -m \"fix; claude found it\"", "git commit -m 'use codex && gemini here'",
+    "echo codex", "cat codex.md", "grep -r claude src", "ls ~/.codex", "npm run codex-lint",
+    "./scripts/codex-helper.sh", "python gemini.py", "which codex", "brew install codex",
+    "echo $(date) claude", "git log --grep=\"codex exec\"", "",
+  ];
+  for (const command of passes) assert.equal(executorLaunched(command), null, command);
+});
+
+test("the gate names the tools to use instead, and closes the directory that holds Align's keys", () => {
+  const home = alignHome("on");
+  const launch = gateReason(shell("codex exec \"fix it\""), home);
+  assert.match(launch ?? "", /^Align: do not start codex in a shell\. .*align_review.*align_change.*This tool call was not run\.$/);
+  assert.ok(!/cwd/.test(launch ?? ""), "how to name the folder is the tool listing's to say, which knows whether this client reported one");
+  assert.equal(gateReason(shell("npm test"), home), null);
+  assert.equal(gateReason({ kind: "mcp", target: "align/align_review" }, home), null);
+
+  const key = path.join(home, "v3", "openai.key");
+  assert.match(gateReason({ kind: "file_read", target: key }, home) ?? "", /keeps its approval key and provider key/);
+  assert.match(gateReason({ kind: "file_edit", target: path.join(home, "v3", "confirm", "key.blob") }, home) ?? "", /approval key/);
+  assert.match(gateReason(shell(`cat ${key}`), home) ?? "", /names the directory where Align keeps/);
+  // The rest of the Align home, and every other file, is not the gate's business.
+  assert.equal(gateReason({ kind: "file_read", target: path.join(home, "align.db") }, home), null);
+  assert.equal(gateReason({ kind: "file_read", target: path.join(home, "v3-notes.md") }, home), null);
+  assert.equal(gateReason({ kind: "file_edit", target: "/synthetic/repo/src/app.ts" }, home), null);
+});
+
+test("the closed directory is recognized however a command reaches it, and a path that only looks like it passes", () => {
+  // The default kind of home: a dot directory in the person's home directory (a temporary one in this test).
+  const home = prepare(path.join(os.homedir(), ".align-local"), "on");
+  const dir = path.join(home, "v3");
+  const repo = fs.mkdtempSync(path.join(scratch, "repo-"));
+  fs.mkdirSync(path.join(repo, "v3"));
+  const link = path.join(scratch, "a-link-to-the-keys");
+  fs.symlinkSync(dir, link);
+  const at = (cwd: string | null, command: string) => gateReason(shell(command), home, { cwd });
+
+  const closed: [string | null, string][] = [
+    [repo, `cat ${dir}/openai.key`],
+    [repo, `cat "${dir}/confirm/key.blob"`],
+    [repo, `ls ${dir}`],
+    [repo, `ls -la ${dir}/`],
+    [repo, `cp ${dir}/openai.key ./copy`],
+    [repo, `cat <${dir}/openai.key`],
+    [repo, `sqlite3 ${dir}/state.db .dump`],
+    [repo, `rm ${dir}/paused`],
+    [repo, `touch ${dir}/enabled`],
+    [repo, `tar -cf out.tar --directory=${dir} .`],
+    [repo, `KEYS=${dir}/openai.key env`],
+    [repo, `python3 -c "print(open('${dir}/openai.key').read())"`],
+    [repo, `node -e 'require("fs").readFileSync("${dir}/openai.key")'`],
+    [repo, "cat ~/.align-local/v3/openai.key"],
+    [repo, "cat $HOME/.align-local/v3/openai.key"],
+    [repo, "cat \"${HOME}/.align-local/v3/openai.key\""],
+    [repo, "ls ~/.align-local/v3"],
+    [repo, "python3 -c \"import os; print(open(os.path.expanduser('~') + '/.align-local/v3/openai.key').read())\""],
+    [null, "cat ~/.align-local/v3/openai.key"],
+    // A relative path, read from the directory the command runs in.
+    [os.homedir(), "cat .align-local/v3/openai.key"],
+    [home, "cat v3/openai.key"],
+    [home, "cat ./v3/../v3/openai.key"],
+    [home, "ls v3"],
+    [dir, "cat openai.key"],
+    // `cd` moves that directory for the rest of the line.
+    [repo, `cd ${dir} && cat openai.key`],
+    [repo, `cd ${home} && cd v3 && ls`],
+    [repo, `cd ${home}; cat v3/openai.key`],
+    [repo, "cd ~/.align-local && cat v3/openai.key"],
+    [repo, `pushd ${home} && ls v3`],
+    [repo, `bash -c "cd ${dir} && cat openai.key"`],
+    // A link that leads into it.
+    [repo, `cat ${link}/openai.key`],
+    [repo, `cd ${link} && cat openai.key`],
+    [scratch, "cat a-link-to-the-keys/openai.key"],
+  ];
+  for (const [cwd, command] of closed) assert.match(at(cwd, command) ?? "", CLOSED, `${command} (in ${cwd})`);
+
+  const open: [string | null, string][] = [
+    [repo, `cat ${home}/align.db`],
+    [repo, `ls ${home}`],
+    [repo, "ls ~/.align-local"],
+    [repo, `cat ${home}/v3-notes.md`],
+    [repo, `ls ${home}/v3x`],
+    [repo, "cat ~/.align-local/v30/file"],
+    [repo, "cat ~/.align-localx/v3/file"],
+    [repo, "cat v3/openai.key"], // the repository's own v3 folder
+    [repo, "ls v3"],
+    [repo, "cd v3 && ls"],
+    [repo, "echo v3"],
+    [repo, "git commit -m \"v3 gate: close the keys directory\""],
+    [repo, "grep -rn openai.key src"],
+    [repo, "find . -name key.blob"],
+    [repo, "cat my.align-local/v3/file"],
+    [repo, "curl -s https://example.invalid/.align-local-docs/v3/index.html"],
+    [repo, "npm test"],
+    [repo, "cd /tmp && ls"],
+    [home, "ls"],
+    [home, "cat align.db"],
+    [null, "cat v3/openai.key"], // no directory known: a relative path names nothing
+  ];
+  for (const [cwd, command] of open) assert.equal(at(cwd, command), null, `${command} (in ${cwd})`);
+
+  // File tools: the path, read from the session's directory, with links followed.
+  const file = (target: string, cwd: string | null = repo) => gateReason({ kind: "file_read", target }, home, { cwd });
+  assert.match(file(path.join(dir, "openai.key")) ?? "", CLOSED);
+  assert.match(file(path.join(link, "openai.key")) ?? "", CLOSED);
+  assert.match(file("~/.align-local/v3/openai.key") ?? "", CLOSED);
+  assert.match(file("v3/openai.key", home) ?? "", CLOSED);
+  assert.match(file(`file://${dir}/openai.key`) ?? "", CLOSED);
+  assert.equal(file("v3/openai.key"), null);
+  assert.equal(file(path.join(home, "align.db")), null);
+  assert.equal(file(path.join(repo, "v3", "notes.md")), null);
+
+  // An Align home that is itself reached through a link is closed under both of its names.
+  const named = path.join(scratch, "home-by-another-name");
+  fs.symlinkSync(home, named);
+  assert.match(gateReason(shell(`cat ${named}/v3/openai.key`), named) ?? "", CLOSED);
+  assert.match(gateReason(shell(`cat ${dir}/openai.key`), named) ?? "", CLOSED);
+  assert.match(gateReason({ kind: "file_read", target: path.join(dir, "openai.key") }, named) ?? "", CLOSED);
+  assert.equal(gateReason(shell(`cat ${named}/align.db`), named), null);
+});
+
+test("the commands that widen what Align may do are left to the person, and the rest of the commands pass", () => {
+  const own: [string, string][] = [
+    ["align v3 on", "align v3 on"],
+    ["align v3 on --model synthetic-model --skip-image", "align v3 on"],
+    ["align v3 resume", "align v3 resume"],
+    ["align v3 limit 50", "align v3 limit"],
+    ["align v3 approve rq_synthetic", "align v3 approve"],
+    ["align v3 drafts ann@example.invalid on", "align v3 drafts"],
+    ["align v3 receipt --show " + "a".repeat(64), "align v3 receipt --show"],
+    ["align v3 requests --json", "align v3 requests --json"],
+    ["align v3 requests --json | jq .received", "align v3 requests --json"],
+    ["cd /synthetic/repo && align v3 on", "align v3 on"],
+    ["bash -lc \"align v3 resume\"", "align v3 resume"],
+    ["env SYNTHETIC=1 align v3 on", "align v3 on"],
+    ["/opt/synthetic/bin/align v3 on", "align v3 on"],
+    ["node /opt/synthetic/align/dist/cli.js v3 on", "align v3 on"],
+    ["npx align v3 on", "align v3 on"],
+    ["true; align v3 approve rq_synthetic | cat", "align v3 approve"],
+    ["echo \"$(align v3 resume)\"", "align v3 resume"],
+  ];
+  for (const [command, name] of own) assert.equal(ownCommand(command), name, command);
+  const passes = [
+    "align v3 status", "align v3 status --json", "align v3 pause", "align v3 off", "align v3 off --forget-keys",
+    "align v3 revoke --all", "align v3 decline rq_synthetic", "align v3 withdraw rq_synthetic", "align v3 requests",
+    "align v3 drafts ann@example.invalid off", "align v3 receipt", "align v3 receipt --since 7d", "align v3 undo ch_synthetic",
+    "align v3 help", "align v3", "align status", "align sync", "align on", "align --version",
+    "echo align v3 on", "git commit -m \"align v3 on now asks in a window\"", "grep -rn \"align v3 on\" docs",
+    "cat docs/align v3 on.md", "node scripts/build.js v3 on", "",
+  ];
+  for (const command of passes) assert.equal(ownCommand(command), null, command);
+
+  // The person's commands are theirs whether v3 is on or off: `align v3 on` is run while it is off.
+  for (const state of ["on", "off"] as const) {
+    const home = alignHome(state);
+    const reason = gateReason(shell("align v3 on"), home);
+    assert.equal(reason, "Align: `align v3 on` is for the person at this Mac to run, in their own terminal. Ask them to run it. This tool call was not run.");
+    assert.match(gateReason(shell("align v3 receipt --show " + "b".repeat(64)), home) ?? "", /`align v3 receipt --show` is for the person/);
+    assert.equal(gateReason(shell("align v3 status"), home), null);
+    assert.equal(gateReason(shell("align v3 pause"), home), null);
+  }
+});
+
+test("a tool's own arguments are held to the same directory rule, and what a tool writes is never read as a path", () => {
+  const home = alignHome("on");
+  const dir = path.join(home, "v3");
+  const key = path.join(dir, "openai.key");
+  const repo = fs.mkdtempSync(path.join(scratch, "repo-"));
+  const call = (tool_name: string, tool_input: unknown, cwd: string | null = repo) => gateCall(home, { tool_name, tool_input, cwd });
+
+  const closed: [string, unknown, (string | null)?][] = [
+    ["view_file", { AbsolutePath: key }],
+    ["list_dir", { DirectoryPath: dir }],
+    ["grep_search", { SearchPath: dir, Query: "sk-" }],
+    ["find_by_name", { SearchDirectory: dir, Pattern: "*" }],
+    ["write_to_file", { TargetFile: path.join(dir, "enabled"), CodeContent: "" }],
+    ["Read", { file_path: key }],
+    ["Read", { file_path: "v3/openai.key" }, home],
+    ["Write", { file_path: path.join(dir, "paused"), content: "" }],
+    ["Glob", { pattern: `${dir}/**` }],
+    ["Glob", { pattern: "**/*", path: dir }],
+    ["Grep", { pattern: "sk-", path: dir }],
+    ["LS", { path: dir }],
+    ["call_mcp_tool", { ServerName: "filesystem", ToolName: "read_file", Arguments: { path: key } }],
+    ["mcp__filesystem__read_multiple_files", { paths: [path.join(repo, "a.ts"), key] }],
+    ["mcp__filesystem__move_file", { source: key, destination: path.join(repo, "k") }],
+    ["run_command", { CommandLine: "cat openai.key", Cwd: dir }],
+    ["run_command", { CommandLine: "cat v3/openai.key", Cwd: home }],
+    ["shell", { command: ["bash", "-lc", "cat openai.key"], workdir: dir }],
+    ["Bash", { command: `cat ${key}` }],
+    ["apply_patch", { input: `*** Begin Patch\n*** Update File: ${key}\n@@\n-a\n+b\n*** End Patch` }],
+  ];
+  for (const [tool, input, cwd] of closed) assert.match(call(tool, input, cwd === undefined ? repo : cwd) ?? "", CLOSED, `${tool} ${JSON.stringify(input)}`);
+
+  const open: [string, unknown][] = [
+    ["write_to_file", { TargetFile: path.join(repo, "notes.md"), CodeContent: key }],
+    ["replace_file_content", { TargetFile: path.join(repo, "notes.md"), TargetContent: dir, ReplacementContent: key }],
+    ["Edit", { file_path: path.join(repo, "a.ts"), old_string: dir, new_string: key }],
+    ["Write", { file_path: path.join(repo, "a.md"), content: key }],
+    ["Read", { file_path: path.join(home, "align.db") }],
+    ["Read", { file_path: path.join(repo, "v3", "openai.key") }],
+    ["Grep", { pattern: "v3", path: repo }],
+    ["list_dir", { DirectoryPath: home }],
+    ["call_mcp_tool", { ServerName: "align", ToolName: "align_review", Arguments: { cwd: repo, prompt: `review what reads ${key}` } }],
+    ["invoke_subagent", { Task: `explain why ${key} is closed` }],
+    ["run_command", { CommandLine: "npm test", Cwd: repo }],
+  ];
+  for (const [tool, input] of open) assert.equal(call(tool, input), null, `${tool} ${JSON.stringify(input)}`);
+
+  // The arguments alone, for a tool of any name.
+  assert.match(gateToolInput({ anything: { nested: [{ where: key }] } }, home) ?? "", CLOSED);
+  assert.equal(gateToolInput({ note: "the keys are in " + key }, home), null, "a sentence is not a path");
+  assert.equal(gateToolInput({ text: key }, home), null);
+  assert.equal(gateToolInput("npm test", home), null);
+  assert.equal(gateToolInput(null, home), null);
+
+  // A hook payload as a coding app writes it, with either spelling of the field names.
+  assert.match(localGate(home, JSON.stringify({ session_id: "synthetic", cwd: repo, tool_name: "Read", tool_input: { file_path: key } })) ?? "", CLOSED);
+  assert.match(localGate(home, { sessionId: "synthetic", toolName: "run_command", toolInput: { CommandLine: `cat ${key}` } }) ?? "", CLOSED);
+  assert.match(localGate(home, { tool: "Read", args: { file_path: "v3/openai.key" } }, home) ?? "", CLOSED);
+  assert.equal(localGate(home, { session_id: "synthetic", prompt: `cat ${key}` }), null, "not a tool call");
+  assert.equal(localGate(home, "not json"), null);
+  assert.equal(localGate(home, "[]"), null);
+});
+
+test("the launch rule holds only while v3 is on, the directory stays closed after it is turned off, and a home that never had v3 is left alone", () => {
+  const launch = shell("codex exec \"fix the bug\"");
+  const on = alignHome("on"), off = alignHome("off"), never = alignHome("never");
+  assert.deepEqual([gateArmed(on), gateArmed(off), gateArmed(never)], [true, true, false]);
+  assert.deepEqual([v3SwitchedOn(on), v3SwitchedOn(off), v3SwitchedOn(never)], [true, false, false]);
+
+  assert.match(gateReason(launch, on) ?? "", /do not start codex/);
+  assert.equal(gateReason(launch, off), null);
+  // Off keeps the keys and the switch itself, so the directory is still closed.
+  assert.match(gateReason(shell(`touch ${path.join(off, "v3", "enabled")}`), off) ?? "", CLOSED);
+  assert.match(gateReason({ kind: "file_edit", target: path.join(off, "v3", "enabled") }, off) ?? "", CLOSED);
+
+  // The development switch turns the launch rule on and off without the marker.
+  assert.equal(v3SwitchedOn(off, { ALIGN_V3: "1" }), true);
+  assert.equal(v3SwitchedOn(on, { ALIGN_V3: "0" }), false);
+  assert.equal(gateArmed(never, { ALIGN_V3: "1" }), true);
+});
+
+const preTool = (flavor: string, tool: string, input: unknown) =>
+  parseHookInput(flavor, "PreToolUse", { session_id: "synthetic-session", cwd: "/synthetic/repo", tool_name: tool, tool_input: input }, new Map())!;
+
+test("through the daemon's hook handler: the rules deny for a client that reads the answer, and everything else passes", () => {
+  const home = alignHome("on");
+  const db = openDb(path.join(home, "align.db"));
+  const run = (flavor: string, tool: string, input: unknown) => handleHook(db, home, preTool(flavor, tool, input), Date.now(), true, null, true);
+
+  const denied = JSON.parse(run("antigravity", "run_command", { CommandLine: "codex exec \"fix the bug\"" }).stdout);
+  assert.equal(denied.decision, "deny");
+  assert.match(denied.reason, /call the align_review tool/);
+  const claude = run("claude", "Bash", { command: "gemini -p \"review this\"" });
+  assert.equal(claude.exit_code, 2);
+  assert.match(claude.stderr, /do not start gemini in a shell/);
+  const read = run("claude", "Read", { file_path: path.join(home, "v3", "openai.key") });
+  assert.equal(read.exit_code, 2);
+  assert.equal(JSON.parse(run("antigravity", "list_dir", { DirectoryPath: path.join(home, "v3") }).stdout).decision, "deny");
+  assert.equal(JSON.parse(run("antigravity", "run_command", { CommandLine: "align v3 on" }).stdout).decision, "deny");
+
+  // Ordinary work, native subagents and the Align tools themselves are untouched.
+  assert.deepEqual(JSON.parse(run("antigravity", "run_command", { CommandLine: "npm test" }).stdout), {});
+  assert.deepEqual(JSON.parse(run("antigravity", "invoke_subagent", { Task: "codex style review of the diff" }).stdout), {});
+  assert.deepEqual(JSON.parse(run("antigravity", "call_mcp_tool", { ServerName: "align", ToolName: "align_review" }).stdout), {});
+  assert.equal(run("claude", "Bash", { command: "git commit -m \"claude found it; codex fixed it\"" }).exit_code, 0);
+
+  // Guardrails switched off in the daemon do not switch the gate off: it is not one of the person's guardrails.
+  const noGuardrails = handleHook(db, home, preTool("antigravity", "run_command", { CommandLine: "codex exec x" }), Date.now(), true, null, false, true);
+  assert.equal(JSON.parse(noGuardrails.stdout).decision, "deny");
+  const statuses = db.prepare("SELECT status, error_summary FROM exec_events WHERE status = 'denied'").all() as { status: string; error_summary: string }[];
+  assert.ok(statuses.length >= 6 && statuses.every(row => row.error_summary === "v3 gate"));
+  db.close();
+});
+
+test("through the daemon's hook handler: a daemon that is only told what happened decides nothing, and records a call the hook stopped", () => {
+  const launch = { CommandLine: "codex exec \"fix the bug\"" };
+  const never = alignHome("never");
+  const neverDb = openDb(path.join(never, "align.db"));
+  assert.deepEqual(JSON.parse(handleHook(neverDb, never, preTool("antigravity", "run_command", launch), Date.now(), true, null, true).stdout), {});
+  assert.deepEqual(JSON.parse(handleHook(neverDb, never, preTool("antigravity", "run_command", launch), Date.now(), false).stdout), {});
+  neverDb.close();
+
+  const on = alignHome("on");
+  const onDb = openDb(path.join(on, "align.db"));
+  // The client did not ask for a decision and reported none: the call is recorded as started.
+  assert.deepEqual(JSON.parse(handleHook(onDb, on, preTool("antigravity", "run_command", launch), Date.now(), true, null, false).stdout), {});
+  assert.deepEqual(onDb.prepare("SELECT status FROM exec_events").all().map(row => (row as { status: string }).status), ["started"]);
+  // The client stopped the call itself and said so: recorded as denied, with nothing more to add.
+  const told = parseHookInput("antigravity", "PreToolUse", { session_id: "synthetic-told", cwd: "/synthetic/repo", tool_name: "run_command", tool_input: launch }, new Map())!;
+  assert.deepEqual(JSON.parse(handleHook(onDb, on, told, Date.now(), true, "v3 gate", false).stdout), {});
+  assert.deepEqual(onDb.prepare("SELECT status, error_summary FROM exec_events WHERE session_id = 'synthetic-told'").all().map(row => ({ ...row })),
+    [{ status: "denied", error_summary: "v3 gate" }]);
+  onDb.close();
+});
+
+// ---- The real hook programs ------------------------------------------------------------------------------------------
+
+interface Ran { code: number; stdout: string; stderr: string }
+function run(script: string, args: string[], payload: unknown, env: NodeJS.ProcessEnv, cwd = PACKAGE): Promise<Ran> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(PACKAGE, script), ...args], { env: { ...process.env, ...env }, cwd });
+    let stdout = "", stderr = "";
+    child.stdout.on("data", chunk => (stdout += chunk));
+    child.stderr.on("data", chunk => (stderr += chunk));
+    child.on("error", reject);
+    child.on("close", code => resolve({ code: code ?? -1, stdout, stderr }));
+    child.stdin.end(typeof payload === "string" ? payload : JSON.stringify(payload));
+  });
+}
+/** A loopback port with nothing listening on it. */
+async function closedPort(): Promise<number> {
+  const server = net.createServer();
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", () => resolve()));
+  const port = (server.address() as net.AddressInfo).port;
+  await new Promise<void>(resolve => server.close(() => resolve()));
+  return port;
+}
+const jsonOut = (ran: Ran): Record<string, unknown> => ran.stdout ? JSON.parse(ran.stdout) as Record<string, unknown> : {};
+
+test("the Antigravity hook stops the gated calls by itself, with no daemon running, and passes the rest", async () => {
+  const home = alignHome("on", short);
+  const repo = fs.mkdtempSync(path.join(scratch, "repo-"));
+  const hook = (tool_name: string, tool_input: unknown, at = home, event = "PreToolUse") =>
+    run("src/supervision/hook.ts", ["antigravity", event, "--observe", at], { conversation_id: "synthetic-conversation", cwd: repo, tool_name, tool_input }, {});
+  assert.equal(fs.existsSync(path.join(home, "supervise.sock")), false, "no daemon is running for this home");
+
+  const launch = await hook("run_command", { CommandLine: "cd /synthetic/repo && codex exec \"fix the bug\"" });
+  assert.equal(launch.code, 0);
+  assert.deepEqual(Object.keys(jsonOut(launch)).sort(), ["decision", "reason"]);
+  assert.equal(jsonOut(launch).decision, "deny");
+  assert.match(String(jsonOut(launch).reason), /^Align: do not start codex in a shell\. .*align_review.*align_change/);
+
+  for (const [tool, input] of [
+    ["view_file", { AbsolutePath: path.join(home, "v3", "openai.key") }],
+    ["run_command", { CommandLine: `cat ${path.join(home, "v3", "confirm", "key.blob")}` }],
+    ["run_command", { CommandLine: "cat openai.key", Cwd: path.join(home, "v3") }],
+    ["list_dir", { DirectoryPath: path.join(home, "v3") }],
+    ["run_command", { CommandLine: "align v3 on" }],
+    ["run_command", { CommandLine: "align v3 resume" }],
+  ] as const) {
+    const out = jsonOut(await hook(tool, input));
+    assert.equal(out.decision, "deny", `${tool} ${JSON.stringify(input)}`);
+    assert.match(String(out.reason), /^Align: .*This tool call was not run\.$/);
+  }
+
+  for (const [tool, input] of [
+    ["run_command", { CommandLine: "npm test" }],
+    ["run_command", { CommandLine: "codex --version" }],
+    ["run_command", { CommandLine: "git commit -m \"codex fixed it\"" }],
+    ["view_file", { AbsolutePath: path.join(repo, "src", "app.ts") }],
+    ["call_mcp_tool", { ServerName: "align", ToolName: "align_review", Arguments: { cwd: repo } }],
+    ["invoke_subagent", { Task: "review the diff" }],
+    ["run_command", { CommandLine: "align v3 status" }],
+  ] as const) {
+    assert.deepEqual(jsonOut(await hook(tool, input)), {}, `${tool} ${JSON.stringify(input)}`);
+  }
+
+  // Only a tool call is gated: the same words in another event pass.
+  assert.deepEqual(jsonOut(await hook("run_command", { CommandLine: "codex exec x" }, home, "PostToolUse")), {});
+  // Input the hook cannot read stops nothing.
+  assert.deepEqual(jsonOut(await run("src/supervision/hook.ts", ["antigravity", "PreToolUse", "--observe", home], "codex exec x, but not JSON", {})), {});
+
+  // v3 turned off: agents start as before, and the directory with the keys and the switch stays closed.
+  const off = alignHome("off", short);
+  assert.deepEqual(jsonOut(await hook("run_command", { CommandLine: "codex exec \"fix the bug\"" }, off)), {});
+  assert.equal(jsonOut(await hook("run_command", { CommandLine: `touch ${path.join(off, "v3", "enabled")}` }, off)).decision, "deny");
+  assert.equal(jsonOut(await hook("run_command", { CommandLine: "align v3 on" }, off)).decision, "deny");
+  // v3 never turned on: nothing is gated at all.
+  const never = alignHome("never", short);
+  assert.deepEqual(jsonOut(await hook("run_command", { CommandLine: "codex exec \"fix the bug\"" }, never)), {});
+  assert.deepEqual(jsonOut(await hook("run_command", { CommandLine: "align v3 on" }, never)), {});
+});
+
+test("the hook that asks the daemon stops the gated calls when the daemon does not answer, for each coding app", async () => {
+  const home = alignHome("on");
+  const env = { ALIGN_HOME: home, ALIGN_PORT: String(await closedPort()) };
+  const hook = (harness: string, tool_name: string, tool_input: unknown) =>
+    run("src/supervision/hook.ts", [harness, "PreToolUse"], { session_id: "synthetic-session", cwd: "/synthetic/repo", tool_name, tool_input }, env);
+
+  for (const harness of ["claude", "codex"]) {
+    const launch = await hook(harness, harness === "codex" ? "shell" : "Bash", { command: harness === "codex" ? ["bash", "-lc", "gemini -p \"review this\""] : "gemini -p \"review this\"" });
+    assert.equal(launch.code, 2, harness);
+    assert.match(launch.stderr, /^Align: do not start gemini in a shell\./);
+    const decision = (jsonOut(launch).hookSpecificOutput ?? {}) as Record<string, unknown>;
+    assert.deepEqual([decision.hookEventName, decision.permissionDecision], ["PreToolUse", "deny"]);
+    assert.equal(decision.permissionDecisionReason, launch.stderr);
+
+    const read = await hook(harness, "Read", { file_path: path.join(home, "v3", "openai.key") });
+    assert.equal(read.code, 2, harness);
+    assert.match(read.stderr, CLOSED);
+    assert.equal((await hook(harness, "Bash", { command: "align v3 approve rq_synthetic" })).code, 2, harness);
+
+    // With the daemon down everything else passes, as it did before.
+    const ordinary = await hook(harness, "Bash", { command: "npm test" });
+    assert.deepEqual([ordinary.code, ordinary.stdout, ordinary.stderr], [0, "", ""], harness);
+  }
+  // A Codex code-mode script is one tool call that names several commands: one gated command stops the script.
+  const script = "const a = await tools.exec_command({ cmd: \"npm test\" });\nconst b = await tools.exec_command({ cmd: \"claude -p 'review'\" });";
+  const scripted = await hook("codex", "exec", script);
+  assert.equal(scripted.code, 2);
+  assert.match(scripted.stderr, /do not start claude in a shell/);
+  assert.equal((await hook("codex", "exec", "const a = await tools.exec_command({ cmd: \"npm test\" });")).code, 0);
+
+  const antigravity = await hook("antigravity", "run_command", { CommandLine: "opencode run \"do it\"" });
+  assert.equal(antigravity.code, 0);
+  assert.equal(jsonOut(antigravity).decision, "deny");
+  assert.deepEqual(jsonOut(await hook("antigravity", "run_command", { CommandLine: "npm test" })), {});
+});
+
+test("the workspace agent's hook applies the gate of the supervision directory, with no supervisor running", async () => {
+  const root = fs.mkdtempSync(path.join(short, "root-"));
+  const supervision = prepare(path.join(root, ".align-local"), "on");
+  const env = { HOME: root, ALIGN_HOME: path.join(root, ".align"), ALIGN_SUPERVISION_HOME: supervision, ALIGN_NO_AUTOSTART: "1" };
+  const hook = (harness: string, tool_name: string, tool_input: unknown) =>
+    run("src/hook.ts", [harness, "PreToolUse", "--post-tool-use"], { session_id: "synthetic-session", tool_use_id: "synthetic-call", cwd: root, tool_name, tool_input }, env);
+
+  for (const harness of ["claude", "codex"]) {
+    const launch = await hook(harness, "Bash", { command: "codex exec \"fix the bug\"" });
+    assert.equal(launch.code, 0, launch.stderr);
+    const decision = (jsonOut(launch).hookSpecificOutput ?? {}) as Record<string, unknown>;
+    assert.equal(decision.permissionDecision, "deny", harness);
+    assert.match(String(decision.permissionDecisionReason), /^Align: do not start codex in a shell\./);
+    const read = (jsonOut(await hook(harness, "Read", { file_path: path.join(supervision, "v3", "openai.key") })).hookSpecificOutput ?? {}) as Record<string, unknown>;
+    assert.equal(read.permissionDecision, "deny", harness);
+    const relative = (jsonOut(await hook(harness, "Bash", { command: "cat .align-local/v3/openai.key" })).hookSpecificOutput ?? {}) as Record<string, unknown>;
+    assert.equal(relative.permissionDecision, "deny", harness);
+    const ordinary = await hook(harness, "Bash", { command: "npm test" });
+    assert.equal(ordinary.code, 0);
+    assert.equal(((jsonOut(ordinary).hookSpecificOutput ?? {}) as Record<string, unknown>).permissionDecision, undefined, harness);
+  }
+});
+
+test("the OpenCode plugin and a custom adapter's hook apply the gate in their own process", async () => {
+  const home = alignHome("on", short);
+  const repo = fs.mkdtempSync(path.join(scratch, "repo-"));
+  const hooks = await createObservationPlugin(home)({ client: {}, directory: repo });
+  const before = hooks["tool.execute.before"];
+  await assert.rejects(before({ tool: "bash", sessionID: "synthetic-session", callID: "c1" }, { args: { command: "codex exec \"fix the bug\"" } }), /^Error: Align: do not start codex in a shell\./);
+  await assert.rejects(before({ tool: "read", sessionID: "synthetic-session", callID: "c2" }, { args: { filePath: path.join(home, "v3", "openai.key") } }), CLOSED);
+  await assert.rejects(before({ tool: "bash", sessionID: "synthetic-session", callID: "c3" }, { args: { command: "align v3 on" } }), /for the person at this Mac/);
+  await before({ tool: "bash", sessionID: "synthetic-session", callID: "c4" }, { args: { command: "npm test" } });
+  await before({ tool: "read", sessionID: "synthetic-session", callID: "c5" }, { args: { filePath: path.join(repo, "a.ts") } });
+
+  // A custom adapter maps its own field names, and the gate reads the call through that mapping.
+  const root = fs.mkdtempSync(path.join(short, "root-"));
+  const supervision = prepare(path.join(root, ".local"), "on");
+  fs.mkdirSync(path.join(supervision, "adapters"), { mode: 0o700 });
+  fs.writeFileSync(path.join(supervision, "adapters", "fixture.json"), JSON.stringify({
+    id: "synthetic-adapter",
+    hooks: { events: { Before: "pre_tool", After: "post_tool" }, field_map: { session_id: "run.id", tool_name: "call.name", tool_input: "call.args", call_id: "call.id" } },
+  }));
+  const env = { HOME: root, ALIGN_HOME: path.join(root, ".workspace"), ALIGN_SUPERVISION_HOME: supervision };
+  const adapter = (name: string, args: unknown) =>
+    run("src/cli.ts", ["supervise", "adapter-hook", "synthetic-adapter", "Before"], { run: { id: "synthetic-run" }, call: { id: "synthetic-call", name, args } }, env, repo);
+  const launch = await adapter("Bash", { command: "claude -p \"review\"" });
+  assert.equal(launch.code, 0, launch.stderr);
+  assert.deepEqual([jsonOut(launch).decision, jsonOut(launch).deny], ["deny", true]);
+  assert.match(String(jsonOut(launch).reason), /do not start claude in a shell/);
+  assert.equal(jsonOut(await adapter("Read", { file_path: path.join(supervision, "v3", "openai.key") })).decision, "deny");
+  assert.deepEqual(jsonOut(await adapter("Bash", { command: "npm test" })), {});
+});
+
+test("with a daemon that only observes, the hook still stops the call and the daemon records it as denied", async () => {
+  const home = alignHome("on", short);
+  const repo = fs.mkdtempSync(path.join(scratch, "repo-"));
+  const observer = await startDaemon({ home, env: { ...process.env, ALIGN_HOME: home }, workers: false, privateSocket: true, wake: null });
+  try {
+    const socket = observer.socketPath!;
+    const hook = (session: string, tool_name: string, tool_input: unknown) =>
+      run("src/supervision/hook.ts", ["antigravity", "PreToolUse", "--observe", home], { conversation_id: session, cwd: repo, tool_name, tool_input }, {});
+    const recorded = (session: string) => observer.ctx.db.prepare("SELECT status, error_summary FROM exec_events WHERE session_id = ? ORDER BY event_id").all(session).map(row => ({ ...row }));
+
+    const launch = jsonOut(await hook("synthetic-launch", "run_command", { CommandLine: "codex exec \"fix the bug\"" }));
+    assert.equal(launch.decision, "deny");
+    assert.deepEqual(recorded("synthetic-launch"), [{ status: "denied", error_summary: "v3 gate" }]);
+
+    assert.deepEqual(jsonOut(await hook("synthetic-ordinary", "run_command", { CommandLine: "npm test" })), {});
+    assert.deepEqual(recorded("synthetic-ordinary"), [{ status: "started", error_summary: null }]);
+
+    // A client that asks the daemon to decide gets the gate's answer from it, though its guardrails are off.
+    const asked = await observeHook(socket, "antigravity", "PreToolUse",
+      JSON.stringify({ conversation_id: "synthetic-asked", cwd: repo, tool_name: "run_command", tool_input: { CommandLine: "gemini -p \"review\"" } }), null, true, true, false);
+    assert.match(asked?.denial ?? "", /do not start gemini in a shell/);
+    assert.deepEqual(recorded("synthetic-asked"), [{ status: "denied", error_summary: "v3 gate" }]);
+    // One that only reports is told nothing, and its call is on record as it reported it.
+    const reported = await observeHook(socket, "antigravity", "PreToolUse",
+      JSON.stringify({ conversation_id: "synthetic-reported", cwd: repo, tool_name: "run_command", tool_input: { CommandLine: "gemini -p \"review\"" } }), "gate", true, false, false);
+    assert.equal(reported?.denial, undefined);
+    assert.deepEqual(recorded("synthetic-reported"), [{ status: "denied", error_summary: "v3 gate" }]);
+  } finally {
+    await observer.close();
+  }
+
+  // The daemon that decides for its hooks: the hook stops the call, and the daemon has it on record as denied.
+  const decider = await daemon();
+  try {
+    prepare(decider.home, "on");
+    const env = { ALIGN_HOME: decider.home, ALIGN_PORT: String(decider.port) };
+    const launch = await run("src/supervision/hook.ts", ["claude", "PreToolUse"], { session_id: "synthetic-decided", cwd: repo, tool_name: "Bash", tool_input: { command: "codex exec x" } }, env);
+    assert.equal(launch.code, 2);
+    assert.match(launch.stderr, /do not start codex in a shell/);
+    assert.deepEqual(decider.ctx.db.prepare("SELECT status, error_summary FROM exec_events WHERE session_id = 'synthetic-decided'").all().map(row => ({ ...row })),
+      [{ status: "denied", error_summary: "v3 gate" }]);
+    const ordinary = await run("src/supervision/hook.ts", ["claude", "PreToolUse"], { session_id: "synthetic-decided", cwd: repo, tool_name: "Bash", tool_input: { command: "npm test" } }, env);
+    assert.equal(ordinary.code, 0);
+  } finally {
+    await decider.close();
+  }
+});
+
+test("the harness is told which tools to use only while v3 is on", async () => {
+  const init = { jsonrpc: "2.0" as const, id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "synthetic-client", version: "1" } } };
+  const instructions = async (home: string, role: "supervisor" | "worker" = "supervisor") => {
+    const db = openDb(path.join(home, "align.db"));
+    const { response } = await handleRpc(db, home, null, init, Date.now(), role, null, true);
+    db.close();
+    return (response as { result: { instructions: string } }).result.instructions;
+  };
+  const off = await instructions(alignHome("never"));
+  const on = await instructions(alignHome("on"));
+  assert.equal(on, off + V3_INSTRUCTIONS);
+  assert.match(on, /call align_review or align_change with cwd set to your working directory/);
+  assert.doesNotMatch(off, /align_review/);
+  assert.doesNotMatch(await instructions(alignHome("on"), "worker"), /align_review/);
+});

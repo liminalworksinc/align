@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 // `align mcp-stdio`: a thin stdio MCP shim for clients that only speak stdio. Each newline-delimited JSON-RPC message
 // is forwarded to align-d's /mcp endpoint in order; responses are written back one per line. Keeps no state of its own.
+//
+// A coding app starts this program in the folder its session works in. That folder goes along with every message
+// (x-align-cwd), so a v3 tool knows which repository is meant without the agent naming one.
 import http from "node:http";
 import readline from "node:readline";
 import fs from "node:fs";
@@ -19,15 +22,19 @@ function errorFor(line: string, message: string): string | null {
   }
 }
 
-export async function runStdio(endpoint: Endpoint, worker = false): Promise<void> {
+/** The header that carries the folder this program was started in. Percent-encoded, because a header is ASCII. */
+export const SESSION_CWD_HEADER = "x-align-cwd";
+
+export async function runStdio(endpoint: Endpoint, worker = false, cwd: string | null = process.cwd()): Promise<void> {
   let session: string | null = null;
+  const folder: Record<string, string> = cwd ? { [SESSION_CWD_HEADER]: encodeURIComponent(cwd) } : {};
   // align_steer answers within about 8 s (a slow wake finishes in the background), but the timeout stays well above the
   // 45 s relay limit so no call is ever cut off while align-d is still working on it.
 
   function post(body: string): Promise<{ status: number; text: string; sid: string | null }> {
     return new Promise((resolve, reject) => {
       const req = http.request(
-        { ...requestOptions(endpoint), path: worker ? "/mcp?role=worker" : "/mcp", method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...(session ? { "mcp-session-id": session } : {}) }, timeout: 90_000 },
+        { ...requestOptions(endpoint), path: worker ? "/mcp?role=worker" : "/mcp", method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...folder, ...(session ? { "mcp-session-id": session } : {}) }, timeout: 90_000 },
         (res) => {
           let text = "";
           res.setEncoding("utf8");

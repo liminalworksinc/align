@@ -19,7 +19,10 @@ export interface Sql {
 
 /** The PRAGMA user_version of a fully migrated database (lib/v2/db.ts MIGRATIONS.length; db.ts checks they agree).
  *  The operator script refuses any other, so it never writes to a schema it doesn't know. */
-export const SCHEMA_VERSION = 37;
+export const SCHEMA_VERSION = 38;
+/** The newest schema ordinary (hosted) startup migrates to. The operator script accepts this version through
+ *  SCHEMA_VERSION, so it keeps working on a hosted database that has not taken the newer migrations. */
+export const STABLE_SCHEMA_VERSION = 36;
 
 // ---- settings shared with the operator script (lib/v2/config.ts re-exports these) ----
 

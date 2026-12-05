@@ -15,7 +15,8 @@ interface HookReply {
   denial?: string;
   offer?: SteeringOffer;
 }
-export type HookDenial = "workspace" | "pause" | null;
+/** Why the hook client itself stopped the tool call: the workspace agent, a local pause, or the v3 gate. */
+export type HookDenial = "workspace" | "pause" | "gate" | null;
 
 /** Forward an observation and optionally read a local guardrail denial or steering offer. */
 export function observeHook(
@@ -46,6 +47,7 @@ export function observeHook(
           "content-length": length,
           ...(denied === "workspace" ? { "x-align-workspace-denied": "1" } : {}),
           ...(denied === "pause" ? { "x-align-local-paused": "1" } : {}),
+          ...(denied === "gate" ? { "x-align-v3-gate": "1" } : {}),
           ...(evaluateGuardrails ? { "x-align-guardrails": "1" } : {}),
           ...(steering ? { "x-align-steering": "1" } : {}),
         },

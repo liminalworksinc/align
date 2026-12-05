@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { isV3RelayEnabled } from "@/lib/v2/v3-relay-policy.mts";
+import { isV3LiveRelayOn, isV3RelayEnabled } from "@/lib/v2/v3-relay-policy.mts";
 import { config as alignConfig, hostAllowed, hostName, LOOPBACK, startupProblems } from "@/lib/config";
 
 // Runs before every page and API route (static assets are matched out below).
@@ -40,6 +40,13 @@ function relayConsentRefused(request: NextRequest) {
   return (p === "/app/consent" || p.startsWith("/app/consent/")) &&
     (!isV3RelayEnabled() || !CONSENT_WS.test(request.nextUrl.searchParams.get("workspace_id") ?? ""));
 }
+// The live relay's two pages, refused the same way while it is switched off or the address is malformed.
+function liveRelayPageRefused(request: NextRequest) {
+  const p = request.nextUrl.pathname, q = request.nextUrl.searchParams;
+  if (p === "/app/relay" || p.startsWith("/app/relay/")) return !isV3LiveRelayOn() || !CONSENT_WS.test(q.get("workspace_id") ?? "");
+  if (p === "/app/approval-key" || p.startsWith("/app/approval-key/")) return !isV3LiveRelayOn() || !/^[A-Za-z -]{8,12}$/.test(q.get("code") ?? "");
+  return false;
+}
 function secured(res: NextResponse, pathname: string, hosted: boolean): NextResponse {
   if (pathname !== CONSENT_PAGE) {
     res.headers.set("X-Frame-Options", "DENY");
@@ -60,7 +67,7 @@ function route(request: NextRequest, cfg: ReturnType<typeof alignConfig>): NextR
   if (!cfg.hosted) {
     if (!name || !LOOPBACK.has(name)) return text(421, "Misdirected request: this server answers to localhost only\n");
     if (p === "/") return NextResponse.redirect(toApp(request), 307);
-    if (relayConsentRefused(request)) return text(404, "Not found\n");
+    if (relayConsentRefused(request) || liveRelayPageRefused(request)) return text(404, "Not found\n");
     return NextResponse.next();
   }
   // A misconfigured hosted server serves nothing, even if the platform kept the process up after startup refused.
@@ -71,7 +78,7 @@ function route(request: NextRequest, cfg: ReturnType<typeof alignConfig>): NextR
   if (!request.headers.get("fly-client-ip")) return NextResponse.json({ error: "Use the public address" }, { status: 403 });
   // /new: a v1 invite link. It leads to sign-in and the creation-code field; v1 never carried the code in the URL (LIM-2473).
   if (p === "/" || p === "/new") return NextResponse.redirect(new URL("/app", `https://${name}`), 307);
-  if (!HOSTED_ROUTES.test(p) || relayConsentRefused(request)) return NextResponse.json({ error: "Not found" }, { status: 404 });
+  if (!HOSTED_ROUTES.test(p) || relayConsentRefused(request) || liveRelayPageRefused(request)) return NextResponse.json({ error: "Not found" }, { status: 404 });
   return NextResponse.next();
 }
 

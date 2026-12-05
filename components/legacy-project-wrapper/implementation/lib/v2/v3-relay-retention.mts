@@ -34,3 +34,38 @@ export function deleteStaleRelaySessions(db: Sql, now: number) {
       AND id NOT IN (SELECT target_session_id FROM v3_relay_requests)
     ORDER BY last_seen_at,id LIMIT ?)`, now-staleSessionMs, RELAY_RETENTION_BATCH);
 }
+
+// ---- the live relay (migration 38) ----
+
+/** A request can wait for at most this long, so no unclaimed bytes outlive it. */
+export const HANDOFF_MAX_MS = 72 * 60 * 60_000;
+const HANDOFF_RECORD_MS = 30 * 24 * 60 * 60_000;
+const DECISION_RECORD_MS = 7 * 24 * 60 * 60_000;
+const KEY_REQUEST_RECORD_MS = 24 * 60 * 60_000;
+
+/**
+ * Caller holds a write transaction. A request past its deadline becomes `expired` and its bytes are deleted with it.
+ * Bounded: one batch per call. `participant` limits the pass to one person's requests (a poll does that for its own).
+ */
+export function expireLiveHandoffs(db: Sql, now: number, participant?: string) {
+  const who = participant ? "AND (sender_id=? OR recipient_id=?)" : "";
+  const due = db.all<{ id: string }>(`SELECT id FROM v3_handoffs WHERE state IN ('pending_consent','accepted','deliverable')
+    AND expires_at<=? ${who} ORDER BY expires_at,id LIMIT ?`, now, ...(participant ? [participant, participant] : []), RELAY_RETENTION_BATCH);
+  for (const { id } of due) {
+    db.run("UPDATE v3_relay_seq SET n=n+1 WHERE id=1");
+    db.run(`UPDATE v3_handoffs SET state='expired', payload=NULL, seq=(SELECT n FROM v3_relay_seq WHERE id=1)
+      WHERE id=? AND state IN ('pending_consent','accepted','deliverable')`, id);
+  }
+  return due.length;
+}
+
+/** Caller holds a write transaction. The record of a finished request keeps 30 days past its deadline; a used
+ *  approval, 7 days; an approval-key request, 1 day. Grants go with their requests. */
+export function deleteOldLiveRelayRows(db: Sql, now: number) {
+  const handoffs = db.run(`DELETE FROM v3_handoffs WHERE id IN (
+    SELECT id FROM v3_handoffs WHERE expires_at<=? AND state NOT IN ('pending_consent','accepted','deliverable')
+    ORDER BY expires_at,id LIMIT ?)`, now - HANDOFF_RECORD_MS, RELAY_RETENTION_BATCH);
+  db.run("DELETE FROM v3_relay_decisions WHERE used_at<=?", now - DECISION_RECORD_MS);
+  db.run("DELETE FROM v3_approval_key_requests WHERE expires_at<=?", now - KEY_REQUEST_RECORD_MS);
+  return handoffs;
+}

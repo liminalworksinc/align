@@ -2,6 +2,8 @@
 // Contract: offline, internal 300 ms deadline, exit 0 silently on any failure, EXCEPT PreToolUse,
 // which denies when a stop latch or a goal hold exists for the session (or cannot be ruled out) and fails closed. Before the input is
 // read, any latch on the machine denies; after, only this session's.
+// PreToolUse also applies the v3 gate of the supervision directory, decided in this process from the input alone, so
+// it holds whether or not the local supervisor is running.
 import fs from "node:fs";
 import path from "node:path";
 import { alignHomeForHook, layout, localId } from "./shared/layout.ts";
@@ -10,6 +12,8 @@ import { kickSync } from "./hooks/autostart.ts";
 import { denyOutput, failureDeny, failureDenyUncounted, latchDenyUncounted, latchedOnFailure, postToolUse, preToolUse, sessionStart, settleTurn, stop, userPromptSubmit, type HookInput, type HookOutput } from "./hooks/handlers.ts";
 import { MIN_NODE, unsupportedNode } from "./node-version.ts";
 import { localPauseReason } from "./supervision/pause.ts";
+import { gateArmed } from "./supervision/v3/armed.ts";
+import { localGate } from "./supervision/v3/gate-local.ts";
 import type { HookDenial, SteeringOffer } from "./supervision/workspace-hook.ts";
 
 const DEADLINE_MS = Number(process.env.ALIGN_HOOK_DEADLINE_MS || 300);
@@ -182,6 +186,15 @@ async function main(): Promise<void> {
   }
   if (!input || typeof input !== "object") return failure();
   sessionId = typeof input.session_id === "string" && input.session_id ? input.session_id : null;
+  if (event === "PreToolUse" && gateArmed(supervisionHome)) {
+    // Before everything else, and on any Node: the gate needs nothing but this input.
+    const gate = localGate(supervisionHome, input as Record<string, unknown>, process.cwd());
+    if (gate) {
+      supervisionInput = raw || "{}";
+      decided = denyOutput(gate);
+      return emit(decided, true, undefined, "gate");
+    }
+  }
   const old = unsupportedNode(process.env);
   if (old) {
     const out = oldNode(old, input);

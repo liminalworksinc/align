@@ -36,9 +36,9 @@ const stopProgressInput = z.union([
 ]);
 
 const TASK_TTL_MS = 30 * 60_000;
-const stale = () => conflict("stale_attempt", "Expected the current attempt");
-const invalidStage = () => conflict("invalid_transition", "The fixture lifecycle cannot advance to that state");
-const differentRequest = () => conflict("idempotency_conflict", "The request key already names a different operation input");
+const stale = () => conflict("stale_attempt", "Expected the current attempt.");
+const invalidStage = () => conflict("invalid_transition", "The fixture lifecycle cannot advance to that state.");
+const differentRequest = () => conflict("idempotency_conflict", "The request key already names a different operation input.");
 
 interface TaskRow { id: string; grant_id: string; active_attempt_id: string; status: TaskStatus; created_at: number; expires_at: number }
 interface AttemptRow { id: string; task_id: string; number: number; parent_id: string | null; status: AttemptStatus; created_at: number }
@@ -314,5 +314,5 @@ export async function reportResult(actor: AdapterActor, raw: unknown): Promise<A
 
 export function denyCoordinationTransfer(): never {
   requireLoopbackCoordination();
-  throw forbidden("transfer_disabled", "Pilot 1 does not authorize above-metadata transfers");
+  throw forbidden("transfer_disabled", "Pilot 1 does not authorize above-metadata transfers.");
 }

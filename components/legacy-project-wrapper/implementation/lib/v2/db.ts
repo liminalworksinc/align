@@ -4,7 +4,7 @@ import path from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { config } from "../config";
 import { readChangeset, type CsChange, type CsRecord } from "./changeset.mts";
-import { SCHEMA_VERSION, testIdpEnabled, type Sql } from "./core.mts";
+import { SCHEMA_VERSION, STABLE_SCHEMA_VERSION, testIdpEnabled, type Sql } from "./core.mts";
 import { count } from "./plural.mts";
 import { flushExcerptStorage } from "./excerpt-retention.mts";
 import { backfillChangeElements } from "./change-elements.mts";
@@ -41,9 +41,22 @@ function lockDown(file: string) {
 
 // Schema 37 remains available only for explicitly configured local rehearsal startup, not ordinary startup.
 // Keep both ceilings independent of MIGRATIONS.length and of ALIGN_V3_RELAY (a route flag).
-const STABLE_SCHEMA_MAX = 36;
+const STABLE_SCHEMA_MAX = STABLE_SCHEMA_VERSION;
 const DISPOSABLE_SCHEMA_MAX = 37;
-const startupSchemaMax = () => testIdpEnabled() ? DISPOSABLE_SCHEMA_MAX : STABLE_SCHEMA_MAX;
+/**
+ * The newest schema this startup migrates to and accepts. ALIGN_SCHEMA_MAX sets it explicitly, anywhere from the stable
+ * schema to the newest one this build knows. Unset, ordinary startup stays at the stable schema and the test identity
+ * provider keeps its rehearsal ceiling. A database above the ceiling is refused and left as it is.
+ */
+function startupSchemaMax(): number {
+  const raw = process.env.ALIGN_SCHEMA_MAX;
+  if (raw === undefined || raw === "") return testIdpEnabled() ? DISPOSABLE_SCHEMA_MAX : STABLE_SCHEMA_MAX;
+  const max = Number(raw);
+  if (!Number.isInteger(max) || max < STABLE_SCHEMA_MAX || max > SCHEMA_VERSION) {
+    throw new Error(`ALIGN_SCHEMA_MAX must be a whole number from ${STABLE_SCHEMA_MAX} to ${SCHEMA_VERSION}`);
+  }
+  return max;
+}
 
 function supportedVersion(d: DatabaseSync, max: number): number {
   const { user_version: version } = d.prepare("PRAGMA user_version").get() as { user_version: number };
@@ -1996,9 +2009,155 @@ const MIGRATIONS: string[] = [
     issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, consumed_at INTEGER, voided_at INTEGER
   ) STRICT;
   `,
+  // 38: the live relay between two people's computers. New tables only: migration 37 and its rehearsal tables are
+  // untouched. The triggers are the database's own backstops (a grant is consumed at most once, a handoff moves only
+  // forward, its identity never changes, bytes exist only while it waits to be claimed). No trigger is on a
+  // membership, device, rule or account table, so none can block a policy or membership change.
+  `
+  CREATE TABLE v3_approval_keys (
+    device_id TEXT PRIMARY KEY REFERENCES v2_devices(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES ba_user(id) ON DELETE CASCADE,
+    key_id TEXT NOT NULL CHECK (length(key_id) = 32),
+    public_key TEXT NOT NULL CHECK (length(public_key) = 88),
+    registered_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE TABLE v3_approval_key_requests (
+    id TEXT PRIMARY KEY, code_hash TEXT NOT NULL UNIQUE,
+    device_id TEXT NOT NULL REFERENCES v2_devices(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES ba_user(id) ON DELETE CASCADE,
+    key_id TEXT NOT NULL CHECK (length(key_id) = 32),
+    public_key TEXT NOT NULL CHECK (length(public_key) = 88),
+    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, decided_at INTEGER
+  ) STRICT;
+  CREATE INDEX v3_approval_key_requests_device ON v3_approval_key_requests(device_id, expires_at);
+  CREATE TABLE v3_relay_accounts (
+    ws_id TEXT NOT NULL REFERENCES v2_workspaces(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES ba_user(id) ON DELETE CASCADE,
+    opted_in INTEGER NOT NULL CHECK (opted_in IN (0,1)),
+    held INTEGER NOT NULL CHECK (held IN (0,1)),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (ws_id, user_id)
+  ) STRICT;
+  CREATE TABLE v3_person_rules (
+    id TEXT PRIMARY KEY,
+    ws_id TEXT NOT NULL REFERENCES v2_workspaces(id) ON DELETE CASCADE,
+    owner_id TEXT NOT NULL REFERENCES ba_user(id) ON DELETE CASCADE,
+    peer_id TEXT NOT NULL REFERENCES ba_user(id) ON DELETE CASCADE,
+    direction TEXT NOT NULL CHECK (direction IN ('send','receive')),
+    actions TEXT NOT NULL,
+    draft_branch INTEGER NOT NULL CHECK (draft_branch IN (0,1)),
+    source TEXT NOT NULL CHECK (source IN ('browser','device')),
+    device_id TEXT, key_id TEXT, statement_sha256 TEXT, decision_payload TEXT, decision_signature TEXT,
+    created_at INTEGER NOT NULL, revoked_at INTEGER, revoked_by TEXT,
+    CHECK (owner_id <> peer_id),
+    CHECK ((source = 'device') = (device_id IS NOT NULL AND key_id IS NOT NULL AND statement_sha256 IS NOT NULL
+      AND decision_payload IS NOT NULL AND decision_signature IS NOT NULL))
+  ) STRICT;
+  CREATE UNIQUE INDEX v3_person_rules_live ON v3_person_rules(ws_id, owner_id, peer_id, direction) WHERE revoked_at IS NULL;
+  CREATE TABLE v3_relay_decisions (
+    key_id TEXT NOT NULL, challenge_id TEXT NOT NULL,
+    user_id TEXT NOT NULL REFERENCES ba_user(id) ON DELETE CASCADE,
+    used_for TEXT NOT NULL, used_at INTEGER NOT NULL,
+    PRIMARY KEY (key_id, challenge_id)
+  ) STRICT;
+  CREATE INDEX v3_relay_decisions_age ON v3_relay_decisions(used_at);
+  CREATE TABLE v3_relay_seq (id INTEGER PRIMARY KEY CHECK (id = 1), n INTEGER NOT NULL) STRICT;
+  INSERT INTO v3_relay_seq(id, n) VALUES (1, 0);
+  CREATE TABLE v3_handoffs (
+    id TEXT PRIMARY KEY,
+    ws_id TEXT NOT NULL REFERENCES v2_workspaces(id) ON DELETE CASCADE,
+    sender_id TEXT NOT NULL REFERENCES ba_user(id) ON DELETE CASCADE,
+    recipient_id TEXT NOT NULL REFERENCES ba_user(id) ON DELETE CASCADE,
+    sender_device_id TEXT NOT NULL,
+    correlation_id TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('message','review','change')),
+    summary TEXT NOT NULL CHECK (length(summary) <= 200),
+    payload_digest TEXT NOT NULL CHECK (length(payload_digest) = 64),
+    payload_bytes INTEGER NOT NULL CHECK (payload_bytes BETWEEN 1 AND 262144),
+    reply_to TEXT,
+    state TEXT NOT NULL CHECK (state IN ('pending_consent','accepted','deliverable','claimed','denied','withdrawn','expired')),
+    payload TEXT,
+    held INTEGER NOT NULL DEFAULT 0 CHECK (held IN (0,1)),
+    held_sender INTEGER NOT NULL DEFAULT 0 CHECK (held_sender IN (0,1)),
+    held_recipient INTEGER NOT NULL DEFAULT 0 CHECK (held_recipient IN (0,1)),
+    sender_authority TEXT NOT NULL CHECK (sender_authority IN ('rule','once')), sender_rule_id TEXT,
+    recipient_authority TEXT CHECK (recipient_authority IN ('rule','browser','device')), recipient_rule_id TEXT,
+    draft_branch INTEGER NOT NULL DEFAULT 0 CHECK (draft_branch IN (0,1)),
+    seq INTEGER NOT NULL,
+    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+    decided_at INTEGER, decided_by TEXT, claimed_at INTEGER,
+    UNIQUE (ws_id, sender_id, correlation_id),
+    CHECK (sender_id <> recipient_id),
+    CHECK (expires_at > created_at AND expires_at - created_at <= 259200000),
+    CHECK (held = (held_sender | held_recipient)),
+    CHECK (state IN ('pending_consent','denied','withdrawn','expired') OR recipient_authority IS NOT NULL),
+    CHECK ((state = 'deliverable') = (payload IS NOT NULL)),
+    CHECK (payload IS NULL OR length(CAST(payload AS BLOB)) = payload_bytes)
+  ) STRICT;
+  CREATE INDEX v3_handoffs_sender ON v3_handoffs(sender_id, seq);
+  CREATE INDEX v3_handoffs_recipient ON v3_handoffs(recipient_id, seq);
+  CREATE INDEX v3_handoffs_expiry ON v3_handoffs(expires_at);
+  CREATE TABLE v3_delivery_grants (
+    id TEXT PRIMARY KEY,
+    handoff_id TEXT NOT NULL UNIQUE REFERENCES v3_handoffs(id) ON DELETE CASCADE,
+    payload_digest TEXT NOT NULL CHECK (length(payload_digest) = 64),
+    payload_bytes INTEGER NOT NULL CHECK (payload_bytes BETWEEN 1 AND 262144),
+    sender_revision INTEGER NOT NULL, recipient_revision INTEGER NOT NULL,
+    issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, consumed_at INTEGER, voided_at INTEGER,
+    CHECK (expires_at > issued_at)
+  ) STRICT;
+  CREATE TRIGGER v3_handoffs_start BEFORE INSERT ON v3_handoffs
+  WHEN NEW.state <> 'pending_consent' OR NEW.payload IS NOT NULL
+  BEGIN SELECT RAISE(ABORT, 'v3 relay: a handoff starts as pending_consent with no bytes'); END;
+  CREATE TRIGGER v3_handoffs_fixed BEFORE UPDATE ON v3_handoffs
+  WHEN NEW.id IS NOT OLD.id OR NEW.ws_id IS NOT OLD.ws_id OR NEW.sender_id IS NOT OLD.sender_id
+    OR NEW.recipient_id IS NOT OLD.recipient_id OR NEW.sender_device_id IS NOT OLD.sender_device_id
+    OR NEW.correlation_id IS NOT OLD.correlation_id OR NEW.action IS NOT OLD.action OR NEW.summary IS NOT OLD.summary
+    OR NEW.payload_digest IS NOT OLD.payload_digest OR NEW.payload_bytes IS NOT OLD.payload_bytes
+    OR NEW.reply_to IS NOT OLD.reply_to OR NEW.created_at IS NOT OLD.created_at OR NEW.expires_at IS NOT OLD.expires_at
+  BEGIN SELECT RAISE(ABORT, 'v3 relay: the people, workspace, digest, size, lineage and deadline of a handoff never change'); END;
+  CREATE TRIGGER v3_handoffs_state BEFORE UPDATE OF state ON v3_handoffs
+  WHEN NEW.state IS NOT OLD.state AND NOT (
+    (OLD.state = 'pending_consent' AND NEW.state IN ('accepted','denied','withdrawn','expired')) OR
+    (OLD.state = 'accepted' AND NEW.state IN ('deliverable','denied','withdrawn','expired')) OR
+    (OLD.state = 'deliverable' AND NEW.state IN ('claimed','denied','withdrawn','expired')))
+  BEGIN SELECT RAISE(ABORT, 'v3 relay: a handoff moves only pending_consent, accepted, deliverable, claimed, or to a final state'); END;
+  CREATE TRIGGER v3_handoffs_accept BEFORE UPDATE OF state ON v3_handoffs
+  WHEN NEW.state = 'accepted' AND OLD.state IS NOT 'accepted' AND NOT EXISTS (
+    SELECT 1 FROM v3_delivery_grants g WHERE g.handoff_id = NEW.id AND g.consumed_at IS NULL AND g.voided_at IS NULL
+      AND g.payload_digest = NEW.payload_digest AND g.payload_bytes = NEW.payload_bytes)
+  BEGIN SELECT RAISE(ABORT, 'v3 relay: a handoff is accepted only with an unused delivery grant for its bytes'); END;
+  CREATE TRIGGER v3_handoffs_deliver BEFORE UPDATE OF state ON v3_handoffs
+  WHEN NEW.state = 'deliverable' AND OLD.state IS NOT 'deliverable' AND (NEW.held = 1 OR NOT EXISTS (
+    SELECT 1 FROM v3_delivery_grants g WHERE g.handoff_id = NEW.id AND g.consumed_at IS NOT NULL AND g.voided_at IS NULL
+      AND g.payload_digest = NEW.payload_digest AND g.payload_bytes = NEW.payload_bytes))
+  BEGIN SELECT RAISE(ABORT, 'v3 relay: bytes are stored only against a consumed delivery grant, and never for a held handoff'); END;
+  CREATE TRIGGER v3_handoffs_claim BEFORE UPDATE OF state ON v3_handoffs
+  WHEN NEW.state = 'claimed' AND OLD.state IS NOT 'claimed' AND (NEW.held = 1 OR NEW.claimed_at IS NULL)
+  BEGIN SELECT RAISE(ABORT, 'v3 relay: a handoff is claimed with a time, and never while it is held'); END;
+  CREATE TRIGGER v3_delivery_grants_once BEFORE UPDATE ON v3_delivery_grants
+  WHEN (OLD.consumed_at IS NOT NULL AND NEW.consumed_at IS NOT OLD.consumed_at)
+    OR (OLD.voided_at IS NOT NULL AND NEW.voided_at IS NOT OLD.voided_at)
+    OR (OLD.consumed_at IS NULL AND NEW.consumed_at IS NOT NULL AND (OLD.voided_at IS NOT NULL
+      OR NEW.consumed_at < OLD.issued_at OR NEW.consumed_at >= OLD.expires_at))
+  BEGIN SELECT RAISE(ABORT, 'v3 relay: a delivery grant is consumed at most once, and never after it is void or expired'); END;
+  CREATE TRIGGER v3_delivery_grants_fixed BEFORE UPDATE ON v3_delivery_grants
+  WHEN NEW.id IS NOT OLD.id OR NEW.handoff_id IS NOT OLD.handoff_id OR NEW.payload_digest IS NOT OLD.payload_digest
+    OR NEW.payload_bytes IS NOT OLD.payload_bytes OR NEW.sender_revision IS NOT OLD.sender_revision
+    OR NEW.recipient_revision IS NOT OLD.recipient_revision OR NEW.issued_at IS NOT OLD.issued_at
+    OR NEW.expires_at IS NOT OLD.expires_at
+  BEGIN SELECT RAISE(ABORT, 'v3 relay: what a delivery grant covers never changes'); END;
+  CREATE TRIGGER v3_delivery_grants_match BEFORE INSERT ON v3_delivery_grants
+  WHEN NEW.consumed_at IS NOT NULL OR NEW.voided_at IS NOT NULL OR NOT EXISTS (
+    SELECT 1 FROM v3_handoffs h WHERE h.id = NEW.handoff_id AND h.state = 'pending_consent' AND h.held = 0
+      AND h.payload_digest = NEW.payload_digest AND h.payload_bytes = NEW.payload_bytes AND h.expires_at = NEW.expires_at)
+  BEGIN SELECT RAISE(ABORT, 'v3 relay: a delivery grant is issued unused, for a waiting handoff and its exact bytes'); END;
+  `,
 ];
 
-// The operator script (scripts/align-admin.mjs) accepts only a database at SCHEMA_VERSION (lib/v2/core.mts).
+// The operator script (scripts/align-admin.mjs) accepts a database from STABLE_SCHEMA_VERSION through SCHEMA_VERSION
+// (lib/v2/core.mts).
 if (MIGRATIONS.length !== SCHEMA_VERSION) throw new Error(`lib/v2/core.mts SCHEMA_VERSION is ${SCHEMA_VERSION}, but there are ${MIGRATIONS.length} migrations`);
 
 export function migrate() {

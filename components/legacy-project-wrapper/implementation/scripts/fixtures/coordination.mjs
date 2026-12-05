@@ -27,10 +27,11 @@ export async function createCoordinationFixture({ production = false } = {}) {
     ALIGN_DATA_DIR: data, ALIGN_TEST_IDP: "1", ALIGN_SECRET: randomBytes(48).toString("hex"), BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
   };
   let server, exit, logs, rpcId = 0;
-  async function start(enabled = false, { relay = false } = {}) {
+  // `extra` adds or overrides environment for one start, for example ALIGN_SCHEMA_MAX.
+  async function start(enabled = false, { relay = false, env: extra = {} } = {}) {
     logs = "";
     server = spawn(process.execPath, ["node_modules/next/dist/bin/next", mode, "-H", "127.0.0.1", "-p", String(port)], {
-      detached: true, env: { ...env, ALIGN_PILOT1_COORDINATION: enabled ? "1" : "", ALIGN_V3_RELAY: relay ? "1" : "" }, stdio: ["ignore", "pipe", "pipe"],
+      detached: true, env: { ...env, ALIGN_PILOT1_COORDINATION: enabled ? "1" : "", ALIGN_V3_RELAY: relay ? "1" : "", ...extra }, stdio: ["ignore", "pipe", "pipe"],
     });
     exit = once(server, "exit");
     for (const s of [server.stdout, server.stderr]) s.on("data", (c) => { logs = (logs + c).slice(-12000); });

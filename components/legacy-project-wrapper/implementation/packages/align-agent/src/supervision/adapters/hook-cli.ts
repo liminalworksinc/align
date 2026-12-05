@@ -4,6 +4,8 @@ import { layout } from "../paths.ts";
 import { acknowledgeSteering, observeHook } from "../workspace-hook.ts";
 import { parseHookInput } from "../hooks/handler.ts";
 import { localPauseReason } from "../pause.ts";
+import { gateArmed } from "../v3/armed.ts";
+import { gateCall } from "../v3/gate-local.ts";
 
 export async function adapterHook(home: string, operatorHome: string, args: string[]): Promise<void> {
   if (args.length !== 2) throw new Error("Usage: align supervise adapter-hook <adapter-id> <event>");
@@ -27,15 +29,18 @@ export async function adapterHook(home: string, operatorHome: string, args: stri
   const recordsCompletion = Object.values(manifest.hooks.events).some((event) => event === "post_tool" || event === "post_tool_failure");
   let output: Record<string, unknown> = {};
   let paused = localPauseReason(home, normalized.session_id);
+  // The v3 gate is decided here, so it holds while the supervisor is offline.
+  const gate = preTool && gateArmed(home)
+    ? gateCall(home, { tool_name: normalized.tool_name ?? null, tool_input: normalized.tool_input, cwd: normalized.cwd ?? process.cwd() }) : null;
   let reply;
   try {
-    reply = await observeHook(state.socket, id, event, raw, paused ? "pause" : null, recordsCompletion, preTool, !paused);
+    reply = await observeHook(state.socket, id, event, raw, paused ? "pause" : gate ? "gate" : null, recordsCompletion, preTool, !paused && !gate);
   } catch {
     /* An offline supervisor cannot add context to the hook. */
   }
   paused ||= localPauseReason(home, normalized.session_id);
-  const offer = paused || reply?.denial ? undefined : reply?.offer;
-  const denial = reply?.denial || ((preTool || normalized.event === "prompt") ? paused : null)
+  const offer = paused || gate || reply?.denial ? undefined : reply?.offer;
+  const denial = gate || reply?.denial || ((preTool || normalized.event === "prompt") ? paused : null)
     || (preTool && offer?.mode === "mid_turn_interrupt" ? offer.text : null);
   const context = (normalized.event === "pre_invocation" ? paused : null) || offer?.text;
   if (denial) output = { decision: "deny", deny: true, reason: denial };

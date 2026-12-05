@@ -31,7 +31,7 @@ export async function decideConsentRequest(ws:string,user:string,id:string,decis
     if (decision==="accept" && issued?.ruleId != null && isUndelivered(r.status)) {
       throw conflict("relay_rule_bound", "This proposal uses a standing rule. Withdraw it and ask for a new proposal to accept explicitly.");
     }
-    if (r.status!=="pending_consent" && r.status!=="accepted_awaiting_payload") throw conflict("relay_conflict","Request already decided");
+    if (r.status!=="pending_consent" && r.status!=="accepted_awaiting_payload") throw conflict("relay_conflict","Request already decided.");
     requireDeliveryAuthority(r,now);
     if (decision==="allow_author") run("UPDATE v3_relay_requests SET author_authorized_at=? WHERE id=? AND ws_id=? AND author_authorized_at IS NULL",now,id,ws);
     else if (!issued) run("UPDATE v3_relay_requests SET recipient_accepted_at=?,decided_at=?,decided_by=? WHERE id=? AND ws_id=? AND recipient_accepted_at IS NULL",now,now,user,id,ws);
@@ -52,7 +52,7 @@ export async function createStandingRule(ws:string,owner:string,sender:string,ki
     if (owner===sender) throw notFound();
     const now=Date.now(),id=ref("rule");
     const count=get<{n:number}>("SELECT count(*) AS n FROM v3_standing_rules WHERE ws_id=? AND owner_id=? AND revoked_at IS NULL AND expires_at>?",ws,owner,now);
-    if ((count?.n??0)>=50) throw conflict("relay_conflict","Too many active relay rules");
+    if ((count?.n??0)>=50) throw conflict("relay_conflict","Too many active relay rules.");
     run("INSERT INTO v3_standing_rules(id,ws_id,owner_id,sender_id,kind,max_payload_bytes,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)",id,ws,owner,sender,kind,bytes,now,now+24*60*60_000);
     return {id};
   });
