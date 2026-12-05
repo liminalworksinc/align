@@ -253,7 +253,9 @@ test("the unified installer keeps hosted MCP and registers passive hooks for Ant
   assert.match(fs.readFileSync(codex, "utf8"), /\[mcp_servers\.align-supervise\]/);
   const record = JSON.parse(fs.readFileSync(path.join(supervisor, "supervise-install.json"), "utf8"));
   const unit = fs.readFileSync(record.service.file, "utf8");
-  assert.match(unit, /align-supervise/);
+  // The label is the file's name on both systems. Only a launchd file also carries it inside.
+  assert.match(path.basename(record.service.file), /^align-supervise\.(plist|service)$/);
+  if (process.platform === "darwin") assert.match(unit, /align-supervise/);
   assert.match(unit, /--guardrails/);
   assert.match(unit, /--steering/);
   assert.match(unit, /--wake/);

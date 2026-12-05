@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { MAX_FRAME_BYTES } from "../../src/supervision/v3/executor.ts";
-import { DEFAULT_RUNNER_IMAGE, Runner, RunnerError, RunnerSession as Session, loadRunnerConfig, sealFlags } from "../../src/supervision/v3/runner.ts";
+import { DEFAULT_RUNNER_IMAGE, Runner, RunnerError, RunnerSession as Session, findDockerCli, loadRunnerConfig, sealFlags } from "../../src/supervision/v3/runner.ts";
 import type { RunnerConfig, RunnerSession } from "../../src/supervision/v3/runner.ts";
 import { V3Refusal } from "../../src/supervision/v3/types.ts";
 
@@ -39,8 +39,17 @@ test("the seal flags cut off network, host and privilege", () => {
 });
 
 test("an image that is not pinned by digest is refused", () => {
-  assert.throws(() => loadRunnerConfig(home, { ...process.env, ALIGN_V3_RUNNER_IMAGE: "node:24-alpine" }),
+  // A container program is named, so the check is reached on a machine that has none installed.
+  assert.throws(() => loadRunnerConfig(home, { ...process.env, ALIGN_V3_DOCKER: "/usr/bin/docker", ALIGN_V3_RUNNER_IMAGE: "node:24-alpine" }),
     (err: unknown) => err instanceof V3Refusal && err.code === "runner_unavailable");
+});
+
+test("with no container program there is no runner, and a named program is taken as it is", () => {
+  // The usual install places are left out here, so the result does not depend on what this machine has installed.
+  assert.equal(findDockerCli({ PATH: "" }, []), null);
+  assert.equal(findDockerCli({ PATH: "", ALIGN_V3_DOCKER: process.execPath }, []), process.execPath);
+  assert.equal(findDockerCli({ PATH: "", ALIGN_V3_DOCKER: "docker" }, []), null); // Not an absolute path.
+  assert.equal(loadRunnerConfig(home, { PATH: "", ALIGN_V3_RUNNER_IMAGE: "node:24-alpine" }, []), null);
 });
 
 // A stand-in for the container process: `script` runs with `ready()` available to send the first frame.

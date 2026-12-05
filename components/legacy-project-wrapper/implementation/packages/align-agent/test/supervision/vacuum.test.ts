@@ -22,7 +22,7 @@ function bulk(db: any, n: number, at = T0) {
   db.exec("COMMIT");
 }
 
-test("a new database returns freed pages in time-boxed slices, keeping a little slack", () => {
+test("a new database returns freed pages in time-boxed slices, keeping a little slack", (t) => {
   const { db, home } = tmpDb();
   const file = path.join(home, "align.db");
   assert.equal(autoVacuumMode(db), 2);
@@ -31,12 +31,18 @@ test("a new database returns freed pages in time-boxed slices, keeping a little 
   db.exec("DELETE FROM exec_events");
   const keep = 64;
   assert.ok(pragma(db, "freelist_count") > keep * 4, `the delete left ${pragma(db, "freelist_count")} free pages`);
+  // The clock is stepped by hand: each reading is 0.6 ms after the last, so a slice of 1 ms makes one call and stops.
+  // With the real clock, a fast disk returned every page inside the first slice and the count below came out as 2.
+  let clock = 0;
+  const now = t.mock.method(performance, "now", () => (clock += 0.6));
   let slices = 0;
   let r;
   do {
     r = vacuumSlice(db, 1, 16, keep);
+    assert.ok(r.freed_pages <= 16, `one slice freed ${r.freed_pages} pages`);
     slices++;
   } while (r.freed_pages > 0 && slices < 10_000);
+  now.mock.restore();
   assert.ok(r.incremental);
   assert.ok(slices > 2, `${slices} slices`);
   assert.ok(r.free_pages <= keep && r.free_pages >= keep - 16, `${r.free_pages} free`);

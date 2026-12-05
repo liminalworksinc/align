@@ -49,8 +49,9 @@ export function findDockerHost(env: NodeJS.ProcessEnv = process.env): string | n
   return isSocket("/var/run/docker.sock") ? "unix:///var/run/docker.sock" : null;
 }
 
-export function findDockerCli(env: NodeJS.ProcessEnv = process.env): string | null {
-  const candidates = [env.ALIGN_V3_DOCKER, ...(env.PATH ?? "").split(path.delimiter).map(dir => dir && path.join(dir, "docker")), ...DOCKER_PATHS];
+/** The container program: the one named, then one on PATH, then the usual places it is installed (`usual`). */
+export function findDockerCli(env: NodeJS.ProcessEnv = process.env, usual: readonly string[] = DOCKER_PATHS): string | null {
+  const candidates = [env.ALIGN_V3_DOCKER, ...(env.PATH ?? "").split(path.delimiter).map(dir => dir && path.join(dir, "docker")), ...usual];
   for (const file of candidates) {
     if (!file || !path.isAbsolute(file)) continue;
     try { fs.accessSync(file, fs.constants.X_OK); return file; } catch { /* next */ }
@@ -61,13 +62,13 @@ export function findDockerCli(env: NodeJS.ProcessEnv = process.env): string | nu
 interface SavedRunner { docker?: string; host?: string; image?: string; memoryMb?: number; cpus?: number }
 
 /** Runner settings from `<home>/config.json` and the environment. Null when no container runtime is available. */
-export function loadRunnerConfig(home: string, env: NodeJS.ProcessEnv = process.env): RunnerConfig | null {
+export function loadRunnerConfig(home: string, env: NodeJS.ProcessEnv = process.env, usual: readonly string[] = DOCKER_PATHS): RunnerConfig | null {
   let saved: SavedRunner = {};
   try {
     const value = JSON.parse(fs.readFileSync(path.join(home, "config.json"), "utf8")) as { runner?: SavedRunner };
     if (value && typeof value.runner === "object" && value.runner) saved = value.runner;
   } catch { /* defaults */ }
-  const docker = env.ALIGN_V3_DOCKER || saved.docker || findDockerCli(env);
+  const docker = env.ALIGN_V3_DOCKER || saved.docker || findDockerCli(env, usual);
   const host = env.ALIGN_V3_DOCKER_HOST || saved.host || findDockerHost(env);
   if (!docker) return null;
   const image = env.ALIGN_V3_RUNNER_IMAGE || saved.image || DEFAULT_RUNNER_IMAGE;
