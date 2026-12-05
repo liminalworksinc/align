@@ -344,6 +344,16 @@ requirements above differ, these govern; enforcement PR 1 reconciles the text.
    preset. Only the owner's recently signed-in browser may change it, the agent can never change it, and the author's item
    waits for the owner. Widening the ceiling sends nothing by itself.
 
-Still open for the founder: whether vendor sends may use Liminal's own provider account (which would mean Align relays the
-redacted prompt), how a server-held preview interacts with volume snapshots, and whether existing testers re-approve.
+## Decided (founder, Dec 4, 2026)
 
+The three questions left open on Dec 2:
+
+1. **Vendor sends may use Liminal's own provider account, through Align, disclosed** ("Align relays, disclosed").
+   Liminal's provider key never goes to a device. For an owner-picked provider on Liminal's account, the device sends the
+   already-redacted, digest-bound payload to Align, which forwards it to the named provider under the same single-use
+   grant. The preview and the receipt say plainly that Align forwards the redacted prompt. Align does not store or log the
+   forwarded prompt or the answer beyond what the receipt records. Bring-your-own key stays available and sends directly.
+2. **Server-held excerpt previews live outside backed-up storage** ("Store outside backups"). Volume snapshots and backups
+   must not copy them, so deleting a preview on approval, decline or the 72-hour expiry really deletes it.
+3. **Existing testers approve again** ("Yes, approve again"). No legacy consent flag, OAuth scope or demo outbox decision
+   becomes a standing rule or authority under this spec.
