@@ -9,6 +9,8 @@ import { scheduleOptionalSessionExpiry } from "./retention";
 import type { PolicyPrincipal } from "./policy";
 import { ownSession } from "./sessions";
 import { isBlankText } from "./text-core.mts";
+import { needReleased, unreleased } from "./transfer-gate";
+import { released } from "./transfer-release";
 import type { Body } from "./validate";
 import { memberName, memberPrincipal, need } from "./workspaces";
 
@@ -41,7 +43,7 @@ function excerptPolicy(pp: PolicyPrincipal, dev: DevicePrincipal, key: string) {
   const session = ownSession(current, dev, key);
   need(current, "session.share");
   const revision = get<{ revision: number }>("SELECT revision FROM v2_device_excerpt_consent WHERE device_id = ? AND enabled = 1", dev.deviceId)?.revision;
-  return { enabled: session.state === "shared" && !tierBlocked(pp.wsId, 4) && revision !== undefined, revision };
+  return { enabled: released("excerpt") && session.state === "shared" && !tierBlocked(pp.wsId, 4) && revision !== undefined, revision };
 }
 
 export function excerptReaders(pp: PolicyPrincipal, dev: DevicePrincipal, key: string) {
@@ -58,6 +60,7 @@ export async function excerptDispatch(pp: PolicyPrincipal, dev: DevicePrincipal,
   phase: "dispatch" | "answer", revision: string | null) {
   return tx(() => {
     const choices = excerptReaders(pp, dev, key);
+    if (unreleased("excerpt", phase === "dispatch")) return choices;
     if (!choices.enabled) return choices;
     if (phase === "answer") return dispatchRevisionMatches(pp.wsId, "excerpt", revision)
       ? choices : { enabled: false, readers: [] };
@@ -98,6 +101,7 @@ export async function shareExcerpt(pp: PolicyPrincipal, dev: DevicePrincipal, ke
   await expire(pp.wsId);
   const shared = await tx(() => {
     const { enabled, revision } = excerptPolicy(pp, dev, key);
+    needReleased("excerpt");
     if (!enabled) throw forbidden("excerpts_off", "Sharing excerpts is off.");
     if (ifMatch !== `"${revision}"`) throw conflict("excerpt_preview_expired", "The sharing choice changed. Preview the excerpt again.");
     const input = selection(b);

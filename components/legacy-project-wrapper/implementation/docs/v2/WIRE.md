@@ -218,6 +218,17 @@ The agent uploads and fetches inside the normal hook-started sync pass; hooks re
 ## Session sharing choices
 
 The authority for tier contents is [Nothing private leaves the machine](../../../../../specs/align/local-agent.md#requirement-nothing-private-leaves-the-machine).
+
+**The release switch** ([Released only when switched on](../../../../../specs/align/transfer-authorization.md#requirement-released-only-when-switched-on)).
+Everything in this section above metadata is off unless the server setting `ALIGN_TRANSFER_CAPABILITIES` lists its
+capability: `activity_names` (tier 1), `finding` (tier 2), `suggestion` and `model_check` (tier 3), `excerpt` (tier 4).
+The default is empty, and a hosted server refuses to start with it set. While a capability is off:
+
+- a request that would store content or open a send window gets 403 `capability_not_released`: turning work signals
+  on, every `phase=dispatch` request, `POST .../analysis` and `POST .../excerpts` (refused before the body is read);
+- a status read answers `enabled: false`, as it does under an owner's block;
+- a named activity item is refused in `refused` with `work_signals_off`, and the same item as hashes only is accepted;
+- turning any choice off, deleting findings, revoking an excerpt, stopping a share and all metadata work as before.
 `GET /api/v2/workspaces/:ws/data-sharing` returns `{blocked: [tier], model_check_blocked, decision_service: {url, revision} | null}`
 for a workspace the caller can access. Hosted mode omits a retained address that it would refuse on a new save.
 A goal suggestion dispatch read uses `?for=model-suggestion&phase=dispatch&recipient=<provider>` and requires

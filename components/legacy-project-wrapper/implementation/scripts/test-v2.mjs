@@ -149,6 +149,9 @@ let server = null;
 let stdout = ""; // the current server's standard output (Mode L prints sign-in links there)
 // Every server setting is cleared from the inherited environment, so each phase runs with exactly what it names.
 const SETTING = /^(ALIGN_|HOSTED$|AI_GATEWAY_API_KEY$|ANTHROPIC_|BETTER_AUTH_|GOOGLE_|GITHUB_)/;
+// LIM-2529: every capability the release switch knows (lib/v2/transfer-release.ts). A phase that exercises sharing above
+// metadata names them; a phase that doesn't runs with none, as a default server does.
+const ALL_TRANSFERS = "activity_names,finding,finding_delete,model_check,suggestion,excerpt";
 async function startServer(env) {
   rmSync(path.join(ROOT, "data/.secret"), { force: true });
   const clean = { ...process.env };
@@ -1084,7 +1087,7 @@ try {
   });
   await new Promise((r) => oauthStub.listen(0, "127.0.0.1", r));
   // ALIGN_LIVE_STREAMS_PER_WORKSPACE=8: the live workspace's workspace-wide stream cap (default 50), low so live: reaches it.
-  const onRun = await mustStart({ ALIGN_DATA_DIR: onDir, ALIGN_TEST_IDP: "1", ALIGN_LIVE_STREAMS_PER_WORKSPACE: "8", ALIGN_TEST_OAUTH_URL: `http://127.0.0.1:${oauthStub.address().port}`, ...ignoredInModeL });
+  const onRun = await mustStart({ ALIGN_DATA_DIR: onDir, ALIGN_TEST_IDP: "1", ALIGN_TRANSFER_CAPABILITIES: ALL_TRANSFERS, ALIGN_LIVE_STREAMS_PER_WORKSPACE: "8", ALIGN_TEST_OAUTH_URL: `http://127.0.0.1:${oauthStub.address().port}`, ...ignoredInModeL });
   dbFile = path.join(onDir, "v2", "align.sqlite");
   const mode = (p) => (statSync(p).mode & 0o777).toString(8);
   check("storage: v2 directory 0700 and database file 0600", mode(path.join(onDir, "v2")) === "700" && mode(dbFile) === "600", `${mode(path.join(onDir, "v2"))} ${mode(dbFile)}`);
@@ -6455,9 +6458,11 @@ try {
       const selfResults = await asAgent("PUT", "/api/v2/devices/self/data-sharing", { enabled: true });
       pending("LIM-2529: a device token cannot turn derived results on (403 consent_requires_person)",
         selfResults.status === 403 && selfResults.json?.error === "consent_requires_person", `${selfResults.status} ${selfResults.text}`);
-      const unreleased = await asAgent("GET", suggestionUrl);
-      pending("LIM-2529: with ALIGN_TRANSFER_CAPABILITIES unset, a vendor suggestion is not released (403 capability_not_released)",
-        unreleased.status === 403 && unreleased.json?.error === "capability_not_released", `${unreleased.status} ${unreleased.text}`);
+      // This phase lists every capability, so the read is served. With the list empty the same read is refused: that is
+      // a hard check in the release phase below ("a vendor suggestion is not released").
+      const listed = await asAgent("GET", suggestionUrl);
+      check("LIM-2529: with the capability listed in ALIGN_TRANSFER_CAPABILITIES, the suggestion permission read is served",
+        listed.status === 200, `${listed.status} ${listed.text}`);
       const grantRoute = await asAgent("POST", `/api/v2/workspaces/${AK}/grants`, { capability: "excerpt", session_key: kSA.key, digest: "0".repeat(64) });
       pending("LIM-2529: the grant endpoint exists and refuses a device that does not own the session",
         grantRoute.status !== 404 && grantRoute.status >= 400 && grantRoute.status < 500, `${grantRoute.status} ${grantRoute.text}`);
@@ -6471,9 +6476,10 @@ try {
       const tookMs = Date.now() - started;
       polling = false;
       await poll;
-      pending("LIM-2529: an agent requesting dispatch cannot hold off its own revocation (200 in under 1 s)",
-        revoke.status === 200 && tookMs < 1000, `${revoke.status} after ${tookMs} ms ${revoke.text.slice(0, 200)}`);
-      if (revoke.status !== 200) {
+      // Revoking a device answers 204 (app/api/v2/devices/[id]/route.ts), as every other revocation check here expects.
+      pending("LIM-2529: an agent requesting dispatch cannot hold off its own revocation (204 in under 1 s)",
+        revoke.status === 204 && tookMs < 1000, `${revoke.status} after ${tookMs} ms ${revoke.text.slice(0, 200)}`);
+      if (revoke.status !== 204) {
         await sleep(1000); // let the last window lapse, then clean up so later checks see the same devices
         await call(KM.who, "DELETE", `/api/v2/devices/${ATT.id}`, { cookie: KM.cookie });
       }
@@ -15322,6 +15328,152 @@ try {
   await stopServer();
   oauthStub.close();
 
+  // ======== phase release: the transfer release switch (LIM-2529), Mode L ========
+  // specs/align/transfer-authorization.md "Released only when switched on". One fresh data directory, two servers on
+  // it. The first lists every capability in ALIGN_TRANSFER_CAPABILITIES and each request above metadata succeeds. The
+  // second lists none: the same device sends the same requests, each is refused, nothing is stored, and metadata,
+  // deletion and every "off" still work. Paired this way, a refusal can't pass because the request was wrong anyway.
+  const relDir = path.join(tmpRoot, "release");
+  const relEnv = { ALIGN_DATA_DIR: relDir, ALIGN_TEST_IDP: "1" };
+  await mustStart({ ...relEnv, ALIGN_TRANSFER_CAPABILITIES: ALL_TRANSFERS });
+  dbFile = path.join(relDir, "v2", "align.sqlite");
+  try {
+    const RO = await signUp("RO", "Rae Owner", "rae.owner@release.example.test");
+    const RM = await signUp("RM", "Rio Member", "rio.member@release.example.test");
+    const RW = (await call("RO", "POST", "/api/v2/workspaces", { cookie: RO.cookie, body: { name: "Release switch" } })).json?.id;
+    const rw = (u, method, p, body) => call(u.who, method, `/api/v2/workspaces/${RW}${p}`, { cookie: u.cookie, ...(body !== undefined ? { body } : {}) });
+    const invited = await rw(RO, "POST", "/invites", { email: RM.email, role: "member" });
+    await call("RM", "POST", `/api/v2/invites/${invited.json?.token}/accept`, { cookie: RM.cookie, body: {} });
+    const RG = (await rw(RO, "POST", "/goals", { title: "Release switch goal", visibility: "workspace",
+      limits: [{ type: "out_of_scope", text: "Leave billing alone.", path_anchors: ["services/billing/**"],
+        example_crossing: "I will alter the invoice route.", example_within: "I will leave the invoice route alone." }] })).json;
+    await rw(RO, "PATCH", "/data-sharing", { decision_service_url: "https://decision.example.test/v1/systemone" });
+    const RD = kDevice(RO, RW);
+    const rs = await kShare(RD, "claude-code", "release-a", 1, [[RG?.id, 1]], [[1, 0.5]], RW);
+    const dev = (method, url, body, headers) =>
+      call(RD.who, method, url, { bearer: RD.access, ...(body !== undefined ? { body } : {}), ...(headers ? { headers } : {}) });
+    const sess = `/api/v2/workspaces/${RW}/sessions/${rs.key}`;
+    const consent = (body) => dev("PUT", "/api/v2/devices/self/data-sharing", body);
+
+    // One request per capability, sent identically to both servers.
+    const item = (hash, named) => ({ session_key: rs.key, kind: "edit", at: new Date().toISOString(), repo_id: "a".repeat(32),
+      path_hash: hash.repeat(32), path: named ? "src/release/switch.ts" : null, epoch_id: rs.epoch });
+    const activity = (items) => dev("POST", `/api/v2/workspaces/${RW}/activity`, { items, work_signals_version: 2 });
+    const namesOn = () => dev("PUT", `${sess}/work-signals`, { enabled: true });
+    const findingStatus = () => dev("GET", `${sess}/analysis?status=1&epoch=${rs.epoch}`);
+    const findingDispatch = () => dev("GET", `${sess}/analysis?phase=dispatch&epoch=${rs.epoch}`);
+    const sendFinding = (id) => dev("POST", `${sess}/analysis`, { id: id.repeat(32), epoch_id: rs.epoch, goal_version: 1,
+      limit_id: RG?.limits?.[0]?.id, evidence: "example", digest: "f".repeat(32), turn_started_at: new Date().toISOString() });
+    const excerptRoster = () => dev("GET", `${sess}/excerpts`);
+    const excerptDispatch = () => dev("GET", `${sess}/excerpts?phase=dispatch`);
+    const sendExcerpt = () => dev("POST", `${sess}/excerpts`, { id: `ex_${randomBytes(16).toString("hex")}`,
+      text: "RELEASE-SWITCH-EXCERPT the invoice route stays as it is", purpose: "Review the invoice decision", readers: [RM.id], hours: 1 },
+    { "if-match": '"1"' });
+    const modelDispatch = () => dev("POST", `${sess}/model-check?epoch=${rs.epoch}&phase=dispatch`);
+    const suggestionDispatch = () => dev("GET", `/api/v2/workspaces/${RW}/data-sharing?for=model-suggestion&recipient=workspace&phase=dispatch`);
+    const stored = () => withDb((d) => ({
+      findings: d.prepare("SELECT COUNT(*) AS n FROM v2_analysis_findings WHERE ws_id = ?").get(RW).n,
+      names: d.prepare("SELECT COUNT(*) AS n FROM v2_activity WHERE ws_id = ? AND (path IS NOT NULL OR text IS NOT NULL)").get(RW).n,
+      hashes: d.prepare("SELECT COUNT(*) AS n FROM v2_activity WHERE ws_id = ? AND path IS NULL AND text IS NULL").get(RW).n,
+      excerpts: d.prepare("SELECT COUNT(*) AS n FROM v2_session_excerpts WHERE ws_id = ?").get(RW).n,
+      window: d.prepare("SELECT COALESCE(MAX(until_ms), 0) AS m FROM v2_model_send_windows WHERE ws_id = ?").get(RW).m,
+    }));
+    const notReleased = (r) => r.status === 403 && r.json?.error === "capability_not_released";
+    const said = (...rs) => rs.map((r) => `${r.status} ${r.text.slice(0, 160)}`).join(" | ");
+
+    // -- every capability listed: each request is accepted --
+    const onNames = await namesOn();
+    const onNamed = await activity([item("b", true)]);
+    const onResults = await consent({ enabled: true });
+    await sleep(20); // a finding's turn must start after the consent
+    const onStatus = await findingStatus();
+    const onDispatch = await findingDispatch();
+    const onFinding = await sendFinding("c");
+    const onExcerpts = await consent({ tier: 4, enabled: true, revision: 1 });
+    const onRoster = await excerptRoster();
+    const onExcerptDispatch = await excerptDispatch();
+    const onExcerpt = await sendExcerpt();
+    const onModel = await modelDispatch();
+    const onSuggestion = await suggestionDispatch();
+    const before = stored();
+    check("release switch, every capability listed: a session turns file names on and a named activity item is stored",
+      onNames.status === 200 && onNames.json?.enabled === true && onNamed.json?.accepted === 1 && onNamed.json?.refused?.length === 0 && before.names === 1,
+      `${said(onNames, onNamed)} ${JSON.stringify(before)}`);
+    check("release switch, every capability listed: a finding's status, send permission and write are all served",
+      onResults.status === 200 && onStatus.json?.enabled === true && onDispatch.status === 200 && onDispatch.json?.enabled === true && onFinding.status === 200 && before.findings === 1,
+      `${said(onResults, onStatus, onDispatch, onFinding)} ${JSON.stringify(before)}`);
+    check("release switch, every capability listed: an excerpt's roster, send permission and write are all served",
+      onExcerpts.status === 200 && onRoster.json?.enabled === true && onExcerptDispatch.status === 200 && onExcerptDispatch.json?.enabled === true && onExcerpt.status === 200 && before.excerpts === 1,
+      `${said(onExcerpts, onRoster, onExcerptDispatch, onExcerpt)} ${JSON.stringify(before)}`);
+    check("release switch, every capability listed: a model limit check and a goal suggestion each get a send permission",
+      onModel.status === 200 && onModel.json?.enabled === true && onSuggestion.status === 200 && onSuggestion.json?.enabled === true
+        && [onModel, onSuggestion].every((r) => typeof r.json?.revision === "string" && r.json?.send_for_ms > 0),
+      `${said(onModel, onSuggestion)} ${JSON.stringify(before)}`);
+
+    // -- the same data, a server that lists nothing --
+    await stopServer();
+    await mustStart(relEnv);
+    const offNames = await namesOn();
+    const offNamed = await activity([item("d", true)]);
+    const offHashes = await activity([item("e", false)]);
+    const offStatus = await findingStatus();
+    const offDispatch = await findingDispatch();
+    const offFinding = await sendFinding("d");
+    const offRoster = await excerptRoster();
+    const offExcerptDispatch = await excerptDispatch();
+    const offExcerpt = await sendExcerpt();
+    const offModel = await modelDispatch();
+    const offSuggestion = await suggestionDispatch();
+    const after = stored();
+    check("release switch, nothing listed: turning file names on is refused (403 capability_not_released); a named item is refused as work_signals_off and not stored; the same item as hashes only is stored",
+      notReleased(offNames) && offNamed.status === 200 && offNamed.json?.accepted === 0 && offNamed.json?.refused?.[0]?.reason === "work_signals_off"
+        && offHashes.json?.accepted === 1 && after.names === before.names && after.hashes === before.hashes + 1,
+      `${said(offNames, offNamed, offHashes)} ${JSON.stringify({ before, after })}`);
+    check("release switch, nothing listed: a finding's status reads off, and its send permission and its write are refused (403 capability_not_released); no finding is stored",
+      offStatus.status === 200 && offStatus.json?.enabled === false && notReleased(offDispatch) && notReleased(offFinding) && after.findings === before.findings,
+      `${said(offStatus, offDispatch, offFinding)} ${JSON.stringify({ before, after })}`);
+    check("release switch, nothing listed: the excerpt roster reads off with no readers, and its send permission and its write are refused (403 capability_not_released); no excerpt is stored",
+      offRoster.status === 200 && offRoster.json?.enabled === false && offRoster.json?.readers?.length === 0 && notReleased(offExcerptDispatch) && notReleased(offExcerpt)
+        && !offExcerpt.text.includes("RELEASE-SWITCH-EXCERPT") && after.excerpts === before.excerpts,
+      `${said(offRoster, offExcerptDispatch, offExcerpt)} ${JSON.stringify({ before, after })}`);
+    check("release switch, nothing listed: a model limit check gets no send permission (403 capability_not_released)", notReleased(offModel), said(offModel));
+    check("LIM-2529: with ALIGN_TRANSFER_CAPABILITIES unset, a vendor suggestion is not released (403 capability_not_released)", notReleased(offSuggestion), said(offSuggestion));
+    // Not "unchanged": the first server clears a window 751 ms after granting it, which can land before it stops.
+    check("release switch, nothing listed: no send window is opened or extended", after.window <= before.window, JSON.stringify({ before, after }));
+
+    // -- what must keep working on a server that has released nothing: metadata, deletion and every "off" --
+    const offShare = await kShare(RD, "claude-code", "release-b", 1, [[RG?.id, 1]], [[1, 0.5]], RW);
+    const namesOff = await dev("PUT", `${sess}/work-signals`, { enabled: false });
+    const resultsOff = await consent({ enabled: false });
+    const excerptsOff = await consent({ tier: 4, enabled: false, revision: 2 });
+    const ownExcerpt = await rw(RO, "GET", `/excerpts/${onExcerpt.json?.id}`);
+    const revoked = await rw(RO, "DELETE", `/excerpts/${onExcerpt.json?.id}`);
+    const deleted = await dev("DELETE", `${sess}/analysis`);
+    const stopped = await rw(RO, "POST", `/sessions/${rs.key}/stop-sharing`, {});
+    const unpaired = await call("RO", "DELETE", `/api/v2/devices/${RD.id}`, { cookie: RO.cookie });
+    const end = stored();
+    check("release switch, nothing listed: metadata is still shared (a new session, its goal binding and its usage row)", offShare.accepted === 1, JSON.stringify(offShare));
+    check("release switch, nothing listed: every sharing choice can still be turned off (file names for a session, findings and excerpts for a device)",
+      namesOff.status === 200 && namesOff.json?.enabled === false && resultsOff.status === 200 && resultsOff.json?.enabled === false
+        && excerptsOff.status === 200 && excerptsOff.json?.enabled === false,
+      said(namesOff, resultsOff, excerptsOff));
+    check("release switch, nothing listed: what was shared before can still be read by its sharer and taken back (the excerpt is revoked, the findings are deleted)",
+      ownExcerpt.status === 200 && ownExcerpt.text.includes("RELEASE-SWITCH-EXCERPT") && revoked.status === 204 && deleted.status === 204
+        && end.findings === 0 && end.excerpts === 0,
+      `${said(ownExcerpt, revoked, deleted)} ${JSON.stringify(end)}`);
+    check("release switch, nothing listed: a person can still stop sharing a session and revoke the device",
+      stopped.status >= 200 && stopped.status < 300 && unpaired.status === 204, said(stopped, unpaired));
+
+    // -- the setting itself --
+    await stopServer();
+    const typo = await startServer({ ...relEnv, ALIGN_TRANSFER_CAPABILITIES: "finding, findings" });
+    check("release switch: a server refuses to start with a capability name it doesn't know (a misspelt name would otherwise read as switched on)",
+      !typo.started && typo.stderr().includes("ALIGN_TRANSFER_CAPABILITIES names findings"), typo.started ? "it started" : typo.stderr().slice(-300));
+  } catch (e) {
+    check("release switch: setup and requests", false, e.stack ?? String(e));
+  }
+  await stopServer();
+
   // ======== phase retention: account deletion, workspace soft delete and restore, and the retention job ========
   // Mode L with the test IdP on a fresh data directory. The job runs as the operator runs it, node scripts/retention.mjs
   // against the live database, with ALIGN_TEST_NOW (honoured only with ALIGN_TEST_IDP=1) as its clock.
@@ -16410,6 +16562,7 @@ try {
     ["an unknown ALIGN_CREATION", { ALIGN_CREATION: "invite-only" }, "ALIGN_CREATION must be codes, open or closed"],
     ["a cap that is not a positive whole number", { ALIGN_MAX_MEMBERS: "0" }, "ALIGN_MAX_MEMBERS must be a positive whole number"],
     ["a Turnstile site key without its secret key", { ALIGN_TURNSTILE_SITE_KEY: "site" }, "ALIGN_TURNSTILE_SITE_KEY and ALIGN_TURNSTILE_SECRET_KEY must be set together"],
+    ["a capability in ALIGN_TRANSFER_CAPABILITIES (LIM-2529: nothing above metadata is released when hosted)", { ALIGN_TRANSFER_CAPABILITIES: "finding" }, "ALIGN_TRANSFER_CAPABILITIES must be empty when hosted"],
     ["an http ALIGN_TURNSTILE_VERIFY_URL", { ALIGN_TURNSTILE_SITE_KEY: "site", ALIGN_TURNSTILE_SECRET_KEY: "secret", ALIGN_TURNSTILE_VERIFY_URL: "http://127.0.0.1:1/siteverify" }, "ALIGN_TURNSTILE_VERIFY_URL must be an https URL"],
   ];
   for (const [what, delta, needle] of refusals) {
@@ -17203,10 +17356,27 @@ try {
     hosted("GET", hostedSharing + "?for=model-suggestion&recipient=workspace&phase=dispatch", { headers: hostedHeaders }),
     hosted("POST", hostedAnalysis.replace(/analysis$/, "model-check?phase=dispatch&epoch=unused"), { headers: hostedHeaders }),
   ]);
-  check("Hosted mode hides a retained local HTTP recipient from both decision capabilities",
-    retainedPolicy.json?.decision_service === null && [retainedSuggestion, retainedCheck].every((response) => response.status === 200
-      && response.json?.enabled === false && !response.text.includes(retainedAddress)),
+  check("Hosted mode hides a retained local HTTP recipient from both decision capabilities, and gives neither a send permission (LIM-2529: 403 capability_not_released)",
+    retainedPolicy.json?.decision_service === null && [retainedSuggestion, retainedCheck].every((response) => response.status === 403
+      && response.json?.error === "capability_not_released" && !response.text.includes(retainedAddress)),
     [retainedPolicy, retainedSuggestion, retainedCheck].map((response) => response.text).join(" "));
+  // LIM-2529: hosted releases nothing above metadata. Findings keep their earlier refusal (results_unavailable, above).
+  const hostedSession = hostedAnalysis.replace(/\/analysis$/, "");
+  const hostedNamesOn = await hosted("PUT", `${hostedSession}/work-signals`, { headers: hostedHeaders, body: { enabled: true } });
+  const hostedNamed = await hosted("POST", `/api/v2/workspaces/${W1id}/activity`, { headers: hostedHeaders, body: { work_signals_version: 2, items: [
+    { session_key: sessionKey(gDev, W1id, "claude-code", "s1"), kind: "edit", at: new Date().toISOString(), repo_id: "a".repeat(32), path_hash: "b".repeat(32), path: "src/hosted.ts", epoch_id: epochId() },
+  ] } });
+  const hostedExcerptDispatch = await hosted("GET", `${hostedSession}/excerpts?phase=dispatch`, { headers: hostedHeaders });
+  const hostedExcerpt = await hosted("POST", `${hostedSession}/excerpts`, { headers: { ...hostedHeaders, "if-match": '"1"' }, body: {
+    id: `ex_${"a".repeat(32)}`, text: "HOSTED-EXCERPT-CANARY", purpose: "Review", readers: ["someone"], hours: 1,
+  } });
+  check("LIM-2529: hosted Align releases nothing above metadata: file names can't be turned on and a named activity item is refused; an excerpt gets no send permission and its write is refused before it is stored (403 capability_not_released)",
+    hostedNamesOn.status === 403 && hostedNamesOn.json?.error === "capability_not_released"
+      && hostedNamed.status === 200 && hostedNamed.json?.accepted === 0 && hostedNamed.json?.refused?.[0]?.reason === "work_signals_off"
+      && [hostedExcerptDispatch, hostedExcerpt].every((r) => r.status === 403 && r.json?.error === "capability_not_released")
+      && withDb((d) => d.prepare("SELECT COUNT(*) AS n FROM v2_session_excerpts").get().n === 0
+        && d.prepare("SELECT COUNT(*) AS n FROM v2_activity WHERE path IS NOT NULL OR text IS NOT NULL").get().n === 0),
+    [hostedNamesOn, hostedNamed, hostedExcerptDispatch, hostedExcerpt].map((r) => `${r.status} ${r.text.slice(0, 120)}`).join(" | "));
   const hostedGoals = `/api/v2/workspaces/${W1id}/goals`;
   const hostedCiSource = { repository: "team/release", branch: "main", check: "Build" };
   const hostedReadingGoal = await gPost(hostedGoals, { title: "Hosted readings", measures: [

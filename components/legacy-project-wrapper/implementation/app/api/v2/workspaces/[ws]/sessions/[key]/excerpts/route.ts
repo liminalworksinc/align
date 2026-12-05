@@ -1,5 +1,6 @@
 import { excerptDispatch, excerptReaders, shareExcerpt } from "@/lib/v2/excerpts";
 import { deviceAuth, idParam, readJson, route } from "@/lib/v2/http";
+import { needReleased } from "@/lib/v2/transfer-gate";
 import { ID_RE, SESSION_KEY_RE } from "@/lib/v2/validate";
 import { enter } from "@/lib/v2/workspaces";
 
@@ -18,5 +19,8 @@ export const GET = route<Params>(async (req, params) => {
     ? await excerptDispatch(...args, phase, query.get("revision")) : excerptReaders(...args);
   return Response.json(readers, { headers: { "Cache-Control": "private, no-store" } });
 });
-export const POST = route<Params>(async (req, params) =>
-  shareExcerpt(...scope(req, params), await readJson(req, 32 * 1024), req.headers.get("if-match")));
+export const POST = route<Params>(async (req, params) => {
+  const args = scope(req, params);
+  needReleased("excerpt"); // refused before the excerpt's text is read (shareExcerpt checks again, with the session)
+  return shareExcerpt(...args, await readJson(req, 32 * 1024), req.headers.get("if-match"));
+});

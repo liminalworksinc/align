@@ -92,7 +92,10 @@ generated Better Auth secret beside it. One server runs per data directory: a se
 **Mode L settings** (all optional): `ALIGN_DATA_DIR`, `ALIGN_LOCAL_OWNER_EMAIL`, `ALIGN_LOCAL_CODES_PER_HOUR` (the
 machine-wide ceiling on sign-in codes an hour, a positive whole number, default 60; hosted ignores it), `ALIGN_SECRET`
 (else generated into `data/.secret`), `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`, `GITHUB_CLIENT_ID`/`GITHUB_CLIENT_SECRET`,
-`ALIGN_SESSION_MAX_DAYS` (the absolute session cap, 1 to 365 days, default 30; Mode L ignores a bad value).
+`ALIGN_SESSION_MAX_DAYS` (the absolute session cap, 1 to 365 days, default 30; Mode L ignores a bad value),
+`ALIGN_TRANSFER_CAPABILITIES` (what may be shared above metadata, comma-separated from `activity_names`, `finding`,
+`finding_delete`, `model_check`, `suggestion`, `excerpt`; default empty, so only metadata is shared; an unknown name
+stops the server from starting).
 `ALIGN_TEST_IDP=1` turns on email-and-password sign-up for tests only; with it, `ALIGN_TEST_NOW` (an ISO time) is the
 retention job's clock and `ALIGN_TEST_OAUTH_URL` (a loopback OAuth 2.0 stub) adds an `align-test` sign-in provider,
 for tests only (all three are refused when hosted). Google and GitHub access and refresh tokens are stored encrypted

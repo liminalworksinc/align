@@ -46,6 +46,8 @@ ever kept a refused process up, `proxy.ts` would still answer 503 to everything.
 - A way to sign in: all three of `ALIGN_EMAIL_API_URL` (https), `ALIGN_EMAIL_API_KEY` and `ALIGN_EMAIL_FROM`, or
   Google's or GitHub's client id and secret (each pair together).
 - `ALIGN_SESSION_MAX_DAYS`, when set: a whole number of days from 1 to 365.
+- `ALIGN_TRANSFER_CAPABILITIES` must be empty or unset: hosted releases nothing above metadata until each transfer is
+  authorized by a server grant (`docs/v2/WIRE.md`, "The release switch").
 - These must be unset: `ALIGN_TEST_IDP`, `ALIGN_TEST_NOW`, `ALIGN_TEST_OAUTH_URL`, `ALIGN_LOCAL_OWNER_EMAIL`.
   `ALIGN_PUBLIC=1` is refused in every mode.
 - When set: `ALIGN_CREATION` is `codes`, `open` or `closed`; each cap is a positive whole number; the two Turnstile keys
