@@ -18,7 +18,7 @@ the single contract between the two sides, and a change to it needs the founder'
 | Side | Owner | Covers |
 | --- | --- | --- |
 | **Experience** (everything an agent or a person sees) | The founder, with the audit build lane | The CLI asking for permission and carrying on without sharing; human-presence handling; on-machine secret redaction before vendor sends; the outbox (author and owner items, 72-hour expiry); the goal's "visible to" line and "Always for this goal" rules; owner ceiling presets; the weekly receipt with undo; adversarial tests proving an agent cannot approve itself. Reviewed by the founder against her mock |
-| **Enforcement** | Sean | Issuing grants and consuming them in the same transaction as the write; voiding them on any policy change, with migration 35's blocking triggers removed; consent sequence numbers; the default-off release capability list; recent-sign-in checks on consent routes |
+| **Enforcement** | The founder authors it; Sean reviews after Dec 9 (founder ruling, Dec 2, 2026, "i write he review"; replaces "Sean" from Nov 25) | Issuing grants and consuming them in the same transaction as the write; voiding them on any policy change, with migration 35's blocking triggers removed; consent sequence numbers; the default-off release capability list; recent-sign-in checks on consent routes |
 
 Each side is reviewed by someone who did not write it. Sean reviews the server-facing contract of the experience work;
 an independent reviewer covers the rest. No build starts until Sean has reviewed this spec's server half.
@@ -324,3 +324,26 @@ excerpts-off refused after a local reset (server returns the next sequence), dec
 5. A vendor payload that is mostly redactions is refused, not sent with a warning ("keep refusing mostly redacted").
 
 No questions remain open.
+
+## Decided (founder, Dec 2, 2026)
+
+Answers to the five product questions raised while planning enforcement (plan reviewed against main `b1757f3`). Where the
+requirements above differ, these govern; enforcement PR 1 reconciles the text.
+
+1. **Excerpt preview.** Align may hold an author-only preview so the author can review from another device ("Align may
+   hold an author-only preview so they can review from another device"). Uploading that preview is itself a transfer to
+   Align, so it is a named exception: only the redacted excerpt, visible to its author alone (never readers, the owner,
+   or an agent), deleted when the item is approved, declined or expires, and used for nothing else.
+2. **Findings.** All findings in a batch land together ("All findings land together."). Readers see a batch only when every
+   finding in it is accepted; nothing partial is visible if authorization changes midway.
+3. **Vendor receipt.** "Authorized, delivery unknown" is an acceptable receipt line when delivery cannot be confirmed,
+   labelled honestly. The CLI never resends automatically.
+4. **Allow once.** With device sharing off, the author may approve just that one item; the setting stays off. Every other
+   check still applies, and a newer stop wins.
+5. **Regulated.** When the Regulated preset blocks a request, the agent may create a request to the owner to change the
+   preset. Only the owner's recently signed-in browser may change it, the agent can never change it, and the author's item
+   waits for the owner. Widening the ceiling sends nothing by itself.
+
+Still open for the founder: whether vendor sends may use Liminal's own provider account (which would mean Align relays the
+redacted prompt), how a server-held preview interacts with volume snapshots, and whether existing testers re-approve.
+
