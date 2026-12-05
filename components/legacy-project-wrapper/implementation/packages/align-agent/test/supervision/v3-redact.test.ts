@@ -456,3 +456,82 @@ test("512 KB is scanned well inside the time limit, hostile shapes included", (t
     assert.equal(report.totalChars, input.length);
   }
 });
+
+test("YAML block scalars and next-line indented scalars redact sensitive values without eating nested mappings", () => {
+  const rng = seeded(0x7a310001);
+  const s1 = mixed(rng, 16);
+  const s2 = mixed(rng, 16);
+  const s3 = mixed(rng, 16);
+  const s4 = mixed(rng, 16);
+  const yaml = [
+    "service:",
+    "  api_key: |-",
+    `    ${s1}`,
+    `    ${s2}`,
+    "  db_password: >",
+    `    ${s3}`,
+    "  client_secret:",
+    `    ${s4}`,
+    "  auth:",
+    "    username: alice",
+    "    items:",
+    "      - one",
+    "  public_name: demo",
+    "",
+  ].join("\n");
+  const rep = redactForEgress(yaml);
+  for (const secret of [s1, s2, s3, s4]) assert.equal(survivor(secret, rep.text), null, `secret leaked: ${secret}`);
+  assert.ok(rep.text.includes("username: alice"), "nested mapping preserved");
+  assert.ok(rep.text.includes("- one"), "YAML sequence item preserved");
+  assert.ok(rep.text.includes("public_name: demo"), "sibling key preserved");
+  assert.equal(unsound(yaml, rep), null);
+
+  // Quoted next-line indented value.
+  const qYaml = `token:\n  "${s1}"\nnext: ok\n`;
+  const qRep = redactForEgress(qYaml);
+  assert.equal(qRep.text, `token:\n  "${REDACTED}"\nnext: ok\n`);
+  assert.equal(unsound(qYaml, qRep), null);
+});
+
+test("URL-encoded base64 signatures, sig/signature keys, new KEY_QUALIFIERS, uppercase BEARER/BASIC, and slash-prefixed secrets are redacted", () => {
+  const rng = seeded(0x7a310002);
+  const urlSig = `${mixed(rng, 10)}%2F${mixed(rng, 10)}%2B${mixed(rng, 10)}%3D%3D`;
+  const urlWithSigKey = `https://storage.example.test/blob?sv=2024-01-01&sig=${urlSig}&se=2026-01-01`;
+  const sigRep = redactForEgress(urlWithSigKey);
+  assert.equal(sigRep.text, `https://storage.example.test/blob?sv=2024-01-01&sig=${REDACTED}&se=2026-01-01`);
+  assert.equal(unsound(urlWithSigKey, sigRep), null);
+
+  // Standalone URL-encoded high-entropy signature without a sensitive key name.
+  const bareUrlSig = `https://cdn.example.test/file?x=${urlSig}&v=1`;
+  const bareSigRep = redactForEgress(bareUrlSig);
+  assert.equal(bareSigRep.text, `https://cdn.example.test/file?x=${REDACTED}&v=1`);
+  assert.equal(unsound(bareUrlSig, bareSigRep), null);
+
+  // X-Amz-Signature and webhook_signature.
+  const sigVal = mixed(rng, 18);
+  assert.equal(redactForEgress(`X-Amz-Signature=${sigVal}`).text, `X-Amz-Signature=${REDACTED}`);
+  assert.equal(redactForEgress(`webhook_signature: "${sigVal}"`).text, `webhook_signature: "${REDACTED}"`);
+
+  // New KEY_QUALIFIERS.
+  for (const q of ["session", "jwt", "hmac", "cookie", "webhook", "client", "admin", "license", "openai", "stripe"]) {
+    const val = mixed(rng, 16);
+    const input = `${q}_key=${val}`;
+    const rep = redactForEgress(input);
+    assert.equal(rep.text, `${q}_key=${REDACTED}`, `${q}_key must be redacted`);
+    assert.equal(unsound(input, rep), null);
+  }
+
+  // Uppercase BEARER and BASIC hints and case-insensitive matching.
+  const bTok = mixed(rng, 24);
+  assert.equal(redactForEgress(`Authorization: BEARER ${bTok}`).text, `Authorization: BEARER ${REDACTED}`);
+  const basicCred = Buffer.from(`user:${mixed(rng, 14)}`).toString("base64");
+  assert.equal(redactForEgress(`Authorization: BASIC ${basicCred}`).text, `Authorization: BASIC ${REDACTED}`);
+
+  // Tightened PATH_VALUE: secrets starting with '/' are redacted while real filesystem paths stay intact.
+  const slashLong = `/${mixed(rng, 28)}`;
+  const slashShort = `/${mixed(rng, 12)}`;
+  assert.equal(redactForEgress(`API_SECRET=${slashLong}`).text, `API_SECRET=${REDACTED}`);
+  assert.equal(redactForEgress(`DB_PASSWORD=${slashShort}`).text, `DB_PASSWORD=${REDACTED}`);
+  assert.equal(redactForEgress("SSL_KEY=/etc/ssl/certs/ca.pem").text, "SSL_KEY=/etc/ssl/certs/ca.pem");
+  assert.equal(redactForEgress("AUTH_KEY=/usr/local/share/app/config.json").text, "AUTH_KEY=/usr/local/share/app/config.json");
+});

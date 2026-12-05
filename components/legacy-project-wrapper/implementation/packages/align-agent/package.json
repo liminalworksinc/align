@@ -9,7 +9,11 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "native/align-confirm-helper/Package.swift",
+    "native/align-confirm-helper/Sources",
+    "native/align-confirm-helper/vectors.json",
+    "native/align-confirm-helper/README.md"
   ],
   "engines": {
     "node": ">=24"

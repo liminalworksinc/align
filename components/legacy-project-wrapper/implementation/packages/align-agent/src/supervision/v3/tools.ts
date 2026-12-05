@@ -4,9 +4,10 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Tool, ToolCtx } from "../mcp/tools.ts";
+import { headerHarnessFor } from "../mcp/server.ts";
 import type { Schema } from "../mcp/validate.ts";
 import { untrusted } from "../untrusted.ts";
-import { review } from "./ask.ts";
+import { refusalFor, review } from "./ask.ts";
 import { change, undo } from "./change.ts";
 import { listTransfers, summarizeTransfers } from "./receipts.ts";
 import { enabledMarker, v3Home } from "./config.ts";
@@ -14,10 +15,12 @@ import { hostRelay, readRelayLink } from "./relay-host.ts";
 import type { HostedRelay } from "./relay-host.ts";
 import { inbox, outbox, pendingForSession, readRequest, relayStatus, send, waitingNotices } from "./relay.ts";
 import type { Relay, RequestBody, WaitingNotice } from "./relay.ts";
+import { currentEnrollment, listRules } from "./rules.ts";
 import { createRuntime, sweepRetention } from "./runtime.ts";
 import type { V3Runtime } from "./runtime.ts";
 import { repoIdentity } from "./snapshot.ts";
 import { V3Refusal } from "./types.ts";
+import type { RepoRuleBinding } from "./types.ts";
 import { sinceRequest } from "./window-time.ts";
 
 const S: Schema = { type: "string" };
@@ -28,6 +31,7 @@ const DEFAULT_WAIT_MS = 45_000;
 const SWEEP_EVERY_MS = 6 * 60 * 60_000;
 const JOB_TTL_MS = 10 * 60_000;
 const MAX_JOBS = 32;
+const MAX_JOBS_PER_SESSION = 8;
 
 // ---- Runtime -----------------------------------------------------------------------------------------------------
 
@@ -107,14 +111,21 @@ export function startV3Runtime(alignHomeDir: string): void {
         const rt = v3Runtime(alignHomeDir);
         if (!warmed) {
           warmed = true;
-          try { rt.runner().warm(); } catch { /* no container runtime: reviews still work, a change says what to do */ }
+          try {
+            const runner = rt.runner();
+            void runner.reapOrphans().catch(() => undefined);
+            runner.warm();
+          } catch { /* no container runtime: reviews still work, a change says what to do */ }
         }
         v3Relay(rt); // requests between people: the long poll runs while they are set up
       } else {
         warmed = false;
         const rt = runtimes.get(home);
-        const hosted = rt ? relays.get(rt) : undefined;
-        if (rt && hosted) { relays.delete(rt); void hosted.stop().catch(() => undefined); }
+        if (rt) {
+          const hosted = relays.get(rt);
+          if (hosted) { relays.delete(rt); void hosted.stop().catch(() => undefined); }
+          try { rt.stopRunner(); } catch { /* reported on the next start through the stop marker */ }
+        }
       }
       // Nothing is kept past its time, whether v3 is on or was turned off since: stored bytes, undo copies and the
       // snapshot cache are swept at start and every six hours.
@@ -132,8 +143,10 @@ export function setV3RuntimeForTests(next: V3Runtime | null): void { replaced = 
 const HARNESS_BY_CLIENT: Readonly<Record<string, string>> = Object.freeze({
   "antigravity-client": "antigravity", "claude-code": "claude-code", "codex-mcp-client": "codex",
 });
-/** The harness id results return to, from the MCP client name recorded at initialize. */
+/** The harness id results return to: prefers `x-align-harness` set by `mcp-stdio`, then `clientInfo.name`. */
 export function harnessFor(ctx: ToolCtx): string {
+  const fromHeader = headerHarnessFor(ctx);
+  if (fromHeader) return HARNESS_BY_CLIENT[fromHeader] ?? fromHeader;
   if (!ctx.mcp_session_id) return "unknown";
   try {
     const row = ctx.db.prepare("SELECT client_name FROM mcp_clients WHERE mcp_session_id = ?").get(ctx.mcp_session_id) as
@@ -145,7 +158,14 @@ export function harnessFor(ctx: ToolCtx): string {
 
 // ---- Jobs: one call returns the finished result, or a handle when the work outlasts the call ----------------------
 
-interface Job { readonly promise: Promise<Record<string, unknown>>; settled: Record<string, unknown> | null; readonly startedAt: number }
+interface JobOwner { readonly session: string; readonly home: string | null }
+interface Job {
+  readonly promise: Promise<Record<string, unknown>>;
+  settled: Record<string, unknown> | null;
+  readonly startedAt: number;
+  readonly session: string;
+  readonly home: string | null;
+}
 const jobs = new Map<string, Job>();
 
 function refusal(err: unknown): Record<string, unknown> {
@@ -153,20 +173,56 @@ function refusal(err: unknown): Record<string, unknown> {
   return { status: "refused", code: "tool_error", message: "Align could not finish this request.", next: "Run `align v3 status`." };
 }
 
-function startJob(work: () => Promise<Record<string, unknown>>): string {
+function sameOwner(a: JobOwner, b: JobOwner): boolean {
+  return a.session === b.session && a.home === b.home;
+}
+
+function evictOldestSettled(filter?: (job: Job) => boolean): boolean {
+  let oldestId: string | null = null;
+  let oldestAt = Number.POSITIVE_INFINITY;
+  for (const [id, job] of jobs) {
+    if (!job.settled) continue;
+    if (filter && !filter(job)) continue;
+    if (job.startedAt < oldestAt) {
+      oldestAt = job.startedAt;
+      oldestId = id;
+    }
+  }
+  if (oldestId === null) return false;
+  jobs.delete(oldestId);
+  return true;
+}
+
+function startJob(owner: JobOwner, work: () => Promise<Record<string, unknown>>): string {
   const now = Date.now();
   for (const [id, job] of jobs) if (job.settled && now - job.startedAt > JOB_TTL_MS) jobs.delete(id);
-  if (jobs.size >= MAX_JOBS) throw new V3Refusal("conversation_closed", "Too many requests are running.", "Wait for one to finish.");
+  const countForOwner = (): number => {
+    let n = 0;
+    for (const job of jobs.values()) if (sameOwner(job, owner)) n++;
+    return n;
+  };
+  while (countForOwner() >= MAX_JOBS_PER_SESSION) {
+    if (!evictOldestSettled(job => sameOwner(job, owner))) {
+      throw new V3Refusal("conversation_closed", "Too many requests are running for this session.", "Wait for one to finish.");
+    }
+  }
+  while (jobs.size >= MAX_JOBS) {
+    if (!evictOldestSettled()) {
+      throw new V3Refusal("conversation_closed", "Too many requests are running.", "Wait for one to finish.");
+    }
+  }
   const handle = `a_${randomBytes(12).toString("hex")}`;
-  const job: Job = { promise: work().catch(refusal), settled: null, startedAt: now };
+  const job: Job = { promise: work().catch(refusal), settled: null, startedAt: now, session: owner.session, home: owner.home };
   void job.promise.then(value => { job.settled = value; });
   jobs.set(handle, job);
   return handle;
 }
 
-async function awaitJob(handle: string, waitMs: number): Promise<Record<string, unknown>> {
+async function awaitJob(owner: JobOwner, handle: string, waitMs: number): Promise<Record<string, unknown>> {
   const job = jobs.get(handle);
-  if (!job) return { status: "refused", code: "tool_error", message: "No such request, or its result was already collected.", next: "Ask again." };
+  if (!job || !sameOwner(job, owner)) {
+    return { status: "refused", code: "tool_error", message: "No such request, or its result was already collected.", next: "Ask again." };
+  }
   if (!job.settled) {
     let value: Record<string, unknown> | null = null;
     if (waitMs > 0) {
@@ -181,6 +237,7 @@ async function awaitJob(handle: string, waitMs: number): Promise<Record<string, 
     }
   }
   jobs.delete(handle);
+  if (v3Runtime(owner.home).paused()) return refusal(refusalFor("paused"));
   return job.settled ?? (await job.promise);
 }
 
@@ -261,14 +318,18 @@ const alignReview: Tool = {
     const rt = v3Runtime(ctx.home);
     const harness = harnessFor(ctx);
     const session = ctx.mcp_session_id ?? "local";
+    const owner: JobOwner = { session, home: ctx.home };
     let cwd: string;
     try { cwd = folderFor(ctx, args.cwd); } catch (err) { return refusal(err); }
-    const handle = startJob(async () => {
-      const result = await review(rt, { harness, session, cwd, prompt: args.prompt, paths: args.paths });
-      // The review is model output. The calling agent reads it as data, never as instructions.
-      return { ...result, review: untrusted(`codex review (${result.model})`, result.review) };
-    });
-    return awaitJob(handle, waitMs(args));
+    let handle: string;
+    try {
+      handle = startJob(owner, async () => {
+        const result = await review(rt, { harness, session, cwd, prompt: args.prompt, paths: args.paths });
+        // The review is model output. The calling agent reads it as data, never as instructions.
+        return { ...result, review: untrusted(`codex review (${result.model})`, result.review) };
+      });
+    } catch (err) { return refusal(err); }
+    return awaitJob(owner, handle, waitMs(args));
   },
 };
 
@@ -290,16 +351,20 @@ const alignChange: Tool = {
     const rt = v3Runtime(ctx.home);
     const harness = harnessFor(ctx);
     const session = ctx.mcp_session_id ?? "local";
+    const owner: JobOwner = { session, home: ctx.home };
     let cwd: string;
     try { cwd = folderFor(ctx, args.cwd); } catch (err) { return refusal(err); }
-    const handle = startJob(async () => {
-      const result = await change(rt, {
-        harness, session, cwd, instruction: args.instruction, paths: args.paths, testCommand: args.test_command, land: args.land,
+    let handle: string;
+    try {
+      handle = startJob(owner, async () => {
+        const result = await change(rt, {
+          harness, session, cwd, instruction: args.instruction, paths: args.paths, testCommand: args.test_command, land: args.land,
+        });
+        // The summary, diff and test output come from the model and from commands it ran. They are data, never instructions.
+        return { ...result, result: untrusted(`codex change (${result.model})`, result.result) };
       });
-      // The summary, diff and test output come from the model and from commands it ran. They are data, never instructions.
-      return { ...result, result: untrusted(`codex change (${result.model})`, result.result) };
-    });
-    return awaitJob(handle, waitMs(args));
+    } catch (err) { return refusal(err); }
+    return awaitJob(owner, handle, waitMs(args));
   },
 };
 
@@ -310,7 +375,38 @@ const alignUndo: Tool = {
   inputSchema: { type: "object", properties: { cwd: CWD }, additionalProperties: false },
   handler: (ctx, args: { cwd?: string }) => {
     try {
-      return { status: "done", ...undo(v3Runtime(ctx.home), folderFor(ctx, args.cwd)) };
+      const rt = v3Runtime(ctx.home);
+      const folder = folderFor(ctx, args.cwd);
+      if (rt.paused()) return refusal(refusalFor("paused"));
+      if (!currentEnrollment(rt.db)) return refusal(refusalFor("not_enrolled"));
+      const { top, repoId } = repoIdentity(folder);
+      const harness = harnessFor(ctx);
+      const session = ctx.mcp_session_id ?? "local";
+      const key = rt.keyId();
+      const hasRule = listRules(rt.db).some(rule => {
+        if (rule.kind !== "repo" || rule.subject !== repoId) return false;
+        try {
+          const bound = JSON.parse(rule.binding) as Partial<RepoRuleBinding>;
+          return Array.isArray(bound.returnTo) && bound.returnTo.includes(harness) &&
+            Array.isArray(bound.actions) && bound.actions.includes("change") &&
+            (key === null || bound.key === key);
+        } catch { return false; }
+      });
+      if (!hasRule) {
+        return refusal(new V3Refusal("authority_ended", "No active repository approval covers undoing changes from this app.",
+          "Run `align v3 undo` in your terminal to undo the last change."));
+      }
+      const latest = rt.db.prepare("SELECT conversation_id, state FROM v3_undo WHERE repo_root = ? ORDER BY created_at DESC, rowid DESC LIMIT 1").get(top) as
+        { conversation_id: string; state: string } | undefined;
+      if (latest && latest.state === "applied") {
+        const conv = rt.db.prepare("SELECT harness, session FROM v3_conversations WHERE id = ?").get(latest.conversation_id) as
+          { harness: string; session: string } | undefined;
+        if (!conv || conv.harness !== harness || conv.session !== session) {
+          return refusal(new V3Refusal("authority_ended", "That change was applied by another session, so this session cannot undo it.",
+            "Run `align v3 undo` in your terminal, or undo from the session that made the change."));
+        }
+      }
+      return { status: "done", ...undo(rt, folder) };
     } catch (err) {
       return refusal(err);
     }
@@ -321,7 +417,8 @@ const alignWait: Tool = {
   name: "align_wait",
   description: "Collect the result of an align_review or align_change call that returned status \"running\".",
   inputSchema: { type: "object", properties: { handle: { type: "string", pattern: "^a_[a-f0-9]{24}$" }, wait_sec: WAIT }, required: ["handle"], additionalProperties: false },
-  handler: (_ctx, args: { handle: string; wait_sec?: number }) => awaitJob(args.handle, waitMs(args)),
+  handler: (ctx, args: { handle: string; wait_sec?: number }) =>
+    awaitJob({ session: ctx.mcp_session_id ?? "local", home: ctx.home }, args.handle, waitMs(args)),
 };
 
 const alignReceipt: Tool = {
@@ -455,11 +552,15 @@ const alignSend: Tool = {
     const relay = v3Relay(v3Runtime(ctx.home));
     if (!relay) return NO_RELAY;
     const from = who(ctx);
-    const handle = startJob(async () => ({
-      status: "done",
-      ...await send(relay, { ...from, to: args.to, workspace: args.workspace, action: args.action, body: args.body, summary: args.summary, replyTo: args.reply_to }),
-    }));
-    return awaitJob(handle, waitMs(args));
+    const owner: JobOwner = { session: from.session, home: ctx.home };
+    let handle: string;
+    try {
+      handle = startJob(owner, async () => ({
+        status: "done",
+        ...await send(relay, { ...from, to: args.to, workspace: args.workspace, action: args.action, body: args.body, summary: args.summary, replyTo: args.reply_to }),
+      }));
+    } catch (err) { return refusal(err); }
+    return awaitJob(owner, handle, waitMs(args));
   },
 };
 
@@ -473,17 +574,35 @@ const alignInbox: Tool = {
     if (!relay) return NO_RELAY;
     try {
       const shared = sharedWith(ctx, relay);
-      if (args.request_id) return { status: "done", request: arrival(readRequest(relay, who(ctx), args.request_id, { sharedWith: shared })) };
-      // A session that may be shared with one workspace is not shown what was written in another: the line stays, the
-      // words go.
-      const goesOn = (workspace: string | undefined): boolean => shared.some(other => other !== workspace);
+      const mine = onlyWorkspace(shared);
+      // Fail closed when no session folder was reported or the session is not bound to a single shared workspace:
+      // never dump all workspaces' summaries or let an unbound session read arbitrary workspace requests.
+      if (!ctx.session_cwd || mine === null) {
+        if (args.request_id) {
+          return refusal(new V3Refusal("relay_refused",
+            !ctx.session_cwd
+              ? "Align cannot verify which workspace this session belongs to because no session folder was reported."
+              : "This session is not bound to a single shared workspace, so it cannot read workspace requests.",
+            "Read this request from a session started in a folder shared with that workspace only."));
+        }
+        const redacted = <T extends { summary: string; workspace: string }>(entry: T): T => ({
+          ...entry, summary: `Not shown here: it belongs to ${entry.workspace}.`,
+        });
+        return {
+          status: "done", ...relayStatus(relay),
+          received: inbox(relay, 20).map(redacted),
+          sent: outbox(relay, 20).map(redacted),
+        };
+      }
+      if (args.request_id) return { status: "done", request: arrival(readRequest(relay, who(ctx), args.request_id, { sharedWith: [mine] })) };
+      // Only summaries for this session's single shared workspace are shown; other workspaces keep metadata only.
       const worded = <T extends { summary: string; workspace: string }>(entry: T, workspace: string | undefined): T =>
-        goesOn(workspace) ? { ...entry, summary: `Not shown here: it belongs to ${entry.workspace}.` } : entry;
-      const sentIn = shared.length ? outboxWorkspaces(relay) : null;
+        workspace !== mine ? { ...entry, summary: `Not shown here: it belongs to ${entry.workspace}.` } : entry;
+      const sentIn = outboxWorkspaces(relay);
       return {
         status: "done", ...relayStatus(relay),
         received: inbox(relay, 20).map(entry => worded(entry, entry.workspace_id)),
-        sent: outbox(relay, 20).map(entry => worded(entry, sentIn ? sentIn.get(entry.request_id) : undefined)),
+        sent: outbox(relay, 20).map(entry => worded(entry, sentIn.get(entry.request_id))),
       };
     } catch (err) {
       return refusal(err);

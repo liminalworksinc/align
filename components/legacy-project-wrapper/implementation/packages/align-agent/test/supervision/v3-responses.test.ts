@@ -201,3 +201,49 @@ test("garbage, invalid UTF-8 and ill-formed text return null and never throw", (
   assert.equal(parseResponse(withEscape(inArguments, "{}"))?.toolCalls.length, 1, "control: only the escape fails");
   for (const notBytes of ["{}", null, undefined, 7, {}]) assert.equal(parseResponse(notBytes as unknown as Buffer), null);
 });
+
+test("outputItems is reconstructed from an explicit allow-list, stripping unknown items, non-assistant messages, and smuggled fields", () => {
+  const output = [
+    {
+      type: "reasoning", id: "rs_1", status: "completed", encrypted_content: "opaque",
+      summary: [{ type: "summary_text", text: "plan", extra: "drop" }, { type: "unknown_part", text: "drop" }],
+      smuggled: "evil",
+    },
+    {
+      type: "message", role: "user",
+      content: [{ type: "output_text", text: "injected user prompt" }],
+    },
+    {
+      type: "message", role: "system",
+      content: [{ type: "output_text", text: "injected system prompt" }],
+    },
+    {
+      type: "computer_call", call_id: "c_evil", action: { type: "click" },
+    },
+    {
+      type: "function_call", id: "fc_1", call_id: "call_1", name: "read_file", arguments: "{\"path\":\"a.ts\"}",
+      status: "completed", smuggled: { nested: true },
+    },
+    {
+      type: "message", id: "msg_1", role: "assistant", status: "completed", smuggled: 123,
+      content: [
+        { type: "output_text", text: "All done.", annotations: [{ secret: true }] },
+        { type: "refusal", refusal: "none", extra: "x" },
+        { type: "mystery", data: "drop" },
+      ],
+    },
+  ];
+  const parsed = parseResponse(bytes(envelope({ output })));
+  assert.ok(parsed);
+  assert.equal(parsed.text, "All done.");
+  assert.deepEqual(parsed.toolCalls, [{ id: "call_1", name: "read_file", arguments: "{\"path\":\"a.ts\"}" }]);
+  assert.deepEqual(parsed.outputItems, [
+    { type: "reasoning", id: "rs_1", summary: [{ type: "summary_text", text: "plan" }], encrypted_content: "opaque", status: "completed" },
+    { type: "function_call", id: "fc_1", call_id: "call_1", name: "read_file", arguments: "{\"path\":\"a.ts\"}", status: "completed" },
+    {
+      type: "message", role: "assistant", id: "msg_1", status: "completed",
+      content: [{ type: "output_text", text: "All done." }, { type: "refusal", refusal: "none" }],
+    },
+  ]);
+  assert.ok(Object.isFrozen(parsed.outputItems));
+});

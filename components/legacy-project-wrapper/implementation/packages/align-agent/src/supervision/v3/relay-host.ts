@@ -21,6 +21,7 @@ import { draftsSince, noteOnRequest, openRelay, receivedText, startPoller } from
 import type { InboxEntry, Poller, Relay, RelayHooks } from "./relay.ts";
 import { listRules } from "./rules.ts";
 import type { V3Runtime } from "./runtime.ts";
+import { repoIdentity } from "./snapshot.ts";
 import { V3Refusal } from "./types.ts";
 import type { RepoRuleBinding } from "./types.ts";
 
@@ -43,6 +44,7 @@ export function removeRelayLink(v3HomeDir: string): void {
 }
 
 export interface Pairing {
+  readonly deviceId: string;
   readonly server: string;
   readonly person: string;
   readonly workspaces: readonly { readonly id: string; readonly name: string }[];
@@ -55,6 +57,7 @@ export function pairing(workspaceHome: string): Pairing | null {
     const me = readJson<MeFile>(layout.me(workspaceHome));
     if (!creds || creds.signed_out || !creds.refresh_token || !me || me.signed_out || !Array.isArray(me.workspaces)) return null;
     return {
+      deviceId: creds.device_id,
       server: creds.server_url, person: me.user?.email || me.user?.name || "you",
       workspaces: me.workspaces.filter(w => typeof w?.id === "string" && typeof w?.name === "string").map(w => ({ id: w.id, name: w.name })),
       defaultWorkspace: typeof me.default_workspace === "string" ? me.default_workspace : null,
@@ -66,7 +69,12 @@ export function pairing(workspaceHome: string): Pairing | null {
 export function openPairedRelay(rt: V3Runtime, link: RelayLink, hooks: RelayHooks = {}, wire?: RelayWire): Relay | null {
   const now = pairing(link.workspaceHome);
   if (!now) return null;
-  return openRelay(rt, wire ?? wireFor({ home: link.workspaceHome, log: () => {} }), {
+  let pairedOrigin: string;
+  try { pairedOrigin = new URL(now.server).origin; } catch { return null; }
+  return openRelay(rt, wire ?? wireFor({ home: link.workspaceHome, log: () => {}, boundDevice: now.deviceId }, {
+    pairedOrigin,
+    paused: () => rt.paused(),
+  }), {
     server: now.server,
     // Read each time: the paired agent rewrites me.json when the person joins or leaves a workspace.
     workspaces: () => pairing(link.workspaceHome)?.workspaces ?? [],
@@ -123,16 +131,39 @@ export const MAX_DRAFTS_WAITING = 4;
 export const MAX_DRAFTS_PER_DAY = 12;
 
 /**
- * The repository a draft is made in: the one this person most recently asked about among those in a folder shared
- * with the request's workspace (`shared`), when its standing approval still covers a change with the current
- * destination. Null when there is none, and then no draft is made.
+ * The repository a draft is made in: the one this person most recently worked in (by `last_at`) among those in a
+ * folder shared with the request's workspace (`shared`), when its on-disk identity matches `repoId` and its standing
+ * approval covers a change with the current destination. Refuses cleanly (null) when more than one distinct repository
+ * is shared with that workspace so auto-drafting never misroutes to the wrong repository.
  */
 export function draftTarget(rt: V3Runtime, shared: (folder: string) => boolean): { readonly harness: string; readonly folder: string } | null {
   const { cfg, db } = rt;
-  const recent = db.prepare(`SELECT harness, repo_id FROM v3_conversations WHERE opened_at > ? ORDER BY opened_at DESC LIMIT 20`)
+  const recent = db.prepare(`SELECT harness, repo_id FROM v3_conversations WHERE last_at > ? ORDER BY last_at DESC LIMIT 20`)
     .all(cfg.now() - DRAFT_REPO_WITHIN_MS) as { harness: string; repo_id: string }[];
   const wanted = canonicalJson(cfg.destination);
   const rules = listRules(db).filter(rule => rule.kind === "repo" && rule.scope === "always");
+  const verifiedFolder = new Map<string, string | null>();
+  const folderFor = (repoId: string): string | null => {
+    if (verifiedFolder.has(repoId)) return verifiedFolder.get(repoId)!;
+    const folder = repoFolder(db, repoId);
+    let ok: string | null = null;
+    if (folder && fs.existsSync(path.join(folder, ".git")) && shared(folder)) {
+      try {
+        if (repoIdentity(folder).repoId === repoId) ok = folder;
+      } catch { /* moved, deleted, or not a valid repo */ }
+    }
+    verifiedFolder.set(repoId, ok);
+    return ok;
+  };
+  const sharedRepos = new Set<string>();
+  for (const rule of rules) {
+    if (folderFor(rule.subject)) sharedRepos.add(rule.subject);
+  }
+  for (const { repo_id: repoId } of recent) {
+    if (folderFor(repoId)) sharedRepos.add(repoId);
+  }
+  if (sharedRepos.size > 1) return null;
+
   for (const { harness, repo_id: repoId } of recent) {
     const covered = rules.some((rule) => {
       if (rule.subject !== repoId) return false;
@@ -141,8 +172,9 @@ export function draftTarget(rt: V3Runtime, shared: (folder: string) => boolean):
         return canonicalJson(bound.destination) === wanted && bound.returnTo.includes(harness) && bound.actions.includes("change");
       } catch { return false; }
     });
-    const folder = covered ? repoFolder(db, repoId) : null;
-    if (folder && fs.existsSync(path.join(folder, ".git")) && shared(folder)) return { harness, folder };
+    if (!covered) continue;
+    const folder = folderFor(repoId);
+    if (folder) return { harness, folder };
   }
   return null;
 }

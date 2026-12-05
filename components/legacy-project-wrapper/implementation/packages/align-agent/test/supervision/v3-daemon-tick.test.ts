@@ -53,3 +53,23 @@ test("the tick creates nothing before setup, and once v3 is on it sweeps what is
   fs.rmSync(path.join(v3, "enabled"));
   assert.doesNotThrow(() => startV3Runtime(home));
 });
+
+test("startV3Runtime stops the runner when the enabled marker disappears", () => {
+  delete process.env.ALIGN_V3;
+  const log = path.join(scratch, "docker-calls.log");
+  const loggingDocker = path.join(scratch, "docker-log");
+  fs.writeFileSync(loggingDocker, `#!/bin/sh\necho "$@" >> ${JSON.stringify(log)}\nexit 0\n`, { mode: 0o755 });
+  process.env.ALIGN_V3_DOCKER = loggingDocker;
+  const home = fs.mkdtempSync(path.join(scratch, "daemon-stop-"));
+  const v3 = path.join(home, "v3");
+  fs.mkdirSync(v3, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(v3, "enabled"), "");
+
+  startV3Runtime(home);
+  const before = fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "";
+  fs.rmSync(path.join(v3, "enabled"));
+  startV3Runtime(home);
+  const afterLog = fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "";
+  assert.ok(afterLog.length > before.length, "runner.stopAll() invoked docker cleanup when enabled marker disappeared");
+  assert.match(afterLog.slice(before.length), /ps --all --quiet --filter label=align\.v3\.home=/);
+});

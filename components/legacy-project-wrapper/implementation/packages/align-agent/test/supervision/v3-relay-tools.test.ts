@@ -12,7 +12,7 @@ import { openDb } from "../../src/supervision/db/open.ts";
 import { handleRpc } from "../../src/supervision/mcp/server.ts";
 import { review } from "../../src/supervision/v3/ask.ts";
 import {
-  draftQueue, hostRelay, MAX_DRAFTS_PER_DAY, MAX_DRAFTS_WAITING, openPairedRelay, pairing, readRelayLink, removeRelayLink, sessionWorkspaces,
+  draftQueue, draftTarget, hostRelay, MAX_DRAFTS_PER_DAY, MAX_DRAFTS_WAITING, openPairedRelay, pairing, readRelayLink, removeRelayLink, sessionWorkspaces,
   sharedWorkspace, writeRelayLink,
 } from "../../src/supervision/v3/relay-host.ts";
 import type { RelayLink } from "../../src/supervision/v3/relay-host.ts";
@@ -234,7 +234,7 @@ test("pause stops sending at once and nothing new reaches the server", async () 
 
 test("who this computer is signed in as comes from the paired agent's own folder, and a link is only a path", async () => {
   const link = pairedHome({ id: "u_ann", name: "Ann Lee", email: "ann@example.invalid" }, "d_ann");
-  assert.deepEqual(pairing(link.workspaceHome), { server: SERVER, person: "ann@example.invalid", workspaces: [{ id: WS, name: "Team" }], defaultWorkspace: WS });
+  assert.deepEqual(pairing(link.workspaceHome), { deviceId: "d_ann", server: SERVER, person: "ann@example.invalid", workspaces: [{ id: WS, name: "Team" }], defaultWorkspace: WS });
   const s = await makeStack(scratch);
   assert.equal(readRelayLink(s.home), null);
   writeRelayLink(s.home, link);
@@ -403,11 +403,14 @@ test("a person's words go by themselves only to a session shared with the reques
   assert.equal((await bo.call("align_receipt")).requests_for_you, undefined, "it was shown once");
   assert.equal((await (await bo.session(folderIn("late-")))("align_receipt")).requests_waiting, undefined, "and nobody is told of a request that was read");
 
-  // Asked for by its id, a request can be read where nothing is shared, and where only its own workspace is.
+  // Asked for by its id, a request is refused from an unbound session (nothing shared) and allowed only where its own workspace is shared.
   await ann.call("align_send", { to: "bo@example.invalid", action: "message", body: "Second note about the retry loop." });
   await settle(ann, bo);
   const second = inbox(bo.relay).find(entry => entry.unread)!.request_id;
-  const read = await plain("align_inbox", { request_id: second });
+  const plainRefused = await plain("align_inbox", { request_id: second });
+  assert.deepEqual([plainRefused.status, plainRefused.code], ["refused", "relay_refused"]);
+  noWords(plainRefused);
+  const read = await bo.call("align_inbox", { request_id: second });
   assert.equal(read.status, "done");
   assert.match(read.request.text, /Second note about the retry loop\./);
 
@@ -425,8 +428,10 @@ test("a person's words go by themselves only to a session shared with the reques
   assert.match(waiting.requests_waiting[0].next, /^It belongs to Team \[ws_team\]\./);
   assert.equal((await unsure("align_inbox", { request_id: third })).code, "relay_refused");
   assert.equal((await bo.call("align_receipt")).requests_for_you, undefined, "not even in the folder shared with the team");
-  // A client that reports no folder is where it always was: asked, it is given the request.
-  assert.match((await direct("align_inbox", { request_id: third })).request.text, /Third note/);
+  // A client that reports no folder fails closed when trying to read a workspace request.
+  const directRefused = await direct("align_inbox", { request_id: third });
+  assert.deepEqual([directRefused.status, directRefused.code], ["refused", "relay_refused"]);
+  noWords(directRefused);
   // With no record at all there is no session shared one by one.
   fs.rmSync(path.join(bo.link.workspaceHome, "align.db"));
   assert.deepEqual(sessionWorkspaces(bo.link.workspaceHome, soloFolder), []);
@@ -495,4 +500,39 @@ test("drafts run one at a time, a few may wait, and one person's requests reach 
   const next = quick(entry);
   assert.ok(next);
   await next;
+});
+
+test("draftTarget orders by last_at, verifies on-disk repoIdentity, and refuses when >1 distinct repo is shared", async () => {
+  const s = await makeStack(scratch);
+  const link = pairedHome({ id: "u_bo", name: "Bo Chen", email: "bo@example.invalid" }, "d_bo");
+  const repoA = syntheticRepo(scratch, { "src/a.ts": "export const a = 1;\n" });
+  const repoB = syntheticRepo(scratch, { "src/b.ts": "export const b = 2;\n" });
+
+  // Review repoA from two harnesses so both are in returnTo, then adjust opened_at vs last_at.
+  await review(s.rt, { harness: "antigravity", session: "s-agy", cwd: repoA.root, prompt: "Review a." });
+  await review(s.rt, { harness: "claude-code", session: "s-cc", cwd: repoA.root, prompt: "Review a again." });
+  const now = s.rt.cfg.now();
+  // Make antigravity opened earlier (now - 10_000) but last_at MORE recent (now - 100),
+  // while claude-code opened later (now - 5_000) with older last_at (now - 2_000).
+  s.rt.db.prepare("UPDATE v3_conversations SET opened_at = ?, last_at = ? WHERE harness = 'antigravity'").run(now - 10_000, now - 100);
+  s.rt.db.prepare("UPDATE v3_conversations SET opened_at = ?, last_at = ? WHERE harness = 'claude-code'").run(now - 5_000, now - 2_000);
+
+  share(link, repoA.root);
+  const shared = (folder: string) => sharedWorkspace(link.workspaceHome, folder) === WS;
+  assert.deepEqual(draftTarget(s.rt, shared), { harness: "antigravity", folder: repoA.root }, "picks most recently active conversation by last_at");
+
+  // Sharing a second distinct repo with the same workspace makes the target ambiguous -> returns null.
+  await review(s.rt, { harness: "claude-code", session: "s-b", cwd: repoB.root, prompt: "Review b." });
+  share(link, repoB.root);
+  assert.equal(draftTarget(s.rt, shared), null, "refuses when >1 distinct repo is shared with that workspace");
+
+  // Move repoB to another workspace -> only repoA is shared with WS again.
+  share(link, repoB.root, "ws_other", "Other");
+  assert.deepEqual(draftTarget(s.rt, shared), { harness: "antigravity", folder: repoA.root });
+
+  // Replace repoA's directory contents with a brand-new unrelated git repo (different repoId on disk) -> refused!
+  fs.rmSync(repoA.root, { recursive: true, force: true });
+  const replacement = syntheticRepo(scratch, { "other.txt": "different repo\n" });
+  fs.renameSync(replacement.root, repoA.root);
+  assert.equal(draftTarget(s.rt, shared), null, "refuses when on-disk repoIdentity no longer matches rule's repoId");
 });

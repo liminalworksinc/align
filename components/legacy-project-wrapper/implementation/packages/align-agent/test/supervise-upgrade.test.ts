@@ -242,8 +242,13 @@ test("the unified installer keeps hosted MCP and registers passive hooks for Ant
   const mcp = JSON.parse(fs.readFileSync(claude, "utf8")).mcpServers;
   assert.deepEqual(mcp.align, hosted);
   const launch = { command: mcp["align-supervise"].command, args: mcp["align-supervise"].args };
+  assert.ok(launch.args.includes("--harness") && launch.args.includes("claude-code"));
+  const geminiLaunch = {
+    command: launch.command,
+    args: launch.args.map(a => (a === "claude-code" ? "antigravity" : a)),
+  };
   assert.deepEqual(JSON.parse(fs.readFileSync(geminiMcp, "utf8")), {
-    mcpServers: { ...existingGemini.mcpServers, "align-supervise": launch },
+    mcpServers: { ...existingGemini.mcpServers, "align-supervise": geminiLaunch },
   });
   assert.match(fs.readFileSync(codex, "utf8"), /\[mcp_servers\.align-supervise\]/);
   const record = JSON.parse(fs.readFileSync(path.join(supervisor, "supervise-install.json"), "utf8"));

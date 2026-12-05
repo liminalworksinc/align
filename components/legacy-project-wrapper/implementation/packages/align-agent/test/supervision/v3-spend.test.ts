@@ -86,19 +86,19 @@ test("costs are computed in picodollars and rounded up to the next micro-USD", (
   const cfg = config("/unused", {}, { inputPicoPerToken: 100_000, outputPicoPerToken: 500_000 });
   assert.equal(worstCaseMicros(cfg, 0, 0), 0);
   assert.equal(worstCaseMicros(cfg, 1, 0), 1);
-  assert.equal(worstCaseMicros(cfg, 10, 0), 1);
-  assert.equal(worstCaseMicros(cfg, 11, 0), 2);
+  assert.equal(worstCaseMicros(cfg, 20, 0), 1);
+  assert.equal(worstCaseMicros(cfg, 21, 0), 2);
   assert.equal(worstCaseMicros(cfg, 0, 1), 1);
   assert.equal(worstCaseMicros(cfg, 0, 2), 1);
   assert.equal(worstCaseMicros(cfg, 0, 3), 2);
-  assert.equal(worstCaseMicros(cfg, 5, 1), 1);
-  assert.equal(worstCaseMicros(cfg, 6, 1), 2);
+  assert.equal(worstCaseMicros(cfg, 10, 1), 1);
+  assert.equal(worstCaseMicros(cfg, 11, 1), 2);
   assert.equal(actualMicros(cfg, 1_000_000, 1_000_000), 600_000);
   assert.equal(actualMicros(cfg, 1_000_001, 1_000_000), 600_001);
 
-  // The default request ceiling at the assumed price: 512 KiB in, 8192 tokens out.
+  // The default request ceiling at the assumed price: 512 KiB in (2 bytes/token conservative bound), 8192 tokens out.
   const assumed = config("/unused", {}, { inputPicoPerToken: 30_000_000, outputPicoPerToken: 180_000_000 });
-  assert.equal(worstCaseMicros(assumed, 512 * 1024, 8_192), 17_203_200);
+  assert.equal(worstCaseMicros(assumed, 512 * 1024, 8_192), 9_338_880);
   // Exact beyond the range where floating point multiplication stays exact.
   const odd = config("/unused", {}, { inputPicoPerToken: 1_000_001, outputPicoPerToken: 0 });
   assert.equal(actualMicros(odd, 9_007_199_254, 123), 9_007_208_262);

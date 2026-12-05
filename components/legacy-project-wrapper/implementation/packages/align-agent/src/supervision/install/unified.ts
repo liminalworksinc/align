@@ -61,20 +61,20 @@ function regular(file: string): Buffer | null {
   return fs.readFileSync(file);
 }
 
-function command(record: ManagedInstall): string[] {
-  return [record.cli, "supervise", "mcp-stdio", "--home", record.home];
+function command(record: ManagedInstall, harness?: string): string[] {
+  return [record.cli, "supervise", "mcp-stdio", ...(harness ? ["--harness", harness] : []), "--home", record.home];
 }
 
 function claudeEntry(record: ManagedInstall) {
-  return { type: "stdio", command: record.node, args: command(record) };
+  return { type: "stdio", command: record.node, args: command(record, "claude-code") };
 }
 
 function antigravityMcpEntry(record: ManagedInstall) {
-  return { command: record.node, args: command(record) };
+  return { command: record.node, args: command(record, "antigravity") };
 }
 
 function codexBlock(record: ManagedInstall): string {
-  return [BEGIN, "[mcp_servers." + NAME + "]", "command = " + JSON.stringify(record.node), "args = " + JSON.stringify(command(record)), END, ""].join("\n");
+  return [BEGIN, "[mcp_servers." + NAME + "]", "command = " + JSON.stringify(record.node), "args = " + JSON.stringify(command(record, "codex")), END, ""].join("\n");
 }
 
 function same(a: unknown, b: unknown): boolean {

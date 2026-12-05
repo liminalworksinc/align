@@ -45,12 +45,28 @@ private func writeAll(_ fd: Int32, _ data: Data) -> Bool {
     return true
 }
 
+/// Verify the parent directory is a real directory owned by this user and closed to other users.
+private func verifyPrivateParentDirectory(_ parent: String) -> Bool {
+    var info = stat()
+    guard lstat(parent, &info) == 0 else { return false }
+    guard (info.st_mode & S_IFMT) == S_IFDIR else { return false }
+    guard info.st_uid == getuid(), (info.st_mode & 0o077) == 0 else { return false }
+    return true
+}
+
+private func randomHex(bytes count: Int) -> String? {
+    var raw = [UInt8](repeating: 0, count: count)
+    guard SecRandomCopyBytes(kSecRandomDefault, count, &raw) == errSecSuccess else { return nil }
+    return raw.map { String(format: "%02x", $0) }.joined()
+}
+
 /// Write the key reference with mode 0600, creating the parent directory with mode 0700. Without `force` an
 /// existing file is never replaced. With `force` the new file replaces the old one in a single rename.
 func writeKeyFile(_ blob: Data, to path: String, force: Bool) throws {
     let parent = URL(fileURLWithPath: path).deletingLastPathComponent().path
-    var isDirectory: ObjCBool = false
-    if !FileManager.default.fileExists(atPath: parent, isDirectory: &isDirectory) {
+    var parentInfo = stat()
+    if lstat(parent, &parentInfo) != 0 {
+        guard errno == ENOENT else { throw ApprovalKeyFailure.write("parent_directory") }
         do {
             try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
@@ -58,12 +74,18 @@ func writeKeyFile(_ blob: Data, to path: String, force: Bool) throws {
             throw ApprovalKeyFailure.write("parent_directory")
         }
         guard chmod(parent, 0o700) == 0 else { throw ApprovalKeyFailure.write("parent_directory") }
-    } else if !isDirectory.boolValue {
+    }
+    guard verifyPrivateParentDirectory(parent) else {
         throw ApprovalKeyFailure.write("parent_directory")
     }
 
-    let target = force ? path + ".new.\(getpid())" : path
-    if force { unlink(target) }
+    let target: String
+    if force {
+        guard let suffix = randomHex(bytes: 12) else { throw ApprovalKeyFailure.write("random") }
+        target = path + ".new.\(suffix)"
+    } else {
+        target = path
+    }
     let fd = open(target, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
     guard fd >= 0 else {
         if errno == EEXIST && !force { throw ApprovalKeyFailure.exists }
@@ -84,8 +106,19 @@ func writeKeyFile(_ blob: Data, to path: String, force: Bool) throws {
 }
 
 /// Read the key reference. Refuses anything that is not a small regular file owned by this user and closed to
-/// other users, and never follows a symbolic link at the final path component.
+/// other users, and never follows a symbolic link at the parent directory or final path component.
 func readKeyFile(_ path: String) throws -> Data {
+    let parent = URL(fileURLWithPath: path).deletingLastPathComponent().path
+    var parentInfo = stat()
+    if lstat(parent, &parentInfo) != 0 {
+        if errno == ENOENT { throw ApprovalKeyFailure.missing }
+        throw ApprovalKeyFailure.unusable("parent_directory")
+    }
+    guard (parentInfo.st_mode & S_IFMT) == S_IFDIR,
+          parentInfo.st_uid == getuid(),
+          (parentInfo.st_mode & 0o077) == 0 else {
+        throw ApprovalKeyFailure.unusable("parent_directory")
+    }
     let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
     guard fd >= 0 else {
         if errno == ENOENT { throw ApprovalKeyFailure.missing }

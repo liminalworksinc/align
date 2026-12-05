@@ -87,7 +87,7 @@ export function repoRuleStatement(input: {
     `The first request is a ${first.action === "review" ? "review" : "change"}: ${count(first.files, "file", "files")}, ` +
       `${Math.ceil(first.bytes / 1024)} KB, ${count(first.secretsRemoved, "secret", "secrets")} removed, ` +
       `${count(first.leftOut, "file", "files")} left out.`,
-    "Every change can be undone. Everything sent is listed by \"align receipt\".",
+    "Every change can be undone. Everything sent is listed by \"align v3 receipt\".",
   ];
   return { statement: lines.join("\n"), binding: canonicalJson(input.binding) };
 }

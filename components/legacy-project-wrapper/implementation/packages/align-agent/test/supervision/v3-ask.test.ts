@@ -9,6 +9,7 @@ import { keyFingerprint, OPENAI_HOST, OPENAI_PATH } from "../../src/supervision/
 import { listTransfers, transferBytes } from "../../src/supervision/v3/receipts.ts";
 import { listRules } from "../../src/supervision/v3/rules.ts";
 import { pause } from "../../src/supervision/v3/runtime.ts";
+import { setDailyLimit } from "../../src/supervision/v3/spend.ts";
 import { mockTransport } from "../../src/supervision/v3/transport.ts";
 import { V3Refusal } from "../../src/supervision/v3/types.ts";
 import type { RefusalCode, Transport } from "../../src/supervision/v3/types.ts";
@@ -94,7 +95,7 @@ test("planted secrets are removed from the request, the prompt, the answer and e
     "src/config.ts": `export const token = "${PLANTED_TOKEN}";\nexport const port = 8080;\n`,
     "src/app.ts": APP,
   });
-  repo.write("src/db.ts", `const DB_PASSWORD = "${PLANTED_PASSWORD}";\n`); // uncommitted, so it is in the diff too
+  repo.write("src/db.ts", `export const host = "localhost";\nexport const pool = 10;\nconst DB_PASSWORD = "${PLANTED_PASSWORD}";\n`); // uncommitted, so it is in the diff too
   s.replies.push(textReply(`You committed ${PLANTED_TOKEN} in src/config.ts.`));
 
   const result = await review(s.rt, ask(repo.root, { prompt: `Check config. My token is ${PLANTED_TOKEN}.` }));
@@ -261,6 +262,39 @@ test("the daily limit stops the send and shows the raise window", async () => {
   assert.equal(result.review, "Looks fine.");
   await review(s.rt, ask(repo.root));
   assert.equal(s.helper.calls.length, 3, "the raised limit holds for the day");
+});
+
+test("concurrent requests hitting the daily limit coalesce into one raise-limit window", async () => {
+  const s = await makeStack(scratch, { limits: { dailyMicros: 5_000_000 } });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  // Establish the repo rule first while daily limit allows it, then lower the stored standing limit below one request.
+  await review(s.rt, ask(repo.root));
+  assert.equal(setDailyLimit(s.rt.db, s.rt.cfg, 1), true);
+  let releaseWindow!: () => void;
+  const gate = new Promise<void>(resolve => { releaseWindow = resolve; });
+  const originalDecide = s.helper.decide.bind(s.helper);
+  let inFlightWindows = 0;
+  let maxConcurrentWindows = 0;
+  s.helper.decide = async challenge => {
+    inFlightWindows++;
+    maxConcurrentWindows = Math.max(maxConcurrentWindows, inFlightWindows);
+    try {
+      await gate;
+      return await originalDecide(challenge);
+    } finally {
+      inFlightWindows--;
+    }
+  };
+  const beforeCalls = s.helper.calls.length;
+  const p1 = review(s.rt, ask(repo.root, { session: "concurrent-1" }));
+  const p2 = review(s.rt, ask(repo.root, { session: "concurrent-2" }));
+  await new Promise(r => setTimeout(r, 25));
+  releaseWindow();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.status, "done");
+  assert.equal(r2.status, "done");
+  assert.equal(maxConcurrentWindows, 1, "raise-limit windows are serialized per runtime");
+  assert.equal(s.helper.calls.length - beforeCalls, 1, "second concurrent request reuses the newly raised limit without a second prompt");
 });
 
 test("pause refuses new requests and withholds a result that arrives after it", async () => {

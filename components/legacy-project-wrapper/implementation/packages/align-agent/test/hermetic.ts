@@ -95,6 +95,9 @@ for (const name of ["ALIGN_HOME", "ALIGN_SUPERVISION_HOME", "CODEX_HOME", "CLAUD
   if (value && guarded(value.startsWith("~") ? path.join(realHome, value.slice(1)) : value) !== null) delete process.env[name];
   else if (value && name.startsWith("XDG_") && within(realHome, path.resolve(value))) delete process.env[name];
 }
+if (process.env.PATH) {
+  process.env.PATH = process.env.PATH.split(path.delimiter).filter(dir => !dir || guarded(dir) === null).join(path.delimiter);
+}
 
 process.on("exit", () => {
   try { fs.rmSync(home, { recursive: true, force: true }); } catch { /* a leftover temporary folder is harmless */ }

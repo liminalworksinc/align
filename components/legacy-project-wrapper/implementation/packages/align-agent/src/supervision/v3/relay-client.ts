@@ -3,7 +3,7 @@
 //
 // Every call answers { ok: true, value } or { ok: false, status, code, message }. A server that cannot be reached is
 // status 0 with code "unreachable"; an answer that is not in the expected shape is code "bad_answer". Nothing throws.
-import { api } from "../../api.ts";
+import { api, DeviceChanged, SignedOut } from "../../api.ts";
 import type { Ctx } from "../../context.ts";
 import type { RelayAction, RelayDirection, SignedDecision } from "./types.ts";
 
@@ -64,12 +64,52 @@ export interface RelayWire {
 /** What the server calls read of a paired computer (api.ts): where its credentials are, and where to log. */
 export type PairedHome = Pick<Ctx, "home" | "log" | "boundDevice">;
 
+export interface WireOptions {
+  /** Expected server origin; api() refuses cross-origin targets and redirects. */
+  readonly pairedOrigin?: string;
+  /** Live pause check evaluated right before each send (including 401 refresh retries). */
+  readonly paused?: () => boolean;
+}
+
+/** Thrown synchronously by the pre-send dispatch guard when Align is paused. */
+export class RelayPausedError extends Error {
+  constructor() {
+    super("Align is paused.");
+    this.name = "RelayPausedError";
+  }
+}
+
+/** Stop/hold calls that remain allowed while Align is paused so the server learns of the pause or stop. */
+function allowWhilePaused(method: "GET" | "POST" | "DELETE", path: string, body: unknown): boolean {
+  if (method === "POST" && path === "/api/v2/v3/relay/account" && rec(body)) {
+    return body.held === true || body.opted_in === false;
+  }
+  if (method === "DELETE" && path === "/api/v2/v3/relay/rules") return true;
+  if (method === "POST" && /^\/api\/v2\/v3\/relay\/requests\/[^/]+$/.test(path) && rec(body)) {
+    return body.decision === "deny" || body.decision === "withdraw";
+  }
+  return false;
+}
+
 /** The wire for a paired computer: its own server address and device token (api.ts). */
-export function wireFor(paired: PairedHome): RelayWire {
+export function wireFor(paired: PairedHome, options: WireOptions = {}): RelayWire {
   const ctx = paired as Ctx; // api.ts reads only these three fields.
   return {
     async call(method, path, body, timeoutMs) {
-      const answer = await api(ctx, method, path, { ...(body === undefined ? {} : { body }), ...(timeoutMs ? { timeoutMs } : {}) });
+      const pauseGuard = options.paused && !allowWhilePaused(method, path, body) ? options.paused : undefined;
+      if (pauseGuard?.()) throw new RelayPausedError();
+      const answer = await api(ctx, method, path, {
+        ...(body === undefined ? {} : { body }),
+        ...(timeoutMs ? { timeoutMs } : {}),
+        ...(options.pairedOrigin ? { pairedOrigin: options.pairedOrigin } : {}),
+        redirect: "error",
+        ...(pauseGuard ? {
+          dispatch: (send) => {
+            if (pauseGuard()) throw new RelayPausedError();
+            return send();
+          },
+        } : {}),
+      });
       return { status: answer.status, json: answer.json as unknown };
     },
   };
@@ -141,7 +181,20 @@ export class RelayClient {
 
   async #call<T>(method: "GET" | "POST" | "DELETE", path: string, body: unknown, read: (json: unknown) => T | null, timeoutMs?: number): Promise<RelayAnswer<T>> {
     let answer: { status: number; json: unknown };
-    try { answer = await this.#wire.call(method, `/api/v2/v3/relay${path}`, body, timeoutMs); } catch { return UNREACHABLE; }
+    try {
+      answer = await this.#wire.call(method, `/api/v2/v3/relay${path}`, body, timeoutMs);
+    } catch (error) {
+      if (error instanceof RelayPausedError) {
+        return { ok: false, status: 0, code: "paused", message: "Align is paused." };
+      }
+      if (error instanceof DeviceChanged) {
+        return { ok: false, status: 401, code: "device_changed", message: "This Mac's Align pairing changed." };
+      }
+      if (error instanceof SignedOut) {
+        return { ok: false, status: 401, code: "signed_out", message: "This Mac is signed out of Align." };
+      }
+      return UNREACHABLE;
+    }
     if (answer.status >= 200 && answer.status < 300) {
       const value = read(answer.json);
       return value === null ? { ok: false, status: answer.status, code: "bad_answer", message: "The Align server sent an answer this version does not understand." }

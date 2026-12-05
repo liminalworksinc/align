@@ -620,3 +620,88 @@ test("refusals: nobody by that name, a server without the relay, an unreachable 
   assert.equal(w.server.accounts.get(`${WS}|u_bo`)!.opted_in, true);
   checkRefusals(w);
 });
+
+test("browser-created send rules skip re-prompting, and relay_off/relay_held links carry workspace_id", async () => {
+  const w = await world();
+  // Ann adds a send rule in /app/relay (browser), and Bo adds a receive rule in /app/relay.
+  w.server.browser("u_ann").createRule(WS, "u_bo", "send", [...ALL_ACTIONS]);
+  w.server.browser("u_bo").createRule(WS, "u_ann", "receive", [...ALL_ACTIONS]);
+
+  const sent = await send(w.ann.relay, ask({ body: "Sent under browser send rule." }));
+  assert.equal(sent.first_use, false, "browser send rule did not re-prompt");
+  assert.equal(windows(w.ann), 0);
+  assert.equal(sent.state, "deliverable", "uploaded cleanly under BROWSER_RULE");
+  assert.equal((await pollOnce(w.bo.relay)).claimed, 1);
+  assert.match(pendingForSession(w.bo.relay, BO)[0].text!, /Sent under browser send rule\./);
+
+  // Refusals for relay_off and relay_held point to /app/relay?workspace_id=... so the link works.
+  w.server.browser("u_ann").setAccount(WS, { opted_in: false });
+  assert.equal(await refused(w, send(w.ann.relay, ask({ body: "While opted out." }))), "relay_refused");
+  assert.ok(w.refusals.at(-1)!.next.includes(`${SERVER}/app/relay?workspace_id=${WS}`), w.refusals.at(-1)!.next);
+
+  w.server.browser("u_ann").setAccount(WS, { opted_in: true, held: true });
+  assert.equal(await refused(w, send(w.ann.relay, ask({ body: "While held on server." }))), "relay_refused");
+  assert.ok(w.refusals.at(-1)!.next.includes(`${SERVER}/app/relay?workspace_id=${WS}`), w.refusals.at(-1)!.next);
+  checkRefusals(w);
+});
+
+test("narrowing draft_branch from true to false on the server immediately prevents drafting on claim", async () => {
+  const w = await world();
+  await bothAgree(w);
+  assert.equal(await setDraftBranch(w.bo.relay, { workspace: WS, person: "u_ann", on: true }), true);
+  assert.equal(personRules(w.bo.relay)[0].draft_branch, true);
+
+  // Ann sends a change request while draft_branch is true; it is accepted and uploaded.
+  const sent = await send(w.ann.relay, ask({ action: "change", body: "Please update config." }));
+  assert.equal(sent.state, "deliverable");
+
+  // Before Bo claims it, Bo replaces the receive rule in the browser with draft_branch: false and server narrows the handoff.
+  w.server.browser("u_bo").createRule(WS, "u_ann", "receive", [...ALL_ACTIONS], false);
+  w.server.handoff(sent.request_id)!.draft_branch = false;
+
+  assert.equal((await pollOnce(w.bo.relay)).claimed, 1);
+  assert.equal(w.bo.arrived.length, 2);
+  assert.equal(w.bo.arrived[1].draft_branch, false);
+  assert.equal(w.bo.drafts.length, 0, "narrowing to false immediately suppressed auto-drafting");
+  assert.equal(personRules(w.bo.relay).length, 0, "stale local draftBranch=true rule was reconciled away");
+});
+
+test("propose retry re-checks pause and standing rule validity before resending", async () => {
+  const w = await world();
+  await bothAgree(w);
+
+  // Case 1: first propose returns 500, and Align pauses before the retry -> stops with paused, no retry.
+  let proposeCalls = 0;
+  const baseWire = w.server.wire("d_ann");
+  const pauseRelay = openRelay(w.ann.s.rt, {
+    async call(method, path, body, timeoutMs) {
+      if (method === "POST" && path.endsWith("/relay/requests")) {
+        proposeCalls++;
+        pause(w.ann.s.rt.cfg, { PATH: "" });
+        return { status: 500, json: { error: "internal", message: "Server error." } };
+      }
+      return baseWire.call(method, path, body, timeoutMs);
+    },
+  }, { server: SERVER, workspaces: () => [{ id: WS, name: "Team" }] });
+
+  assert.equal(await refused(w, send(pauseRelay, ask({ body: "Transient failure then pause." }))), "paused");
+  assert.equal(proposeCalls, 1, "did not retry after Align paused");
+  endPause(w.ann.s.rt.cfg);
+
+  // Case 2: first propose returns 500, and local standing rule is revoked before retry -> stops with authority_ended, no retry.
+  let revokeProposeCalls = 0;
+  const revokeRelay = openRelay(w.ann.s.rt, {
+    async call(method, path, body, timeoutMs) {
+      if (method === "POST" && path.endsWith("/relay/requests")) {
+        revokeProposeCalls++;
+        w.ann.s.rt.db.prepare("UPDATE v3_rules SET revoked_at = 1, revoke_reason = 'test' WHERE kind = 'person'").run();
+        return { status: 500, json: { error: "internal", message: "Server error." } };
+      }
+      return baseWire.call(method, path, body, timeoutMs);
+    },
+  }, { server: SERVER, workspaces: () => [{ id: WS, name: "Team" }] });
+
+  assert.equal(await refused(w, send(revokeRelay, ask({ body: "Transient failure then revoke." }))), "authority_ended");
+  assert.equal(revokeProposeCalls, 1, "did not retry after standing rule was revoked");
+  checkRefusals(w);
+});

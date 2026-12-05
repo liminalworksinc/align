@@ -2,6 +2,8 @@ import { secret } from "../secret";
 import { get, sql, tx } from "./db";
 import { deleteExpiredExcerpts } from "./excerpt-retention.mts";
 import * as core from "./retention-core.mts";
+import { LIVE_RELAY_SCHEMA } from "./v3-relay-policy.mts";
+import { expireLiveHandoffs } from "./v3-relay-retention.mts";
 
 // The retention schedule, bound to the app's database (lib/v2/db.ts). The schedule itself is lib/v2/retention-core.mts,
 // shared with the operator's `node scripts/align-admin.mjs retention run [--dry-run]`; this module adds the server's own
@@ -48,8 +50,17 @@ function nextOptionalSessionExpiry() {
     SELECT (SELECT MIN(turn_started_at) FROM v2_analysis_findings) AS turn,
       (SELECT MIN(received_at) FROM v2_analysis_findings) AS receipt,
       (SELECT MIN(expires_at) FROM v2_session_excerpts) AS excerpt`)!;
+  let handoff = Infinity;
+  const version = get<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0;
+  if (version >= LIVE_RELAY_SCHEMA) {
+    const row = get<{ expires_at: number | null }>(`
+      SELECT MIN(expires_at) AS expires_at FROM v3_handoffs
+      WHERE state IN ('pending_consent','accepted','deliverable')`);
+    if (row?.expires_at != null) handoff = row.expires_at;
+  }
   return Math.min(...[turn, receipt].map((at) => at ? Date.parse(at) + core.FINDING_RETENTION_MS : Infinity),
-    excerpt ? Date.parse(excerpt) : Infinity);
+    excerpt ? Date.parse(excerpt) : Infinity,
+    handoff);
 }
 
 export async function expireOptionalSessionData() {
@@ -58,6 +69,8 @@ export async function expireOptionalSessionData() {
     const now = new Date();
     core.deleteExpiredFindings(sql, now);
     deleteExpiredExcerpts(sql, now.toISOString());
+    const version = get<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0;
+    if (version >= LIVE_RELAY_SCHEMA) expireLiveHandoffs(sql, now.getTime());
   });
 }
 

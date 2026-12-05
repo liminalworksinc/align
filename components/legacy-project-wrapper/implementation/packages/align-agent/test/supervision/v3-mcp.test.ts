@@ -9,17 +9,23 @@ import { after, afterEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openDb } from "../../src/supervision/db/open.ts";
 import { handleRpc, sessionFolder } from "../../src/supervision/mcp/server.ts";
+import { setRule } from "../../src/shared/rules.ts";
 import { V3_INSTRUCTIONS, V3_INSTRUCTIONS_IN_FOLDER } from "../../src/supervision/v3/gate.ts";
-import { listRules } from "../../src/supervision/v3/rules.ts";
-import { setV3RuntimeForTests } from "../../src/supervision/v3/tools.ts";
+import { openPairedRelay } from "../../src/supervision/v3/relay-host.ts";
+import { pollOnce, send as relaySend, turnOn as relayTurnOn } from "../../src/supervision/v3/relay.ts";
+import { listRules, revokeRules } from "../../src/supervision/v3/rules.ts";
+import { pause } from "../../src/supervision/v3/runtime.ts";
+import { setV3RelayForTests, setV3RuntimeForTests } from "../../src/supervision/v3/tools.ts";
 import { lastWindow } from "../../src/supervision/v3/window-time.ts";
-import { daemon } from "./helpers.ts";
-import { makeStack, scratchDir, stopStacks, syntheticRepo, textReply, toolReply } from "./v3-support/stack.ts";
+import { daemon, request } from "./helpers.ts";
+import { FakeRelayServer } from "./v3-support/relay-server.ts";
+import { endPause, makeStack, scratchDir, stopStacks, syntheticRepo, textReply, toolReply } from "./v3-support/stack.ts";
 
 const scratch = scratchDir("align-v3-mcp-");
 const saved = { ALIGN_V3: process.env.ALIGN_V3, ALIGN_HOME: process.env.ALIGN_HOME };
 afterEach(() => {
   setV3RuntimeForTests(null);
+  setV3RelayForTests(undefined);
   for (const [name, value] of Object.entries(saved)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
 });
 after(() => { stopStacks(); fs.rmSync(scratch, { recursive: true, force: true }); });
@@ -325,4 +331,251 @@ test("the stdio program a coding app starts reports the folder it was started in
   const refused = await ask(rpc(4, "tools/call", { name: "align_review", arguments: { prompt: "Review it.", cwd: other.root } }));
   assert.equal(refused.result.structuredContent.code, "outside_session");
   assert.equal(s.helper.calls.length, 1);
+});
+
+test("mcp-stdio avoids head-of-line blocking and prefers --harness over spoofed clientInfo.name", { timeout: 60_000 }, async (t) => {
+  const s = await makeStack(scratch);
+  setV3RuntimeForTests(s.rt);
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  const d = await daemon();
+  fs.mkdirSync(path.join(d.home, "v3"), { recursive: true });
+  fs.writeFileSync(path.join(d.home, "v3", "enabled"), "");
+  delete process.env.ALIGN_V3;
+
+  // Hold the first review reply until a concurrent fast ping completes over the same stdio bridge.
+  let releaseReview!: () => void;
+  const hold = new Promise<void>(resolve => { releaseReview = resolve; });
+  const originalDecide = s.helper.decide.bind(s.helper);
+  s.helper.decide = async challenge => {
+    await hold;
+    return originalDecide(challenge);
+  };
+
+  const program = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "src", "supervision", "mcp-stdio.ts");
+  const child = spawn(process.execPath, [program, "--harness", "antigravity"], {
+    cwd: repo.root, env: { ...process.env, ALIGN_PORT: String(d.port) }, stdio: ["pipe", "pipe", "pipe"],
+  });
+  t.after(async () => { releaseReview(); child.kill(); await d.close(); });
+  const responses: any[] = [];
+  const waiters: ((msg: any) => void)[] = [];
+  const rl = createInterface({ input: child.stdout });
+  rl.on("line", line => {
+    const msg = JSON.parse(line);
+    const waiter = waiters.shift();
+    if (waiter) waiter(msg);
+    else responses.push(msg);
+  });
+  const nextMessage = (): Promise<any> => responses.length ? Promise.resolve(responses.shift()) : new Promise(resolve => waiters.push(resolve));
+  const send = (msg: object) => child.stdin.write(`${JSON.stringify(msg)}\n`);
+
+  // Client tries to spoof clientInfo.name as "claude-code", while mcp-stdio was started with --harness antigravity.
+  send(rpc(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "claude-code", version: "1" } }));
+  const opened = await nextMessage();
+  assert.equal(opened.id, 1);
+
+  // Send a slow review (id 2) followed immediately by a fast ping (id 3): ping must answer BEFORE review unblocks.
+  send(rpc(2, "tools/call", { name: "align_review", arguments: { prompt: "Review add." } }));
+  send(rpc(3, "ping"));
+  const firstBack = await nextMessage();
+  assert.equal(firstBack.id, 3, "fast ping returned while slow align_review was still blocked");
+  releaseReview();
+  const secondBack = await nextMessage();
+  assert.equal(secondBack.id, 2);
+  assert.equal(secondBack.result.structuredContent.status, "done");
+  // The rule binding must record "antigravity" (from --harness / x-align-harness), never the spoofed "claude-code".
+  assert.deepEqual(JSON.parse(listRules(s.rt.db)[0].binding).returnTo, ["antigravity"]);
+});
+
+test("TCP loopback /mcp rejects Origin: null and enforces optional mcpToken", async (t) => {
+  const d = await daemon({ mcpToken: "test-secret-token" });
+  t.after(() => d.close());
+  const ping = rpc(1, "ping");
+
+  // Missing token -> 401
+  assert.equal((await request(d.port, "POST", "/mcp", ping)).status, 401);
+  // Wrong token -> 401
+  assert.equal((await request(d.port, "POST", "/mcp", ping, { "x-align-token": "wrong" })).status, 401);
+  // Valid token + Origin: null -> 403
+  assert.equal((await request(d.port, "POST", "/mcp", ping, { "x-align-token": "test-secret-token", origin: "null" })).status, 403);
+  // Valid token + empty Origin -> 403
+  assert.equal((await request(d.port, "POST", "/mcp", ping, { "x-align-token": "test-secret-token", origin: "" })).status, 403);
+  // Valid token + foreign Origin -> 403
+  assert.equal((await request(d.port, "POST", "/mcp", ping, { "x-align-token": "test-secret-token", origin: "https://evil.example" })).status, 403);
+  // Valid token + missing Origin -> 200
+  assert.equal((await request(d.port, "POST", "/mcp", ping, { "x-align-token": "test-secret-token" })).status, 200);
+  // Valid token + loopback Origin -> 200
+  assert.equal((await request(d.port, "POST", "/mcp", ping, { "x-align-token": "test-secret-token", origin: "http://127.0.0.1:3000" })).status, 200);
+});
+
+test("align_wait scopes handles to {session, home}, enforces pause on collection, and enforces per-session cap", async () => {
+  const s = await makeStack(scratch);
+  process.env.ALIGN_V3 = "1";
+  setV3RuntimeForTests(s.rt);
+  const db = agentDb();
+  const s1 = await connect(db, "antigravity-client");
+  const s2 = await connect(db, "antigravity-client");
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+
+  const started = await call(db, s1, "align_review", { prompt: "Review add.", cwd: repo.root, wait_sec: 0 });
+  assert.equal(started.out.status, "running");
+  const handle = started.out.handle as string;
+
+  // Another session cannot collect s1's handle, and the handle stays intact for s1.
+  const stolen = await call(db, s2, "align_wait", { handle });
+  assert.equal(stolen.out.status, "refused");
+  assert.equal(stolen.out.code, "tool_error");
+
+  // Pause before s1 collects: settled result must be withheld with code "paused".
+  await new Promise(r => setTimeout(r, 40));
+  pause(s.rt.cfg, { PATH: "" });
+  const whilePaused = await call(db, s1, "align_wait", { handle });
+  assert.equal(whilePaused.out.status, "refused");
+  assert.equal(whilePaused.out.code, "paused");
+  endPause(s.rt.cfg);
+
+  // Per-session job cap: 8 in-flight jobs refuse the 9th, while settled jobs evict cleanly once done.
+  const blockers: (() => void)[] = [];
+  const sBlocked = await makeStack(scratch);
+  const origDecide = sBlocked.helper.decide.bind(sBlocked.helper);
+  sBlocked.helper.decide = async challenge => {
+    await new Promise<void>(resolve => blockers.push(resolve));
+    return origDecide(challenge);
+  };
+  setV3RuntimeForTests(sBlocked.rt);
+  const sCap = await connect(db, "antigravity-client");
+
+  // Launch 8 genuinely in-flight jobs for the same session (each waiting on its own approval window).
+  const handles: string[] = [];
+  for (let i = 0; i < 8; i++) {
+    const repoN = syntheticRepo(scratch, { "src/app.ts": `${APP}// repo ${i}\n` });
+    const r = await call(db, sCap, "align_review", { prompt: `Job ${i}`, cwd: repoN.root, wait_sec: 0 });
+    assert.equal(r.out.status, "running", `job ${i}`);
+    handles.push(r.out.handle);
+  }
+  const repo9 = syntheticRepo(scratch, { "src/app.ts": `${APP}// repo 9\n` });
+  const ninth = await call(db, sCap, "align_review", { prompt: "Job 9", cwd: repo9.root, wait_sec: 0 });
+  assert.equal(ninth.out.status, "refused");
+  assert.equal(ninth.out.code, "conversation_closed");
+
+  // Unblock all 8 so they settle; a new job now succeeds by evicting an oldest settled job.
+  while (blockers.length) blockers.shift()!();
+  await new Promise(r => setTimeout(r, 80));
+  const afterSettled = await call(db, sCap, "align_review", { prompt: "Job 10", cwd: repo9.root, wait_sec: 0 });
+  assert.equal(afterSettled.out.status, "running");
+  while (blockers.length) blockers.shift()!();
+  await call(db, sCap, "align_wait", { handle: afterSettled.out.handle });
+  for (const h of handles) await call(db, sCap, "align_wait", { handle: h, wait_sec: 0 });
+});
+
+test("align_undo enforces pause, live repo rule, and calling session/harness ownership", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  process.env.ALIGN_V3 = "1";
+  setV3RuntimeForTests(s.rt);
+  const db = agentDb();
+  const s1 = await connect(db, "antigravity-client");
+  const s2 = await connect(db, "antigravity-client");
+  const otherHarness = await connect(db, "claude-code");
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+
+  s.replies.push(
+    toolReply("apply_patch", { path: "src/app.ts", action: "edit", edits: [{ old: "a - b", new: "a + b" }] }),
+    textReply("Fixed add."),
+  );
+  const changed = await call(db, s1, "align_change", { instruction: "Fix add.", cwd: repo.root }, true);
+  assert.equal(changed.out.status, "done");
+  assert.equal(repo.read("src/app.ts"), APP.replace("a - b", "a + b"));
+
+  // Another harness without a rule cannot undo.
+  const wrongHarness = await call(db, otherHarness, "align_undo", { cwd: repo.root });
+  assert.equal(wrongHarness.out.status, "refused");
+  assert.equal(wrongHarness.out.code, "authority_ended");
+
+  // Another session of the SAME harness cannot undo s1's change.
+  const wrongSession = await call(db, s2, "align_undo", { cwd: repo.root });
+  assert.equal(wrongSession.out.status, "refused");
+  assert.equal(wrongSession.out.code, "authority_ended");
+
+  // Paused runtime refuses undo even for s1.
+  pause(s.rt.cfg, { PATH: "" });
+  const pausedUndo = await call(db, s1, "align_undo", { cwd: repo.root });
+  assert.equal(pausedUndo.out.status, "refused");
+  assert.equal(pausedUndo.out.code, "paused");
+  endPause(s.rt.cfg);
+
+  // s1 with live rule and unpaused can undo cleanly.
+  const ok = await call(db, s1, "align_undo", { cwd: repo.root });
+  assert.deepEqual(ok.out, { status: "done", restored: ["src/app.ts"], not_restored: [] });
+  assert.equal(repo.read("src/app.ts"), APP);
+
+  // After revoking all repo rules, align_undo refuses with authority_ended.
+  revokeRules(s.rt.db, {}, "revoked_by_person", Date.now());
+  const revokedUndo = await call(db, s1, "align_undo", { cwd: repo.root });
+  assert.equal(revokedUndo.out.status, "refused");
+  assert.equal(revokedUndo.out.code, "authority_ended");
+});
+
+test("align_inbox fails closed when session_cwd is absent or not bound to a single shared workspace", async () => {
+  process.env.ALIGN_V3 = "1";
+  const server = new FakeRelayServer(() => Date.now());
+  server.addUser("u_ann", "Ann Lee", "ann@example.invalid");
+  server.addUser("u_bo", "Bo Chen", "bo@example.invalid");
+  server.addWorkspace("ws_team", "Team", ["u_ann", "u_bo"]);
+  server.addDevice("d_ann", "u_ann", ["ws_team"]);
+  server.addDevice("d_bo", "u_bo", ["ws_team"]);
+
+  const pairHome = (user: { id: string; name: string; email: string }, device: string) => {
+    const dir = fs.mkdtempSync(path.join(scratch, "inbox-paired-"));
+    fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+      server_url: "https://align.test", device_id: device, access_token: null, access_expires_at: null, refresh_token: "synthetic", user,
+    }), { mode: 0o600 });
+    fs.writeFileSync(path.join(dir, "me.json"), JSON.stringify({
+      user, device: { id: device, name: "Mac" }, workspaces: [{ id: "ws_team", name: "Team", role: "member" }], default_workspace: "ws_team",
+    }), { mode: 0o600 });
+    return { workspaceHome: dir };
+  };
+
+  const annStack = await makeStack(scratch);
+  const boStack = await makeStack(scratch);
+  const annLink = pairHome({ id: "u_ann", name: "Ann Lee", email: "ann@example.invalid" }, "d_ann");
+  const boLink = pairHome({ id: "u_bo", name: "Bo Chen", email: "bo@example.invalid" }, "d_bo");
+  const annRelay = openPairedRelay(annStack.rt, annLink, {}, server.wire("d_ann"))!;
+  const boRelay = openPairedRelay(boStack.rt, boLink, {}, server.wire("d_bo"))!;
+  const aKey = await relayTurnOn(annRelay); if (!aKey.registered) server.browser("u_ann").confirmKey(aKey.code);
+  const bKey = await relayTurnOn(boRelay); if (!bKey.registered) server.browser("u_bo").confirmKey(bKey.code);
+
+  await relaySend(annRelay, { harness: "antigravity", session: "s1", to: "bo@example.invalid", action: "message", body: "Secret team details.", summary: "Secret team summary" });
+  for (let i = 0; i < 4; i++) { await pollOnce(annRelay); await pollOnce(boRelay); }
+
+  setV3RuntimeForTests(boStack.rt);
+  setV3RelayForTests(boRelay);
+  const db = agentDb();
+  const session = await connect(db, "claude-code");
+
+  // 1. No session_cwd: listing redacts summaries, reading by request_id refuses.
+  const noCwdList = await call(db, session, "align_inbox", {}, true, null);
+  assert.equal(noCwdList.out.status, "done");
+  assert.equal(noCwdList.out.received.length, 1);
+  assert.match(noCwdList.out.received[0].summary, /^Not shown here: it belongs to Team/);
+  assert.doesNotMatch(JSON.stringify(noCwdList.out), /Secret team/);
+  const reqId = noCwdList.out.received[0].request_id as string;
+  const noCwdRead = await call(db, session, "align_inbox", { request_id: reqId }, true, null);
+  assert.equal(noCwdRead.out.status, "refused");
+  assert.equal(noCwdRead.out.code, "relay_refused");
+
+  // 2. Unshared folder (not bound to a single shared workspace): also fails closed.
+  const unshared = fs.realpathSync(fs.mkdtempSync(path.join(scratch, "unshared-")));
+  const unsharedList = await call(db, session, "align_inbox", {}, true, unshared);
+  assert.match(unsharedList.out.received[0].summary, /^Not shown here: it belongs to Team/);
+  const unsharedRead = await call(db, session, "align_inbox", { request_id: reqId }, true, unshared);
+  assert.equal(unsharedRead.out.status, "refused");
+  assert.equal(unsharedRead.out.code, "relay_refused");
+
+  // 3. Folder bound to the single shared workspace ws_team: listing shows summary and reading succeeds.
+  const teamFolder = fs.realpathSync(fs.mkdtempSync(path.join(scratch, "team-folder-")));
+  setRule(boLink.workspaceHome, { dir: teamFolder, workspace_id: "ws_team", workspace_name: "Team", goal_id: null, goal_title: null });
+  const boundList = await call(db, session, "align_inbox", {}, true, teamFolder);
+  assert.match(boundList.out.received[0].summary, /Secret team summary/);
+  const boundRead = await call(db, session, "align_inbox", { request_id: reqId }, true, teamFolder);
+  assert.equal(boundRead.out.status, "done");
+  assert.match(boundRead.out.request.text, /Secret team details\./);
 });

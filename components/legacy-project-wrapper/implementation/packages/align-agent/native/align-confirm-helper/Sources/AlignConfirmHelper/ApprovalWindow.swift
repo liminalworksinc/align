@@ -165,7 +165,7 @@ struct WindowTiming: Equatable {
                 view = NSButton(title: button.title, target: self, action: #selector(approvePressed(_:)))
                 view.tag = approveButtons.count
                 approveButtons.append((view, choice))
-                if button.isDefault { view.keyEquivalent = "\r" }
+                if button.isDefault && choice != .always { view.keyEquivalent = "\r" }
             }
             view.bezelStyle = .rounded
             view.setContentHuggingPriority(.required, for: .horizontal)
@@ -287,9 +287,8 @@ struct WindowTiming: Equatable {
 
         NotificationCenter.default.addObserver(self, selector: #selector(becameActive(_:)),
                                                name: NSApplication.didBecomeActiveNotification, object: nil)
-        window.makeKeyAndOrderFront(nil)
+        // Show the floating window visibly without hijacking keyboard focus from whatever the person is typing in.
         window.orderFrontRegardless()
-        app.activate(ignoringOtherApps: true)
         timing.shownAtMs = nowMs()
         if app.isActive { noteActive() }
         if nowMs() >= expiresAtMs { return finishBeforeRun(.timeout) }

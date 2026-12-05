@@ -22,6 +22,10 @@ export const GET = route(async (req) => {
   for (;;) {
     const changed = changedHandoffs(p, cursor);
     if (changed.requests.length || Date.now() >= until || req.signal.aborted) return noStore(changed);
-    await sleep(Math.min(TICK_MS, Math.max(1, until - Date.now())));
+    try {
+      await sleep(Math.min(TICK_MS, Math.max(1, until - Date.now())), undefined, { signal: req.signal });
+    } catch {
+      return noStore(changed);
+    }
   }
 });

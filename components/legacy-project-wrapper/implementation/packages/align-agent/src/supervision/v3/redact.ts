@@ -145,13 +145,13 @@ const TOKEN_RULES: readonly TokenRule[] = [
   { kind: "sendgrid_key", hints: ["SG."], re: /(?<![A-Za-z0-9])SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g },
   { kind: "jwt", hints: ["eyJ"], re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*/g },
   {
-    kind: "bearer_token", hints: ["earer"],
-    re: /(?<![A-Za-z0-9])[Bb]earer[ \t]+([A-Za-z0-9._~+\/-]{8,}={0,2})/g, tail: true,
+    kind: "bearer_token", hints: ["earer", "EARER"],
+    re: /(?<![A-Za-z0-9])bearer[ \t]+([A-Za-z0-9._~+\/-]{8,}={0,2})/gi, tail: true,
     accept: (secret) => !PLAIN_WORD.test(secret) && !isPlaceholder(secret),
   },
   {
-    kind: "basic_auth", hints: ["asic"],
-    re: /(?<![A-Za-z0-9])[Bb]asic[ \t]+([A-Za-z0-9+\/]{8,}={0,2})/g, tail: true, accept: basicCredential,
+    kind: "basic_auth", hints: ["asic", "ASIC"],
+    re: /(?<![A-Za-z0-9])basic[ \t]+([A-Za-z0-9+\/]{8,}={0,2})/gi, tail: true, accept: basicCredential,
   },
 ];
 
@@ -319,15 +319,15 @@ interface KeyInfo {
   readonly codeRoot: boolean;
 }
 
-const KEY_HINT = /secret|token|pass|pwd|key|auth|cred|dsn/gi;
+const KEY_HINT = /secret|token|pass|pwd|key|auth|cred|dsn|sig/gi;
 const SUFFIX_WORDS = [
   "secret", "secrets", "token", "tokens", "password", "passwords", "passwd", "passphrase", "credential", "credentials",
   "creds", "apikey", "apikeys", "accesskey", "privatekey", "secretkey", "authkey", "pwd", "dsn",
 ];
-const EXACT_WORDS = new Set(["auth", "authorization", "oauth", "cred"]);
+const EXACT_WORDS = new Set(["auth", "authorization", "oauth", "cred", "sig", "signature"]);
 const KEY_QUALIFIERS = new Set([
   "api", "access", "private", "secret", "signing", "encryption", "encrypt", "master", "shared", "account", "auth", "ssh",
-  "deploy", "app", "service", "role",
+  "deploy", "app", "service", "role", "session", "jwt", "hmac", "cookie", "webhook", "client", "admin", "license", "openai", "stripe",
 ]);
 const TOKEN_QUALIFIERS = new Set([
   "api", "access", "auth", "refresh", "bearer", "secret", "session", "personal", "deploy", "bot", "app", "oauth", "csrf",
@@ -435,6 +435,28 @@ function numericKept(value: string, info: KeyInfo): boolean {
   return !(info.passwordish && value.replace(/[^0-9]/g, "").length >= 4);
 }
 
+function isPathValue(value: string): boolean {
+  if (value.length > 512 || !PATH_VALUE.test(value) || !/[A-Za-z]/.test(value)) return false;
+  if (value.length >= ENTROPY_MIN_LENGTH && randomPart(value) !== null) return false;
+  if (/^[A-Za-z]:[\\/]/.test(value)) return true;
+  const stripped = value.replace(/^(?:~|\.{1,2})?\//, "");
+  if (!stripped) return false;
+  const segments = stripped.split("/").filter(Boolean);
+  if (segments.length === 0) return false;
+  let wordLike = 0;
+  for (const seg of segments) {
+    const base = seg.replace(/^\.+/, "").replace(/\.[A-Za-z0-9]{1,8}$/, "");
+    if (!base || PATH_WORD.test(base) || /^[A-Z][a-z]+(?:[-_][A-Za-z][a-z]+)*$/.test(base) ||
+        /^[A-Z]+(?:[-_][A-Z]+)*$/.test(base) || (base.length >= 4 && readsAsWords(base))) {
+      wordLike++;
+    } else if (base.length >= 8 && /[A-Z]/.test(base) && /[a-z]/.test(base) && /\d/.test(base) && !readsAsWords(base)) {
+      return false;
+    }
+  }
+  if (segments.length === 1 && wordLike === 0) return false;
+  return wordLike > 0;
+}
+
 /** Checks shared by quoted and bare values. True means the value is a reference, a placeholder or a non-secret. */
 function keptValue(value: string, info: KeyInfo): boolean {
   if (value.length < MIN_VALUE) return true;
@@ -442,7 +464,7 @@ function keptValue(value: string, info: KeyInfo): boolean {
   if (KEEP_WORDS.has(value.toLowerCase())) return true;
   if (isPlaceholder(value) || isReference(value)) return true;
   if (URL_VALUE.test(value)) return true; // The URL detector decides about the credentials inside.
-  if (value.length <= 512 && PATH_VALUE.test(value) && /[A-Za-z]/.test(value)) return true;
+  if (isPathValue(value)) return true;
   if (numericKept(value, info)) return true;
   if (sameAsKey(value, info)) return true;
   return false;
@@ -636,6 +658,119 @@ function closesString(text: string, lineStart: number, at: number): boolean {
   return odd;
 }
 
+const YAML_BLOCK_HEADER = /^[|>](?:[+-]?\d?|\d[+-]?)(?:[ \t]+#.*)?[ \t]*$/;
+const YAML_NESTED_KEY = /^[A-Za-z0-9_.-]+(?:["']?):(?:\s|$)/;
+
+function lineIndent(text: string, lineStart: number, lineEnd: number): { diff: number; indent: number } {
+  let i = lineStart;
+  let diff = 0;
+  if (i < lineEnd) {
+    const c = text.charCodeAt(i);
+    if ((c === 43 || c === 45) && !(c === 45 && i + 1 < lineEnd && isBlank(text.charCodeAt(i + 1)))) {
+      diff = c;
+      i++;
+    }
+  }
+  const indentStart = i;
+  while (i < lineEnd && isBlank(text.charCodeAt(i))) i++;
+  return { diff, indent: i - indentStart };
+}
+
+function yamlBlockScalar(text: string, lineStart: number, lineEnd: number, ctx: AssignContext): Span | null {
+  const n = text.length;
+  const keyMeta = lineIndent(text, lineStart, lineEnd);
+  let pos = lineEnd;
+  if (pos < n && text.charCodeAt(pos) === 13) pos++;
+  if (pos < n && text.charCodeAt(pos) === 10) pos++;
+  else return null;
+  const cap = Math.min(n, pos + QUOTED_MAX);
+  let bodyStart = -1;
+  let bodyEnd = -1;
+  while (pos < cap) {
+    let nextNl = text.indexOf("\n", pos);
+    if (nextNl === -1 || nextNl > cap) nextNl = cap;
+    let curEnd = nextNl;
+    if (curEnd > pos && text.charCodeAt(curEnd - 1) === 13) curEnd--;
+    let scan = pos;
+    if (keyMeta.diff !== 0) {
+      if (scan < curEnd && text.charCodeAt(scan) === keyMeta.diff) scan++;
+      else break;
+    }
+    const indentStart = scan;
+    while (scan < curEnd && isBlank(text.charCodeAt(scan))) scan++;
+    if (scan === curEnd) {
+      pos = nextNl < n ? nextNl + 1 : n;
+      continue;
+    }
+    if (scan - indentStart <= keyMeta.indent) break;
+    if (bodyStart === -1) bodyStart = scan;
+    let trimmed = curEnd;
+    while (trimmed > scan && text.charCodeAt(trimmed - 1) <= 32) trimmed--;
+    bodyEnd = trimmed;
+    pos = nextNl < n ? nextNl + 1 : n;
+  }
+  if (bodyStart === -1 || bodyEnd <= bodyStart) return null;
+  const value = text.slice(bodyStart, bodyEnd);
+  if (keptValue(value, ctx.info)) return null;
+  return { s: bodyStart, e: bodyEnd, kind: valueKind(ctx.info, value) };
+}
+
+function yamlNextLineScalar(text: string, lineStart: number, lineEnd: number, ctx: AssignContext): Span | null {
+  const n = text.length;
+  const keyMeta = lineIndent(text, lineStart, lineEnd);
+  let pos = lineEnd;
+  if (pos < n && text.charCodeAt(pos) === 13) pos++;
+  if (pos < n && text.charCodeAt(pos) === 10) pos++;
+  else return null;
+  let nextNl = text.indexOf("\n", pos);
+  if (nextNl === -1) nextNl = n;
+  let curEnd = nextNl;
+  if (curEnd > pos && text.charCodeAt(curEnd - 1) === 13) curEnd--;
+  let scan = pos;
+  if (keyMeta.diff !== 0) {
+    if (scan < curEnd && text.charCodeAt(scan) === keyMeta.diff) scan++;
+    else return null;
+  }
+  const indentStart = scan;
+  while (scan < curEnd && isBlank(text.charCodeAt(scan))) scan++;
+  if (scan >= curEnd) return null;
+  const indent = scan - indentStart;
+  if (indent <= keyMeta.indent) return null;
+  const ch = text.charCodeAt(scan);
+  if (ch === 35 || (ch === 45 && (scan + 1 === curEnd || isBlank(text.charCodeAt(scan + 1))))) return null;
+  if (YAML_NESTED_KEY.test(text.slice(scan, Math.min(curEnd, scan + 128)))) return null;
+  const firstSpan = parseValue(text, scan, { ...ctx, lineEnd: curEnd, leading: true });
+  if (!firstSpan) return null;
+  if (!isQuote(ch)) {
+    const cap = Math.min(n, scan + QUOTED_MAX);
+    let end = firstSpan.e;
+    let p = nextNl < n ? nextNl + 1 : n;
+    while (p < cap) {
+      let nl = text.indexOf("\n", p);
+      if (nl === -1 || nl > cap) nl = cap;
+      let ce = nl;
+      if (ce > p && text.charCodeAt(ce - 1) === 13) ce--;
+      let sc = p;
+      if (keyMeta.diff !== 0) {
+        if (sc < ce && text.charCodeAt(sc) === keyMeta.diff) sc++;
+        else break;
+      }
+      const is = sc;
+      while (sc < ce && isBlank(text.charCodeAt(sc))) sc++;
+      if (sc >= ce || sc - is < indent) break;
+      const c2 = text.charCodeAt(sc);
+      if (c2 === 35 || (c2 === 45 && (sc + 1 === ce || isBlank(text.charCodeAt(sc + 1))))) break;
+      if (YAML_NESTED_KEY.test(text.slice(sc, Math.min(ce, sc + 128)))) break;
+      let tr = ce;
+      while (tr > sc && text.charCodeAt(tr - 1) <= 32) tr--;
+      end = tr;
+      p = nl < n ? nl + 1 : n;
+    }
+    if (end > firstSpan.e) return { s: firstSpan.s, e: end, kind: firstSpan.kind };
+  }
+  return firstSpan;
+}
+
 function detectAssignments(text: string, out: Span[]): void {
   const n = text.length;
   let covered = 0;
@@ -683,7 +818,7 @@ function detectAssignments(text: string, out: Span[]): void {
       if (next === 58) continue;
       if (next === 61) { sep = "="; i += 2; } else { sep = ":"; i++; }
       // `a:b` with no blank and no quote is a URN, a time or a scheme far more often than a key and its value.
-      if (sep === ":" && !quotedKey && !isBlank(next) && !isQuote(next)) continue;
+      if (sep === ":" && !quotedKey && !isBlank(next) && !isQuote(next) && next !== 10 && next !== 13) continue;
     } else if (c === 61) {
       const next = text.charCodeAt(i + 1);
       if (next === 61 || next === 126) continue;
@@ -697,24 +832,35 @@ function detectAssignments(text: string, out: Span[]): void {
     const afterSep = i;
     const vs = sep === " " ? i : skipBlanks(text, i, 12);
     if (vs >= n) continue;
-    if (vs > lineEnd) {
+    if (hit > lineEnd || vs > lineEnd) {
       lineStart = text.lastIndexOf("\n", hit - 1) + 1;
       const newline = text.indexOf("\n", vs);
       lineEnd = newline === -1 ? n : newline;
       if (lineEnd > 0 && text.charCodeAt(lineEnd - 1) === 13) lineEnd--;
     }
-    if (vs >= lineEnd) continue;
     // The text before the key on its line, or the last 120 characters of it on a long line.
     const whole = ks - lineStart <= 120;
     const head = whole ? text.slice(lineStart, ks) : text.slice(ks - 120, ks);
     if (sep === ":" && TERNARY.test(head)) continue; // `cond ? "a_token" : "b"` is not a key and a value.
-    if (!quotedKey && vs - lineStart <= 512 && closesString(text, lineStart, vs)) continue;
-    const span = parseValue(text, vs, {
+    const leading = whole && LINE_LEADING.test(head);
+    const assignCtx: AssignContext = {
       info, sep, optional, lineEnd,
       spaced: sep === "=" && i - 1 > beforeSep && vs > afterSep,
-      leading: whole && LINE_LEADING.test(head),
+      leading,
       declared: DECLARED.test(head),
-    });
+    };
+    let span: Span | null = null;
+    if (vs >= lineEnd) {
+      if (sep === ":" && leading) span = yamlNextLineScalar(text, lineStart, lineEnd, assignCtx);
+    } else if (sep === ":" && leading && text.charCodeAt(vs) === 35) {
+      span = yamlNextLineScalar(text, lineStart, lineEnd, assignCtx);
+    } else if (sep === ":" && leading && (text.charCodeAt(vs) === 124 || text.charCodeAt(vs) === 62) &&
+        YAML_BLOCK_HEADER.test(text.slice(vs, lineEnd))) {
+      span = yamlBlockScalar(text, lineStart, lineEnd, assignCtx);
+    } else {
+      if (!quotedKey && vs - lineStart <= 512 && closesString(text, lineStart, vs)) continue;
+      span = parseValue(text, vs, assignCtx);
+    }
     if (span && span.e > span.s) {
       out.push(span);
       covered = Math.max(covered, span.e);
@@ -913,8 +1059,31 @@ const PATH_WORD = /^(?:[a-z]+(?:[_-][a-z]+)*\d{0,3}|\d+)$/;
  * on its own is taken with every neighbour that is not plainly a path word, and a run with no such segment is
  * judged whole.
  */
+function isPercentBase64Sep(text: string, i: number): boolean {
+  if (text.charCodeAt(i) !== 37 || i + 2 >= text.length) return false;
+  const a = text.charCodeAt(i + 1);
+  const b = text.charCodeAt(i + 2);
+  // %2F/%2f ('/') or %2B/%2b ('+')
+  return a === 50 && (b === 70 || b === 102 || b === 66 || b === 98);
+}
+
+function isPercentPad(text: string, i: number): boolean {
+  if (text.charCodeAt(i) !== 37 || i + 2 >= text.length) return false;
+  const a = text.charCodeAt(i + 1);
+  const b = text.charCodeAt(i + 2);
+  // %3D/%3d ('=')
+  return a === 51 && (b === 68 || b === 100);
+}
+
+function decodeBase64Percent(s: string): string {
+  return s.indexOf("%") === -1 ? s : s.replace(/%2[fFbB]/g, "+");
+}
+
 function randomPart(run: string): [number, number][] | null {
-  if (run.indexOf("/") === -1) return looksRandom(run) ? [[0, run.length]] : null;
+  if (run.indexOf("/") === -1) {
+    const decoded = decodeBase64Percent(run);
+    return decoded.length >= ENTROPY_MIN_LENGTH && looksRandom(decoded) ? [[0, run.length]] : null;
+  }
   if (INTEGRITY.test(run)) return null;
   const parts: { s: number; e: number; random: boolean; word: boolean }[] = [];
   let anyRandom = false;
@@ -924,7 +1093,8 @@ function randomPart(run: string): [number, number][] | null {
     if (e === -1) e = run.length;
     if (e > s) {
       const part = run.slice(s, e);
-      const random = part.length >= ENTROPY_MIN_LENGTH && looksRandom(part);
+      const decoded = decodeBase64Percent(part);
+      const random = decoded.length >= ENTROPY_MIN_LENGTH && looksRandom(decoded);
       const word = !random && PATH_WORD.test(part);
       if (random) anyRandom = true; else if (!word) allWords = false;
       parts.push({ s, e, random, word });
@@ -943,7 +1113,8 @@ function randomPart(run: string): [number, number][] | null {
     }
     return found;
   }
-  if (!anyRandom && !looksRandom(run)) return null;
+  const decodedRun = decodeBase64Percent(run);
+  if (!anyRandom && (decodedRun.length < ENTROPY_MIN_LENGTH || !looksRandom(decodedRun))) return null;
   // Path words at either end stay. Everything between the first and the last other segment goes as one piece.
   let first = 0;
   let last = parts.length - 1;
@@ -957,16 +1128,28 @@ function detectHighEntropy(text: string, out: Span[]): void {
   const n = text.length;
   let i = 0;
   while (i < n) {
-    if (!inTable(RUN_CHARS, text.charCodeAt(i))) { i++; continue; }
-    let j = i + 1;
-    while (j < n && inTable(RUN_CHARS, text.charCodeAt(j))) j++;
-    if (j - i >= ENTROPY_MIN_LENGTH) {
+    if (!inTable(RUN_CHARS, text.charCodeAt(i)) && !isPercentBase64Sep(text, i)) { i++; continue; }
+    let j = i;
+    let decodedLen = 0;
+    while (j < n) {
+      if (inTable(RUN_CHARS, text.charCodeAt(j))) { j++; decodedLen++; }
+      else if (isPercentBase64Sep(text, j)) { j += 3; decodedLen++; }
+      else break;
+    }
+    if (decodedLen >= ENTROPY_MIN_LENGTH) {
       const found = randomPart(text.slice(i, j));
       if (found) {
         for (const [from, to] of found) {
           let e = i + to;
-          // Base64 padding belongs to the value.
-          if (e === j) while (e < n && e < j + 2 && text.charCodeAt(e) === 61) e++;
+          // Base64 padding ('=' or URL-encoded '%3D') belongs to the value.
+          if (e === j) {
+            let pads = 0;
+            while (e < n && pads < 2) {
+              if (text.charCodeAt(e) === 61) { e++; pads++; }
+              else if (isPercentPad(text, e)) { e += 3; pads++; }
+              else break;
+            }
+          }
           out.push({ s: i + from, e, kind: "high_entropy" });
         }
       }

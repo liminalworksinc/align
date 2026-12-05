@@ -82,6 +82,105 @@ test("the container runtime is present when required", () => {
   if (required) assert.ok(available, "ALIGN_V3_RUNNER_REQUIRED=1 but no container runtime with the pinned image was found");
 });
 
+test("stopAll while take() is starting cancels take() without leaking or retrying", async () => {
+  const raceHome = fs.mkdtempSync(path.join(home, "race-"));
+  let starts = 0;
+  const runner = new Runner(
+    { docker: "unused", host: null, image: "unused", memoryMb: 0, cpus: 0, pids: 0, workMb: 0, home: raceHome },
+    () => {
+      starts++;
+      const program = `setTimeout(() => { const b = Buffer.from(JSON.stringify({ ready: true })); const h = Buffer.alloc(4); h.writeUInt32BE(b.length); process.stdout.write(Buffer.concat([h, b])); }, 250); setInterval(() => {}, 1000);`;
+      return { command: process.execPath, args: ["-e", program], env: { PATH: process.env.PATH ?? "" } };
+    },
+  );
+  const pending = runner.take();
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.deepEqual(runner.stopAll(), { confirmed: true, remaining: [] });
+  await assert.rejects(pending, RunnerError);
+  assert.equal(starts, 1, "take() must not spawn a replacement container after stopAll()");
+});
+
+test("stopAll does not brick blocked() when zero containers were ever started and Docker is stopped, and catches close() rejections", async () => {
+  const cleanHome = fs.mkdtempSync(path.join(home, "clean-stop-"));
+  const stoppedDocker = path.join(cleanHome, "fake-docker-down.sh");
+  fs.writeFileSync(stoppedDocker, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const neverStarted = new Runner({
+    docker: stoppedDocker, host: "unix:///nonexistent/docker.sock", image: DEFAULT_RUNNER_IMAGE,
+    memoryMb: 1024, cpus: 2, pids: 256, workMb: 512, home: cleanHome,
+  });
+  assert.deepEqual(neverStarted.stopAll(), { confirmed: true, remaining: [] });
+  assert.equal(neverStarted.blocked(), null, "never-started runner with stopped Docker must not brick align_change");
+
+  // Once a container start has been attempted, unreachable Docker DOES set stop-unconfirmed.
+  const startedHome = fs.mkdtempSync(path.join(home, "started-stop-"));
+  const runner2 = new Runner({
+    docker: stoppedDocker, host: "unix:///nonexistent/docker.sock", image: DEFAULT_RUNNER_IMAGE,
+    memoryMb: 1024, cpus: 2, pids: 256, workMb: 512, home: startedHome,
+  });
+  await assert.rejects(runner2.take(), (err: unknown) => err instanceof V3Refusal && err.code === "runner_unavailable");
+  const report = runner2.stopAll();
+  assert.equal(report.confirmed, false);
+  assert.match(runner2.blocked() ?? "", /did not answer/);
+});
+
+test("failed warm/take cleans up orphaned containers, goneWithin is async, and reapOrphans reaps leftover containers", async () => {
+  const mockHome = fs.mkdtempSync(path.join(home, "mock-docker-"));
+  const logFile = path.join(mockHome, "docker.log");
+  const stateFile = path.join(mockHome, "ps-count");
+  fs.writeFileSync(stateFile, "0");
+  const mockDocker = path.join(mockHome, "docker.sh");
+  // Mock docker CLI:
+  // - `run`: prints bad frame and exits 1 (triggers failed start)
+  // - `rm --force`: logs removed names/ids
+  // - `ps --all --format ...`: returns two containers (one orphan + one unknown)
+  // - `ps --all --quiet ...`: returns a container id on first poll, then empty on second poll (tests async goneWithin)
+  fs.writeFileSync(mockDocker, [
+    "#!/bin/sh",
+    `echo "$*" >> "${logFile}"`,
+    'case "$1" in',
+    '  run) echo "boot error" >&2; exit 1 ;;',
+    '  rm) exit 0 ;;',
+    '  ps)',
+    '    if echo "$*" | grep -q -- "--format"; then',
+    '      echo "orphan111111 align-v3-orphan1"',
+    '      echo "orphan222222 align-v3-orphan2"',
+    '      exit 0',
+    '    fi',
+    `    n=$(cat "${stateFile}")`,
+    `    if [ "$n" -eq 0 ]; then echo 1 > "${stateFile}"; echo "still-tearing-down"; else echo ""; fi`,
+    '    exit 0 ;;',
+    'esac',
+    'exit 0',
+  ].join("\n"), { mode: 0o755 });
+
+  const mockCfg: RunnerConfig = {
+    docker: mockDocker, host: null, image: DEFAULT_RUNNER_IMAGE,
+    memoryMb: 1024, cpus: 2, pids: 256, workMb: 512, home: mockHome,
+  };
+  const runner = new Runner(mockCfg);
+
+  // Failed take() must call `docker rm --force` to clean up any orphaned container.
+  await assert.rejects(runner.take(), (err: unknown) => err instanceof V3Refusal && err.code === "runner_unavailable");
+  const logAfterTake = fs.readFileSync(logFile, "utf8");
+  assert.match(logAfterTake, /rm --force align-v3-/);
+
+  // Reset ps counter so goneWithin polls twice; verify event loop stays unblocked (setTimeout fires during close()).
+  fs.writeFileSync(stateFile, "0");
+  let timerFired = false;
+  const session = new Session(mockCfg, () => {});
+  const timer = setTimeout(() => { timerFired = true; }, 20);
+  const closed = await session.close();
+  clearTimeout(timer);
+  assert.equal(closed, true);
+  assert.equal(timerFired, true, "goneWithin must use async setTimeout so the event loop is not frozen");
+
+  // reapOrphans reaps leftover containers labelled for this home.
+  fs.writeFileSync(stateFile, "1");
+  const reaped = await runner.reapOrphans();
+  assert.equal(reaped, 2);
+  assert.match(fs.readFileSync(logFile, "utf8"), /rm --force orphan111111 orphan222222/);
+});
+
 describe("sealed container", { skip }, () => {
   let session: RunnerSession;
   const run = async (command: string) => session.request("run", { command, timeout_ms: 20_000 }, 30_000) as Promise<{ ok: boolean; exit_code: number | null; output: string; timed_out: boolean }>;

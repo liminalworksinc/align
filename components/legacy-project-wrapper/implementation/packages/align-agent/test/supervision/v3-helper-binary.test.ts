@@ -124,3 +124,38 @@ test("the daemon's helper client reports those refusals as no key and no decisio
   assert.equal(fs.existsSync(path.join(root, "confirm-c")), false);
   assert.deepEqual(fs.readdirSync(path.join(root, "tmp")), [], "each challenge file is removed");
 });
+
+test("the built helper refuses unsafe bidi/control scalars in detail and insecure key parent directories", { skip }, () => {
+  const keyPath = path.join(root, "confirm-d", "key.blob");
+  for (const [name, detail] of [
+    ["bidi override", "diff \u202etxt.file"],
+    ["carriage return", "a\r\nb"],
+    ["NUL", "a\u0000b"],
+    ["isolate", "a\u2066b"],
+  ] as const) {
+    const done = run(["--decide", "--challenge", challengeFile(challenge({ kind: "repo_rule", statement: "Repository: example (/x)\nCodex may review.", choices: ["always", "once"], detail })), "--key", keyPath]);
+    assert.equal(done.status, 2, name);
+    assert.deepEqual([done.line?.status, done.line?.reason], ["invalid", "detail_unsafe_text"], name);
+  }
+
+  // Group/world-readable parent directory is refused before reading the key file.
+  const openDir = path.join(root, "confirm-open");
+  fs.mkdirSync(openDir, { mode: 0o755 });
+  fs.chmodSync(openDir, 0o755);
+  const openKey = path.join(openDir, "key.blob");
+  fs.writeFileSync(openKey, "not-a-real-key", { mode: 0o600 });
+  const openRes = run(["--public-key", "--key", openKey]);
+  assert.notEqual(openRes.status, 0);
+  assert.equal(openRes.line?.status, "unavailable");
+
+  // Symlinked parent directory is refused before reading the key file.
+  const privateDir = path.join(root, "confirm-real");
+  fs.mkdirSync(privateDir, { mode: 0o700 });
+  fs.chmodSync(privateDir, 0o700);
+  fs.writeFileSync(path.join(privateDir, "key.blob"), "not-a-real-key", { mode: 0o600 });
+  const linkDir = path.join(root, "confirm-link");
+  fs.symlinkSync(privateDir, linkDir);
+  const linkRes = run(["--public-key", "--key", path.join(linkDir, "key.blob")]);
+  assert.notEqual(linkRes.status, 0);
+  assert.equal(linkRes.line?.status, "unavailable");
+});

@@ -97,10 +97,20 @@ export function keyFingerprint(key: string): string {
 export function readOpenAIKey(home: string, env: NodeJS.ProcessEnv = process.env): string | null {
   const fromEnv = env.ALIGN_OPENAI_API_KEY?.trim();
   if (fromEnv) return fromEnv;
+  let fd: number | null = null;
   try {
     const file = path.join(home, "openai.key");
-    if ((fs.statSync(file).mode & 0o077) !== 0) return null; // Refuse a key file other users could read.
-    const value = fs.readFileSync(file, "utf8").trim();
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || (process.getuid !== undefined && st.uid !== process.getuid()) || (st.mode & 0o077) !== 0) {
+      return null; // Refuse non-regular files, other owners, or a key file other users could read.
+    }
+    const value = fs.readFileSync(fd, "utf8").trim();
     return value || null;
   } catch { return null; }
+  finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
 }

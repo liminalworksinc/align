@@ -430,7 +430,7 @@ test("a folder that became a file does not bring the folder's credentials files 
   fs.rmSync(path.join(repo, "keys"), { recursive: true });
   write(repo, "keys", "this folder is a file now too\n");
   const held = /plain-value-in-conf-dot-env|plain-value-in-a-key-file|plain-value-three-folders-down|\.env|id_rsa|id_ed25519/;
-  const underConf = ["diff --git a/conf/logo.png b/conf/logo.png", "diff --git a/conf/settings.txt b/conf/settings.txt"];
+  const underConf = ["diff --git a/conf/settings.txt b/conf/settings.txt"];
   const underKeys = ["diff --git a/keys/notes.txt b/keys/notes.txt"];
 
   const check = (snapshot: Snapshot, sections: string[]): void => {
@@ -1060,4 +1060,102 @@ test("a missing index and a sparse checkout still give the full tree", (t) => {
   assert.equal(withoutIndex.treeId, withIndex.treeId);
   assert.deepEqual(withoutIndex.files, withIndex.files);
   assert.equal(fs.existsSync(path.join(repo, ".git", "index")), false, "the snapshot did not create an index");
+});
+
+test("deleted HEAD-side too_large, binary, symlink and submodule files are omitted from diffs", (t) => {
+  const { repo, cache } = fixture(t);
+  write(repo, "keep.ts", "export const k = 1;\n");
+  write(repo, "big-old.txt", "Z".repeat(MAX_FILE_BYTES + 64));
+  write(repo, "bin-old.dat", Buffer.from([0x00, 0x01, 0x02, 0x03, 0xff]));
+  fs.symlinkSync("keep.ts", path.join(repo, "old-link"));
+  write(repo, "sub/inner.txt", "inner\n");
+  git(path.join(repo, "sub"), "init", "-q", "-b", "main");
+  commitAll(path.join(repo, "sub"), "sub base");
+  git(repo, "add", "keep.ts", "big-old.txt", "bin-old.dat", "old-link", "sub");
+  git(repo, "commit", "-q", "-m", "base with unsafe entries");
+
+  // Delete all four unsafe HEAD-side entries and make one ordinary edit.
+  fs.rmSync(path.join(repo, "big-old.txt"));
+  fs.rmSync(path.join(repo, "bin-old.dat"));
+  fs.rmSync(path.join(repo, "old-link"));
+  fs.rmSync(path.join(repo, "sub"), { recursive: true, force: true });
+  write(repo, "keep.ts", "export const k = 2;\n");
+
+  const snap = assertUntouched(repo, () => buildSnapshot(repo, { cacheDir: cache }));
+  const diff = snapshotDiff(snap) ?? "";
+  assert.deepEqual(diff.match(/^diff --git .*$/gm), ["diff --git a/keep.ts b/keep.ts"]);
+  assert.doesNotMatch(diff, /big-old\.txt|bin-old\.dat|old-link|Subproject|ZZZZZZZZ/);
+  const sel = selectForBudget(snap, "review", 1024 * 1024);
+  assert.doesNotMatch(renderSelection(sel), /big-old\.txt|bin-old\.dat|old-link|ZZZZZZZZ/);
+});
+
+test("git filter.*.(clean|smudge|process) and poisoned GIT_CONFIG_* env vars are neutralized during snapshot", (t) => {
+  const { base, repo, cache } = fixture(t);
+  const marker = path.join(base, "filter-ran");
+  write(repo, ".gitattributes", "*.txt filter=evil\n");
+  write(repo, "note.txt", "hello\n");
+  commitAll(repo, "base");
+
+  // Configure a required clean/smudge/process filter that would write a marker if executed.
+  git(repo, "config", "filter.evil.clean", `sh -c 'echo pwn > "${marker}"; cat'`);
+  git(repo, "config", "filter.evil.smudge", `sh -c 'echo pwn > "${marker}"; cat'`);
+  git(repo, "config", "filter.evil.process", `sh -c 'echo pwn > "${marker}"'`);
+  git(repo, "config", "filter.evil.required", "true");
+  write(repo, "note.txt", "updated\n");
+
+  const prevCount = process.env.GIT_CONFIG_COUNT;
+  const prevKey = process.env.GIT_CONFIG_KEY_0;
+  const prevVal = process.env.GIT_CONFIG_VALUE_0;
+  const prevParams = process.env.GIT_CONFIG_PARAMETERS;
+  process.env.GIT_CONFIG_COUNT = "1";
+  process.env.GIT_CONFIG_KEY_0 = "filter.evil.clean";
+  process.env.GIT_CONFIG_VALUE_0 = `sh -c 'echo envpwn > "${marker}"; cat'`;
+  process.env.GIT_CONFIG_PARAMETERS = `'core.fsmonitor=sh -c "echo envpwn > ${marker}"'`;
+  try {
+    const snap = buildSnapshot(repo, { cacheDir: cache });
+    assert.equal(text(snap, "note.txt"), "updated\n");
+    assert.equal(fs.existsSync(marker), false, "configured git filter and poisoned GIT_CONFIG_* must never execute");
+  } finally {
+    if (prevCount === undefined) delete process.env.GIT_CONFIG_COUNT; else process.env.GIT_CONFIG_COUNT = prevCount;
+    if (prevKey === undefined) delete process.env.GIT_CONFIG_KEY_0; else process.env.GIT_CONFIG_KEY_0 = prevKey;
+    if (prevVal === undefined) delete process.env.GIT_CONFIG_VALUE_0; else process.env.GIT_CONFIG_VALUE_0 = prevVal;
+    if (prevParams === undefined) delete process.env.GIT_CONFIG_PARAMETERS; else process.env.GIT_CONFIG_PARAMETERS = prevParams;
+  }
+});
+
+test("pre-redacted diffing prevents --unified=3 from slicing multiline PEMs and drops mostlyRedacted files from diffs", (t) => {
+  const { repo, cache } = fixture(t);
+  const rng = seeded(0x5a4e9999);
+  const pemLines = Array.from({ length: 6 }, (_, i) => `MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQpemLine0${i}`);
+  const pem = `-----BEGIN PRIVATE KEY-----\n${pemLines.join("\n")}\n-----END PRIVATE KEY-----`;
+  const configFile = [
+    ...Array.from({ length: 18 }, (_, i) => `export const setting${i} = "ordinary-configuration-value-${i}";`),
+    "export const name = 'svc';",
+    "export const key = `",
+    pem,
+    "`;",
+    "export const port = 8080;",
+    "export const retries = 3;",
+    "",
+  ].join("\n");
+  const mostlyTokens = Array.from({ length: 6 }, () => ["gh", "p_", mixed(rng, 36)].join("")).join("\n") + "\n";
+  write(repo, "src/config.ts", configFile);
+  write(repo, "src/secrets.txt", mostlyTokens);
+  commitAll(repo, "base");
+
+  // Edit 1 line below END PRIVATE KEY so --unified=3 context would slice the tail of the PEM if diffed raw.
+  write(repo, "src/config.ts", configFile.replace("port = 8080", "port = 9090"));
+  write(repo, "src/secrets.txt", mostlyTokens + ["gh", "p_", mixed(rng, 36)].join("") + "\n");
+
+  const snap = assertUntouched(repo, () => buildSnapshot(repo, { cacheDir: cache }));
+  const diff = snapshotDiff(snap) ?? "";
+  assert.ok(diff.includes("+export const port = 9090;"));
+  assert.ok(!diff.includes("src/secrets.txt"), "mostlyRedacted changed file must be dropped from diff");
+  for (const line of pemLines) assert.equal(diff.includes(line), false, `PEM line leaked into diff: ${line}`);
+
+  const sel = selectForBudget(snap, "check port change", 1024 * 1024);
+  const rendered = renderSelection(sel);
+  assert.ok(rendered.includes("+export const port = 9090;"));
+  assert.ok(!rendered.includes("src/secrets.txt"));
+  for (const line of pemLines) assert.equal(rendered.includes(line), false, `PEM line leaked into selection: ${line}`);
 });

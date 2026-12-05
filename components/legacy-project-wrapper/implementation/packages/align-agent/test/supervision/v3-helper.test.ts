@@ -415,6 +415,11 @@ test("swiftHelper.decide cuts an oversized detail short with a note, and never t
   assert.deepEqual(await helper.decide(challengeAt(Date.now(), { detail: "a\ud800b" })), { status: "cancelled" });
   assert.equal((JSON.parse(fake.observed()?.challenge ?? "{}") as Challenge).detail, "a�b");
 
+  // Unsafe bidi/control scalars are stripped from detail and CRLF is normalized, while tabs and newlines stay.
+  fake.behave({ stdout: line({ status: "cancelled" }) });
+  assert.deepEqual(await helper.decide(challengeAt(Date.now(), { detail: "line1\r\n\tline2 \u202e\u2066\u0000\u0085\u2028end" })), { status: "cancelled" });
+  assert.equal((JSON.parse(fake.observed()?.challenge ?? "{}") as Challenge).detail, "line1\n\tline2 end");
+
   // A statement that is itself too large cannot be shortened, so nothing is shown.
   fake.behave({ stdout: line({ status: "cancelled" }) });
   const huge = "x".repeat(2 * 1024 * 1024 + 10);

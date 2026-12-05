@@ -186,8 +186,10 @@ function refusal(code: RefusalCode, what?: string, next?: string): V3Refusal {
 const sentence = (text: string): string => /[.!?]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`;
 
 /** A server refusal as the person should read it. The server's own messages are full sentences. */
-function fromServer(relay: Relay, r: RelayRefused): V3Refusal {
-  const page = `${relay.options.server.replace(/\/+$/, "")}/app/relay`;
+function fromServer(relay: Relay, r: RelayRefused, workspaceId?: string): V3Refusal {
+  if (r.code === "paused") return refusal("paused");
+  const base = `${relay.options.server.replace(/\/+$/, "")}/app/relay`;
+  const page = workspaceId ? `${base}?workspace_id=${encodeURIComponent(workspaceId)}` : base;
   if (r.status === 0 || r.status >= 500 || r.code === "bad_answer") {
     if (r.code === "relay_schema_unavailable") {
       return refusal("relay_unavailable", "Requests between people are not available on this Align server yet.", "Ask whoever runs the server to turn them on.");
@@ -195,6 +197,10 @@ function fromServer(relay: Relay, r: RelayRefused): V3Refusal {
     return refusal("relay_unavailable");
   }
   switch (r.code) {
+    case "signed_out":
+      return refusal("relay_refused", "This Mac is signed out of Align.", "Run `align login`, then ask again.");
+    case "device_changed":
+      return refusal("relay_refused", "This Mac's Align pairing changed.", "Run `align status`, then ask again.");
     case "not_found":
       return r.status === 404
         ? refusal("person_unknown", "That person, workspace or request was not found, or requests between people are off on this server.", "Check the name and the workspace, then ask again.")
@@ -417,13 +423,17 @@ async function registerRule(relay: Relay, ruleId: string): Promise<{ ok: true; a
   return made;
 }
 
+const isAuthStopped = (code: string): boolean => code === "signed_out" || code === "device_changed";
+
 /** Tell the server about every local revocation it has not heard, and register rules that are waiting. */
 async function settleRules(relay: Relay): Promise<void> {
   const { rt, client } = relay;
   const gone = rt.db.prepare("SELECT * FROM v3_relay_rules WHERE revoke_pending = 1").all() as unknown as RuleLink[];
   for (const link of gone) {
     const done = link.remote_id ? await client.revokeRule(link.workspace, link.remote_id) : { ok: true as const };
-    if (done.ok || (done.status >= 400 && done.status < 500)) rt.db.prepare("DELETE FROM v3_relay_rules WHERE rule_id = ?").run(link.rule_id);
+    if (done.ok || (done.status >= 400 && done.status < 500 && !isAuthStopped(done.code))) {
+      rt.db.prepare("DELETE FROM v3_relay_rules WHERE rule_id = ?").run(link.rule_id);
+    }
   }
   const waiting = rt.db.prepare("SELECT rule_id FROM v3_relay_rules WHERE remote_id IS NULL AND revoke_pending = 0").all() as { rule_id: string }[];
   for (const { rule_id } of waiting) {
@@ -432,12 +442,22 @@ async function settleRules(relay: Relay): Promise<void> {
   }
 }
 
-/** Local rules the server no longer has were revoked there, in the browser. They end here too. */
-function reconcileRules(relay: Relay, workspace: string, remote: readonly { readonly id: string }[]): void {
-  const have = new Set(remote.map(r => r.id));
+/** Local rules the server no longer has (or narrowed away from draft_branch) were changed there, in the browser. They end here too. */
+function reconcileRules(relay: Relay, workspace: string, remote: readonly { readonly id: string; readonly draft_branch?: boolean }[]): void {
+  const byId = new Map(remote.map(r => [r.id, r]));
   const links = relay.rt.db.prepare("SELECT * FROM v3_relay_rules WHERE workspace = ? AND remote_id IS NOT NULL AND revoke_pending = 0")
     .all(workspace) as unknown as RuleLink[];
-  for (const link of links) if (!have.has(link.remote_id!)) dropRule(relay, link.rule_id, "revoked_on_server");
+  for (const link of links) {
+    const matched = byId.get(link.remote_id!);
+    if (!matched) {
+      dropRule(relay, link.rule_id, "revoked_on_server");
+      continue;
+    }
+    if (matched.draft_branch === false) {
+      const row = relay.rt.db.prepare("SELECT binding FROM v3_rules WHERE id = ? AND revoked_at IS NULL").get(link.rule_id) as { binding: string } | undefined;
+      if (row && readBinding(row.binding)?.draftBranch === true) dropRule(relay, link.rule_id, "narrowed_on_server");
+    }
+  }
 }
 
 export interface PersonRuleView {
@@ -498,7 +518,7 @@ export async function setDraftBranch(relay: Relay, input: { workspace: string; p
   });
   if (typeof made === "string") throw refusal(made);
   const registered = await registerRule(relay, made.id);
-  if (!registered.ok) throw fromServer(relay, registered);
+  if (!registered.ok) throw fromServer(relay, registered, input.workspace);
   return true;
 }
 
@@ -561,7 +581,7 @@ export async function turnOff(relay: Relay): Promise<void> {
 
 async function directory(relay: Relay, workspace: string): Promise<RelayDirectory> {
   const answer = await relay.client.directory(workspace);
-  if (!answer.ok) throw fromServer(relay, answer);
+  if (!answer.ok) throw fromServer(relay, answer, workspace);
   reconcileRules(relay, workspace, answer.value.rules);
   return answer.value;
 }
@@ -690,7 +710,7 @@ export async function send(relay: Relay, request: SendRequest): Promise<SendResu
     throw error;
   };
 
-  // The author's authority: the standing rule for this person, or the window.
+  // The author's authority: this Mac's standing rule, a browser-created send rule from the server, or the window.
   const standing = standingRule(relay, workspaceId, person.id, "send");
   let rule: RuleRecord | null = standing && standing.binding.actions.includes(request.action) ? standing.rule : null;
   let firstUse = false;
@@ -698,11 +718,14 @@ export async function send(relay: Relay, request: SendRequest): Promise<SendResu
   if (rule && !linkOf(relay, rule.id)?.remote_id) {
     const registered = await registerRule(relay, rule.id);
     if (!registered.ok) {
-      if (registered.code !== "decision_invalid" && registered.code !== "decision_used") stop("failed", fromServer(relay, registered));
+      if (registered.code !== "decision_invalid" && registered.code !== "decision_used") stop("failed", fromServer(relay, registered, workspaceId));
       rule = null;
     }
   }
-  if (!rule) {
+  const browserSend = !rule && dir.rules.some(r =>
+    r.source === "browser" && r.person_id === person.id && r.direction === "send" && r.actions.includes(request.action));
+  let ruleId: string | null = rule ? rule.id : browserSend ? BROWSER_RULE : null;
+  if (!ruleId) {
     if (!dir.approval_key.registered) {
       const key = await ensureApprovalKey(relay).catch((error: unknown) => stop("failed", error instanceof V3Refusal ? error : refusal("relay_unavailable")));
       if (!key.registered) {
@@ -718,9 +741,10 @@ export async function send(relay: Relay, request: SendRequest): Promise<SendResu
     });
     if (typeof made === "string") return stop(made === "decision_cancelled" ? "cancelled" : "failed", refusal(made));
     rule = made;
+    ruleId = made.id;
     if (made.scope === "always") {
       const registered = await registerRule(relay, made.id);
-      if (!registered.ok) stop("failed", fromServer(relay, registered));
+      if (!registered.ok) stop("failed", fromServer(relay, registered, workspaceId));
     } else {
       // "Allow once" is spent here, before anything is sent, and travels with this one proposal.
       const signed = signedOf(relay, made.id);
@@ -728,13 +752,13 @@ export async function send(relay: Relay, request: SendRequest): Promise<SendResu
       once = signed;
       if (!dir.account.opted_in) {
         const on = await client.setAccount(workspaceId, { opted_in: true });
-        if (!on.ok) stop("failed", fromServer(relay, on));
+        if (!on.ok) stop("failed", fromServer(relay, on, workspaceId));
       }
     }
   }
   if (rt.paused()) stop("failed", refusal("paused"));
   if (!storeExactBlob(cfg.home, digest, bytes)) stop("failed", refusal("record_failed"));
-  db.prepare("UPDATE v3_relay_out SET rule_id = ? WHERE id = ?").run(rule.id, id);
+  db.prepare("UPDATE v3_relay_out SET rule_id = ? WHERE id = ?").run(ruleId, id);
 
   // The proposal: who, to whom, what kind, a digest, a size, a summary and a deadline. No bytes.
   const proposal = {
@@ -743,8 +767,12 @@ export async function send(relay: Relay, request: SendRequest): Promise<SendResu
   };
   let proposed = await client.propose(proposal);
   // The same id is safe to present again: the server answers with the request it already has.
-  if (!proposed.ok && (proposed.status === 0 || proposed.status >= 500)) proposed = await client.propose(proposal);
-  if (!proposed.ok) return stop("failed", fromServer(relay, proposed));
+  if (!proposed.ok && (proposed.status === 0 || proposed.status >= 500) && proposed.code !== "paused") {
+    if (rt.paused()) return stop("failed", refusal("paused"));
+    if (!once && ruleId !== BROWSER_RULE && !ruleStillValid(db, ruleId)) return stop("failed", refusal("authority_ended"));
+    proposed = await client.propose(proposal);
+  }
+  if (!proposed.ok) return stop("failed", fromServer(relay, proposed, workspaceId));
   noteSent(relay, proposed.value);
   if (proposed.value.state === "accepted" && proposed.value.grant_id) await upload(relay, id);
 
@@ -790,7 +818,9 @@ async function upload(relay: Relay, id: string): Promise<"sent" | "refused" | "u
       setOut(relay, id, "withdrawn", { note, grant: null });
       return "refused";
     };
-    if (!row.rule_id || !ruleStillValid(db, row.rule_id)) return await end("Your approval for this person ended before the request was delivered, so it was withdrawn.");
+    if (!row.rule_id || (row.rule_id !== BROWSER_RULE && !ruleStillValid(db, row.rule_id))) {
+      return await end("Your approval for this person ended before the request was delivered, so it was withdrawn.");
+    }
     const bytes = readExactBlob(cfg.home, row.sha256);
     if (!bytes || bytes.byteLength !== row.byte_length) return await end("The draft is no longer on this Mac, so the request was withdrawn.");
     let transfer: number;
@@ -813,6 +843,8 @@ async function upload(relay: Relay, id: string): Promise<"sent" | "refused" | "u
       setOut(relay, id, answer.value.state, { grant: null, note: null });
       return "sent";
     }
+    if (answer.code === "paused") return "skipped";
+    if (isAuthStopped(answer.code)) return "skipped";
     if (answer.status === 0 || answer.status >= 500) {
       // The server may or may not have the bytes. The record says so until a later answer settles it.
       if (row.attempts + 1 >= MAX_UPLOAD_ATTEMPTS) setOut(relay, id, "failed", { grant: null, note: "The Align server could not be reached to deliver it." });
@@ -834,7 +866,7 @@ export async function withdraw(relay: Relay, requestId: string): Promise<OutboxE
   if (!row) throw refusal("relay_refused", "There is no sent request with that id.", "Check the id, then ask again.");
   if (row.remote_id && (row.state === "pending_consent" || row.state === "accepted" || row.state === "deliverable")) {
     const answer = await relay.client.decide(row.workspace, row.remote_id, "withdraw");
-    if (!answer.ok && answer.code !== "relay_conflict") throw fromServer(relay, answer);
+    if (!answer.ok && answer.code !== "relay_conflict") throw fromServer(relay, answer, row.workspace);
     if (answer.ok) setOut(relay, row.id, answer.value.state, { grant: null, note: null });
   } else if (row.state === "draft") setOut(relay, row.id, "cancelled");
   return outEntry(outRow(relay, requestId)!);
@@ -935,7 +967,9 @@ async function claim(relay: Relay, row: InRow): Promise<boolean> {
     const ruleId = covering?.rule.id ?? (row.rule_id && ruleStillValid(db, row.rule_id) ? row.rule_id : BROWSER_RULE);
     const answer = await client.claim(row.workspace, row.id);
     if (!answer.ok) {
-      if (answer.status >= 400 && answer.status < 500 && answer.code !== "relay_held") setIn(relay, row.id, "failed", { note: sentence(answer.message) });
+      if (answer.status >= 400 && answer.status < 500 && answer.code !== "relay_held" && !isAuthStopped(answer.code)) {
+        setIn(relay, row.id, "failed", { note: sentence(answer.message) });
+      }
       return false;
     }
     const bytes = Buffer.from(answer.value.payload, "utf8");
@@ -954,7 +988,14 @@ async function claim(relay: Relay, row: InRow): Promise<boolean> {
       setIn(relay, row.id, "failed", { note: "It arrived but Align could not write its record, so it was not kept." });
       return false;
     }
+    // Auto-drafting runs code on this Mac, so both the server's current rule (which may have been narrowed to
+    // draft_branch: false in the browser) AND this Mac's signed receive rule must allow it. A browser-only receive
+    // rule delivers to the inbox without auto-drafting until approved locally via setDraftBranch.
     const draft = row.action === "change" && answer.value.draft_branch === true && covering?.binding.draftBranch === true;
+    if (row.action === "change" && answer.value.draft_branch === false && covering?.binding.draftBranch === true) {
+      const listed = await client.rules(row.workspace);
+      if (listed.ok) reconcileRules(relay, row.workspace, listed.value);
+    }
     db.prepare("UPDATE v3_relay_in SET rule_id = ?, draft_branch = ? WHERE id = ?").run(ruleId, +draft, row.id);
     db.prepare("UPDATE v3_inbox SET state = 'received', received_at = ? WHERE id = ?").run(cfg.now(), row.id);
     const entry = inEntry(inRow(relay, row.id)!);
@@ -1113,7 +1154,7 @@ export async function approve(relay: Relay, requestId: string): Promise<InboxEnt
   const signed = signedOf(relay, made.id);
   if (!signed || !consumeOnceRule(rt.db, made.id, rt.cfg.now())) throw refusal("decision_consumed");
   const answer = await client.decide(workspace, remote, "release", signed);
-  if (!answer.ok) throw fromServer(relay, answer);
+  if (!answer.ok) throw fromServer(relay, answer, workspace);
   if (mine) {
     noteSent(relay, answer.value);
     if (answer.value.state === "accepted" && answer.value.grant_id) await upload(relay, mine.id);
@@ -1130,7 +1171,7 @@ export async function decline(relay: Relay, requestId: string): Promise<InboxEnt
   if (!row) throw refusal("relay_refused", "There is no request with that id.", "List the inbox, then ask again.");
   if (row.state === "waiting" || row.state === "accepted" || row.state === "ready") {
     const answer = await relay.client.decide(row.workspace, row.id, "deny");
-    if (!answer.ok && answer.code !== "relay_conflict") throw fromServer(relay, answer);
+    if (!answer.ok && answer.code !== "relay_conflict") throw fromServer(relay, answer, row.workspace);
     setIn(relay, row.id, "denied");
   }
   return inEntry(inRow(relay, requestId)!);
@@ -1197,7 +1238,9 @@ export async function syncPause(relay: Relay): Promise<void> {
     if (paused === marked) continue;
     const answer = await client.setAccount(id, { held: paused });
     // A workspace the server refuses for this computer has nothing to hold, so it is not asked about again.
-    if (answer.ok || (answer.status >= 400 && answer.status < 500)) setRelayMeta(rt.db, holdKey(relay, id), paused ? "1" : null);
+    if (answer.ok || (answer.status >= 400 && answer.status < 500 && !isAuthStopped(answer.code))) {
+      setRelayMeta(rt.db, holdKey(relay, id), paused ? "1" : null);
+    }
   }
 }
 
@@ -1234,7 +1277,10 @@ async function onePass(relay: Relay, waitSeconds: number, background: boolean): 
   for (let batch = 0; batch < 20; batch++) {
     const cursor = Number(relayMeta(db, cursorKey(relay)) ?? "0");
     const answer = await client.poll(Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : 0, batch === 0 ? waitSeconds : 0);
-    if (!answer.ok) return { ...report, reachable: answer.status !== 0 && answer.status < 500, code: answer.code };
+    if (!answer.ok) {
+      if (answer.code === "paused") return { ...report, paused: true };
+      return { ...report, reachable: answer.status !== 0 && answer.status < 500, code: answer.code };
+    }
     for (const item of answer.value.requests) {
       report.changed++;
       if (rt.paused()) return { ...report, paused: true };

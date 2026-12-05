@@ -7,7 +7,7 @@ import { after, test } from "node:test";
 import { review } from "../../src/supervision/v3/ask.ts";
 import { change } from "../../src/supervision/v3/change.ts";
 import { v3Command } from "../../src/supervision/v3/cli.ts";
-import { MODEL_PREFERENCE, v3EnabledAt } from "../../src/supervision/v3/config.ts";
+import { MODEL_PREFERENCE, readOpenAIKey, v3EnabledAt } from "../../src/supervision/v3/config.ts";
 import { currentEnrollment, listRules } from "../../src/supervision/v3/rules.ts";
 import { createRuntime, helperBinaryPath, pause as pauseNow } from "../../src/supervision/v3/runtime.ts";
 import { resumeStatement, turnOnStatement } from "../../src/supervision/v3/statement.ts";
@@ -626,4 +626,103 @@ test("`align v3 on` without a sign-in, with --no-requests, or with a server that
   assert.match(s.out.at(-1)!, /Requests between people: not on yet\. /);
   assert.equal(v3EnabledAt(s.home, s.env), true);
   assert.equal(readRelayLink(path.join(s.home, "v3")), null, "the daemon is not left polling a server that does not offer requests");
+});
+
+test("authority-widening and destructive v3 commands require a person at an interactive terminal", async () => {
+  const s = setup({ ALIGN_OPENAI_API_KEY: SYNTHETIC_KEY });
+  const { server, workspaceHome } = signedIn();
+  const runAs = (personPresent: boolean, ...argv: string[]) => v3Command(argv, s.env, {
+    helper: s.helper, transport: s.transport, out: text => { s.out.push(text); }, err: text => { s.err.push(text); },
+    health: async () => null, workspaceHome, relayWire: server.wire("d_ann"), personPresent,
+  });
+
+  // Without a person present, `align v3 on` is refused before touching disk or opening any window.
+  assert.equal(await runAs(false, "on"), 1);
+  assert.match(s.err.at(-1)!, /can only be run by a person/);
+  assert.equal(v3EnabledAt(s.home, s.env), false);
+  assert.equal(s.helper.enrollments.length, 0);
+
+  // Set up as a person first, then test all protected commands with personPresent: false.
+  assert.equal(await runAs(true, "on"), 0);
+  assert.equal(await runAs(false, "pause"), 0, "pausing is narrowing and allowed");
+  const blocked: string[][] = [
+    ["resume"],
+    ["limit", "10"],
+    ["approve", "rq_synthetic"],
+    ["drafts", "bo@example.invalid", "on"],
+    ["off", "--forget-keys"],
+  ];
+  for (const argv of blocked) {
+    assert.equal(await runAs(false, ...argv), 1, argv.join(" "));
+    assert.match(s.err.at(-1)!, /can only be run by a person/, argv.join(" "));
+  }
+  assert.equal(fs.existsSync(path.join(s.home, "v3", "openai.key")), true, "keys were not wiped");
+  assert.equal(v3EnabledAt(s.home, s.env), true, "off --forget-keys did not touch enabled marker when refused");
+  // Plain `off` (without --forget-keys) is narrowing and allowed.
+  assert.equal(await runAs(false, "off"), 0);
+  assert.equal(v3EnabledAt(s.home, s.env), false);
+});
+
+test("`align v3 off` tears down local switch, rules, containers and relay link BEFORE any remote server call", async () => {
+  const s = setup({ ALIGN_OPENAI_API_KEY: SYNTHETIC_KEY });
+  const { server, workspaceHome } = signedIn();
+  const baseWire = server.wire("d_ann");
+  let sawStateDuringRemoteCall: { enabled: boolean; relayLink: unknown; liveRules: number } | null = null;
+  const spyingWire: typeof baseWire = {
+    call: async (method, reqPath, body) => {
+      const raw = typeof body === "string" ? body : JSON.stringify(body ?? "");
+      if (raw.includes('"opted_in":false')) {
+        const rt = createRuntime({ env: s.env, helper: s.helper, transport: s.transport, notify: () => {} });
+        sawStateDuringRemoteCall = {
+          enabled: v3EnabledAt(s.home, s.env),
+          relayLink: readRelayLink(path.join(s.home, "v3")),
+          liveRules: listRules(rt.db).length,
+        };
+        throw new Error("simulated server timeout");
+      }
+      return baseWire.call(method, reqPath, body);
+    },
+  };
+  const run = (...argv: string[]) => v3Command(argv, s.env, {
+    helper: s.helper, transport: s.transport, out: text => { s.out.push(text); }, err: text => { s.err.push(text); },
+    health: async () => null, workspaceHome, relayWire: spyingWire,
+  });
+
+  assert.equal(await run("on"), 0);
+  server.browser("u_ann").confirmKey(/code ([A-Z]{4}-[A-Z]{4})\./.exec(s.out.at(-1)!)![1]);
+  assert.equal(await run("on"), 0);
+  const rt = daemon(s);
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  await review(rt, { harness: "antigravity", session: "s1", cwd: repo.root, prompt: "Review." });
+  assert.equal(listRules(rt.db).length, 1);
+
+  assert.equal(await run("off"), 0);
+  assert.deepEqual(sawStateDuringRemoteCall, { enabled: false, relayLink: null, liveRules: 0 },
+    "local switch, relay link and local rules were all torn down before the remote call began");
+  assert.equal(server.accounts.get("ws_team|u_ann")!.opted_in, true, "simulated server failure did not reach remote opt-out");
+  assert.equal(v3EnabledAt(s.home, s.env), false);
+  assert.equal(readRelayLink(path.join(s.home, "v3")), null);
+  assert.equal(listRules(rt.db).length, 0);
+});
+
+test("readOpenAIKey refuses symlinks and group/world-readable key files", () => {
+  const dir = fs.mkdtempSync(path.join(scratch, "key-check-"));
+  const v3 = path.join(dir, "v3");
+  fs.mkdirSync(v3, { mode: 0o700 });
+  const env = { ...process.env };
+  delete env.ALIGN_OPENAI_API_KEY;
+
+  const realTarget = path.join(dir, "outside.key");
+  fs.writeFileSync(realTarget, `${SYNTHETIC_KEY}\n`, { mode: 0o600 });
+  const keyPath = path.join(v3, "openai.key");
+  fs.symlinkSync(realTarget, keyPath);
+  assert.equal(readOpenAIKey(v3, env), null, "symlinked openai.key is refused (O_NOFOLLOW)");
+  fs.unlinkSync(keyPath);
+
+  fs.writeFileSync(keyPath, `${SYNTHETIC_KEY}\n`, { mode: 0o644 });
+  fs.chmodSync(keyPath, 0o644);
+  assert.equal(readOpenAIKey(v3, env), null, "world-readable openai.key is refused");
+
+  fs.chmodSync(keyPath, 0o600);
+  assert.equal(readOpenAIKey(v3, env), SYNTHETIC_KEY, "private regular openai.key is read");
 });

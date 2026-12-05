@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { UNDO_KEEP_MS, applyToWorkingTree, branchSlug, conflictsWithWorkingTree, expireUndo, landAsBranch, pathBlocked, safeRepoPath, undoLast } from "../../src/supervision/v3/land.ts";
+import { UNDO_KEEP_MS, applyToWorkingTree, branchSlug, conflictsWithWorkingTree, expireUndo, git, gitEnv, landAsBranch, pathBlocked, safeRepoPath, undoLast } from "../../src/supervision/v3/land.ts";
 import type { FileChange } from "../../src/supervision/v3/land.ts";
 import { openV3Store } from "../../src/supervision/v3/store.ts";
 import { V3Refusal } from "../../src/supervision/v3/types.ts";
@@ -268,4 +268,190 @@ test("a clean snapshot makes a single commit on the base", () => {
     changes: [{ path: "a.ts", before: b("one\n"), after: b("ONE\n"), exec: false }] });
   assert.equal(result.parent, r.base);
   assert.equal(r.git("rev-parse", `${result.branch}~1`), r.base);
+});
+
+test("gitEnv strips API keys, git disables hooks, SHA-256 repos land branches, and branch-* temp dirs are cleaned up", () => {
+  const prevAlign = process.env.ALIGN_OPENAI_API_KEY;
+  const prevOpenai = process.env.OPENAI_API_KEY;
+  process.env.ALIGN_OPENAI_API_KEY = "sk-synthetic-align-test";
+  process.env.OPENAI_API_KEY = "sk-synthetic-openai-test";
+  try {
+    const env = gitEnv();
+    assert.equal(env.ALIGN_OPENAI_API_KEY, undefined);
+    assert.equal(env.OPENAI_API_KEY, undefined);
+  } finally {
+    if (prevAlign === undefined) delete process.env.ALIGN_OPENAI_API_KEY; else process.env.ALIGN_OPENAI_API_KEY = prevAlign;
+    if (prevOpenai === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = prevOpenai;
+  }
+
+  // Repo configured with a reference-transaction hook: land.ts git() must never execute it.
+  const hooked = repo({ "a.ts": "one\n" });
+  const hooksDir = path.join(hooked.root, "my-hooks");
+  const marker = path.join(hooked.root, "hook-ran");
+  fs.mkdirSync(hooksDir, { recursive: true });
+  fs.writeFileSync(path.join(hooksDir, "reference-transaction"), `#!/bin/sh\necho ran > "${marker}"\n`, { mode: 0o755 });
+  hooked.git("config", "core.hooksPath", hooksDir);
+  const branchTmp = path.join(hooked.home, "tmp", "branch-cleanme");
+  landAsBranch({
+    repoRoot: hooked.root, baseCommit: hooked.base, overlay: [], slug: "nohook-0001", subject: "No hooks", tmpDir: branchTmp,
+    changes: [{ path: "a.ts", before: b("one\n"), after: b("two\n"), exec: false }],
+  });
+  assert.equal(fs.existsSync(marker), false, "git hooks must never run");
+  assert.equal(fs.existsSync(branchTmp), false, "branch-* temp dir cleaned up in finally");
+  // Also cleaned up on failure (e.g. branch_exists).
+  assert.throws(() => landAsBranch({
+    repoRoot: hooked.root, baseCommit: hooked.base, overlay: [], slug: "nohook-0001", subject: "Dup", tmpDir: branchTmp,
+    changes: [{ path: "a.ts", before: b("one\n"), after: b("two\n"), exec: false }],
+  }), refusal("branch_exists"));
+  assert.equal(fs.existsSync(branchTmp), false, "branch-* temp dir cleaned up on error too");
+
+  // SHA-256 repository: update-ref uses "0".repeat(commit.length) instead of hardcoded 40 zeros.
+  const sha256Root = fs.realpathSync(fs.mkdtempSync(path.join(scratch, "sha256-repo-")));
+  const cleanEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
+  const sgit = (...args: string[]) => execFileSync("git", ["-C", sha256Root, ...args], { env: cleanEnv, encoding: "utf8" }).trim();
+  sgit("init", "-q", "--object-format=sha256", "-b", "main");
+  sgit("config", "user.name", "Synthetic Tester");
+  sgit("config", "user.email", "synthetic@example.invalid");
+  fs.writeFileSync(path.join(sha256Root, "a.ts"), "one\n");
+  sgit("add", "-A");
+  sgit("commit", "-q", "-m", "base");
+  const base256 = sgit("rev-parse", "HEAD");
+  assert.equal(base256.length, 64);
+  const landed256 = landAsBranch({
+    repoRoot: sha256Root, baseCommit: base256, overlay: [], slug: "sha256-0001", subject: "SHA-256 branch",
+    tmpDir: path.join(hooked.home, "tmp", "branch-sha256"),
+    changes: [{ path: "a.ts", before: b("one\n"), after: b("two\n"), exec: false }],
+  });
+  assert.equal(landed256.commit.length, 64);
+  assert.equal(git(sha256Root, ["show", `${landed256.branch}:a.ts`], gitEnv()), "two");
+});
+
+test("pathBlocked is stat-only, top-down symlink checks block nested writes and deletes, and exclusive create prevents clobber", () => {
+  const r = repo({ "a.ts": "one\n", "sub/file.ts": "bye\n" });
+  // pathBlocked must not call readFileSync even on regular files.
+  const origRead = fs.readFileSync;
+  let reads = 0;
+  fs.readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => { reads++; return origRead(...args); }) as typeof fs.readFileSync;
+  try {
+    assert.equal(pathBlocked(r.root, "a.ts"), false);
+    assert.equal(reads, 0, "pathBlocked must not read file contents");
+    // conflictsWithWorkingTree short-circuits on size mismatch without reading bytes.
+    assert.deepEqual(conflictsWithWorkingTree(r.root, [{ path: "a.ts", before: b("different length\n"), after: b("x\n"), exec: false }]), ["a.ts"]);
+    assert.equal(reads, 0, "size mismatch must not read file bytes");
+  } finally { fs.readFileSync = origRead; }
+
+  // Symlinked ancestor with a real subdirectory underneath: top-down check must block both writes and deletes.
+  const outside = fs.mkdtempSync(path.join(scratch, "outside-nested-"));
+  fs.mkdirSync(path.join(outside, "deep"), { recursive: true });
+  fs.writeFileSync(path.join(outside, "deep", "victim.txt"), "keep\n");
+  fs.symlinkSync(outside, path.join(r.root, "escape"));
+  assert.throws(() => applyToWorkingTree(r.db, r.home, {
+    repoRoot: r.root, conversationId: "c_sym", now: NOW,
+    changes: [{ path: "escape/deep/new.txt", before: null, after: b("pwn\n"), exec: false }],
+  }), refusal("apply_failed"));
+  assert.equal(fs.existsSync(path.join(outside, "deep", "new.txt")), false);
+
+  // Swap `sub` with a symlink to `outside` right after the first file is written: delete of `sub/deep/victim.txt` must be refused.
+  const rDel = repo({ "a.ts": "a\n", "sub/deep/victim.txt": "keep\n" });
+  const rename = fs.renameSync;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    rename(from, to);
+    if (String(to) === path.join(rDel.root, "a.ts")) {
+      fs.rmSync(path.join(rDel.root, "sub"), { recursive: true, force: true });
+      fs.symlinkSync(outside, path.join(rDel.root, "sub"));
+    }
+  }) as typeof fs.renameSync;
+  try {
+    assert.throws(() => applyToWorkingTree(rDel.db, rDel.home, {
+      repoRoot: rDel.root, conversationId: "c_del", now: NOW,
+      changes: [
+        { path: "a.ts", before: b("a\n"), after: b("A\n"), exec: false },
+        { path: "sub/deep/victim.txt", before: b("keep\n"), after: null, exec: false },
+      ],
+    }), refusal("apply_failed"));
+  } finally { fs.renameSync = rename; }
+  assert.equal(fs.readFileSync(path.join(outside, "deep", "victim.txt"), "utf8"), "keep\n", "delete must never traverse symlink");
+
+  // Exclusive creation when before === null: a concurrently created file at target path must not be clobbered.
+  const rExcl = repo({ "a.ts": "a\n" });
+  const origLink = fs.linkSync;
+  fs.linkSync = ((existing: fs.PathLike, target: fs.PathLike) => {
+    if (String(target) === path.join(rExcl.root, "brand-new.ts")) {
+      fs.writeFileSync(target, "concurrently created by user\n");
+    }
+    origLink(existing, target);
+  }) as typeof fs.linkSync;
+  try {
+    assert.throws(() => applyToWorkingTree(rExcl.db, rExcl.home, {
+      repoRoot: rExcl.root, conversationId: "c_excl", now: NOW,
+      changes: [{ path: "brand-new.ts", before: null, after: b("model\n"), exec: false }],
+    }), refusal("apply_failed"));
+  } finally { fs.linkSync = origLink; }
+  assert.equal(read(rExcl.root, "brand-new.ts"), "concurrently created by user\n");
+});
+
+test("rollback failures keep v3_undo applied and preserve backups, and undoLast restores mode-only changes and preserves partial backups", () => {
+  // Mode-only change undo.
+  const rMode = repo({ "script.sh": "#!/bin/sh\necho hi\n" });
+  fs.chmodSync(path.join(rMode.root, "script.sh"), 0o644);
+  applyToWorkingTree(rMode.db, rMode.home, {
+    repoRoot: rMode.root, conversationId: "c_mode", now: NOW,
+    changes: [{ path: "script.sh", before: b("#!/bin/sh\necho hi\n"), after: b("#!/bin/sh\necho hi\n"), exec: true }],
+  });
+  assert.equal(fs.statSync(path.join(rMode.root, "script.sh")).mode & 0o777, 0o755);
+  const modeUndone = undoLast(rMode.db, rMode.home, rMode.root, NOW + 1);
+  assert.deepEqual(modeUndone, { restored: ["script.sh"], not_restored: [] });
+  assert.equal(fs.statSync(path.join(rMode.root, "script.sh")).mode & 0o777, 0o644, "mode-only change was reversed");
+
+  // Partial undo preserves backup and keeps v3_undo applied for unrestored files.
+  const rPartial = repo({ "a.ts": "one\n", "b.ts": "two\n" });
+  const applied = applyToWorkingTree(rPartial.db, rPartial.home, {
+    repoRoot: rPartial.root, conversationId: "c_part", now: NOW,
+    changes: [
+      { path: "a.ts", before: b("one\n"), after: b("ONE\n"), exec: false },
+      { path: "b.ts", before: b("two\n"), after: b("TWO\n"), exec: false },
+    ],
+  });
+  fs.writeFileSync(path.join(rPartial.root, "b.ts"), "edited by user\n");
+  const firstUndo = undoLast(rPartial.db, rPartial.home, rPartial.root, NOW + 1);
+  assert.deepEqual(firstUndo.restored, ["a.ts"]);
+  assert.equal(firstUndo.not_restored.length, 1);
+  assert.equal(firstUndo.not_restored[0]!.path, "b.ts");
+  assert.equal(fs.existsSync(path.join(rPartial.home, "undo", applied.undoId, "1.before")), true, "backup for unrestored file preserved");
+  assert.equal((rPartial.db.prepare("SELECT state FROM v3_undo WHERE id = ?").get(applied.undoId) as { state: string }).state, "applied");
+  // Once user puts b.ts back to what Align wrote, a second undo finishes cleanly.
+  fs.writeFileSync(path.join(rPartial.root, "b.ts"), "TWO\n");
+  const secondUndo = undoLast(rPartial.db, rPartial.home, rPartial.root, NOW + 2);
+  assert.deepEqual(secondUndo, { restored: ["b.ts"], not_restored: [] });
+  assert.equal(read(rPartial.root, "b.ts"), "two\n");
+  assert.equal(fs.existsSync(path.join(rPartial.home, "undo", applied.undoId)), false);
+
+  // Rollback failure during applyToWorkingTree: keep v3_undo applied and preserve backup.
+  const rRb = repo({ "a.ts": "a\n", "b.ts": "b\n" });
+  const rename = fs.renameSync;
+  let calls = 0;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    calls++;
+    if (calls === 1) {
+      rename(from, to); // write a.ts = A
+      // Modify b.ts so apply fails, AND fail rollback of a.ts on calls === 2.
+      fs.writeFileSync(path.join(rRb.root, "b.ts"), "user edit\n");
+      return;
+    }
+    throw new Error("simulated EACCES during rollback");
+  }) as typeof fs.renameSync;
+  try {
+    assert.throws(() => applyToWorkingTree(rRb.db, rRb.home, {
+      repoRoot: rRb.root, conversationId: "c_rb", now: NOW,
+      changes: [
+        { path: "a.ts", before: b("a\n"), after: b("A\n"), exec: false },
+        { path: "b.ts", before: b("b\n"), after: b("B\n"), exec: false },
+      ],
+    }), (err: unknown) => err instanceof V3Refusal && err.code === "apply_failed" && /could not be restored automatically: a\.ts/.test(err.message));
+  } finally { fs.renameSync = rename; }
+  const rbRow = rRb.db.prepare("SELECT id, state FROM v3_undo").get() as { id: string; state: string };
+  assert.equal(rbRow.state, "applied", "undo entry stays applied when rollback fails");
+  assert.equal(fs.existsSync(path.join(rRb.home, "undo", rbRow.id, "0.before")), true, "backup preserved for unrestored a.ts");
+  assert.deepEqual(undoLast(rRb.db, rRb.home, rRb.root, NOW + 5), { restored: ["a.ts"], not_restored: [] });
+  assert.equal(read(rRb.root, "a.ts"), "a\n");
 });

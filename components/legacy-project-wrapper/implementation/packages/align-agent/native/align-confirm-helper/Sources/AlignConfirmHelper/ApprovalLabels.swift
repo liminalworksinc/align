@@ -66,12 +66,11 @@ func approvalReason(kind: ApprovalKind, choice: ApprovalChoice) -> String {
 
 func approvalWindowModel(kind: ApprovalKind, choices: [ApprovalChoice], hasDetail: Bool) -> ApprovalWindowModel {
     var buttons: [ApprovalButtonModel] = []
-    let offersAlways = choices.contains(.always)
-    if offersAlways {
-        buttons.append(ApprovalButtonModel(role: .approve(.always), title: alwaysButtonTitle(for: kind), isDefault: true))
+    if choices.contains(.always) {
+        buttons.append(ApprovalButtonModel(role: .approve(.always), title: alwaysButtonTitle(for: kind), isDefault: false))
     }
     if choices.contains(.once) {
-        buttons.append(ApprovalButtonModel(role: .approve(.once), title: "Allow once", isDefault: !offersAlways))
+        buttons.append(ApprovalButtonModel(role: .approve(.once), title: "Allow once", isDefault: false))
     }
     buttons.append(ApprovalButtonModel(role: .cancel, title: "Cancel", isDefault: false))
     return ApprovalWindowModel(title: approvalTitle(for: kind), buttons: buttons,

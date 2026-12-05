@@ -2106,7 +2106,10 @@ export async function main(argv: string[]): Promise<void> {
     const { v3Command } = await import("./supervision/v3/cli.ts");
     // Requests between people use this Mac's sign-in to its Align server, which lives in the paired agent's own home.
     const { resolvePaths } = await import("./paths.ts");
-    const code = await v3Command(rest, supervisionEnv(process.env), { workspaceHome: resolvePaths(process.env).alignHome });
+    const code = await v3Command(rest, supervisionEnv(process.env), {
+      workspaceHome: resolvePaths(process.env).alignHome,
+      personPresent: personPresent(),
+    });
     if (code) process.exitCode = code;
     return;
   }

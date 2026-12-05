@@ -24,17 +24,51 @@ function errorFor(line: string, message: string): string | null {
 
 /** The header that carries the folder this program was started in. Percent-encoded, because a header is ASCII. */
 export const SESSION_CWD_HEADER = "x-align-cwd";
+/** The header that carries the harness id configured by `align supervise install` (--harness <id>). */
+export const SESSION_HARNESS_HEADER = "x-align-harness";
+const MAX_CONCURRENCY = 16;
 
-export async function runStdio(endpoint: Endpoint, worker = false, cwd: string | null = process.cwd()): Promise<void> {
+function sanitizeHarness(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const clean = value.trim().toLowerCase();
+  return /^[a-z0-9][a-z0-9-]{0,47}$/.test(clean) ? clean : null;
+}
+
+export function harnessFromArgv(argv: readonly string[] = process.argv, env: NodeJS.ProcessEnv = process.env): string | null {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--harness" && i + 1 < argv.length) return sanitizeHarness(argv[i + 1]);
+    if (arg.startsWith("--harness=")) return sanitizeHarness(arg.slice("--harness=".length));
+  }
+  return sanitizeHarness(env.ALIGN_MCP_HARNESS);
+}
+
+function isInitialize(line: string): boolean {
+  try {
+    const msg = JSON.parse(line);
+    const list = Array.isArray(msg) ? msg : [msg];
+    return list.some((m) => m && typeof m === "object" && m.method === "initialize");
+  } catch {
+    return false;
+  }
+}
+
+export async function runStdio(endpoint: Endpoint, worker = false, cwd: string | null = process.cwd(), harness: string | null = harnessFromArgv()): Promise<void> {
   let session: string | null = null;
-  const folder: Record<string, string> = cwd ? { [SESSION_CWD_HEADER]: encodeURIComponent(cwd) } : {};
+  const cleanHarness = sanitizeHarness(harness);
+  const token = process.env.ALIGN_MCP_TOKEN?.trim() || null;
+  const metaHeaders: Record<string, string> = {
+    ...(cwd ? { [SESSION_CWD_HEADER]: encodeURIComponent(cwd) } : {}),
+    ...(cleanHarness ? { [SESSION_HARNESS_HEADER]: cleanHarness } : {}),
+    ...(token ? { "x-align-token": token } : {}),
+  };
   // align_steer answers within about 8 s (a slow wake finishes in the background), but the timeout stays well above the
   // 45 s relay limit so no call is ever cut off while align-d is still working on it.
 
   function post(body: string): Promise<{ status: number; text: string; sid: string | null }> {
     return new Promise((resolve, reject) => {
       const req = http.request(
-        { ...requestOptions(endpoint), path: worker ? "/mcp?role=worker" : "/mcp", method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...folder, ...(session ? { "mcp-session-id": session } : {}) }, timeout: 90_000 },
+        { ...requestOptions(endpoint), path: worker ? "/mcp?role=worker" : "/mcp", method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...metaHeaders, ...(session ? { "mcp-session-id": session } : {}) }, timeout: 90_000 },
         (res) => {
           let text = "";
           res.setEncoding("utf8");
@@ -51,7 +85,7 @@ export async function runStdio(endpoint: Endpoint, worker = false, cwd: string |
   async function handle(line: string): Promise<void> {
     if (!line.trim()) return;
     try {
-      let r = await post(line);
+      const r = await post(line);
       if (r.status === 404 && session) {
         session = null; // align-d lost the session (restart or purge); the client must re-initialize
       }
@@ -64,14 +98,63 @@ export async function runStdio(endpoint: Endpoint, worker = false, cwd: string |
     }
   }
 
+  // Serialize `initialize` so the MCP session id is established before subsequent calls, then dispatch calls
+  // concurrently up to MAX_CONCURRENCY so a long tool call never blocks fast calls on the same stdio stream.
   const rl = readline.createInterface({ input: process.stdin });
-  let chain = Promise.resolve();
+  const inFlight = new Set<Promise<void>>();
+  const pending: string[] = [];
+  let initPromise: Promise<void> | null = null;
+  let draining = false;
+  let closed = false;
+  let doneResolve!: () => void;
+  const done = new Promise<void>((resolve) => { doneResolve = resolve; });
+
+  const checkDone = (): void => {
+    if (closed && !draining && pending.length === 0 && inFlight.size === 0 && !initPromise) {
+      doneResolve();
+    }
+  };
+
+  const drain = (): void => {
+    if (draining) return;
+    draining = true;
+    try {
+      while (pending.length > 0 && !initPromise && inFlight.size < MAX_CONCURRENCY) {
+        const line = pending.shift()!;
+        if (isInitialize(line)) {
+          const p = handle(line).finally(() => {
+            inFlight.delete(p);
+            if (initPromise === p) initPromise = null;
+            drain();
+            checkDone();
+          });
+          initPromise = p;
+          inFlight.add(p);
+          break;
+        }
+        const p = handle(line).finally(() => {
+          inFlight.delete(p);
+          drain();
+          checkDone();
+        });
+        inFlight.add(p);
+      }
+    } finally {
+      draining = false;
+    }
+    checkDone();
+  };
+
   rl.on("line", (line) => {
-    chain = chain.then(() => handle(line));
+    if (!line.trim()) return;
+    pending.push(line);
+    drain();
   });
-  await new Promise<void>((resolve, reject) => {
-    rl.on("close", () => void chain.then(resolve, reject));
+  rl.on("close", () => {
+    closed = true;
+    checkDone();
   });
+  await done;
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {

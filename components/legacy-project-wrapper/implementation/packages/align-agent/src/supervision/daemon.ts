@@ -1,5 +1,6 @@
 // Owns the supervision ledger, transcript tailer, watcher and retention workers.
 // The unified CLI starts the private socket and exposes its local observation routes.
+import { timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
@@ -12,7 +13,7 @@ import { SteeringDelivery } from "./hooks/steering-delivery.ts";
 import { localPauseReason } from "./pause.ts";
 import { latchFor, type MessageRow } from "./engine/mailbox.ts";
 import { latchDenyUncounted } from "../hooks/handlers.ts";
-import { handleMcp } from "./mcp/server.ts";
+import { handleMcp, hasLoadedV3 } from "./mcp/server.ts";
 import { handleOtlp } from "./otlp.ts";
 import { handleProxy } from "./proxy.ts";
 import { listenIngress, type IngressOptions } from "./ingress.ts";
@@ -79,6 +80,8 @@ export interface DaemonOptions {
   pricesMs?: number;
   /** Where harness transcripts live (defaults from CLAUDE_CONFIG_DIR, CODEX_HOME, HOME). */
   roots?: { claudeDir?: string; codexHome?: string; geminiDir?: string };
+  /** Optional shared token required on TCP loopback /mcp requests when not using privateSocket. */
+  mcpToken?: string;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -118,7 +121,18 @@ function wakeBlock(ctx: DaemonContext, workspaceHome: string, target: WakeTarget
   return null;
 }
 
-function routeTable(observeOnly: boolean, guardrails: boolean, steering: boolean, wakeHome: string | null): Map<string, Handler> {
+function tokenMatches(req: http.IncomingMessage, expected: string): boolean {
+  const raw = typeof req.headers["x-align-token"] === "string"
+    ? req.headers["x-align-token"]
+    : typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ")
+      ? req.headers.authorization.slice("Bearer ".length)
+      : "";
+  const a = Buffer.from(raw);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function routeTable(observeOnly: boolean, guardrails: boolean, steering: boolean, wakeHome: string | null, mcpToken: string | null = null): Map<string, Handler> {
   const r = new Map<string, Handler>();
   const delivery = steering || wakeHome ? new SteeringDelivery() : null;
   if (steering && delivery) r.set("/steering/ack", (req, res, url, ctx) => {
@@ -186,7 +200,12 @@ function routeTable(observeOnly: boolean, guardrails: boolean, steering: boolean
   });
   r.set("/proxy", (req, res, url, ctx) => handleProxy(ctx.db, req, res, url));
   r.set("/v1/traces", (req, res, _url, ctx) => handleOtlp(ctx.db, req, res));
-  r.set("/mcp", (req, res, url, ctx) => handleMcp(ctx.db, ctx.layout.home, req, res, url, ctx.wake, observeOnly));
+  r.set("/mcp", (req, res, url, ctx) => {
+    if (mcpToken && !tokenMatches(req, mcpToken)) {
+      return sendJson(res, 401, { error: "unauthorized" });
+    }
+    return handleMcp(ctx.db, ctx.layout.home, req, res, url, ctx.wake, observeOnly);
+  });
   return r;
 }
 
@@ -268,7 +287,8 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   const ctx: DaemonContext = { db, layout: lay, startedAt: Date.now(), manifests: loaded.manifests, manifestErrors: loaded.errors, tailer: null, prices: loadPriceOverrides(db, lay.prices), wake, maintenance: { fold_started: null, retention: null, vacuum: null } };
   const guardrails = !!opts.privateSocket && !!opts.guardrails;
   const steering = !!opts.privateSocket && !!opts.steering;
-  const routes = new Map([...routeTable(!!opts.privateSocket, guardrails, steering, opts.privateSocket && wake ? workspaceHome : null), ...(opts.routes ?? new Map())]);
+  const mcpToken = opts.privateSocket ? null : (opts.mcpToken ?? env.ALIGN_MCP_TOKEN?.trim() ?? null) || null;
+  const routes = new Map([...routeTable(!!opts.privateSocket, guardrails, steering, opts.privateSocket && wake ? workspaceHome : null, mcpToken), ...(opts.routes ?? new Map())]);
   if (opts.privateSocket) {
     routes.delete("/proxy");
     routes.delete("/v1/traces");
@@ -520,9 +540,9 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       stopped = true;
       for (const t of timers) clearInterval(t);
       for (const c of closers) c();
-      // Sealed containers and the request poll of the live v3 path end with the daemon. If v3 was never on while
-      // this daemon ran, this loads nothing.
-      if (v3Started || v3EnabledAt(lay.home)) {
+      // Sealed containers and the request poll of the live v3 path end with the daemon. If v3 was never loaded or on
+      // while this daemon ran, this imports nothing.
+      if (v3Started || v3EnabledAt(lay.home) || hasLoadedV3()) {
         try { (await import("./v3/tools.ts")).stopV3Runtime(); } catch { /* reported at the next start */ }
       }
       await Promise.allSettled([...inflight]);

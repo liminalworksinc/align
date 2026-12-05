@@ -14,7 +14,7 @@ import { assistantText, buildRequestBody, userText } from "./responses.ts";
 import { consumeOnceRule, currentEnrollment, listRules, requestDecision, requestRule, revokeRules, ruleStillValid } from "./rules.ts";
 import type { V3Runtime } from "./runtime.ts";
 import { buildSnapshot, narrowSnapshot, renderSelection, selectForBudget } from "./snapshot.ts";
-import { dailyLimitMicros, dayKey, raiseDailyLimit, spentMicros } from "./spend.ts";
+import { dailyLimitMicros, dayKey, raiseDailyLimit, spentMicros, worstCaseMicros } from "./spend.ts";
 import { limitScope, raiseLimitStatement, repoRuleStatement } from "./statement.ts";
 import { policyRev } from "./store.ts";
 import { V3Refusal } from "./types.ts";
@@ -84,7 +84,7 @@ const REFUSALS: Partial<Record<RefusalCode, readonly [string, string]>> = {
   grant_used: ["That authorization was already used.", "Ask again."],
   grant_invalid: ["The request could not be authorized.", "Run `align v3 status`, then ask again."],
   send_failed: ["The request could not be sent. Nothing left this Mac.", "Check the network and `align v3 status`, then ask again."],
-  send_unknown: ["The request was sent but no answer came back. It was not retried.", "Ask again. `align receipt` lists what was sent."],
+  send_unknown: ["The request was sent but no answer came back. It was not retried.", "Ask again. `align v3 receipt` lists what was sent."],
   bad_response: ["The provider returned an error.", "Ask again. If it repeats, run `align v3 status`."],
   authority_ended: ["Permission ended while the request was running, so the result was discarded.", "Ask again."],
   rule_suspended: ["The OpenAI key was replaced after this repository was approved, so nothing was sent.", "Ask again. The approval window shows once more."],
@@ -225,26 +225,45 @@ export function endTurn(rt: V3Runtime, ctx: TurnContext): void {
   if (ctx.rule.scope === "once") closeConversation(rt.db, ctx.turn.conversationId, "once");
 }
 
+const raiseQueues = new WeakMap<V3Runtime, Promise<void>>();
+
+/** Serialize concurrent raise-limit prompts per runtime so parallel requests never open duplicate windows. */
+function withRaiseLock<T>(rt: V3Runtime, work: () => Promise<T>): Promise<T> {
+  const prev = raiseQueues.get(rt) ?? Promise.resolve();
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const tail = prev.then(() => hold);
+  raiseQueues.set(rt, tail);
+  return prev.then(work).finally(() => {
+    release();
+    if (raiseQueues.get(rt) === tail) raiseQueues.delete(rt);
+  });
+}
+
 /**
  * The raise-limit window, shown when a request would pass today's spending limit. True when the person approved and
- * the stored limit went up. The new limit is the larger of double the current one and what this request needs.
+ * the stored limit went up, or when a concurrent raise already lifted today's limit enough for this request. The new
+ * limit is the larger of double the current one and what this request needs.
  */
 async function raiseLimit(rt: V3Runtime, rule: RuleRecord, bodyBytes: number): Promise<boolean> {
-  const { cfg, db } = rt;
-  const day = dayKey(cfg.now());
-  const current = dailyLimitMicros(db, cfg, day);
-  const spent = spentMicros(db, day);
-  const needed = Math.ceil((bodyBytes * cfg.prices.inputPicoPerToken + cfg.limits.outputTokens * cfg.prices.outputPicoPerToken) / 1_000_000);
-  if (!day || !Number.isSafeInteger(current) || !Number.isSafeInteger(spent) || !Number.isSafeInteger(needed)) return false;
-  const next = Math.max(current * 2, spent + needed * 2);
-  if (!Number.isSafeInteger(next)) return false;
-  const statement = raiseLimitStatement({ day, spentUsd: dollars(spent), currentUsd: dollars(current), newUsd: dollars(next) });
-  // The decision is signed for this day and this amount, and it is kept with the raise.
-  const decided = await requestDecision(db, cfg, rt.helper, {
-    kind: "raise_limit", statement, scope: { what: limitScope({ day, micros: next }), item: null },
+  return withRaiseLock(rt, async () => {
+    const { cfg, db } = rt;
+    const day = dayKey(cfg.now());
+    const current = dailyLimitMicros(db, cfg, day);
+    const spent = spentMicros(db, day);
+    const needed = worstCaseMicros(cfg, bodyBytes, cfg.limits.outputTokens);
+    if (!day || !Number.isSafeInteger(current) || !Number.isSafeInteger(spent) || !Number.isSafeInteger(needed)) return false;
+    if (current >= spent + needed) return true;
+    const next = Math.max(current * 2, spent + needed * 2);
+    if (!Number.isSafeInteger(next)) return false;
+    const statement = raiseLimitStatement({ day, spentUsd: dollars(spent), currentUsd: dollars(current), newUsd: dollars(next) });
+    // The decision is signed for this day and this amount, and it is kept with the raise.
+    const decided = await requestDecision(db, cfg, rt.helper, {
+      kind: "raise_limit", statement, scope: { what: limitScope({ day, micros: next }), item: null },
+    });
+    if (typeof decided === "string") return false;
+    return raiseDailyLimit(db, day, next, rule.id, decided.signed);
   });
-  if (typeof decided === "string") return false;
-  return raiseDailyLimit(db, day, next, rule.id, decided.signed);
 }
 
 /**

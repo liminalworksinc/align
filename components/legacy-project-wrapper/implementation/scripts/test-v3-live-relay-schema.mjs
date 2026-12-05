@@ -22,11 +22,13 @@ const hook = registerHooks({
   },
 });
 const { dbFile, migrate, openDb } = await import("../lib/v2/db.ts");
-const { SCHEMA_VERSION } = await import("../lib/v2/core.mts");
+const { SCHEMA_VERSION, softDeleteWorkspace } = await import("../lib/v2/core.mts");
+const { flushExcerptStorage } = await import("../lib/v2/excerpt-retention.mts");
+const { expireOptionalSessionData } = await import("../lib/v2/retention.ts");
 const policy = await import("../lib/v2/v3-relay-policy.mts");
 const server = await import("../lib/v2/v3-approval.mts");
 const { closeLiveHandoffsFor } = await import("../lib/v2/v3-relay-lifecycle.mts");
-const { expireLiveHandoffs, deleteOldLiveRelayRows, HANDOFF_MAX_MS } = await import("../lib/v2/v3-relay-retention.mts");
+const { expireLiveHandoffs, deleteOldLiveRelayRows, HANDOFF_MAX_MS, RELAY_RETENTION_BATCH } = await import("../lib/v2/v3-relay-retention.mts");
 hook.deregister();
 // The local agent's own statement builder, canonical JSON, and signature check.
 const agentStatement = await import("../packages/align-agent/src/supervision/v3/statement.ts");
@@ -34,7 +36,7 @@ const agentCanonical = await import("../packages/align-agent/src/supervision/v3/
 const agentHelper = await import("../packages/align-agent/src/supervision/v3/helper.ts");
 
 const saved = { ALIGN_DATA_DIR: process.env.ALIGN_DATA_DIR, ALIGN_SCHEMA_MAX: process.env.ALIGN_SCHEMA_MAX, HOSTED: process.env.HOSTED,
-  ALIGN_TEST_IDP: process.env.ALIGN_TEST_IDP };
+  ALIGN_TEST_IDP: process.env.ALIGN_TEST_IDP, ALIGN_V3_RELAY: process.env.ALIGN_V3_RELAY };
 const dir = mkdtempSync(join(tmpdir(), "align-live-relay-schema-"));
 let db;
 const NOW = 1_800_000_000_000;
@@ -404,4 +406,81 @@ test("the server accepts exactly what the registered approval key signed", () =>
   // Signed bytes that are valid JSON but not the canonical encoding are refused.
   const loose = JSON.stringify(JSON.parse(good.payload), null, 1);
   assert.equal(check({ payload: loose, signature: sign("sha256", Buffer.from(loose, "utf8"), { key: privateKey, dsaEncoding: "der" }).toString("base64") }), null);
+});
+
+// ---- regression tests for retention batching, WAL cleanup, softDeleteWorkspace, and offline expiry ----
+
+test("retention loops multiple batches, voids grants on expiry, marks WAL cleanup, and prunes unreferenced revoked rules", () => {
+  // Clean slate for relay tables before measuring exact counts.
+  exec("DELETE FROM v3_handoffs");
+  exec("DELETE FROM v3_person_rules");
+  exec("DELETE FROM v2_excerpt_storage_cleanup");
+  const total = RELAY_RETENTION_BATCH + 25;
+  const ids = [];
+  for (let i = 0; i < total; i++) {
+    const id = handoff({ expires: NOW + 60_000 });
+    ids.push(id);
+    if (i === 0) {
+      // Accepted handoff with unconsumed grant -> expiry must set voided_at on its grant.
+      grant(id, { expires: NOW + 60_000 });
+      accept(id);
+    } else if (i === 1) {
+      // Deliverable handoff with payload -> expiry must null payload and mark WAL cleanup.
+      grant(id, { expires: NOW + 60_000 });
+      accept(id);
+      consume(id);
+      deliver(id);
+    }
+  }
+  const expired = expireLiveHandoffs(sqlPort(), NOW + 60_000);
+  assert.equal(expired, total, "drains more than one batch in a single sweep");
+  assert.ok(row("SELECT voided_at FROM v3_delivery_grants WHERE handoff_id=?", ids[0]).voided_at, "accepted handoff grant voided on expiry");
+  assert.deepEqual({ ...state(ids[1]) }, { state: "expired", payload: null });
+  assert.ok(row("SELECT generation FROM v2_excerpt_storage_cleanup WHERE id=1"), "WAL cleanup marker written when payload nulled");
+  assert.equal(flushExcerptStorage(sqlPort()), true);
+  assert.equal(row("SELECT generation FROM v2_excerpt_storage_cleanup WHERE id=1"), undefined, "flushExcerptStorage clears marker");
+
+  // Revoked rule referenced by an existing handoff is kept until the handoff is deleted; an unreferenced old revoked rule is pruned.
+  const oldRevoked = NOW - 35 * 86_400_000;
+  exec(`INSERT INTO v3_person_rules(id,ws_id,owner_id,peer_id,direction,actions,draft_branch,source,created_at,revoked_at,revoked_by)
+    VALUES ('prule_unref','ws_one','ann','bo','send','["message"]',0,'browser',?,?, 'ann'),
+           ('prule_ref','ws_one','bo','ann','receive','["message"]',0,'browser',?,?, 'bo')`,
+    oldRevoked - 1000, oldRevoked, oldRevoked - 1000, oldRevoked);
+  const keptHandoff = handoff({ expires: NOW + 72 * 3_600_000 });
+  exec("UPDATE v3_handoffs SET recipient_rule_id='prule_ref' WHERE id=?", keptHandoff);
+
+  const deleted = deleteOldLiveRelayRows(sqlPort(), NOW + 60_000 + 31 * 86_400_000);
+  assert.equal(deleted, total, "deletes >1 batch of old handoffs in a single sweep");
+  assert.equal(row("SELECT id FROM v3_person_rules WHERE id='prule_unref'"), undefined, "unreferenced old revoked rule pruned");
+  assert.ok(row("SELECT id FROM v3_person_rules WHERE id='prule_ref'"), "referenced revoked rule retained while handoff exists");
+  exec("DELETE FROM v3_handoffs WHERE id=?", keptHandoff);
+  deleteOldLiveRelayRows(sqlPort(), NOW + 60_000 + 31 * 86_400_000);
+  assert.equal(row("SELECT id FROM v3_person_rules WHERE id='prule_ref'"), undefined, "pruned once handoff is gone");
+});
+
+test("softDeleteWorkspace closes open v3_handoffs, nulls payload, voids grants, and marks WAL cleanup", () => {
+  exec("DELETE FROM v2_excerpt_storage_cleanup");
+  exec("INSERT INTO v2_workspaces(id,name,created_by,created_at) VALUES ('ws_del','Del','ann','2001-01-01')");
+  exec("INSERT INTO v2_members(ws_id,user_id,role,created_at) VALUES ('ws_del','ann','owner','2001-01-01'), ('ws_del','bo','member','2001-01-01')");
+  const id = "ho_ws_del_1";
+  exec(`INSERT INTO v3_handoffs(id,ws_id,sender_id,recipient_id,sender_device_id,correlation_id,action,summary,payload_digest,payload_bytes,
+    state,sender_authority,seq,created_at,expires_at) VALUES(?, 'ws_del','ann','bo','dev_ann','c_del','message','hi',?,5,'pending_consent','once',9999,?,?)`,
+    id, DIGEST, NOW, NOW + 3_600_000);
+  grant(id); accept(id); consume(id); deliver(id);
+  assert.equal(state(id).payload, "hello");
+
+  assert.equal(softDeleteWorkspace(sqlPort(), "ws_del", "ann", new Date(NOW + 5000).toISOString()), true);
+  assert.deepEqual({ ...state(id) }, { state: "withdrawn", payload: null });
+  assert.ok(row("SELECT voided_at FROM v3_delivery_grants WHERE handoff_id=?", id).voided_at);
+  assert.ok(row("SELECT generation FROM v2_excerpt_storage_cleanup WHERE id=1"));
+  assert.equal(flushExcerptStorage(sqlPort()), true);
+});
+
+test("expireOptionalSessionData expires due v3_handoffs even when devices are offline", async () => {
+  const nowMs = Date.now();
+  exec(`INSERT INTO v3_handoffs(id,ws_id,sender_id,recipient_id,sender_device_id,correlation_id,action,summary,payload_digest,payload_bytes,
+    state,sender_authority,seq,created_at,expires_at) VALUES('ho_opt_exp','ws_one','ann','bo','dev_ann','corr_opt_exp','message','due',?,5,'pending_consent','once',30000,?,?)`,
+    DIGEST, nowMs - 120_000, nowMs - 1_000);
+  await expireOptionalSessionData();
+  assert.equal(row("SELECT state FROM v3_handoffs WHERE id='ho_opt_exp'").state, "expired");
 });

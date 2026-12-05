@@ -131,7 +131,8 @@ export function ownCommand(command: string): string | null {
     if (program !== "align" || args[0] !== "v3") continue;
     const sub = args[1];
     if (sub !== undefined && OWN_COMMANDS.has(sub)) return `align v3 ${sub}`;
-    // `drafts <person> off` and a plain `receipt` take nothing new, so they pass.
+    // `drafts <person> off`, plain `off` and a plain `receipt` take nothing new, so they pass.
+    if (sub === "off" && args.slice(2).includes("--forget-keys")) return "align v3 off --forget-keys";
     if (sub === "drafts" && args.slice(2).includes("on")) return "align v3 drafts";
     if (sub === "receipt" && args.slice(2).some(arg => arg === "--show" || arg.startsWith("--show="))) return "align v3 receipt --show";
     // The plain listing has no word of the sender's. The JSON one carries each request's summary.
@@ -140,8 +141,11 @@ export function ownCommand(command: string): string | null {
   return null;
 }
 
+const CASE_INSENSITIVE = process.platform === "darwin";
+const normCase = (text: string): string => CASE_INSENSITIVE ? text.toLowerCase() : text;
+
 function inside(dir: string, file: string): boolean {
-  const rel = path.relative(dir, file);
+  const rel = path.relative(normCase(dir), normCase(file));
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
@@ -206,14 +210,21 @@ const NAME_CHAR = /[A-Za-z0-9_.-]/;
 
 /** True when `text` contains `spelling` as a whole path: not as the start of a longer name, like `v3-notes`. */
 function spelled(text: string, spelling: string, wholeStart: boolean): boolean {
-  for (let at = text.indexOf(spelling); at >= 0; at = text.indexOf(spelling, at + 1)) {
-    const before = at > 0 ? text[at - 1] : "";
-    const after = text[at + spelling.length] ?? "";
+  const haystack = normCase(text);
+  const needle = normCase(spelling);
+  for (let at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, at + 1)) {
+    const before = at > 0 ? haystack[at - 1] : "";
+    const after = haystack[at + needle.length] ?? "";
     if (NAME_CHAR.test(after)) continue;
     if (wholeStart && before !== "" && NAME_CHAR.test(before)) continue;
     return true;
   }
   return false;
+}
+
+/** True when a token looks like a path targeting `v3` (used as a fail-closed fallback past scan limits). */
+function looksLikeV3Path(text: string): boolean {
+  return spelled(text, "v3", true) && (normCase(text) === "v3" || text.includes("/") || text.includes("\\"));
 }
 
 /** True when a command line names the closed directory: spelled out as text, or as a path read from where it runs. */
@@ -222,7 +233,7 @@ function commandNamesClosed(command: string, alignHomeDir: string, dirs: readonl
   // Spelled out anywhere in the line, which covers a path inside a script passed to `python -c` or `node -e`.
   const spellings = new Set<string>(dirs);
   for (const dir of dirs) {
-    if (!inside(home, dir) || dir === home) continue;
+    if (!inside(home, dir) || normCase(dir) === normCase(home)) continue;
     const rel = path.relative(home, dir);
     for (const prefix of ["~/", "$HOME/", "${HOME}/"]) spellings.add(prefix + rel);
   }
@@ -233,30 +244,44 @@ function commandNamesClosed(command: string, alignHomeDir: string, dirs: readonl
 
   // Each word, read as a path from the directory the command runs in. `cd` moves that directory for what follows.
   let at = cwd && path.isAbsolute(cwd) ? cwd : null;
+  if (at && isClosed(at, dirs, true)) return true;
   let words = 0;
   let links = 0;
-  const named = (text: string, alwaysFollow: boolean): string | null => {
+  const named = (text: string, alwaysFollow: boolean, overWordLimit: boolean): string | null => {
     if (!text || text.length > 4096 || text.includes("\n")) return null;
     const file = path.isAbsolute(text) ? path.normalize(text) : at ? path.resolve(at, text) : null;
+    if (file && isClosed(file, dirs, false)) return "closed";
+    if (overWordLimit) {
+      return looksLikeV3Path(text) ? "closed" : file;
+    }
     if (!file) return null;
-    const follow = (alwaysFollow || text.includes("/")) && links < MAX_LINK_CHECKS;
-    if (follow) links++;
-    return isClosed(file, dirs, follow) ? "closed" : file;
+    if (links < MAX_LINK_CHECKS) {
+      // Always resolve symlinks for existing targets even on bare relative names without `/`.
+      const shouldResolve = alwaysFollow || text.includes("/") || fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
+      if (shouldResolve) {
+        links++;
+        if (isClosed(file, dirs, true)) return "closed";
+      }
+    } else if (looksLikeV3Path(text)) {
+      return "closed";
+    }
+    return file;
   };
   for (const tokens of simpleCommands(command)) {
     const moves = tokens[0] === "cd" || tokens[0] === "pushd";
     for (const [index, token] of tokens.entries()) {
       if (token === CONTINUED) continue;
-      if (++words > MAX_WORDS) return false;
+      const overWordLimit = ++words > MAX_WORDS;
       const word = expanded(token, alignHomeDir);
       const value = word.includes("=") ? word.slice(word.indexOf("=") + 1) : null; // VAR=path and --flag=path
       for (const text of value === null ? [word] : [word, value]) {
-        if (named(text, moves && index === 1) === "closed") return true;
+        if (named(text, moves && index === 1, overWordLimit) === "closed") return true;
       }
     }
     if (moves) {
       const target = tokens[1] === undefined ? home : tokens[1] === "-" ? null : expanded(tokens[1], alignHomeDir);
       at = target === null ? null : path.isAbsolute(target) ? path.normalize(target) : at ? path.resolve(at, target) : null;
+      if (at && isClosed(at, dirs, links < MAX_LINK_CHECKS)) return true;
     }
   }
   return false;
@@ -294,8 +319,10 @@ export function gateReason(item: { kind: string; target?: string | null }, align
   return null;
 }
 
-/** Argument names under which a tool takes a file or a directory. Matched without case, as a whole name or a part. */
-const PATH_ARGUMENT = /path|file|dir|folder|root|cwd|uri|location|notebook|workspace|source|destination/i;
+/** Argument names under which a tool takes a file, directory or path glob. Matched without case, as a whole name or a part. */
+const PATH_ARGUMENT = /path|file|dir|folder|root|cwd|uri|location|notebook|workspace|source|destination|pattern|glob/i;
+/** Argument names that carry a base directory for sibling relative paths or patterns. */
+const BASE_DIR_ARGUMENT = /path|dir|folder|root|cwd|location|workspace/i;
 /** Argument names that carry what goes into a file or to a model. Their text is content, never a path to open. */
 const CONTENT_ARGUMENT = /content|string|^(new|old)_?str$|^text$|^body$|^prompt$|^message$|^description$|^instructions?$|^explanation$|^task$/i;
 /** Argument names under which a shell tool takes the directory its command runs in. */
@@ -319,20 +346,41 @@ export function gateToolInput(input: unknown, alignHomeDir: string, ctx: GateCon
   const dirs = closedDirs(alignHomeDir);
   const cwd = ctx.cwd && path.isAbsolute(ctx.cwd) ? ctx.cwd : null;
   let seen = 0;
-  const walk = (value: unknown, key: string, depth: number): boolean => {
+  const walk = (value: unknown, key: string, depth: number, base: string | null): boolean => {
     if (typeof value === "string") {
-      if (++seen > MAX_STRINGS || !value || value.length > 4096 || value.includes("\n")) return false;
+      if (!value || value.length > 4096 || value.includes("\n")) return false;
       const names = PATH_ARGUMENT.test(key);
       if (!names && CONTENT_ARGUMENT.test(key)) return false;
+      const over = ++seen > MAX_STRINGS;
       const text = expanded(value, alignHomeDir);
-      const file = path.isAbsolute(text) ? path.normalize(text) : cwd && names ? path.resolve(cwd, text) : null;
-      return file !== null && isClosed(file, dirs, path.isAbsolute(text) || text.includes("/"));
+      if (path.isAbsolute(text)) {
+        const file = path.normalize(text);
+        return isClosed(file, dirs, !over) || (over && looksLikeV3Path(text));
+      }
+      if (!names) return false;
+      const bases = base && base !== cwd ? [base, ...(cwd ? [cwd] : [])] : (cwd ? [cwd] : []);
+      for (const b of bases) {
+        const file = path.resolve(b, text);
+        if (isClosed(file, dirs, !over)) return true;
+        if (dirs.some(dir => inside(b, dir) && spelled(text, path.relative(b, dir), true))) return true;
+      }
+      return over && looksLikeV3Path(text);
     }
     if (depth >= 4 || typeof value !== "object" || value === null) return false;
-    if (Array.isArray(value)) return value.some(entry => walk(entry, key, depth + 1));
-    return Object.entries(value).some(([name, entry]) => walk(entry, name, depth + 1));
+    if (Array.isArray(value)) return value.some(entry => walk(entry, key, depth + 1, base));
+    let nextBase = base;
+    for (const [name, entry] of Object.entries(value)) {
+      if (BASE_DIR_ARGUMENT.test(name) && typeof entry === "string") {
+        const candidate = expanded(entry, alignHomeDir);
+        if (path.isAbsolute(candidate)) {
+          nextBase = path.normalize(candidate);
+          break;
+        }
+      }
+    }
+    return Object.entries(value).some(([name, entry]) => walk(entry, name, depth + 1, nextBase));
   };
-  return walk(input, "", 0) ? CLOSED_FILE : null;
+  return walk(input, "", 0, cwd) ? CLOSED_FILE : null;
 }
 
 /** One tool call: its normalized items, and its arguments as sent. Null when nothing is stopped. Never throws. */

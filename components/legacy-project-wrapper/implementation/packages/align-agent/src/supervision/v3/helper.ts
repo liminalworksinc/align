@@ -26,6 +26,12 @@ const MAX_WINDOW_MS = 15 * 60_000;
 const EXIT_GRACE_MS = 5_000;
 const HELPER_ENV = Object.freeze(["PATH", "HOME", "TMPDIR", "LANG"]);
 const TRUNCATED_NOTE = "\n\n(Cut short here. The full content is longer than this window can show.)";
+// Same unsafe bidi and control scalars as ApprovalChallenge.swift's isUnsafeDetailScalar (allowing \n and \t).
+const UNSAFE_IN_DETAIL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+
+function sanitizeDetail(text: string): string {
+  return text.toWellFormed().replace(/\r\n?/g, "\n").replace(UNSAFE_IN_DETAIL, "");
+}
 
 // ---- Keys and signatures ---------------------------------------------------------------------------------------
 
@@ -170,9 +176,9 @@ function encodeChallenge(challenge: Challenge): string {
     return encoded;
   }
   // The detail is shown on request and is not part of what is signed. When it would push the file past the helper's
-  // limit it is cut short with a note saying so, so a long request can still be approved. An unpaired surrogate,
-  // which the helper's strict parser refuses, is replaced with U+FFFD for the same reason.
-  let detail = challenge.detail.toWellFormed();
+  // limit it is cut short with a note saying so, so a long request can still be approved. Unsafe bidi/control scalars
+  // and unpaired surrogates are removed/replaced so "View exact content" cannot spoof text or fail strict parsing.
+  let detail = sanitizeDetail(challenge.detail);
   for (let attempt = 0; attempt < 64; attempt++) {
     const encoded = canonicalJson({ ...fields, detail });
     if (Buffer.byteLength(encoded, "utf8") <= MAX_CHALLENGE_BYTES) return encoded;

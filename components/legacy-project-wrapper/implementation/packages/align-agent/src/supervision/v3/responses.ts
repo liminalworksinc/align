@@ -79,30 +79,67 @@ export function parseResponse(body: Buffer): (ModelResponse & { readonly truncat
 
     const texts: string[] = [];
     const toolCalls: ToolCall[] = [];
+    const outputItems: unknown[] = [];
     for (const item of response.output as unknown[]) {
       if (!isRecord(item) || typeof item.type !== "string") return null;
       if (item.type === "message" && item.role === "assistant") {
         if (!Array.isArray(item.content)) return null;
         let text: string | null = null;
+        const cleanContent: unknown[] = [];
         for (const part of item.content as unknown[]) {
           if (!isRecord(part)) return null;
-          if (part.type !== "output_text") continue;
-          if (typeof part.text !== "string") return null;
-          text = (text ?? "") + part.text;
+          if (part.type === "output_text") {
+            if (typeof part.text !== "string" || !part.text.isWellFormed()) return null;
+            text = (text ?? "") + part.text;
+            cleanContent.push(Object.freeze({ type: "output_text", text: part.text }));
+          } else if (part.type === "refusal" && typeof part.refusal === "string" && part.refusal.isWellFormed()) {
+            cleanContent.push(Object.freeze({ type: "refusal", refusal: part.refusal }));
+          }
         }
         if (text !== null) texts.push(text);
+        const cleanMessage: Record<string, unknown> = { type: "message", role: "assistant" };
+        if (typeof item.id === "string" && item.id && item.id.isWellFormed()) cleanMessage.id = item.id;
+        if (typeof item.status === "string" && item.status && item.status.isWellFormed()) cleanMessage.status = item.status;
+        cleanMessage.content = Object.freeze(cleanContent);
+        outputItems.push(Object.freeze(cleanMessage));
       } else if (item.type === "function_call") {
         const { call_id: id, name, arguments: args } = item;
         if (typeof id !== "string" || !id || typeof name !== "string" || !name || typeof args !== "string" ||
             !id.isWellFormed() || !name.isWellFormed() || !args.isWellFormed()) return null;
         toolCalls.push(Object.freeze({ id, name, arguments: args }));
+        const cleanCall: Record<string, unknown> = { type: "function_call" };
+        if (typeof item.id === "string" && item.id && item.id.isWellFormed()) cleanCall.id = item.id;
+        cleanCall.call_id = id;
+        cleanCall.name = name;
+        cleanCall.arguments = args;
+        if (typeof item.status === "string" && item.status && item.status.isWellFormed()) cleanCall.status = item.status;
+        outputItems.push(Object.freeze(cleanCall));
+      } else if (item.type === "reasoning") {
+        const cleanReasoning: Record<string, unknown> = { type: "reasoning" };
+        if (typeof item.id === "string" && item.id && item.id.isWellFormed()) cleanReasoning.id = item.id;
+        if (item.summary !== undefined) {
+          if (!Array.isArray(item.summary)) return null;
+          const cleanSummary: unknown[] = [];
+          for (const part of item.summary as unknown[]) {
+            if (!isRecord(part)) return null;
+            if (part.type === "summary_text" && typeof part.text === "string" && part.text.isWellFormed()) {
+              cleanSummary.push(Object.freeze({ type: "summary_text", text: part.text }));
+            }
+          }
+          cleanReasoning.summary = Object.freeze(cleanSummary);
+        }
+        if (typeof item.encrypted_content === "string" && item.encrypted_content.isWellFormed()) {
+          cleanReasoning.encrypted_content = item.encrypted_content;
+        }
+        if (typeof item.status === "string" && item.status && item.status.isWellFormed()) cleanReasoning.status = item.status;
+        outputItems.push(Object.freeze(cleanReasoning));
       }
     }
     const text = texts.join("\n");
     if (!text.isWellFormed()) return null;
     const usage = isRecord(response.usage) ? response.usage : {};
     return Object.freeze({
-      text, toolCalls: Object.freeze(toolCalls), outputItems: response.output as readonly unknown[],
+      text, toolCalls: Object.freeze(toolCalls), outputItems: Object.freeze(outputItems),
       inputTokens: tokenCount(usage.input_tokens), outputTokens: tokenCount(usage.output_tokens), truncated,
     });
   } catch { return null; }

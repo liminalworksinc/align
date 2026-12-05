@@ -962,7 +962,7 @@ test("the repo rule statement says each fact on its own line and binds exactly t
     "Results come back to Antigravity (which sends them to Google) and Claude Code (which sends them to Anthropic).",
     "Today's spending limit: $5.00.",
     "The first request is a review: 12 files, 48 KB, 3 secrets removed, 1 file left out.",
-    "Every change can be undone. Everything sent is listed by \"align receipt\".",
+    "Every change can be undone. Everything sent is listed by \"align v3 receipt\".",
   ]);
   assert.equal(binding, canonicalJson(REPO_BINDING));
   assert.equal(isSafeStatement(statement), true);

@@ -7,6 +7,13 @@ import fs from "node:fs";
 import path from "node:path";
 const dist = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "dist");
 for (const f of ["cli.js", "hook.js"]) fs.chmodSync(path.join(dist, f), 0o755);
+const helperSrc = path.join(dist, "..", "native", "align-confirm-helper", ".build", "release", "align-confirm-helper");
+if (fs.existsSync(helperSrc)) {
+  const helperDst = path.join(dist, "native", "align-confirm-helper");
+  fs.mkdirSync(path.dirname(helperDst), { recursive: true });
+  fs.copyFileSync(helperSrc, helperDst);
+  fs.chmodSync(helperDst, 0o755);
+}
 const files = [];
 const walk = (dir) => {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {

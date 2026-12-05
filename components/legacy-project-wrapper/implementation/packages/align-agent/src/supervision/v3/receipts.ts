@@ -204,7 +204,10 @@ export function pruneTransferBlobs(db: V3Db, home: string, olderThanMs: number, 
       const keep = new Set<string>();
       const open = db.prepare("SELECT history FROM v3_conversations WHERE state = 'open'").all() as { history: string }[];
       for (const { history } of open) {
-        for (const ref of JSON.parse(history) as { sha256?: unknown }[]) {
+        let parsed: unknown;
+        try { parsed = JSON.parse(history); } catch { continue; }
+        if (!Array.isArray(parsed)) continue;
+        for (const ref of parsed as { sha256?: unknown }[]) {
           if (typeof ref?.sha256 === "string") keep.add(ref.sha256);
         }
       }
@@ -220,6 +223,20 @@ export function pruneTransferBlobs(db: V3Db, home: string, olderThanMs: number, 
         if (!isSha256(sha256) || keep.has(sha256)) continue;
         try {
           fs.unlinkSync(blobPath(home, sha256));
+          removed++;
+        } catch { /* Already removed. */ }
+      }
+      // Also sweep closed-conversation history blobs and crash-orphaned blobs on disk older than the cutoff.
+      const blobsDir = path.join(home, "blobs");
+      let entries: string[] = [];
+      try { entries = fs.readdirSync(blobsDir); } catch { /* No blobs directory yet. */ }
+      for (const name of entries) {
+        if (!isSha256(name) || keep.has(name)) continue;
+        const file = path.join(blobsDir, name);
+        try {
+          const stat = fs.lstatSync(file);
+          if (!stat.isFile() || stat.mtimeMs >= cutoff) continue;
+          fs.unlinkSync(file);
           removed++;
         } catch { /* Already removed. */ }
       }

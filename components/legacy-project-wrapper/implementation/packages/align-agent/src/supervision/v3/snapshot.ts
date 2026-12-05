@@ -3,11 +3,12 @@
 // blob and tree. The repository's own objects are only read, as an alternate, and never by a command that writes
 // objects: git marks an object it is asked to write again by updating that file's time, wherever the object lives.
 import { isUtf8 } from "node:buffer";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { mostlyRedacted, redactForEgress } from "./redact.ts";
+import { REDACTED, mostlyRedacted, redactForEgress } from "./redact.ts";
 import { V3Refusal } from "./types.ts";
 import type { ExclusionReason, LeftOutReason, RedactionReport, Selection, Snapshot, SnapshotFile } from "./types.ts";
 import { wordMatcher, wordsInBytes } from "./words.ts";
@@ -25,10 +26,17 @@ export interface SnapshotOptions {
  */
 export function pruneSnapshotCache(cacheDir: string, olderThanMs: number, now: number): number {
   let removed = 0;
-  const newest = (dir: string): number => {
-    let at = fs.statSync(dir).mtimeMs;
+  const MAX_DEPTH = 4;
+  const newest = (dir: string, depth = 0): number => {
+    let at = fs.lstatSync(dir).mtimeMs;
+    if (depth >= MAX_DEPTH) return at;
     for (const name of fs.readdirSync(dir)) {
-      try { at = Math.max(at, fs.statSync(path.join(dir, name)).mtimeMs); } catch { /* gone meanwhile */ }
+      const child = path.join(dir, name);
+      try {
+        const stat = fs.lstatSync(child);
+        at = Math.max(at, stat.mtimeMs);
+        if (stat.isDirectory()) at = Math.max(at, newest(child, depth + 1));
+      } catch { /* gone meanwhile */ }
     }
     return at;
   };
@@ -45,7 +53,9 @@ export function pruneSnapshotCache(cacheDir: string, olderThanMs: number, now: n
       } catch { /* looked at again on the next sweep */ }
     }
   };
-  if (typeof cacheDir !== "string" || !path.isAbsolute(cacheDir) || !Number.isSafeInteger(olderThanMs) || olderThanMs <= 0) return 0;
+  if (typeof cacheDir !== "string" || !path.isAbsolute(cacheDir) ||
+      !Number.isSafeInteger(olderThanMs) || olderThanMs <= 0 ||
+      !Number.isSafeInteger(now) || now < 0) return 0;
   sweep(path.join(cacheDir, "objects"), () => true, olderThanMs);
   // A snapshot takes seconds. An index folder a day old belongs to a run that never finished.
   sweep(cacheDir, name => name.startsWith("index-"), Math.min(olderThanMs, 24 * 60 * 60_000));
@@ -76,11 +86,16 @@ const GIT_FLAGS = Object.freeze([
 const INHERITED_GIT_VARS = Object.freeze([
   "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
   "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES", "GIT_INDEX_VERSION",
+  "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF",
+  "ALIGN_OPENAI_API_KEY", "OPENAI_API_KEY",
 ]);
 
 function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const name of INHERITED_GIT_VARS) delete env[name];
+  for (const name of Object.keys(env)) {
+    if (name.startsWith("GIT_CONFIG_KEY_") || name.startsWith("GIT_CONFIG_VALUE_")) delete env[name];
+  }
   // GIT_NO_LAZY_FETCH keeps a partial clone from going to the network for an object it does not have.
   return {
     ...env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1", LC_ALL: "C",
@@ -100,12 +115,30 @@ function gitProgram(): string {
   if (gitFound !== null && gitFound.searched === searched) return gitFound.program;
   let program = "git";
   try {
-    const dir = execFileSync("git", ["--exec-path"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    const dir = execFileSync("git", ["--exec-path"], { encoding: "utf8", env: gitEnv(), stdio: ["ignore", "pipe", "ignore"] }).trim();
     const candidate = path.join(dir, "git");
     if (path.isAbsolute(candidate) && fs.statSync(candidate).isFile()) program = fs.realpathSync(candidate);
   } catch { /* the one on the PATH */ }
   gitFound = { searched, program };
   return program;
+}
+
+/** Overrides that neutralize any configured git clean/smudge/process filters before `git add`. */
+function disableFilterFlags(cwd: string, env: NodeJS.ProcessEnv): string[] {
+  const res = spawnSync(gitProgram(), [...GIT_FLAGS, "config", "--null", "--get-regexp", "^filter\\..*\\.(clean|smudge|process|required)$"],
+    { cwd, env, maxBuffer: 4 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+  if (res.status !== 0 || !res.stdout || res.stdout.length === 0) return [];
+  const seen = new Set<string>();
+  const flags: string[] = [];
+  for (const item of nulList(res.stdout)) {
+    const text = item.toString("utf8");
+    const nl = text.indexOf("\n");
+    const key = nl === -1 ? text : text.slice(0, nl);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    flags.push("-c", key.toLowerCase().endsWith(".required") ? `${key}=false` : `${key}=`);
+  }
+  return flags;
 }
 
 interface GitFailure { readonly status: number | null; readonly stderr: string }
@@ -193,6 +226,39 @@ function snapshotEnv(snapshot: Snapshot): NodeJS.ProcessEnv {
 }
 
 interface IndexEntry { readonly mode: string; readonly blob: string; readonly raw: Buffer; readonly path: string; readonly validName: boolean }
+
+interface RawDiffEntry {
+  readonly oldMode: string;
+  readonly newMode: string;
+  readonly oldSha: string;
+  readonly newSha: string;
+  readonly status: string;
+  readonly path: string;
+}
+
+const ALL_ZERO_SHA = /^0+$/;
+
+/** Parse `git diff-index --raw --no-renames -z` or `git diff-tree -r --raw --no-renames -z`. */
+function parseRawDiff(out: Buffer): RawDiffEntry[] {
+  const entries: RawDiffEntry[] = [];
+  let at = 0;
+  while (at < out.length) {
+    const metaEnd = out.indexOf(0, at);
+    if (metaEnd === -1) break;
+    const pathEnd = out.indexOf(0, metaEnd + 1);
+    const stop = pathEnd === -1 ? out.length : pathEnd;
+    const meta = out.toString("latin1", at, metaEnd);
+    if (meta.startsWith(":")) {
+      const parts = meta.slice(1).split(" ");
+      if (parts.length >= 5) {
+        const rel = out.subarray(metaEnd + 1, stop).toString("utf8");
+        entries.push({ oldMode: parts[0], newMode: parts[1], oldSha: parts[2], newSha: parts[3], status: parts[4], path: rel });
+      }
+    }
+    at = stop + 1;
+  }
+  return entries;
+}
 
 /** Parse `git ls-files -s -z`. Paths stay as bytes too, so an entry with an odd name can still be removed exactly. */
 function parseIndex(out: Buffer): IndexEntry[] {
@@ -306,9 +372,11 @@ export function isBinary(bytes: Uint8Array): boolean {
  * It starts from HEAD instead when the index cannot be used, and when the snapshot is limited to some paths: every
  * other path must then show the last commit, not what happens to be staged.
  */
-function seedIndex(top: string, layout: Layout, read: NodeJS.ProcessEnv, indexFile: string, paths: readonly string[] | null): Buffer[] {
+function seedIndex(
+  top: string, layout: Layout, read: NodeJS.ProcessEnv, indexFile: string, paths: readonly string[] | null, filterFlags: readonly string[],
+): Buffer[] {
   const stale = (): Buffer[] =>
-    nulList(git(top, read, ["diff-files", "--name-only", "-z", "--ignore-submodules=all", "--", ...(paths ?? [])]));
+    nulList(git(top, read, [...filterFlags, "diff-files", "--name-only", "-z", "--ignore-submodules=all", "--", ...(paths ?? [])]));
   if (paths === null) {
     try {
       // A split index keeps most entries in a shared file that git touches on every read.
@@ -593,8 +661,9 @@ export function buildSnapshot(repoRoot: string, options: SnapshotOptions): Snaps
     const indexFile = path.join(scratch, "index");
     const env = objectEnvFor(layout.objects, objectDir, { GIT_INDEX_FILE: indexFile });
     const write = writeEnvFor(objectDir, { GIT_INDEX_FILE: indexFile });
+    const filterFlags = disableFilterFlags(top, env);
     const limited = options.paths && options.paths.length > 0 ? [...options.paths] : null;
-    const stale = seedIndex(top, layout, env, indexFile, limited);
+    const stale = seedIndex(top, layout, env, indexFile, limited, filterFlags);
     // A file that usually holds credentials is never read into the cache: not the version that is staged and not the
     // file in the folder. It is left out by its name, as it would be after being read.
     const guarded = (raw: Buffer): boolean => isDenyListed(raw.toString("utf8"));
@@ -629,11 +698,43 @@ export function buildSnapshot(repoRoot: string, options: SnapshotOptions): Snaps
       skip(raw);
       excluded.set(relative, "too_large");
     }
-    git(top, write, ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], nulJoin([...pathspecs, ...skipped]));
+    git(top, write, [...filterFlags, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], nulJoin([...pathspecs, ...skipped]));
     // Every path whose content or mode differs from the last commit, before anything is left out.
-    const differing = new Set(nulList(git(top, env, ["diff-index", "--cached", "--name-only", "--no-renames", "-z", "HEAD", "--"]))
-      .map((raw) => raw.toString("utf8")));
+    const rawChanges = parseRawDiff(git(top, env, [...filterFlags, "diff-index", "--cached", "--raw", "--no-renames", "-z", "HEAD", "--"]));
+    const differing = new Set(rawChanges.map((entry) => entry.path));
     const dirty = skipped.length > 0 || differing.size > 0;
+
+    // Inspect HEAD-side entries in `differing` so deleted or replaced symlinks, submodules, oversized, or binary
+    // files never leak their old contents in a deletion/replacement diff.
+    const known = knownContent(keptDir);
+    const headHeld = new Set<string>();
+    const headToCheck: RawDiffEntry[] = [];
+    for (const entry of rawChanges) {
+      if (isDenyListed(entry.path) || entry.oldMode === "120000" || entry.oldMode === "160000") {
+        headHeld.add(entry.path);
+      } else if ((entry.oldMode === "100644" || entry.oldMode === "100755") && !ALL_ZERO_SHA.test(entry.oldSha)) {
+        const was = known.get(entry.oldSha);
+        if (typeof was === "string") headHeld.add(entry.path);
+        else if (was === undefined) headToCheck.push(entry);
+      }
+    }
+    if (headToCheck.length > 0) {
+      const oldIds = [...new Set(headToCheck.map((entry) => entry.oldSha))];
+      const oldSizes = blobSizes(top, env, oldIds);
+      const badOld = new Set<string>();
+      const oldToRead: (readonly [string, number])[] = [];
+      for (const id of oldIds) {
+        const sz = oldSizes.get(id) ?? 0;
+        if (sz > MAX_FILE_BYTES) badOld.add(id);
+        else oldToRead.push([id, sz]);
+      }
+      eachBlob(top, env, oldToRead, (id, bytes) => {
+        if (isBinary(bytes)) badOld.add(id);
+      });
+      for (const entry of headToCheck) {
+        if (badOld.has(entry.oldSha)) headHeld.add(entry.path);
+      }
+    }
 
     // The same tree as an earlier request: which of its files are sent was worked out then.
     const listing = git(top, env, ["ls-files", "-s", "-z"]);
@@ -644,7 +745,7 @@ export function buildSnapshot(repoRoot: string, options: SnapshotOptions): Snaps
       snapshotEnvs.set(snapshot, readEnv);
       snapshotChanges.set(snapshot, differing);
       snapshotAbsent.set(snapshot, new Set(snapshot.excluded.map((entry) => entry.path)));
-      snapshotHeld.set(snapshot, [...differing].filter(isDenyListed));
+      snapshotHeld.set(snapshot, [...headHeld]);
       if (content.size > 0) snapshotContent.set(snapshot, content);
       return snapshot;
     };
@@ -674,7 +775,6 @@ export function buildSnapshot(repoRoot: string, options: SnapshotOptions): Snaps
       else candidates.push(entry);
     }
     // Only content no kept answer has seen is sized and read. What was found for a content id before still holds.
-    const known = knownContent(keptDir);
     const unseen = [...new Set(candidates.map((entry) => entry.blob))].filter((id) => !known.has(id));
     const sizes = blobSizes(top, env, unseen);
     const toRead = unseen.filter((id) => (sizes.get(id) ?? 0) <= MAX_FILE_BYTES).map((id) => [id, sizes.get(id) ?? 0] as const);
@@ -697,10 +797,10 @@ export function buildSnapshot(repoRoot: string, options: SnapshotOptions): Snaps
         seen.set(entry.blob, reason);
       } else files.push(Object.freeze({ path: entry.path, blob: entry.blob, bytes: typeof was === "number" ? was : sizes.get(entry.blob) ?? 0, mode: entry.mode }));
     }
-    if (remove.length > 0) git(top, write, ["update-index", "--force-remove", "-z", "--stdin"], nulJoin(remove));
+    if (remove.length > 0) git(top, write, [...filterFlags, "update-index", "--force-remove", "-z", "--stdin"], nulJoin(remove));
     seedTrees(top, env, write, objectDir, baseCommit);
     // Blobs of unchanged files live only in the repository, which this command cannot see.
-    const treeId = line(git(top, write, ["write-tree", "--missing-ok"]));
+    const treeId = line(git(top, write, [...filterFlags, "write-tree", "--missing-ok"]));
 
     files.sort(byPath);
     const leftOut = [...excluded].map(([p, reason]) => Object.freeze({ path: p, reason })).sort(byPath);
@@ -781,8 +881,9 @@ function diffPaths(snapshot: Snapshot): string[] | null {
   const absent = snapshotAbsent.get(snapshot);
   const held = snapshotHeld.get(snapshot);
   if (!changes || !absent || !held) return null;
+  const heldSet = new Set(held);
   const shown = new Set<string>();
-  for (const changed of changes) if (!absent.has(changed) && !isDenyListed(changed)) shown.add(changed);
+  for (const changed of changes) if (!absent.has(changed) && !heldSet.has(changed) && !isDenyListed(changed)) shown.add(changed);
   if (shown.size === 0) return [];
   const notItsFolders = (heldBack: string): void => {
     for (let cut = heldBack.lastIndexOf("/"); cut > 0; cut = heldBack.lastIndexOf("/", cut - 1)) shown.delete(heldBack.slice(0, cut));
@@ -796,22 +897,21 @@ function diffPaths(snapshot: Snapshot): string[] | null {
  * The diff of the snapshot against the last commit, asked for by path. It stops once it holds more than `maxBytes`:
  * the caller drops a diff that large whole. Paths in one command are compared with each other for renames.
  */
-function rawDiff(snapshot: Snapshot, maxBytes = Number.POSITIVE_INFINITY): Buffer {
-  const allowed = diffPaths(snapshot);
-  if (allowed === null || allowed.length === 0) return Buffer.alloc(0);
+function rawDiffForPaths(snapshot: Snapshot, paths: readonly string[], maxBytes = Number.POSITIVE_INFINITY): Buffer {
+  if (paths.length === 0) return Buffer.alloc(0);
   const env = snapshotEnv(snapshot);
   const parts: Buffer[] = [];
   let total = 0;
-  for (let from = 0; from < allowed.length && total <= maxBytes;) {
+  for (let from = 0; from < paths.length && total <= maxBytes;) {
     let to = from;
     let bytes = 0;
-    while (to < allowed.length && to - from < DIFF_PATHS && (to === from || bytes + Buffer.byteLength(allowed[to]) <= DIFF_PATH_BYTES)) {
-      bytes += Buffer.byteLength(allowed[to]);
+    while (to < paths.length && to - from < DIFF_PATHS && (to === from || bytes + Buffer.byteLength(paths[to]) <= DIFF_PATH_BYTES)) {
+      bytes += Buffer.byteLength(paths[to]);
       to++;
     }
     // A literal path from the top of the repository: no character in a file's name is read as a pattern.
     const part = git(snapshot.repoRoot, env, [
-      ...DIFF_FLAGS, snapshot.baseCommit, snapshot.treeId, "--", ...allowed.slice(from, to).map((changed) => `:(top,literal)${changed}`),
+      ...DIFF_FLAGS, snapshot.baseCommit, snapshot.treeId, "--", ...paths.slice(from, to).map((changed) => `:(top,literal)${changed}`),
     ]);
     parts.push(part);
     total += part.length;
@@ -821,12 +921,132 @@ function rawDiff(snapshot: Snapshot, maxBytes = Number.POSITIVE_INFINITY): Buffe
 }
 
 /**
+ * Redacts full HEAD and snapshot blobs of changed files before diffing so `--unified=3` context can never slice
+ * multiline secrets or PEM blocks, and drops `mostlyRedacted` files from the diff altogether. When no changed blob
+ * requires redaction, falls back directly to the fast tree-to-tree diff path.
+ */
+function redactedDiff(snapshot: Snapshot, maxBytes = Number.POSITIVE_INFINITY): { readonly text: string; readonly redactions: number } | null {
+  const allowed = diffPaths(snapshot);
+  if (allowed === null || allowed.length === 0) return null;
+  const env = snapshotEnv(snapshot);
+  const allowedSet = new Set(allowed);
+  const diffEntries: RawDiffEntry[] = [];
+  for (let from = 0; from < allowed.length;) {
+    let to = from;
+    let bytes = 0;
+    while (to < allowed.length && to - from < DIFF_PATHS && (to === from || bytes + Buffer.byteLength(allowed[to]) <= DIFF_PATH_BYTES)) {
+      bytes += Buffer.byteLength(allowed[to]);
+      to++;
+    }
+    const out = git(snapshot.repoRoot, env, [
+      "diff-tree", "-r", "--raw", "--no-renames", "-z", snapshot.baseCommit, snapshot.treeId, "--",
+      ...allowed.slice(from, to).map((changed) => `:(top,literal)${changed}`),
+    ]);
+    for (const entry of parseRawDiff(out)) {
+      if (allowedSet.has(entry.path)) diffEntries.push(entry);
+    }
+    from = to;
+  }
+  if (diffEntries.length === 0) return null;
+
+  const blobIds = new Set<string>();
+  for (const entry of diffEntries) {
+    if (!ALL_ZERO_SHA.test(entry.oldSha) && (entry.oldMode === "100644" || entry.oldMode === "100755")) blobIds.add(entry.oldSha);
+    if (!ALL_ZERO_SHA.test(entry.newSha) && (entry.newMode === "100644" || entry.newMode === "100755")) blobIds.add(entry.newSha);
+  }
+  const sizes = blobSizes(snapshot.repoRoot, env, [...blobIds]);
+  const toRead: (readonly [string, number])[] = [];
+  const dropBlob = new Set<string>();
+  for (const id of blobIds) {
+    const sz = sizes.get(id) ?? 0;
+    if (sz > MAX_FILE_BYTES) dropBlob.add(id);
+    else toRead.push([id, sz]);
+  }
+  const redactedBlobs = new Map<string, { readonly count: number; readonly bytes: Buffer }>();
+  eachBlob(snapshot.repoRoot, env, toRead, (id, bytes) => {
+    if (isBinary(bytes)) { dropBlob.add(id); return; }
+    const rep = redactForEgress(bytes.toString("utf8"));
+    if (mostlyRedacted(rep)) { dropBlob.add(id); return; }
+    if (rep.count > 0) redactedBlobs.set(id, { count: rep.count, bytes: Buffer.from(rep.text, "utf8") });
+  });
+
+  const kept: RawDiffEntry[] = [];
+  let anyRedacted = false;
+  let blobRedactionBudget = 0;
+  for (const entry of diffEntries) {
+    const oldPresent = !ALL_ZERO_SHA.test(entry.oldSha);
+    const newPresent = !ALL_ZERO_SHA.test(entry.newSha);
+    if ((oldPresent && dropBlob.has(entry.oldSha)) || (newPresent && dropBlob.has(entry.newSha))) continue;
+    if ((oldPresent && entry.oldMode !== "100644" && entry.oldMode !== "100755") ||
+        (newPresent && entry.newMode !== "100644" && entry.newMode !== "100755")) continue;
+    kept.push(entry);
+    const oldRed = oldPresent ? redactedBlobs.get(entry.oldSha) : undefined;
+    const newRed = newPresent ? redactedBlobs.get(entry.newSha) : undefined;
+    if (oldRed || newRed) {
+      anyRedacted = true;
+      blobRedactionBudget += (oldRed?.count ?? 0) + (newRed?.count ?? 0);
+    }
+  }
+  if (kept.length === 0) return null;
+
+  if (!anyRedacted) {
+    const keptPaths = kept.map((entry) => entry.path).sort();
+    const raw = rawDiffForPaths(snapshot, keptPaths, maxBytes);
+    if (raw.length === 0 || raw.length > maxBytes) return null;
+    const finalReport = redactForEgress(raw.toString("utf8"));
+    return { text: finalReport.text, redactions: finalReport.count };
+  }
+
+  // At least one changed blob had secrets redacted: diff the pre-redacted trees in a temporary object directory.
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "align-v3-diff-"));
+  try {
+    const scratchObj = path.join(scratch, "objects");
+    for (const dir of [scratchObj, path.join(scratchObj, "info"), path.join(scratchObj, "pack")]) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+    const scratchWrite = writeEnvFor(scratchObj);
+    const remapped = new Map<string, string>();
+    for (const [origId, red] of redactedBlobs) {
+      const needed = kept.some((entry) => entry.oldSha === origId || entry.newSha === origId);
+      if (!needed) continue;
+      remapped.set(origId, line(git(snapshot.repoRoot, scratchWrite, ["hash-object", "-w", "--stdin"], red.bytes)));
+    }
+    const buildTree = (indexName: string, side: "old" | "new"): string => {
+      const idx = path.join(scratch, indexName);
+      const idxEnv = writeEnvFor(scratchObj, { GIT_INDEX_FILE: idx });
+      const rows: Buffer[] = [];
+      for (const entry of kept) {
+        const mode = side === "old" ? entry.oldMode : entry.newMode;
+        const origSha = side === "old" ? entry.oldSha : entry.newSha;
+        if (ALL_ZERO_SHA.test(origSha)) continue;
+        const sha = remapped.get(origSha) ?? origSha;
+        rows.push(Buffer.from(`${mode} ${sha}\t${entry.path}\0`, "utf8"));
+      }
+      if (rows.length > 0) git(snapshot.repoRoot, idxEnv, ["update-index", "-z", "--index-info"], Buffer.concat(rows));
+      return line(git(snapshot.repoRoot, idxEnv, ["write-tree", "--missing-ok"]));
+    };
+    const oldTree = buildTree("old.index", "old");
+    const newTree = buildTree("new.index", "new");
+    const repoAlt = env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
+    const alt = repoAlt ? `${alternateEntry(snapshot.objectDir)}${path.delimiter}${repoAlt}` : alternateEntry(snapshot.objectDir);
+    const diffEnv = gitEnv({ GIT_OBJECT_DIRECTORY: scratchObj, GIT_ALTERNATE_OBJECT_DIRECTORIES: alt });
+    const diffBuf = git(snapshot.repoRoot, diffEnv, [...DIFF_FLAGS, oldTree, newTree]);
+    if (diffBuf.length === 0 || diffBuf.length > maxBytes) return null;
+    const finalReport = redactForEgress(diffBuf.toString("utf8"));
+    const markersInDiff = finalReport.text.split(REDACTED).length - 1;
+    const preRedactions = Math.min(blobRedactionBudget, markersInDiff);
+    return { text: finalReport.text, redactions: preRedactions + finalReport.count };
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+/**
  * Redacted unified diff of the snapshot against its base commit, limited to included files. Null when identical, and
  * for a snapshot that was not built or narrowed here.
  */
 export function snapshotDiff(snapshot: Snapshot): string | null {
-  const raw = rawDiff(snapshot);
-  return raw.length === 0 ? null : redactForEgress(raw.toString("utf8")).text;
+  return redactedDiff(snapshot)?.text ?? null;
 }
 
 // ---- Materializing ---------------------------------------------------------------------------------------------
@@ -943,14 +1163,12 @@ export function selectForBudget(snapshot: Snapshot, prompt: string, limitBytes: 
   // The diff goes first and whole. One that cannot fit is dropped, never cut. A raw diff several times the budget
   // is dropped without scanning it: redaction would have to remove most of it for it to fit.
   let diff: string | null = null;
-  let diffReport: RedactionReport | null = null;
   const largest = limit * 4 + 1024 * 1024;
-  const raw = rawDiff(snapshot, largest);
-  if (raw.length > 0 && raw.length <= largest) diffReport = redactForEgress(raw.toString("utf8"));
-  if (diffReport && utf8Bytes(diffSection(diffReport.text)) <= limit) {
-    diff = diffReport.text;
+  const diffResult = redactedDiff(snapshot, largest);
+  if (diffResult && utf8Bytes(diffSection(diffResult.text)) <= limit) {
+    diff = diffResult.text;
     used = utf8Bytes(diffSection(diff));
-    redactions += diffReport.count;
+    redactions += diffResult.redactions;
   }
 
   // Which files changed since the last commit. The snapshot found that out when it was built. One that was put

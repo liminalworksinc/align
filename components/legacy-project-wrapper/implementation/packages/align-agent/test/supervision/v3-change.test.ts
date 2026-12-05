@@ -97,10 +97,18 @@ test("a file edited while the request runs sends the change to a branch and leav
   assert.doesNotMatch(repo.git("log", "-1", "--format=%B", result.branch!), /align|codex|openai|claude|gpt/i);
 });
 
-test("asking for a branch keeps uncommitted work as its own commit under the change", async () => {
+test("asking for a branch keeps tracked uncommitted work as its own commit and leaves untracked and mostly_redacted files out", async () => {
   const s = await makeStack(scratch, { localRunner: true });
-  const repo = syntheticRepo(scratch, { "src/app.ts": APP, "docs/old.md": "old\n" });
-  repo.write("src/extra.ts", "export const extra = 1;\n"); // untracked
+  const repo = syntheticRepo(scratch, {
+    "src/app.ts": APP,
+    "src/wip.ts": "export const wip = 1;\n",
+    "docs/old.md": "old\n",
+    "src/tracked-secret.txt": "placeholder\n",
+  });
+  repo.write("src/wip.ts", "export const wip = 2;\n"); // tracked dirty file (in seed.files)
+  repo.write("src/extra.ts", "export const extra = 1;\n"); // unrelated untracked file
+  repo.write("src/tracked-secret.txt", `${PLANTED_TOKEN}\n`); // tracked dirty mostly_redacted file
+  repo.write("src/untracked-secret.txt", `${PLANTED_TOKEN}\n`); // untracked mostly_redacted file
   fs.rmSync(path.join(repo.root, "docs/old.md")); // deleted, not committed
   s.replies.push(...fixAdd());
 
@@ -111,8 +119,9 @@ test("asking for a branch keeps uncommitted work as its own commit under the cha
   assert.equal(repo.read("src/app.ts"), APP, "the working tree was not touched");
   const log = repo.git("log", "--format=%s", result.branch!).split("\n");
   assert.deepEqual(log, ["Fix the add function.", "Uncommitted work at the time of the request", "Synthetic first commit"]);
-  assert.equal(repo.git("show", `${result.branch}~1:src/extra.ts`), "export const extra = 1;");
-  assert.equal(repo.git("ls-tree", "-r", "--name-only", result.branch!), "src/app.ts\nsrc/extra.ts");
+  assert.equal(repo.git("show", `${result.branch}~1:src/wip.ts`), "export const wip = 2;");
+  assert.equal(repo.git("show", `${result.branch}~1:src/tracked-secret.txt`), "placeholder", "mostly_redacted edit must never be staged");
+  assert.equal(repo.git("ls-tree", "-r", "--name-only", result.branch!), "src/app.ts\nsrc/tracked-secret.txt\nsrc/wip.ts");
   assert.deepEqual(repo.git("show", "--name-only", "--format=", result.branch!).split("\n"), ["src/app.ts"]);
 });
 
@@ -392,6 +401,166 @@ test("tool mistakes are answered, not fatal, and reasoning items are resent with
   assert.match(last, /there is no tool named launch_missiles/);
   assert.match(last, /"type":"reasoning"/);
   assert.match(last, /"encrypted_content":"opaque"/);
+});
+
+test("hookDirectories resolves nonexistent core.hooksPath under a symlinked repoRoot", () => {
+  const realRepo = syntheticRepo(scratch, { "src/app.ts": APP });
+  realRepo.git("config", "core.hooksPath", "future/hooks");
+  const symlinkRoot = path.join(scratch, `symlink-repo-${Date.now()}`);
+  fs.symlinkSync(realRepo.root, symlinkRoot);
+  assert.ok(hookDirectories(symlinkRoot).includes("future/hooks"), "nonexistent hooksPath under symlinked repoRoot must be detected");
+});
+
+test("clip-after-redact prevents secrets straddling clip boundaries and renderDiff never slices multiline PEMs", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const pemLine1 = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQsyntheticPem01";
+  const pemLine2 = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQsyntheticPem02";
+  const pemLine3 = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQsyntheticPem03";
+  const pem = `-----BEGIN PRIVATE KEY-----\n${pemLine1}\n${pemLine2}\n${pemLine3}\n-----END PRIVATE KEY-----`;
+  const pemFile = [
+    ...Array.from({ length: 14 }, (_, i) => `export const setting${i} = "ordinary-configuration-value-${i}";`),
+    "export const meta = 1;",
+    "export const key = `",
+    pem,
+    "`;",
+    "export const port = 8080;",
+    "export const ok = true;",
+    "",
+  ].join("\n");
+  // Scripts in the repo assemble the synthetic PEM at runtime (avoiding putting secrets in tool_call arguments).
+  const b64Pem = Buffer.from(pem, "utf8").toString("base64");
+  const emitTool = `const pem = Buffer.from("${b64Pem}", "base64").toString("utf8"); process.stdout.write("a".repeat(65500) + pem + "\\n");\n`;
+  const emitTest = `const pem = Buffer.from("${b64Pem}", "base64").toString("utf8"); process.stdout.write("t".repeat(15970) + pem + "\\n");\n`;
+  const repo = syntheticRepo(scratch, {
+    "src/pem.ts": pemFile,
+    "src/app.ts": APP,
+    "emit-tool.js": emitTool,
+    "emit-test.js": emitTest,
+  });
+  // Summary with a secret straddling the 8 KB history clip boundary.
+  const longSummary = `${"summary ".repeat(995)}${pem}`;
+  s.replies.push(
+    toolReply("run", { command: "node emit-tool.js" }),
+    toolReply("apply_patch", { path: "src/pem.ts", action: "edit", edits: [{ old: "port = 8080", new: "port = 9090" }] }),
+    textReply(longSummary),
+  );
+  const result = await change(s.rt, ask(repo.root, { testCommand: "node emit-test.js" }));
+  assert.equal(result.landed, "applied");
+  assert.equal(repo.read("src/pem.ts"), pemFile.replace("8080", "9090"), "real PEM preserved on disk");
+  const allOut = [...s.transport.sent.map(b => b.toString("utf8")), ...storedBlobs(s.home), result.result].join("\n");
+  for (const piece of [pemLine1, pemLine2, pemLine3]) {
+    assert.equal(allOut.includes(piece), false, `PEM line leaked: ${piece}`);
+  }
+});
+
+test("macOS case-insensitive collisions are dropped and case-only renames are handled safely via branch", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, "docs/Keep.md": "keep\n" });
+  // Simulate a case-sensitive Linux container returning colliding paths (`src/dup.ts` + `src/Dup.ts` and `docs/keep.md` alongside `docs/Keep.md`).
+  const runner = s.rt.runner();
+  const origTake = runner.take.bind(runner);
+  runner.take = async () => {
+    const sess = await origTake();
+    const origReq = sess.request.bind(sess);
+    sess.request = async (op, payload, timeoutMs) => {
+      if (op === "get") {
+        const synthetic = new Map<string, string>([
+          ["src/dup.ts", Buffer.from("export const a = 1;\n").toString("base64")],
+          ["src/Dup.ts", Buffer.from("export const b = 2;\n").toString("base64")],
+          ["docs/keep.md", Buffer.from("clobber\n").toString("base64")],
+        ]);
+        const reqPaths = payload.paths as string[];
+        const realPaths = reqPaths.filter(p => !synthetic.has(p));
+        const realFiles = realPaths.length > 0
+          ? ((await origReq("get", { paths: realPaths }, timeoutMs)).files as { path: string; data: string }[])
+          : [];
+        const extra = reqPaths.filter(p => synthetic.has(p)).map(p => ({ path: p, data: synthetic.get(p)! }));
+        return { ok: true, files: [...realFiles, ...extra] };
+      }
+      const res = await origReq(op, payload, timeoutMs);
+      if (op === "manifest" && Array.isArray(res.files)) {
+        res.files = [
+          ...res.files,
+          { path: "src/dup.ts", type: "file", exec: false, size: 19, sha256: "a".repeat(64) },
+          { path: "src/Dup.ts", type: "file", exec: false, size: 19, sha256: "b".repeat(64) },
+          { path: "docs/keep.md", type: "file", exec: false, size: 8, sha256: "c".repeat(64) },
+        ];
+      }
+      return res;
+    };
+    return sess;
+  };
+  s.replies.push(...fixAdd());
+  const r1 = await change(s.rt, ask(repo.root));
+  assert.equal(r1.landed, "applied");
+  assert.equal(r1.files_changed, 1);
+  assert.equal(r1.files_dropped, 3);
+  assert.equal(repo.read("src/app.ts"), FIXED);
+  assert.equal(repo.read("docs/Keep.md"), "keep\n");
+  assert.match(r1.result, /src\/dup\.ts: collides with another path differing only in letter case/);
+  assert.match(r1.result, /src\/Dup\.ts: collides with another path differing only in letter case/);
+  assert.match(r1.result, /docs\/keep\.md: collides with an existing repository path differing only in letter case/);
+
+  // Clean case-only rename (`src/app.ts` -> `src/App.ts`): handled safely via branch without data loss!
+  const s2 = await makeStack(scratch, { localRunner: true });
+  const repo2 = syntheticRepo(scratch, { "src/app.ts": APP });
+  s2.replies.push(
+    toolReply("apply_patch", { path: "src/app.ts", action: "delete" }),
+    toolReply("apply_patch", { path: "src/App.ts", action: "write", content: FIXED }),
+    textReply("Renamed src/app.ts to src/App.ts."),
+  );
+  const r2 = await change(s2.rt, ask(repo2.root, { session: "session-case-rename" }));
+  assert.equal(r2.landed, "branch");
+  assert.equal(r2.files_changed, 2);
+  assert.match(r2.result, /case-only rename/);
+  assert.equal(repo2.git("ls-tree", "-r", "--name-only", r2.branch!), "src/App.ts");
+  assert.equal(repo2.git("show", `${r2.branch}:src/App.ts`), FIXED.trimEnd());
+});
+
+test("ctx.stillAuthorized is enforced before runTool/testCommand/collectChanges, and malformed manifest/get throws RunnerError", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  // Pause right before testCommand executes (after model finished tool calls).
+  const [read, patch, done] = fixAdd();
+  let testRan = false;
+  const runner = s.rt.runner();
+  const origTake = runner.take.bind(runner);
+  runner.take = async () => {
+    const sess = await origTake();
+    const origReq = sess.request.bind(sess);
+    sess.request = async (op, payload, timeoutMs) => {
+      if (op === "run" && payload.command === "echo should-not-run") testRan = true;
+      return origReq(op, payload, timeoutMs);
+    };
+    return sess;
+  };
+  s.replies.push(read, patch, lateReply(done, () => { pause(s.rt.cfg, { PATH: "" }); }));
+  assert.equal(await refusal(change(s.rt, ask(repo.root, { testCommand: "echo should-not-run" }))), "paused");
+  assert.equal(testRan, false, "testCommand must not run after pause");
+  endPause(s.rt.cfg);
+
+  // Malformed `get` response (`files: [null]`) must be converted cleanly to `runner_unavailable`, not uncaught TypeError.
+  const s2 = await makeStack(scratch, { localRunner: true });
+  const repo2 = syntheticRepo(scratch, { "src/app.ts": APP });
+  const runner2 = s2.rt.runner();
+  const origTake2 = runner2.take.bind(runner2);
+  runner2.take = async () => {
+    const sess = await origTake2();
+    const origReq = sess.request.bind(sess);
+    sess.request = async (op, payload, timeoutMs) => {
+      if (op === "get") return { ok: true, files: [null] };
+      if (op === "manifest") {
+        const res = await origReq(op, payload, timeoutMs);
+        // Also duplicate entries in manifest to verify dedupe doesn't break.
+        if (Array.isArray(res.files)) res.files = [...res.files, ...res.files];
+        return res;
+      }
+      return origReq(op, payload, timeoutMs);
+    };
+    return sess;
+  };
+  s2.replies.push(...fixAdd());
+  assert.equal(await refusal(change(s2.rt, ask(repo2.root))), "runner_unavailable");
 });
 
 // ---- The same pipeline in the sealed container ---------------------------------------------------------------------

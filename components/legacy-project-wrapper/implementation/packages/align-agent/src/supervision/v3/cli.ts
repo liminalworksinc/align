@@ -1,11 +1,12 @@
 // `align v3 <command>`: the one switch for the live v3 path and the commands that go with it. Nothing here can
 // approve a transfer: approval comes only from a signed decision made in the native window.
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { agentMayRead } from "../../hooks/siblings.ts";
 import { repoFolder } from "./ask.ts";
 import { MODEL_PREFERENCE, enabledMarker, loadV3Config, pricesFor, readOpenAIKey, v3EnabledAt, v3Home } from "./config.ts";
 import { undoLast } from "./land.ts";
@@ -71,6 +72,8 @@ export interface V3CliDeps {
   readonly workspaceHome?: string | null;
   /** Tests inject this. Production reaches the Align server this Mac is signed in to. */
   readonly relayWire?: RelayWire;
+  /** Whether a person is at an interactive terminal (never an agent shell). Defaults from TTY + agent shell check. */
+  readonly personPresent?: boolean;
 }
 
 /** A command that cannot go on: what happened, the one next step, and the exit code. */
@@ -104,12 +107,32 @@ function noMore(args: string[]): void {
   if (args.length) throw new Stop(`Unexpected argument: ${args[0]}`, "Run `align v3 help`.", 2);
 }
 
+function isPersonPresent(env: NodeJS.ProcessEnv, deps: V3CliDeps): boolean {
+  if (deps.personPresent !== undefined) return deps.personPresent;
+  // Tests that inject a software helper run without a TTY unless they explicitly pass personPresent.
+  if (deps.helper !== undefined) return true;
+  return !agentMayRead(!!process.stdout.isTTY && !!process.stdin.isTTY, env);
+}
+function requirePerson(what: string, env: NodeJS.ProcessEnv, deps: V3CliDeps): void {
+  if (!isPersonPresent(env, deps)) {
+    throw new Stop(`${what} can only be run by a person in their own terminal.`, "Run this command yourself in a terminal; an agent can't run it.", 1);
+  }
+}
+
 /** Write a secret so that it is never readable by another user, not even for a moment. */
 function writeSecret(file: string, value: string): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${value}\n`, { mode: 0o600, flag: "wx" });
-  fs.renameSync(tmp, file);
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dir, 0o700);
+  const tmp = `${file}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(tmp, `${value}\n`, { mode: 0o600, flag: "wx" });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    throw err;
+  }
 }
 
 function promptSecret(question: string): Promise<string | null> {
@@ -213,10 +236,18 @@ function installHelper(cfg: V3Config, io: Io): void {
   const bytes = fs.readFileSync(source);
   const same = fs.existsSync(target) && createHash("sha256").update(fs.readFileSync(target)).digest("hex") === createHash("sha256").update(bytes).digest("hex");
   if (same) return;
-  fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
-  const tmp = `${target}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, bytes, { mode: 0o700 });
-  fs.renameSync(tmp, target);
+  const dir = path.dirname(target);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dir, 0o700);
+  const tmp = `${target}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(tmp, bytes, { mode: 0o700, flag: "wx" });
+    fs.chmodSync(tmp, 0o700);
+    fs.renameSync(tmp, target);
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    throw err;
+  }
 }
 
 type Probe = "ok" | "key_refused" | "model_unavailable" | "limited" | "unreachable" | "unrecorded";
@@ -268,15 +299,23 @@ async function probeModel(rt: V3Runtime, model: string, check: { readonly id: st
 }
 
 function saveConfig(home: string, patch: Record<string, unknown>): void {
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+  fs.chmodSync(home, 0o700);
   const file = path.join(home, "config.json");
   let current: Record<string, unknown> = {};
   try {
     const value: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
     if (typeof value === "object" && value !== null && !Array.isArray(value)) current = value as Record<string, unknown>;
   } catch { /* first write */ }
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify({ ...current, ...patch }, null, 2)}\n`, { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  const tmp = `${file}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify({ ...current, ...patch }, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    throw err;
+  }
 }
 
 /** Why a window did not end in an approval, in words for the person who ran the command. */
@@ -293,6 +332,7 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
   const skipImage = flag(args, "--skip-image");
   const noRequests = flag(args, "--no-requests");
   noMore(args);
+  requirePerson("align v3 on", env, deps);
   if (!deps.helper && process.platform !== "darwin") throw new Stop("v3 needs macOS, because approvals are made in a native window.", "Run this on a Mac.");
 
   const home = v3Home(env);
@@ -419,6 +459,7 @@ function hookLine(health: { readonly guardrails?: boolean } | null): string {
 async function off(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): Promise<number> {
   const forget = flag(args, "--forget-keys");
   noMore(args);
+  if (forget) requirePerson("align v3 off --forget-keys", env, deps);
   const home = v3Home(env);
   const marker = enabledMarker(path.dirname(home));
   if (!fs.existsSync(path.join(home, "state.db"))) {
@@ -426,30 +467,48 @@ async function off(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: 
     io.out("v3 is off.");
     return 0;
   }
-  // The switch goes first: from this moment no tool is offered and none can be called.
-  fs.rmSync(marker, { force: true });
   const rt = openRuntime(env, deps);
-  // Requests between people: stop taking them on the server and end each person's rule there too, before the local
-  // rules go. A server that cannot be reached does not hold this up: without local rules nothing is sent or shown.
-  let people = "";
+  // Snapshot people rules before local teardown so remote revocations still know every person to revoke, then
+  // immediately cut local authority before any network call: remove the switch, revoke local rules, stop containers
+  // and remove the relay link first.
+  let relay: Relay | null = null;
+  const peopleToRevoke: { workspace: string; person: string }[] = [];
   try {
-    const relay = relayOf(rt, deps);
+    relay = relayOf(rt, deps);
     if (relay) {
-      await endPeopleRules(relay);
-      await turnOff(relay);
-      people = "  Requests between people are off, and each person's rule was ended on the Align server too.";
+      const seen = new Set<string>();
+      for (const rule of personRules(relay)) {
+        const key = `${rule.workspace_id}\0${rule.person_id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        peopleToRevoke.push({ workspace: rule.workspace_id, person: rule.person_id });
+      }
     }
-  } catch { people = "  Requests between people are off here. The Align server could not be told, so check the Requests page in your browser."; }
-  removeRelayLink(home);
+  } catch { /* best-effort snapshot before local teardown */ }
+  fs.rmSync(marker, { force: true });
   const ended = revokeRules(rt.db, {}, "v3_off", rt.cfg.now());
   const runnerConfig = loadRunnerConfig(home, env);
   const stopped = runnerConfig ? new Runner(runnerConfig).stopAll() : { confirmed: true, remaining: [] };
-  const lines = ["v3 is off.", `  Rules ended: ${ended}`, ...(people ? [people] : [])];
-  lines.push(stopped.confirmed ? "  No container is running." : `  A container stop could not be confirmed${stopped.remaining.length ? ` (${stopped.remaining.join(", ")})` : ""}. Run \`align v3 status\`.`);
+  removeRelayLink(home);
   if (forget) {
     fs.rmSync(path.join(home, "openai.key"), { force: true });
     fs.rmSync(path.join(home, "confirm"), { recursive: true, force: true });
     rt.db.prepare("UPDATE v3_enrollment SET revoked_at = ? WHERE revoked_at IS NULL").run(rt.cfg.now());
+  }
+  // Best-effort remote server revocations and opt-out after all local authority is already gone.
+  let people = "";
+  if (relay) {
+    try {
+      for (const { workspace, person } of peopleToRevoke) {
+        await revokePerson(relay, { workspace, person });
+      }
+      await turnOff(relay);
+      people = "  Requests between people are off, and each person's rule was ended on the Align server too.";
+    } catch { people = "  Requests between people are off here. The Align server could not be told, so check the Requests page in your browser."; }
+  }
+  const lines = ["v3 is off.", `  Rules ended: ${ended}`, ...(people ? [people] : [])];
+  lines.push(stopped.confirmed ? "  No container is running." : `  A container stop could not be confirmed${stopped.remaining.length ? ` (${stopped.remaining.join(", ")})` : ""}. Run \`align v3 status\`.`);
+  if (forget) {
     lines.push("  The stored OpenAI key and the approval key were deleted.");
   } else lines.push("  The stored OpenAI key and the approval key are kept for next time. `align v3 off --forget-keys` deletes them.");
   lines.push("  The record of what was sent is kept. `align v3 receipt` shows it.");
@@ -477,6 +536,7 @@ async function pauseCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3CliD
 
 async function resumeCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): Promise<number> {
   noMore(args);
+  requirePerson("align v3 resume", env, deps);
   const rt = existing(env, deps);
   const since = pausedSince(rt.cfg);
   if (since === null) {
@@ -704,6 +764,7 @@ async function decideCommand(command: string, args: string[], env: NodeJS.Proces
   const id = args.shift();
   noMore(args);
   if (!id) throw new Stop("Give the request id.", "Run `align v3 requests` to list them.", 2);
+  if (command === "approve") requirePerson("align v3 approve", env, deps);
   const relay = needRelay(existing(env, deps), deps);
   const entry = command === "approve" ? await approve(relay, id) : command === "decline" ? await decline(relay, id) : await withdraw(relay, id);
   io.out(`${entry.request_id}: ${entry.note}`);
@@ -715,6 +776,7 @@ async function draftsCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3Cli
   const state = args.shift();
   noMore(args);
   if (!person || (state !== "on" && state !== "off")) throw new Stop("Name a person, then on or off.", "For example `align v3 drafts ann@example.com on`.", 2);
+  if (state === "on") requirePerson("align v3 drafts ... on", env, deps);
   const relay = needRelay(existing(env, deps), deps);
   const who = personNamed(relay, person);
   await setDraftBranch(relay, { workspace: who.workspace, person: who.person, on: state === "on" });
@@ -731,6 +793,7 @@ async function limit(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io
   if (given === undefined || !Number.isFinite(amount) || amount <= 0 || amount > 10_000) {
     throw new Stop("Give the daily limit in dollars, for example `align v3 limit 10`.", "Run `align v3 help`.", 2);
   }
+  requirePerson("align v3 limit", env, deps);
   const rt = existing(env, deps);
   const { cfg, db } = rt;
   const next = Math.round(amount * 1_000_000);

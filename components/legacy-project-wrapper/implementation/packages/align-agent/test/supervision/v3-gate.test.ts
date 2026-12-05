@@ -197,6 +197,7 @@ test("the commands that widen what Align may do are left to the person, and the 
     ["align v3 receipt --show " + "a".repeat(64), "align v3 receipt --show"],
     ["align v3 requests --json", "align v3 requests --json"],
     ["align v3 requests --json | jq .received", "align v3 requests --json"],
+    ["align v3 off --forget-keys", "align v3 off --forget-keys"],
     ["cd /synthetic/repo && align v3 on", "align v3 on"],
     ["bash -lc \"align v3 resume\"", "align v3 resume"],
     ["env SYNTHETIC=1 align v3 on", "align v3 on"],
@@ -208,7 +209,7 @@ test("the commands that widen what Align may do are left to the person, and the 
   ];
   for (const [command, name] of own) assert.equal(ownCommand(command), name, command);
   const passes = [
-    "align v3 status", "align v3 status --json", "align v3 pause", "align v3 off", "align v3 off --forget-keys",
+    "align v3 status", "align v3 status --json", "align v3 pause", "align v3 off",
     "align v3 revoke --all", "align v3 decline rq_synthetic", "align v3 withdraw rq_synthetic", "align v3 requests",
     "align v3 drafts ann@example.invalid off", "align v3 receipt", "align v3 receipt --since 7d", "align v3 undo ch_synthetic",
     "align v3 help", "align v3", "align status", "align sync", "align on", "align --version",
@@ -591,4 +592,39 @@ test("the harness is told which tools to use only while v3 is on", async () => {
   assert.match(on, /call align_review or align_change with cwd set to your working directory/);
   assert.doesNotMatch(off, /align_review/);
   assert.doesNotMatch(await instructions(alignHome("on"), "worker"), /align_review/);
+});
+
+test("gate hardens macOS case-insensitivity, bare symlinks, word/link limit overflows, and pattern/glob inputs", () => {
+  const home = prepare(path.join(scratch, "case-home", ".align-local"), "on");
+  const parent = path.dirname(home);
+  const dir = path.join(home, "v3");
+  const key = path.join(dir, "openai.key");
+  fs.writeFileSync(key, "synthetic", { mode: 0o600 });
+  const repo = fs.mkdtempSync(path.join(scratch, "gate-hardening-"));
+
+  // 1. Bare relative symlink without `/` pointing to v3/openai.key is caught in both shell and file tool inputs.
+  const bareLink = path.join(repo, "innocent-name");
+  fs.symlinkSync(key, bareLink);
+  assert.match(gateReason(shell("cat innocent-name"), home, { cwd: repo }) ?? "", CLOSED, "shell bare symlink");
+  assert.match(gateToolInput({ file_path: "innocent-name" }, home, { cwd: repo }) ?? "", CLOSED, "tool bare symlink");
+
+  // 2. Glob/pattern inputs targeting v3 relative to sibling `path` are caught, while benign Grep stays open.
+  assert.match(gateToolInput({ path: parent, pattern: ".align-local/v3/**" }, home, { cwd: repo }) ?? "", CLOSED, "Glob pattern with sibling path");
+  assert.match(gateToolInput({ path: home, glob: "v3/**" }, home, { cwd: repo }) ?? "", CLOSED, "glob arg with sibling path");
+  assert.match(gateToolInput({ path: parent, pattern: "**/.align-local/v3/**" }, home, { cwd: repo }) ?? "", CLOSED, "recursive glob pattern");
+  assert.equal(gateToolInput({ path: repo, pattern: "v3" }, home, { cwd: repo }), null, "benign Grep in repo passes");
+
+  // 3. Case-insensitive matching on macOS catches mixed-case spellings of the closed directory.
+  if (process.platform === "darwin") {
+    const upperDir = dir.replace(/\/v3$/, "/V3");
+    assert.match(gateReason(shell(`cat ${upperDir}/openai.key`), home, { cwd: repo }) ?? "", CLOSED, "mixed-case shell path");
+    assert.match(gateReason({ kind: "file_read", target: `${upperDir}/openai.key` }, home, { cwd: repo }) ?? "", CLOSED, "mixed-case file_read");
+    assert.match(gateReason(shell("cat .ALIGN-LOCAL/V3/openai.key"), home, { cwd: parent }) ?? "", CLOSED, "mixed-case dotdir spelling");
+  }
+
+  // 4. Commands exceeding MAX_WORDS (512) or MAX_LINK_CHECKS (32) do NOT fail open when a later token targets v3.
+  const paddingWords = Array.from({ length: 520 }, (_, i) => `arg${i}`).join(" ");
+  assert.match(gateReason(shell(`echo ${paddingWords} && cat v3/openai.key`), home, { cwd: home }) ?? "", CLOSED, "past MAX_WORDS targeting v3");
+  const paddingPaths = Array.from({ length: 40 }, (_, i) => `/tmp/nonexistent-pad-${i}/a`).join(" ");
+  assert.match(gateReason(shell(`ls ${paddingPaths} && cat v3/openai.key`), home, { cwd: home }) ?? "", CLOSED, "past MAX_LINK_CHECKS targeting v3");
 });

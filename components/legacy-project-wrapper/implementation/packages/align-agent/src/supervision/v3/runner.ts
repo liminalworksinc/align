@@ -139,15 +139,29 @@ const GONE_WAIT_MS = 5_000;
  * still taking the container down. Empty means the runtime confirmed they are gone. A runtime that does not answer is
  * reported as one entry, UNANSWERED, never as gone.
  */
-function goneWithin(cfg: RunnerConfig, listing: string[]): string[] {
+async function goneWithin(cfg: RunnerConfig, listing: string[], onlyIds?: ReadonlySet<string>): Promise<string[]> {
   const deadline = Date.now() + GONE_WAIT_MS;
   for (;;) {
     const left = docker(cfg, listing);
     if (left.status !== 0) return [UNANSWERED];
+    let ids = left.stdout.split(/\s+/).filter(Boolean);
+    if (onlyIds) ids = ids.filter(id => onlyIds.has(id));
+    if (ids.length === 0 || Date.now() >= deadline) return ids;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+}
+
+/** Synchronous confirmation helper for stopAll(), without freezing the event loop via Atomics.wait. */
+function goneSync(cfg: RunnerConfig, listing: string[]): string[] {
+  const deadline = Date.now() + GONE_WAIT_MS;
+  for (let attempt = 0; attempt < 15; attempt++) {
+    const left = docker(cfg, listing);
+    if (left.status !== 0) return [UNANSWERED];
     const ids = left.stdout.split(/\s+/).filter(Boolean);
     if (ids.length === 0 || Date.now() >= deadline) return ids;
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
   }
+  const final = docker(cfg, listing);
+  return final.status === 0 ? final.stdout.split(/\s+/).filter(Boolean) : [UNANSWERED];
 }
 
 /** One running container. Requests are strictly one at a time. */
@@ -165,6 +179,7 @@ export class RunnerSession {
   #onDeath: (session: RunnerSession) => void;
   #sealed: boolean;
   #started = false;
+  #closePromise: Promise<boolean> | null = null;
   readonly ready: Promise<void>;
 
   constructor(cfg: RunnerConfig, onDeath: (session: RunnerSession) => void, launch?: Launch) {
@@ -251,10 +266,14 @@ export class RunnerSession {
 
   /** Kills and removes the container, then asks the runtime to confirm it is gone. */
   async close(): Promise<boolean> {
-    this.#fail(new RunnerError("closed"));
-    if (!this.#sealed) return true;
-    docker(this.#cfg, ["rm", "--force", this.name]);
-    return goneWithin(this.#cfg, ["ps", "--all", "--quiet", "--filter", `name=^${this.name}$`]).length === 0;
+    if (this.#closePromise) return this.#closePromise;
+    this.#closePromise = (async () => {
+      this.#fail(new RunnerError("closed"));
+      if (!this.#sealed) return true;
+      docker(this.#cfg, ["rm", "--force", this.name]);
+      return (await goneWithin(this.#cfg, ["ps", "--all", "--quiet", "--filter", `name=^${this.name}$`])).length === 0;
+    })();
+    return this.#closePromise;
   }
 }
 
@@ -265,13 +284,17 @@ export class Runner {
   readonly cfg: RunnerConfig;
   #idle: RunnerSession | null = null;
   #active = new Set<RunnerSession>();
+  #starting = new Set<RunnerSession>();
   #stopped = false;
+  #stopEpoch = 0;
+  #everStarted = false;
   #launch: (() => Launch) | undefined;
 
   /** `launch` is for tests only. See Launch. */
   constructor(cfg: RunnerConfig, launch?: () => Launch) { this.cfg = cfg; this.#launch = launch; }
 
   get #marker(): string { return path.join(this.cfg.home, "runner", "stop-unconfirmed"); }
+  get #startedMarker(): string { return path.join(this.cfg.home, "runner", "started"); }
 
   /** A reason new asks are blocked, or null. Set when a stop could not be confirmed, cleared by a confirmed stop. */
   blocked(): string | null {
@@ -290,14 +313,29 @@ export class Runner {
   }
 
   #start(): RunnerSession {
-    return new RunnerSession(this.cfg, session => { this.#active.delete(session); if (this.#idle === session) this.#idle = null; },
-      this.#launch?.());
+    this.#everStarted = true;
+    if (!this.#launch) {
+      try {
+        fs.mkdirSync(path.dirname(this.#startedMarker), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(this.#startedMarker, `${Date.now()}\n`, { mode: 0o600 });
+      } catch { /* best-effort marker */ }
+    }
+    return new RunnerSession(this.cfg, session => {
+      this.#active.delete(session);
+      this.#starting.delete(session);
+      if (this.#idle === session) this.#idle = null;
+    }, this.#launch?.());
   }
 
   /** Starts the idle container when there is none. Never throws: a failed warm start surfaces on the next take. */
   warm(): void {
     if (this.#stopped || this.blocked() || (this.#idle && this.#idle.alive)) return;
-    this.#idle = this.#start();
+    const session = this.#start();
+    this.#idle = session;
+    session.ready.catch(() => {
+      if (this.#idle === session) this.#idle = null;
+      void session.close().catch(() => {});
+    });
   }
 
   /** Resolves once the idle container has started, or at once when there is none. True when one is ready. */
@@ -313,17 +351,34 @@ export class Runner {
     const blocked = this.blocked();
     if (blocked) throw new V3Refusal("stop_unconfirmed", `Align could not confirm that an earlier container stopped (${blocked}).`, "Run `align v3 status` to clear it.");
     this.#stopped = false;
+    const epoch = this.#stopEpoch;
     let session = this.#idle && this.#idle.alive ? this.#idle : this.#start();
     this.#idle = null;
+    this.#starting.add(session);
     try {
       await session.ready;
     } catch {
+      this.#starting.delete(session);
+      await session.close().catch(() => false);
+      if (this.#stopEpoch !== epoch) throw new RunnerError("the container runner was stopped while starting");
+      if (this.blocked()) throw new V3Refusal("stop_unconfirmed", `Align could not confirm that an earlier container stopped (${this.blocked()}).`, "Run `align v3 status` to clear it.");
       // The warm container may have died while idle. One fresh start, then give up.
       session = this.#start();
-      try { await session.ready; } catch (err) {
+      this.#starting.add(session);
+      try {
+        await session.ready;
+      } catch (err) {
+        this.#starting.delete(session);
+        await session.close().catch(() => false);
+        if (this.#stopEpoch !== epoch) throw new RunnerError("the container runner was stopped while starting");
         throw new V3Refusal("runner_unavailable", `The sealed container could not start: ${(err as Error).message}`,
           "Start the container runtime (for example `colima start`), then ask again.");
       }
+    }
+    this.#starting.delete(session);
+    if (this.#stopEpoch !== epoch || !session.alive || this.blocked()) {
+      await this.release(session);
+      throw new RunnerError("the container runner was stopped while starting");
     }
     this.#active.add(session);
     this.warm();
@@ -339,6 +394,7 @@ export class Runner {
     let gone = false;
     try { gone = await session.close(); } catch { gone = false; }
     this.#active.delete(session);
+    this.#starting.delete(session);
     if (!gone) {
       try {
         fs.mkdirSync(path.dirname(this.#marker), { recursive: true, mode: 0o700 });
@@ -348,18 +404,48 @@ export class Runner {
     return gone;
   }
 
+  /** Removes leftover `align.v3.home=<label>` containers not owned by an active/starting/idle session. Returns how many were reaped. */
+  async reapOrphans(): Promise<number> {
+    if (this.#launch) return 0;
+    const label = `label=align.v3.home=${homeLabel(this.cfg.home)}`;
+    const listed = docker(this.cfg, ["ps", "--all", "--format", "{{.ID}} {{.Names}}", "--filter", label]);
+    if (listed.status !== 0) return 0;
+    const known = new Set<string>();
+    for (const s of this.#active) known.add(s.name);
+    for (const s of this.#starting) known.add(s.name);
+    if (this.#idle) known.add(this.#idle.name);
+    const orphanIds: string[] = [];
+    for (const row of listed.stdout.split(/\r?\n/)) {
+      const trimmed = row.trim();
+      if (!trimmed) continue;
+      const [id, name] = trimmed.split(/\s+/);
+      if (id && (!name || !known.has(name))) orphanIds.push(id);
+    }
+    if (orphanIds.length === 0) return 0;
+    docker(this.cfg, ["rm", "--force", ...orphanIds]);
+    const remaining = await goneWithin(this.cfg, ["ps", "--all", "--quiet", "--filter", label], new Set(orphanIds));
+    const remainingSet = new Set(remaining);
+    return orphanIds.filter(id => !remainingSet.has(id)).length;
+  }
+
   /** Kills and removes every container of this home and confirms with the runtime. Blocks new asks when unconfirmed. */
   stopAll(): StopReport {
+    this.#stopEpoch++;
     this.#stopped = true;
-    for (const session of [...this.#active, ...(this.#idle ? [this.#idle] : [])]) void session.close();
+    const sessions = [...this.#active, ...this.#starting, ...(this.#idle ? [this.#idle] : [])];
+    const hadLocal = sessions.length > 0;
+    for (const session of sessions) session.close().catch(() => {});
     this.#active.clear();
+    this.#starting.clear();
     this.#idle = null;
     if (this.#launch) return { confirmed: true, remaining: [] };
+    const mayHaveContainers = hadLocal || this.#everStarted || this.blocked() !== null || fs.existsSync(this.#startedMarker);
     const filter = ["ps", "--all", "--quiet", "--filter", `label=align.v3.home=${homeLabel(this.cfg.home)}`];
     const listed = docker(this.cfg, filter);
-    const ids = listed.stdout.split(/\s+/).filter(Boolean);
+    if (listed.status !== 0 && !mayHaveContainers) return { confirmed: true, remaining: [] };
+    const ids = listed.status === 0 ? listed.stdout.split(/\s+/).filter(Boolean) : [];
     if (ids.length) docker(this.cfg, ["rm", "--force", ...ids]);
-    const remaining = listed.status === 0 ? goneWithin(this.cfg, filter) : [UNANSWERED];
+    const remaining = listed.status !== 0 ? [UNANSWERED] : ids.length === 0 ? [] : goneSync(this.cfg, filter);
     const unanswered = remaining.includes(UNANSWERED);
     const confirmed = remaining.length === 0;
     fs.mkdirSync(path.dirname(this.#marker), { recursive: true, mode: 0o700 });

@@ -162,7 +162,14 @@ test("v3 live relay", { timeout: 420_000 }, async (t) => {
     // Another workspace's device sees nothing here, and a browser cannot use a device route.
     await refused(get(`/directory?workspace_id=${ws}`, outsider), 404);
     assert.notEqual((await get(`/directory?workspace_id=${ws}`, ann)).status, 200);
-    for (const page of [`/app/relay?workspace_id=${ws}`, "/app/approval-key?code=BCDF-GHJK"]) assert.equal((await request("GET", page, undefined, ann)).status, 200);
+    for (const page of [`/app/relay?workspace_id=${ws}`, "/app/approval-key?code=BCDF-GHJK"]) {
+      const res = await request("GET", page, undefined, ann);
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("cache-control"), "no-store", `${page} Cache-Control`);
+      assert.equal(res.headers.get("referrer-policy"), "no-referrer", `${page} Referrer-Policy`);
+      assert.equal(res.headers.get("x-frame-options"), "DENY", `${page} X-Frame-Options`);
+      assert.equal(res.headers.get("content-security-policy"), "frame-ancestors 'none'", `${page} CSP`);
+    }
     assert.equal((await request("GET", "/app/relay?workspace_id=nope", undefined, ann)).status, 404);
   });
 
@@ -607,6 +614,124 @@ test("v3 live relay", { timeout: 420_000 }, async (t) => {
     await refused(claim(C, queued.id), 404);
     assert.equal(read("SELECT COUNT(*) AS n FROM v3_handoffs WHERE payload IS NOT NULL")[0].n, 0);
     assert.equal((await ok(get(`/directory?workspace_id=${ws}`, A))).people.some((p) => p.id === cy.id), false);
+  });
+
+  await t.test("deep fixes: dual-pause guard, draft_branch narrowing, unrelated revoke isolation, browser emergency stop, 72h open quota, poll abort, device revoke cascade, and confirm rate limit", async () => {
+    await ok(account(ann, { opted_in: true, held: false }));
+    await ok(account(bo, { opted_in: true, held: false }));
+    // Re-invite cy temporarily so we can test unrelated rule revoke isolation.
+    const reinvite = expect(await post(`/api/v2/workspaces/${ws}/invites`, { email: cy.email, role: "member" }, ann), 201);
+    expect(await post(`/api/v2/invites/${reinvite.token}/accept`, {}, cy), 200);
+    await ok(account(cy, { opted_in: true, held: false }));
+
+    // 1. draft_branch narrowing on rule replacement & liveRule check on claim.
+    await ok(rule(ann, bo, "send"));
+    await ok(rule(bo, ann, "receive", { draft_branch: true }));
+    const ch = await ok(propose(A, bo, "draft narrowing patch", { action: "change" }));
+    assert.equal(ch.state, "accepted");
+    assert.equal(handoffRow(ch.id).draft_branch, 1);
+    await ok(rule(bo, ann, "receive", { draft_branch: false }));
+    assert.equal(handoffRow(ch.id).draft_branch, 0, "replacing receive rule with draft_branch=false immediately clears in-flight draft_branch");
+    await ok(upload(A, ch, "draft narrowing patch"));
+    const claimedCh = await ok(claim(B, ch.id));
+    assert.equal(claimedCh.draft_branch, false, "claim returns narrowed draft_branch=false");
+
+    // 2. Unrelated rule revoke must NOT bump workspace revision or wedge other accepted handoffs.
+    const cySendRule = await ok(rule(ann, cy, "send"));
+    const boOpen = await ok(propose(A, bo, "unwedged payload"));
+    assert.equal(boOpen.state, "accepted");
+    const revBefore = read("SELECT revision FROM v3_relay_accounts WHERE ws_id=? AND user_id=?", ws, ann.id)[0].revision;
+    await ok(unrule(ann, cySendRule.id));
+    assert.equal(read("SELECT revision FROM v3_relay_accounts WHERE ws_id=? AND user_id=?", ws, ann.id)[0].revision, revBefore, "unrelated revoke did not bump revision");
+    assert.equal((await ok(upload(A, boOpen, "unwedged payload"))).state, "deliverable");
+    assert.equal((await ok(claim(B, boOpen.id))).payload, "unwedged payload");
+
+    // 3. Dual-pause release guard: releasing while caller's own account is paused returns 409 relay_held and does NOT burn signed decision.
+    const dual = await ok(propose(A, bo, "dual pause check"));
+    await ok(account(B, { held: true }));
+    await ok(account(A, { held: true }));
+    const boRelSig = keyB.sign(shown(ann, "receive", ["message"]), "once", itemFor("release", dual));
+    const decCountBefore = count("v3_relay_decisions");
+    await refused(decide(B, dual.id, "release", boRelSig), 409, "relay_held");
+    assert.equal(count("v3_relay_decisions"), decCountBefore, "signed release was not consumed while paused");
+    assert.deepEqual(holds(dual.id), [1, 1, 1]);
+    await ok(account(B, { held: false }));
+    const boRelOk = await ok(decide(B, dual.id, "release", boRelSig));
+    assert.deepEqual([boRelOk.held, boRelOk.held_by_you], [true, false]);
+    assert.deepEqual(holds(dual.id), [1, 1, 0]);
+    await ok(account(A, { held: false }));
+
+    // 4. Browser emergency stop (deny/withdraw) works with a stale (>15 min) browser session, while accept/release still require recent sign-in.
+    stale(ann);
+    await refused(decide(ann, dual.id, "release"), 403, "reauth_required");
+    assert.equal((await ok(decide(ann, dual.id, "withdraw"))).state, "withdrawn", "stale browser session can still withdraw");
+    fresh(ann);
+
+    const stopMe = await ok(propose(A, bo, "stale browser deny"));
+    stale(bo);
+    assert.equal((await ok(decide(bo, stopMe.id, "deny"))).state, "denied", "stale browser session can still deny");
+    fresh(bo);
+
+    // 5. Open quota counts >24h old open unexpired rows (within 72h).
+    const nowMs = Date.now();
+    const d = db();
+    try {
+      for (let i = 0; i < 32; i++) {
+        d.prepare(`INSERT INTO v3_handoffs(id,ws_id,sender_id,recipient_id,sender_device_id,correlation_id,action,summary,payload_digest,payload_bytes,
+          state,sender_authority,seq,created_at,expires_at) VALUES(?,?,?,?,?,?, 'message','aged open',?,5,'pending_consent','once',?,?,?)`)
+          .run(`ho_aged_${i}`, ws, ann.id, bo.id, A.adapterId, `aged_corr_${i}`, sha("hello"), 900_000 + i, nowMs - 30 * 3_600_000, nowMs + 40 * 3_600_000);
+      }
+    } finally { d.close(); }
+    await refused(propose(A, bo, "33rd over 72h open cap"), 409, "relay_conflict");
+    const d2 = db();
+    try { d2.exec("DELETE FROM v3_handoffs WHERE id LIKE 'ho_aged_%'"); } finally { d2.close(); }
+
+    // 6. Disconnecting / aborting a long poll stops immediately instead of holding for 25s.
+    const pollCursor = (await poll(B)).cursor;
+    const ac = new AbortController();
+    const abortStart = Date.now();
+    const timer = setTimeout(() => ac.abort(), 150);
+    try {
+      await assert.rejects(
+        () => fetch(`${fixture.origin}${url}/poll?cursor=${pollCursor}&wait=25`, {
+          headers: { authorization: `Bearer ${B.token}` },
+          signal: ac.signal,
+        }),
+        (err) => err.name === "AbortError",
+      );
+    } finally { clearTimeout(timer); }
+    assert.ok(Date.now() - abortStart < 2000, "aborted long poll exited promptly");
+
+    // 7. Device revocation cascade: revoking a paired device deletes its approval key, expires pending key requests,
+    //    revokes its device-signed rules, closes its open handoffs (nulling payload & voiding grants), and bumps revision.
+    const A2 = await pair(ann, ws);
+    const keyA2 = approver();
+    await registerKey(A2, ann, keyA2);
+    const pendingKeyAsk = await ok(send("/approval-key", { public_key: approver().publicKey }, A2));
+    assert.equal(pendingKeyAsk.registered, false);
+    const a2Rule = await ok(rule(A2, bo, "send", { signed: keyA2.sign(shown(bo, "send", ALL), "always") }));
+    const a2Handoff = await ok(propose(A2, bo, "from A2 before revoke"));
+    assert.equal(a2Handoff.state, "accepted");
+    await ok(upload(A2, a2Handoff, "from A2 before revoke"));
+    assert.equal(handoffRow(a2Handoff.id).payload, "from A2 before revoke");
+    const annRevBeforeRevoke = read("SELECT revision FROM v3_relay_accounts WHERE ws_id=? AND user_id=?", ws, ann.id)[0].revision;
+
+    assert.equal((await request("DELETE", `/api/v2/devices/${A2.adapterId}`, undefined, ann)).status, 204);
+    assert.equal(read("SELECT COUNT(*) AS n FROM v3_approval_keys WHERE device_id=?", A2.adapterId)[0].n, 0, "approval key deleted");
+    assert.equal(read("SELECT COUNT(*) AS n FROM v3_approval_key_requests WHERE device_id=? AND decided_at IS NULL", A2.adapterId)[0].n, 0, "pending key request expired");
+    assert.ok(read("SELECT revoked_at FROM v3_person_rules WHERE id=?", a2Rule.id)[0].revoked_at, "device rule revoked");
+    assert.deepEqual({ state: handoffRow(a2Handoff.id).state, payload: handoffRow(a2Handoff.id).payload }, { state: "withdrawn", payload: null }, "open handoff closed and payload cleared");
+    assert.ok(grantRow(a2Handoff.id).voided_at, "delivery grant voided");
+    assert.ok(read("SELECT revision FROM v3_relay_accounts WHERE ws_id=? AND user_id=?", ws, ann.id)[0].revision > annRevBeforeRevoke, "account revision bumped");
+    // Restore browser send rule for ann -> bo for the final test.
+    await ok(rule(ann, bo, "send"));
+
+    // 8. Rate limiting on GET/POST /api/v2/v3/relay/approval-key/confirm (20 per 10 min per user).
+    fresh(dee);
+    for (let i = 0; i < 20; i++) await refused(get("/approval-key/confirm?code=BCDF-GHJK", dee), 404);
+    await refused(get("/approval-key/confirm?code=BCDF-GHJK", dee), 429, "rate_limited");
+    for (let i = 0; i < 20; i++) await refused(send("/approval-key/confirm", { code: "BCDF-GHJK" }, dee), 404);
+    await refused(send("/approval-key/confirm", { code: "BCDF-GHJK" }, dee), 429, "rate_limited");
   });
 
   await t.test("the browser page lists what is waiting, and every refusal is a plain sentence", async () => {

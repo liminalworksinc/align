@@ -32,11 +32,12 @@ function costMicros(cfg: V3Config, inputUnits: number, outputUnits: number): num
 }
 
 /**
- * Upper bound before sending: every input byte counted as one token, plus the full output allowance. Rounded up.
+ * Upper bound before sending: a conservative 2 bytes per token input bound, plus the full output allowance. Rounded up.
  * Infinity when it cannot be computed.
  */
 export function worstCaseMicros(cfg: V3Config, inputBytes: number, maxOutputTokens: number): number {
-  return costMicros(cfg, inputBytes, maxOutputTokens);
+  if (!safeInt(inputBytes)) return unknownMicros;
+  return costMicros(cfg, Math.ceil(inputBytes / 2), maxOutputTokens);
 }
 
 /** Cost of the reported usage, rounded up to the next micro-USD. Infinity when it cannot be computed. */

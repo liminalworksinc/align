@@ -30,10 +30,12 @@ interface RpcRequest {
 const rpcError = (id: unknown, code: number, message: string, data?: unknown) => ({ jsonrpc: "2.0", id: id ?? null, error: { code, message, ...(data ? { data } : {}) } });
 
 function allowedOrigin(origin: string | undefined): boolean {
-  if (!origin || origin === "null") return true;
+  if (origin === undefined) return true;
+  if (origin === "" || origin === "null") return false;
   try {
     const u = new URL(origin);
-    return u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]";
+    return (u.protocol === "http:" || u.protocol === "https:") &&
+      (u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]");
   } catch {
     return false;
   }
@@ -52,9 +54,27 @@ export function toolsFor(role: Role, observeOnly = false): string[] {
 // tools are offered there too: `align v3 on` is their own switch, and every transfer still needs a signed decision.
 // The worker endpoint never sees them.
 type V3Catalog = typeof import("../v3/tools.ts");
+let v3Loaded = false;
+export function hasLoadedV3(): boolean {
+  return v3Loaded;
+}
 async function v3Catalog(role: Role, home: string | null): Promise<V3Catalog | null> {
   if (role !== "supervisor" || !v3EnabledAt(home)) return null;
+  v3Loaded = true;
   return import("../v3/tools.ts");
+}
+
+const ctxHarness = new WeakMap<ToolCtx, string>();
+/** The harness id sent in `x-align-harness` for this tool call, when present. */
+export function headerHarnessFor(ctx: ToolCtx): string | null {
+  return ctxHarness.get(ctx) ?? null;
+}
+
+/** Validate the `x-align-harness` header sent by `mcp-stdio` (`--harness <id>`). */
+export function sessionHarness(header: string | string[] | undefined): string | null {
+  if (typeof header !== "string") return null;
+  const clean = header.trim().toLowerCase();
+  return /^[a-z0-9][a-z0-9-]{0,47}$/.test(clean) ? clean : null;
 }
 
 export async function callTool(ctx: ToolCtx, name: string, args: unknown, role: Role = "supervisor"): Promise<{ content: { type: "text"; text: string }[]; structuredContent?: unknown; isError?: boolean }> {
@@ -79,7 +99,7 @@ export async function callTool(ctx: ToolCtx, name: string, args: unknown, role: 
 }
 
 export async function handleRpc(db: Db, home: string | null, mcpSession: string | null, req: RpcRequest, now = Date.now(), role: Role = "supervisor", wake: WakeDeps | null = null, observeOnly = false,
-  sessionCwd: string | null = null): Promise<{ response: unknown | null; newSession?: string }> {
+  sessionCwd: string | null = null, harness: string | null = null): Promise<{ response: unknown | null; newSession?: string }> {
   if (!req || req.jsonrpc !== "2.0" || typeof req.method !== "string") return { response: rpcError((req as any)?.id, -32600, "invalid request") };
   const isNotification = req.id === undefined;
   if (isNotification) return { response: null };
@@ -87,7 +107,9 @@ export async function handleRpc(db: Db, home: string | null, mcpSession: string 
     case "initialize": {
       const sid = crypto.randomBytes(16).toString("hex");
       const requested = req.params?.protocolVersion;
-      db.prepare("INSERT INTO mcp_clients (mcp_session_id, client_name, created_at, last_seen_at) VALUES (?,?,?,?)").run(sid, String(req.params?.clientInfo?.name ?? "").slice(0, 100) || null, now, now);
+      // Prefer the harness identity configured on the stdio bridge (`x-align-harness`) over self-reported clientInfo.name.
+      const recordedClient = harness ?? (String(req.params?.clientInfo?.name ?? "").slice(0, 100) || null);
+      db.prepare("INSERT INTO mcp_clients (mcp_session_id, client_name, created_at, last_seen_at) VALUES (?,?,?,?)").run(sid, recordedClient, now, now);
       return {
         newSession: sid,
         response: {
@@ -118,7 +140,9 @@ export async function handleRpc(db: Db, home: string | null, mcpSession: string 
         return { response: { jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text: "This tool action is unavailable in observation mode." }], isError: true } } };
       }
       if (mcpSession) db.prepare("UPDATE mcp_clients SET last_seen_at = ? WHERE mcp_session_id = ?").run(now, mcpSession);
-      return { response: { jsonrpc: "2.0", id: req.id, result: await callTool({ db, home, mcp_session_id: mcpSession, now, wake, session_cwd: sessionCwd }, name, req.params?.arguments, role) } };
+      const toolCtx: ToolCtx = { db, home, mcp_session_id: mcpSession, now, wake, session_cwd: sessionCwd };
+      if (harness) ctxHarness.set(toolCtx, harness);
+      return { response: { jsonrpc: "2.0", id: req.id, result: await callTool(toolCtx, name, req.params?.arguments, role) } };
     }
     default:
       return { response: rpcError(req.id, -32601, `method not found: ${req.method}`) };
@@ -148,6 +172,7 @@ export async function handleMcp(db: Db, home: string | null, req: http.IncomingM
   }
   const sid = typeof req.headers["mcp-session-id"] === "string" ? (req.headers["mcp-session-id"] as string) : null;
   const sessionCwd = sessionFolder(req.headers["x-align-cwd"]);
+  const harness = sessionHarness(req.headers["x-align-harness"]);
   if (req.method === "GET") {
     res.writeHead(405, { allow: "POST, DELETE" }).end();
     return;
@@ -187,7 +212,7 @@ export async function handleMcp(db: Db, home: string | null, req: http.IncomingM
   const responses: unknown[] = [];
   let newSession: string | undefined;
   for (const r of reqs) {
-    const out = await handleRpc(db, home, sid ?? newSession ?? null, r, Date.now(), role, wake, observeOnly, sessionCwd);
+    const out = await handleRpc(db, home, sid ?? newSession ?? null, r, Date.now(), role, wake, observeOnly, sessionCwd, harness);
     if (out.newSession) newSession = out.newSession;
     if (out.response) responses.push(out.response);
   }

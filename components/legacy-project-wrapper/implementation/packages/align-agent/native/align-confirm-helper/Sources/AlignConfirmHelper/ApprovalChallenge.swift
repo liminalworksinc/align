@@ -53,6 +53,15 @@ func isUnsafeStatementScalar(_ scalar: Unicode.Scalar) -> Bool {
     }
 }
 
+/// Characters unsafe in exact content detail: the same bidi and control scalars as a statement, allowing line feed
+/// and horizontal tab.
+func isUnsafeDetailScalar(_ scalar: Unicode.Scalar) -> Bool {
+    switch scalar.value {
+    case 0x09, 0x0A: return false
+    default: return isUnsafeStatementScalar(scalar)
+    }
+}
+
 private func isLowerHex(_ text: String, length: Int) -> Bool {
     text.utf8.count == length && text.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
 }
@@ -118,6 +127,9 @@ func parseApprovalChallenge(_ data: Data, nowMs: Int64) throws -> ApprovalChalle
     }
     guard !statement.unicodeScalars.contains(where: isUnsafeStatementScalar) else {
         throw ChallengeRejection(reason: "statement_unsafe_text")
+    }
+    if let detail = detail, detail.unicodeScalars.contains(where: isUnsafeDetailScalar) {
+        throw ChallengeRejection(reason: "detail_unsafe_text")
     }
     guard nowMs < expiresAt else { throw ChallengeRejection(reason: "expired") }
 

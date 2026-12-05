@@ -4,12 +4,13 @@ import type { DevicePrincipal, UserRef } from "./devices";
 import { badRequest, conflict, forbidden, notFound, V2Error } from "./errors";
 import { sha256hex } from "./ids";
 import { memberPrincipal } from "./workspaces";
+import { scheduleOptionalSessionExpiry } from "./retention";
 import {
   approvalKeyId, canonicalJson, checkPersonDecision, orderedActions, personLabel, personRuleStatement, personSubject, relayItem,
   RELAY_ACTIONS, sha256Hex, workspaceLabel, type RelayAction, type RelayDirection,
 } from "./v3-approval.mts";
 import { isV3LiveRelayOn, LIVE_RELAY_SCHEMA } from "./v3-relay-policy.mts";
-import { expireLiveHandoffs, HANDOFF_MAX_MS } from "./v3-relay-retention.mts";
+import { expireLiveHandoffs, HANDOFF_MAX_MS, markRelayPayloadCleanup } from "./v3-relay-retention.mts";
 
 // The live relay: one person's computer sends a request to another person's computer in a workspace both belong to.
 //
@@ -163,16 +164,59 @@ export async function setRelayAccount(by: { user: string; device?: DevicePrincip
 }
 
 /** Caller holds the transaction. Ends everything a person has in flight in a workspace. */
-function closeOpen(ws: string, user: string, actor: string, now: number) {
+function closeOpen(ws: string, user: string, actor: string | null, now: number) {
   for (const h of all<{ id: string; sender_id: string }>(`SELECT id, sender_id FROM v3_handoffs
     WHERE ws_id = ? AND (sender_id = ? OR recipient_id = ?) AND state IN (${OPEN}) ORDER BY seq`, ws, user, user)) {
     close(h.id, h.sender_id === user ? "withdrawn" : "denied", actor, now);
   }
 }
-function close(id: string, state: "denied" | "withdrawn", actor: string, now: number) {
+function close(id: string, state: "denied" | "withdrawn", actor: string | null, now: number) {
+  const hadPayload = !!get("SELECT 1 AS x FROM v3_handoffs WHERE id = ? AND payload IS NOT NULL", id);
   run("UPDATE v3_delivery_grants SET voided_at = ? WHERE handoff_id = ? AND voided_at IS NULL", now, id);
-  return run(`UPDATE v3_handoffs SET state = ?, payload = NULL, decided_at = ?, decided_by = ?, seq = ?
+  const changed = run(`UPDATE v3_handoffs SET state = ?, payload = NULL, decided_at = ?, decided_by = ?, seq = ?
     WHERE id = ? AND state IN (${OPEN})`, state, now, actor, nextSeq(), id);
+  if (changed > 0 && hadPayload) markRelayPayloadCleanup(sql);
+  return changed;
+}
+
+/**
+ * Caller holds the transaction (devices.ts revokeInTx). Schema-guarded cleanup when a device is revoked, whether or
+ * not the live relay is currently switched on: deletes its approval key, expires pending key requests, revokes rules
+ * signed by the device or its key, closes open handoffs from that device or leaning on those rules, and bumps
+ * affected relay account revisions.
+ */
+export function cleanupLiveRelayOnDeviceRevoke(deviceId: string, actor: string | null, now = Date.now()) {
+  const version = get<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0;
+  if (version < LIVE_RELAY_SCHEMA) return;
+  const keyRow = get<{ user_id: string; key_id: string }>("SELECT user_id, key_id FROM v3_approval_keys WHERE device_id = ?", deviceId);
+  const deviceRow = get<{ user_id: string }>("SELECT user_id FROM v2_devices WHERE id = ?", deviceId);
+  const ownerId = keyRow?.user_id ?? deviceRow?.user_id ?? null;
+  run("DELETE FROM v3_approval_keys WHERE device_id = ?", deviceId);
+  run("UPDATE v3_approval_key_requests SET decided_at = ?, expires_at = MIN(expires_at, ?) WHERE device_id = ? AND decided_at IS NULL", now, now, deviceId);
+  const affected = new Map<string, readonly [string, string]>();
+  const rules = keyRow
+    ? all<{ id: string; ws_id: string; owner_id: string }>(`SELECT id, ws_id, owner_id FROM v3_person_rules
+        WHERE revoked_at IS NULL AND (device_id = ? OR key_id = ?)`, deviceId, keyRow.key_id)
+    : all<{ id: string; ws_id: string; owner_id: string }>(`SELECT id, ws_id, owner_id FROM v3_person_rules
+        WHERE revoked_at IS NULL AND device_id = ?`, deviceId);
+  for (const r of rules) {
+    revokeRuleRow(r.id, actor, now);
+    affected.set(`${r.ws_id}\0${r.owner_id}`, [r.ws_id, r.owner_id]);
+  }
+  for (const h of all<{ id: string; ws_id: string; sender_id: string }>(`SELECT id, ws_id, sender_id FROM v3_handoffs
+    WHERE sender_device_id = ? AND state IN (${OPEN}) ORDER BY seq`, deviceId)) {
+    close(h.id, "withdrawn", actor, now);
+    affected.set(`${h.ws_id}\0${h.sender_id}`, [h.ws_id, h.sender_id]);
+  }
+  if (ownerId) {
+    for (const row of all<{ ws_id: string }>(
+      `SELECT a.ws_id FROM v3_relay_accounts a JOIN v2_device_grants g ON g.ws_id = a.ws_id WHERE g.device_id = ? AND a.user_id = ?`,
+      deviceId, ownerId,
+    )) {
+      affected.set(`${row.ws_id}\0${ownerId}`, [row.ws_id, ownerId]);
+    }
+  }
+  for (const [wsId, userId] of affected.values()) bump(wsId, userId, now);
 }
 
 // ---- the approval key ----
@@ -304,11 +348,10 @@ const ruleView = (r: Rule) => ({ id: r.id, workspace_id: r.ws_id, person_id: r.p
   actions: JSON.parse(r.actions) as RelayAction[], draft_branch: !!r.draft_branch, source: r.source, created_at: r.created_at });
 
 /** Caller holds the transaction. A revoked rule takes the requests that leaned on it with it. */
-function revokeRuleRow(id: string, actor: string, now: number) {
+function revokeRuleRow(id: string, actor: string | null, now: number) {
   const r = get<Rule>("SELECT id, ws_id, owner_id, peer_id, direction, actions, draft_branch, source, created_at FROM v3_person_rules WHERE id = ? AND revoked_at IS NULL", id);
   if (!r) return false;
   run("UPDATE v3_person_rules SET revoked_at = ?, revoked_by = ? WHERE id = ?", now, actor, id);
-  bump(r.ws_id, r.owner_id, now);
   const [sender, recipient] = r.direction === "send" ? [r.owner_id, r.peer_id] : [r.peer_id, r.owner_id];
   const column = r.direction === "send" ? "sender_rule_id" : "recipient_rule_id";
   for (const h of all<{ id: string }>(`SELECT id FROM v3_handoffs WHERE ws_id = ? AND sender_id = ? AND recipient_id = ?
@@ -360,10 +403,20 @@ export async function createPersonRule(by: Decider, ws: string, peer: string, di
     const [sender, recipient] = direction === "send" ? [owner, peer] : [peer, owner];
     const column = direction === "send" ? "sender_rule_id" : "recipient_rule_id";
     if (old) {
-      for (const h of all<{ id: string; action: RelayAction }>(`SELECT id, action FROM v3_handoffs WHERE ws_id = ? AND sender_id = ?
+      for (const h of all<{ id: string; action: RelayAction; draft_branch: number }>(`SELECT id, action, draft_branch FROM v3_handoffs WHERE ws_id = ? AND sender_id = ?
         AND recipient_id = ? AND ${column} = ? AND state IN (${OPEN}) ORDER BY seq`, ws, sender, recipient, old.id)) {
-        if (covers(rule, h.action)) run(`UPDATE v3_handoffs SET ${column} = ? WHERE id = ?`, id, h.id);
-        else close(h.id, direction === "send" ? "withdrawn" : "denied", owner, now);
+        if (covers(rule, h.action)) {
+          if (direction === "receive") {
+            const nextDraft = +(draftBranch && h.action === "change");
+            if (nextDraft !== h.draft_branch) {
+              run("UPDATE v3_handoffs SET recipient_rule_id = ?, draft_branch = ?, seq = ? WHERE id = ?", id, nextDraft, nextSeq(), h.id);
+            } else {
+              run("UPDATE v3_handoffs SET recipient_rule_id = ? WHERE id = ?", id, h.id);
+            }
+          } else {
+            run("UPDATE v3_handoffs SET sender_rule_id = ? WHERE id = ?", id, h.id);
+          }
+        } else close(h.id, direction === "send" ? "withdrawn" : "denied", owner, now);
       }
     }
     // "Always" for a person also answers what they already asked.
@@ -479,7 +532,7 @@ export interface Proposal {
  */
 export async function proposeHandoff(p: DevicePrincipal, input: Proposal) {
   needLiveRelay();
-  return tx(() => {
+  const res = await tx(() => {
     const ws = input.workspace, sender = p.user.id, now = Date.now();
     device(p, ws);
     if (input.recipient === sender || !isMember(ws, input.recipient)) throw notFound();
@@ -513,8 +566,10 @@ export async function proposeHandoff(p: DevicePrincipal, input: Proposal) {
         itemOf("send", input.correlation, input), "once", `send:${id}`, now);
       authority = "once";
     } else throw notApproved();
-    const counts = get<{ total: number; open: number }>(`SELECT COUNT(*) AS total, COALESCE(SUM(state IN (${OPEN}) AND expires_at > ?), 0) AS open
-      FROM v3_handoffs WHERE ws_id = ? AND sender_id = ? AND created_at > ?`, now, ws, sender, now - 86_400_000)!;
+    const counts = get<{ total: number; open: number }>(`SELECT
+      (SELECT COUNT(*) FROM v3_handoffs WHERE ws_id = ? AND sender_id = ? AND created_at > ?) AS total,
+      (SELECT COUNT(*) FROM v3_handoffs WHERE ws_id = ? AND sender_id = ? AND state IN (${OPEN}) AND expires_at > ?) AS open`,
+      ws, sender, now - 86_400_000, ws, sender, now)!;
     if (counts.open >= OUTSTANDING_PER_SENDER || counts.total >= PROPOSALS_PER_DAY) {
       throw conflict("relay_conflict", "You have too many requests waiting in this workspace. Wait for some to be answered.");
     }
@@ -528,6 +583,8 @@ export async function proposeHandoff(p: DevicePrincipal, input: Proposal) {
     else acceptUnderRule(handoff(ws, id, now), now);
     return view(handoff(ws, id, now), sender, now);
   });
+  scheduleOptionalSessionExpiry();
+  return res;
 }
 
 /** Accept, deny, withdraw or release one request. Accepting and releasing need the person: see `Decider`. */
@@ -559,6 +616,7 @@ export async function decideHandoff(by: Decider, ws: string, id: string, decisio
       // whose pause held it, and keeps its original deadline. Releasing lifts only this person's hold.
       const mine = sender ? "held_sender" : "held_recipient", theirs = sender ? "held_recipient" : "held_sender";
       if (!h.held || !(sender ? h.held_sender : h.held_recipient)) throw wrongState();
+      if (account(ws, user).held) throw heldRefusal();
       person("release");
       run(`UPDATE v3_handoffs SET ${mine} = 0, held = ${theirs}, seq = ? WHERE id = ? AND ${mine} = 1`, nextSeq(), h.id);
       const released = handoff(ws, id, now);
@@ -585,7 +643,7 @@ export async function decideHandoff(by: Decider, ws: string, id: string, decisio
  */
 export async function uploadHandoff(p: DevicePrincipal, ws: string, id: string, grantId: string, digest: string, bytes: number, payload: string) {
   needLiveRelay();
-  return tx(() => {
+  const res = await tx(() => {
     const now = Date.now();
     device(p, ws);
     const h = handoff(ws, id, now);
@@ -606,6 +664,8 @@ export async function uploadHandoff(p: DevicePrincipal, ws: string, id: string, 
       payload, nextSeq(), h.id, now) !== 1) throw wrongState();
     return view(handoff(ws, id, now), p.user.id, now);
   });
+  scheduleOptionalSessionExpiry();
+  return res;
 }
 
 /**
@@ -625,9 +685,14 @@ export async function claimHandoff(p: DevicePrincipal, ws: string, id: string) {
     if (!recipientStillAgrees(h) || !g || g.consumed_at === null || g.voided_at !== null) throw grantVoid();
     const body = get<{ payload: string | null }>("SELECT payload FROM v3_handoffs WHERE id = ?", h.id)?.payload;
     if (typeof body !== "string" || sha256hex(Buffer.from(body, "utf8")) !== h.payload_digest) throw grantVoid();
-    if (run("UPDATE v3_handoffs SET state = 'claimed', payload = NULL, claimed_at = ?, seq = ? WHERE id = ? AND state = 'deliverable' AND held = 0 AND expires_at > ?",
-      now, nextSeq(), h.id, now) !== 1) throw wrongState();
-    return { ...view(handoff(ws, id, now), p.user.id, now), payload: body };
+    const currentRule = h.recipient_authority === "rule" ? liveRule(ws, h.recipient_id, h.sender_id, "receive") : undefined;
+    const draftBranch = h.recipient_authority === "rule"
+      ? (!!currentRule?.draft_branch && h.action === "change")
+      : !!h.draft_branch;
+    if (run("UPDATE v3_handoffs SET state = 'claimed', payload = NULL, draft_branch = ?, claimed_at = ?, seq = ? WHERE id = ? AND state = 'deliverable' AND held = 0 AND expires_at > ?",
+      +draftBranch, now, nextSeq(), h.id, now) !== 1) throw wrongState();
+    markRelayPayloadCleanup(sql);
+    return { ...view(handoff(ws, id, now), p.user.id, now), draft_branch: draftBranch, payload: body };
   });
 }
 
@@ -651,6 +716,9 @@ export function changedHandoffs(p: DevicePrincipal, cursor: number, now = Date.n
 
 /** A poll's own housekeeping: this person's requests past their deadline expire now, so both sides hear of it. */
 export async function expireMine(user: string) {
+  const now = Date.now();
+  if (!get(`SELECT 1 AS x FROM v3_handoffs WHERE (sender_id = ? OR recipient_id = ?)
+    AND state IN (${OPEN}) AND expires_at <= ? LIMIT 1`, user, user, now)) return 0;
   return tx(() => expireLiveHandoffs(sql, Date.now(), user));
 }
 

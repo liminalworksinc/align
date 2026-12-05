@@ -14,7 +14,7 @@ import { listTransfers, pruneTransferBlobs, recordTransfer, storeExactBlob, summ
 import { sweepRetention } from "../../src/supervision/v3/runtime.ts";
 import { pruneSnapshotCache } from "../../src/supervision/v3/snapshot.ts";
 import type { TransferInput } from "../../src/supervision/v3/receipts.ts";
-import { openV3Store, v3Tx } from "../../src/supervision/v3/store.ts";
+import { openV3Store, putBlob, v3Tx } from "../../src/supervision/v3/store.ts";
 import type { V3Config } from "../../src/supervision/v3/types.ts";
 
 const start = 1_700_000_000_000;
@@ -367,4 +367,70 @@ test("one sweep applies every retention period and keeps the record", t => {
   assert.deepEqual(fs.readdirSync(path.join(home, "undo")), ["u_new"]);
   assert.equal(listTransfers(db).length, 2, "what was sent is still on the record");
   assert.deepEqual(sweepRetention({ cfg, db }), { blobs: 0, undo: 0, cache: 0 });
+});
+
+test("pruneTransferBlobs survives corrupt history rows and sweeps old closed-conversation and orphaned blobs on disk", t => {
+  const { home, db, record, blob } = setup(t);
+  const sha = (text: string) => digest(Buffer.from(text, "utf8"));
+  const now = Date.now();
+  const week = 7 * dayMs;
+  const oldTime = new Date(now - 10 * dayMs);
+
+  // Insert one open conversation with corrupt JSON history and one with valid JSON history.
+  db.prepare(`INSERT INTO v3_conversations (id, rule_id, repo_id, harness, session, kind, opened_at, expires_at, last_at, turns, max_turns, state, history)
+    VALUES ('c_bad', 'r_1', 'repo', 'h', 's1', 'review', ?, ?, ?, 0, 5, 'open', '{not-json'),
+           ('c_good', 'r_1', 'repo', 'h', 's2', 'review', ?, ?, ?, 0, 5, 'open', ?)`).run(
+    now, now + week, now,
+    now, now + week, now, JSON.stringify([{ role: "user", sha256: sha("open-keep") }]),
+  );
+  putBlob(home, sha("open-keep"), Buffer.from("open-keep"));
+  fs.utimesSync(blob(sha("open-keep")), oldTime, oldTime);
+
+  // Old transfer blob, old orphan blob (e.g. closed conversation history or crash residue), recent orphan, and non-sha file.
+  record({}, "old-transfer", now - 10 * dayMs);
+  putBlob(home, sha("old-orphan"), Buffer.from("old-orphan"));
+  fs.utimesSync(blob(sha("old-orphan")), oldTime, oldTime);
+  putBlob(home, sha("fresh-orphan"), Buffer.from("fresh-orphan"));
+  fs.writeFileSync(path.join(home, "blobs", "not-a-hash.txt"), "keep");
+
+  assert.equal(pruneTransferBlobs(db, home, week, now), 2);
+  assert.equal(fs.existsSync(blob(sha("old-transfer"))), false);
+  assert.equal(fs.existsSync(blob(sha("old-orphan"))), false);
+  assert.equal(fs.existsSync(blob(sha("open-keep"))), true, "valid open conversation blob kept despite sibling corrupt row");
+  assert.equal(fs.existsSync(blob(sha("fresh-orphan"))), true, "recent orphan kept");
+  assert.equal(fs.existsSync(path.join(home, "blobs", "not-a-hash.txt")), true, "non-sha256 files untouched");
+
+  // putBlob is atomic (leaves no .tmp-* files) and idempotent on EEXIST, and rejects invalid hashes.
+  const h = sha("atomic-content");
+  putBlob(home, h, Buffer.from("atomic-content"));
+  putBlob(home, h, Buffer.from("atomic-content"));
+  assert.equal(fs.readdirSync(path.join(home, "blobs")).some(n => n.startsWith(".tmp-")), false);
+  assert.throws(() => putBlob(home, "../escape", Buffer.from("x")));
+});
+
+test("pruneSnapshotCache validates now and recurses into nested pack/fanout subdirectories", t => {
+  const { home } = setup(t);
+  const cache = path.join(home, "cache");
+  const now = Date.now();
+  const repoDir = path.join(cache, "objects", "repo-packed");
+  const packDir = path.join(repoDir, "pack");
+  fs.mkdirSync(packDir, { recursive: true });
+  const packFile = path.join(packDir, "pack-1234.pack");
+  fs.writeFileSync(packFile, "pack");
+  const old = new Date(now - 40 * dayMs);
+  // Make the repoDir and packDir old, but keep the nested file inside pack/ fresh.
+  fs.utimesSync(repoDir, old, old);
+  fs.utimesSync(packDir, old, old);
+  fs.utimesSync(packFile, new Date(now), new Date(now));
+
+  assert.equal(pruneSnapshotCache(cache, TRANSFER_KEEP_MS, Number.NaN), 0);
+  assert.equal(pruneSnapshotCache(cache, TRANSFER_KEEP_MS, -1), 0);
+  assert.equal(pruneSnapshotCache(cache, TRANSFER_KEEP_MS, now), 0, "fresh nested pack file keeps cache alive");
+  assert.equal(fs.existsSync(repoDir), true);
+
+  fs.utimesSync(packFile, old, old);
+  fs.utimesSync(packDir, old, old);
+  fs.utimesSync(repoDir, old, old);
+  assert.equal(pruneSnapshotCache(cache, TRANSFER_KEEP_MS, now), 1, "once nested file ages out, cache is pruned");
+  assert.equal(fs.existsSync(repoDir), false);
 });

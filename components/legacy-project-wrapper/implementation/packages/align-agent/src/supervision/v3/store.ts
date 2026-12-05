@@ -1,5 +1,6 @@
 // Local state for the live v3 path. A separate SQLite file under <ALIGN_HOME>/v3, opened only when v3 is on, so
 // nothing is written while it is off. Lanes add their own data-access functions in their own modules.
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -146,10 +147,23 @@ export function bumpPolicyRev(db: V3Db): number {
 
 /** Content blobs (exact redacted bytes of every transfer) live under <home>/blobs/<sha256>, mode 0600. */
 export function putBlob(home: string, sha256: string, bytes: Buffer): void {
+  if (!/^[a-f0-9]{64}$/.test(sha256)) throw new Error("Invalid blob hash");
   const dir = path.join(home, "blobs");
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = path.join(dir, sha256);
-  if (!fs.existsSync(file)) fs.writeFileSync(file, bytes, { mode: 0o600, flag: "wx" });
+  if (fs.existsSync(file)) return;
+  const tmp = path.join(dir, `.tmp-${process.pid}-${randomBytes(6).toString("hex")}`);
+  try {
+    fs.writeFileSync(tmp, bytes, { mode: 0o600, flag: "wx" });
+    fs.chmodSync(tmp, 0o600);
+    try {
+      fs.linkSync(tmp, file);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+  } finally {
+    try { fs.unlinkSync(tmp); } catch { /* already gone */ }
+  }
 }
 export function getBlob(home: string, sha256: string): Buffer | null {
   if (!/^[a-f0-9]{64}$/.test(sha256)) return null;

@@ -27,11 +27,11 @@ function toApp(request: NextRequest): URL {
 
 const text = (status: number, body: string) => new NextResponse(body, { status, headers: { "content-type": "text/plain; charset=utf-8" } });
 
-// Every page and route this proxy sees, refusals and redirects included: never framed (clickjacking). The consent page
-// sets the same two values itself in next.config.ts, so it is left to that set here. HSTS only when hosted: in Mode L it
-// would pin 127.0.0.1 to https in the browser.
+// Every page and route this proxy sees, refusals and redirects included: never framed (clickjacking). The sensitive
+// pages below set their own headers in next.config.ts, so they are left to that set here (while subpaths get them
+// directly here). HSTS only when hosted: in Mode L it would pin 127.0.0.1 to https in the browser.
 const HSTS = "max-age=31536000";
-const CONSENT_PAGE = "/oauth/authorize";
+const SENSITIVE_PAGES = new Set(["/oauth/authorize", "/app/approval-key", "/app/relay"]);
 const CONSENT_WS = /^ws_[A-Za-z0-9_-]{1,90}$/;
 
 // Refuse before a partially prerendered shell can commit a 200 status.
@@ -48,9 +48,13 @@ function liveRelayPageRefused(request: NextRequest) {
   return false;
 }
 function secured(res: NextResponse, pathname: string, hosted: boolean): NextResponse {
-  if (pathname !== CONSENT_PAGE) {
+  if (!SENSITIVE_PAGES.has(pathname)) {
     res.headers.set("X-Frame-Options", "DENY");
     res.headers.set("Content-Security-Policy", "frame-ancestors 'none'");
+    if (pathname.startsWith("/app/approval-key/") || pathname.startsWith("/app/relay/")) {
+      res.headers.set("Referrer-Policy", "no-referrer");
+      res.headers.set("Cache-Control", "no-store");
+    }
   }
   if (hosted) res.headers.set("Strict-Transport-Security", HSTS);
   return res;

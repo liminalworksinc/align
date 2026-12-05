@@ -153,9 +153,19 @@ private func checkChallenge(_ run: inout SelfTestRun) {
         }
     }
     run.check("challenge: accepts detail, including tabs and long lines") {
-        let detail = "diff --git a/x b/x\n\t+ added\r\n" + String(repeating: "x", count: 5_000)
+        let detail = "diff --git a/x b/x\n\t+ added\n" + String(repeating: "x", count: 5_000)
         let challenge = try parseApprovalChallenge(try sampleChallengeData(["detail": .string(detail)]), nowMs: testNow)
         return challenge.detail.map { sameCodeUnits($0, detail) } ?? false
+    }
+    let unsafeDetail: [(String, String)] = [
+        ("a right-to-left override", "diff \u{202E}txt.file"), ("a carriage return", "line one\r\nline two"),
+        ("a NUL", "a\u{0}b"), ("a line separator", "a\u{2028}b"), ("an isolate control", "a\u{2066}b"),
+        ("a C1 control", "a\u{85}b"),
+    ]
+    for (name, text) in unsafeDetail {
+        run.check("challenge: refuses detail with \(name)") {
+            rejection(try sampleChallengeData(["detail": .string(text)])) == "detail_unsafe_text"
+        }
     }
     run.check("challenge: offered choices are kept without regard to their order") {
         let onlyOnce = try parseApprovalChallenge(try sampleChallengeData(["choices": .array([.string("once")])]), nowMs: testNow)
@@ -317,7 +327,7 @@ private func checkLabels(_ run: inout SelfTestRun) {
         run.check("labels: \(kind.rawValue) with both choices") {
             approvalWindowModel(kind: kind, choices: [.always, .once], hasDetail: false) == ApprovalWindowModel(
                 title: title,
-                buttons: [ApprovalButtonModel(role: .approve(.always), title: always, isDefault: true),
+                buttons: [ApprovalButtonModel(role: .approve(.always), title: always, isDefault: false),
                           ApprovalButtonModel(role: .approve(.once), title: "Allow once", isDefault: false),
                           ApprovalButtonModel(role: .cancel, title: "Cancel", isDefault: false)],
                 detailButtonTitle: nil, hideDetailButtonTitle: nil,
@@ -326,12 +336,12 @@ private func checkLabels(_ run: inout SelfTestRun) {
         }
         run.check("labels: \(kind.rawValue) with only the standing choice") {
             approvalWindowModel(kind: kind, choices: [.always], hasDetail: false).buttons ==
-                [ApprovalButtonModel(role: .approve(.always), title: always, isDefault: true),
+                [ApprovalButtonModel(role: .approve(.always), title: always, isDefault: false),
                  ApprovalButtonModel(role: .cancel, title: "Cancel", isDefault: false)]
         }
         run.check("labels: \(kind.rawValue) with only Allow once") {
             approvalWindowModel(kind: kind, choices: [.once], hasDetail: false).buttons ==
-                [ApprovalButtonModel(role: .approve(.once), title: "Allow once", isDefault: true),
+                [ApprovalButtonModel(role: .approve(.once), title: "Allow once", isDefault: false),
                  ApprovalButtonModel(role: .cancel, title: "Cancel", isDefault: false)]
         }
         run.check("labels: \(kind.rawValue) names the action in the system prompt") {
@@ -347,11 +357,11 @@ private func checkLabels(_ run: inout SelfTestRun) {
         return with.detailButtonTitle == "View exact content" && with.hideDetailButtonTitle == "Hide exact content" &&
             without.detailButtonTitle == nil && without.hideDetailButtonTitle == nil
     }
-    run.check("labels: exactly one button answers the Return key and Cancel never does") {
+    run.check("labels: permanent always and Cancel never answer the Return key") {
         ApprovalKind.allCases.allSatisfy { kind in
             [[ApprovalChoice.always, .once], [.always], [.once]].allSatisfy { choices in
                 let buttons = approvalWindowModel(kind: kind, choices: choices, hasDetail: true).buttons
-                return buttons.filter(\.isDefault).count == 1 && buttons.last?.role == .cancel && buttons.last?.isDefault == false
+                return buttons.allSatisfy { !$0.isDefault } && buttons.last?.role == .cancel
             }
         }
     }

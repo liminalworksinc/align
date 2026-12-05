@@ -244,9 +244,21 @@ const GIT_HOOK_NAMES = new Set(["applypatch-msg", "pre-applypatch", "post-applyp
   "commit-msg", "post-commit", "pre-rebase", "post-checkout", "post-merge", "pre-push", "pre-receive", "update", "proc-receive", "post-receive",
   "post-update", "reference-transaction", "push-to-checkout", "pre-auto-gc", "post-rewrite", "sendemail-validate", "fsmonitor-watchman",
   "p4-changelist", "p4-prepare-changelist", "p4-post-changelist", "p4-pre-submit", "post-index-change"]);
-/** The folder as the file system names it, or the path as given when it does not exist. */
-function realOr(dir: string): string {
-  try { return fs.realpathSync(dir); } catch { return path.resolve(dir); }
+/** Resolves the deepest existing ancestor via realpathSync and re-appends any nonexistent tail segments. */
+function realOr(target: string): string {
+  let cur = path.resolve(target);
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      const real = fs.realpathSync(cur);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.resolve(target);
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
 }
 
 /**
@@ -258,7 +270,10 @@ export function hookDirectories(repoRoot: string): string[] {
   const dirs = [...HOOK_DIRECTORIES];
   try {
     // --path expands a leading ~ the way git does when it looks for the hooks.
-    const configured = git(repoRoot, ["config", "--path", "--get", "core.hooksPath"], gitEnv());
+    // Do not pass -c core.hooksPath=/dev/null here because we are reading the repo's configured value.
+    const out = spawnSync("git", ["-C", repoRoot, "-c", "core.fsmonitor=false", "config", "--path", "--get", "core.hooksPath"],
+      { env: gitEnv(), encoding: "utf8", maxBuffer: 1024 * 1024 });
+    const configured = out.status === 0 ? out.stdout.trim() : "";
     if (configured) {
       const rel = path.relative(realOr(repoRoot), realOr(path.resolve(repoRoot, configured))).split(path.sep).join("/");
       if (rel === "") dirs.push(".");
@@ -274,7 +289,7 @@ const under = (dir: string, rel: string): boolean => dir === "." ? !rel.includes
 /** Paths git would ignore in this repository. Generated files such as caches and build output are not part of a change. */
 function ignoredPaths(repoRoot: string, paths: readonly string[]): Set<string> {
   if (paths.length === 0) return new Set();
-  const out = spawnSync("git", ["-C", repoRoot, "-c", "core.hooksPath=/dev/null", "check-ignore", "-z", "--stdin"],
+  const out = spawnSync("git", ["-C", repoRoot, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "check-ignore", "-z", "--stdin"],
     { env: gitEnv(), input: Buffer.from(paths.join("\0") + "\0"), maxBuffer: 64 * 1024 * 1024 });
   if (out.status !== 0 && out.status !== 1) throw new Error("git check-ignore failed");
   return new Set(out.stdout.toString("utf8").split("\0").filter(Boolean));
@@ -288,14 +303,15 @@ function mergeOntoReal(tmpDir: string, real: Buffer, seed: Buffer, edited: Buffe
     fs.writeFileSync(ours, real, { mode: 0o600 });
     fs.writeFileSync(base, seed, { mode: 0o600 });
     fs.writeFileSync(theirs, edited, { mode: 0o600 });
-    const out = spawnSync("git", ["merge-file", "-p", "--", ours, base, theirs], { env: gitEnv(), maxBuffer: 64 * 1024 * 1024 });
+    const out = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "merge-file", "-p", "--", ours, base, theirs],
+      { env: gitEnv(), maxBuffer: 64 * 1024 * 1024 });
     return out.status === 0 ? out.stdout : null;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
-/** A unified diff of the checked changes, for the person and the calling agent to read. */
+/** A unified diff of the checked changes, built from already-redacted before/after content so secrets are never sliced. */
 function renderDiff(tmpDir: string, changes: readonly FileChange[]): string {
   if (changes.length === 0) return "";
   const dir = fs.mkdtempSync(path.join(tmpDir, "diff-"));
@@ -303,18 +319,42 @@ function renderDiff(tmpDir: string, changes: readonly FileChange[]): string {
     for (const change of changes) {
       for (const [side, bytes] of [["a", change.before], ["b", change.after]] as const) {
         if (bytes === null) continue;
+        const redacted = Buffer.from(redactForEgress(bytes.toString("utf8")).text, "utf8");
         const file = path.join(dir, side, ...change.path.split("/"));
         fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, bytes, { mode: change.exec && side === "b" ? 0o755 : 0o644 });
+        fs.writeFileSync(file, redacted, { mode: change.exec && side === "b" ? 0o755 : 0o644 });
       }
     }
     for (const side of ["a", "b"]) fs.mkdirSync(path.join(dir, side), { recursive: true });
-    const out = spawnSync("git", ["-c", "core.quotePath=false", "diff", "--no-index", "--no-color", "--no-ext-diff", "--src-prefix=", "--dst-prefix=", "a", "b"],
+    const out = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false",
+      "diff", "--no-index", "--no-color", "--no-ext-diff", "--src-prefix=", "--dst-prefix=", "a", "b"],
       { cwd: dir, env: gitEnv(), maxBuffer: 256 * 1024 * 1024 });
     return out.stdout.toString("utf8");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+}
+
+function existsExactCase(repoRoot: string, rel: string): boolean {
+  const parts = rel.split("/");
+  let dir = repoRoot;
+  for (const part of parts) {
+    let entries: string[];
+    try { entries = fs.readdirSync(dir); } catch { return false; }
+    if (!entries.includes(part)) return false;
+    dir = path.join(dir, part);
+  }
+  return true;
+}
+
+function hasCaseOnlyRename(changes: readonly FileChange[]): boolean {
+  const seen = new Set<string>();
+  for (const c of changes) {
+    const lower = c.path.toLowerCase();
+    if (seen.has(lower)) return true;
+    seen.add(lower);
+  }
+  return false;
 }
 
 interface Checked { readonly changes: FileChange[]; readonly dropped: Dropped[]; readonly ignored: number }
@@ -331,9 +371,14 @@ async function collectChanges(rt: V3Runtime, session: RunnerSession, snapshot: S
   const dropped: Dropped[] = [];
   const candidates: Candidate[] = [];
   const present = new Set<string>();
-  for (const entry of listing.files as Frame[]) {
+  for (const rawEntry of listing.files as unknown[]) {
+    if (typeof rawEntry !== "object" || rawEntry === null || Array.isArray(rawEntry)) {
+      throw new RunnerError("the container returned a malformed manifest entry");
+    }
+    const entry = rawEntry as Frame;
     const rel = entry.path;
     if (typeof rel !== "string") continue;
+    if (present.has(rel)) continue;
     present.add(rel);
     const seeded = seed.files.get(rel);
     if (entry.type !== "file") { dropped.push({ path: rel, reason: "a link or special file, which Align never writes" }); continue; }
@@ -372,27 +417,62 @@ async function collectChanges(rt: V3Runtime, session: RunnerSession, snapshot: S
     while (to < fetchable.length && (to === from || size + fetchable[to].size <= GET_FRAME_BYTES) && to - from < 500) size += fetchable[to++].size;
     const answer = await session.request("get", { paths: fetchable.slice(from, to).map(c => c.path) }, 120_000);
     if (answer.ok !== true || !Array.isArray(answer.files)) throw new RunnerError(`the container could not return the changed files: ${String(answer.error)}`);
-    for (const file of answer.files as { path: string; data: string }[]) contents.set(file.path, Buffer.from(String(file.data), "base64"));
+    for (const rawFile of answer.files as unknown[]) {
+      if (typeof rawFile !== "object" || rawFile === null || Array.isArray(rawFile)) {
+        throw new RunnerError("the container returned a malformed file entry");
+      }
+      const file = rawFile as Record<string, unknown>;
+      if (typeof file.path !== "string" || typeof file.data !== "string") {
+        throw new RunnerError("the container returned a malformed file entry");
+      }
+      contents.set(file.path, Buffer.from(file.data, "base64"));
+    }
     from = to;
   }
 
+  // Track every existing repository path (shared, mostly_redacted, or excluded) by lowercase name for macOS case safety.
+  const existingByLower = new Map<string, Set<string>>();
+  const recordExisting = (rel: string): void => {
+    const lower = rel.toLowerCase();
+    const set = existingByLower.get(lower) ?? new Set<string>();
+    set.add(rel);
+    existingByLower.set(lower, set);
+  };
+  for (const rel of seed.raw.keys()) recordExisting(rel);
+  for (const entry of snapshot.excluded) recordExisting(entry.path);
+  const deletedPaths = new Set(wanted.filter(c => c.kind === "deleted").map(c => c.path));
+
   const tmpDir = path.join(rt.cfg.home, "tmp");
   fs.mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
-  const changes: FileChange[] = [];
+  const rawChanges: FileChange[] = [];
   for (const c of wanted) {
     const seeded = seed.files.get(c.path);
-    if (c.kind === "deleted") { changes.push({ path: c.path, before: seeded!.raw, after: null, exec: false }); continue; }
+    if (c.kind === "deleted") { rawChanges.push({ path: c.path, before: seeded!.raw, after: null, exec: false }); continue; }
     const edited = contents.get(c.path);
     if (!edited) { dropped.push({ path: c.path, reason: "could not be read back from the container" }); continue; }
     if (edited.byteLength > MAX_CHANGED_FILE_BYTES) { dropped.push({ path: c.path, reason: "larger than 1 MB" }); continue; }
     if (isBinary(edited)) { dropped.push({ path: c.path, reason: "a binary file" }); continue; }
     if (c.kind === "added") {
+      const lower = c.path.toLowerCase();
+      const existing = existingByLower.get(lower);
+      const nonDeletedExisting = existing ? [...existing].filter(p => !deletedPaths.has(p)) : [];
+      if (nonDeletedExisting.length > 0) {
+        const exactSame = existing!.has(c.path);
+        dropped.push({
+          path: c.path,
+          reason: exactSame
+            ? "it exists in the repository but was not part of what was shared"
+            : "collides with an existing repository path differing only in letter case",
+        });
+        continue;
+      }
+      const isCaseOnlyRenameTarget = existing !== undefined && existing.size === 1 && nonDeletedExisting.length === 0 && !existsExactCase(repoRoot, c.path);
       // A path that exists on disk but was kept out of the container was never seen by the model. It is not overwritten.
-      if (fs.lstatSync(path.join(repoRoot, ...c.path.split("/")), { throwIfNoEntry: false })) {
+      if (!isCaseOnlyRenameTarget && fs.lstatSync(path.join(repoRoot, ...c.path.split("/")), { throwIfNoEntry: false })) {
         dropped.push({ path: c.path, reason: "it exists in the repository but was not part of what was shared" });
         continue;
       }
-      changes.push({ path: c.path, before: null, after: edited, exec: c.exec });
+      rawChanges.push({ path: c.path, before: null, after: edited, exec: c.exec });
       continue;
     }
     let after: Buffer | null = edited;
@@ -401,17 +481,41 @@ async function collectChanges(rt: V3Runtime, session: RunnerSession, snapshot: S
       if (after === null) { dropped.push({ path: c.path, reason: "the edit touched a line where a secret had been removed" }); continue; }
     }
     if (after.equals(seeded!.raw) && c.exec === seeded!.exec) continue;
-    changes.push({ path: c.path, before: seeded!.raw, after, exec: c.exec });
+    rawChanges.push({ path: c.path, before: seeded!.raw, after, exec: c.exec });
+  }
+
+  // Drop macOS case-insensitive filename collisions across changes (while preserving clean 1-delete + 1-add case-only renames).
+  const byLower = new Map<string, FileChange[]>();
+  for (const ch of rawChanges) {
+    const lower = ch.path.toLowerCase();
+    const list = byLower.get(lower) ?? [];
+    list.push(ch);
+    byLower.set(lower, list);
+  }
+  const changes: FileChange[] = [];
+  for (const [lower, group] of byLower) {
+    if (group.length === 1) { changes.push(group[0]!); continue; }
+    const deletes = group.filter(ch => ch.after === null);
+    const adds = group.filter(ch => ch.before === null);
+    const existing = existingByLower.get(lower);
+    const cleanRename = group.length === 2 && deletes.length === 1 && adds.length === 1 &&
+      (!existing || (existing.size === 1 && existing.has(deletes[0]!.path)));
+    if (cleanRename) {
+      changes.push(...group);
+    } else {
+      for (const ch of group) dropped.push({ path: ch.path, reason: "collides with another path differing only in letter case" });
+    }
   }
   changes.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   return { changes, dropped, ignored: ignored.size };
 }
 
-/** Uncommitted work the snapshot carried, as the first commit of a branch. Excluded files stay as the base has them. */
+/** Uncommitted tracked work in shared files, as the first commit of a branch. Excluded, mostly-redacted and untracked files stay out. */
 function overlayFor(snapshot: Snapshot, seed: Seed): { path: string; content: Buffer | null; exec: boolean }[] {
   if (!snapshot.dirty) return [];
   const base = new Map<string, { mode: string; blob: string }>();
-  const listed = spawnSync("git", ["-C", snapshot.repoRoot, "ls-tree", "-r", "-z", snapshot.baseCommit], { env: gitEnv(), maxBuffer: 256 * 1024 * 1024 });
+  const listed = spawnSync("git", ["-C", snapshot.repoRoot, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "ls-tree", "-r", "-z", snapshot.baseCommit],
+    { env: gitEnv(), maxBuffer: 256 * 1024 * 1024 });
   if (listed.status !== 0) throw new Error("git ls-tree failed");
   for (const row of listed.stdout.toString("utf8").split("\0")) {
     const tab = row.indexOf("\t");
@@ -421,8 +525,10 @@ function overlayFor(snapshot: Snapshot, seed: Seed): { path: string; content: Bu
   }
   const overlay: { path: string; content: Buffer | null; exec: boolean }[] = [];
   for (const [rel, file] of seed.raw) {
+    if (!seed.files.has(rel)) continue;
     const was = base.get(rel);
-    if (!was || was.blob !== file.blob || (was.mode === "100755") !== file.exec) overlay.push({ path: rel, content: file.bytes, exec: file.exec });
+    if (!was) continue;
+    if (was.blob !== file.blob || (was.mode === "100755") !== file.exec) overlay.push({ path: rel, content: file.bytes, exec: file.exec });
   }
   const excluded = new Set(snapshot.excluded.map(e => e.path));
   for (const rel of base.keys()) {
@@ -479,9 +585,14 @@ export async function change(rt: V3Runtime, request: ChangeRequest): Promise<Cha
   });
   const ctx = openTurn(rt, request, rule, snapshot.repoId, "change");
   const { turn } = ctx;
+  const assertAuthorized = (): void => {
+    if (!ctx.stillAuthorized()) throw refusalFor(rt.paused() ? "paused" : "authority_ended");
+  };
   let session: RunnerSession | null = null;
   try {
+    assertAuthorized();
     session = await runner.take();
+    assertAuthorized();
     await putSeed(session, seed);
 
     // The tool loop. Every model step is its own grant for its exact bytes.
@@ -513,20 +624,24 @@ export async function change(rt: V3Runtime, request: ChangeRequest): Promise<Cha
         break;
       }
       for (const call of sent.response.toolCalls) {
-        const output = redactForEgress(clip(await runTool(session, call), MAX_TOOL_OUTPUT));
-        pendingRedactions += countMarkers(output.text);
-        input.push(functionOutput(call.id, output.text));
+        assertAuthorized();
+        const output = redactForEgress(await runTool(session, call));
+        const clipped = clip(output.text, MAX_TOOL_OUTPUT);
+        pendingRedactions += countMarkers(clipped);
+        input.push(functionOutput(call.id, clipped));
       }
     }
 
     let test: { command: string; exitCode: number | null; timedOut: boolean; output: string } | null = null;
     if (request.testCommand) {
+      assertAuthorized();
       const ran = await session.request("run", { command: request.testCommand, timeout_ms: 120_000 }, 130_000);
       test = ran.ok === true
         ? { command: request.testCommand, exitCode: typeof ran.exit_code === "number" ? ran.exit_code : null, timedOut: ran.timed_out === true, output: String(ran.output) }
         : { command: request.testCommand, exitCode: null, timedOut: false, output: `The command could not be run: ${String(ran.error)}` };
     }
 
+    assertAuthorized();
     const checked = await collectChanges(rt, session, snapshot, seed);
     let { changes } = checked;
     const dropped = [...checked.dropped];
@@ -551,18 +666,18 @@ export async function change(rt: V3Runtime, request: ChangeRequest): Promise<Cha
       }
     }
 
-    if (!ctx.stillAuthorized()) throw refusalFor(rt.paused() ? "paused" : "authority_ended");
+    assertAuthorized();
     const landed = land(rt, ctx, request, instruction.text, snapshot, seed, changes, incomplete);
 
     try {
       const doc = describe({ summary, changes, dropped, ignored: checked.ignored, landed, incomplete, test, leftOut: seed.leftOut, tmpDir: path.join(cfg.home, "tmp") });
       const answer = returnToHarness(rt, ctx, steps, doc);
-      const remembered = redactForEgress(clip(`${summary}\n\nFiles changed: ${changes.map(c => c.path).join(", ") || "none"}`, 8_000));
+      const remembered = clip(redactForEgress(`${summary}\n\nFiles changed: ${changes.map(c => c.path).join(", ") || "none"}`).text, 8_000);
       // What is remembered is the instruction, not the file list: the next turn sends the repository as it is then.
       appendHistory(db, cfg.home, turn.conversationId, {
         role: "user", text: `${instruction.text}\n\n[This was a request to change code. It ran in a sealed copy of the repository.]`,
       });
-      appendHistory(db, cfg.home, turn.conversationId, { role: "assistant", text: remembered.text });
+      appendHistory(db, cfg.home, turn.conversationId, { role: "assistant", text: remembered });
       rt.notifyOnce(`${request.harness}:${request.session}`, "Align shared code for a change",
         `${seed.files.size} files from ${path.basename(snapshot.repoRoot)} were made available to OpenAI. ${secretsRemoved} secrets removed first.`);
       return {
@@ -599,6 +714,7 @@ function land(rt: V3Runtime, ctx: TurnContext, request: ChangeRequest, asked: st
   const moved = conflictsWithWorkingTree(snapshot.repoRoot, changes);
   let why = request.land === "branch" ? "a branch was asked for"
     : incomplete ? "the work stopped at a limit before it was finished"
+    : hasCaseOnlyRename(changes) ? "it includes a case-only rename"
     : moved.length > 0 ? `${moved.length === 1 ? "this file" : "these files"} changed while the request was running: ${moved.join(", ")}`
     : null;
   if (why === null) {
@@ -650,10 +766,12 @@ function describe(input: {
   if (input.leftOut.length > 0) lines.push("", `${input.leftOut.length} ${input.leftOut.length === 1 ? "file was" : "files were"} never shared (secrets, binaries, links or too large).`);
   if (input.test) {
     const verdict = input.test.timedOut ? "timed out" : input.test.exitCode === null ? "could not be run" : `exit code ${input.test.exitCode}`;
-    lines.push("", `Test command: ${input.test.command}`, `Result: ${verdict}`, clip(input.test.output.trim(), MAX_TEST_CHARS));
+    const testCmd = redactForEgress(input.test.command).text;
+    const testOut = clip(redactForEgress(input.test.output.trim()).text, MAX_TEST_CHARS);
+    lines.push("", `Test command: ${testCmd}`, `Result: ${verdict}`, testOut);
   }
   const diff = renderDiff(input.tmpDir, changes);
-  if (diff) lines.push("", "Diff:", clip(diff, MAX_DIFF_CHARS));
+  if (diff) lines.push("", "Diff:", clip(redactForEgress(diff).text, MAX_DIFF_CHARS));
   return lines.join("\n");
 }
 
