@@ -1465,3 +1465,16 @@ export default {
 - The live run at the Mac, listed under the milestones.
 - The authority check of the spec gate that CI runs fails on the base `17ff837f`, and so on this branch. It passes on `origin/main` at `b1757f3f`. The causes are in documents this build did not write: `docs/roadmap/v3-pinned-review-packet.md` has a Status the tool does not know, `docs/roadmap/v3-release-review-packet.md` and `docs/roadmap/v3-sean-prebuild-review.md` have no lifecycle header, and 13 files under `docs/` link to Markdown under `specs/`, which is outside the declared documentation root. This entry names spec files as plain paths for that reason. The repair is left to whoever lands the base branch.
 - Three tests of the paired agent's `share --yes` path (`test/share-yes-metadata.test.ts`) are marked todo by an earlier decision. They run, and the full run prints their count.
+
+##### December 4 hardening pass and branch unification (`agent/v3-deep-fixes`, local only, not pushed)
+
+**Scope.** Branched from `d707c40d`, closed the remaining audit findings across local snapshot/diff/change/landing/runner/redactor, authority/Swift helper/CLI/gate/MCP/packaging, and cross-owner relay/server/retention (`f8fd31dc`, 64 files), folded the plain-clone and Linux portability fixes (`45c9c4f6`, `187013b8`), folded the lost-answer and late-arrival relay upload reconciliation (`e16e87b6`), and merged remote `main` commit `e8123ae7` cleanly into `specs/align/transfer-authorization.md` (`582b4f86`). Migration 37 and `lib/v2/db.ts` are unchanged from `d707c40d`.
+
+**Evidence at `582b4f86`.**
+
+| Check | Result |
+| --- | --- |
+| Swift helper release self-test (`--self-test --vectors vectors.json`) | 175 passed, 0 failed |
+| macOS `bash scripts/test-all.sh 3195` (`ALIGN_V3_RUNNER_REQUIRED=1`, Colima Docker) | All 17 steps passed: 3,500 passed, 0 failed (`test-v2` 1,321, `test-oauth` 187, `test-admin` 96, `test-agent-live` 85, `budgets` 69, `paste-lines` 33, `transfer-preview` 26, `live-relay`, `live-relay-agents`, `live-relay-schema`, `migration-drill`, `mcp-authority`, `align-agent`) |
+| Fresh shallow-clone 2-CPU Linux container (`node:24-bookworm-slim`, Node v24.23.0, user `node`) | All build, lint, syntax, server, relay, hosted-coordination, and full `align-agent` suites passed (`npm-ci`, `npm-ci-agent`, `lint`, `syntax`, `paste-lines` 37, `mcp-authority`, `test-admin` 96, `invite-races`, `budgets` 69, `transfer-preview` 26, `live-relay-schema`, `migration-drill`, `next-build`, `test-oauth` 187, `live-relay`, `live-relay-agents`, `test-agent-live` 85, `align-agent`, `coordination-hosted` 5 groups; raw `tsc` before `next typegen` skipped in harness, covered by `next-build`) |
+| Remote `main` merge check (`git merge-base --is-ancestor e8123ae7 HEAD`) | Ancestor confirmed; zero conflicts remaining in `specs/align/transfer-authorization.md` |
