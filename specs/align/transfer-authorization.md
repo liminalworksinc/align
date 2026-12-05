@@ -727,6 +727,14 @@ one transaction too: it rechecks authority, hold and expiry, returns the text on
 refuses a second use of a grant, a skipped state, a changed sender, recipient, workspace or digest, and text in any
 state but deliverable. No trigger blocks a membership or policy change.
 
+An upload that gets no answer may or may not have arrived. The sender's computer SHALL record that try as `unknown`
+and SHALL ask the server what changed before it uploads those bytes again, so an upload whose answer was lost is not
+made twice. It makes at most five tries, one a pass, and none while the server cannot be asked. When a try is refused
+and the try before it got no answer, the computer SHALL NOT withdraw the request on that refusal, because the server
+refuses bytes it already holds. The server's next answer settles it: the request is delivered, or it is still waiting
+and the next refusal withdraws it. When the server reports that it holds the bytes, the record of the try that
+arrived becomes `sent`, also for a request the computer had given up on.
+
 The recipient's daemon holds a long poll. What another person wrote SHALL reach only a coding app session that is
 shared with the request's workspace and with no other. A session's workspaces are the one its folder's sharing rule
 names, and those of shared sessions working in that folder or below it whose share has not been stopped or failed,
@@ -752,6 +760,17 @@ A reply is a request going the other way with `reply_to` lineage.
 
 - **WHEN** the recipient leaves the workspace after accepting
 - **THEN** the upload stores nothing and the request is never delivered
+
+#### Scenario: The answer to an upload is lost
+
+- **WHEN** the server stores an upload and its answer does not reach the sender's computer
+- **THEN** the computer uploads nothing more, the request is delivered, and the record of that try changes from
+  `unknown` to `sent`
+
+#### Scenario: An upload arrives after the computer stopped waiting
+
+- **WHEN** a first try arrives late and a second try is refused because the server already holds the bytes
+- **THEN** the request is not withdrawn, and the server's next answer marks it delivered
 
 ### Requirement: A request may draft a branch, by the recipient's choice
 

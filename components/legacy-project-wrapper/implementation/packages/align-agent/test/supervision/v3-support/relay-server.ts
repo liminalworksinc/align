@@ -50,6 +50,13 @@ export class FakeRelayServer {
   schemaReady = true;
   /** True: every call fails before it reaches the server. */
   unreachable = false;
+  /** Returns true for a call: the server does the work and its answer is lost on the way back. */
+  loseAnswer: ((method: string, path: string) => boolean) | null = null;
+  /** Returns true for a call: the computer gives up waiting, and the request arrives when `arriveLate` is called. */
+  holdBack: ((method: string, path: string) => boolean) | null = null;
+  /** Runs when a call reaches the server, before it is answered. */
+  beforeCall: ((method: string, path: string) => void) | null = null;
+  #late: (() => void)[] = [];
   /** Set to change the bytes a claim returns, to act as a server that tampers with a delivery. */
   tamper: ((payload: string) => string) | null = null;
   readonly calls: RecordedCall[] = [];
@@ -84,11 +91,28 @@ export class FakeRelayServer {
           this.calls.push({ user, method, path, body, status: 0 });
           throw new Error("the test server is unreachable");
         }
+        if (this.holdBack?.(method, path)) {
+          this.calls.push({ user, method, path, body, status: 0 });
+          this.#late.push(() => { this.#route(deviceId, method, path, body); });
+          throw new Error("the test server did not answer in time");
+        }
+        this.beforeCall?.(method, path);
         const answer = this.#route(deviceId, method, path, body);
+        if (this.loseAnswer?.(method, path)) {
+          this.calls.push({ user, method, path, body, status: 0 });
+          throw new Error("the answer was lost on the way back");
+        }
         this.calls.push({ user, method, path, body, status: answer.status });
         return answer;
       },
     };
+  }
+
+  /** The requests that were held back reach the server now. Nobody is waiting for their answers. Returns how many. */
+  arriveLate(): number {
+    const late = this.#late.splice(0);
+    for (const arrive of late) arrive();
+    return late.length;
   }
 
   /** What a person does in a browser they signed in to recently. */

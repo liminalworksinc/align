@@ -573,6 +573,163 @@ test("bytes that changed on the way are discarded, and a request the author can 
   checkRefusals(w);
 });
 
+// ---- An upload with no answer: the bytes may or may not be on the server ----
+
+const isUpload = (_method: string, path: string): boolean => path.endsWith("/upload");
+const uploads = (w: World) => w.server.calls.filter(c => c.method === "POST" && c.path.endsWith("/upload"));
+/** What the record says about each try to upload one request, newest first. */
+const tries = (side: Side, requestId: string): string[] =>
+  listTransfers(side.s.rt.db, { conversationId: `relay:${requestId}`, direction: "to_relay" }).map(t => t.outcome);
+/** Bo's computer takes what is deliverable and gives it to his session. Returns the texts. */
+async function boReceives(w: World): Promise<string[]> {
+  await pollOnce(w.bo.relay);
+  return pendingForSession(w.bo.relay, BO).map(given => given.text ?? "");
+}
+
+test("an upload whose answer is lost is not made a second time, and the request still arrives", async () => {
+  const w = await world();
+  await bothAgree(w);
+  const before = uploads(w).length;
+
+  // The server stores the bytes and its answer never reaches Ann's computer.
+  w.server.loseAnswer = isUpload;
+  const sent = await send(w.ann.relay, ask({ body: "The answer to this upload is lost." }));
+  w.server.loseAnswer = null;
+  assert.equal(uploads(w).length, before + 1);
+  assert.equal(w.server.handoff(sent.request_id)!.state, "deliverable", "the server has the bytes");
+  assert.equal(sent.state, "accepted", "Ann's computer cannot know that yet");
+  assert.deepEqual(tries(w.ann, sent.request_id), ["unknown"]);
+
+  // The next pass asks the server what changed before it uploads anything.
+  assert.equal((await pollOnce(w.ann.relay)).uploaded, 0);
+  assert.equal(uploads(w).length, before + 1, "the bytes were sent once");
+  assert.equal(w.server.handoff(sent.request_id)!.state, "deliverable", "and the request was not taken back");
+  assert.equal(outbox(w.ann.relay)[0].state, "deliverable");
+  assert.deepEqual(tries(w.ann, sent.request_id), ["sent"], "the record now says the try arrived");
+
+  assert.deepEqual(await boReceives(w), ["The answer to this upload is lost."]);
+  assert.equal(outbox(w.ann.relay)[0].state, "deliverable");
+  checkRefusals(w);
+});
+
+test("an upload that arrives late is not taken back when the second try is refused", async () => {
+  const w = await world();
+  await bothAgree(w);
+  const before = uploads(w).length;
+
+  // Ann's computer gives up waiting on the first try while its bytes are still on the way.
+  w.server.holdBack = isUpload;
+  const sent = await send(w.ann.relay, ask({ body: "This upload arrives late." }));
+  w.server.holdBack = null;
+  assert.equal(sent.state, "accepted");
+  assert.equal(w.server.handoff(sent.request_id)!.state, "accepted", "nothing has arrived yet");
+
+  // They arrive after the server said nothing had changed and just before the second try, which the server refuses.
+  w.server.beforeCall = (method, path) => { if (isUpload(method, path)) w.server.arriveLate(); };
+  assert.equal((await pollOnce(w.ann.relay)).uploaded, 0);
+  w.server.beforeCall = null;
+  assert.deepEqual(uploads(w).slice(before).map(c => c.status), [0, 409]);
+  assert.equal(w.server.handoff(sent.request_id)!.state, "deliverable", "the request that arrived was not taken back");
+  assert.equal(outbox(w.ann.relay)[0].state, "accepted", "Ann's computer waits for the server to say which it is");
+  assert.deepEqual(tries(w.ann, sent.request_id), ["refused", "unknown"]);
+
+  // The server's next answer settles it, and nothing is uploaded again.
+  assert.equal((await pollOnce(w.ann.relay)).uploaded, 0);
+  assert.equal(uploads(w).length, before + 2);
+  assert.equal(outbox(w.ann.relay)[0].state, "deliverable");
+  assert.deepEqual(tries(w.ann, sent.request_id), ["refused", "sent"], "the first try is the one that arrived");
+
+  assert.deepEqual(await boReceives(w), ["This upload arrives late."]);
+  checkRefusals(w);
+});
+
+test("a request the server will not take is withdrawn once the server has had its say", async () => {
+  const w = await world();
+  await bothAgree(w);
+  const before = uploads(w).length;
+
+  // The first try never arrives. Then the grant stops matching Bo's account on the server, which still shows the
+  // request as accepted with that grant.
+  w.server.holdBack = isUpload;
+  const sent = await send(w.ann.relay, ask({ body: "The server will not take this one." }));
+  w.server.holdBack = null;
+  w.server.accounts.get(`${WS}|u_bo`)!.revision += 1;
+
+  // Second try: refused. The first got no answer, so the request is left for the server's next answer.
+  assert.equal((await pollOnce(w.ann.relay)).uploaded, 0);
+  assert.equal(outbox(w.ann.relay)[0].state, "accepted");
+  assert.equal(w.server.handoff(sent.request_id)!.state, "accepted");
+
+  // The server reports nothing new, the third try is refused too, and now the request is withdrawn.
+  assert.equal((await pollOnce(w.ann.relay)).uploaded, 0);
+  assert.deepEqual(uploads(w).slice(before).map(c => c.status), [0, 409, 409]);
+  assert.equal(outbox(w.ann.relay)[0].state, "withdrawn");
+  assert.match(outbox(w.ann.relay)[0].note, /withdrawn/);
+  assert.equal(w.server.handoff(sent.request_id)!.state, "withdrawn");
+  assert.equal(w.server.handoff(sent.request_id)!.payload, null);
+  assert.deepEqual(tries(w.ann, sent.request_id), ["refused", "refused", "unknown"]);
+
+  // Nothing more is tried, and nothing reaches Bo.
+  await pollOnce(w.ann.relay);
+  assert.equal(uploads(w).length, before + 3);
+  assert.deepEqual(await boReceives(w), []);
+  checkRefusals(w);
+});
+
+test("while the server cannot be reached no try is used up, and the upload goes through when it is back", async () => {
+  const w = await world();
+  await bothAgree(w);
+  const before = uploads(w).length;
+
+  w.server.holdBack = isUpload;
+  const sent = await send(w.ann.relay, ask({ body: "Sent just before the network went away." }));
+  w.server.holdBack = null;
+
+  // More passes than there are tries: none of them reaches the server, so none is a try.
+  w.server.unreachable = true;
+  for (let pass = 0; pass < 7; pass++) assert.equal((await pollOnce(w.ann.relay)).reachable, false);
+  assert.equal(uploads(w).length, before + 1);
+  assert.equal(outbox(w.ann.relay)[0].state, "accepted", "still waiting, not given up");
+
+  w.server.unreachable = false;
+  assert.equal((await pollOnce(w.ann.relay)).uploaded, 1);
+  assert.equal(outbox(w.ann.relay)[0].state, "deliverable");
+  assert.deepEqual(tries(w.ann, sent.request_id), ["sent", "unknown"], "the try that got no answer stays unknown");
+  assert.deepEqual(await boReceives(w), ["Sent just before the network went away."]);
+  checkRefusals(w);
+});
+
+test("after five tries with no answer Align gives up, and the record is put right if one of them had arrived", async () => {
+  const w = await world();
+  await bothAgree(w);
+  const before = uploads(w).length;
+
+  // Four tries never arrive. The fifth does, and its answer is lost.
+  w.server.holdBack = isUpload;
+  const sent = await send(w.ann.relay, ask({ body: "Five tries." }));
+  for (let pass = 0; pass < 3; pass++) await pollOnce(w.ann.relay);
+  w.server.holdBack = null;
+  assert.equal(uploads(w).length, before + 4);
+  assert.equal(outbox(w.ann.relay)[0].state, "accepted");
+  w.server.loseAnswer = isUpload;
+  await pollOnce(w.ann.relay);
+  w.server.loseAnswer = null;
+  assert.equal(uploads(w).length, before + 5);
+  assert.equal(outbox(w.ann.relay)[0].state, "failed");
+  assert.match(outbox(w.ann.relay)[0].note, /could not be reached/);
+  assert.deepEqual(tries(w.ann, sent.request_id), ["unknown", "unknown", "unknown", "unknown", "unknown"]);
+
+  // The server has the bytes of the fifth try. Its next answer says so, and Ann's record follows it.
+  assert.equal((await pollOnce(w.ann.relay)).uploaded, 0);
+  assert.equal(uploads(w).length, before + 5, "no sixth try");
+  assert.equal(outbox(w.ann.relay)[0].state, "deliverable");
+  assert.deepEqual(tries(w.ann, sent.request_id), ["sent", "unknown", "unknown", "unknown", "unknown"]);
+  assert.deepEqual(await boReceives(w), ["Five tries."]);
+
+  // A request Align gave up on that never arrived stays as it is: the four held back are discarded here.
+  checkRefusals(w);
+});
+
 test("refusals: nobody by that name, a server without the relay, an unreachable server, and declining", async () => {
   const w = await world();
   assert.equal(await refused(w, send(w.ann.relay, ask({ to: "nobody@example.invalid" }))), "person_unknown");

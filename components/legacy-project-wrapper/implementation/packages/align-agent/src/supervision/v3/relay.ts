@@ -791,13 +791,26 @@ function noteSent(relay: Relay, item: RelayItem): OutRow | null {
   if (!row || row.workspace !== item.workspace_id || (row.remote_id !== null && row.remote_id !== item.id)) return null;
   // The server must be describing the request that was approved here.
   if (item.digest !== row.sha256 || item.bytes !== row.byte_length || item.person.id !== row.recipient || item.action !== row.action) return null;
-  if (row.state === "failed" || row.state === "cancelled") return null;
+  const arrived = item.state === "deliverable" || item.state === "claimed";
+  // A request this computer gave up on is left alone, unless the server has its bytes: then an upload did arrive and
+  // only its answer was lost, and the record says so.
+  if (row.state === "cancelled" || (row.state === "failed" && !arrived)) return null;
   const grant = item.state === "accepted" ? item.grant_id ?? null : null;
   setOut(relay, row.id, item.state, { remote: item.id, grant, held: holdOf(item), note: null });
-  if ((item.state === "deliverable" || item.state === "claimed") && row.transfer_id !== null) {
-    updateTransferOutcome(relay.rt.db, row.transfer_id, { outcome: "sent" });
-  }
+  if (arrived) settleUpload(relay, row.id);
   return outRow(relay, row.id) ?? null;
+}
+
+/**
+ * The server has the bytes of this request. When no try is recorded as sent, the newest try that got no answer is the
+ * one that arrived. A try the server refused stays refused.
+ */
+function settleUpload(relay: Relay, id: string): void {
+  const tries = relay.rt.db.prepare(`SELECT id, outcome FROM v3_transfers WHERE conversation_id = ? AND direction = 'to_relay'
+    ORDER BY id DESC`).all(conversationOf(id)) as unknown as { id: number; outcome: string }[];
+  if (tries.some(t => t.outcome === "sent")) return;
+  const arrived = tries.find(t => t.outcome === "unknown");
+  if (arrived) updateTransferOutcome(relay.rt.db, arrived.id, { outcome: "sent" });
 }
 
 /**
@@ -813,6 +826,9 @@ async function upload(relay: Relay, id: string): Promise<"sent" | "refused" | "u
   try {
     const row = outRow(relay, id);
     if (!row || row.state !== "accepted" || row.held || !row.grant_id || !row.remote_id) return "skipped";
+    // The try before this one got no answer, so its bytes may be on the server already.
+    const unanswered = row.transfer_id !== null && (db.prepare("SELECT outcome FROM v3_transfers WHERE id = ?")
+      .get(row.transfer_id) as { outcome: string } | undefined)?.outcome === "unknown";
     const end = async (note: string): Promise<"refused"> => {
       await client.decide(row.workspace, row.remote_id!, "withdraw");
       setOut(relay, id, "withdrawn", { note, grant: null });
@@ -854,6 +870,10 @@ async function upload(relay: Relay, id: string): Promise<"sent" | "refused" | "u
     // Held on the server: by the other person's pause, unless this row already says it is this person's own. The next
     // answer from the server says which.
     if (answer.code === "relay_held") { setOut(relay, id, "accepted", { held: row.held === HELD_BY_ME ? HELD_BY_ME : HELD_BY_THEM }); return "refused"; }
+    // The server refuses bytes it already has. After a try that got no answer that may be all this is, and withdrawing
+    // would take back a request that arrived. What the server says next settles it: delivered, or still waiting, in
+    // which case the next refusal withdraws.
+    if (unanswered && answer.status === 409) return "refused";
     return await end(`${sentence(answer.message)} The request was withdrawn.`);
   } finally {
     relay.live.busy.delete(lock);
@@ -1266,17 +1286,21 @@ async function onePass(relay: Relay, waitSeconds: number, background: boolean): 
   await switchOn(relay);
   await settleRules(relay);
 
-  // Uploads that were accepted earlier and have not gone through.
-  const waiting = db.prepare(`SELECT o.id FROM v3_outbox o JOIN v3_relay_out r ON r.id = o.id
+  // Uploads that were accepted earlier and have not gone through. They are made after the server has said what
+  // changed, further down: an upload that arrived with its answer lost is known as delivered by then, and is not made
+  // a second time.
+  const owed = (): { id: string }[] => db.prepare(`SELECT o.id FROM v3_outbox o JOIN v3_relay_out r ON r.id = o.id
     WHERE o.state = 'accepted' AND r.grant_id IS NOT NULL AND r.held = 0 AND r.attempts < ?`).all(MAX_UPLOAD_ATTEMPTS) as { id: string }[];
-  for (const { id } of waiting) if (await upload(relay, id) === "sent") report.uploaded++;
+  // With an upload owed, the first question does not wait for something to change.
+  const hold = owed().length === 0 ? waitSeconds : 0;
+  const tried = new Set<string>();
   // Deliveries that were seen earlier and not taken, for example because Align was paused.
   const ready = db.prepare(`${IN_SQL} WHERE i.state = 'ready' AND r.held = 0`).all() as unknown as InRow[];
   for (const row of ready) if (await claim(relay, row)) report.claimed++;
 
   for (let batch = 0; batch < 20; batch++) {
     const cursor = Number(relayMeta(db, cursorKey(relay)) ?? "0");
-    const answer = await client.poll(Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : 0, batch === 0 ? waitSeconds : 0);
+    const answer = await client.poll(Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : 0, batch === 0 ? hold : 0);
     if (!answer.ok) {
       if (answer.code === "paused") return { ...report, paused: true };
       return { ...report, reachable: answer.status !== 0 && answer.status < 500, code: answer.code };
@@ -1286,7 +1310,10 @@ async function onePass(relay: Relay, waitSeconds: number, background: boolean): 
       if (rt.paused()) return { ...report, paused: true };
       if (item.role === "sender") {
         const row = noteSent(relay, item);
-        if (row && row.state === "accepted" && row.grant_id && !row.held && await upload(relay, row.id) === "sent") report.uploaded++;
+        if (row && row.state === "accepted" && row.grant_id && !row.held) {
+          tried.add(row.id);
+          if (await upload(relay, row.id) === "sent") report.uploaded++;
+        }
       } else {
         const did = await noteReceived(relay, item, { ask: true, background });
         if (did.claimed) report.claimed++;
@@ -1294,7 +1321,11 @@ async function onePass(relay: Relay, waitSeconds: number, background: boolean): 
       }
     }
     setRelayMeta(db, cursorKey(relay), String(answer.value.cursor));
-    if (answer.value.requests.length < 50) break;
+    if (answer.value.requests.length < 50) {
+      // Up to date with the server. One try a pass for each upload still owed.
+      for (const { id } of owed()) if (!tried.has(id) && await upload(relay, id) === "sent") report.uploaded++;
+      break;
+    }
   }
   return report;
 }
