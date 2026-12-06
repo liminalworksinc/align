@@ -1,6 +1,0 @@
-{
-  "name": "align-gate-preview",
-  "description": "Disabled fixture preview of Align's local PreToolUse gate protocol; not an active policy or permission grant.",
-  "version": "0.1.0",
-  "disabled": true
-}

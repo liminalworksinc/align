@@ -34,6 +34,21 @@ private let nodeSignature = "MEUCIE8+hmeQseDxQkP+DnDs1iHHlUl5LTIlpflQZLX+9vyuAiE
 private let basePointHex = "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296" +
     "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
 
+private enum HexError: Error { case invalid }
+
+private func fromHex(_ value: String) throws -> Data {
+    let bytes = Array(value.utf8)
+    guard bytes.count.isMultiple(of: 2) else { throw HexError.invalid }
+    var result = Data()
+    for index in stride(from: 0, to: bytes.count, by: 2) {
+        guard let byte = UInt8(String(decoding: bytes[index...index + 1], as: UTF8.self), radix: 16) else {
+            throw HexError.invalid
+        }
+        result.append(byte)
+    }
+    return result
+}
+
 private func sampleFields(statement: String = testStatement) -> [JSONMember] {
     [
         JSONMember(key: "v", value: .int(1)),

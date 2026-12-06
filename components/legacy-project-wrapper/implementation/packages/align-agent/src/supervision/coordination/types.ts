@@ -178,6 +178,3 @@ export interface HarnessDriver {
   readonly kind: HarnessKind;
   start(context: HarnessStartContext): Promise<HarnessHandle>;
 }
-
-// Separate opt-in local contract; Pilot 1 wire types above are unchanged.
-export * from "./local-v3.ts";

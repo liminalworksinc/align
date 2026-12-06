@@ -1,7 +1,12 @@
+import CryptoKit
 import Foundation
 
 // The signed decision. Field names match the TypeScript `DecisionPayload` type in src/supervision/v3/types.ts.
 // No AppKit and no key handling here.
+
+func sha256(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
 
 /// Reported in every decision and by --enroll. Change it when the window, the payload or the signing changes.
 let approvalHelperVersion = "1.1.0"

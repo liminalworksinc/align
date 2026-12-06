@@ -262,9 +262,3 @@ func runApprovalMode(_ arguments: [String]) -> Int32 {
     default: return runSelfTest(vectorsPath: parsed.options["--vectors"])
     }
 }
-
-/// Called first by main.swift. Returns without doing anything unless the first argument names an approval mode.
-func runApprovalModeIfRequested(_ arguments: [String]) {
-    guard let first = arguments.first, approvalModeNames.contains(first) else { return }
-    exit(runApprovalMode(arguments))
-}
