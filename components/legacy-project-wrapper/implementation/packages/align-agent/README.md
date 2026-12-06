@@ -1,8 +1,8 @@
 # @liminal/align-agent
 
 The local half of goal sessions: the `align` CLI, Claude Code and Codex hooks, and local metering from transcripts.
-There is no daemon and no telemetry setup. Hooks answer from local files and, at most every 10 to 30 seconds, start a
-short `align sync` in the background that makes one pass and exits.
+Workspace sync has no background daemon and no telemetry setup: hooks answer from local files and, at most every 10 to 30 seconds, start a
+short `align sync` in the background that makes one pass and exits. Optional local supervision (below) can run in the foreground or as an opt-in background user service.
 
 Provider traffic never passes through Align. Sessions are private until you share one, and only shared sessions ever
 reach the server. Wire contract: `docs/v2/WIRE.md`. Harness facts and sources: `HARNESS_FACTS.md`.

@@ -1,6 +1,6 @@
 # Align Intent Studio · Pigment physics: wash → stain → dry
 
-**Design / no production changes.** [PR #34](https://github.com/liminalworksinc/align/pull/34) · [interactive standalone concept](./prototypes/lim-2449-intent-studio-v3.html) · [previous Brand 4 color map](./ALIGN_BRAND4_COLOR_MAPPING.md).
+**Design / no production changes.** [PR #34](https://github.com/liminalworksinc/align/pull/34) · [interactive standalone concept](./archive/prototypes/lim-2449-intent-studio-v3.html) · [previous Brand 4 color map](./ALIGN_BRAND4_COLOR_MAPPING.md).
 
 **Upstream visual contract:** private `liminalworksinc/liminal-creative` `main` (checked 2026-10-29), `canon/DESIGN_SYSTEM.md`, `tokens/design-tokens.css`, `tokens/colors-and-type.css`, `color-lab/src/lib/palettes/slate-tokens.ts`. Brand 4 (pink/violet/blue/green) is the latest founder direction, **still fluid**. The twelve-wheel is closed. No new pigments were added.
 

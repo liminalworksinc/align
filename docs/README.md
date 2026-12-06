@@ -1,14 +1,18 @@
 # Project guide
 
-<!-- DOC-IDENTITY: Replace the quoted placeholder below with a short description
-     of what this project is and does. This is the front door for anyone reading
-     the documentation. -->
+Align keeps AI coding agents aligned with approved organizational goals. Team and company goals carry immutable versions, explicit approval sets, and decision records, while the local `align` CLI delivers approved goal changes to running Claude Code and Codex sessions and meters spend locally. Connected AI apps read goals and decision records through a read-only OAuth MCP server.
 
-> **Replace this paragraph** with a one-to-three sentence description of your
-> project: what it is, what it does, and who it is for.
+Start with [getting started](user/getting-started.md) for local and hosted setup, CLI pairing, and daily usage.
+See [active work](roadmap/active-work.md) for current development status and [archived 2026 Q4 completed work](history/roadmap/2026-q4-completed.md) for closed milestones.
 
-Start with [getting started](user/getting-started.md) for installation and usage.
-See [active work](roadmap/active-work.md) for current development status.
+## Design and roadmap references
+
+- [Native rewrite program](roadmap/native-rewrite-program.md)
+- [MVP v3 local coordination contract](roadmap/local-mvp-v3-contract.md)
+- [Align v3 pinned pre-build decision packet](roadmap/v3-pinned-review-packet.md)
+- [Pilot 1 Gate 0 audit](GATE0_AUDIT.md) and [Pilot 1 content transfer proposal](PILOT1_CONTENT_TRANSFER_PROPOSAL.md)
+- Align v3 design pack: [harness-native UX](design/v3-harness-native-ux.md), [conversation walkthroughs](design/v3-magic-ux-flows.md), [UX-to-contract map](design/v3-ux-to-contract-map.md), and [ecosystem architecture](design/v3-ecosystem-architecture.md)
+- Archived v3 review packets: [Sean pre-build review](history/v3-review/v3-sean-prebuild-review.md), [release review packet](history/v3-review/v3-release-review-packet.md), [harness-native critique](history/v3-review/v3-harness-native-critique.md), and [historical HTML critique](history/v3-review/v3-design-critique.md)
 
 ## Development
 
@@ -44,9 +48,10 @@ explicit parent change.
 ## Adoption decisions
 
 - [Legacy project lift-and-shift decision](decisions/0001-legacy-project-lift-and-shift.md)
+- [Native Literate AI rewrite decision](decisions/0002-native-literate-ai-rewrite.md)
 - [Owner decisions for Align v2, 2026-10-30 and 2026-10-31](decisions/0003-owner-decisions-v2.md)
-- [Proposed measure sources](decisions/0004-proposed-measure-sources.md)
-- [Proposed goal-list review and unbound usage decision](decisions/0005-goal-list-review.md)
-- [Proposed session data boundary](decisions/0006-session-data-boundary.md)
-- [Proposed consent for goal suggestions](decisions/0007-goal-suggestion-consent.md)
-- [Proposed model limit checks and deliberate excerpts](decisions/0008-limit-checks-and-excerpts.md)
+- [Measure source and disclosure rules](decisions/0004-proposed-measure-sources.md)
+- [Goal-list review and unbound usage](decisions/0005-goal-list-review.md)
+- [Session data boundary](decisions/0006-session-data-boundary.md)
+- [Consent for goal suggestions](decisions/0007-goal-suggestion-consent.md)
+- [Model limit checks and deliberate excerpts](decisions/0008-limit-checks-and-excerpts.md)

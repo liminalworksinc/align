@@ -1,6 +1,6 @@
 # Align v3: harness conversation walkthroughs
 
-These are **proposed conversations**, not prompts that work today. See the [harness-native design](v3-harness-native-ux.md), [contract map](v3-ux-to-contract-map.md), and [pre-build review](../roadmap/v3-sean-prebuild-review.md). No default connector, native interception, live relay, or real provider authorization follows from the examples. The only routine surface is the harness the person is already using. Trusted decisions, when required, are a deliberate exception; don't solicit them by telling someone to type “yes” into an agent conversation.
+These are **proposed conversations**, not prompts that work today. See the [harness-native design](v3-harness-native-ux.md), [contract map](v3-ux-to-contract-map.md), and [pre-build review](../history/v3-review/v3-sean-prebuild-review.md). No default connector, native interception, live relay, or real provider authorization follows from the examples. The only routine surface is the harness the person is already using. Trusted decisions, when required, are a deliberate exception; don't solicit them by telling someone to type “yes” into an agent conversation.
 
 ## A. Ask your Codex for a second opinion, no Goal
 
@@ -79,7 +79,7 @@ Status should be succinct and text-readable, not color-only. “What was sent?�
 
 ## Cognitive walkthrough: proposed review, not evidence
 
-Using discoverability, mapping, feedback and recovery as review prompts, consider what a first-time person would try, notice, predict before confirming, and infer afterward. Only a reading index and the prior [historical design critique](v3-design-critique.md) informed those lenses; no new participant, rendered or runtime review was conducted.
+Using discoverability, mapping, feedback and recovery as review prompts, consider what a first-time person would try, notice, predict before confirming, and infer afterward. Only a reading index and the prior [historical design critique](../history/v3-review/v3-design-critique.md) informed those lenses; no new participant, rendered or runtime review was conducted.
 
 | Scenario | Ask the person to predict or demonstrate |
 | --- | --- |

@@ -1,6 +1,6 @@
 # ADR 0005. Goal-list review and unbound usage
 
-- Status **Proposed, pending founder approval**
+- Status: Shipped (migrations 30-31; originally proposed under LIM-2525)
 - Scope LIM-2525, design section 5.8, phase 4 and decision 6
 
 Show one workspace-wide share of metered usage without a goal. The draft calls for a minimum group size and leaves

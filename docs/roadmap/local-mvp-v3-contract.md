@@ -8,7 +8,7 @@
 
 This contract is an opt-in local prototype on top of the Pilot 1 baseline. Its goal is to rehearse one benign documentation or configuration-compatibility change: a scoped proposal, an operator-authorized fixture step, a structured decision for the next round, and a verified result. Existing supervisor registration, routine hook output, Pilot 1 grants/receipts, and hosted schema 36 are unchanged. The seven names are a proposed replacement catalog in a distinct opted-in local surface, never extra tools in the default supervisor.
 
-The contract does not implement, persist, grant, or test real transfer consent. An agent cannot approve itself, select an author, or treat a budget top-up, plan, handback, local request, or lifecycle grant as transfer consent. [LIM-2529](../../specs/align/transfer-authorization.md), the [session data boundary](../decisions/0006-session-data-boundary.md), and the [Pilot 1 content proposal](../PILOT1_CONTENT_TRANSFER_PROPOSAL.md) retain their authority. There is no hosted or provider transport or new command execution path here.
+The contract does not implement, persist, grant, or test real transfer consent. An agent cannot approve itself, select an author, or treat a budget top-up, plan, handback, local request, or lifecycle grant as transfer consent. `specs/align/transfer-authorization.md` (LIM-2529), the [session data boundary](../decisions/0006-session-data-boundary.md), and the [Pilot 1 content proposal](../PILOT1_CONTENT_TRANSFER_PROPOSAL.md) retain their authority. There is no hosted or provider transport or new command execution path here.
 
 ## Interfaces frozen for Wave 1
 

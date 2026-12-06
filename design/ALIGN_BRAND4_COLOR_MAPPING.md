@@ -1,6 +1,6 @@
 # Align Intent Studio · Canon-grounded Brand 4 color mapping
 
-**Design artifact only** — [PR #34](https://github.com/liminalworksinc/align/pull/34) · [interactive Intent Studio v3](./prototypes/lim-2449-intent-studio-v3.html). **Not an implemented Align theme.** Source of truth: private `liminalworksinc/liminal-creative` `main`, specifically `canon/DESIGN_SYSTEM.md`, `tokens/design-tokens.css`, `tokens/colors-and-type.css`. Checked 2026-10-29 against `main` commit `96e708ce4c4757cb984a50ceceb200204cd47c91`.
+**Design artifact only** — [PR #34](https://github.com/liminalworksinc/align/pull/34) · [interactive Intent Studio v3](./archive/prototypes/lim-2449-intent-studio-v3.html). **Not an implemented Align theme.** Source of truth: private `liminalworksinc/liminal-creative` `main`, specifically `canon/DESIGN_SYSTEM.md`, `tokens/design-tokens.css`, `tokens/colors-and-type.css`. Checked 2026-10-29 against `main` commit `96e708ce4c4757cb984a50ceceb200204cd47c91`.
 
 **Brand 4 is the latest recorded founder direction, explicitly NOT fully locked.** It supersedes the earlier violet-primary/orange-accent Brand 3. This PR does not lock the brand or introduce a thirteenth hue.
 

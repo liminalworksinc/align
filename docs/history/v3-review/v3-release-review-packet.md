@@ -6,10 +6,11 @@ activation of a capability, or a release. The relay remains default off and
 unavailable on hosted installations. No real content, customer data, personal
 provider profile, or provider turn is part of this work.
 
-The [transfer-authorization spec](../../specs/align/transfer-authorization.md)
-governs above-metadata transfers. The [MCP relay proposal](../../specs/align/mcp.md#v3-relay-extension-local-integration-proposal-2026-12-03)
+The transfer-authorization specification (`specs/align/transfer-authorization.md`)
+governs above-metadata transfers. The MCP relay proposal (`specs/align/mcp.md`,
+section "v3 relay extension (local integration proposal, 2026-12-03)")
 describes the local fixture, not production authorization. The
-[Pilot 1 content proposal](../PILOT1_CONTENT_TRANSFER_PROPOSAL.md) is separate;
+[Pilot 1 content proposal](../../PILOT1_CONTENT_TRANSFER_PROPOSAL.md) is separate;
 this work does not activate it or change its consent requirements.
 
 ## Independent decisions and evidence

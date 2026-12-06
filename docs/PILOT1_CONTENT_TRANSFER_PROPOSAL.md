@@ -2,9 +2,9 @@
 
 **Status: proposed, not ratified; all content transfer stays off.** This follows the
 [Gate 0 audit](GATE0_AUDIT.md) and the
-[local rehearsal](roadmap/active-work.md#-align-005-rehearse-pilot-1-coordination-without-activating-it).
-The [local data boundary](../specs/align/local-agent.md#requirement-nothing-private-leaves-the-machine)
-and [LIM-2529](../specs/align/transfer-authorization.md) remain authoritative. This proposal does not amend either,
+[local rehearsal](roadmap/active-work.md#align-005-rehearse-pilot-1-coordination-without-activating-it).
+The local data boundary (`specs/align/local-agent.md`)
+and LIM-2529 (`specs/align/transfer-authorization.md`) remain authoritative. This proposal does not amend either,
 add capabilities to LIM-2529, or turn Pilot content into findings or excerpts. In particular it does not add
 standing rules for existing `excerpt` transfers. Founder ratification of these Pilot-specific choices and Sean's
 review of the server contract are both required before any production implementation starts. Merge, build,

@@ -1,7 +1,7 @@
 # Native rewrite program
 
 - **Status:** active
-- **Owning queue item:** [ADOPT-002](active-work.md#adopt-002)
+- **Owning queue item:** [ADOPT-002](active-work.md#adopt-002-native-literate-ai-rewrite)
 - **Completion / archival evidence:** pending while ADOPT-002 remains open
 
 The retained implementation at `components/legacy-project-wrapper/implementation` remains source-authority

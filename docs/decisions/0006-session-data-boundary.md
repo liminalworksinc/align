@@ -2,7 +2,7 @@
 
 - Status: Accepted 2026-11-30. Founder sign-off ("sign it off"), after the ChatGPT review on PR #123 and her Nov 30 rulings.
 - Packet: LIM-2526. Rewritten under LIM-2529.
-- Contract: `specs/align/transfer-authorization.md` on PR #117 (not yet on main), the grant model
+- Contract: `specs/align/transfer-authorization.md`, the grant model
   every row below relies on.
 
 The November 12 ruling keeps metadata as the default and gives people a session choice for work signals. The November
@@ -13,7 +13,7 @@ excerpts.
 
 ## v3 addendum (2026-12-03, local integration branch)
 
-User-directed local implementation and synthetic verification only; the accepted production decision below is unchanged. See the [v3 transfer amendment](../../specs/align/transfer-authorization.md#v3-amendment-2026-12-03-local-integration-branch).
+User-directed local implementation and synthetic verification only; the accepted production decision below is unchanged. See `specs/align/transfer-authorization.md` (section "v3 amendment (2026-12-03, local integration branch)").
 
 - Existing raw trace collection stays local. Handoffs use scoped references and verified summaries, not automatic transcript injection. Spend, token budgets, and rule alerts reuse the local evidence; estimates and unknown usage are not metered amounts.
 - Same-owner orchestration is local only as long as the data stays on the machine. A stock Codex App Server handshake does not authorize provider input. Any above-metadata plan, file contents, or handback leaving the machine must satisfy the transfer decision below; a session, budget, or execution approval is not consent to share.

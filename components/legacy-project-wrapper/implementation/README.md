@@ -244,6 +244,8 @@ reuses positive and empty attribution answers and team budgets for five minutes 
 informational `[Align]` note at 80 and 100 percent once a sync observes a priced known crossing, including a lower bound. The note remains due at the next turn in the same month and team however long the pause, and states when the figure was read.
 Model-context notes have no commands and grant no authority. The separate person-only message names Spend and the request command. The goal context envelope and MCP are unchanged.
 
+Team budgets have no minimum team size; Align offers no per-person spend view, so totals for teams with fewer than three members can reveal one person's spend. Closed-month reads include grants that applied in that month, terminal records name the device (noting Align cannot distinguish a person from an agent on that device), and creation limits apply per requester within a workspace ceiling. Running sessions may act on cached figures up to five minutes old (including the non-secret server clock offset); budget reads run last in a sync pass, preserve pending crossings through rejected figures and temporary refusals, and replace earlier figures on newer accepted removals or effective-amount changes. Sign-out clears budget delivery markers, while stop-sharing keeps them so re-sharing in the same month does not repeat a note.
+
 ## Where things are
 
 | Path | What |
@@ -259,17 +261,3 @@ Model-context notes have no commands and grant no authority. The separate person
 | `packages/align-connect/` | A stdio MCP bridge for clients without OAuth |
 | `docs/trust/`, `SECURITY.md`, `lib/trust/`, `app/privacy`, `app/trust` | The security pack and the public trust pages built from it |
 | `docs/archive/` | Pages about the retired v1 prototype |
-
-Team budgets have no minimum team size. Align offers no per-person spend view; totals for a team with fewer
-than three members can reveal one person's spend. Earlier no-goal usage without a recorded home team stays
-unallocated and prevents an exact team total. Closed-month budget reads include grants that applied in that month.
-Requests name their authenticated filing source. Terminal records name the device and say Align cannot tell
-whether the person or an agent on that device ran the command. Terminal requests always wait for a person.
-Creation limits apply per requester, with a larger workspace ceiling.
-
-Running sessions can act on a figure up to five minutes old. `align budget` refreshes this device's cached figure.
-Budget reads run last in a sync pass. Local snapshots include the non-secret server clock offset, preserve pending
-crossings through rejected figures and temporary refusals, and store only needed fields. A newer accepted budget
-removal or effective-amount change replaces earlier figures. Hooks deliver separate model-context and person-only
-messages; only the person's message may name the request command. Sign-out removes budget delivery markers;
-stop-sharing keeps them so sharing again in the same month does not repeat a note.
