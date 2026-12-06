@@ -1,15 +1,14 @@
 import { connection } from "next/server";
 import { config, hostAllowed } from "../config";
-import { HttpError } from "../errors";
 import { clientOf } from "../ratelimit";
 import { getAuth, isRecentSignIn, reauthMessage } from "./auth";
 import { publicOrigin } from "./config";
 import { deviceFromAccessToken, userById, type DevicePrincipal, type UserRef } from "./devices";
-import { V2Error, badRequest } from "./errors";
+import { HttpError, V2Error, badRequest } from "./errors";
 import { ready } from "./init";
 import type { Body } from "./validate";
 
-// Route plumbing for /api/v2: one wrapper (errors as { error, message }), the two credential kinds, and JSON input.
+// Route plumbing for /api/v2 and OAuth JSON routes: error mapping, credentials, same-site/origin guards, and capped JSON input.
 // Device routes: Bearer alnd_ only; any Origin header (a browser) or Cookie header is refused.
 // Web routes: the Better Auth session cookie only; any Authorization header is refused.
 
@@ -24,6 +23,12 @@ export type Principal = DevicePrincipal | WebPrincipal;
 
 type Params = Record<string, string>;
 type Handler<P extends Params> = (req: Request, params: P) => Promise<unknown>;
+
+/** Hosted logs carry no request data: an error's message can quote a body or a path, so only its name is kept. */
+function logServerError(e: unknown) {
+  if (config().hosted) console.error("Server error:", (e as Error)?.name ?? "unknown");
+  else console.error(e);
+}
 
 /** Wrap a v2 route: waits for the database, maps errors, logs nothing about the request when hosted. */
 export function route<P extends Params = Params>(fn: Handler<P>) {
@@ -40,11 +45,22 @@ export function route<P extends Params = Params>(fn: Handler<P>) {
         return Response.json({ ...(e.extra ?? {}), error: e.code, message: e.message }, { status: e.status, headers: wait });
       }
       if (e instanceof HttpError) return Response.json({ error: "bad_request", message: e.message }, { status: e.status });
-      if (config().hosted) console.error("Server error:", (e as Error)?.name ?? "unknown");
-      else console.error(e);
+      logServerError(e);
       return Response.json({ error: "server_error", message: "Server error" }, { status: 500 });
     }
   };
+}
+
+/** Wrap a non-/api/v2 JSON route (such as /api/oauth/approve) using HttpError wire format. */
+export async function handle(fn: () => Promise<unknown>) {
+  try {
+    const out = await fn();
+    return out instanceof Response ? out : Response.json(out);
+  } catch (e) {
+    if (e instanceof HttpError) return Response.json(e.code ? { error: e.message, code: e.code } : { error: e.message }, { status: e.status });
+    logServerError(e);
+    return Response.json({ error: "Server error" }, { status: 500 });
+  }
 }
 
 export const noContent = () => new Response(null, { status: 204 });
@@ -99,24 +115,48 @@ export async function eitherAuth(req: Request): Promise<Principal> {
   return req.headers.get("authorization") !== null ? deviceAuth(req) : webAuth(req);
 }
 
-/** CSRF for cookie writes: a browser always sends Origin on these, and it must be this server's own host.
- *  Hosted (as lib/http.ts since LIM-2437): Origin is required and must be exactly https://<Host>, so an http:// page or
- *  another port can't write. Local: an Origin, when sent, must match Host; scripts send none.
- *  Fetch metadata, when sent, must say same-origin. */
-export function requireSameSite(req: Request) {
+/** Host header names a loopback address (any port). A DNS-rebound page reaches us under its own name, so anything else is refused. */
+function loopbackHost(host: string | null): boolean {
+  if (!host) return false;
+  const name = host.startsWith("[") ? host.slice(0, host.indexOf("]") + 1) : host.split(":")[0];
+  return ["localhost", "127.0.0.1", "[::1]"].includes(name.toLowerCase());
+}
+
+/** Hosted: Origin is required and must be exactly https://<Host> for an allowed host. Local: an Origin, when sent, must match Host. */
+function originMatchesHost(req: Request): boolean {
   const origin = req.headers.get("origin");
   if (config().hosted) {
     const host = req.headers.get("host")?.toLowerCase();
-    if (!origin || !host || !hostAllowed(host) || origin.toLowerCase() !== `https://${host}`) throw new V2Error(403, "cross_site", "This request came from another site");
-  } else if (origin !== null) {
-    let host: string | null = null;
-    try {
-      host = new URL(origin).host;
-    } catch {}
-    if (!host || host !== req.headers.get("host")) throw new V2Error(403, "cross_site", "This request came from another site");
+    return Boolean(origin && host && hostAllowed(host) && origin.toLowerCase() === `https://${host}`);
   }
+  if (origin === null) return true;
+  let host: string | null = null;
+  try {
+    host = new URL(origin).host;
+  } catch {}
+  return Boolean(host && host === req.headers.get("host"));
+}
+
+/** CSRF for cookie writes: a browser always sends Origin on these, and it must be this server's own host.
+ *  Hosted: Origin is required and must be exactly https://<Host>, so an http:// page or
+ *  another port can't write. Local: an Origin, when sent, must match Host; scripts send none.
+ *  Fetch metadata, when sent, must say same-origin. */
+export function requireSameSite(req: Request) {
+  if (!originMatchesHost(req)) throw new V2Error(403, "cross_site", "This request came from another site");
   const site = req.headers.get("sec-fetch-site");
   if (site && site !== "same-origin" && site !== "none") throw new V2Error(403, "cross_site", "This request came from another site");
+}
+
+/** CSRF guard for non-/api/v2 cookie-authenticated JSON writes: requires application/json, loopback (or hosted allowlisted) Host, and same-origin Origin. */
+export function requireJson(req: Request) {
+  const type = (req.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+  if (type !== "application/json") throw new HttpError(415, "Send this as application/json");
+  if (config().hosted) {
+    if (!hostAllowed(req.headers.get("host"))) throw new HttpError(403, "This request came from another site");
+  } else if (!loopbackHost(req.headers.get("host"))) {
+    throw new HttpError(403, "This request must come from this machine");
+  }
+  if (!originMatchesHost(req)) throw new HttpError(403, "This request came from another site");
 }
 
 /** The cookie path for a write: same-site check, then session (a cross-site write is refused before any session read). */
@@ -138,20 +178,18 @@ export function idParam(v: string | undefined, re: RegExp): string {
 }
 
 const RESERVED = new Set(["__proto__", "constructor", "prototype"]);
-function rejectReserved(v: unknown): void {
-  if (Array.isArray(v)) return v.forEach(rejectReserved);
+
+function rejectReserved(v: unknown, onReserved: (key: string, at: string) => never, at = "body"): void {
+  if (Array.isArray(v)) return v.forEach((x, i) => rejectReserved(x, onReserved, `${at}[${i}]`));
   if (v && typeof v === "object")
     for (const k of Object.keys(v)) {
-      if (RESERVED.has(k)) throw badRequest(`"${k}" is not allowed as a field name`);
-      rejectReserved((v as Record<string, unknown>)[k]);
+      if (RESERVED.has(k)) onReserved(k, at);
+      rejectReserved((v as Record<string, unknown>)[k], onReserved, `${at}.${k}`);
     }
 }
 
-/** JSON object body, at most `max` bytes (413), application/json only (415). An empty body is {}. */
-export async function readJson(req: Request, max = 64 * 1024): Promise<Body> {
-  const type = (req.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
-  const declared = Number(req.headers.get("content-length") || 0);
-  if (declared > max) throw new V2Error(413, "too_large", "This request is too large");
+async function readCappedText(req: Request, max: number, onTooLarge: () => never): Promise<string> {
+  if (Number(req.headers.get("content-length") || 0) > max) onTooLarge();
   const chunks: Uint8Array[] = [];
   let size = 0;
   if (req.body) {
@@ -162,23 +200,71 @@ export async function readJson(req: Request, max = 64 * 1024): Promise<Body> {
       size += value.byteLength;
       if (size > max) {
         await reader.cancel();
-        throw new V2Error(413, "too_large", "This request is too large");
+        onTooLarge();
       }
       chunks.push(value);
     }
   }
-  const text = Buffer.concat(chunks).toString("utf8").trim();
-  if (!text) return {};
-  if (type !== "application/json") throw new V2Error(415, "unsupported_media_type", "Send this as application/json");
+  return Buffer.concat(chunks).toString("utf8").trim();
+}
+
+function parseJsonObject(
+  text: string,
+  onInvalidJson: () => never,
+  onNotObject: () => never,
+  onReserved: (key: string, at: string) => never,
+): Record<string, unknown> {
   let raw: unknown;
   try {
     raw = JSON.parse(text);
   } catch {
-    throw badRequest("Send valid JSON");
+    onInvalidJson();
   }
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw badRequest("Send a JSON object");
-  rejectReserved(raw);
-  return raw as Body;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) onNotObject();
+  rejectReserved(raw, onReserved);
+  return raw as Record<string, unknown>;
+}
+
+/** JSON object body, at most `max` bytes (413), application/json only (415). An empty body is {}. */
+export async function readJson(req: Request, max = 64 * 1024): Promise<Body> {
+  const type = (req.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+  const text = await readCappedText(req, max, () => {
+    throw new V2Error(413, "too_large", "This request is too large");
+  });
+  if (!text) return {};
+  if (type !== "application/json") throw new V2Error(415, "unsupported_media_type", "Send this as application/json");
+  return parseJsonObject(
+    text,
+    () => {
+      throw badRequest("Send valid JSON");
+    },
+    () => {
+      throw badRequest("Send a JSON object");
+    },
+    (k) => {
+      throw badRequest(`"${k}" is not allowed as a field name`);
+    },
+  ) as Body;
+}
+
+/** Read at most `max` bytes (413 beyond that) and parse a JSON object (400 if invalid or reserved key) using HttpError. An empty body is {}. */
+export async function cappedJson<T = Record<string, unknown>>(req: Request, max = 64 * 1024, tooLarge = "This request is too large"): Promise<T> {
+  const text = await readCappedText(req, max, () => {
+    throw new HttpError(413, tooLarge);
+  });
+  if (!text) return {} as T;
+  return parseJsonObject(
+    text,
+    () => {
+      throw new HttpError(400, "Send valid JSON");
+    },
+    () => {
+      throw new HttpError(400, "Send a JSON object");
+    },
+    (k, at) => {
+      throw new HttpError(400, `“${k}” is not allowed as a field name (at ${at})`);
+    },
+  ) as T;
 }
 
 /** This server's origin for links shown to the user (the device verification URI). */

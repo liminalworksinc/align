@@ -151,7 +151,9 @@ export function LaneMap({ lanes, cards, links = [], caption }: { lanes: Lane[]; 
                 <div
                   key={c.id}
                   data-lane-card={c.id}
+                  data-node={c.id}
                   data-state={state}
+                  data-current={state === "now" ? "1" : undefined}
                   data-arrived={arrived?.to === c.id ? "1" : undefined}
                   aria-current={state === "now" ? "step" : undefined}
                   className={`relative min-w-0 self-start rounded-(--radius-s) border p-2.5 ${CARD[state]}${arrived?.to === c.id ? " al-arrive" : ""}`}

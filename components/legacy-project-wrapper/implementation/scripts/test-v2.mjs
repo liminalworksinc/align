@@ -5360,9 +5360,9 @@ try {
       await page.waitForFunction(() => document.body.innerText.includes("Launched by you") && document.body.innerText.includes("Launched v2"), { timeout: 15000 });
       const sampleGoal = new URL(page.url()).searchParams.get("review")?.split(".")[0];
       await page.goto(`${sampleUrl}/goals/${sampleGoal}`, { waitUntil: "networkidle0" });
-      await page.waitForFunction(() => document.body.innerText.includes("Change requests") && document.body.innerText.includes("approved") && document.body.innerText.includes("version 2"), { timeout: 15000 });
+      await page.waitForFunction(() => document.body.innerText.includes("Change requests") && document.body.innerText.includes("Launched v2") && document.body.innerText.includes("version 2"), { timeout: 15000 });
       const ownGoalText = await page.evaluate(() => document.body.innerText);
-      check("ui (Chrome): first run offers the Northstar sample; its request is approved and launched from the Requests tab; the owner's goal page lists it (\"Approved with 1 evidence link, none verified.\", \"It became version 2\") without its own Full change form (the rail's Propose a change is on every page)", !ownGoalText.includes("Full change form") && ownGoalText.includes("Approved with 1 evidence link, none verified.") && ownGoalText.includes("It became version 2") && /Waiting on me 1/.test(requestsText), `${requestsText.slice(0, 200)} | ${ownGoalText.slice(0, 400)}`);
+      check("ui (Chrome): first run offers the Northstar sample; its request is approved and launched from the Requests tab; the owner's goal page lists it (\"Launched v2\", \"Launched by you\", \"Self-reported\") without its own Full change form (the rail's Propose a change is on every page)", !ownGoalText.includes("Full change form") && ownGoalText.includes("Launched v2") && ownGoalText.includes("Launched by you") && ownGoalText.includes("Self-reported") && /Waiting on me 1/.test(requestsText), `${requestsText.slice(0, 200)} | ${ownGoalText.slice(0, 400)}`);
       await page.goto(`${BASE}/app`, { waitUntil: "networkidle0" });
       await page.waitForFunction(() => document.body.innerText.includes("Northstar (sample)") && !document.body.innerText.includes("Create the Northstar sample"), { timeout: 15000 });
       await page.type("main form input", "UI workspace");
@@ -7380,34 +7380,38 @@ try {
           const textOf = () => page.evaluate(() => document.body.innerText);
           const btn = (label) => page.evaluate((t) => [...document.querySelectorAll("button")].find((b) => b.textContent === t)?.click(), label);
           await page.goto(`${BASE}/app/w/${W}/goals/${GL2.id}`, { waitUntil: "networkidle0" });
-          await page.waitForFunction(() => document.body.innerText.includes("Approved, agents still on v1 until launch"), { timeout: 15000 });
+          await page.waitForFunction(() => document.body.innerText.includes("Approved, not yet launched"), { timeout: 15000 });
           const before = await textOf();
           const buttons = await page.evaluate(() => [...document.querySelectorAll("button")].map((b) => b.textContent));
           check(
-            "ui (Chrome): an approved, unlaunched request reads 'Approved, agents still on v1 until launch' (never 'agents on v2'), lists who can launch, offers Launch version 2 to agents and Not yet to a launcher; its condition reads 'Accept if: …' and 'Not confirmed yet'; an open request with an empty approval set says 'Nobody can approve this yet'; nothing says verified",
-            /Can launch: you/.test(before) && !/agents on v2/.test(before) && buttons.includes("Launch version 2 to agents") && buttons.includes("Not yet") && before.includes(`Accept if: ${CONDV}`) && before.includes("Not confirmed yet") && before.includes("Nobody can approve this yet") && !/verified/i.test(before.replaceAll("none verified", "")),
+            "ui (Chrome): an approved, unlaunched request reads 'Approved, not yet launched' (never 'agents on v2'), names who can launch, offers Launch v2 and Not yet to a launcher; its condition reads 'Accept if: …' and 'Not confirmed yet'; an open request with an empty approval set says 'Waits on nobody yet to decide.'; nothing says verified",
+            /when you launch it\./.test(before) && !/agents on v2/.test(before) && buttons.includes("Launch v2") && buttons.includes("Not yet") && before.includes(`Accept if: ${CONDV}`) && before.includes("Not confirmed yet") && before.includes("Waits on nobody yet to decide.") && !/verified/i.test(before.replaceAll("none verified", "")),
             before.slice(0, 1200),
           );
           await btn("Not yet");
+          await page.waitForFunction(() => [...document.querySelectorAll("button")].some((b) => b.textContent === "Confirm: Not yet"), { timeout: 15000 });
+          await btn("Confirm: Not yet");
           await page.waitForFunction(() => document.body.innerText.includes("Not launched yet: you decided not yet"), { timeout: 15000 });
           const afterNotYet = await textOf();
           const v1Feed = (await call("V1", "GET", `/api/v2/workspaces/${W}/goals/${GL2.id}`, { cookie: V1.cookie })).json?.goal?.version;
-          await btn("Launch version 2 to agents");
+          await btn("Launch v2");
+          await page.waitForFunction(() => [...document.querySelectorAll("button")].some((b) => b.textContent === "Confirm: Launch v2"), { timeout: 15000 });
+          await btn("Confirm: Launch v2");
           // The settled state, not the first frame that says launched: "Launched by you", the goal's own "version 2" pill,
           // and no "Loading…" (a reload in flight) anywhere on the page.
           await page.waitForFunction(
             () => {
               const t = document.body.innerText;
               const pills = document.querySelector("h1")?.nextElementSibling?.textContent ?? "";
-              return t.includes("Launched, agents on v2") && t.includes("Launched by you") && /version 2/.test(pills) && !t.includes("Loading…");
+              return t.includes("Launched v2") && t.includes("Launched by you") && /version 2/.test(pills) && !t.includes("Loading…");
             },
             { timeout: 15000 },
           );
           const afterLaunch = await textOf();
           const v2Feed = (await call("V1", "GET", `/api/v2/workspaces/${W}/goals/${GL2.id}`, { cookie: V1.cookie })).json?.goal?.version;
           check(
-            "ui (Chrome): Not yet keeps 'Approved, agents still on v1 until launch' and says 'Not launched yet: you decided not yet' (the goal stays at version 1); Launch version 2 to agents makes it 'Launched, agents on v2', launched by you, and the goal is at version 2",
-            afterNotYet.includes("Approved, agents still on v1 until launch") && !afterNotYet.split("\n").some((l) => l === "Not yet") && v1Feed === 1 && /Launched by you/.test(afterLaunch) && !afterLaunch.includes("Approved, agents still on v1 until launch") && v2Feed === 2 && errors.length === 0,
+            "ui (Chrome): Not yet keeps 'Approved, not yet launched' and says 'Not launched yet: you decided not yet' (the goal stays at version 1); Launch v2 makes it 'Launched v2', launched by you, and the goal is at version 2",
+            afterNotYet.includes("Approved, not yet launched") && !afterNotYet.split("\n").some((l) => l === "Not yet") && v1Feed === 1 && /Launched by you/.test(afterLaunch) && !afterLaunch.includes("Approved, not yet launched") && v2Feed === 2 && errors.length === 0,
             `${afterNotYet.slice(0, 400)} | ${afterLaunch.slice(0, 400)} | ${v1Feed} ${v2Feed} ${errors.join(" | ")}`,
           );
           const req = await browser.newPage();
@@ -7416,12 +7420,14 @@ try {
           await req.goto(`${BASE}/app/w/${W}/goals/${GL2.id}`, { waitUntil: "networkidle0" });
           await req.waitForFunction(() => [...document.querySelectorAll("button")].some((b) => b.textContent === "Confirm the condition is met"), { timeout: 15000 });
           await req.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Confirm the condition is met")?.click());
+          await req.waitForFunction(() => [...document.querySelectorAll("button")].some((b) => b.textContent === "Confirm: Confirm the condition is met"), { timeout: 15000 });
+          await req.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Confirm: Confirm the condition is met")?.click());
           await req.waitForFunction(() => document.body.innerText.includes("Acknowledged by you"), { timeout: 15000 });
           const ackText = await req.evaluate(() => document.body.innerText);
           const ackRow = withDb((d) => d.prepare("SELECT acknowledged_by FROM v2_change_request_revisions WHERE change_request_id = ? AND revision = 2").get(crL.json?.id));
           check(
-            "ui (Chrome): the requester's Confirm the condition is met acknowledges it after the launch: the record reads 'Acknowledged by you' beside 'Launched, agents on v2', stored with their id; no verified wording",
-            ackText.includes("Acknowledged by you") && ackText.includes("Launched, agents on v2") && !ackText.includes("Not confirmed yet") && ackRow?.acknowledged_by === V2.id && !/verified/i.test(ackText.replaceAll("none verified", "")),
+            "ui (Chrome): the requester's Confirm the condition is met acknowledges it after the launch: the record reads 'Acknowledged by you' beside 'Launched v2', stored with their id; no verified wording",
+            ackText.includes("Acknowledged by you") && ackText.includes("Launched v2") && !ackText.includes("Not confirmed yet") && ackRow?.acknowledged_by === V2.id && !/verified/i.test(ackText.replaceAll("none verified", "")),
             ackText.slice(0, 600),
           );
           await req.close();
@@ -7515,31 +7521,25 @@ try {
         const u = await po.evaluate((sel) => {
           const c = document.querySelector(sel);
           const side = (k) => c.querySelector(`[data-side="${k}"]`)?.getBoundingClientRect();
-          const d = c.querySelector("[data-details]");
           return {
             text: c.innerText,
             approved: c.querySelector('[data-side="approved"]')?.innerText ?? "",
             proposed: c.querySelector('[data-side="proposed"]')?.innerText ?? "",
             sideBySide: Math.abs(side("approved").top - side("proposed").top) < 2 && side("approved").right <= side("proposed").left,
-            what: c.querySelector("[data-what-would-change]")?.innerText ?? "",
-            evidence: c.querySelector("[data-evidence]")?.innerText ?? "",
-            detailsOpen: d?.open,
-            details: d?.textContent ?? "",
             inputs: c.querySelectorAll("[data-decision-input]").length,
           };
         }, card(cr1.id));
         check(
-          "ui (Chrome, decide): an open request shows \"Approved now · version 1\" beside \"Proposed · revision 1\" (side by side at 1000 px) with Version, Requested by, Decides and State; \"What would change\" is tagged as the request's own text, not evidence, names each change and quotes the reason as written; the evidence beside it says \"No evidence attached.\"; Details is closed and holds the ids",
-          /Approved now · version 1/i.test(u.approved) && /300ms/.test(u.approved) && /Proposed · revision 1/i.test(u.proposed) && /200ms/.test(u.proposed) && /Checkout errors/.test(u.proposed) && u.sideBySide &&
-            /Goal at version 1/.test(u.text) && /Requested by\s*Drew Requester/i.test(u.text) && /Decides\s*you/i.test(u.text) && /State\s*waiting for approval/i.test(u.text) &&
-            /the request's own text, not evidence/.test(u.what) && /Changes the target of “p95 latency” from 300ms to 200ms\./.test(u.what) && /Adds the measure “Checkout errors” \(target: 0\)\./.test(u.what) && /Drew Requester's reason, as written: “Customers notice the slow checkout”/.test(u.what) &&
-            /No evidence attached\./.test(u.evidence) && u.detailsOpen === false && u.details.includes(cr1.id) && u.details.includes(DG.id) && u.inputs === 0 && errors.length === 0,
+          "ui (Chrome, decide): an open request shows current beside proposed (side by side at 1000 px) with requester, reason, diff, no evidence, and waits line, with no input open yet",
+          /300ms/.test(u.approved) && /200ms/.test(u.proposed) && /Checkout errors/.test(u.proposed) && u.sideBySide &&
+            /Drew Requester asked to change Cut checkout latency \(version 1\)/.test(u.text) && /Customers notice the slow checkout/.test(u.text) &&
+            /No evidence attached\./.test(u.text) && /Waits on you to decide\./.test(u.text) && u.inputs === 0 && errors.length === 0,
           `${JSON.stringify({ ...u, text: u.text.slice(0, 500) })} ${errors.join(" | ")}`,
         );
         const c0 = await choices(po, cr1.id);
         check(
-          "ui (Chrome, decide): Your decision offers only what the approver's can flags allow (Approve, Approve and launch, Accept if…, Suggest a change, Decline), none selected and no input shown until one is chosen",
-          JSON.stringify(c0.map((x) => x[0])) === JSON.stringify(["Approve", "Approve and launch", "Accept if…", "Suggest a change", "Decline"]) && c0.every((x) => x[1] === "false"),
+          "ui (Chrome, decide): ReviewActions offers only what the approver's can flags allow (Approve and launch, Approve only, Accept if…, Suggest a change, Decline), none selected and no input shown until one is chosen",
+          JSON.stringify(c0.map((x) => x[0])) === JSON.stringify(["Approve and launch", "Approve only", "Accept if…", "Suggest a change", "Decline"]) && c0.every((x) => x[1] === "false"),
           JSON.stringify(c0),
         );
 
@@ -7554,7 +7554,7 @@ try {
         const still = await read(cr1.id);
         check(
           "ui (Chrome, decide): choosing Accept if… reveals only its two inputs (the condition and a note to the requester) and moves focus to the condition; reviewing with them empty moves focus to an alert and sends nothing",
-          f1.tag === "TEXTAREA" && /^Accept if… \(the condition Drew Requester acknowledges\)/.test(f1.label) && shown.labels.length === 2 && /^Note to Drew Requester/.test(shown.labels[1]) && shown.pressed === "true" &&
+          f1.tag === "TEXTAREA" && /^Accept if \(Drew Requester acknowledges this\)/.test(f1.label) && shown.labels.length === 2 && /^Note to Drew Requester/.test(shown.labels[1]) && shown.pressed === "true" &&
             fErr.role === "alert" && /Write the condition Drew Requester acknowledges\./.test(fErr.text) && still.json?.state === "pending" && still.json.revision === 1,
           `${JSON.stringify(f1)} ${JSON.stringify(shown)} ${JSON.stringify(fErr)} ${still.json?.state}`,
         );
@@ -7571,21 +7571,18 @@ try {
         const kept = await po.$$eval(`${card(cr1.id)} [data-decision-input] textarea`, (els) => els.map((e) => e.value));
         const noWrite = (await read(cr1.id)).json;
         check(
-          "ui (Chrome, decide): Review this decision moves focus to \"Confirm: Accept if…\", which shows who acts, the exact revision, the decision, the condition and note entered, the transition to revision 2 and that approval is not launch; Back keeps what was typed; nothing is sent before Confirm",
-          fC.text === "Confirm: Accept if…" && /Acting as\s*Dana Owner \(you, in this goal's approval set\)/i.test(conf) && /Revision 1 of Drew Requester's request on “Cut checkout latency”, made against version 1/.test(conf) && conf.includes(COND) && /Fine once a rollback is agreed/.test(conf) &&
-            /waiting for approval → approver suggested a change \(revision 2\)/.test(conf) && /Approval is not launch/.test(conf) && kept[0] === COND && noWrite?.revision === 1 && noWrite.state === "pending",
+          "ui (Chrome, decide): Review this decision moves focus to the confirmation heading, shows the condition and that Align re-reads before sending; Back keeps what was typed; nothing is sent before Confirm",
+          fC.tag === "H4" && /^Accept if…: Cut checkout latency/.test(fC.text) && conf.includes(COND) && /Align reads the request again before sending/.test(conf) && kept[0] === COND && noWrite?.revision === 1 && noWrite.state === "pending",
           `${JSON.stringify(fC)} ${conf.slice(0, 700)} ${JSON.stringify(kept)}`,
         );
         await press(po, cr1.id, "Review this decision");
         await sleep(300);
-        await press(po, cr1.id, "Confirm: Accept if");
-        // The Recorded line shows before the card is read again: wait for the reloaded card (countered, with the
-        // condition and "Not confirmed yet"), not for a fixed time, so a slow reload can't be caught half-way.
+        await press(po, cr1.id, "Confirm: Accept if…");
         await po
           .waitForFunction(
             (sel, cond) => {
               const t = document.querySelector(sel)?.innerText ?? "";
-              return /Recorded: you accepted revision 1 if Drew Requester acknowledges your condition/.test(t) && t.includes(`Accept if: ${cond}`) && t.includes("Not confirmed yet");
+              return /Recorded: you accepted it if Drew Requester acknowledges your condition/.test(t) && t.includes(`Accept if: ${cond}`) && t.includes("Not confirmed yet");
             },
             { timeout: 15000 },
             card(cr1.id),
@@ -7601,25 +7598,24 @@ try {
           `${JSON.stringify(afterIf)?.slice(0, 400)} ${ifText.slice(0, 400)}`,
         );
 
-        // #49: while the counter waits on the requester, the approver may only decline; the requester sees no such line.
+        // #49: while the counter waits on the requester, the approver may only decline; a viewer gets no decision buttons.
         await po.close();
         const pr = await pageAs(DR);
         await open(pr, cr1.id);
         const cR = await choices(pr, cr1.id);
-        const rLine = await pr.$(`${card(cr1.id)} [data-countered-decline]`);
         const pv = await pageAs(DV);
         await open(pv, cr1.id);
-        const vText = await pv.$eval(card(cr1.id), (e) => ({ decide: !!e.querySelector("[data-decide]"), waiting: e.querySelector("[data-waiting]")?.innerText ?? "", buttons: e.querySelectorAll("[data-decision]").length }));
+        const vText = await pv.$eval(card(cr1.id), (e) => ({ waiting: e.querySelector("[data-waits]")?.innerText ?? "", notYours: e.querySelector("[data-not-yours]")?.innerText ?? "", buttons: e.querySelectorAll("[data-decision]").length }));
         await pr.close();
         await pv.close();
         po = await pageAs(DO);
         await open(po, cr1.id);
         const c1 = await choices(po, cr1.id);
-        const waitLine = await po.$eval(`${card(cr1.id)} [data-countered-decline]`, (e) => e.innerText).catch(() => "");
+        const waitLine = await po.$eval(`${card(cr1.id)} [data-waits]`, (e) => e.innerText).catch(() => "");
         check(
-          "ui (Chrome, decide, #49): on a countered request the approver is offered only Decline, under \"Waiting on Drew Requester to accept your suggested change. You can still decline instead of waiting.\"; the requester is offered Accept the change and Withdraw with no such line; a viewer gets no decision, only whom it waits on",
-          JSON.stringify(c1.map((x) => x[0])) === JSON.stringify(["Decline"]) && /Waiting on Drew Requester to accept your suggested change\. You can still decline instead of waiting\./.test(waitLine) &&
-            JSON.stringify(cR.map((x) => x[0])) === JSON.stringify(["Accept the change", "Withdraw"]) && rLine === null && !vText.decide && vText.buttons === 0 && /Waiting on Drew Requester to accept the suggested change\./.test(vText.waiting),
+          "ui (Chrome, decide, #49): on a countered request the approver is offered only Decline while waiting on Drew Requester; the requester is offered Accept the change and Withdraw; a viewer gets no decision buttons, only whom it waits on",
+          JSON.stringify(c1.map((x) => x[0])) === JSON.stringify(["Decline"]) && /Waits on Drew Requester to accept the suggested change\./.test(waitLine) &&
+            JSON.stringify(cR.map((x) => x[0])) === JSON.stringify(["Accept the change", "Withdraw"]) && vText.buttons === 0 && /Waits on Drew Requester to accept the suggested change\./.test(vText.waiting) && /Not yours:/.test(vText.notYours),
           `${JSON.stringify(c1)} ${waitLine} ${JSON.stringify(cR)} ${JSON.stringify(vText)}`,
         );
         await po.click(`${card(cr1.id)} [data-decision="Decline"]`);
@@ -7640,8 +7636,8 @@ try {
         const recText = await po.$eval(card(cr1.id), (e) => e.innerText);
         const lateAccept = await da(DR, "POST", `${crs}/${cr1.id}/accept_counter`, { revision: 2 });
         check(
-          "ui (Chrome, decide, #49): the approver declines the countered request with a typed reason (focus on \"Why you're declining\"; the confirmation says nothing goes to launch); it is rejected by them with that reason, the record says \"Recorded: you declined this request\" and \"Declined by you\" (B14: the reader is named one way on a card; W2: the app's word, never \"rejected\", also in the confirmation and the pill), and the requester's accept_counter then gets 409 wrong_state",
-          fD.tag === "TEXTAREA" && /^Why you're declining/.test(fD.label) && /approver suggested a change → declined\./.test(confD) && !/rejected/i.test(confD + recText) && /Nothing goes to launch\. The goal stays at version 1\./.test(confD) &&
+          "ui (Chrome, decide, #49): the approver declines the countered request with a typed reason (focus on \"Why you're declining\"; confirmation says goal stays at version 1); it is rejected by them with that reason, the record says \"Recorded: you declined this request\" and \"Declined by you\" (never \"rejected\"), and late accept_counter gets 409 wrong_state",
+          fD.tag === "TEXTAREA" && /^Why you're declining/.test(fD.label) && !/rejected/i.test(confD + recText) && /The goal stays at version 1\./.test(confD) &&
             declined?.state === "rejected" && declined.rejected_by?.id === DO.id && declined.rejection_reason === "We will revisit after the freeze" && /Recorded: you declined this request/.test(recText) && /Declined by you/.test(recText) &&
             lateAccept.status === 409 && lateAccept.json?.error === "wrong_state",
           `${JSON.stringify(fD)} ${confD.slice(0, 300)} ${JSON.stringify(declined)?.slice(0, 300)} ${recText.slice(0, 300)} ${lateAccept.text}`,
@@ -7666,7 +7662,7 @@ try {
         const phoneWide = await wide(pp);
         await da(DR, "POST", `${crs}/${cr2.id}/withdraw`, { revision: 1 });
         await press(pp, cr2.id, "Confirm: Decline");
-        const fS = await settledNotice(pp, "stale");
+        const fS = await settledNotice(pp, "refused");
         const after2 = (await read(cr2.id)).json;
         const rejectedRows = withDb((d) => d.prepare("SELECT COUNT(*) AS n FROM v2_audit WHERE action = 'change_request.rejected' AND object_id = ?").get(cr2.id).n);
         check(
@@ -7675,23 +7671,23 @@ try {
           `${stacked} ${phoneWide} ${JSON.stringify(fS)} ${after2?.state} ${rejectedRows} ${errors.join(" | ")}`,
         );
 
-        // A refusal: the goal gets a new version after the approver reviewed an approval; the server's 409 is shown, focused.
+        // A refusal: the goal gets a new version after the approver reviewed an approval; the pre-send re-read catches it, focused.
         const cr3 = (await propose("Third try")).json;
         await pp.close();
         po = await pageAs(DO);
         await open(po, cr3.id);
-        await po.click(`${card(cr3.id)} [data-decision="Approve"]`);
+        await po.click(`${card(cr3.id)} [data-decision="Approve only"]`);
         await sleep(300);
         const fA = await focused(po);
         await press(po, cr3.id, "Review this decision");
         await sleep(300);
         const bump = await da(DO, "POST", `/goals/${DG.id}/versions`, { version: 1, title: "Cut checkout latency (v2)" });
-        await press(po, cr3.id, "Confirm: Approve");
+        await press(po, cr3.id, "Confirm: Approve only");
         const fR = await settledNotice(po, "refused");
         const after3 = (await read(cr3.id)).json;
         check(
-          "ui (Chrome, decide): choosing Approve (no input needed) moves focus to Review this decision; when the server refuses with 409 stale_version (the goal moved on), a focused alert says \"Not recorded. The goal changed after this request was made. Drew Requester needs to update it before it can be approved.\" and the request stays pending",
-          fA.tag === "BUTTON" && fA.text === "Review this decision" && bump.status === 201 && fR.role === "alert" && /^Not recorded\. The goal changed after this request was made\. Drew Requester needs to update it before it can be approved\./.test(fR.text) && after3?.state === "pending" && errors.length === 0,
+          "ui (Chrome, decide): choosing Approve only focuses the note input; when the goal moves to version 2 before Confirm, the re-read catches it with a focused alert and the request stays pending",
+          fA.tag === "TEXTAREA" && bump.status === 201 && fR.role === "alert" && /^Not recorded\. The goal moved to version 2 after you opened it\. Nothing was sent\./.test(fR.text) && after3?.state === "pending" && errors.length === 0,
           `${JSON.stringify(fA)} ${bump.status} ${JSON.stringify(fR)} ${after3?.state} ${errors.join(" | ")}`,
         );
       } catch (e) {
@@ -8682,11 +8678,11 @@ try {
         const dvReview = await page.$eval(`[data-review="${crD.json?.id}"]`, (e) => e.innerText);
         // Opening a returned decline shows its reason and marks it seen; it then moves to Done.
         await page.goto(`${BASE}/app/w/${HW}/goals/${GX.id}`, { waitUntil: "networkidle0" });
-        await page.waitForFunction((id) => (document.querySelector(`[data-cr="${id}"]`)?.innerText ?? "").includes("Reason:"), { timeout: 15000 }, crD.json?.id).catch(() => undefined);
+        await page.waitForFunction((id) => (document.querySelector(`[data-cr="${id}"]`)?.innerText ?? "").includes("Home: not this quarter"), { timeout: 15000 }, crD.json?.id).catch(() => undefined);
         const dvGoal = await page.evaluate((id) => document.querySelector(`[data-cr="${id}"]`)?.innerText ?? "", crD.json?.id);
         check(
           "ui (Chrome, main #53, LIM-2472): the requester's unseen decline returns under Needs you; its review names the decider, reason and next step, and its goal page retains the reason; it fits 390 px",
-          inNeeds && dv.status === "declined" && /Declined/.test(dv.text) && /Declined by Hank Other: “Home: not this quarter”/.test(dv.text) && /Hank Other declined your request/.test(dvReview) && /Home: not this quarter/.test(dvReview) && /A declined request is closed/.test(dvReview) && /Open the goal to propose again/.test(dvReview) && /Reason: Home: not this quarter/.test(dvGoal) && dv.sw <= dv.W && errors.length === 0,
+          inNeeds && dv.status === "declined" && /Declined/.test(dv.text) && /Declined by Hank Other: “Home: not this quarter”/.test(dv.text) && /Hank Other declined your request/.test(dvReview) && /Home: not this quarter/.test(dvReview) && /A declined request is closed/.test(dvReview) && /Open the goal to propose again/.test(dvReview) && /Home: not this quarter/.test(dvGoal) && dv.sw <= dv.W && errors.length === 0,
           `${inNeeds} ${JSON.stringify(dv)} | ${dvReview.slice(0, 300).replace(/\n/g, " / ")} | ${dvGoal.slice(0, 600).replace(/\n/g, " / ")} ${errors.join(" | ")}`,
         );
         // LIM-2472 60253f95 (founder ruling on Mini S3's delta audit): in the review drawer the decline reason shows to the
@@ -8719,14 +8715,17 @@ try {
           await p.setCookie(...u.cookie.split("; ").map((c) => ({ name: c.slice(0, c.indexOf("=")), value: c.slice(c.indexOf("=") + 1), url: BASE })));
           await p.goto(`${BASE}/app/w/${HW}/goals/${GX.id}`, { waitUntil: "networkidle0" });
           await p.waitForFunction((id) => !!document.querySelector(`[data-cr="${id}"] [data-declined-line]`), { timeout: 15000 }, crD.json?.id).catch(() => undefined);
-          const t = await p.evaluate((id) => document.querySelector(`[data-cr="${id}"] [data-declined-line]`)?.textContent ?? null, crD.json?.id);
+          const t = await p.evaluate((id) => {
+            const c = document.querySelector(`[data-cr="${id}"]`);
+            return `${c?.querySelector("[data-declined-line]")?.textContent ?? ""} ${c?.querySelector("[data-decline-reason]")?.textContent ?? ""}`.trim();
+          }, crD.json?.id);
           await p.close();
           return t;
         };
         const [gV, gX] = [await cardFor(HV), await cardFor(HX)];
         check(
           "ui (Chrome, Nov 11 ruling): on the goal page a declined request's card shows every reader \"Declined by Hank Other, <time>.\" but the reason only to the requester, the decider and the request's approvers: Hope Viewer sees no reason, Hank (who declined) does",
-          /^Declined by Hank Other/.test(gV ?? "") && !/Reason:|not this quarter/.test(gV ?? "") && /Reason: Home: not this quarter/.test(gX ?? ""),
+          /^Declined by Hank Other/.test(gV ?? "") && !/Reason:|not this quarter/.test(gV ?? "") && /Reason: “Home: not this quarter”/.test(gX ?? ""),
           JSON.stringify({ gV, gX }),
         );
         // Two approvers: Hedy's Core team goal (Hedy owns it, Hugo leads Core). Hank asks; Hugo declines; Hedy, an approver
@@ -10495,11 +10494,15 @@ try {
         await open(pB, `/app/w/${FW}/goals/${GG.id}`);
         const dView = await pB.evaluate((id) => {
           const c = document.querySelector(`[data-cr="${id}"]`);
-          return { approved: c?.querySelector('[data-side="approved"]')?.innerText ?? "", proposed: c?.querySelector('[data-side="proposed"]')?.innerText ?? "", what: c?.querySelector("[data-what-would-change]")?.innerText ?? "" };
+          return {
+            approved: c?.querySelector('[data-side="approved"]')?.innerText ?? "",
+            proposed: c?.querySelector('[data-side="proposed"]')?.innerText ?? "",
+            text: c?.innerText ?? "",
+          };
         }, crD.json?.id);
         check(
-          "B1 and X1 (ui): a dependency the reader can't see reads \"a goal you can't see\" on the approved-now side and, after a named one, \"Cut CI time in half (p50) and 1 other goal you can't see\" on the proposed side (never \"…, a goal you can't see\", never \"Nothing\"), and \"What would change\" names the one they can see",
-          /Depends on\s*a goal you can.t see/.test(dView.approved) && /Cut CI time in half \(p50\) and 1 other goal you can.t see/.test(dView.proposed) && !/\(p50\), a goal you can.t see/.test(dView.proposed) && !/Depends on\s*Nothing/.test(dView.approved + dView.proposed) && /Would depend on “Cut CI time in half \(p50\)”/.test(dView.what) && !dView.approved.includes(GGH.title),
+          "B1 and X1 (ui): a dependency the reader can't see reads \"a goal you can't see\" on the approved-now side and, after a named one, \"and 1 other goal you can't see\" on the proposed side (never \"Nothing\"), and names the visible dependency",
+          /a goal you can.t see/.test(dView.approved) && /Cut CI time in half \(p50\)/.test(dView.proposed) && /and 1 other goal you can.t see/.test(dView.proposed) && !/\(p50\), a goal you can.t see/.test(dView.proposed) && !/Depends on\s*Nothing/.test(dView.approved + dView.proposed) && !dView.approved.includes(GGH.title),
           JSON.stringify(dView),
         );
         // B1 (ui): the goal page and its New version form say a dependency the editor can't see is kept.
@@ -10513,16 +10516,18 @@ try {
         );
         // B19 and U5: the requester's behind request, then Update to version n.
         await open(pB, `/app/w/${FW}/goals/${GCI.id}`);
-        const behindLabel = await pB.evaluate((id) => document.querySelector(`[data-cr="${id}"] [data-side="approved"] .al-lbl`)?.textContent ?? "", crN?.id);
+        const behindText = await cardText(pB, crN?.id);
         await press(pB, `[data-cr="${crN?.id}"]`, `Update to version ${gciNow?.version + 1}`);
+        await pB.waitForFunction((id, n) => [...document.querySelectorAll(`[data-cr="${id}"] button`)].some((b) => b.textContent?.trim() === `Confirm: Update to version ${n}`), { timeout: 15000 }, crN?.id, gciNow?.version + 1).catch(() => undefined);
+        await press(pB, `[data-cr="${crN?.id}"]`, `Confirm: Update to version ${gciNow?.version + 1}`);
         await pB.waitForFunction((id) => /Recorded:/.test(document.querySelector(`[data-cr="${id}"]`)?.innerText ?? ""), { timeout: 15000 }, crN?.id).catch(() => undefined);
         const rebased = await cardText(pB, crN?.id);
         const crNRebased = (await fa(FB, "GET", `${fcrs(GCI.id)}/${crN?.id}`)).json;
         check(
-          "B19 and U5: a behind request's left side reads \"Request made against version <b> · goal now at <n>\" (not \"Approved now\"); Update to version <n> rebases it and says \"Recorded: you updated your request to version <n> (revision 2). It waits for approval again.\"",
-          new RegExp(`^Request made against version ${gciNow?.version} · goal now at ${gciNow?.version + 1}$`, "i").test(behindLabel.trim()) &&
-            rebased.includes(`Recorded: you updated your request to version ${gciNow?.version + 1} (revision 2). It waits for approval again.`) && crNRebased?.base_version === gciNow?.version + 1 && crNRebased.revision === 2,
-          `${behindLabel} || ${rebased.slice(0, 300)} ${crNRebased?.base_version} ${crNRebased?.revision}`,
+          "B19 and U5: a behind request says the goal moved on to version <n>; Update to version <n> rebases it and says \"Recorded: you updated your request to version <n>. It waits for approval again.\"",
+          behindText.includes(`The goal moved on to version ${gciNow?.version + 1} since this was asked against version ${gciNow?.version}.`) &&
+            rebased.includes(`Recorded: you updated your request to version ${gciNow?.version + 1}. It waits for approval again.`) && crNRebased?.base_version === gciNow?.version + 1 && crNRebased.revision === 2,
+          `${behindText.slice(0, 200)} || ${rebased.slice(0, 300)} ${crNRebased?.base_version} ${crNRebased?.revision}`,
         );
         // B9: approved, then not yet: the workspace owner (a launcher) has it waiting on them on both pages.
         const apN = await fAct(FA, GCI.id, crN?.id, "approve", { revision: 2 });
@@ -11407,17 +11412,21 @@ try {
         const listPath = `/api/v2/workspaces/${KW}/goals/${KGL.id}/change-requests`;
         const listGets = (cs) => cs.filter((c) => c.method === "GET" && new URL(c.url, "http://x").pathname === listPath).length;
         await press(pA, `[data-cr="${crL?.id}"]`, "Not yet");
+        await pA.waitForFunction((id) => [...document.querySelectorAll(`[data-cr="${id}"] button`)].some((b) => b.textContent?.trim() === "Confirm: Not yet"), { timeout: 15000 }, crL?.id).catch(() => undefined);
+        await press(pA, `[data-cr="${crL?.id}"]`, "Confirm: Not yet");
         // Waits that time out don't stop the run: each check below then says what it saw.
         await pA.waitForFunction(() => document.body.innerText.includes("Not launched yet: you decided not yet") && document.body.innerText.includes("Recorded: you decided not yet"), { timeout: 15000 }).catch(() => undefined);
         await pA.waitForNetworkIdle({ idleTime: 500, timeout: 15000, concurrency: 1 }).catch(() => undefined);
         const afterNotYet = { text: await cardText(pA, crL?.id), calls: await calls(), loading: await pA.evaluate(() => window.__loading) };
         await pA.evaluate(() => (window.__calls = []));
-        await press(pA, `[data-cr="${crL?.id}"]`, "Launch version 2 to agents");
+        await press(pA, `[data-cr="${crL?.id}"]`, "Launch v2");
+        await pA.waitForFunction((id) => [...document.querySelectorAll(`[data-cr="${id}"] button`)].some((b) => b.textContent?.trim() === "Confirm: Launch v2"), { timeout: 15000 }, crL?.id).catch(() => undefined);
+        await press(pA, `[data-cr="${crL?.id}"]`, "Confirm: Launch v2");
         await pA.waitForFunction(
           () => {
             const t = document.body.innerText;
             const pills = document.querySelector("h1")?.nextElementSibling?.textContent ?? "";
-            return t.includes("Launched by you") && t.includes("Recorded: you launched version 2 to agents") && /version 2/.test(pills) && !t.includes("Loading…");
+            return t.includes("Launched by you") && t.includes("Recorded: you launched version 2.") && /version 2/.test(pills) && !t.includes("Loading…");
           },
           { timeout: 15000 },
         ).catch(() => undefined);
@@ -11425,13 +11434,13 @@ try {
         const afterLaunch = { text: await cardText(pA, crL?.id), calls: await calls(), loading: await pA.evaluate(() => window.__loading) };
         const posted = (cs, action) => cs.filter((c) => c.method === "POST" && c.url.endsWith(`/${crL?.id}/${action}`)).map((c) => c.body);
         check(
-          "C2 N5: Not yet and Launch version 2 to agents post {revision} (the revision on screen), as the interface spec says",
+          "C2 N5: Not yet and Launch v2 post {revision} (the revision on screen), as the interface spec says",
           JSON.stringify(posted(afterNotYet.calls, "not_yet")) === JSON.stringify([JSON.stringify({ revision: 1 })]) && JSON.stringify(posted(afterLaunch.calls, "launch")) === JSON.stringify([JSON.stringify({ revision: 1 })]),
           `${JSON.stringify(posted(afterNotYet.calls, "not_yet"))} ${JSON.stringify(posted(afterLaunch.calls, "launch"))}`,
         );
         check(
-          "C2 F4: Not yet and Launch each leave a \"Recorded: …\" line like every other decision (\"Recorded: you decided not yet. Agents stay on version 1 until someone launches version 2.\", \"Recorded: you launched version 2.\" (the drawer's wording, Nov 11))",
-          afterNotYet.text.includes("Recorded: you decided not yet. Agents stay on version 1 until someone launches version 2.") && afterLaunch.text.includes("Recorded: you launched version 2.") && !afterLaunch.text.includes("next turn"),
+          "C2 F4: Not yet and Launch each leave a \"Recorded: …\" line like every other decision (\"Recorded: you decided not yet.\", \"Recorded: you launched version 2.\")",
+          afterNotYet.text.includes("Recorded: you decided not yet.") && afterLaunch.text.includes("Recorded: you launched version 2.") && !afterLaunch.text.includes("next turn"),
           `${afterNotYet.text.slice(0, 300)} | ${afterLaunch.text.slice(0, 300)}`,
         );
         check(
@@ -11542,13 +11551,13 @@ try {
         const pC9 = await as(KC);
         await open(pC9, `/app/w/${KW}/goals/${KCI9?.id}`);
         const vCard = `[data-cr="${crV?.id}"]`;
-        await pC9.waitForSelector(`${vCard} [data-decision="Approve"]`, { timeout: 15000 }).catch(() => undefined);
-        await pC9.click(`${vCard} [data-decision="Approve"]`).catch(() => undefined);
+        await pC9.waitForSelector(`${vCard} [data-decision="Approve only"]`, { timeout: 15000 }).catch(() => undefined);
+        await pC9.click(`${vCard} [data-decision="Approve only"]`).catch(() => undefined);
         await press(pC9, `${vCard} [data-decision-input="approve"]`, "Review this decision");
         await pC9.waitForSelector(`${vCard} [data-confirm="approve"]`, { timeout: 15000 }).catch(() => undefined);
         const confirmOpen = await pC9.evaluate((s) => !!document.querySelector(`${s} [data-confirm="approve"]`), vCard);
         const kcOut = await ka(KO, "DELETE", `/teams/${KHT}/members/${KC.id}`);
-        await press(pC9, `${vCard} [data-confirm="approve"]`, "Confirm: Approve");
+        await press(pC9, `${vCard} [data-confirm="approve"]`, "Confirm: Approve only");
         await pC9.waitForFunction((s) => /Not recorded\./.test(document.querySelector(s)?.innerText ?? ""), { timeout: 15000 }, vCard).catch(() => undefined);
         await pC9.waitForNetworkIdle({ idleTime: 500, timeout: 15000, concurrency: 1 }).catch(() => undefined);
         const v = await pC9.evaluate(
@@ -11566,7 +11575,7 @@ try {
           "C4-1 (ui): a refused Approve closes the Confirm panel and reloads the card: \"Not recorded. This request adds a dependency on a goal you can't see, …\", no Confirm panel, no Approve or Approve and launch, and \"You can't approve this. …\" naming no goal; nothing recorded",
           [200, 201].includes(kcHw.status) && !!crV?.id && confirmOpen && kcOut.status === 204 && v.notice === "refused" &&
             v.text.includes("Not recorded. This request adds a dependency on a goal you can't see, so you can't approve what it asks.") && !v.confirm &&
-            !v.decisions.includes("Approve") && !v.decisions.includes("Approve and launch") && v.decisions.includes("Suggest a change") &&
+            !v.decisions.includes("Approve") && !v.decisions.includes("Approve only") && !v.decisions.includes("Approve and launch") && v.decisions.includes("Suggest a change") &&
             v.why.startsWith("You can't approve this. This request adds a dependency on a goal you can't see") && !v.text.includes(KHW.title) && vAfter?.state === "pending",
           `${kcHw.status} ${crV?.id} ${confirmOpen} ${kcOut.status} ${JSON.stringify(v).slice(0, 900)} ${vAfter?.state}`,
         );
@@ -11965,7 +11974,7 @@ try {
         // the goal's version, a launch made a second card beside the first, with the New version form sharing its key),
         // never a "Loading…" on the page, and the hold reason typed into it stays.
         await open(pO, `/app/w/${XW}/goals/${GL?.id}`);
-        await pO.waitForFunction(() => !!document.querySelector("#agents-on-goal") && [...document.querySelectorAll("button")].some((b) => b.textContent === "Launch version 2 to agents"), { timeout: 15000 }).catch(() => undefined);
+        await pO.waitForFunction(() => !!document.querySelector("#agents-on-goal") && [...document.querySelectorAll("button")].some((b) => b.textContent === "Launch v2"), { timeout: 15000 }).catch(() => undefined);
         // With no shared session on the goal the hold controls are folded (LIM-2513): open them as a person would.
         const holdFolded = await pO.$("#agents-on-goal [data-hold-folded]:not([open]) summary");
         if (holdFolded) await holdFolded.click();
@@ -11981,7 +11990,9 @@ try {
             if (n !== 1 || [...document.querySelectorAll("p")].some((p) => p.textContent === "Loading…")) window.__agentsGone++;
           }).observe(document.body, { childList: true, subtree: true, characterData: true });
         });
-        await press(pO, `[data-cr="${crL?.id}"]`, "Launch version 2 to agents");
+        await press(pO, `[data-cr="${crL?.id}"]`, "Launch v2");
+        await pO.waitForFunction((id) => [...document.querySelectorAll(`[data-cr="${id}"] button`)].some((b) => b.textContent?.trim() === "Confirm: Launch v2"), { timeout: 15000 }, crL?.id).catch(() => undefined);
+        await press(pO, `[data-cr="${crL?.id}"]`, "Confirm: Launch v2");
         await pO.waitForFunction(() => document.body.innerText.includes("Recorded: you launched version 2.") && /version 2/.test(document.querySelector("h1")?.nextElementSibling?.textContent ?? ""), { timeout: 15000 }).catch(() => undefined);
         await pO.waitForNetworkIdle({ idleTime: 500, timeout: 15000, concurrency: 1 }).catch(() => undefined);
         const c34 = await pO.evaluate(() => ({
@@ -12003,12 +12014,14 @@ try {
         await pA.waitForFunction((s) => [...document.querySelectorAll(`${s} button`)].some((b) => b.textContent?.trim() === "Update to version 2"), { timeout: 15000 }, rSel).catch(() => undefined);
         const bumpR2 = await xa(XO, "POST", `/goals/${GR?.id}/versions`, { version: 2, measures: [{ text: "Rebased requests", target: "2" }] });
         await press(pA, rSel, "Update to version 2");
+        await pA.waitForFunction((s) => [...document.querySelectorAll(`${s} button`)].some((b) => b.textContent?.trim() === "Confirm: Update to version 2"), { timeout: 15000 }, rSel).catch(() => undefined);
+        await press(pA, rSel, "Confirm: Update to version 2");
         await pA.waitForFunction((s) => /Not recorded\./.test(document.querySelector(s)?.innerText ?? "") && [...document.querySelectorAll(`${s} button`)].some((b) => b.textContent?.trim() === "Update to version 3"), { timeout: 15000 }, rSel).catch(() => undefined);
         const rText = await textOf(pA, rSel);
         const rNotice = await pA.evaluate((s) => document.querySelector(`${s} [data-notice]`)?.getAttribute("data-notice") ?? null, rSel);
         check(
-          "C3-5 (ui): a refused Update to version n reads \"Not recorded. The goal changed after you read it: it is now at version 3. Update your request to that version.\" like other refused decisions (c9 W6: a sentence, never \"reload and try again\"), and the card reloads (it now offers Update to version 3)",
-          bumpR2.status === 201 && rNotice === "refused" && rText.includes("Not recorded. The goal changed after you read it: it is now at version 3. Update your request to that version.") && !/reload/i.test(rText) && rText.includes("Update to version 3"),
+          "C3-5 (ui): a refused Update to version n reads \"Not recorded. The goal moved to version 3 after you opened it. Nothing was sent.\" (never \"reload and try again\"), and the card reloads (it now offers Update to version 3)",
+          bumpR2.status === 201 && rNotice === "refused" && rText.includes("Not recorded. The goal moved to version 3 after you opened it. Nothing was sent.") && !/reload/i.test(rText) && rText.includes("Update to version 3"),
           `${bumpR2.status} ${rNotice} ${rText.slice(0, 500)}`,
         );
 
@@ -12016,6 +12029,8 @@ try {
         // version 3 is then refused in Y5's words, naming who countered it, never the bare "This request is countered".
         const ctrR = await xa(XO, "POST", `/goals/${GR?.id}/change-requests/${crR?.id}/counter`, { changes: { title: "Rebase here, retitled" }, note: "A shorter name" });
         await press(pA, rSel, "Update to version 3");
+        await pA.waitForFunction((s) => [...document.querySelectorAll(`${s} button`)].some((b) => b.textContent?.trim() === "Confirm: Update to version 3"), { timeout: 15000 }, rSel).catch(() => undefined);
+        await press(pA, rSel, "Confirm: Update to version 3");
         await pA.waitForFunction((s) => /Not recorded\. This request was countered/.test(document.querySelector(s)?.innerText ?? ""), { timeout: 15000 }, rSel).catch(() => undefined);
         const w6Text = await textOf(pA, rSel);
         check(
@@ -12410,7 +12425,7 @@ try {
         await pB.waitForSelector(`${w2Card} [data-confirm]`, { timeout: 15000 }).catch(() => undefined);
         const w2No = await zAct(ZA, GW2.id, w2?.id, "reject", { reason: "Declined first" });
         await press(pB, w2Card, "Confirm: Withdraw");
-        await pB.waitForFunction((c) => !!document.querySelector(`${c} [data-notice="stale"]`), { timeout: 15000 }, w2Card).catch(() => undefined);
+        await pB.waitForFunction((c) => !!document.querySelector(`${c} [data-notice="refused"]`), { timeout: 15000 }, w2Card).catch(() => undefined);
         await pB.waitForNetworkIdle({ idleTime: 300, timeout: 15000, concurrency: 1 }).catch(() => undefined);
         const w2Text = await textOf(pB, w2Card);
         const w2After = await zRead(ZA, GW2.id, w2?.id);
@@ -13438,12 +13453,14 @@ try {
         await hasButton(pO, crCard, "Not yet");
         const c1CrOther = await ta(TC, "POST", `/goals/${c1Cr.g?.id}/change-requests/${c1Cr.cr?.id}/not_yet`, { revision: 1 });
         await press(pO, crCard, "Not yet");
+        await hasButton(pO, crCard, "Confirm: Not yet");
+        await press(pO, crCard, "Confirm: Not yet");
         const c1CrUi = await noticeOf(pO, crCard);
         check(
           "c12 C12-1 (ui, E2E-WEB cycle 12): Not yet on a target-change card and on a change-request card left open while \"carol twelve\" (her name written in lower case) said not yet elsewhere reads, focused, \"Not recorded. carol twelve already decided not yet, so nothing changes: …\", the name as she wrote it and as the card spells it (\"carol twelve decided not yet\"), never \"Carol twelve\"",
           c1RlOk.json?.state === "approved" && c1RlOther.status === 200 && c1RlUi.notice === "refused" && c1RlUi.focused && c1RlUi.text === `Not recorded. ${NOT_YET_RL12(TC.name)}` && c1RlUi.card.includes(`${TC.name} decided not yet`) &&
             c1CrOk.json?.state === "approved" && c1CrOther.status === 200 && c1CrUi.notice === "refused" && c1CrUi.focused &&
-            c1CrUi.text === `Not recorded. ${TC.name} already decided not yet, so nothing changes: agents stay on version 1 until someone launches version 2.` && c1CrUi.card.includes(`${TC.name} decided not yet`) &&
+            c1CrUi.text.startsWith(`Not recorded. ${TC.name} already decided not yet, so nothing changes: agents stay on version 1 until someone launches version 2.`) && c1CrUi.card.includes(`${TC.name} decided not yet`) &&
             ![c1RlUi.text, c1CrUi.text].some((t) => t.includes("Carol")),
           `${JSON.stringify(c1RlUi).slice(0, 500)} || ${JSON.stringify(c1CrUi).slice(0, 500)}`,
         );
@@ -14145,8 +14162,9 @@ try {
         };
         const goalCard = `[data-cr="${proposed.id}"]`;
         await page.goto(app + g, { waitUntil: "domcontentloaded" });
+        await click(`${goalCard} button`, "Launch v2");
         const goalFieldsOkay = await fill(`${goalCard} [data-expectation-fields]`, expect.expected, expect.due_on, expect.evidence);
-        await click(`${goalCard} button`, "Launch version 2 to agents");
+        await click(`${goalCard} button`, "Confirm: Launch v2");
         await page.waitForSelector(`${goalCard} [data-expectation-record]`);
         const modelHome = (await get(lead, "/home")).json.outcomes.waiting_on_me;
         const notForOthers = (await get(owner, "/home")).json.outcomes.waiting_on_me;

@@ -2,10 +2,9 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { api, ApiError, Shell, useAction, useApi, when } from "../../../../_ui/kit";
+import { api, ApiError, Btn, Err, Loading, Note, Shell, useAction, useApi, when } from "../../../../_ui/kit";
 import { PAGE_H1 } from "../../../../_ui/page-title";
 import type { Me } from "../../../../_ui/server";
-import { Btn, Err, Loading, Note } from "../parts";
 
 type Summary = { id: string; shared_by: string; purpose: string; expires_at: string; can_revoke: boolean };
 type OpenExcerpt = Summary & { text: string };
@@ -78,7 +77,7 @@ export default function Excerpts({ me, ws }: { me: Me; ws: string }) {
               Shared by {row.shared_by}. Expires <time dateTime={row.expires_at} title={row.expires_at}>{when(row.expires_at)}</time>.
             </p>
             <div className="flex flex-wrap gap-2">
-              <Btn disabled={action.busy} onClick={() => {
+              <Btn kind="secondary" disabled={action.busy} onClick={() => {
                 if (opened?.id === row.id) setOpened(null);
                 else requestExcerpt(row.id);
               }}>{opened?.id === row.id ? "Close excerpt" : "Read excerpt"}</Btn>
@@ -89,7 +88,7 @@ export default function Excerpts({ me, ws }: { me: Me; ws: string }) {
                 <p className="mb-2 text-[14px] text-(--text-2)">Remove this excerpt for everyone?</p>
                 <div className="flex flex-wrap gap-2">
                   <Btn kind="danger" disabled={action.busy} onClick={() => requestExcerpt(row.id, true)}>Remove excerpt</Btn>
-                  <Btn disabled={action.busy} onClick={() => setRevoking(null)}>Cancel</Btn>
+                  <Btn kind="secondary" disabled={action.busy} onClick={() => setRevoking(null)}>Cancel</Btn>
                 </div>
               </div>
             )}

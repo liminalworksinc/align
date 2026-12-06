@@ -378,8 +378,8 @@ export function Btn({
   const k = {
     // The one primary action is wholeness pink (founder ruling 0e0f6774); orchid means in-between, never "do this".
     primary: "border-(--accent) bg-(--accent) text-(--text-on-accent) hover:border-(--accent-hover) hover:bg-(--accent-hover)",
-    secondary: "border-(--edge) bg-zinc-50 text-zinc-800 hover:bg-zinc-100",
-    danger: "border-red-700 bg-transparent text-red-700 hover:bg-red-50",
+    secondary: "border-(--edge) bg-(--bg-raised) text-(--text-1) hover:bg-(--bg-overlay)",
+    danger: "border-(--st-declined) bg-transparent text-(--st-declined) hover:bg-(--st-declined-soft)",
   }[kind];
   return (
     <button
@@ -387,7 +387,7 @@ export function Btn({
       type={type}
       onClick={onClick}
       disabled={disabled}
-      className={`max-w-full rounded-[10px] border px-3.5 py-2 text-[15px] font-medium transition-[color,background-color,border-color,opacity] [overflow-wrap:normal] disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-[44px] ${k}`}
+      className={`max-w-full rounded-[10px] border px-3.5 py-2 text-[15px] font-medium transition-[color,background-color,border-color,opacity] [overflow-wrap:normal] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--focus) disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-[44px] ${k}`}
     >
       {children}
     </button>
@@ -447,23 +447,23 @@ export function Select(props: React.SelectHTMLAttributes<HTMLSelectElement>) {
 export function Err({ children }: { children: ReactNode }) {
   if (!children) return null;
   return (
-    <p role="alert" className="my-2 text-[15px] font-medium text-red-700">
+    <p role="alert" className="my-2 text-[15px] font-medium text-(--st-declined)">
       {children}
     </p>
   );
 }
 
 export function Note({ children }: { children: ReactNode }) {
-  return <p className="my-2 rounded-[10px] bg-zinc-100 px-3 py-2 text-[14px] text-zinc-600">{children}</p>;
+  return <p className="my-2 rounded-(--radius-s) border border-(--line) bg-(--bg-inset) px-3 py-2 text-[14px] text-(--text-2)">{children}</p>;
 }
 
 export function Pill({ children, tone = "neutral" }: { children: ReactNode; tone?: "neutral" | "violet" | "amber" | "red" | "green" }) {
   const t = {
-    neutral: "text-zinc-600 border-zinc-300",
-    violet: "text-violet-700 border-violet-700",
-    amber: "text-amber-700 border-amber-700",
-    red: "text-red-700 border-red-700",
-    green: "text-emerald-700 border-emerald-700",
+    neutral: "text-(--text-2) border-(--edge)",
+    violet: "text-(--accent-text) border-(--accent-text)",
+    amber: "text-(--st-pending) border-(--st-pending)",
+    red: "text-(--st-declined) border-(--st-declined)",
+    green: "text-(--st-approved) border-(--st-approved)",
   }[tone];
   return <span className={`inline-flex max-w-full items-center rounded-full border px-2 py-0.5 font-mono text-[12px] tracking-[0.04em] [overflow-wrap:anywhere] ${t}`}>{children}</span>;
 }
@@ -495,7 +495,7 @@ export const PHONE_TABLE = {
   whole: "max-sm:block max-sm:py-0.5 max-sm:pr-0 max-sm:text-left",
 };
 
-export const Loading = () => <p className="text-[15px] text-zinc-500">Loading…</p>;
+export const Loading = () => <p className="text-[15px] text-(--text-2)">Loading…</p>;
 
 /** Every time on a screen, one format (lib/v2/when.mts). */
 export { when } from "@/lib/v2/when.mts";

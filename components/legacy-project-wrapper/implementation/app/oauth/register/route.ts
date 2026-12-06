@@ -1,5 +1,5 @@
 import { config } from "@/lib/config";
-import { cappedJson } from "@/lib/http";
+import { cappedJson } from "@/lib/v2/http";
 import { clientOf } from "@/lib/ratelimit";
 import { registerClient, RegistrationError } from "@/lib/oauth/clients";
 import { takeOAuthCall } from "@/lib/oauth/limits";
