@@ -168,19 +168,19 @@ export function openRelay(rt: V3Runtime, wire: RelayWire, options: RelayOptions)
 // ---- Refusals --------------------------------------------------------------------------------------------------
 
 const REFUSALS: Partial<Record<RefusalCode, readonly [string, string]>> = {
-  paused: ["Align is paused.", "Run `align v3 resume`, then ask again."],
-  not_enrolled: ["This Mac has no approval key yet.", "Run `align v3 on` once, then ask again."],
+  paused: ["Align is paused.", "Run `align resume`, then ask again."],
+  not_enrolled: ["Touch ID approval is not set up on this Mac yet.", "Run `align on`."],
   decision_cancelled: ["You did not approve it, so nothing was sent.", "Ask again when you want to send it."],
   decision_expired: ["The approval window timed out, so nothing was sent.", "Ask again and approve within two minutes."],
-  decision_invalid: ["The approval could not be verified, so nothing was sent.", "Run `align v3 status`, then ask again."],
+  decision_invalid: ["The approval could not be verified, so nothing was sent.", "Run `align on`, then ask again."],
   decision_consumed: ["That approval was already used.", "Ask again."],
-  grant_invalid: ["The request could not be authorized.", "Run `align v3 status`, then ask again."],
+  grant_invalid: ["The request could not be authorized.", "Run `align permissions`, then ask again."],
   authority_ended: ["Permission ended before the request could move, so it was stopped.", "Ask again."],
-  record_failed: ["Align could not write its record of the transfer, so nothing was passed on.", "Check free disk space and `align v3 status`, then ask again."],
+  record_failed: ["Align could not write its record of the transfer, so nothing was passed on.", "Check free disk space, then ask again."],
   relay_unavailable: ["The Align server could not be reached, so nothing was sent.", "Check the network and `align status`, then ask again."],
 };
 function refusal(code: RefusalCode, what?: string, next?: string): V3Refusal {
-  const [w, n] = REFUSALS[code] ?? ["The request was refused.", "Run `align v3 status`."];
+  const [w, n] = REFUSALS[code] ?? ["The request was refused.", "Run `align inbox` or `align permissions`."];
   return new V3Refusal(code, what ?? w, next ?? n);
 }
 const sentence = (text: string): string => /[.!?]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`;
@@ -207,9 +207,9 @@ function fromServer(relay: Relay, r: RelayRefused, workspaceId?: string): V3Refu
         : refusal("relay_refused", sentence(r.message), "Ask again.");
     case "relay_off": return refusal("relay_refused", "Requests are turned off for you in this workspace.", `Turn them on at ${page}, then ask again.`);
     case "relay_unavailable": return refusal("relay_refused", sentence(r.message), "Ask them to turn requests on, then ask again.");
-    case "relay_held": return refusal("relay_refused", sentence(r.message), `Resume requests with \`align v3 resume\` or at ${page}, then ask again.`);
+    case "relay_held": return refusal("relay_refused", sentence(r.message), `Resume requests with \`align resume\` or at ${page}, then ask again.`);
     case "approval_key_required":
-      return refusal("relay_refused", "This Mac's approval key is not registered with your Align account yet.", "Run `align v3 on` and confirm the key in the browser, then ask again.");
+      return refusal("relay_refused", "This Mac's approval key is not registered with your Align account yet.", "Run `align on` and confirm the key in the browser, then ask again.");
     case "slow_down": return refusal("relay_refused", sentence(r.message), "Wait, then ask again.");
     default: return refusal("relay_refused", sentence(r.message), "Ask again.");
   }
@@ -935,7 +935,7 @@ async function askToReceive(relay: Relay, row: InRow): Promise<"accepted" | "den
   const person = dir.value.people.find(p => p.id === row.sender);
   if (!person) return "left";
   if (!dir.value.approval_key.registered) {
-    rt.notifyOnce("relay-approval-key", "Align", `A request from ${person.name} is waiting. Run \`align v3 on\` to register this Mac's approval key, then answer it.`);
+    rt.notifyOnce("relay-approval-key", "Align", `A request from ${person.name} is waiting. Run \`align on\` to register this Mac's approval key, then answer it.`);
     return "left";
   }
   const made = await askPersonRule(relay, {

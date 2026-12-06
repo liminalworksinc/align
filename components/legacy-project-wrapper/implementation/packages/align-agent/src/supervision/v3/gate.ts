@@ -117,26 +117,31 @@ export function executorLaunched(command: string): string | null {
 }
 
 /**
- * The `align v3` command in a command line that is the person's own to run, or null: one that turns v3 on, ends a
+ * The Align command in a command line that is the person's own to run, or null: one that turns Align on, ends a
  * pause, changes the limit, answers a request or changes what a person may send, and the two that print what a tool
  * call may not have: the exact bytes of a transfer, which may be content the app asking was never approved to
  * receive, and what other people wrote about their requests, which a session shared with another workspace would
  * pass on. A session reads requests with the align_inbox tool, which knows where the session is shared.
+ * Applies to both top-level commands (`align on`, `align sent --show`, `align inbox --json`) and legacy `align v3 ...`.
  */
 export function ownCommand(command: string): string | null {
   for (const found of programs(command)) {
     let { program, args } = found;
-    // `node /path/to/cli.js v3 on` is the same command.
+    // `node /path/to/cli.js on` and `node /path/to/cli.js v3 on` are the same command.
     if (SCRIPT_RUNNERS.has(program) && /^(cli|align)(\.[cm]?[jt]s)?$/.test(path.basename(args[0] ?? ""))) { program = "align"; args = args.slice(1); }
-    if (program !== "align" || args[0] !== "v3") continue;
-    const sub = args[1];
-    if (sub !== undefined && OWN_COMMANDS.has(sub)) return `align v3 ${sub}`;
-    // `drafts <person> off`, plain `off` and a plain `receipt` take nothing new, so they pass.
-    if (sub === "off" && args.slice(2).includes("--forget-keys")) return "align v3 off --forget-keys";
-    if (sub === "drafts" && args.slice(2).includes("on")) return "align v3 drafts";
-    if (sub === "receipt" && args.slice(2).some(arg => arg === "--show" || arg.startsWith("--show="))) return "align v3 receipt --show";
+    if (program !== "align") continue;
+    const legacy = args[0] === "v3";
+    const sub = legacy ? args[1] : args[0];
+    const rest = legacy ? args.slice(2) : args.slice(1);
+    const prefix = legacy ? "align v3" : "align";
+    if (sub !== undefined && OWN_COMMANDS.has(sub)) return `${prefix} ${sub}`;
+    // `drafts <person> off`, plain `off` and a plain `sent`/`receipt` take nothing new, so they pass.
+    if (sub === "off" && rest.includes("--forget-keys")) return `${prefix} off --forget-keys`;
+    if (sub === "drafts" && rest.includes("on")) return `${prefix} drafts`;
+    if ((sub === "sent" || sub === "receipt") && rest.some(arg => arg === "--show" || arg.startsWith("--show="))) return `${prefix} ${sub} --show`;
     // The plain listing has no word of the sender's. The JSON one carries each request's summary.
-    if (sub === "requests" && args.slice(2).includes("--json")) return "align v3 requests --json";
+    // Top-level `align requests --json` is the separate workspace-directives command, not the teammate inbox.
+    if ((sub === "inbox" || (legacy && sub === "requests")) && rest.includes("--json")) return `${prefix} ${sub} --json`;
   }
   return null;
 }

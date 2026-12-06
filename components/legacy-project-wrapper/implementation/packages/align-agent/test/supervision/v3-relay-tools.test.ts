@@ -209,7 +209,7 @@ test("the two tools are listed only where requests are set up, and say what to d
   const called = await handleRpc(db, null, null, { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "align_send", arguments: { to: "x", action: "message", body: "hi" } } }, Date.now(), "supervisor", null, true);
   const out = (called.response as { result: { structuredContent: Record<string, string> } }).result.structuredContent;
   assert.equal(out.code, "relay_unavailable");
-  assert.match(out.next, /align login.*align v3 on/);
+  assert.match(out.next, /align login.*align on/);
 });
 
 test("pause stops sending at once and nothing new reaches the server", async () => {

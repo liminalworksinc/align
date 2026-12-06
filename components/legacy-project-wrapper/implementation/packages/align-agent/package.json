@@ -11,6 +11,7 @@
     "dist",
     "README.md",
     "native/align-confirm-helper/Package.swift",
+    "native/align-confirm-helper/Info.plist",
     "native/align-confirm-helper/Sources",
     "native/align-confirm-helper/vectors.json",
     "native/align-confirm-helper/README.md"
@@ -20,7 +21,7 @@
   },
   "scripts": {
     "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json && node scripts/postbuild.mjs",
-    "build:confirm-helper": "swift build -c release --package-path native/align-confirm-helper",
+    "build:confirm-helper": "swift build -c release --package-path native/align-confirm-helper && codesign --force --sign - native/align-confirm-helper/.build/release/align-confirm-helper",
     "test:confirm-helper": "npm run build:confirm-helper && native/align-confirm-helper/.build/release/align-confirm-helper --self-test --vectors native/align-confirm-helper/vectors.json",
     "prepack": "npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",

@@ -87,7 +87,7 @@ export function repoRuleStatement(input: {
     `The first request is a ${first.action === "review" ? "review" : "change"}: ${count(first.files, "file", "files")}, ` +
       `${Math.ceil(first.bytes / 1024)} KB, ${count(first.secretsRemoved, "secret", "secrets")} removed, ` +
       `${count(first.leftOut, "file", "files")} left out.`,
-    "Every change can be undone. Everything sent is listed by \"align v3 receipt\".",
+    "Every change can be undone. Everything sent is listed by \"align sent\".",
   ];
   return { statement: lines.join("\n"), binding: canonicalJson(input.binding) };
 }
@@ -131,7 +131,7 @@ export function scopeStatement(input: { repoName: string; files: readonly string
   ].join("\n");
 }
 
-/** The window for `align v3 limit`, which sets the limit for every day. */
+/** The window for `align limit`, which sets the limit for every day. */
 export function standingLimitStatement(input: { currentUsd: string; newUsd: string }): string {
   return [
     "Change the daily spending limit.",
@@ -151,16 +151,16 @@ export function enrollStatement(): string {
   ].join("\n");
 }
 
-/** The window for `align v3 on` when v3 was off and this Mac already has its approval key. */
+/** The window for `align on` when Align was off and this Mac already has its approval key. */
 export function turnOnStatement(): string {
   return [
-    "Turn Align v3 on for this Mac.",
+    "Turn Align on for this Mac.",
     "Your coding apps can then ask Codex to review or change code.",
     "Each repository and each person still needs your approval first.",
   ].join("\n");
 }
 
-/** The window for `align v3 resume`. */
+/** The window for `align resume`. */
 export function resumeStatement(): string {
   return [
     "Resume Align on this Mac.",

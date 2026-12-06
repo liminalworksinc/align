@@ -549,9 +549,9 @@ export async function change(rt: V3Runtime, request: ChangeRequest): Promise<Cha
   const { cfg, db } = rt;
   const runner = rt.runner();
   const blocked = runner.blocked();
-  if (blocked) refuse("stop_unconfirmed", `Align could not confirm that an earlier container stopped (${blocked}).`, "Run `align v3 status` to clear it.");
+  if (blocked) refuse("stop_unconfirmed", `Align could not confirm that an earlier container stopped (${blocked}).`, "Run `align on` or `align pause` to clear it.");
   if (!runner.imagePresent()) {
-    refuse("runner_unavailable", "The container image Align runs changes in has not been downloaded.", "Run `align v3 on` once, then ask again.");
+    refuse("runner_unavailable", "The container image Align runs changes in has not been downloaded.", "Run `align on` once, then ask again.");
   }
 
   const snapshot = buildSnapshot(request.cwd, { cacheDir: path.join(cfg.home, "cache") });

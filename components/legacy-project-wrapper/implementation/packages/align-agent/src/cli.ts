@@ -141,8 +141,26 @@ const HELP = `align ${VERSION}: Align local agent
   align uninstall [--purge]
   align sync                   (hooks also run this in the background, one pass each)
   align doctor
-  align supervise --help      local session briefs, spend and execution logs
-  align v3 --help             have Codex review or change code from your coding app (off until you run align v3 on)
+  align on [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]
+                               turn Align on so your coding app can have Codex review or change code
+  align off [--forget-keys]    turn Align off, end saved permissions and stop containers
+  align pause                  stop new requests, running work and containers at once
+  align resume                 allow new requests again (asks you in a window on this Mac)
+  align limit <dollars>        set the daily spending limit
+  align sent [--since <hours>h|<days>d] [--conversation <id>] [--json]
+                               list what was sent off this machine (alias: align receipt)
+  align sent --show <sha256>   print the exact bytes of one transfer
+  align undo [--cwd <dir>]     reverse the most recent change Align applied in a repository
+  align permissions [--json]   list saved permissions for repositories and people
+  align permissions remove <folder|person> | --person <name or email> | --all
+                               end a saved permission (alias: align revoke)
+  align inbox [--json]         requests from teammates, requests you sent, and saved teammate permissions
+  align approve <request id>   open the approval window for a request waiting for you
+  align decline <request id>   decline a request you received
+  align withdraw <request id>  take back a request you sent
+  align drafts <name or email> on|off
+                               draft change requests from a teammate on a new branch without touching your working files
+  align supervise --help       local session briefs, spend and execution logs
 
 <session> is a local id, a native session id prefix, or "latest".`;
 
@@ -1292,7 +1310,7 @@ async function cmdDataSharing(ctx: Ctx, args: string[]) {
     const server = loadCredentials(ctx.home)?.server_url ?? ctx.config.server_url;
     out(`0  Metadata. Sharing a session sends usage counts, model, estimates, binding details and hashes to Align at ${server}. Use align stop-sharing <session> to stop.`);
     out("1  Work signals. Off unless chosen for a session or folder. Repo-relative paths, commit subjects, task or claim labels and branch names go to Align and people who can read the goal. Use align data-sharing signals <session> off for a session, or replace a folder rule without --signals for future sessions. Turn off work signals separately for each existing session.");
-    out(`2  Derived results (proposed). ${analysisSharingAllowed(ctx, 2) ? "On" : "Off"} on this machine. Only a local Align server (Mode L) can receive finding ids, binding and limit ids, goal versions, turn start times, evidence labels and keyed digests. Only the sharing device can read them and they expire after 30 days. Findings stay on this machine with hosted Align. Use align data-sharing results off to turn it off.`);
+    out(`2  Derived results (proposed). ${analysisSharingAllowed(ctx, 2) ? "On" : "Off"} on this machine. Only a local Align server (local mode) can receive finding ids, binding and limit ids, goal versions, turn start times, evidence labels and keyed digests. Only the sharing device can read them and they expire after 30 days. Findings stay on this machine with hosted Align. Use align data-sharing results off to turn it off.`);
     out(`3  Session question (proposed). ${suggestionConsent(ctx, "session") ? "On" : "Off"}. A fork can send eligible goal ids and titles and use tokens only when the original provider and account are known and can be kept for the fork. Turn off with align data-sharing session-question off.`);
     const choices = (loadMe(ctx.home)?.workspaces ?? []).flatMap(({ id, name }) => {
       const suggestion = suggestionConsent(ctx, "provider", id)?.service;
@@ -2079,6 +2097,13 @@ async function cmdBudget(ctx: Ctx, argv: string[], request: boolean): Promise<vo
   await cacheTerminalBudget(ctx, ws.id, team, b, process.cwd());
 }
 
+const TOP_LEVEL_V3_COMMANDS = new Set([
+  "on", "off", "pause", "resume", "limit",
+  "sent", "receipt", "undo",
+  "permissions", "revoke",
+  "inbox", "approve", "decline", "withdraw", "drafts",
+]);
+
 // ---------- main ----------
 export async function main(argv: string[]): Promise<void> {
   const [cmd, ...rest] = argv;
@@ -2100,13 +2125,14 @@ export async function main(argv: string[]): Promise<void> {
     if (code) process.exitCode = code;
     return;
   }
-  // The live v3 path keeps its state in the supervision directory, the one the local daemon serves.
-  if (cmd === "v3") {
+  // Top-level Align controls (and backwards-compatible `align v3 ...` alias) keep their state in the supervision
+  // directory, the one the local background service serves.
+  if (cmd === "v3" || TOP_LEVEL_V3_COMMANDS.has(cmd)) {
     const { supervisionEnv } = await import("./supervision/cli.ts");
     const { v3Command } = await import("./supervision/v3/cli.ts");
     // Requests between people use this Mac's sign-in to its Align server, which lives in the paired agent's own home.
     const { resolvePaths } = await import("./paths.ts");
-    const code = await v3Command(rest, supervisionEnv(process.env), {
+    const code = await v3Command(cmd === "v3" ? rest : [cmd, ...rest], supervisionEnv(process.env), {
       workspaceHome: resolvePaths(process.env).alignHome,
       personPresent: personPresent(),
     });

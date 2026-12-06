@@ -71,7 +71,7 @@ export function loadV3Config(env: NodeJS.ProcessEnv = process.env, now: () => nu
     provider: "openai", host: OPENAI_HOST, path: OPENAI_PATH,
     account: env.ALIGN_OPENAI_ACCOUNT_LABEL || saved.account || "dedicated Align key",
     model,
-    retention: env.ALIGN_OPENAI_RETENTION || saved.retention || "store=false; provider abuse-monitoring retention applies",
+    retention: env.ALIGN_OPENAI_RETENTION || saved.retention || "Not stored for training (provider abuse-monitoring retention applies)",
   });
   const usd = Number(env.ALIGN_OPENAI_MAX_USD_PER_DAY);
   const asked = Number.isFinite(usd) && usd > 0 ? Math.round(usd * 1_000_000)

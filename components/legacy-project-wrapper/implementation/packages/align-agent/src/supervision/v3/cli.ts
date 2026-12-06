@@ -28,32 +28,34 @@ import { limitScope, resumeScope, resumeStatement, standingLimitStatement, turnO
 import { V3Refusal } from "./types.ts";
 import type { HelperPort, RefusalCode, RepoRuleBinding, RuleRecord, SignedDecision, Transport, V3Config } from "./types.ts";
 
-export const V3_USAGE = `usage: align v3 <command>
+export const V3_USAGE = `usage: align <command>   (legacy alias: align v3 <command>)
 
   on [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]
-                     turn v3 on: approval key, provider key, model, container image,
+                     turn Align on: approval key, provider key, model, container image,
                      and requests between people when this Mac is signed in to Align.
                      Asks you once, in a window on this Mac
   off [--forget-keys]
-                     turn v3 off: end every rule and stop every container
-  status [--json]    model, limits, spending today, rules, keys, containers and the hook
+                     turn Align off: end every saved permission and stop every container
+  v3 status [--json] model, limits, spending today, saved permissions, keys, containers and the hook
   pause              stop new requests, running work and containers at once
   resume             allow new requests again. Asks you in a window on this Mac
-  receipt [--since <hours>h|<days>d] [--conversation <id>] [--json]
-                     what was sent off this machine
-  receipt --show <sha256>
+  sent [--since <hours>h|<days>d] [--conversation <id>] [--json]
+                     what was sent off this machine (alias: receipt)
+  sent --show <sha256>
                      print the exact bytes of one transfer
   undo [--cwd <dir>] reverse the most recent change Align applied in a repository
-  revoke <repository folder> | --person <name or email> | --all
-                     end the rule for one repository or one person, or every rule
-  requests [--json]  requests people sent you, the ones you sent, and who you said yes to
+  permissions [--json]
+                     list saved permissions for repositories and people
+  permissions remove <repository folder|name or email> | --person <name or email> | --all
+                     end a saved permission for one repository or person, or all of them (alias: revoke)
+  inbox [--json]     requests people sent you, the ones you sent, and who you said yes to
   approve <request id>
                      open the approval window for one request that is waiting for you
   decline <request id> | withdraw <request id>
                      say no to a request you received, or take back one you sent
   drafts <name or email> on|off
-                     let change requests from one person be drafted as a branch,
-                     in a repository in a folder shared with their workspace
+                     let change requests from one person be drafted on a new branch without
+                     touching your working files, in a folder shared with their workspace
   limit <dollars>    set the daily spending limit
 `;
 
@@ -93,7 +95,7 @@ function flagValue(args: string[], name: string): string | undefined {
   const at = args.indexOf(name);
   if (at < 0) return undefined;
   const value = args[at + 1];
-  if (value === undefined || value.startsWith("--")) throw new Stop(`${name} needs a value.`, "Run `align v3 help`.", 2);
+  if (value === undefined || value.startsWith("--")) throw new Stop(`${name} needs a value.`, "Run `align help`.", 2);
   args.splice(at, 2);
   return value;
 }
@@ -104,7 +106,7 @@ function flag(args: string[], name: string): boolean {
   return true;
 }
 function noMore(args: string[]): void {
-  if (args.length) throw new Stop(`Unexpected argument: ${args[0]}`, "Run `align v3 help`.", 2);
+  if (args.length) throw new Stop(`Unexpected argument: ${args[0]}`, "Run `align help`.", 2);
 }
 
 function isPersonPresent(env: NodeJS.ProcessEnv, deps: V3CliDeps): boolean {
@@ -185,7 +187,7 @@ function openRuntime(env: NodeJS.ProcessEnv, deps: V3CliDeps): V3Runtime {
   return createRuntime({ env, now: deps.now, helper: deps.helper, transport: deps.transport, notify: () => {} });
 }
 function existing(env: NodeJS.ProcessEnv, deps: V3CliDeps): V3Runtime {
-  if (!fs.existsSync(path.join(v3Home(env), "state.db"))) throw new Stop("v3 has not been turned on here.", "Run `align v3 on`.");
+  if (!fs.existsSync(path.join(v3Home(env), "state.db"))) throw new Stop("Align has not been turned on here.", "Run `align on`.");
   return openRuntime(env, deps);
 }
 
@@ -207,7 +209,7 @@ function relayOf(rt: V3Runtime, deps: V3CliDeps): Relay | null {
 }
 function needRelay(rt: V3Runtime, deps: V3CliDeps): Relay {
   const relay = relayOf(rt, deps);
-  if (!relay) throw new Stop("Requests between people are not set up on this Mac.", "Sign in with `align login`, then run `align v3 on`.");
+  if (!relay) throw new Stop("Requests between people are not set up on this Mac.", "Sign in with `align login`, then run `align on`.");
   return relay;
 }
 
@@ -228,10 +230,15 @@ function installHelper(cfg: V3Config, io: Io): void {
   if (!source && fs.existsSync(path.join(HELPER_PACKAGE, "Package.swift"))) {
     io.err("Building the approval window. This takes about a minute, once.");
     const made = spawnSync("swift", ["build", "-c", "release", "--package-path", HELPER_PACKAGE], { stdio: ["ignore", "ignore", "inherit"], timeout: 15 * 60_000 });
-    if (made.status === 0 && fs.existsSync(built)) source = built;
+    if (made.status === 0 && fs.existsSync(built)) {
+      if (process.platform === "darwin") {
+        spawnSync("codesign", ["--force", "--sign", "-", built], { stdio: "ignore", timeout: 30_000 });
+      }
+      source = built;
+    }
   }
   if (!source) {
-    throw new Stop("The approval window program is not built.", "Install the Xcode command line tools, run `npm run build:confirm-helper` in the align-agent package, then run `align v3 on` again.");
+    throw new Stop("The approval window program is not built.", "Install the Xcode command line tools, run `npm run build:confirm-helper` in the align-agent package, then run `align on` again.");
   }
   const bytes = fs.readFileSync(source);
   const same = fs.existsSync(target) && createHash("sha256").update(fs.readFileSync(target)).digest("hex") === createHash("sha256").update(bytes).digest("hex");
@@ -323,7 +330,7 @@ function notApproved(code: RefusalCode, again: string): Stop {
   if (code === "decision_cancelled") return new Stop("You closed the window, so nothing was changed.", `Run \`${again}\` again when you want it.`);
   if (code === "decision_expired") return new Stop("The window was not answered in time, so nothing was changed.", `Run \`${again}\` again and answer within two minutes.`);
   return new Stop("The approval window could not be shown, or its answer could not be checked. Nothing was changed.",
-    `Check that you are logged in at this Mac's screen, then run \`${again}\` again. If it keeps failing, \`align v3 off --forget-keys\` followed by \`align v3 on\` creates a new approval key.`);
+    `Check that you are logged in at this Mac's screen, then run \`${again}\` again. If it keeps failing, \`align off --forget-keys\` followed by \`align on\` creates a new approval key.`);
 }
 
 async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): Promise<number> {
@@ -332,8 +339,8 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
   const skipImage = flag(args, "--skip-image");
   const noRequests = flag(args, "--no-requests");
   noMore(args);
-  requirePerson("align v3 on", env, deps);
-  if (!deps.helper && process.platform !== "darwin") throw new Stop("v3 needs macOS, because approvals are made in a native window.", "Run this on a Mac.");
+  requirePerson("align on", env, deps);
+  if (!deps.helper && process.platform !== "darwin") throw new Stop("Align approvals need macOS, because approvals are made in a native window.", "Run this on a Mac.");
 
   const home = v3Home(env);
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -349,12 +356,12 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
   } else if (env.ALIGN_OPENAI_API_KEY?.trim()) key = env.ALIGN_OPENAI_API_KEY.trim();
   else if (readOpenAIKey(home, { ...env, ALIGN_OPENAI_API_KEY: "" }) === null && !deps.transport) {
     key = await (deps.readSecret ?? promptSecret)("OpenAI API key for Align (it is stored for Align only and is not shown): ");
-    if (!key) throw new Stop("No OpenAI API key was given.", "Set ALIGN_OPENAI_API_KEY, or pass --key-file <path>, then run `align v3 on` again.");
+    if (!key) throw new Stop("No OpenAI API key was given.", "Set ALIGN_OPENAI_API_KEY, or pass --key-file <path>, then run `align on` again.");
   }
-  if (key && (/\s/.test(key) || key.length < 20)) throw new Stop("That does not look like an API key.", "Check the key and run `align v3 on` again.");
+  if (key && (/\s/.test(key) || key.length < 20)) throw new Stop("That does not look like an API key.", "Check the key and run `align on` again.");
 
   // 2. The one check that a person is at this Mac. With no approval key yet, it is the window that creates the key.
-  // With a key, turning v3 on from off takes one window signed by that key. An existing key is kept, because
+  // With a key, turning Align on from off takes one window signed by that key. An existing key is kept, because
   // replacing it ends every rule. Until the person approves, nothing here is stored and nothing is switched.
   if (!deps.helper) installHelper(loadV3Config(env), io);
   const rt = openRuntime(env, deps);
@@ -363,14 +370,14 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
   let enrolled = currentEnrollment(db);
   if (!enrolled) {
     const made = await enroll(db, cfg, rt.helper);
-    if (made === "decision_cancelled" || made === "decision_expired") throw notApproved(made, "align v3 on");
+    if (made === "decision_cancelled" || made === "decision_expired") throw notApproved(made, "align on");
     if (typeof made === "string") {
-      throw new Stop("The approval key could not be created on this Mac.", "Check that this Mac has a Secure Enclave and that you are logged in at its screen, then run `align v3 on` again.");
+      throw new Stop("The approval key could not be created on this Mac.", "Check that this Mac has a Secure Enclave and that you are logged in at its screen, then run `align on` again.");
     }
     enrolled = made;
   } else if (!fs.existsSync(marker)) {
     const decided = await requestDecision(db, cfg, rt.helper, { kind: "resume", statement: turnOnStatement(), scope: { what: turnOnScope(), item: null } });
-    if (typeof decided === "string") throw notApproved(decided, "align v3 on");
+    if (typeof decided === "string") throw notApproved(decided, "align on");
   }
   if (key) writeSecret(stored, key);
 
@@ -381,14 +388,14 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
   for (const [step, candidate] of candidates.entries()) {
     const probe = await probeModel(rt, candidate, { id: check, step });
     if (probe === "ok") { model = candidate; break; }
-    if (probe === "unrecorded") throw new Stop("Align could not write its record of what is sent, so nothing was sent.", "Check that the disk is not full, then run `align v3 on` again.");
-    if (probe === "key_refused") throw new Stop("OpenAI refused the key.", "Check the key, then run `align v3 on --key-file <path>`.");
-    if (probe === "limited") throw new Stop("OpenAI answered that this key is over its rate limit or has no credit.", "Check the account's billing, then run `align v3 on` again.");
-    if (probe === "unreachable") throw new Stop("Align could not get an answer from api.openai.com.", "Check the network connection, then run `align v3 on` again.");
+    if (probe === "unrecorded") throw new Stop("Align could not write its record of what is sent, so nothing was sent.", "Check that the disk is not full, then run `align on` again.");
+    if (probe === "key_refused") throw new Stop("OpenAI refused the key.", "Check the key, then run `align on --key-file <path>`.");
+    if (probe === "limited") throw new Stop("OpenAI answered that this key is over its rate limit or has no credit.", "Check the account's billing, then run `align on` again.");
+    if (probe === "unreachable") throw new Stop("Align could not get an answer from api.openai.com.", "Check the network connection, then run `align on` again.");
   }
   if (!model) {
     throw new Stop(`This key cannot use ${candidates.length === 1 ? `the model ${candidates[0]}` : "any of the models Align knows"}.`,
-      "Run `align v3 on --model <id>` with a model this key can use.");
+      "Run `align on --model <id>` with a model this key can use.");
   }
   saveConfig(home, { model });
 
@@ -397,17 +404,18 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
   const runnerConfig = loadRunnerConfig(home, env);
   if (runnerConfig) {
     const runner = new Runner(runnerConfig);
+    if (runner.blocked()) runner.stopAll();
     if (runner.imagePresent()) container = "The container image is ready.";
     else if (skipImage) container = "The container image is not downloaded yet. The first change will refuse and say so.";
     else {
       io.err("Downloading the container image for changes. This happens once.");
-      container = runner.pullImage() ? "The container image is ready." : "The container image could not be downloaded. Reviews work now. Run `align v3 on` again for changes.";
+      container = runner.pullImage() ? "The container image is ready." : "The container image could not be downloaded. Reviews work now. Run `align on` again for changes.";
     }
   }
 
   // 5. Requests between people, when this Mac is signed in to an Align server. Only the public half of the approval
   // key and this person's choice to take requests go to that server. A failure here never stops the rest.
-  let requests = "Requests between people: off. `align v3 on` turns them on once this Mac is signed in with `align login`.";
+  let requests = "Requests between people: off. `align on` turns them on once this Mac is signed in with `align login`.";
   const paired = deps.workspaceHome ? pairing(deps.workspaceHome) : null;
   if (noRequests) {
     removeRelayLink(home);
@@ -423,17 +431,17 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
     } catch (err) {
       // Nothing is left behind that would make the daemon keep asking a server that does not offer this.
       removeRelayLink(home);
-      requests = `Requests between people: not on yet. ${err instanceof V3Refusal ? `${err.message} ${err.next}` : "The Align server could not be reached. Run `align v3 on` again later."}`;
+      requests = `Requests between people: not on yet. ${err instanceof V3Refusal ? `${err.message} ${err.next}` : "The Align server could not be reached. Run `align on` again later."}`;
     }
   }
 
-  // 6. The switch itself, last, so a failed setup never leaves v3 half on.
+  // 6. The switch itself, last, so a failed setup never leaves Align half on.
   fs.writeFileSync(marker, `${when(cfg.now())}\n`, { mode: 0o600 });
 
   const config = loadV3Config(env, deps.now ?? Date.now);
   const health = await (deps.health ?? (() => daemonHealth(path.dirname(home))))();
   io.out([
-    "v3 is on.",
+    "Align is on.",
     `  Model: ${model}${config.prices.assumed ? " (no price is known for it, so it is costed at the highest rate)" : ""}`,
     `  Sent with: ${config.destination.account}. Retention: ${config.destination.retention}.`,
     `  Daily limit: ${dollars(dailyLimitMicros(db, config, dayKey(cfg.now())))}`,
@@ -441,14 +449,14 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
     `  ${container}`,
     `  ${requests}`,
     `  ${hookLine(health)}`,
-    "One small fixed request with no code in it was sent to api.openai.com to check the key. It is in `align v3 receipt`.",
+    "One small fixed request with no code in it was sent to api.openai.com to check the key. It is in `align sent`.",
     "Start a new session in your coding app. Then ask it to have Codex review or change something.",
   ].join("\n"));
   return 0;
 }
 
 function hookLine(health: { readonly guardrails?: boolean } | null): string {
-  if (!health) return "Align is not running. Start it with `align supervise up`, and the tools appear in your coding apps.";
+  if (!health) return "Align is not running. Start it with `align supervise up`, and the tools appear in your coding app.";
   return health.guardrails
     ? "The hook is enforcing: starting codex, claude, opencode or gemini in a shell is redirected to the Align tools."
     : "The hook is observing only: your coding app is told to use the Align tools, and nothing is blocked.";
@@ -459,12 +467,12 @@ function hookLine(health: { readonly guardrails?: boolean } | null): string {
 async function off(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): Promise<number> {
   const forget = flag(args, "--forget-keys");
   noMore(args);
-  if (forget) requirePerson("align v3 off --forget-keys", env, deps);
+  if (forget) requirePerson("align off --forget-keys", env, deps);
   const home = v3Home(env);
   const marker = enabledMarker(path.dirname(home));
   if (!fs.existsSync(path.join(home, "state.db"))) {
     fs.rmSync(marker, { force: true });
-    io.out("v3 is off.");
+    io.out("Align is off.");
     return 0;
   }
   const rt = openRuntime(env, deps);
@@ -503,15 +511,15 @@ async function off(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: 
         await revokePerson(relay, { workspace, person });
       }
       await turnOff(relay);
-      people = "  Requests between people are off, and each person's rule was ended on the Align server too.";
+      people = "  Requests between people are off, and each person's saved permission was ended on the Align server too.";
     } catch { people = "  Requests between people are off here. The Align server could not be told, so check the Requests page in your browser."; }
   }
-  const lines = ["v3 is off.", `  Rules ended: ${ended}`, ...(people ? [people] : [])];
-  lines.push(stopped.confirmed ? "  No container is running." : `  A container stop could not be confirmed${stopped.remaining.length ? ` (${stopped.remaining.join(", ")})` : ""}. Run \`align v3 status\`.`);
+  const lines = ["Align is off.", `  Saved permissions ended: ${ended}`, ...(people ? [people] : [])];
+  lines.push(stopped.confirmed ? "  No container is running." : `  A container stop could not be confirmed${stopped.remaining.length ? ` (${stopped.remaining.join(", ")})` : ""}. Run \`align pause\` once your container runtime is running.`);
   if (forget) {
     lines.push("  The stored OpenAI key and the approval key were deleted.");
-  } else lines.push("  The stored OpenAI key and the approval key are kept for next time. `align v3 off --forget-keys` deletes them.");
-  lines.push("  The record of what was sent is kept. `align v3 receipt` shows it.");
+  } else lines.push("  The stored OpenAI key and the approval key are kept for next time. `align off --forget-keys` deletes them.");
+  lines.push("  The record of what was sent is kept. `align sent` shows it.");
   io.out(lines.join("\n"));
   return stopped.confirmed ? 0 : 1;
 }
@@ -529,14 +537,14 @@ async function pauseCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3CliD
   const rt = existing(env, deps);
   const stopped = pause(rt.cfg, env);
   await tellServerAboutPause(rt, deps);
-  io.out(stopped.confirmed ? "Paused. Nothing new is sent, running work is discarded and no container is running. `align v3 resume` allows requests again."
-    : `Paused, but a container stop could not be confirmed${stopped.remaining.length ? ` (${stopped.remaining.join(", ")})` : ""}. Run \`align v3 status\`.`);
+  io.out(stopped.confirmed ? "Paused. Nothing new is sent, running work is discarded and no container is running. `align resume` allows requests again."
+    : `Paused, but a container stop could not be confirmed${stopped.remaining.length ? ` (${stopped.remaining.join(", ")})` : ""}. Run \`align pause\` again once your container runtime is running.`);
   return stopped.confirmed ? 0 : 1;
 }
 
 async function resumeCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): Promise<number> {
   noMore(args);
-  requirePerson("align v3 resume", env, deps);
+  requirePerson("align resume", env, deps);
   const rt = existing(env, deps);
   const since = pausedSince(rt.cfg);
   if (since === null) {
@@ -544,14 +552,14 @@ async function resumeCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3Cli
     io.out("Align is not paused. New requests are allowed.");
     return 0;
   }
-  // A pause is the person's stop, and standing rules come back into force when it ends. So ending it takes the person
+  // A pause is the person's stop, and saved permissions come back into force when it ends. So ending it takes the person
   // at the Mac, and the approval is signed for this pause only.
   const decided = await requestDecision(rt.db, rt.cfg, rt.helper, { kind: "resume", statement: resumeStatement(), scope: { what: resumeScope({ since }), item: null } });
   if (typeof decided === "string") {
-    if (decided === "not_enrolled") throw new Stop("This Mac has no approval key, so the pause cannot be ended here.", "Run `align v3 on` once, then `align v3 resume`.");
-    throw notApproved(decided, "align v3 resume");
+    if (decided === "not_enrolled") throw new Stop("Touch ID approval is not set up on this Mac yet.", "Run `align on`, then `align resume`.");
+    throw notApproved(decided, "align resume");
   }
-  if (!resume(rt.cfg, since)) throw new Stop("Align was paused again while the window was open, so it stays paused.", "Run `align v3 resume` again.");
+  if (!resume(rt.cfg, since)) throw new Stop("Align was paused again while the window was open, so it stays paused.", "Run `align resume` again.");
   await tellServerAboutPause(rt, deps);
   io.out("Resumed. New requests are allowed. Work that was stopped by the pause is not restarted.");
   return 0;
@@ -586,7 +594,7 @@ async function status(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, i
   const alignHomeDir = path.dirname(home);
   const enabled = v3EnabledAt(alignHomeDir, env);
   if (!fs.existsSync(path.join(home, "state.db"))) {
-    io.out(json ? JSON.stringify({ on: enabled, set_up: false }) : `v3 is ${enabled ? "on, but not set up" : "off"}. Run \`align v3 on\`.`);
+    io.out(json ? JSON.stringify({ on: enabled, set_up: false }) : `Align is ${enabled ? "on, but not set up" : "off"}. Run \`align on\`.`);
     return 0;
   }
   const rt = openRuntime(env, deps);
@@ -618,22 +626,22 @@ async function status(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, i
   };
   if (json) { io.out(JSON.stringify(report)); return 0; }
   const lines = [
-    `v3 is ${report.on ? "on" : "off"}${report.paused ? ", and paused" : ""}.`,
+    `Align is ${report.on ? "on" : "off"}${report.paused ? ", and paused" : ""}.`,
     `  Model: ${report.model}${report.price_known ? "" : " (no price is known for it, so it is costed at the highest rate)"}`,
     `  Sent with: ${report.account}. Retention: ${report.retention}.`,
     `  Today: ${dollars(spentMicros(db, day))} of ${dollars(dailyLimitMicros(db, cfg, day))} spent.`,
     `  Limits: ${report.limits.input_kb_per_request} KB per request, ${report.limits.steps_per_change} steps and ${report.limits.minutes_per_change} minutes per change.`,
-    `  OpenAI key: ${report.provider_key ? "stored" : "missing. Run `align v3 on`."}`,
-    `  Approval key: ${report.approval_key ?? "missing. Run `align v3 on`."}`,
+    `  OpenAI key: ${report.provider_key ? "stored" : "missing. Run `align on`."}`,
+    `  Approval key: ${report.approval_key ?? "missing. Run `align on`."}`,
     container.runtime
-      ? `  Containers: ${container.stop_unconfirmed ? `a stop could not be confirmed (${container.stop_unconfirmed}). Start the container runtime and run this again.` : container.image ? "ready." : "the image is not downloaded. Run `align v3 on`."}`
+      ? `  Containers: ${container.stop_unconfirmed ? `a stop could not be confirmed (${container.stop_unconfirmed}). Start the container runtime and run this again.` : container.image ? "ready." : "the image is not downloaded. Run `align on`."}`
       : "  Containers: no container runtime found. Reviews work. Changes need Docker, Colima or OrbStack running.",
     `  ${hookLine(health)}`,
     report.requests
-      ? `  Requests between people: ${report.requests.unread} unread, ${report.requests.waiting_for_you} waiting for you, ${report.requests.in_flight} on their way, ${report.requests.held} held. \`align v3 requests\` lists them.`
+      ? `  Requests between people: ${report.requests.unread} unread, ${report.requests.waiting_for_you} waiting for you, ${report.requests.in_flight} on their way, ${report.requests.held} held. \`align inbox\` lists them.`
       : "  Requests between people: not set up on this Mac.",
     ...(report.last_window ? [`  ${windowLine(report.last_window)}`] : []),
-    rules.length ? "  Rules:" : "  Rules: none. The first request in a repository shows the approval window.",
+    rules.length ? "  Saved permissions:" : "  Saved permissions: none. The first request in a repository shows the approval window.",
     ...rules.map(rule => rule.kind === "repository"
       ? `    ${String(rule.folder ?? "a repository whose folder is not known")}: ${rule.scope === "always" ? "always" : "one request"}, results return to ${(rule.returns_to as string[]).join(", ") || "nobody"}, since ${String(rule.since)}`
       : `    ${String(rule.person)} in ${String(rule.workspace)} (${String(rule.direction)}): ${rule.scope === "always" ? "always" : "one request"}, since ${String(rule.since)}`),
@@ -642,7 +650,7 @@ async function status(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, i
   return 0;
 }
 
-// ---- receipt, undo, revoke, limit ----------------------------------------------------------------------------------
+// ---- sent (receipt), undo, permissions (revoke), limit -------------------------------------------------------------
 
 function receipt(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): number {
   const show = flagValue(args, "--show");
@@ -652,16 +660,16 @@ function receipt(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io
   noMore(args);
   const rt = existing(env, deps);
   if (show !== undefined) {
-    if (!/^[a-f0-9]{64}$/.test(show)) throw new Stop("--show takes the 64-character sha256 of one transfer.", "Copy it from `align v3 receipt`.", 2);
+    if (!/^[a-f0-9]{64}$/.test(show)) throw new Stop("--show takes the 64-character sha256 of one transfer.", "Copy it from `align sent`.", 2);
     const bytes = transferBytes(rt.cfg.home, show);
-    if (!bytes) throw new Stop("Those bytes are not stored. They are kept for 30 days.", "Run `align v3 receipt` to list what is stored.");
+    if (!bytes) throw new Stop("Those bytes are not stored. They are kept for 30 days.", "Run `align sent` to list what is stored.");
     io.out(bytes.toString("utf8"));
     return 0;
   }
   let sinceTs = rt.cfg.now() - 24 * 60 * 60_000;
   if (since !== undefined) {
     const match = /^(\d{1,4})([hd])$/.exec(since);
-    if (!match) throw new Stop("--since takes hours or days, for example 12h or 7d.", "Run `align v3 help`.", 2);
+    if (!match) throw new Stop("--since takes hours or days, for example 12h or 7d.", "Run `align help`.", 2);
     sinceTs = rt.cfg.now() - Number(match[1]) * (match[2] === "h" ? 60 : 24 * 60) * 60_000;
   }
   const filter = conversation ? { conversationId: conversation } : { sinceTs };
@@ -676,7 +684,7 @@ function receipt(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io
     lines.push(`  ${when(row.ts)}  ${row.direction === "to_provider" ? "sent to" : row.direction === "to_harness" ? "returned to" : row.direction === "to_relay" ? "relayed to" : "received from"} ${row.destination}` +
       `${row.model ? ` (${row.model})` : ""}  ${row.bytes} bytes  ${row.redactions} removed  ${row.outcome}${row.costMicros ? `  ${dollars(row.costMicros)}` : ""}  ${row.sha256}`);
   }
-  if (rows.length) lines.push("`align v3 receipt --show <sha256>` prints the exact bytes of one transfer.");
+  if (rows.length) lines.push("`align sent --show <sha256>` prints the exact bytes of one transfer.");
   io.out(lines.join("\n"));
   return 0;
 }
@@ -694,7 +702,7 @@ function undoCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io
   return 0;
 }
 
-/** The one person a name, email address or id points to among the people this Mac has a rule for. */
+/** The one person a name, email address or id points to among the people this Mac has a saved permission for. */
 function personNamed(relay: Relay, wanted: string): { workspace: string; person: string; label: string } {
   const key = wanted.trim().toLowerCase();
   const found = new Map<string, { workspace: string; person: string; label: string }>();
@@ -705,8 +713,8 @@ function personNamed(relay: Relay, wanted: string): { workspace: string; person:
     }
   }
   if (found.size === 1) return [...found.values()][0];
-  throw new Stop(found.size === 0 ? "You have no rule for a person with that name or address." : "More than one person matches that name.",
-    "Run `align v3 requests` to see who you said yes to.");
+  throw new Stop(found.size === 0 ? "You have no saved permission for a person with that name or address." : "More than one person matches that name.",
+    "Run `align permissions` to see who you said yes to.");
 }
 
 async function revoke(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): Promise<number> {
@@ -715,14 +723,14 @@ async function revoke(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, i
   const target = args.shift();
   noMore(args);
   if (Number(all) + Number(person !== undefined) + Number(target !== undefined) !== 1) {
-    throw new Stop("Name one repository folder, or pass --person <name or email>, or pass --all.", "Run `align v3 help`.", 2);
+    throw new Stop("Name one repository folder, or pass --person <name or email>, or pass --all.", "Run `align permissions` to see your saved permissions.", 2);
   }
   const rt = existing(env, deps);
   if (person !== undefined) {
     const relay = needRelay(rt, deps);
     const who = personNamed(relay, person);
     const count = await revokePerson(relay, { workspace: who.workspace, person: who.person });
-    io.out(`Ended ${count} ${count === 1 ? "rule" : "rules"} for ${who.label}. The next request to or from them shows the approval window.`);
+    io.out(`Ended ${count} saved ${count === 1 ? "permission" : "permissions"} for ${who.label}. The next request to or from them shows the approval window.`);
     return 0;
   }
   let people = 0;
@@ -735,7 +743,50 @@ async function revoke(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, i
   }
   const ended = people + (all ? revokeRules(rt.db, {}, "revoked_by_person", rt.cfg.now())
     : revokeRules(rt.db, { kind: "repo", subject: repoIdentity(target!).repoId }, "revoked_by_person", rt.cfg.now()));
-  io.out(ended === 0 ? "There was no rule to end." : `Ended ${ended} ${ended === 1 ? "rule" : "rules"}. Work in progress under ${ended === 1 ? "it" : "them"} is discarded, and the next request shows the approval window.`);
+  io.out(ended === 0 ? "There was no saved permission to end." : `Ended ${ended} saved ${ended === 1 ? "permission" : "permissions"}. Work in progress under ${ended === 1 ? "it" : "them"} is discarded, and the next request shows the approval window.`);
+  return 0;
+}
+
+async function permissionsCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): Promise<number> {
+  if (args[0] === "remove") {
+    const rest = args.slice(1);
+    if (rest.length === 1 && !rest[0].startsWith("--") && !fs.existsSync(rest[0])) {
+      const rt = existing(env, deps);
+      const relay = relayOf(rt, deps);
+      if (relay) return await revoke(["--person", rest[0]], env, deps, io);
+    }
+    return await revoke(rest, env, deps, io);
+  }
+  const json = flag(args, "--json");
+  noMore(args);
+  const rt = existing(env, deps);
+  const repoPermissions = listRules(rt.db).filter(r => r.kind === "repo").map(rule => describeRule(rt, rule));
+  const relay = (() => { try { return relayOf(rt, deps); } catch { return null; } })();
+  const people = relay ? personRules(relay) : [];
+  if (json) {
+    io.out(JSON.stringify({ repositories: repoPermissions, people }));
+    return 0;
+  }
+  if (!repoPermissions.length && !people.length) {
+    io.out("No saved permissions yet. The first request in a repository or with a person shows the approval window.");
+    return 0;
+  }
+  const lines: string[] = [];
+  if (repoPermissions.length) {
+    lines.push("Repositories:");
+    for (const rule of repoPermissions) {
+      lines.push(`  ${String(rule.folder ?? "a repository whose folder is not known")}: ${rule.scope === "always" ? "always" : "one request"}, results return to ${(rule.returns_to as string[]).join(", ") || "nobody"}, since ${String(rule.since)}`);
+    }
+  }
+  if (people.length) {
+    lines.push("People:");
+    for (const p of people) {
+      lines.push(`  ${p.person} in ${p.workspace}: ${p.direction === "send" ? "you may send to them" : "they may send to you"} (${p.actions.join(", ")})` +
+        `${p.draft_branch ? ", and their change requests are drafted on a new branch without touching your working files" : ""}${p.registered ? "" : ", not yet registered with the server"}`);
+    }
+  }
+  lines.push("Run `align permissions remove <folder|person>` or `align permissions remove --all` to end a saved permission.");
+  io.out(lines.join("\n"));
   return 0;
 }
 
@@ -751,10 +802,10 @@ function requestsCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps
   for (const r of received) lines.push(`  ${r.request_id}  ${when(r.received_at)}  ${r.action} from ${r.from} in ${r.workspace}  ${r.bytes} bytes  ${r.note}`);
   lines.push(sent.length ? "Sent by you:" : "You have not sent a request.");
   for (const r of sent) lines.push(`  ${r.request_id}  ${when(r.created_at)}  ${r.action} to ${r.to} in ${r.workspace}  ${r.bytes} bytes  ${r.note}`);
-  lines.push(people.length ? "People you said yes to:" : "You have no standing rule for a person yet. The first request to or from someone shows the approval window.");
+  lines.push(people.length ? "People you said yes to:" : "You have no saved permission for a person yet. The first request to or from someone shows the approval window.");
   for (const p of people) {
     lines.push(`  ${p.person} in ${p.workspace}: ${p.direction === "send" ? "you may send to them" : "they may send to you"} (${p.actions.join(", ")})` +
-      `${p.draft_branch ? ", and their change requests are drafted as a branch" : ""}${p.registered ? "" : ", not yet registered with the server"}`);
+      `${p.draft_branch ? ", and their change requests are drafted on a new branch without touching your working files" : ""}${p.registered ? "" : ", not yet registered with the server"}`);
   }
   io.out(lines.join("\n"));
   return 0;
@@ -763,8 +814,8 @@ function requestsCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps
 async function decideCommand(command: string, args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): Promise<number> {
   const id = args.shift();
   noMore(args);
-  if (!id) throw new Stop("Give the request id.", "Run `align v3 requests` to list them.", 2);
-  if (command === "approve") requirePerson("align v3 approve", env, deps);
+  if (!id) throw new Stop("Give the request id.", "Run `align inbox` to list them.", 2);
+  if (command === "approve") requirePerson("align approve", env, deps);
   const relay = needRelay(existing(env, deps), deps);
   const entry = command === "approve" ? await approve(relay, id) : command === "decline" ? await decline(relay, id) : await withdraw(relay, id);
   io.out(`${entry.request_id}: ${entry.note}`);
@@ -775,13 +826,13 @@ async function draftsCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3Cli
   const person = args.shift();
   const state = args.shift();
   noMore(args);
-  if (!person || (state !== "on" && state !== "off")) throw new Stop("Name a person, then on or off.", "For example `align v3 drafts ann@example.com on`.", 2);
-  if (state === "on") requirePerson("align v3 drafts ... on", env, deps);
+  if (!person || (state !== "on" && state !== "off")) throw new Stop("Name a person, then on or off.", "For example `align drafts ann@example.com on`.", 2);
+  if (state === "on") requirePerson("align drafts ... on", env, deps);
   const relay = needRelay(existing(env, deps), deps);
   const who = personNamed(relay, person);
   await setDraftBranch(relay, { workspace: who.workspace, person: who.person, on: state === "on" });
   io.out(state === "on"
-    ? `A change request from ${who.label} is now drafted as a branch, in the repository you last worked in among those in a folder shared with their workspace. It never touches your working tree.`
+    ? `A change request from ${who.label} is now drafted on a new branch without touching your working files, in the repository you last worked in among those in a folder shared with their workspace.`
     : `Change requests from ${who.label} are no longer drafted.`);
   return 0;
 }
@@ -791,9 +842,9 @@ async function limit(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io
   noMore(args);
   const amount = Number(given?.replace(/^\$/, ""));
   if (given === undefined || !Number.isFinite(amount) || amount <= 0 || amount > 10_000) {
-    throw new Stop("Give the daily limit in dollars, for example `align v3 limit 10`.", "Run `align v3 help`.", 2);
+    throw new Stop("Give the daily limit in dollars, for example `align limit 10`.", "Run `align help`.", 2);
   }
-  requirePerson("align v3 limit", env, deps);
+  requirePerson("align limit", env, deps);
   const rt = existing(env, deps);
   const { cfg, db } = rt;
   const next = Math.round(amount * 1_000_000);
@@ -818,7 +869,7 @@ async function limit(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io
 
 // ---- Entry ---------------------------------------------------------------------------------------------------------
 
-/** Run one `align v3` command. `env` carries the Align home. Returns the process exit code. */
+/** Run one top-level Align control command (or legacy `align v3` command). `env` carries the Align home. Returns the process exit code. */
 export async function v3Command(argv: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps = {}): Promise<number> {
   const io: Io = {
     out: deps.out ?? (text => { process.stdout.write(`${text}\n`); }),
@@ -833,14 +884,15 @@ export async function v3Command(argv: string[], env: NodeJS.ProcessEnv, deps: V3
       case "status": return await status(args, env, deps, io);
       case "pause": return await pauseCommand(args, env, deps, io);
       case "resume": return await resumeCommand(args, env, deps, io);
-      case "requests": return requestsCommand(args, env, deps, io);
+      case "inbox": case "requests": return requestsCommand(args, env, deps, io);
       case "approve": case "decline": case "withdraw": return await decideCommand(command, args, env, deps, io);
       case "drafts": return await draftsCommand(args, env, deps, io);
-      case "receipt": return receipt(args, env, deps, io);
+      case "sent": case "receipt": return receipt(args, env, deps, io);
       case "undo": return undoCommand(args, env, deps, io);
+      case "permissions": return await permissionsCommand(args, env, deps, io);
       case "revoke": return await revoke(args, env, deps, io);
       case "limit": return await limit(args, env, deps, io);
-      default: throw new Stop(`There is no v3 command named ${command}.`, "Run `align v3 help`.", 2);
+      default: throw new Stop(`There is no command named ${command}.`, "Run `align help`.", 2);
     }
   } catch (err) {
     if (err instanceof Stop) { io.err(`align: ${err.message} ${err.next}`); return err.exit; }

@@ -49,7 +49,7 @@ func alwaysButtonTitle(for kind: ApprovalKind) -> String {
     }
 }
 
-/// Completes the system sentence "align-confirm-helper is trying to ...". Names the action being confirmed.
+/// Completes the system sentence "Align is trying to ...". Names the action being confirmed.
 func approvalReason(kind: ApprovalKind, choice: ApprovalChoice) -> String {
     switch (kind, choice) {
     case (.repoRule, .always): return "approve Codex for this repository"

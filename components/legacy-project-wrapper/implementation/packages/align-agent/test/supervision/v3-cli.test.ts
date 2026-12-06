@@ -79,7 +79,8 @@ test("on a clean home, `align v3 on` and one request give a review with no other
   for (const body of s.transport.sent) assert.ok(body.byteLength < 400, "the check carries no code");
   assert.equal(s.helper.enrollments.length, 1, "turning v3 on for the first time shows one window: the one that creates the approval key");
   assert.equal(s.helper.calls.length, 0, "and no other window");
-  assert.match(s.out.join("\n"), new RegExp(`v3 is on\\.\\n  Model: ${MODEL_PREFERENCE[1].replace(".", "\\.")}`));
+  assert.match(s.out.join("\n"), new RegExp(`Align is on\\.\\n  Model: ${MODEL_PREFERENCE[1].replace(".", "\\.")}`));
+  assert.match(s.out.join("\n"), /Retention: Not stored for training \(provider abuse-monitoring retention applies\)\./);
   assert.match(s.out.join("\n"), /Daily limit: \$5\.00/);
   assert.ok(!s.printed().includes(SYNTHETIC_KEY), "the key is never printed");
 
@@ -147,7 +148,7 @@ test("`align v3 on` stores and switches nothing until a person approves in the w
   const sent = s.transport.sent.length;
   s.helper.script("cancel");
   assert.equal(await s.run("on", "--key-file", otherFile), 1);
-  assert.match(s.err.at(-1)!, /You closed the window, so nothing was changed\. Run `align v3 on` again when you want it\./);
+  assert.match(s.err.at(-1)!, /You closed the window, so nothing was changed\. Run `align on` again when you want it\./);
   assert.equal(v3EnabledAt(s.home, s.env), false);
   assert.equal(fs.readFileSync(keyFile(s), "utf8").trim(), SYNTHETIC_KEY);
   assert.equal(s.transport.sent.length, sent);
@@ -158,7 +159,7 @@ test("`align v3 on` stores and switches nothing until a person approves in the w
   s.helper.script("unavailable");
   assert.equal(await s.run("on"), 1);
   assert.match(s.err.at(-1)!, /The approval window could not be shown, or its answer could not be checked\. Nothing was changed\./);
-  assert.match(s.err.at(-1)!, /`align v3 off --forget-keys` followed by `align v3 on` creates a new approval key\./);
+  assert.match(s.err.at(-1)!, /`align off --forget-keys` followed by `align on` creates a new approval key\./);
   assert.equal(v3EnabledAt(s.home, s.env), false);
 
   // Approved: v3 is on, with the key that came with the command, and no new approval key was made.
@@ -224,11 +225,11 @@ test("`align v3 on` leaves v3 off when the key is refused, the provider is unrea
 test("status says what is in force and never shows a key; before setup it creates nothing", async () => {
   const s = setup({ ALIGN_OPENAI_API_KEY: SYNTHETIC_KEY });
   assert.equal(await s.run("status"), 0);
-  assert.match(s.out.at(-1)!, /^v3 is off\./);
+  assert.match(s.out.at(-1)!, /^Align is off\./);
   assert.deepEqual(fs.readdirSync(s.home), [], "asking for status creates no file");
-  for (const command of ["pause", "resume", "receipt", "revoke --all", "limit 3"]) {
+  for (const command of ["pause", "resume", "sent", "receipt", "permissions", "revoke --all", "limit 3"]) {
     assert.equal(await s.run(...command.split(" ")), 1, command);
-    assert.match(s.err.at(-1)!, /v3 has not been turned on here\. Run `align v3 on`\./);
+    assert.match(s.err.at(-1)!, /Align has not been turned on here\. Run `align on`\./);
   }
   assert.deepEqual(fs.readdirSync(s.home), []);
 
@@ -252,7 +253,7 @@ test("status says what is in force and never shows a key; before setup it create
   assert.equal(report.last_window, null, "no window reported when it was shown");
 
   assert.equal(await s.run("status"), 0);
-  assert.match(s.out.at(-1)!, new RegExp(`Rules:\\n    ${repo.root.replaceAll("/", "\\/")}: always, results return to claude-code`));
+  assert.match(s.out.at(-1)!, new RegExp(`Saved permissions:\\n    ${repo.root.replaceAll("/", "\\/")}: always, results return to claude-code`));
   assert.match(s.out.at(-1)!, /Align is not running\./);
   assert.ok(!s.out.at(-1)!.includes("Last approval window"));
   assert.ok(!s.printed().includes(SYNTHETIC_KEY));
@@ -333,7 +334,7 @@ test("pause stops requests at once and resume allows them again", async () => {
 
   // Resuming takes the person at the Mac: a window, signed for this pause. Closed or unanswered, Align stays paused.
   const windows = s.helper.calls.length;
-  for (const [answer, said] of [["cancel", /You closed the window, so nothing was changed\. Run `align v3 resume` again when you want it\./],
+  for (const [answer, said] of [["cancel", /You closed the window, so nothing was changed\. Run `align resume` again when you want it\./],
     ["timeout", /The window was not answered in time, so nothing was changed\./], ["unavailable", /The approval window could not be shown/]] as const) {
     s.helper.script(answer);
     assert.equal(await s.run("resume"), 1, answer);
@@ -353,7 +354,7 @@ test("pause stops requests at once and resume allows them again", async () => {
     return original(challenge);
   };
   assert.equal(await s.run("resume"), 1);
-  assert.match(s.err.at(-1)!, /Align was paused again while the window was open, so it stays paused\. Run `align v3 resume` again\./);
+  assert.match(s.err.at(-1)!, /Align was paused again while the window was open, so it stays paused\. Run `align resume` again\./);
   s.helper.decide = original;
   await assert.rejects(review(rt, ask), (err: unknown) => err instanceof V3Refusal && err.code === "paused");
 
@@ -408,7 +409,7 @@ test("revoke ends one repository's rule, and the next request shows the window a
   assert.equal(s.helper.calls.length, 2);
 
   assert.equal(await s.run("revoke", `${one.root}/src`), 0, "any folder of the repository names it");
-  assert.match(s.out.at(-1)!, /Ended 1 rule\./);
+  assert.match(s.out.at(-1)!, /Ended 1 saved permission\./);
   await review(rt, { harness: "antigravity", session: "s2", cwd: two.root, prompt: "Review." });
   assert.equal(s.helper.calls.length, 2, "the other repository's rule still stands");
   await review(rt, { harness: "antigravity", session: "s2", cwd: one.root, prompt: "Review." });
@@ -416,7 +417,7 @@ test("revoke ends one repository's rule, and the next request shows the window a
 
   assert.equal(await s.run("revoke", one.root), 0);
   assert.equal(await s.run("revoke", one.root), 0);
-  assert.match(s.out.at(-1)!, /There was no rule to end\./);
+  assert.match(s.out.at(-1)!, /There was no saved permission to end\./);
   assert.equal(await s.run("revoke"), 2);
   assert.equal(await s.run("revoke", scratch), 1, "a folder that is not a repository is refused with a reason");
 });
@@ -508,7 +509,7 @@ test("off ends every rule and the tools, keeps the record, and can forget the ke
 
   assert.equal(await s.run("off"), 0);
   assert.equal(v3EnabledAt(s.home, s.env), false);
-  assert.match(s.out.at(-1)!, /v3 is off\.\n  Rules ended: 1\n  No container is running\./);
+  assert.match(s.out.at(-1)!, /Align is off\.\n  Saved permissions ended: 1\n  No container is running\./);
   assert.equal(listRules(rt.db).length, 0);
   assert.equal(await s.run("receipt"), 0);
   assert.match(s.out.at(-1)!, /^3 transfers/, "the record of what was sent is kept");
@@ -534,7 +535,7 @@ test("off ends every rule and the tools, keeps the record, and can forget the ke
 test("help and mistakes", async () => {
   const s = setup();
   assert.equal(await s.run("help"), 0);
-  assert.match(s.out.at(-1)!, /^usage: align v3 <command>/);
+  assert.match(s.out.at(-1)!, /^usage: align <command>/);
   assert.equal(await s.run("launch"), 2);
   assert.equal(await s.run("status", "--loud"), 2);
   assert.equal(await s.run("on", "--model"), 2);
@@ -585,7 +586,9 @@ test("`align v3 on` sets up requests between people when this Mac is signed in, 
   assert.equal(await run("status"), 0);
   assert.match(s.out.at(-1)!, /Requests between people: 0 unread, 0 waiting for you, 0 on their way, 0 held\./);
   assert.equal(await run("requests"), 0);
-  assert.match(s.out.at(-1)!, /^Nobody has sent you a request\.\nYou have not sent a request\.\nYou have no standing rule for a person yet\./);
+  assert.match(s.out.at(-1)!, /^Nobody has sent you a request\.\nYou have not sent a request\.\nYou have no saved permission for a person yet\./);
+  assert.equal(await run("inbox"), 0);
+  assert.match(s.out.at(-1)!, /^Nobody has sent you a request\.\nYou have not sent a request\.\nYou have no saved permission for a person yet\./);
   assert.equal(await run("approve", "rq_missing"), 1);
   assert.equal(await run("drafts", "bo@example.invalid", "on"), 1, "there is no rule for that person yet");
   assert.equal(await run("revoke", "--person", "bo@example.invalid"), 1);
@@ -597,17 +600,17 @@ test("`align v3 on` sets up requests between people when this Mac is signed in, 
   assert.equal(server.accounts.get("ws_team|u_ann")!.held, false);
 
   assert.equal(await run("off"), 0);
-  assert.match(s.out.at(-1)!, /Requests between people are off, and each person's rule was ended on the Align server too\./);
+  assert.match(s.out.at(-1)!, /Requests between people are off, and each person's saved permission was ended on the Align server too\./);
   assert.equal(server.accounts.get("ws_team|u_ann")!.opted_in, false);
   assert.equal(readRelayLink(path.join(s.home, "v3")), null);
   assert.equal(await run("requests"), 1);
   assert.match(s.err.at(-1)!, /Requests between people are not set up on this Mac\./);
 });
 
-test("`align v3 on` without a sign-in, with --no-requests, or with a server that does not offer requests still turns v3 on", async () => {
+test("`align on` without a sign-in, with --no-requests, or with a server that does not offer requests still turns Align on", async () => {
   const plain = setup({ ALIGN_OPENAI_API_KEY: SYNTHETIC_KEY });
   assert.equal(await plain.run("on"), 0);
-  assert.match(plain.out.at(-1)!, /Requests between people: off\. `align v3 on` turns them on once this Mac is signed in with `align login`\./);
+  assert.match(plain.out.at(-1)!, /Requests between people: off\. `align on` turns them on once this Mac is signed in with `align login`\./);
   assert.equal(readRelayLink(path.join(plain.home, "v3")), null);
 
   const { server, workspaceHome } = signedIn();
@@ -622,7 +625,7 @@ test("`align v3 on` without a sign-in, with --no-requests, or with a server that
 
   server.on = false; // the server has requests switched off
   assert.equal(await run("on"), 0);
-  assert.match(s.out.at(-1)!, /v3 is on\./);
+  assert.match(s.out.at(-1)!, /Align is on\./);
   assert.match(s.out.at(-1)!, /Requests between people: not on yet\. /);
   assert.equal(v3EnabledAt(s.home, s.env), true);
   assert.equal(readRelayLink(path.join(s.home, "v3")), null, "the daemon is not left polling a server that does not offer requests");
@@ -725,4 +728,76 @@ test("readOpenAIKey refuses symlinks and group/world-readable key files", () => 
 
   fs.chmodSync(keyPath, 0o600);
   assert.equal(readOpenAIKey(v3, env), SYNTHETIC_KEY, "private regular openai.key is read");
+});
+
+test("`permissions`, `permissions remove`, and `sent` work as promoted verbs alongside legacy aliases", async () => {
+  const s = setup({ ALIGN_OPENAI_API_KEY: SYNTHETIC_KEY });
+  await s.run("on");
+  const rt = daemon(s);
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+
+  assert.equal(await s.run("permissions"), 0);
+  assert.match(s.out.at(-1)!, /^No saved permissions yet\./);
+
+  await review(rt, { harness: "antigravity", session: "s1", cwd: repo.root, prompt: "Review." });
+  assert.equal(await s.run("permissions"), 0);
+  assert.match(s.out.at(-1)!, new RegExp(`Repositories:\\n  ${repo.root.replaceAll("/", "\\/")}: always, results return to antigravity`));
+  assert.equal(await s.run("permissions", "--json"), 0);
+  const parsed = JSON.parse(s.out.at(-1)!) as { repositories: { folder: string }[]; people: unknown[] };
+  assert.equal(parsed.repositories.length, 1);
+  assert.equal(parsed.repositories[0].folder, repo.root);
+
+  assert.equal(await s.run("sent"), 0);
+  assert.match(s.out.at(-1)!, /^3 transfers,/);
+  assert.match(s.out.at(-1)!, /`align sent --show <sha256>`/);
+
+  assert.equal(await s.run("permissions", "remove", repo.root), 0);
+  assert.match(s.out.at(-1)!, /Ended 1 saved permission\./);
+  assert.equal(await s.run("permissions"), 0);
+  assert.match(s.out.at(-1)!, /^No saved permissions yet\./);
+});
+
+test("top-level CLI dispatches promoted verbs and keeps `align v3` alias and `align status` intact", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const cli = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "src", "cli.ts");
+  const root = fs.mkdtempSync(path.join(scratch, "top-cli-"));
+  const env = { ...process.env, HOME: root, ALIGN_HOME: path.join(root, ".align"), ALIGN_SUPERVISION_HOME: path.join(root, ".align-local") };
+  const runCli = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { env, encoding: "utf8", timeout: 15_000 });
+
+  // Help shows promoted unversioned commands.
+  const help = runCli("--help");
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /align on /);
+  assert.match(help.stdout, /align sent /);
+  assert.match(help.stdout, /align permissions /);
+  assert.match(help.stdout, /align inbox /);
+
+  // Per-command help works for promoted verbs.
+  assert.match(runCli("sent", "--help").stdout, /align sent /);
+  assert.match(runCli("permissions", "--help").stdout, /align permissions /);
+
+  // Top-level promoted verbs route to v3Command without touching workspace ~/.align.
+  const sent = runCli("sent");
+  assert.equal(sent.status, 1);
+  assert.match(sent.stderr, /Align has not been turned on here\. Run `align on`\./);
+  assert.equal(fs.existsSync(path.join(root, ".align")), false);
+
+  const perms = runCli("permissions");
+  assert.equal(perms.status, 1);
+  assert.match(perms.stderr, /Align has not been turned on here\. Run `align on`\./);
+
+  const off = runCli("off");
+  assert.equal(off.status, 0, off.stderr);
+  assert.match(off.stdout, /^Align is off\./);
+
+  // Backwards-compatible `align v3 status` still routes to v3Command.
+  const v3Status = runCli("v3", "status");
+  assert.equal(v3Status.status, 0, v3Status.stderr);
+  assert.match(v3Status.stdout, /^Align is off\. Run `align on`\./);
+
+  // Existing top-level `align status` stays intact (workspace agent status, not v3).
+  const status = runCli("status");
+  assert.equal(status.status, 0, status.stderr);
+  assert.match(status.stdout, /Identity:\s+signed out/);
 });
