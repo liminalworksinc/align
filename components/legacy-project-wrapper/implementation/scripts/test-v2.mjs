@@ -43,6 +43,7 @@ import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { MIGRATIONS } from "../lib/v2/migrations/index.mts";
 import { pathToFileURL } from "node:url";
 
 const STORAGE_ONLY = process.argv.includes("--storage-only");
@@ -1125,8 +1126,7 @@ try {
   // goal (built in memory from lib/v2/db.ts's own MIGRATIONS, as the server's migrate() applies them).
   const port29Cols = withDb((d) => [["v2_goals", "target_share"], ["v2_goal_versions", "target_share"], ["v2_workspaces", "steering"]].every(([t, c]) => d.prepare(`PRAGMA table_info(${t})`).all().some((x) => x.name === c)));
   const upgraded = (() => {
-    const src = readFileSync(path.join(ROOT, "lib/v2/db.ts"), "utf8");
-    const migrations = new Function(`return [${src.slice(src.indexOf("[", src.indexOf("const MIGRATIONS")) + 1, src.indexOf("];\n\n// The operator script"))}];`)();
+    const migrations = MIGRATIONS;
     const d = new DatabaseSync(":memory:");
     d.exec("PRAGMA foreign_keys = OFF; CREATE TABLE ba_user (id TEXT PRIMARY KEY, name TEXT)");
     migrations.slice(0, 14).forEach((m) => d.exec(m));
@@ -1142,8 +1142,7 @@ try {
     return out;
   })();
   const upgraded17 = (() => {
-    const src = readFileSync(path.join(ROOT, "lib/v2/db.ts"), "utf8");
-    const migrations = new Function(`return [${src.slice(src.indexOf("[", src.indexOf("const MIGRATIONS")) + 1, src.indexOf("];\n\n// The operator script"))}];`)();
+    const migrations = MIGRATIONS;
     const d = new DatabaseSync(":memory:");
     d.exec("PRAGMA foreign_keys = OFF; CREATE TABLE ba_user (id TEXT PRIMARY KEY, name TEXT)");
     migrations.slice(0, 16).forEach((m) => d.exec(m));
@@ -11620,8 +11619,7 @@ try {
   {
     // C3-1: the migration that keeps why a request target expired.
     const upgraded18 = (() => {
-      const src = readFileSync(path.join(ROOT, "lib/v2/db.ts"), "utf8");
-      const migrations = new Function(`return [${src.slice(src.indexOf("[", src.indexOf("const MIGRATIONS")) + 1, src.indexOf("];\n\n// The operator script"))}];`)();
+      const migrations = MIGRATIONS;
       const d = new DatabaseSync(":memory:");
       d.exec("PRAGMA foreign_keys = OFF; CREATE TABLE ba_user (id TEXT PRIMARY KEY, name TEXT)");
       migrations.slice(0, 17).forEach((m) => d.exec(m));
