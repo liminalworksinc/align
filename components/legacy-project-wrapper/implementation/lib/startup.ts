@@ -3,7 +3,6 @@ import path from "node:path";
 import { assertStartupConfig, config } from "./config";
 import { dcrDir } from "./oauth/clients";
 import { v2Warnings } from "./v2/config";
-import { initCoordinationPolicy } from "./v2/grants";
 
 // Some state lives in this process's memory (locks, rate limits, authorization codes), so two servers on one data
 // directory would disagree. A pid file, <data>/.pid, records the live server; a second one refuses to start.
@@ -30,7 +29,6 @@ function sweepLeftovers() {
 export function startup() {
   assertStartupConfig();
   if (process.env.NEXT_PHASE === "phase-production-build") return;
-  initCoordinationPolicy();
   const PID_FILE = pidFile();
   const held = existsSync(PID_FILE) ? Number(readFileSync(PID_FILE, "utf8").trim()) : 0;
   if (held && held !== process.pid && alive(held)) {

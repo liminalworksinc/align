@@ -122,7 +122,7 @@ test("v3 live relay", { timeout: 420_000 }, async (t) => {
 
   await t.test("below schema 38 the relay answers 503, and switched off it answers 404", async () => {
     await start(false, { relay: true });
-    assert.equal(read("PRAGMA user_version")[0].user_version, 37);
+    assert.equal(read("PRAGMA user_version")[0].user_version, 36);
     ann = await signup("ann"); bo = await signup("bo"); cy = await signup("cy"); dee = await signup("dee");
     ws = expect(await post("/api/v2/workspaces", { name: "Relay" }, ann), 201).id;
     for (const who of [bo, cy]) {

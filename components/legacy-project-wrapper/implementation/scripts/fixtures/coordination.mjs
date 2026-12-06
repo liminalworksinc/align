@@ -32,10 +32,11 @@ export async function createCoordinationFixture({ production = false } = {}) {
   };
   let server, exit, logs, rpcId = 0;
   // `extra` adds or overrides environment for one start, for example ALIGN_SCHEMA_MAX.
-  async function start(enabled = false, { relay = false, env: extra = {} } = {}) {
+  async function start(...args) {
+    const { relay = false, env: extra = {} } = (typeof args[0] === "object" && args[0] !== null ? args[0] : args[1]) ?? {};
     logs = "";
     server = spawn(process.execPath, ["node_modules/next/dist/bin/next", mode, "-H", "127.0.0.1", "-p", String(port)], {
-      detached: true, env: { ...env, ALIGN_PILOT1_COORDINATION: enabled ? "1" : "", ALIGN_V3_RELAY: relay ? "1" : "", ...extra }, stdio: ["ignore", "pipe", "pipe"],
+      detached: true, env: { ...env, ALIGN_V3_RELAY: relay ? "1" : "", ...extra }, stdio: ["ignore", "pipe", "pipe"],
     });
     exit = once(server, "exit");
     for (const s of [server.stdout, server.stderr]) s.on("data", (c) => { logs = (logs + c).slice(-12000); });
@@ -100,28 +101,16 @@ export async function createCoordinationFixture({ production = false } = {}) {
     const { gid } = JSON.parse(Buffer.from(t.access_token.split(".")[1], "base64url"));
     return { token: t.access_token, oauthGrantId: gid };
   }
-  const rest = (name, body, options) => post(`/api/v2/coordination/${name}`, body, options);
   async function rpc(auth, method, params = {}) {
     const r = await post("/api/mcp", { jsonrpc: "2.0", id: ++rpcId, method, params }, { ...auth, headers: { accept: "application/json,text/event-stream" } });
     return expect(r, 200);
   }
   const list = async (auth) => (await rpc(auth, "tools/list")).result.tools.map((t) => t.name);
-  const call = (auth, name, args) => rpc(auth, "tools/call", { name: `align_coordination_${name}`, arguments: args });
-  async function callOk(auth, name, args) {
-    const envelope = await call(auth, name, args);
-    assert.ok(envelope.result?.structuredContent && !envelope.result.isError, JSON.stringify(envelope));
-    return envelope.result.structuredContent;
-  }
-  async function callDenied(auth, name, args, reason) {
-    const envelope = await call(auth, name, args);
-    assert.ok(envelope.error || envelope.result?.isError, JSON.stringify(envelope));
-    if (reason) assert.equal(envelope.result?.structuredContent?.error, reason, JSON.stringify(envelope));
-  }
   const key = () => randomBytes(18).toString("base64url");
 
   async function cleanup() {
     try { await stop(); }
     finally { rmSync(data, { recursive: true, force: true }); }
   }
-  return { data, origin, start, stop, request, post, expect, signup, pair, connect, rest, rpc, list, callOk, callDenied, key, cleanup, logs: () => logs };
+  return { data, origin, start, stop, request, post, expect, signup, pair, connect, rpc, list, key, cleanup, logs: () => logs };
 }

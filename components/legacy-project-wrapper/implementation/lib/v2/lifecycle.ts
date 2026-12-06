@@ -3,7 +3,7 @@ import { all, run, sql } from "./db";
 import { nowIso } from "./ids";
 import { endSessions } from "./sessions";
 import { deleteOrphanDirectives } from "./retention";
-import { closeLiveHandoffsFor } from "./v3-relay-lifecycle.mts";
+import { closeLiveHandoffsFor } from "./v3-relay-retention.mts";
 
 // What ends when a person stops being a member of a workspace. It runs inside the caller's tx(), so the change and its
 // effects commit together. Every route that removes a member (an owner removing them, leaving, deleting an account)

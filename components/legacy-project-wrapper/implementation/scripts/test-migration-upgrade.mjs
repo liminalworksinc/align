@@ -31,7 +31,7 @@ const hook = registerHooks({
 });
 const { dbFile, migrate, openDb } = await import("../lib/v2/db.ts");
 const { SCHEMA_VERSION } = await import("../lib/v2/core.mts");
-const { isV3RelayEnabled, isV3LiveRelayOn } = await import("../lib/v2/v3-relay-policy.mts");
+const { isV3LiveRelayOn } = await import("../lib/v2/v3-relay-policy.mts");
 hook.deregister();
 
 function query(db, sql) {
@@ -133,7 +133,6 @@ test("populated v36 upgrades to 37 and then 38: additive, repeatable, and recove
   delete process.env.ALIGN_TEST_IDP;
   delete process.env.ALIGN_SCHEMA_MAX;
   try {
-    assert.equal(isV3RelayEnabled(), false);
     assert.equal(isV3LiveRelayOn(), false);
     const original = dbFile();
     mkdirSync(dirname(original), { recursive: true, mode: 0o700 });
@@ -166,7 +165,6 @@ test("populated v36 upgrades to 37 and then 38: additive, repeatable, and recove
       }
       if (version === MID) relaySchema ??= schemaOf(db, RELAY_TABLES);
       if (version >= TARGET) assert.deepEqual(schemaOf(db, RELAY_TABLES), relaySchema, "migration 38 leaves the schema 37 tables as they were");
-      assert.equal(isV3RelayEnabled(), false, "migrating does not enable the relay");
       assert.equal(isV3LiveRelayOn(), false, "migrating does not enable the relay");
       return db;
     }

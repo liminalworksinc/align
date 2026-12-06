@@ -1104,10 +1104,10 @@ try {
     "v2_excerpt_share_ids", "v2_excerpt_storage_cleanup", "v2_model_send_windows", "v2_model_check_blocks",
     "ba_user", "ba_passkey",
   ];
-  // The test identity provider's startup stops at schema 37. Schema 38 (lib/v2/core.mts SCHEMA_VERSION) needs
+  // Default startup stops at the stable schema (36). Schema 38 (lib/v2/core.mts SCHEMA_VERSION) needs
   // ALIGN_SCHEMA_MAX=38, which scripts/test-v3-live-relay.mjs and scripts/test-migration-upgrade.mjs exercise.
-  check(`storage: WAL, migrated to the rehearsal ceiling (user_version ${pragmas.uv} = 37; lib/v2/core.mts SCHEMA_VERSION ${SCHEMA_VERSION} = 38), v2 tables and Better Auth tables, limits on goals and goal versions`,
-    SCHEMA_VERSION === 38 && pragmas.jm === "wal" && pragmas.uv === 37 &&
+  check(`storage: WAL, migrated to the stable ceiling (user_version ${pragmas.uv} = 36; lib/v2/core.mts SCHEMA_VERSION ${SCHEMA_VERSION} = 38), v2 tables and Better Auth tables, limits on goals and goal versions`,
+    SCHEMA_VERSION === 38 && pragmas.jm === "wal" && pragmas.uv === 36 &&
     requiredTables.every((table) => pragmas.tables.includes(table)) && limitCols.every(Boolean), `${JSON.stringify(pragmas)} ${limitCols}`);
   const launchCols = withDb((d) => [["v2_change_requests", ["launch", "approved_json", "launch_by", "launch_at"]], ["v2_change_request_revisions", ["condition", "acknowledged_by", "acknowledged_at"]]].every(([t, cols]) => cols.every((c) => d.prepare(`PRAGMA table_info(${t})`).all().some((x) => x.name === c))));
   const budgetIndexes = withDb((d) => [
@@ -12856,7 +12856,7 @@ try {
     const walk = (dir) => {
       for (const e of readdirSync(path.join(ROOT, dir), { withFileTypes: true }))
         if (e.isDirectory()) {
-          // The resource is the nearest folder that is not a path parameter: alignments/[id]/[action] and coordination/[action].
+          // The resource is the nearest folder that is not a path parameter: alignments/[id]/[action].
           if (e.name === "[action]" && existsSync(path.join(ROOT, dir, e.name, "route.ts"))) actionRoutes.push(dir.split(path.sep).filter((part) => !part.startsWith("[")).at(-1));
           walk(path.join(dir, e.name));
         }
@@ -12865,8 +12865,7 @@ try {
     // Asks have no revisions in the spec (an ask's actions are state transitions, refused as wrong_state); typed requests
     // (DELETE) and holds (PUT/DELETE) aren't [action] routes and have no revisions either.
     const REVISIONED = { alignments: "lib/v2/alignments.ts", "change-requests": "lib/v2/changes.ts", reallocations: "lib/v2/reallocations.ts", "budget-requests": "lib/v2/budgets.ts" };
-    // The coordination fixture advances a lifecycle keyed by attempt, with its own stale_attempt refusal, and decides nothing.
-    const STATE_ONLY = ["asks", "coordination"];
+    const STATE_ONLY = ["asks"];
     const actionsIn = (rel, name) => JSON.parse(new RegExp(`${name} = (\\[[^\\]]*\\])`).exec(readFileSync(path.join(ROOT, rel), "utf8"))?.[1] ?? "[]");
     const listed = { alignments: actionsIn(REVISIONED.alignments, "ACTIONS"), "change-requests": actionsIn(REVISIONED["change-requests"], "CHANGE_REQUEST_ACTIONS"), reallocations: actionsIn(REVISIONED.reallocations, "REALLOCATION_ACTIONS"), "budget-requests": actionsIn(REVISIONED["budget-requests"], "BUDGET_ACTIONS") };
     check(

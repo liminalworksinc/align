@@ -4,7 +4,7 @@ import path from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { config } from "../config";
 import { readChangeset, type CsChange, type CsRecord } from "./changeset.mts";
-import { SCHEMA_VERSION, STABLE_SCHEMA_VERSION, testIdpEnabled, type Sql } from "./core.mts";
+import { SCHEMA_VERSION, STABLE_SCHEMA_VERSION, type Sql } from "./core.mts";
 import { count } from "./plural.mts";
 import { flushExcerptStorage } from "./excerpt-retention.mts";
 import { backfillChangeElements } from "./change-elements.mts";
@@ -39,18 +39,16 @@ function lockDown(file: string) {
   }
 }
 
-// Schema 37 remains available only for explicitly configured local rehearsal startup, not ordinary startup.
-// Keep both ceilings independent of MIGRATIONS.length and of ALIGN_V3_RELAY (a route flag).
+// Keep the default ceiling independent of MIGRATIONS.length and of ALIGN_V3_RELAY (a route flag).
 const STABLE_SCHEMA_MAX = STABLE_SCHEMA_VERSION;
-const DISPOSABLE_SCHEMA_MAX = 37;
 /**
  * The newest schema this startup migrates to and accepts. ALIGN_SCHEMA_MAX sets it explicitly, anywhere from the stable
- * schema to the newest one this build knows. Unset, ordinary startup stays at the stable schema and the test identity
- * provider keeps its rehearsal ceiling. A database above the ceiling is refused and left as it is.
+ * schema to the newest one this build knows. Unset, startup stays at the stable schema. A database above the ceiling is
+ * refused and left as it is.
  */
 function startupSchemaMax(): number {
   const raw = process.env.ALIGN_SCHEMA_MAX;
-  if (raw === undefined || raw === "") return testIdpEnabled() ? DISPOSABLE_SCHEMA_MAX : STABLE_SCHEMA_MAX;
+  if (raw === undefined || raw === "") return STABLE_SCHEMA_MAX;
   const max = Number(raw);
   if (!Number.isInteger(max) || max < STABLE_SCHEMA_MAX || max > SCHEMA_VERSION) {
     throw new Error(`ALIGN_SCHEMA_MAX must be a whole number from ${STABLE_SCHEMA_MAX} to ${SCHEMA_VERSION}`);

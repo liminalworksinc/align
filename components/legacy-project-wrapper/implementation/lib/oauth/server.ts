@@ -5,7 +5,7 @@ import { accessAudienceMatches, mcpAuthority, resourceIndicatorsMatch, SCOPE, su
 import { ClientUnreachable, redirectAllowed, resolveClient, type OAuthClient } from "./clients";
 import { createGrant, grantScope, liveGrant, newGrantId, parseRefresh, removeGrant, rotateGrant } from "./grants";
 
-export { authServerMetadata, protectedResourceMetadata, MCP_PATH, PRM_PATH, SCOPE, EVIDENCE_SCOPE, RELAY_SCOPE } from "./mcp-authority.mts";
+export { authServerMetadata, protectedResourceMetadata, MCP_PATH, PRM_PATH, SCOPE, EVIDENCE_SCOPE } from "./mcp-authority.mts";
 
 // The OAuth 2.1 authorization server for Align's MCP endpoint (MCP authorization spec 2026-07-28): authorization code
 // with PKCE S256 only, public clients (CIMD or DCR, lib/oauth/clients.ts), refresh token rotation, RFC 8707 resource

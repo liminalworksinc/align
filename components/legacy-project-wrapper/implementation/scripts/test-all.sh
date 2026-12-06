@@ -37,8 +37,6 @@ step mcp-authority node --test --test-reporter=tap scripts/test-mcp-authority.mj
 step test-admin node scripts/test-admin.mjs
 step invite-races node scripts/test-invite-races.mjs
 step budgets node scripts/test-budgets.mjs
-# LIM-2529 outbox and receipt preview: off by default, stand-in data keeps the spec's rules (no server).
-step transfer-preview node scripts/test-transfer-preview.mjs
 # The live relay's database rules and approval format against the local agent's own code, and the schema 36 to 37 to 38
 # backup, migrate and restore drill (no server).
 step live-relay-schema node --test --test-reporter=tap scripts/test-v3-live-relay-schema.mjs
@@ -78,7 +76,6 @@ count "$LOGDIR/test-oauth.log" '^test-oauth: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/paste-lines.log" '^test-paste-lines: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/test-admin.log" '^test-admin: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/budgets.log" '^test-budgets: ([0-9]+) passed, ([0-9]+) failed$'
-count "$LOGDIR/transfer-preview.log" '^test-transfer-preview: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/invite-races.log" '^test-invite-races: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/test-agent-live.log" '^([0-9]+) passed, ([0-9]+) failed$'
 for s in mcp-authority live-relay-schema migration-drill live-relay live-relay-agents; do # node:test steps report "# pass N" and "# fail N"

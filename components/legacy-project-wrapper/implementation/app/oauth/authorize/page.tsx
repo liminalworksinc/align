@@ -4,7 +4,7 @@ import { connection } from "next/server";
 import { Suspense } from "react";
 import { takeOAuthCall } from "@/lib/oauth/limits";
 import { knownProvider } from "@/lib/oauth/clients";
-import { checkAuthorize, EVIDENCE_SCOPE, RELAY_SCOPE, authorityFromHost } from "@/lib/oauth/server";
+import { checkAuthorize, EVIDENCE_SCOPE, authorityFromHost } from "@/lib/oauth/server";
 import { clientOf } from "@/lib/ratelimit";
 import { getAuth } from "@/lib/v2/auth";
 import { all } from "@/lib/v2/db";
@@ -105,7 +105,6 @@ async function Authorize({ searchParams }: { searchParams: PageProps<"/oauth/aut
       loopback={loopback}
       provider={providerOf(redirect.host)}
       person={await personFrom(h)}
-      relay={check.request.scopes.includes(RELAY_SCOPE)}
       evidence={check.request.scopes.includes(EVIDENCE_SCOPE)}
     />
   );

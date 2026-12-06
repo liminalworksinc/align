@@ -52,9 +52,6 @@ jobs:
       - name: Run the full app test gate
         # The gate builds the app and agent and starts isolated local servers. No Docker or external services are needed.
         run: npm test
-      - name: Check hosted coordination policy
-        # Reuse the production build; the fixture stays on loopback with isolated credentials and storage.
-        run: node scripts/test-coordination-hosted.mjs
       - name: Show test diagnostics on failure
         if: failure()
         run: |

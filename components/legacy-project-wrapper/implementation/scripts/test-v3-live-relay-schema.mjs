@@ -27,8 +27,7 @@ const { flushExcerptStorage } = await import("../lib/v2/excerpt-retention.mts");
 const { expireOptionalSessionData } = await import("../lib/v2/retention.ts");
 const policy = await import("../lib/v2/v3-relay-policy.mts");
 const server = await import("../lib/v2/v3-approval.mts");
-const { closeLiveHandoffsFor } = await import("../lib/v2/v3-relay-lifecycle.mts");
-const { expireLiveHandoffs, deleteOldLiveRelayRows, HANDOFF_MAX_MS, RELAY_RETENTION_BATCH } = await import("../lib/v2/v3-relay-retention.mts");
+const { closeLiveHandoffsFor, expireLiveHandoffs, deleteOldLiveRelayRows, HANDOFF_MAX_MS, RELAY_RETENTION_BATCH } = await import("../lib/v2/v3-relay-retention.mts");
 hook.deregister();
 // The local agent's own statement builder, canonical JSON, and signature check.
 const agentStatement = await import("../packages/align-agent/src/supervision/v3/statement.ts");

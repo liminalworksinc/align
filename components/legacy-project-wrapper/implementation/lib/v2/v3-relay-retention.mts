@@ -1,41 +1,31 @@
 import type { Sql } from "./core.mts";
 
 export const RELAY_RETENTION_BATCH = 128;
-const staleSessionMs = 24 * 60 * 60_000;
-
-/** Caller holds a write transaction. Delete leaves first so a schema-37 cascade cannot delete a live round
- * or turn a bounded batch into an unbounded delete. Grants cascade one-for-one with the expired requests. */
-export function deleteExpiredRelayRequests(db: Sql, now: number, filter?: { workspace: string; sender: string }) {
-  const where = filter ? "AND r.ws_id=? AND r.sender_id=?" : "";
-  let deleted = 0;
-  // New rounds share their root's expiry. Legacy rounds may extend it; never delete a live descendant.
-  while (deleted < RELAY_RETENTION_BATCH) {
-    const count = db.run(`DELETE FROM v3_relay_requests WHERE id IN (
-      SELECT r.id FROM v3_relay_requests r WHERE r.expires_at<=? ${where}
-        AND r.id NOT IN (SELECT parent_request_id FROM v3_relay_requests WHERE parent_request_id IS NOT NULL)
-      ORDER BY r.expires_at,r.id LIMIT ?)`, now, ...(filter ? [filter.workspace, filter.sender] : []), RELAY_RETENTION_BATCH-deleted);
-    if (count === 0) break;
-    deleted += count;
-  }
-  return deleted;
-}
-
-export function deleteExpiredRelayRules(db: Sql, now: number) {
-  // A receipt may still depend on provenance after the rule no longer authorizes delivery.
-  return db.run(`DELETE FROM v3_standing_rules WHERE id IN (
-    SELECT id FROM v3_standing_rules WHERE (expires_at<=? OR revoked_at IS NOT NULL)
-      AND id NOT IN (SELECT rule_id FROM v3_transfer_grants WHERE rule_id IS NOT NULL)
-    ORDER BY expires_at,id LIMIT ?)`, now, RELAY_RETENTION_BATCH);
-}
-
-export function deleteStaleRelaySessions(db: Sql, now: number) {
-  return db.run(`DELETE FROM v3_relay_sessions WHERE id IN (
-    SELECT id FROM v3_relay_sessions WHERE last_seen_at<=?
-      AND id NOT IN (SELECT target_session_id FROM v3_relay_requests)
-    ORDER BY last_seen_at,id LIMIT ?)`, now-staleSessionMs, RELAY_RETENTION_BATCH);
-}
 
 // ---- the live relay (migration 38) ----
+
+const liveOpen = "'pending_consent','accepted','deliverable'";
+
+/**
+ * Called inside the transaction that makes someone a Viewer or removes them from a workspace, whether or not the live
+ * relay is switched on: nothing of theirs stays in flight there, no bytes wait for them, and no standing rule names
+ * them. Older databases have no live relay tables and need nothing.
+ */
+export function closeLiveHandoffsFor(db: Sql, workspace: string, participant: string, actor: string, now: number) {
+  if (db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table'
+    AND name IN ('v3_handoffs','v3_delivery_grants','v3_relay_seq','v3_person_rules','v3_relay_accounts')`)?.n !== 5) return;
+  const open = db.all<{ id: string; sender_id: string }>(`SELECT id, sender_id FROM v3_handoffs
+    WHERE ws_id=? AND (sender_id=? OR recipient_id=?) AND state IN (${liveOpen}) ORDER BY seq`, workspace, participant, participant);
+  for (const h of open) {
+    db.run("UPDATE v3_delivery_grants SET voided_at=? WHERE handoff_id=? AND voided_at IS NULL", now, h.id);
+    db.run("UPDATE v3_relay_seq SET n=n+1 WHERE id=1");
+    db.run(`UPDATE v3_handoffs SET state=?, payload=NULL, decided_at=?, decided_by=?, seq=(SELECT n FROM v3_relay_seq WHERE id=1)
+      WHERE id=? AND state IN (${liveOpen})`, h.sender_id === participant ? "withdrawn" : "denied", now, actor, h.id);
+  }
+  db.run(`UPDATE v3_person_rules SET revoked_at=?, revoked_by=? WHERE ws_id=? AND (owner_id=? OR peer_id=?) AND revoked_at IS NULL`,
+    now, actor, workspace, participant, participant);
+  db.run("UPDATE v3_relay_accounts SET opted_in=0, revision=revision+1, updated_at=? WHERE ws_id=? AND user_id=?", now, workspace, participant);
+}
 
 /** A request can wait for at most this long, so no unclaimed bytes outlive it. */
 export const HANDOFF_MAX_MS = 72 * 60 * 60_000;
