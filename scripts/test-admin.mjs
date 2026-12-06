@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Operator argument tests against test data in a disposable database. No server or installed packages.
-// Usage: node scripts/test-admin.mjs   (from the implementation directory)
+// Usage: node scripts/test-admin.mjs   (from the repository root)
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

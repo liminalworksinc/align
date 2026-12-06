@@ -16,9 +16,6 @@ jobs:
   app-tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    defaults:
-      run:
-        working-directory: components/legacy-project-wrapper/implementation
     env:
       ALIGN_TEST_PORT: 3600
       NEXT_TELEMETRY_DISABLED: 1
@@ -33,8 +30,10 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: |
-            components/legacy-project-wrapper/implementation/package-lock.json
-            components/legacy-project-wrapper/implementation/packages/align-agent/package-lock.json
+            package-lock.json
+            packages/align-agent/package-lock.json
+      - name: Check docs links and path hygiene
+        run: node scripts/check-docs.mjs
       - name: Prepare test prerequisites
         run: |
           sudo apt-get update

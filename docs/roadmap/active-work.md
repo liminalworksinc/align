@@ -158,7 +158,7 @@ release-visible outcome to `CHANGELOG.md`; Git preserves prior queue states.
 ### [ ] SPEND-001: AI spend tracking across sessions that need alignment
 
 - **Priority:** P0
-- **Owner:** `components/legacy-project-wrapper/implementation` (metering, spend, allocation; `align-agent`)
+- **Owner:** repository root (`app/`, `lib/`, `packages/align-agent`: metering, spend, allocation)
 - **Direction:** Prove with real Claude Code and Codex sessions that every request's tokens and list-price estimate land once under the right goal as sessions move across share, bind, alignment, switch-goal, hold, stop, goal close, re-share, and sign-out.
 - **Conclusion:** Reconcile local ledger per session and epoch against server spend, allocation, MCP, and steering views to the micro-USD; confirm unshared usage never leaves the machine.
 - **Depends on:** none

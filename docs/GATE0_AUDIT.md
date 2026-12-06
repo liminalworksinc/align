@@ -8,7 +8,7 @@
 
 ## What the current tools actually do
 
-Evidence is from the pinned checkout, not a running hosted service or private case-history export. See [local full schemas and handlers](../components/legacy-project-wrapper/implementation/packages/align-agent/src/supervision/mcp/tools.ts), [role dispatch](../components/legacy-project-wrapper/implementation/packages/align-agent/src/supervision/mcp/server.ts), and [wake implementation](../components/legacy-project-wrapper/implementation/packages/align-agent/src/supervision/engine/wake.ts). `tools/list` uses a compact projection; the full local schemas reject unknown fields. Unless otherwise noted, arguments below are optional.
+Evidence is from the pinned checkout, not a running hosted service or private case-history export. See [local full schemas and handlers](../packages/align-agent/src/supervision/mcp/tools.ts), [role dispatch](../packages/align-agent/src/supervision/mcp/server.ts), and [wake implementation](../packages/align-agent/src/supervision/engine/wake.ts). `tools/list` uses a compact projection; the full local schemas reject unknown fields. Unless otherwise noted, arguments below are optional.
 
 | Local tool | Inputs | What the response proves (and does not) |
 | --- | --- | --- |
@@ -19,7 +19,7 @@ Evidence is from the pinned checkout, not a running hosted service or private ca
 
 The local observation registration (`align-supervise`), full supervisor/worker role surfaces, and authenticated opt-in loopback adapter are not hosted delegation endpoints. The private Unix socket is mode `0600`; the optional adapter binds loopback. Existing workspace stops and holds take precedence over local steering. The local agent specification (`specs/align/local-agent.md`) keeps captured prompts, arguments and results in the local ledger.
 
-The checked-in [hosted MCP route](../components/legacy-project-wrapper/implementation/app/api/mcp/route.ts) checks OAuth application bearer tokens against the resource audience and derives user, workspace, client and app grant from authenticated state. It also accepts paired-device access tokens for read-scoped MCP; pairing does not grant app capabilities. Its [hosted registry](../components/legacy-project-wrapper/implementation/lib/mcp/register.ts) does **not** register any of the four local tools. Where Pilot coordination later uses this authentication infrastructure, it is a new, default-off surface. Device auth must not substitute for owner consent or authorize a requester. Do not forward local tool responses as hosted data.
+The checked-in [hosted MCP route](../app/api/mcp/route.ts) checks OAuth application bearer tokens against the resource audience and derives user, workspace, client and app grant from authenticated state. It also accepts paired-device access tokens for read-scoped MCP; pairing does not grant app capabilities. Its [hosted registry](../lib/mcp/register.ts) does **not** register any of the four local tools. Where Pilot coordination later uses this authentication infrastructure, it is a new, default-off surface. Device auth must not substitute for owner consent or authorize a requester. Do not forward local tool responses as hosted data.
 
 ## One-host harness checks
 

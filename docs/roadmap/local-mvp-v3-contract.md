@@ -12,7 +12,7 @@ The contract does not implement, persist, grant, or test real transfer consent. 
 
 ## Interfaces frozen for Wave 1
 
-Paths below are relative to `components/legacy-project-wrapper/implementation/packages/align-agent/`.
+Paths below are relative to `packages/align-agent/`.
 
 | Path | Owner and API |
 | --- | --- |

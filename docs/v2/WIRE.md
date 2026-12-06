@@ -217,7 +217,7 @@ The agent uploads and fetches inside the normal hook-started sync pass; hooks re
 
 ## Session sharing choices
 
-The authority for tier contents is [Nothing private leaves the machine](../../../../../specs/align/local-agent.md#requirement-nothing-private-leaves-the-machine).
+The authority for tier contents is [Nothing private leaves the machine](../../specs/align/local-agent.md#requirement-nothing-private-leaves-the-machine).
 `GET /api/v2/workspaces/:ws/data-sharing` returns `{blocked: [tier], model_check_blocked, decision_service: {url, revision} | null}`
 for a workspace the caller can access. Hosted mode omits a retained address that it would refuse on a new save.
 A goal suggestion dispatch read uses `?for=model-suggestion&phase=dispatch&recipient=<provider>` and requires

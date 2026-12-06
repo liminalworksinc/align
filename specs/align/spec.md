@@ -16,8 +16,8 @@ connected them.
 
 ## Scope
 
-This corpus specifies the target behavior of the implementation in
-`components/legacy-project-wrapper/implementation/` after the owner's decisions of 2026-10-30: every feature
+This corpus specifies the target behavior of the implementation at the
+repository root (`app/`, `lib/`, `packages/`) after the owner's decisions of 2026-10-30: every feature
 works for any organization, everyone signs in as a person (no shared passcodes), and the goal-sessions model
 (formerly "v2") is the only model. The earlier Northstar demo, custom `w_` workspaces and their passcode,
 proposal, directive and capture flows are retired; the corpus at commit `0933523` records that earlier

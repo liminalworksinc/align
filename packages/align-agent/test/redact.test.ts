@@ -31,7 +31,7 @@ const NEGATIVE: [string, string][] = [
   ["git commit id (40 hex)", "Merged 9e618da3ae489faaefe16e0d9ab8412d4193b711 into main."],
   ["short commit id", "See 88e22214 and a27014d4 for the fix."],
   ["UUID", "Session 6aebf612-ec70-83e8-9823-a52eb2a99f06 finished."],
-  ["file paths", "Edited components/legacy-project-wrapper/implementation/packages/align-agent/src/cli.ts:1326"],
+  ["file paths", "Edited packages/align-agent/src/cli.ts:1326"],
   ["prose about secrets", "Never paste your password or API key into chat; rotate the token if you do."],
   ["long identifier", "renderAuthorizationConsentScreenForWorkspaceOwners is called twice."],
   ["kebab-case slug", "Open specs/align/transfer-authorization-and-consent-sequence-numbers.md"],
