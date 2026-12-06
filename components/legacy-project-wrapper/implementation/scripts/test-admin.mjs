@@ -6,8 +6,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { runInNewContext } from "node:vm";
 import { SCHEMA_VERSION, STABLE_SCHEMA_VERSION } from "../lib/v2/core.mts";
+import { MIGRATIONS as migrations } from "../lib/v2/migrations/index.mts";
 import { runRetention } from "../lib/v2/retention-core.mts";
 
 const ROOT = process.cwd();
@@ -16,8 +16,6 @@ const OLD = "2026-09-01T12:00:00.000Z";
 const WS = "ws_test_due_for_purge";
 const testDir = mkdtempSync(path.join(tmpdir(), "align-admin-test-"));
 // Use the application's domain migrations. The referenced account tables are test fixtures.
-const source = readFileSync(path.join(ROOT, "lib/v2/db.ts"), "utf8");
-const migrations = runInNewContext(/const MIGRATIONS: string\[\] = (\[[\s\S]*?\n\]);/.exec(source)[1]);
 if (migrations.length !== SCHEMA_VERSION) throw new Error("Test migrations do not match the operator schema version");
 
 // migrateFixture runs ordinary startup, which stops at the stable schema; the newer migration is rehearsal-only.
@@ -140,8 +138,8 @@ function migrateFixture(dir, shift = 0) {
       },
       load(url, context, nextLoad) {
         const result = nextLoad(url, context);
-        if (shifted && url.endsWith("/lib/v2/db.ts")) {
-          return { ...result, source: String(result.source).replace("const MIGRATIONS: string[] = [", '$& "SELECT 1",') };
+        if (shifted && url.endsWith("/lib/v2/migrations/index.mts")) {
+          return { ...result, source: String(result.source).replace("export const MIGRATIONS: string[] = [", '$& "SELECT 1",') };
         }
         if (shifted && url.endsWith("/lib/v2/core.mts")) {
           return { ...result, source: String(result.source).replace(/export const SCHEMA_VERSION = (\\d+)/,

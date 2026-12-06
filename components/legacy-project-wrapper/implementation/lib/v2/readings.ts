@@ -1,4 +1,4 @@
-import { decimalText, plainDecimal } from "../../packages/align-agent/src/shared/decimal";
+import { decimalText, plainDecimal } from "./decimal.mts";
 import { all, audit, get, run, tx } from "./db";
 import type { DevicePrincipal } from "./devices";
 import { V2Error, badRequest, conflict, notFound } from "./errors";

@@ -7,8 +7,8 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { runInNewContext } from "node:vm";
 import path from "node:path";
+import { MIGRATIONS } from "../lib/v2/migrations/index.mts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 if (path.resolve(ROOT) === path.join(process.env.HOME || "/", "liminal/align")) throw new Error("Run from a worktree");
@@ -546,7 +546,7 @@ await test("former-member replacement covers every new actor column; workspace p
   for (const t of ["v2_team_budgets", "v2_team_budget_history", "v2_budget_requests", "v2_budget_request_decisions", "v2_budget_request_sessions", "v2_team_no_goal_rollups", "v2_spend_home_teams", "v2_budget_crossings", "v2_budget_stamps", "v2_expectations", "v2_outcome_reports", "v2_measure_readings", "v2_reading_credentials", "v2_change_request_elements", "v2_data_restrictions", "v2_device_result_consent", "v2_analysis_findings", "v2_workspace_decision_services", "v2_device_excerpt_consent", "v2_session_excerpts", "v2_excerpt_readers", "v2_excerpt_share_ids", "v2_excerpt_storage_cleanup", "v2_model_send_windows", "v2_model_check_blocks"]) assert.deepEqual(db.all(`SELECT * FROM ${t}`), []);
 });
 await test("migration 24 leaves every pre-feature period without a home team and preserves unallocated spend", async () => {
-  const migrations = runInNewContext(/const MIGRATIONS: string\[\] = (\[[\s\S]*?\n\]);/.exec(readFileSync(path.join(ROOT, "lib/v2/db.ts"), "utf8"))[1]);
+  const migrations = MIGRATIONS;
   // Historical fixture: this test ends at 27; db.ts independently checks the current migration count.
   assert.ok(migrations.length >= 27);
   const old = new DatabaseSync(":memory:");
@@ -575,7 +575,7 @@ await test("migration 28 preserves schema 27 records and adds empty expectation,
   await ask();
   db.run("INSERT INTO v2_goal_versions (ws_id, goal_id, version, title, measures_json, anchors_json, status, content_hash, created_by, created_at) SELECT ws_id, id, version, title, measures_json, anchors_json, status, 'unchanged-hash', owner_id, created_at FROM v2_goals WHERE id = 'g_upgrade'");
   db.run("INSERT INTO v2_change_requests (id, ws_id, goal_id, requester_id, state, revision, base_version, changes_json, reason, created_at, updated_at) VALUES ('cr_upgrade', ?, 'g_upgrade', 'member', 'pending', 1, 1, '{}', 'Keep this request', '2030-01-01', '2030-01-01')", W);
-  const migrations = runInNewContext(/const MIGRATIONS: string\[\] = (\[[\s\S]*?\n\]);/.exec(readFileSync(path.join(ROOT, "lib/v2/db.ts"), "utf8"))[1]);
+  const migrations = MIGRATIONS;
   const old = new DatabaseSync(":memory:");
   const added = ["v2_expectations", "v2_outcome_reports", "v2_measure_readings"];
   try {
@@ -1055,7 +1055,7 @@ await test("unknown totals and zero or absent budgets create no crossing; lower 
 });
 
 await test("migration 26 preserves filing sources and budget history and adds empty crossing records", async () => {
-  const migrations = runInNewContext(/const MIGRATIONS: string\[\] = (\[[\s\S]*?\n\]);/.exec(readFileSync(path.join(ROOT, "lib/v2/db.ts"), "utf8"))[1]);
+  const migrations = MIGRATIONS;
   const old = new DatabaseSync(":memory:");
   try {
     old.exec("PRAGMA foreign_keys = ON; CREATE TABLE ba_user (id TEXT PRIMARY KEY); CREATE TABLE ba_passkey (id TEXT PRIMARY KEY)");

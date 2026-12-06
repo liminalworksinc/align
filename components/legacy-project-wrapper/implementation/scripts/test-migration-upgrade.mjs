@@ -2,13 +2,13 @@
 // Disposable schema 36 → 37 → 38, with a WAL-aware backup before each step and a cold restore from each. No server,
 // account, or hosted volume. Each step is the production migrate() under an explicit ALIGN_SCHEMA_MAX.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { dirname, extname, join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { runInNewContext } from "node:vm";
+import { MIGRATIONS } from "../lib/v2/migrations/index.mts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const LIB = new URL("../lib/", import.meta.url).href;
@@ -71,10 +71,7 @@ function closeAppDb() {
 }
 
 function seed36(db) {
-  const source = readFileSync(join(ROOT, "lib/v2/db.ts"), "utf8");
-  const literals = /const MIGRATIONS: string\[\] = (\[[\s\S]*?\n\]);/.exec(source);
-  assert.ok(literals, "expected migration literals from the retained runner");
-  const migrations = runInNewContext(literals[1]);
+  const migrations = MIGRATIONS;
   assert.equal(migrations.length, SCHEMA_VERSION);
   // Schema 36 fixture bootstrap only. The actual 36→37 and 37→38 steps use migrate(), not this extraction.
   db.exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA foreign_keys=OFF;
