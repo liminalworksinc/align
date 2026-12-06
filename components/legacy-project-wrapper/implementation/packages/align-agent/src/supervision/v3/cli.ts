@@ -1,12 +1,13 @@
 // `align v3 <command>`: the one switch for the live v3 path and the commands that go with it. Nothing here can
 // approve a transfer: approval comes only from a signed decision made in the native window.
 import { spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentMayRead } from "../../hooks/siblings.ts";
+import { ensurePrivateDir, writeFileAtomic, writeJsonAtomic } from "../../shared/fsx.ts";
 import { repoFolder } from "./ask.ts";
 import { MODEL_PREFERENCE, enabledMarker, loadV3Config, pricesFor, readOpenAIKey, v3EnabledAt, v3Home } from "./config.ts";
 import { undoLast } from "./land.ts";
@@ -123,18 +124,8 @@ function requirePerson(what: string, env: NodeJS.ProcessEnv, deps: V3CliDeps): v
 
 /** Write a secret so that it is never readable by another user, not even for a moment. */
 function writeSecret(file: string, value: string): void {
-  const dir = path.dirname(file);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  fs.chmodSync(dir, 0o700);
-  const tmp = `${file}.${randomBytes(8).toString("hex")}.tmp`;
-  try {
-    fs.writeFileSync(tmp, `${value}\n`, { mode: 0o600, flag: "wx" });
-    fs.chmodSync(tmp, 0o600);
-    fs.renameSync(tmp, file);
-  } catch (err) {
-    try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
-    throw err;
-  }
+  ensurePrivateDir(path.dirname(file));
+  writeFileAtomic(file, `${value}\n`, 0o600);
 }
 
 function promptSecret(question: string): Promise<string | null> {
@@ -243,18 +234,8 @@ function installHelper(cfg: V3Config, io: Io): void {
   const bytes = fs.readFileSync(source);
   const same = fs.existsSync(target) && createHash("sha256").update(fs.readFileSync(target)).digest("hex") === createHash("sha256").update(bytes).digest("hex");
   if (same) return;
-  const dir = path.dirname(target);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  fs.chmodSync(dir, 0o700);
-  const tmp = `${target}.${randomBytes(8).toString("hex")}.tmp`;
-  try {
-    fs.writeFileSync(tmp, bytes, { mode: 0o700, flag: "wx" });
-    fs.chmodSync(tmp, 0o700);
-    fs.renameSync(tmp, target);
-  } catch (err) {
-    try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
-    throw err;
-  }
+  ensurePrivateDir(path.dirname(target));
+  writeFileAtomic(target, bytes, 0o700);
 }
 
 type Probe = "ok" | "key_refused" | "model_unavailable" | "limited" | "unreachable" | "unrecorded";
@@ -306,23 +287,14 @@ async function probeModel(rt: V3Runtime, model: string, check: { readonly id: st
 }
 
 function saveConfig(home: string, patch: Record<string, unknown>): void {
-  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-  fs.chmodSync(home, 0o700);
+  ensurePrivateDir(home);
   const file = path.join(home, "config.json");
   let current: Record<string, unknown> = {};
   try {
     const value: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
     if (typeof value === "object" && value !== null && !Array.isArray(value)) current = value as Record<string, unknown>;
   } catch { /* first write */ }
-  const tmp = `${file}.${randomBytes(8).toString("hex")}.tmp`;
-  try {
-    fs.writeFileSync(tmp, `${JSON.stringify({ ...current, ...patch }, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-    fs.chmodSync(tmp, 0o600);
-    fs.renameSync(tmp, file);
-  } catch (err) {
-    try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
-    throw err;
-  }
+  writeJsonAtomic(file, { ...current, ...patch }, 0o600);
 }
 
 /** Why a window did not end in an approval, in words for the person who ran the command. */

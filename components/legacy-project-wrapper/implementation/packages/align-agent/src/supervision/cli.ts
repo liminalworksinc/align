@@ -30,9 +30,6 @@ const USAGE = `usage: align supervise <command>
   steer <json>               queue a local steering message for a session or workstream
   wake <message-id>          attempt delivery of one queued message through its harness
   control <json>             pause, resume or cancel a session's queued steering
-  bridge status              show local journal counts (no worker or transport starts)
-  bridge relay --policy <absolute-path>
-                             run the local metadata relay in the foreground
   retention status           raw-event retention windows, rows per class, and where raw history is complete from
   compact                    checkpoint the write-ahead log and rewrite the database to return free space
   mcp-stdio                  stdio MCP shim for clients without HTTP MCP support
@@ -89,33 +86,6 @@ export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = p
   const explicitHome = hasHome ? rest.splice(-2)[1] : undefined;
   const env = supervisionEnv(explicitHome ? { ...parentEnv, ALIGN_SUPERVISION_HOME: explicitHome } : parentEnv);
   const lay = layout(env.ALIGN_HOME);
-  if (cmd === "bridge") {
-    const state = path.join(lay.home, "coordination");
-    if (rest.length === 1 && rest[0] === "status") {
-      const { bridgeStatus } = await import("./coordination/journal.ts");
-      process.stdout.write(JSON.stringify(bridgeStatus(state)) + "\n");
-      return 0;
-    }
-    if (rest.length !== 3 || rest[0] !== "relay" || rest[1] !== "--policy" || !path.isAbsolute(rest[2])) {
-      throw new Error("Usage: align supervise bridge status | bridge relay --policy <absolute-path>");
-    }
-    const { BridgeRelay } = await import("./coordination/relay.ts");
-    // Do not create or reuse a coordination directory under a shared supervision directory.
-    const { privateDirectory } = await import("./coordination/worktree.ts");
-    privateDirectory(lay.home);
-    const relay = new BridgeRelay(rest[2], state);
-    const abort = new AbortController();
-    const stop = () => abort.abort();
-    process.on("SIGINT", stop);
-    process.on("SIGTERM", stop);
-    try { await relay.run(abort.signal); }
-    finally {
-      process.off("SIGINT", stop);
-      process.off("SIGTERM", stop);
-      await relay.close();
-    }
-    return 0;
-  }
   const workspaceHome = path.resolve(resolvePaths(parentEnv).alignHome);
   const ingress = { proxy: rest.includes("--proxy"), otlp: rest.includes("--otlp") };
   switch (cmd) {
