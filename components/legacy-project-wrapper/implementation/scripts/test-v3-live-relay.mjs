@@ -170,6 +170,7 @@ test("v3 live relay", { timeout: 420_000 }, async (t) => {
       assert.equal(res.headers.get("x-frame-options"), "DENY", `${page} X-Frame-Options`);
       assert.equal(res.headers.get("content-security-policy"), "frame-ancestors 'none'", `${page} CSP`);
     }
+    assert.equal((await request("GET", `/app/inbox?workspace_id=${ws}`, undefined, ann)).status, 200);
     assert.equal((await request("GET", "/app/relay?workspace_id=nope", undefined, ann)).status, 404);
   });
 

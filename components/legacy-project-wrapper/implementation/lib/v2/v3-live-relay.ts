@@ -63,7 +63,7 @@ const ref = (prefix: string) => `${prefix}_${randomUUID()}`;
 const heldRefusal = () => conflict("relay_held", "Requests are paused for one of the two people.");
 const notApproved = () => forbidden("relay_send_not_approved", "Approve sending to this person on your computer or in the browser first.");
 const needsPerson = () => forbidden("relay_needs_person", "Only the person can do this: in a browser signed in recently, or in the approval window on their computer.");
-const keyRequired = () => forbidden("approval_key_required", "Register this computer's approval key in the browser first.");
+const keyRequired = () => forbidden("approval_key_required", "Verify Touch ID on this Mac in your browser first.");
 const badDecision = () => forbidden("decision_invalid", "That approval could not be verified.");
 const usedDecision = () => conflict("decision_used", "That approval was already used.");
 const grantVoid = () => conflict("grant_void", "This request can no longer be delivered.");
@@ -246,7 +246,7 @@ export async function requestApprovalKey(p: DevicePrincipal, publicKey: string) 
     const now = Date.now();
     const recent = get<{ n: number }>("SELECT COUNT(*) AS n FROM v3_approval_key_requests WHERE device_id = ? AND created_at > ?", p.deviceId, now - 3_600_000)!.n;
     if (recent >= KEY_REQUESTS_PER_HOUR) {
-      throw new V2Error(429, "slow_down", "Too many approval key requests from this computer. Try again in an hour.", { retry_after: 3600 });
+      throw new V2Error(429, "slow_down", "Too many verification requests from this computer. Try again in an hour.", { retry_after: 3600 });
     }
     // One live request per device: a new one replaces the last.
     run("UPDATE v3_approval_key_requests SET decided_at = ? WHERE device_id = ? AND decided_at IS NULL", now, p.deviceId);
@@ -388,7 +388,7 @@ export async function createPersonRule(by: Decider, ws: string, peer: string, di
         personSubject(ws, peer, direction), itemSha256, "always", `rule:${direction}`, now);
     }
     if (get<{ n: number }>("SELECT COUNT(*) AS n FROM v3_person_rules WHERE ws_id = ? AND owner_id = ? AND revoked_at IS NULL", ws, owner)!.n >= RULES_PER_PERSON) {
-      throw conflict("relay_conflict", "You have too many standing rules in this workspace. Remove one first.");
+      throw conflict("relay_conflict", "You have too many always-allowed rules in this workspace. Remove one first.");
     }
     ensureAccount(ws, owner, now);
     const old = liveRule(ws, owner, peer, direction);

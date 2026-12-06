@@ -124,7 +124,7 @@ const NAV: { group: string; items: { href: string; label: string }[] }[] = [
     items: [
       { href: "/goals", label: "Goals" },
       { href: "/alignments", label: "Alignments" },
-      { href: "/requests", label: "Requests" },
+      { href: "/requests", label: "Proposals" },
       { href: "/asks", label: "Asks" },
     ],
   },
@@ -228,8 +228,11 @@ function NavBody({ ws, tab, list, me, current }: { ws?: string; tab?: string; li
         </nav>
       )}
       <div className="mt-auto flex flex-col gap-0.5 border-t border-(--line) pt-3">
-        <Link href="/app/devices" aria-current={tab === "Devices" ? "page" : undefined} className={navLink(tab === "Devices")}>
-          Devices
+        <Link href={ws ? `/app/inbox?workspace_id=${ws}` : "/app/inbox"} prefetch={false} aria-current={tab === "Teammate inbox" ? "page" : undefined} className={navLink(tab === "Teammate inbox")}>
+          Teammate inbox
+        </Link>
+        <Link href="/app/devices" aria-current={tab === "Your computers" || tab === "Devices" ? "page" : undefined} className={navLink(tab === "Your computers" || tab === "Devices")}>
+          Your computers
         </Link>
         <Link href="/app/account" aria-current={tab === "Account" ? "page" : undefined} className={navLink(tab === "Account")}>
           Account

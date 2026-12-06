@@ -16,8 +16,8 @@ export default function Requests({ me, ws }: { me: Me; ws: string }) {
   const closeReview = useCallback(() => setReview(null), [setReview]);
   const changed = useCallback(() => setReloadToken((t) => t + 1), []);
   return (
-    <Shell me={me} ws={ws} tab="Requests">
-      <h1 className={`${PAGE_H1} mb-5`}>Change requests</h1>
+    <Shell me={me} ws={ws} tab="Proposals">
+      <h1 className={`${PAGE_H1} mb-5`}>Goal proposals</h1>
       <Desk ws={ws} me={me.id} selectedId={review?.id ?? null} reloadToken={reloadToken} />
       <BudgetRequestsTab ws={ws} />
       {/* The drawers break words only where needed, so a short label ("Close", "Esc") never splits at 320. */}

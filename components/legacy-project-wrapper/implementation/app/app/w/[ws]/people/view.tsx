@@ -133,9 +133,9 @@ function TeamMembers({ ws, team, members, owner, me, onDone }: { ws: string; tea
 
 const SHARE_TIERS = [
   [1, "Work signals"],
-  [2, "Derived results (proposed)"],
-  [3, "Model-based goal suggestions (proposed)"],
-  [4, "Deliberate excerpts (proposed)"],
+  [2, "Derived results"],
+  [3, "Model-based goal suggestions"],
+  [4, "Deliberate excerpts"],
 ] as const;
 
 function SharingRestrictions({ ws }: { ws: string }) {
@@ -148,8 +148,8 @@ function SharingRestrictions({ ws }: { ws: string }) {
   const blockedTiers = settings.data?.blocked;
   return (
     <Panel title="Sharing restrictions">
-      <p className="mb-2 text-[14px] text-(--text-2)">Shared sessions send metadata by default. Work signals add repo-relative file paths, branch names, commit subjects and task or claim labels. A workspace block applies to everyone.</p>
-      <p className="mb-2 text-[14px] text-(--text-2)">A local Align server can receive finding, binding and limit IDs, goal versions, evidence labels, keyed digests and turn start times. Each excerpt sends only the text, named readers, purpose and expiry you confirm. Both choices are off by default.</p>
+      <p className="mb-2 text-[14px] text-(--text-2)">Shared sessions send basic activity metadata by default. Work signals add file paths, branch names, and commit subjects. Blocking an option here turns it off for everyone in this workspace.</p>
+      <p className="mb-2 text-[14px] text-(--text-2)">Derived results share compact check summaries with a local Align server. Deliberate excerpts share only the text, readers, purpose, and expiry that a teammate explicitly confirms. Both are off by default.</p>
       {settings.loading && <Loading />}
       <Err>{settings.error}</Err>
       <Err>{change.error}</Err>
@@ -170,7 +170,7 @@ function SharingRestrictions({ ws }: { ws: string }) {
               const model_check_blocked = e.target.checked;
               void change.run(() => api(url, { method: "PATCH", body: { model_check_blocked } }), settings.reload);
             }} />
-          Block model limit checks (proposed)
+          Block model limit checks
         </label>
       )}
       {settings.data && (
@@ -182,7 +182,7 @@ function SharingRestrictions({ ws }: { ws: string }) {
             setAddress(null);
           }, settings.reload);
         }}>
-          <Field label="Decision service address" hint="Both choices are off by default. Goal suggestions send the first prompt, branch, saved repository alias and eligible goal ids and titles. Limit checks send the final reply and the types and wording of applicable limits. Leave this blank to remove the address."
+          <Field label="Decision service address" hint="Both options are off by default. Goal suggestions use the opening prompt, branch, repository name, and matching goal titles. Limit checks use the final reply and matching goal limits. Leave this blank to clear the address."
             error={addressChange.error}>
             <Input type="url" maxLength={2048} disabled={addressChange.busy} value={address ?? savedAddress} onChange={(event) => {
               setAddress(event.target.value);

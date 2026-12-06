@@ -3262,7 +3262,7 @@ try {
   );
   check(
     "evidence (mcp): align_list_change_requests returns each request's links (with revision and how they were reported) and the snapshot Align recorded at its current revision",
-    mcpA?.evidence?.length === 2 && mcpA.evidence.map((e) => e.reported_as).sort().join() === "agent-reported,self-reported" && mcpA.evidence.every((e) => e.revision === 1 && typeof e.added_by.name.untrusted_text === "string") && mcpA.snapshot?.revision === 1 && mcpA.snapshot.recorded_by === "align" && typeof mcpA.snapshot.spend?.total?.est_list_usd_micros === "number" && /Recorded by Align at revision 1/.test(mcpList.text),
+    mcpA?.evidence?.length === 2 && mcpA.evidence.map((e) => e.reported_as).sort().join() === "agent-reported,self-reported" && mcpA.evidence.every((e) => e.revision === 1 && typeof e.added_by.name.untrusted_text === "string") && mcpA.snapshot?.revision === 1 && mcpA.snapshot.recorded_by === "align" && typeof mcpA.snapshot.spend?.total?.est_list_usd_micros === "number" && typeof mcpA.snapshot.spend?.total?.cost_usd === "string" && /Recorded by Align at revision 1/.test(mcpList.text),
     JSON.stringify(mcpA).slice(0, 400),
   );
   check(
@@ -4797,7 +4797,7 @@ try {
       await page.goto(`${BASE}/app/w/${A}/people`, { waitUntil: "networkidle0" });
       const restrictions = await page.waitForSelector('input[name="restrict-tier-2"]');
       await restrictions.click();
-      await page.waitForFunction(() => [...document.querySelectorAll("label")].some((l) => l.innerText === "Block Derived results (proposed)" && l.querySelector("input")?.checked));
+      await page.waitForFunction(() => [...document.querySelectorAll("label")].some((l) => l.innerText === "Block Derived results" && l.querySelector("input")?.checked));
       const phoneRestrictions = await page.evaluate(() => document.scrollingElement.scrollWidth <= innerWidth);
       const setTier = async (tier, checked) => {
         const selector = `input[name="restrict-tier-${tier}"]`;
@@ -4814,9 +4814,9 @@ try {
       check("LIM-2526 (390 px): all four independent settings survive reload",
         savedTiers.join() === "restrict-tier-1,restrict-tier-2,restrict-tier-3,restrict-tier-4", savedTiers);
       await page.click('input[name="restrict-tier-2"]');
-      await page.waitForFunction(() => [...document.querySelectorAll("label")].some((l) => l.innerText === "Block Derived results (proposed)" && l.querySelector("input:not(:checked)")));
+      await page.waitForFunction(() => [...document.querySelectorAll("label")].some((l) => l.innerText === "Block Derived results" && l.querySelector("input:not(:checked)")));
       check("LIM-2526 (Chrome 390px): a workspace owner can toggle sharing restrictions without horizontal scrolling", phoneRestrictions, page.url());
-      const modelLabel = 'Block Model-based goal suggestions (proposed)';
+      const modelLabel = 'Block Model-based goal suggestions';
       await page.click('input[name="restrict-tier-3"]');
       await page.waitForFunction((label) => [...document.querySelectorAll("label")].some((l) => l.innerText === label && l.querySelector("input")?.checked), {}, modelLabel);
       check("LIM-2527 (Chrome 390px): model suggestion restrictions fit and use a plain label",
@@ -5349,8 +5349,8 @@ try {
       const approvedText = await page.evaluate(() => document.body.innerText);
       const launchButtons = await page.evaluate(() => [...document.querySelectorAll("button")].map((b) => b.textContent));
       check(
-        "ui (Chrome, LIM-2472): the approve confirmation says approval is not launch (version 2 becomes the launched version only when someone launches it); after confirming the review says \"Recorded: you approved revision 1\", \"Approved, not launched\" and that approval is not launch (never \"It became version 2\" or \"agents on v2\") and offers Launch v2 and Not yet",
-        /Approval is not launch: version 2 becomes the launched version only when someone launches it\./.test(confirmText) && /Recorded: you approved revision 1\./.test(approvedText) && /Approved, not launched/.test(approvedText) && /Approval is not launch: version 2 becomes the launched version only when /.test(approvedText) &&
+        "ui (Chrome, LIM-2472): the approve confirmation says approval is not launch (version 2 becomes the launched version only when someone launches it); after confirming the review says \"Recorded: you approved revision 1\", \"Approved, not yet launched\" and that approval is not launch (never \"It became version 2\" or \"agents on v2\") and offers Launch v2 and Not yet",
+        /Approval is not launch: version 2 becomes the launched version only when someone launches it\./.test(confirmText) && /Recorded: you approved revision 1\./.test(approvedText) && /Approved, not yet launched/.test(approvedText) && /Approval is not launch: version 2 becomes the launched version only when /.test(approvedText) &&
           !approvedText.includes("It became version 2") && !/agents on v2/.test(approvedText) && launchButtons.includes("Launch v2") && launchButtons.includes("Not yet"),
         `${confirmText.slice(0, 600)} | ${approvedText.slice(0, 600)}`,
       );
@@ -8632,10 +8632,10 @@ try {
         await page.setViewport({ width: 1000, height: 844 });
         await page.setCookie(...HX.cookie.split("; ").map((c) => ({ name: c.slice(0, c.indexOf("=")), value: c.slice(c.indexOf("=") + 1), url: BASE })));
         await page.goto(`${BASE}/app/w/${HW}`, { waitUntil: "networkidle0" });
-        await page.waitForFunction(() => [...document.querySelectorAll('[data-needs="list"] li')].some((e) => e.innerText.includes("Approved, not launched")), { timeout: 15000 });
-        const hx = await page.$$eval('[data-needs="list"] li', (els) => els.map((e) => e.innerText).find((t) => t.includes("Approved, not launched")) ?? "");
+        await page.waitForFunction(() => [...document.querySelectorAll('[data-needs="list"] li')].some((e) => e.innerText.includes("Approved, not yet launched")), { timeout: 15000 });
+        const hx = await page.$$eval('[data-needs="list"] li', (els) => els.map((e) => e.innerText).find((t) => t.includes("Approved, not yet launched")) ?? "");
         const hxPage = await page.evaluate(() => document.body.innerText);
-        check("ui (Chrome, LIM-2472): the launcher's Home lists the approved change as \"Approved, not launched\", approved by them, with Launch v2 as its action; nothing says what agents are on", /Hedy Member's request, approved by you/.test(hx) && /Launch v2/.test(hx) && !/agents are still on/.test(hxPage), hx.slice(0, 400));
+        check("ui (Chrome, LIM-2472): the launcher's Home lists the approved change as \"Approved, not yet launched\", approved by them, with Launch v2 as its action; nothing says what agents are on", /Hedy Member's request, approved by you/.test(hx) && /Launch v2/.test(hx) && !/agents are still on/.test(hxPage), hx.slice(0, 400));
       } catch (e) {
         check("ui (Chrome) home launch run", false, e?.stack ?? e);
       } finally {
