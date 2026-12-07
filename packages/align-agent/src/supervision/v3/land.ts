@@ -4,6 +4,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { V3Db } from "./store.ts";
 import { V3Refusal } from "./types.ts";
@@ -64,20 +65,76 @@ export function pathBlocked(repoRoot: string, rel: string): boolean {
   return !safeRepoPath(rel) || pathKind(repoRoot, rel).kind === "blocked";
 }
 
-/** Checks whether disk content matches `want`, short-circuiting on size mismatch without reading huge files. */
-function matchesPath(repoRoot: string, rel: string, want: Buffer | null): { matched: boolean; mode: number | null } {
-  if (!safeRepoPath(rel)) return { matched: false, mode: null };
-  const info = pathKind(repoRoot, rel);
-  if (want === null) return { matched: info.kind === "absent", mode: null };
-  if (info.kind !== "file") return { matched: false, mode: null };
-  if (info.size !== want.byteLength) return { matched: false, mode: info.mode };
-  const full = path.join(repoRoot, ...rel.split("/"));
-  return { matched: fs.readFileSync(full).equals(want), mode: info.mode };
+/** `bytes` as git would check them out at `rel`, with line endings converted and filters run. */
+function checkoutForm(repoRoot: string, rel: string, bytes: Buffer, tmpDir: string): Buffer {
+  fs.mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
+  // A private object folder, so nothing is added to the repository's own objects.
+  const objects = fs.mkdtempSync(path.join(tmpDir, "objects-"));
+  try {
+    const env = gitEnv({ GIT_OBJECT_DIRECTORY: objects, GIT_LFS_SKIP_SMUDGE: "1" });
+    const id = git(repoRoot, ["hash-object", "-w", "--no-filters", "--stdin"], env, bytes);
+    return execFileSync("git", ["-C", repoRoot, ...SAFE_GIT_FLAGS, "cat-file", "--filters", `--path=${rel}`, id], {
+      env, maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
+    });
+  } finally {
+    fs.rmSync(objects, { recursive: true, force: true });
+  }
 }
 
-/** Paths whose current content differs from what the snapshot held. An empty list means the change applies cleanly. */
-export function conflictsWithWorkingTree(repoRoot: string, changes: readonly FileChange[]): string[] {
-  return changes.filter(c => !matchesPath(repoRoot, c.path, c.before).matched).map(c => c.path);
+interface DiskMatch {
+  readonly matched: boolean;
+  readonly mode: number | null;
+  readonly bytes: Buffer | null;
+  /** True when disk bytes matched the git checkout form of `want` rather than `want` verbatim. */
+  readonly converted: boolean;
+}
+
+/**
+ * Checks whether disk content matches `want`, short-circuiting on size mismatch without reading huge files when git
+ * checkout conversion does not produce the on-disk size. The snapshot holds git's stored form of each file, so a file
+ * git converts on checkout (line endings, a filter) matches when it is exactly what git would check out from `want`.
+ * Comparing the other way, through git's stored form of the disk bytes, is not enough: a filter that drops content on
+ * the way in (notebook outputs, a large-file pointer) would hide an edit and the apply would overwrite it.
+ */
+function matchOnDisk(repoRoot: string, rel: string, want: Buffer | null, tmpDir: string): DiskMatch {
+  if (!safeRepoPath(rel)) return { matched: false, mode: null, bytes: null, converted: false };
+  const info = pathKind(repoRoot, rel);
+  if (want === null) return { matched: info.kind === "absent", mode: null, bytes: null, converted: false };
+  if (info.kind !== "file") return { matched: false, mode: null, bytes: null, converted: false };
+  const full = path.join(repoRoot, ...rel.split("/"));
+  if (info.size === want.byteLength) {
+    const bytes = fs.readFileSync(full);
+    if (bytes.equals(want)) return { matched: true, mode: info.mode, bytes, converted: false };
+    try {
+      const converted = checkoutForm(repoRoot, rel, want, tmpDir);
+      if (bytes.equals(converted)) return { matched: true, mode: info.mode, bytes, converted: true };
+    } catch { /* fall through to mismatch */ }
+    return { matched: false, mode: info.mode, bytes, converted: false };
+  }
+  try {
+    const converted = checkoutForm(repoRoot, rel, want, tmpDir);
+    if (converted.byteLength !== info.size) return { matched: false, mode: info.mode, bytes: null, converted: false };
+    const bytes = fs.readFileSync(full);
+    if (bytes.equals(converted)) return { matched: true, mode: info.mode, bytes, converted: true };
+  } catch { /* fall through to mismatch */ }
+  return { matched: false, mode: info.mode, bytes: null, converted: false };
+}
+
+/** Exact byte check without checkout conversion, used for immediate pre-write and rollback checks. */
+function matchesExact(repoRoot: string, rel: string, want: Buffer | null): boolean {
+  if (!safeRepoPath(rel)) return false;
+  const info = pathKind(repoRoot, rel);
+  if (want === null) return info.kind === "absent";
+  if (info.kind !== "file" || info.size !== want.byteLength) return false;
+  return fs.readFileSync(path.join(repoRoot, ...rel.split("/"))).equals(want);
+}
+
+/**
+ * Paths whose current content differs from what the snapshot held. An empty list means the change applies cleanly.
+ * `tmpDir` holds a short-lived private object folder while a converted file is compared.
+ */
+export function conflictsWithWorkingTree(repoRoot: string, changes: readonly FileChange[], tmpDir = os.tmpdir()): string[] {
+  return changes.filter(c => !matchOnDisk(repoRoot, c.path, c.before, tmpDir).matched).map(c => c.path);
 }
 
 /** An existing file keeps its permission bits; only the executable bits follow the change. */
@@ -136,22 +193,51 @@ function put(
   writeAtomic(full, bytes, mode, options?.exclusive === true);
 }
 
-interface UndoFile { path: string; before: string | null; after: string | null; beforeMode: number | null; index: number }
+interface UndoFile {
+  path: string; before: string | null; after: string | null; beforeMode: number | null; index: number;
+  /** Mode Align wrote. Absent in entries made before it was recorded. */
+  afterMode?: number | null;
+}
 interface UndoRecord { files: UndoFile[]; createdDirs: string[] }
 
 export interface ApplyResult { readonly undoId: string; readonly files: readonly string[] }
 
 /**
+ * An apply that failed and could not put every file it wrote back. The files it names still hold the change; their
+ * undo entry and saved copies are kept, so `align v3 undo` restores them once the problem is fixed.
+ */
+export class ApplyLeftChanged extends V3Refusal {
+  readonly files: readonly string[];
+  constructor(files: readonly string[], what: string) {
+    super("apply_failed", what, "Fix the problem (for example free some disk space), then run `align v3 undo` to put them back.");
+    this.files = files;
+  }
+}
+
+/**
  * Writes the change into the working tree. The caller has already confirmed there are no conflicts; this checks
- * again, file by file, immediately before writing. Either every file is written or none is.
+ * again, file by file, immediately before writing. Either every file is written or none is, except when a file
+ * cannot be put back after a failed write: then ApplyLeftChanged names it and its undo entry stays.
  */
 export function applyToWorkingTree(db: V3Db, home: string, input: {
   repoRoot: string; conversationId: string; changes: readonly FileChange[]; now: number;
 }): ApplyResult {
   const { repoRoot, changes } = input;
-  const checked = changes.map(c => matchesPath(repoRoot, c.path, c.before));
+  const tmpDir = path.join(home, "tmp");
+  const checked = changes.map(c => matchOnDisk(repoRoot, c.path, c.before, tmpDir));
   const moved = changes.filter((_, i) => !checked[i]!.matched).map(c => c.path);
   if (moved.length) throw new V3Refusal("apply_failed", `These files changed while the request was running: ${moved.join(", ")}.`, "Ask again.");
+  // What is written. A file whose bytes on disk differ from the snapshot's copy of the same content is one git
+  // converts on checkout, so the new content gets the same conversion.
+  let out: (Buffer | null)[];
+  try {
+    out = changes.map((c, i) => {
+      if (c.after === null || !checked[i]!.converted) return c.after;
+      return checkoutForm(repoRoot, c.path, c.after, tmpDir);
+    });
+  } catch (err) {
+    throw new V3Refusal("apply_failed", `The change could not be prepared (${(err as Error).message}). Your files were left as they were.`, "Ask again.");
+  }
 
   const undoId = `u_${randomBytes(12).toString("hex")}`;
   const dir = path.join(home, "undo", undoId);
@@ -159,10 +245,13 @@ export function applyToWorkingTree(db: V3Db, home: string, input: {
   const record: UndoRecord = { files: [], createdDirs: [] };
   changes.forEach((c, index) => {
     const mode = checked[index]!.mode;
-    if (c.before) fs.writeFileSync(path.join(dir, `${index}.before`), c.before, { mode: 0o600 });
+    // The saved copy is what is on disk, which is what undo has to put back.
+    const before = checked[index]!.bytes;
+    const after = out[index]!;
+    if (before) fs.writeFileSync(path.join(dir, `${index}.before`), before, { mode: 0o600 });
     record.files.push({
-      path: c.path, index, before: c.before ? sha256(c.before) : null, after: c.after ? sha256(c.after) : null,
-      beforeMode: mode,
+      path: c.path, index, before: before ? sha256(before) : null, after: after ? sha256(after) : null,
+      beforeMode: mode, afterMode: after ? modeFor(mode, c.exec) : null,
     });
   });
   // The undo entry exists before the first write, so an interrupted apply can still be reversed.
@@ -175,33 +264,27 @@ export function applyToWorkingTree(db: V3Db, home: string, input: {
     changes.forEach((c, index) => {
       // Looked at again in the same instant it is replaced: a file saved since the first check is never overwritten,
       // and neither is anything reached through a link that appeared since.
-      if (!matchesPath(repoRoot, c.path, c.before).matched) { movedNow = c.path; throw new Error("it changed"); }
-      put(repoRoot, c.path, c.after, modeFor(checked[index]!.mode, c.exec), {
+      if (!matchesExact(repoRoot, c.path, checked[index]!.bytes)) { movedNow = c.path; throw new Error("it changed"); }
+      put(repoRoot, c.path, out[index]!, modeFor(checked[index]!.mode, c.exec), {
         createdDirs: record.createdDirs,
         exclusive: c.before === null,
       });
       written.push(index);
     });
   } catch (err) {
-    const rollbackFailed: string[] = [];
-    const unrestored: UndoFile[] = [];
-    const restoredIndices = new Set<number>();
+    const left = new Set<number>();
     for (const index of [...written].reverse()) {
       const c = changes[index]!;
+      const before = checked[index]!.bytes;
       const beforeMode = checked[index]!.mode ?? 0o644;
       try {
-        if (matchesPath(repoRoot, c.path, c.after).matched) {
-          put(repoRoot, c.path, c.before, beforeMode, { exclusive: c.after === null });
-          restoredIndices.add(index);
-        } else if (matchesPath(repoRoot, c.path, c.before).matched) {
-          restoredIndices.add(index);
-        } else {
-          rollbackFailed.push(c.path);
-          unrestored.push(record.files[index]!);
+        if (matchesExact(repoRoot, c.path, out[index]!)) {
+          put(repoRoot, c.path, before, beforeMode, { exclusive: out[index] === null });
+        } else if (!matchesExact(repoRoot, c.path, before)) {
+          left.add(index);
         }
       } catch {
-        rollbackFailed.push(c.path);
-        unrestored.push(record.files[index]!);
+        left.add(index);
       }
     }
     const remainingDirs: string[] = [];
@@ -210,23 +293,24 @@ export function applyToWorkingTree(db: V3Db, home: string, input: {
         if (fs.lstatSync(path.join(repoRoot, rel), { throwIfNoEntry: false })) remainingDirs.unshift(rel);
       }
     }
-    if (rollbackFailed.length === 0) {
-      db.prepare("UPDATE v3_undo SET state = 'undone' WHERE id = ?").run(undoId);
-      fs.rmSync(dir, { recursive: true, force: true });
-      if (movedNow !== null) throw new V3Refusal("apply_failed", `This file changed while the change was being written: ${movedNow}. Your files were left as they were.`, "Ask again.");
-      throw new V3Refusal("apply_failed", `The change could not be written (${(err as Error).message}). Your files were left as they were.`, "Check file permissions, then ask again.");
+    const why = movedNow !== null ? `${movedNow} changed while the change was being written` : `The change could not be written (${(err as Error).message})`;
+    if (left.size > 0) {
+      // Some files still hold the change. Their undo entry and saved copies stay, so undo can put them back later.
+      const files = record.files.filter(f => left.has(f.index));
+      for (const file of record.files) {
+        if (!left.has(file.index)) fs.rmSync(path.join(dir, `${file.index}.before`), { force: true });
+      }
+      const partial: UndoRecord = { files, createdDirs: remainingDirs };
+      db.prepare("UPDATE v3_undo SET files = ? WHERE id = ?").run(JSON.stringify(partial), undoId);
+      const paths = files.map(f => f.path);
+      throw new ApplyLeftChanged(paths, `${why}, and ${paths.length === 1 ? "this file" : "these files"} could not be put back: ${paths.join(", ")}. ` +
+        `${paths.length === 1 ? "It still holds" : "They still hold"} the change. Every other file was left as it was.`);
     }
-    // Some written files could not be rolled back cleanly: keep the undo entry applied and preserve their backups.
-    const keepIndices = new Set(unrestored.map(f => f.index));
-    for (const file of record.files) {
-      if (!keepIndices.has(file.index)) fs.rmSync(path.join(dir, `${file.index}.before`), { force: true });
-    }
-    const partial: UndoRecord = { files: unrestored, createdDirs: remainingDirs };
-    db.prepare("UPDATE v3_undo SET files = ? WHERE id = ?").run(JSON.stringify(partial), undoId);
-    const cause = movedNow !== null ? `${movedNow} changed while writing` : (err as Error).message;
-    throw new V3Refusal("apply_failed",
-      `The change could not be written (${cause}), and these files could not be restored automatically: ${rollbackFailed.join(", ")}.`,
-      "Check those files or run align_undo once they are writable.");
+    // Nothing of this apply is left, so neither is its undo entry: it would hide the apply before it from undo.
+    db.prepare("DELETE FROM v3_undo WHERE id = ?").run(undoId);
+    fs.rmSync(dir, { recursive: true, force: true });
+    if (movedNow !== null) throw new V3Refusal("apply_failed", `This file changed while the change was being written: ${movedNow}. Your files were left as they were.`, "Ask again.");
+    throw new V3Refusal("apply_failed", `${why}. Your files were left as they were.`, "Check file permissions, then ask again.");
   }
   db.prepare("UPDATE v3_undo SET files = ? WHERE id = ?").run(JSON.stringify(record), undoId);
   return { undoId, files: changes.map(c => c.path) };
@@ -237,7 +321,10 @@ export interface UndoResult {
   readonly not_restored: readonly { readonly path: string; readonly reason: string }[];
 }
 
-/** Reverses the most recent apply in this repository. A file is restored only while it still holds what Align wrote. */
+/**
+ * Reverses the most recent apply in this repository. A file is restored only while it still holds what Align wrote.
+ * A file that could not be written keeps its saved copy and its undo entry, so undo can be run again for it.
+ */
 export function undoLast(db: V3Db, home: string, repoRoot: string, now: number): UndoResult {
   expireUndo(db, home, now);
   const row = db.prepare(`SELECT id, files, state FROM v3_undo WHERE repo_root = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(repoRoot) as
@@ -253,10 +340,13 @@ export function undoLast(db: V3Db, home: string, repoRoot: string, now: number):
   for (const file of record.files) {
     const state = safeRepoPath(file.path) ? diskState(repoRoot, file.path) : { kind: "blocked" } as DiskState;
     const current = state.kind === "file" ? sha256(state.bytes) : state.kind === "absent" ? null : "blocked";
-    const modeMatches = file.before === null
-      ? state.kind === "absent"
-      : state.kind === "file" && (file.beforeMode === null || state.mode === file.beforeMode);
-    if (current === file.before && modeMatches) {
+    // A change to the executable bit alone leaves the bytes as they were, so the mode says whether it is still there.
+    const modeLeft = file.before !== null && file.before === file.after && state.kind === "file" && (
+      typeof file.afterMode === "number"
+        ? file.afterMode !== file.beforeMode && state.mode === file.afterMode
+        : file.beforeMode !== null && state.mode !== file.beforeMode
+    );
+    if (current === file.before && !modeLeft) {
       restored.push(file.path);
       fs.rmSync(path.join(dir, `${file.index}.before`), { force: true });
       continue;
@@ -266,9 +356,16 @@ export function undoLast(db: V3Db, home: string, repoRoot: string, now: number):
       remainingFiles.push(file);
       continue;
     }
+    let before: Buffer | null = null;
     try {
-      const before = file.before === null ? null : fs.readFileSync(path.join(dir, `${file.index}.before`));
-      if (before && sha256(before) !== file.before) throw new Error("the saved copy is damaged");
+      if (file.before !== null) before = fs.readFileSync(path.join(dir, `${file.index}.before`));
+      if (before && sha256(before) !== file.before) throw new Error("damaged");
+    } catch {
+      notRestored.push({ path: file.path, reason: "the saved copy is missing or damaged" });
+      remainingFiles.push(file);
+      continue;
+    }
+    try {
       // Re-verify right before writing so a concurrent edit or symlink swap is never overwritten.
       const recheck = safeRepoPath(file.path) ? diskState(repoRoot, file.path) : { kind: "blocked" } as DiskState;
       const recheckHash = recheck.kind === "file" ? sha256(recheck.bytes) : recheck.kind === "absent" ? null : "blocked";
@@ -281,7 +378,8 @@ export function undoLast(db: V3Db, home: string, repoRoot: string, now: number):
       restored.push(file.path);
       fs.rmSync(path.join(dir, `${file.index}.before`), { force: true });
     } catch (err) {
-      notRestored.push({ path: file.path, reason: (err as Error).message });
+      // The file still holds what Align wrote, so its saved copy is kept for the next undo.
+      notRestored.push({ path: file.path, reason: `it could not be written (${(err as Error).message}); run undo again once that is fixed` });
       remainingFiles.push(file);
     }
   }
@@ -361,7 +459,8 @@ export function landAsBranch(input: BranchInput): BranchResult {
   for (const item of [...input.overlay, ...input.changes]) {
     if (!safeRepoPath(item.path)) throw new V3Refusal("patch_out_of_scope", `The path ${item.path} cannot be written.`, "Ask again.");
   }
-  fs.mkdirSync(input.tmpDir, { recursive: true, mode: 0o700 });
+  // A folder this call makes is removed when it is done, so a landing leaves nothing behind. One it was given stays.
+  const madeTmp = fs.mkdirSync(input.tmpDir, { recursive: true, mode: 0o700 }) !== undefined;
   const workDir = fs.mkdtempSync(path.join(input.tmpDir, "branch-"));
   const index = path.join(workDir, `index-${randomBytes(8).toString("hex")}`);
   const env = gitEnv({ GIT_INDEX_FILE: index });
@@ -398,7 +497,7 @@ export function landAsBranch(input: BranchInput): BranchResult {
     return { branch, commit, parent };
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
-    if (path.basename(input.tmpDir).startsWith("branch-")) {
+    if (madeTmp || path.basename(input.tmpDir).startsWith("branch-")) {
       try { fs.rmdirSync(input.tmpDir); } catch { /* not empty or already gone */ }
     }
   }

@@ -9,8 +9,8 @@ import { endTurn, ensureRepoRule, historyShare, inRepoPaths, openTurn, preflight
 import type { AskIdentity, TurnContext } from "./ask.ts";
 import { appendHistory, readHistory } from "./conversations.ts";
 import {
-  applyToWorkingTree, branchSlug, conflictsWithWorkingTree, git, gitEnv, landAsBranch, pathBlocked, removeBranchIfUnchanged,
-  safeRepoPath, undoLast,
+  ApplyLeftChanged, applyToWorkingTree, branchSlug, conflictsWithWorkingTree, git, gitEnv, landAsBranch, pathBlocked,
+  removeBranchIfUnchanged, safeRepoPath, undoLast,
 } from "./land.ts";
 import type { BranchResult, FileChange, UndoResult } from "./land.ts";
 import { REDACTED, mostlyRedacted, redactForEgress } from "./redact.ts";
@@ -84,7 +84,20 @@ const SCOPE_PATCH_FILES = 200;
 const MAX_DIFF_CHARS = 60_000;
 const MAX_TEST_CHARS = 16_000;
 const DROPPED_OUTPUT = "[This earlier output was dropped to stay within the size limit. Run the tool again if you need it.]";
-const HOOK_DIRECTORIES = [".husky", ".githooks"];
+/** Folders hook managers run scripts from by default: husky, plain git setups, and lefthook's script folders. */
+const HOOK_DIRECTORIES = [".husky", ".githooks", ".lefthook", ".lefthook-local"];
+/**
+ * Files that hook managers read on every run to decide which commands git runs (pre-commit, lefthook, husky 4,
+ * simple-git-hooks). Changing one is the same as writing a hook.
+ */
+const HOOK_SETTINGS_FILES = new Set([
+  ".pre-commit-config.yaml", ".pre-commit-config.yml",
+  ...["lefthook", ".lefthook", "lefthook-local", ".lefthook-local"].flatMap(name => ["yml", "yaml", "json", "toml"].map(ext => `${name}.${ext}`)),
+  ...[".huskyrc", ".huskyrc.json", ".huskyrc.yaml", ".huskyrc.yml", ".huskyrc.js", ".huskyrc.cjs", "husky.config.js", "husky.config.cjs"],
+  ...["simple-git-hooks", ".simple-git-hooks"].flatMap(name => ["json", "js", "cjs", "mjs"].map(ext => `${name}.${ext}`)),
+]);
+/** package.json keys hook managers run commands from: husky 4, simple-git-hooks, pre-commit, yorkie. ghooks reads config.ghooks. */
+const PACKAGE_HOOK_KEYS = ["husky", "simple-git-hooks", "pre-commit", "precommit", "gitHooks"];
 
 export interface ChangeRequest extends AskIdentity {
   readonly instruction: string;
@@ -283,8 +296,37 @@ export function hookDirectories(repoRoot: string): string[] {
   return dirs;
 }
 
-const under = (dir: string, rel: string): boolean => dir === "." ? !rel.includes("/") && GIT_HOOK_NAMES.has(rel.toLowerCase())
-  : rel.toLowerCase() === dir.toLowerCase() || rel.toLowerCase().startsWith(`${dir.toLowerCase()}/`);
+/**
+ * A name as the file system may match it. The default macOS disk ignores case with Unicode's rules, so `.huſky` (long
+ * s) opens `.husky` although toLowerCase keeps them apart. This folds at least as much as the disk does: compatibility
+ * forms, accents and case, on both sides of every comparison. Folding too much only leaves a look-alike file out.
+ */
+const fold = (name: string): string => name.normalize("NFKD").replace(/\p{M}/gu, "").toUpperCase().toLowerCase();
+
+const under = (dir: string, rel: string): boolean => dir === "." ? !rel.includes("/") && GIT_HOOK_NAMES.has(fold(rel))
+  : fold(rel) === fold(dir) || fold(rel).startsWith(`${fold(dir)}/`);
+
+const isHookSettings = (rel: string): boolean => HOOK_SETTINGS_FILES.has(fold(rel.slice(rel.lastIndexOf("/") + 1)));
+
+/**
+ * The hook settings a package.json holds, as comparable text, or "" when it holds none. A missing file, or one that
+ * does not parse, holds none: no tool can read it. So adding or deleting a package.json without hook keys is ordinary.
+ */
+function packageHooks(bytes: Buffer | null): string {
+  if (bytes === null) return "";
+  try {
+    const pkg: unknown = JSON.parse(bytes.toString("utf8"));
+    if (typeof pkg !== "object" || pkg === null) return "";
+    const record = pkg as Record<string, unknown>;
+    const config = record.config as Record<string, unknown> | undefined;
+    const values = [...PACKAGE_HOOK_KEYS.map(key => record[key]), typeof config === "object" && config !== null ? config.ghooks : undefined];
+    return values.every(v => v === undefined) ? "" : JSON.stringify(values);
+  } catch { return ""; }
+}
+const changesPackageHooks = (rel: string, before: Buffer | null, after: Buffer | null): boolean =>
+  fold(rel.slice(rel.lastIndexOf("/") + 1)) === "package.json" && packageHooks(before) !== packageHooks(after);
+const HOOK_SETTINGS = "settings for a tool that runs git hooks";
+const PLACEHOLDER = `it contains the ${REDACTED} placeholder, which is not a real value`;
 
 /** Paths git would ignore in this repository. Generated files such as caches and build output are not part of a change. */
 function ignoredPaths(repoRoot: string, paths: readonly string[]): Set<string> {
@@ -311,18 +353,26 @@ function mergeOntoReal(tmpDir: string, real: Buffer, seed: Buffer, edited: Buffe
   }
 }
 
-/** A unified diff of the checked changes, built from already-redacted before/after content so secrets are never sliced. */
-function renderDiff(tmpDir: string, changes: readonly FileChange[]): string {
+/**
+ * One side of a file as the diff shows it. Secrets are removed with the whole file in view: a hunk shows only a few
+ * lines, and a piece of a key without its BEGIN line, or in a hunk header, is not recognizable as one on its own.
+ */
+function shownSide(bytes: Buffer): Buffer {
+  const r = redactForEgress(bytes.toString("utf8"));
+  return r.count === 0 ? bytes : Buffer.from(r.text, "utf8");
+}
+
+/** A unified diff of the checked changes, built from already-redacted before/after content so secrets are never sliced. `wasExec` is the old executable bit. */
+function renderDiff(tmpDir: string, changes: readonly FileChange[], wasExec: (rel: string) => boolean): string {
   if (changes.length === 0) return "";
   const dir = fs.mkdtempSync(path.join(tmpDir, "diff-"));
   try {
     for (const change of changes) {
-      for (const [side, bytes] of [["a", change.before], ["b", change.after]] as const) {
+      for (const [side, bytes, exec] of [["a", change.before, wasExec(change.path)], ["b", change.after, change.exec]] as const) {
         if (bytes === null) continue;
-        const redacted = Buffer.from(redactForEgress(bytes.toString("utf8")).text, "utf8");
         const file = path.join(dir, side, ...change.path.split("/"));
         fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, redacted, { mode: change.exec && side === "b" ? 0o755 : 0o644 });
+        fs.writeFileSync(file, shownSide(bytes), { mode: exec ? 0o755 : 0o644 });
       }
     }
     for (const side of ["a", "b"]) fs.mkdirSync(path.join(dir, side), { recursive: true });
@@ -395,9 +445,10 @@ async function collectChanges(rt: V3Runtime, session: RunnerSession, snapshot: S
   const hooks = hookDirectories(repoRoot);
   const submodules = snapshot.excluded.filter(e => e.reason === "submodule").map(e => e.path);
   const safe = candidates.filter(c => {
-    const reason = !safeRepoPath(c.path) ? "inside .git or not a plain repository path"
+    const reason = !safeRepoPath(c.path) || c.path.split("/").some(part => fold(part) === ".git") ? "inside .git or not a plain repository path"
       : hooks.some(dir => under(dir, c.path)) ? "a git hook"
-      : c.path === ".gitmodules" || submodules.some(dir => under(dir, c.path)) ? "part of a submodule"
+      : isHookSettings(c.path) ? HOOK_SETTINGS
+      : fold(c.path) === ".gitmodules" || submodules.some(dir => under(dir, c.path)) ? "part of a submodule"
       : isDenyListed(c.path) ? "a file that holds secrets by convention"
       : pathBlocked(repoRoot, c.path) ? "reached through a link that may leave the repository"
       : c.kind !== "deleted" && c.size > MAX_CHANGED_FILE_BYTES ? "larger than 1 MB"
@@ -447,7 +498,11 @@ async function collectChanges(rt: V3Runtime, session: RunnerSession, snapshot: S
   const rawChanges: FileChange[] = [];
   for (const c of wanted) {
     const seeded = seed.files.get(c.path);
-    if (c.kind === "deleted") { rawChanges.push({ path: c.path, before: seeded!.raw, after: null, exec: false }); continue; }
+    if (c.kind === "deleted") {
+      if (changesPackageHooks(c.path, seeded!.raw, null)) { dropped.push({ path: c.path, reason: HOOK_SETTINGS }); continue; }
+      rawChanges.push({ path: c.path, before: seeded!.raw, after: null, exec: false });
+      continue;
+    }
     const edited = contents.get(c.path);
     if (!edited) { dropped.push({ path: c.path, reason: "could not be read back from the container" }); continue; }
     if (edited.byteLength > MAX_CHANGED_FILE_BYTES) { dropped.push({ path: c.path, reason: "larger than 1 MB" }); continue; }
@@ -472,6 +527,9 @@ async function collectChanges(rt: V3Runtime, session: RunnerSession, snapshot: S
         dropped.push({ path: c.path, reason: "it exists in the repository but was not part of what was shared" });
         continue;
       }
+      // The model only ever saw [redacted] where a secret was. Copied anywhere, it would land as the literal text.
+      if (countMarkers(edited.toString("utf8")) > 0) { dropped.push({ path: c.path, reason: PLACEHOLDER }); continue; }
+      if (changesPackageHooks(c.path, null, edited)) { dropped.push({ path: c.path, reason: HOOK_SETTINGS }); continue; }
       rawChanges.push({ path: c.path, before: null, after: edited, exec: c.exec });
       continue;
     }
@@ -481,6 +539,9 @@ async function collectChanges(rt: V3Runtime, session: RunnerSession, snapshot: S
       if (after === null) { dropped.push({ path: c.path, reason: "the edit touched a line where a secret had been removed" }); continue; }
     }
     if (after.equals(seeded!.raw) && c.exec === seeded!.exec) continue;
+    // Counted against the real file, which may hold the text legitimately; a clean merge keeps a copied placeholder.
+    if (countMarkers(after.toString("utf8")) > countMarkers(seeded!.raw.toString("utf8"))) { dropped.push({ path: c.path, reason: PLACEHOLDER }); continue; }
+    if (changesPackageHooks(c.path, seeded!.raw, after)) { dropped.push({ path: c.path, reason: HOOK_SETTINGS }); continue; }
     rawChanges.push({ path: c.path, before: seeded!.raw, after, exec: c.exec });
   }
 
@@ -506,8 +567,31 @@ async function collectChanges(rt: V3Runtime, session: RunnerSession, snapshot: S
       for (const ch of group) dropped.push({ path: ch.path, reason: "collides with another path differing only in letter case" });
     }
   }
-  changes.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  return { changes, dropped, ignored: ignored.size };
+  // On a disk that ignores case the addition half of a rename or type replacement is often left out above. Links and
+  // special files the container made never became candidates, and a file replaced by a folder holding only a link is one.
+  const writing = new Set(changes.map(c => c.path));
+  const notWritten = [
+    ...candidates.filter(c => c.kind === "added" && !writing.has(c.path)).map(c => c.path),
+    ...(listing.files as Frame[]).filter(e => typeof e.path === "string" && e.type !== "file").map(e => e.path as string),
+  ];
+  const kept = withoutLoneDeletions(changes, notWritten, dropped);
+  kept.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return { changes: kept, dropped, ignored: ignored.size };
+}
+
+/**
+ * A rename that only changes case, or a file that became a folder or the reverse, arrives as a deletion plus an
+ * addition at a related path. When the addition is not written, the deletion does not land alone either, or it would
+ * remove the person's file with nothing in its place. `notWritten` is every path the container has that will not land.
+ */
+function withoutLoneDeletions(changes: readonly FileChange[], notWritten: readonly string[], dropped: Dropped[]): FileChange[] {
+  const related = (a: string, b: string): boolean => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+  return changes.filter(c => {
+    if (c.after !== null) return true;
+    const partner = notWritten.find(p => related(fold(p), fold(c.path)));
+    if (partner) dropped.push({ path: c.path, reason: `deleting it goes with adding ${partner}, which was left out` });
+    return !partner;
+  });
 }
 
 /** Uncommitted tracked work in shared files, as the first commit of a branch. Excluded, mostly-redacted and untracked files stay out. */
@@ -541,7 +625,15 @@ function overlayFor(snapshot: Snapshot, seed: Seed): { path: string; content: Bu
 
 // ---- The pipeline --------------------------------------------------------------------------------------------------
 
-interface Landed { readonly how: "applied" | "branch" | "none"; readonly branch: BranchResult | null; readonly why: string | null; readonly undoId: string | null }
+interface Landed {
+  readonly how: "applied" | "branch" | "none"; readonly branch: BranchResult | null; readonly why: string | null; readonly undoId: string | null;
+  /** Files of uncommitted work committed under a branch's change. */
+  readonly overlay: number;
+  /** Those of them that hold secrets, which the person may never have meant to commit. */
+  readonly overlaySecrets: readonly string[];
+  /** Files a failed apply wrote and could not put back. They still hold the change, and `align v3 undo` restores them. */
+  readonly leftChanged?: readonly string[];
+}
 
 /** One change, start to finish. Throws V3Refusal with a reason and the one next step. */
 export async function change(rt: V3Runtime, request: ChangeRequest): Promise<ChangeResult> {
@@ -662,7 +754,8 @@ export async function change(rt: V3Runtime, request: ChangeRequest): Promise<Cha
       if (typeof decided === "string") {
         if (large) throw refusalFor("patch_out_of_scope");
         for (const c of outside) dropped.push({ path: c.path, reason: "outside the files that were asked for, and not approved" });
-        changes = changes.filter(c => inRepoPaths(scope, c.path));
+        // A declined addition can be the other half of a deletion inside the paths, such as a case-only rename.
+        changes = withoutLoneDeletions(changes.filter(c => inRepoPaths(scope, c.path)), outside.filter(c => c.before === null).map(c => c.path), dropped);
       }
     }
 
@@ -670,7 +763,10 @@ export async function change(rt: V3Runtime, request: ChangeRequest): Promise<Cha
     const landed = land(rt, ctx, request, instruction.text, snapshot, seed, changes, incomplete);
 
     try {
-      const doc = describe({ summary, changes, dropped, ignored: checked.ignored, landed, incomplete, test, leftOut: seed.leftOut, tmpDir: path.join(cfg.home, "tmp") });
+      const doc = describe({
+        summary, changes, dropped, ignored: checked.ignored, landed, incomplete, test, leftOut: seed.leftOut,
+        tmpDir: path.join(cfg.home, "tmp"), wasExec: rel => seed.raw.get(rel)?.exec ?? false,
+      });
       const answer = returnToHarness(rt, ctx, steps, doc);
       const remembered = clip(redactForEgress(`${summary}\n\nFiles changed: ${changes.map(c => c.path).join(", ") || "none"}`).text, 8_000);
       // What is remembered is the instruction, not the file list: the next turn sends the repository as it is then.
@@ -710,33 +806,37 @@ export async function change(rt: V3Runtime, request: ChangeRequest): Promise<Cha
 /** `asked` is the instruction with secrets removed: a branch name and a commit subject are kept and may be pushed. */
 function land(rt: V3Runtime, ctx: TurnContext, request: ChangeRequest, asked: string, snapshot: Snapshot, seed: Seed, changes: FileChange[], incomplete: boolean): Landed {
   const { cfg, db } = rt;
-  if (changes.length === 0) return { how: "none", branch: null, why: null, undoId: null };
-  const moved = conflictsWithWorkingTree(snapshot.repoRoot, changes);
+  if (changes.length === 0) return { how: "none", branch: null, why: null, undoId: null, overlay: 0, overlaySecrets: [] };
+  const moved = conflictsWithWorkingTree(snapshot.repoRoot, changes, path.join(cfg.home, "tmp"));
   let why = request.land === "branch" ? "a branch was asked for"
     : incomplete ? "the work stopped at a limit before it was finished"
     : hasCaseOnlyRename(changes) ? "it includes a case-only rename"
     : moved.length > 0 ? `${moved.length === 1 ? "this file" : "these files"} changed while the request was running: ${moved.join(", ")}`
     : null;
+  let leftChanged: readonly string[] = [];
   if (why === null) {
     try {
       const applied = applyToWorkingTree(db, cfg.home, { repoRoot: snapshot.repoRoot, conversationId: ctx.turn.conversationId, changes, now: cfg.now() });
-      return { how: "applied", branch: null, why: null, undoId: applied.undoId };
+      return { how: "applied", branch: null, why: null, undoId: applied.undoId, overlay: 0, overlaySecrets: [] };
     } catch (err) {
       // A file saved in the instant the change was being written, or a tree that cannot be written: the working tree
-      // is as the person left it, and the finished work is kept as a branch instead of being thrown away.
+      // is as the person left it, and the finished work is kept as a branch instead of being thrown away. When some
+      // files could not be put back, the branch is still made and the result names them.
       if (!(err instanceof V3Refusal) || err.code !== "apply_failed") throw err;
       why = "the working tree changed or could not be written while the change was being applied";
+      if (err instanceof ApplyLeftChanged) leftChanged = err.files;
     }
   }
   const subject = (asked.split("\n").find(line => line.trim()) ?? "Requested change").trim().slice(0, 72);
   const overlay = overlayFor(snapshot, seed);
+  const overlaySecrets = overlay.filter(o => o.content !== null && (seed.files.get(o.path)?.redactions ?? 0) > 0).map(o => o.path);
   for (let attempt = 0; ; attempt++) {
     try {
       const branch = landAsBranch({
         repoRoot: snapshot.repoRoot, baseCommit: snapshot.baseCommit, overlay, changes, slug: branchSlug(asked), subject,
         tmpDir: path.join(cfg.home, "tmp", `branch-${randomBytes(4).toString("hex")}`),
       });
-      return { how: "branch", branch, why, undoId: null };
+      return { how: "branch", branch, why, undoId: null, overlay: overlay.length, overlaySecrets, leftChanged };
     } catch (err) {
       if (!(err instanceof V3Refusal) || err.code !== "branch_exists" || attempt >= 4) throw err;
     }
@@ -746,12 +846,23 @@ function land(rt: V3Runtime, ctx: TurnContext, request: ChangeRequest, asked: st
 function describe(input: {
   summary: string; changes: readonly FileChange[]; dropped: readonly Dropped[]; ignored: number; landed: Landed; incomplete: boolean;
   test: { command: string; exitCode: number | null; timedOut: boolean; output: string } | null; leftOut: readonly Dropped[]; tmpDir: string;
+  wasExec: (rel: string) => boolean;
 }): string {
   const { changes, landed } = input;
   const lines: string[] = [];
   lines.push(input.summary.trim() || "(The model gave no summary.)", "");
   if (landed.how === "applied") lines.push(`Applied to the working tree: ${changes.length} ${changes.length === 1 ? "file" : "files"}. Nothing was staged or committed. align_undo reverses it.`);
-  else if (landed.how === "branch") lines.push(`Saved as the branch ${landed.branch!.branch} because ${landed.why}. The working tree was not touched.`);
+  else if (landed.how === "branch") {
+    const left = landed.leftChanged ?? [];
+    lines.push(left.length === 0 ? `Saved as the branch ${landed.branch!.branch} because ${landed.why}. The working tree was not touched.`
+      : `Saved as the branch ${landed.branch!.branch} because ${landed.why}. ${left.length === 1 ? "This file" : "These files"} could not be put back and still ${left.length === 1 ? "holds" : "hold"} the change: ${left.join(", ")}. Every other file was left as it was. Fix the problem (for example free some disk space), then run \`align v3 undo\` to put ${left.length === 1 ? "it" : "them"} back.`);
+    if (landed.overlay > 0) lines.push(`Uncommitted work in the working tree (${landed.overlay} ${landed.overlay === 1 ? "file" : "files"}) is the commit under it.`);
+    // Worded so the names do not follow "secrets:", which the egress pass would take for a value and remove.
+    const held = landed.overlaySecrets;
+    if (held.length > 0) {
+      lines.push(`Before you push the branch, check ${held.join(", ")}. ${held.length === 1 ? "It holds" : "They hold"} secrets, and that commit includes uncommitted changes to ${held.length === 1 ? "it" : "them"}.`);
+    }
+  }
   else lines.push("No file was changed.");
   if (input.incomplete) lines.push("The work stopped at the step or time limit, so it may be unfinished.");
   if (changes.length > 0) {
@@ -770,7 +881,7 @@ function describe(input: {
     const testOut = clip(redactForEgress(input.test.output.trim()).text, MAX_TEST_CHARS);
     lines.push("", `Test command: ${testCmd}`, `Result: ${verdict}`, testOut);
   }
-  const diff = renderDiff(input.tmpDir, changes);
+  const diff = renderDiff(input.tmpDir, changes, input.wasExec);
   if (diff) lines.push("", "Diff:", clip(redactForEgress(diff).text, MAX_DIFF_CHARS));
   return lines.join("\n");
 }

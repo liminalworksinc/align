@@ -12,7 +12,7 @@ import type { TestContext } from "node:test";
 import { REDACTED, redactForEgress } from "../../src/supervision/v3/redact.ts";
 import {
   buildSnapshot, eachSnapshotFile, isBinary, isDenyListed, materializeSnapshot, MAX_FILE_BYTES, narrowSnapshot, readSnapshotFile,
-  renderSelection, selectForBudget, snapshotCounts, snapshotDiff,
+  renderSelection, selectForBudget, setGitTimeoutForTests, snapshotCounts, snapshotDiff,
 } from "../../src/supervision/v3/snapshot.ts";
 import { V3Refusal } from "../../src/supervision/v3/types.ts";
 import type { Selection, Snapshot } from "../../src/supervision/v3/types.ts";
@@ -624,10 +624,13 @@ test("the deny list and the binary test behave as documented", () => {
     "release.keystore", "app.jks", "id_rsa", "id_rsa.pub", "home/id_ed25519", "id_ecdsa_old", ".npmrc", ".netrc", ".pypirc",
     "credentials.json", "gcp/credentials-prod.json", "infra/terraform.tfstate", "infra/prod.tfvars", ".aws/config",
     "home/.ssh/known_hosts", ".gnupg/pubring.kbx",
+    // `.env*` is every name that starts with `.env`, not only `.env` and `.env.<something>`.
+    ".envrc", "config/.envrc", ".env-staging", ".env_prod", ".ENVRC",
   ]) assert.equal(isDenyListed(denied), true, denied);
   for (const allowed of [
     ".env.example", ".env.sample", "sub/.env.example", "src/env.ts", "docs/pem.md", "keys.ts", "src/credentials.ts",
-    "credentials/readme.md", "environment.yml", "aws/config.ts", "ssh/config", "README.md",
+    "credentials/readme.md", "environment.yml", "aws/config.ts", "ssh/config", "README.md", "app.env",
+    "dotenv.ts",
   ]) assert.equal(isDenyListed(allowed), false, allowed);
 
   assert.equal(isBinary(Buffer.from("plain text, with an accent: é\n")), false);
@@ -1158,4 +1161,176 @@ test("pre-redacted diffing prevents --unified=3 from slicing multiline PEMs and 
   assert.ok(rendered.includes("+export const port = 9090;"));
   assert.ok(!rendered.includes("src/secrets.txt"));
   for (const line of pemLines) assert.equal(rendered.includes(line), false, `PEM line leaked into selection: ${line}`);
+});
+
+test("a changed tracked file over the size limit is left out before it is copied into the cache", (t) => {
+  const { repo, cache } = fixture(t);
+  write(repo, "app.ts", "export const app = 1;\n");
+  write(repo, "data.bin", "small committed version\n");
+  commitAll(repo, "base");
+  write(repo, "app.ts", "export const app = 2;\n");
+  const rng = seeded(0x5a4e0031);
+  const large = Buffer.from(Array.from({ length: MAX_FILE_BYTES + 4096 }, () => ALNUM.charCodeAt(Math.floor(rng() * ALNUM.length))));
+  write(repo, "data.bin", large);
+
+  const snapshot = assertUntouched(repo, () => buildSnapshot(repo, { cacheDir: cache }));
+  assert.equal(reasonOf(snapshot, "data.bin"), "too_large");
+  assert.deepEqual(paths(snapshot), ["app.ts"]);
+  assert.deepEqual(treePaths(snapshot), ["app.ts"], "the older, smaller version is not sent in its place");
+  const id = git(repo, "hash-object", "data.bin").trim();
+  const inCache = (): boolean => {
+    try {
+      execFileSync("git", ["cat-file", "-e", id], { cwd: repo, stdio: "ignore", env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_OBJECT_DIRECTORY: snapshot.objectDir } });
+      return true;
+    } catch { return false; }
+  };
+  assert.equal(inCache(), false, "the large file's content is not in the cache");
+
+  // The answer kept for this tree says the same thing when it is read back.
+  const again = buildSnapshot(repo, { cacheDir: cache });
+  assert.deepEqual(again, snapshot);
+  const selection = selectForBudget(again, "review", 1024 * 1024);
+  assert.deepEqual((selection.diff ?? "").match(/^diff --git .*$/gm), ["diff --git a/app.ts b/app.ts"]);
+  assert.ok(selection.leftOut.some((left) => left.path === "data.bin" && left.reason === "too_large"));
+});
+
+test("a changed file that is mostly secrets is left out of the diff as well as the files", (t) => {
+  const { repo, cache } = fixture(t);
+  const rng = seeded(0x5a4e0032);
+  write(repo, "app.ts", "export const app = 1;\n");
+  write(repo, "cfg", "a file that becomes a folder\n");
+  commitAll(repo, "base");
+  write(repo, "app.ts", "export const app = 2;\n");
+  const keys = (): string => Array.from({ length: 20 }, (_, n) => `K${n}_API_KEY=${mixed(rng, 40)}`).join("\n") + "\n";
+  write(repo, "keys.txt", keys());
+  fs.rmSync(path.join(repo, "cfg"));
+  write(repo, "cfg/keys.txt", keys());
+
+  const snapshot = buildSnapshot(repo, { cacheDir: cache, forSelection: true });
+  const selection = selectForBudget(snapshot, "review the change", 1024 * 1024);
+  const rendered = assertAccounted(snapshot, selection, 1024 * 1024);
+  assert.deepEqual(selection.leftOut, [
+    { path: "cfg/keys.txt", reason: "mostly_redacted" }, { path: "keys.txt", reason: "mostly_redacted" },
+  ]);
+  assert.deepEqual(selection.included.map((file) => file.path), ["app.ts"]);
+  assert.ok(selection.diff?.includes("+export const app = 2;"), "the other change is still shown");
+  assert.doesNotMatch(rendered, /API_KEY/, "neither file reaches the request through the diff");
+  assert.doesNotMatch(rendered, /keys\.txt/);
+});
+
+test("a committed file that is mostly secrets does not come back in the diff when it is moved or deleted", (t) => {
+  const { repo, cache } = fixture(t);
+  const rng = seeded(0x5a4e0033);
+  const keys = (): string => Array.from({ length: 20 }, (_, n) => `K${n}_API_KEY=${mixed(rng, 40)}`).join("\n") + "\n";
+  write(repo, "app.ts", "export const app = 1;\n");
+  write(repo, "keys.txt", keys());
+  write(repo, "old/keys.txt", keys());
+  write(repo, "gone/keys.txt", keys());
+  commitAll(repo, "base");
+  write(repo, "app.ts", "export const app = 2;\n");
+  // A move with the same content, a move into a file named like the folder it left, and a plain deletion.
+  fs.mkdirSync(path.join(repo, "sec"));
+  fs.renameSync(path.join(repo, "keys.txt"), path.join(repo, "sec/keys2.txt"));
+  const moved = fs.readFileSync(path.join(repo, "old/keys.txt"));
+  fs.rmSync(path.join(repo, "old"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "old"), moved);
+  fs.rmSync(path.join(repo, "gone"), { recursive: true });
+
+  const snapshot = buildSnapshot(repo, { cacheDir: cache, forSelection: true });
+  const selection = selectForBudget(snapshot, "review the change", 1024 * 1024);
+  const rendered = assertAccounted(snapshot, selection, 1024 * 1024);
+  assert.ok(selection.diff?.includes("+export const app = 2;"), "the other change is still shown");
+  assert.deepEqual(selection.included.map((file) => file.path), ["app.ts"]);
+  assert.doesNotMatch(rendered, /API_KEY/, "no old text of the secrets files reaches the request through the diff");
+  assert.doesNotMatch(rendered, new RegExp(REDACTED.replace(/[[\]]/g, "\\$&")), "not even as redacted lines");
+});
+
+test("the files of a change are judged for secrets only up to a fixed total, and past it the diff is dropped", (t) => {
+  const { repo, cache } = fixture(t);
+  // More text in changed files than is read to judge them, each changed by one line, so the diff itself is small.
+  // Each file's content differs from the others, as content that is the same is read once.
+  const line = "export const value = 'plain generated text that holds nothing secret at all';\n";
+  const body = line.repeat(Math.floor((MAX_FILE_BYTES - 1024) / line.length));
+  const count = Math.ceil((16 * 1024 * 1024) / body.length) + 1;
+  for (let n = 0; n < count; n++) write(repo, `gen/file${n}.ts`, `// file ${n}, version 1\n${body}`);
+  commitAll(repo, "base");
+  for (let n = 0; n < count; n++) write(repo, `gen/file${n}.ts`, `// file ${n}, version 2\n${body}`);
+
+  const snapshot = buildSnapshot(repo, { cacheDir: cache, forSelection: true });
+  const selection = selectForBudget(snapshot, "review the change", 1024 * 1024);
+  assertAccounted(snapshot, selection, 1024 * 1024);
+  assert.equal(selection.diff, null, "a diff whose files were not all judged is dropped, never sent unjudged");
+});
+
+/** Put a `git` first on the PATH that says its programs are in `execDir`, where `program` is the one started. */
+function gitOnPath(t: TestContext, base: string, program: string): string {
+  const realGit = fs.realpathSync(path.join(git(base, "--exec-path").trim(), "git"));
+  const bin = path.join(base, "bin");
+  const execDir = path.join(base, "cellar", "v1", "libexec");
+  write(bin, "git", `#!/bin/sh\nif [ "$1" = "--exec-path" ]; then echo "${execDir}"; exit 0; fi\nexec "${realGit}" "$@"\n`, 0o755);
+  write(execDir, "git", program.replaceAll("REAL_GIT", realGit), 0o755);
+  const saved = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${saved ?? ""}`;
+  t.after(() => { process.env.PATH = saved; });
+  return execDir;
+}
+
+test("the git program found earlier is looked for again when it has gone, as after an upgrade", (t) => {
+  const { base, repo, cache } = fixture(t);
+  write(repo, "a.txt", "one\n");
+  const head = commitAll(repo, "base");
+  const execDir = gitOnPath(t, base, "#!/bin/sh\nexec \"REAL_GIT\" \"$@\"\n");
+  assert.equal(buildSnapshot(repo, { cacheDir: cache }).baseCommit, head);
+  // The upgrade removes the old version's folder. The PATH is the same.
+  fs.rmSync(path.join(base, "cellar"), { recursive: true });
+  assert.equal(fs.existsSync(execDir), false);
+  write(repo, "a.txt", "two\n");
+  const after = buildSnapshot(repo, { cacheDir: cache });
+  assert.equal(after.baseCommit, head);
+  assert.equal(text(after, "a.txt"), "two\n");
+});
+
+test("a git command that does not finish is stopped, and the snapshot fails instead of waiting", (t) => {
+  const { base, repo, cache } = fixture(t);
+  write(repo, "a.txt", "one\n");
+  commitAll(repo, "base");
+  write(repo, "a.txt", "two\n");
+  // Stands in for a filter program that waits on a lock or a stalled disk.
+  gitOnPath(t, base, "#!/bin/sh\nfor arg in \"$@\"; do if [ \"$arg\" = add ]; then exec sleep 8; fi; done\nexec \"REAL_GIT\" \"$@\"\n");
+  setGitTimeoutForTests(500);
+  t.after(() => setGitTimeoutForTests(null));
+  const started = performance.now();
+  assert.throws(() => buildSnapshot(repo, { cacheDir: cache }), /git add took longer than 0\.5 seconds and was stopped/);
+  assert.ok(performance.now() - started < 4000, "it did not wait for the command to end");
+  assert.deepEqual(fs.readdirSync(cache).filter((name) => name.startsWith("index-")), [], "the temporary index is gone");
+});
+
+test("a credentials file written while the snapshot is built does not stay in the cache", (t) => {
+  const { base, repo, cache } = fixture(t);
+  write(repo, "app.ts", "export const app = 1;\n");
+  write(repo, ".env", "REGION=committed-plain-value\n");
+  commitAll(repo, "base");
+  write(repo, "app.ts", "export const app = 2;\n");
+  // A coding app writes a key file and edits the tracked .env after the snapshot listed the files and before it
+  // takes them in.
+  gitOnPath(t, base, [
+    "#!/bin/sh",
+    "for arg in \"$@\"; do if [ \"$arg\" = add ]; then",
+    `  mkdir -p "${repo}/deploy" && printf 'late-pem-plain-value\\n' > "${repo}/deploy/server.pem"`,
+    `  printf 'REGION=late-edit-plain-value\\n' > "${repo}/.env"`,
+    "fi; done",
+    "exec \"REAL_GIT\" \"$@\"",
+    "",
+  ].join("\n"));
+  const snapshot = buildSnapshot(repo, { cacheDir: cache });
+  assert.equal(fs.readFileSync(path.join(repo, "deploy", "server.pem"), "utf8"), "late-pem-plain-value\n", "the file did appear in between");
+  assert.deepEqual(paths(snapshot), ["app.ts"]);
+  assert.deepEqual(snapshot.excluded, [{ path: ".env", reason: "deny_list" }, { path: "deploy/server.pem", reason: "deny_list" }]);
+  const held = execFileSync("git", ["cat-file", "--batch-all-objects", "--batch"], {
+    cwd: repo, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_OBJECT_DIRECTORY: snapshot.objectDir },
+  }).toString("latin1");
+  assert.match(held, /export const app = 2;/);
+  for (const value of ["late-pem-plain-value", "late-edit-plain-value", "committed-plain-value"]) {
+    assert.ok(!held.includes(value), `${value} is in the cache`);
+  }
 });

@@ -49,6 +49,18 @@ export function findDockerHost(env: NodeJS.ProcessEnv = process.env): string | n
   return isSocket("/var/run/docker.sock") ? "unix:///var/run/docker.sock" : null;
 }
 
+/**
+ * True when the container program reaches its runtime through a socket file on this machine. The program runs with a
+ * private, empty configuration (see dockerEnv), so it has no contexts and the only address it uses is DOCKER_HOST.
+ * That must be a unix:// socket path, or absent, which means the program's own default, unix:///var/run/docker.sock.
+ * Colima, Docker Desktop, OrbStack and Rancher Desktop all serve such a socket. tcp://, ssh:// and every other kind of
+ * address can reach another machine, and the container is sent the repository.
+ */
+export function hostIsLocal(host: string | null): boolean {
+  if (host === null) return true;
+  return host.startsWith("unix://") && path.isAbsolute(host.slice("unix://".length));
+}
+
 /** The container program: the one named, then one on PATH, then the usual places it is installed (`usual`). */
 export function findDockerCli(env: NodeJS.ProcessEnv = process.env, usual: readonly string[] = DOCKER_PATHS): string | null {
   const candidates = [env.ALIGN_V3_DOCKER, ...(env.PATH ?? "").split(path.delimiter).map(dir => dir && path.join(dir, "docker")), ...usual];
@@ -294,6 +306,9 @@ export class Runner {
   /** `launch` is for tests only. See Launch. */
   constructor(cfg: RunnerConfig, launch?: () => Launch) { this.cfg = cfg; this.#launch = launch; }
 
+  /** True when a sealed container would be started on a runtime that may be on another machine. */
+  #remote(): boolean { return !this.#launch && !hostIsLocal(this.cfg.host); }
+
   get #marker(): string { return path.join(this.cfg.home, "runner", "stop-unconfirmed"); }
   get #startedMarker(): string { return path.join(this.cfg.home, "runner", "started"); }
 
@@ -330,7 +345,7 @@ export class Runner {
 
   /** Starts the idle container when there is none. Never throws: a failed warm start surfaces on the next take. */
   warm(): void {
-    if (this.#stopped || this.blocked() || (this.#idle && this.#idle.alive)) return;
+    if (this.#stopped || this.blocked() || this.#remote() || (this.#idle && this.#idle.alive)) return;
     const session = this.#start();
     this.#idle = session;
     session.ready.catch(() => {
@@ -351,6 +366,11 @@ export class Runner {
   async take(): Promise<RunnerSession> {
     const blocked = this.blocked();
     if (blocked) throw new V3Refusal("stop_unconfirmed", `Align could not confirm that an earlier container stopped (${blocked}).`, "Run `align on` or `align pause` to clear it.");
+    if (this.#remote()) {
+      throw new V3Refusal("runner_unavailable",
+        "Changes run only in a container on this Mac. The container runtime Align is set to use is not reached through a socket on this Mac, so nothing was sent to it.",
+        "Set DOCKER_HOST, ALIGN_V3_DOCKER_HOST or runner.host in config.json to a local socket, such as the one Colima or Docker Desktop makes, or remove it. Then ask again.");
+    }
     this.#stopped = false;
     const epoch = this.#stopEpoch;
     let session = this.#idle && this.#idle.alive ? this.#idle : this.#start();
@@ -407,7 +427,7 @@ export class Runner {
 
   /** Removes leftover `align.v3.home=<label>` containers not owned by an active/starting/idle session. Returns how many were reaped. */
   async reapOrphans(): Promise<number> {
-    if (this.#launch) return 0;
+    if (this.#launch || this.#remote()) return 0;
     const label = `label=align.v3.home=${homeLabel(this.cfg.home)}`;
     const listed = docker(this.cfg, ["ps", "--all", "--format", "{{.ID}} {{.Names}}", "--filter", label]);
     if (listed.status !== 0) return 0;
@@ -427,6 +447,39 @@ export class Runner {
     const remaining = await goneWithin(this.cfg, ["ps", "--all", "--quiet", "--filter", label], new Set(orphanIds));
     const remainingSet = new Set(remaining);
     return orphanIds.filter(id => !remainingSet.has(id)).length;
+  }
+
+  /**
+   * Clears an unconfirmed stop by checking again only the containers it names, so a change running in another container
+   * of this home is left alone. A stop of everything that got no answer from the runtime is tried again whole. True
+   * when nothing blocks new asks any more.
+   */
+  recheckUnconfirmed(): boolean {
+    const reason = this.blocked();
+    if (reason === null) return true;
+    const named = (/^still present: (.+)$/.exec(reason)?.[1] ?? "").split(/,\s*/).filter(name => /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(name));
+    if (named.length === 0) return this.stopAll().confirmed;
+    if (this.#launch) { fs.rmSync(this.#marker, { force: true }); return true; }
+    docker(this.cfg, ["rm", "--force", ...named]);
+    // Gone is the runtime saying it has no such container. Any other failure is no answer, never a confirmation.
+    const left = (): string[] | null => {
+      const out: string[] = [];
+      for (const name of named) {
+        const r = docker(this.cfg, ["container", "inspect", "--format", "{{.Id}}", name]);
+        if (r.status === 0) out.push(name);
+        else if (!/no such (container|object)/i.test(r.stderr)) return null;
+      }
+      return out;
+    };
+    const deadline = Date.now() + GONE_WAIT_MS;
+    let remaining = left();
+    while (remaining !== null && remaining.length > 0 && Date.now() < deadline) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+      remaining = left();
+    }
+    if (remaining !== null && remaining.length === 0) { fs.rmSync(this.#marker, { force: true }); return true; }
+    fs.writeFileSync(this.#marker, remaining === null ? reason : `still present: ${remaining.join(", ")}`, { mode: 0o600 });
+    return false;
   }
 
   /** Kills and removes every container of this home and confirms with the runtime. Blocks new asks when unconfirmed. */

@@ -382,12 +382,115 @@ function entropyCases(rng: Rng): PlantedCase[] {
   return cases;
 }
 
+/**
+ * Shapes found after the first release candidate: connection-string fields, capitalised passwords after a colon, XML
+ * config, values that hold reference-like characters, long key names, generated hex keys and env values that start
+ * with a symbol. Kept last so the cases above keep their values.
+ */
+function configShapeCases(rng: Rng): PlantedCase[] {
+  const cases: PlantedCase[] = [];
+  const add = (id: string, group: string, kinds: string[], fragment: string, secret: string): void => {
+    cases.push({ id, group, kinds, fragment, secrets: [secret] });
+  };
+  // A password a person would choose, shaped like an identifier: a code-statement reading would keep it.
+  const word = (): string => j(pick(rng, UPPER, 1), pick(rng, LOWER, 6), pick(rng, DIGITS, 4));
+  const fields: [string, (p: string) => string][] = [
+    ["ado-json", (p) => `"DefaultConnection": "Server=.;Database=App;User Id=sa;Password=${p};"`],
+    ["npgsql", (p) => `Host=db.example.test;Username=app;Password=${p};`],
+    ["odbc", (p) => `Driver={ODBC Driver 18};Server=db.example.test;Uid=app;Pwd=${p};`],
+    ["web-config", (p) => `<add name="Main" connectionString="Server=.;Database=App;Password=${p};" />`],
+    ["code", (p) => `conn = "Data Source=db;Initial Catalog=app;Password=${p};"`],
+  ];
+  for (const [id, build] of fields) {
+    const p = word();
+    add(`conn-field-${id}`, "connection_string", ["assignment"], build(p), p);
+  }
+  const capital = (): string => j(pick(rng, UPPER, 1), pick(rng, LOWER, 6));
+  const colon: [string, (p: string) => string, string][] = [
+    ["at", (p) => `password: ${p}`, j(capital(), "@", pick(rng, DIGITS, 3))],
+    ["compose", (p) => `POSTGRES_PASSWORD: ${p}`, j(capital(), "@", pick(rng, DIGITS, 4), "!")],
+    ["hyphen", (p) => `secret_key: ${p}`, j(capital(), "-", capital(), "-", pick(rng, DIGITS, 3))],
+    ["hash", (p) => `api_key: ${p}`, j(capital(), "#", pick(rng, LOWER, 3), pick(rng, DIGITS, 3))],
+  ];
+  for (const [id, build, p] of colon) add(`colon-capital-${id}`, "assignment", ["assignment"], build(p), p);
+  const xml: [string, (p: string) => string][] = [
+    ["element", (p) => `<password>${p}</password>`],
+    ["prefixed-element", (p) => `<db:password>${p}</db:password>`],
+    ["property-text", (p) => `<property name="hibernate.connection.password">${p}</property>`],
+    ["property-value", (p) => `<property name="javax.persistence.jdbc.password" value="${p}"/>`],
+    ["add-value", (p) => `<add key="DbPassword" value="${p}"/>`],
+    ["entry", (p) => `<entry key="api.secret">${p}</entry>`],
+    ["android-string", (p) => `<string name="api_key">${p}</string>`],
+  ];
+  for (const [id, build] of xml) {
+    const p = word();
+    add(`xml-${id}`, "assignment", ["assignment"], build(p), p);
+  }
+  // Random passwords that hold an opener, an empty group or a format verb from template syntax by chance.
+  const inside: [string, string, (p: string) => string][] = [
+    ["ruby-opener", "#{", (p) => `DB_PASSWORD=${p}`],
+    ["shell-opener", "$(", (p) => `password: "${p}"`],
+    ["mustache-opener", "{{", (p) => `SECRET_KEY="${p}"`],
+    ["empty-braces", "{}", (p) => `api_key = "${p}"`],
+    ["format-verb", "%s!", (p) => `DB_PASSWORD="${p}"`],
+    ["erb-opener", "<%", (p) => `DB_PASSWORD="${p}"`],
+  ];
+  for (const [id, piece, build] of inside) {
+    const p = j(mixed(rng, 5), piece, mixed(rng, 9));
+    add(`reference-inside-${id}`, "assignment", ["assignment"], build(p), p);
+  }
+  const urlPassword = j(mixed(rng, 4), "#{", mixed(rng, 8));
+  add("reference-inside-url", "connection_string", ["connection_string"], `postgres://app:${urlPassword}@db.example.test:5432/app`, urlPassword);
+  const human = (): string => j(capital(), pick(rng, DIGITS, 4), "!");
+  const longEnv = human();
+  add("long-env-name", "assignment", ["assignment"],
+    `MYAPP_INTEGRATION_ENVIRONMENT_STAGING_PRIMARY_DATABASE_REPLICA_POOL_PASSWORD=${longEnv}`, longEnv);
+  const longProperty = human();
+  add("long-property-name", "assignment", ["assignment"],
+    `spring.datasource.hikari.data-source-properties.connection.primary.password=${longProperty}`, longProperty);
+  // `openssl rand -hex 32` and `secrets.token_hex(20)` give the length and alphabet of a SHA-256 or SHA-1 digest.
+  const hexKeys: [string, number, (h: string) => string, string][] = [
+    ["jwt-argument", 64, (h) => `jwt.encode(payload, "${h}", algorithm="HS256")`, "high_entropy"],
+    ["hmac-bytes", 64, (h) => `mac = hmac.new(b"${h}", msg, digestmod="sha256")`, "high_entropy"],
+    ["node-hmac", 64, (h) => `createHmac("sha256", "${h}")`, "high_entropy"],
+    ["const-key", 64, (h) => `const key = "${h}";`, "high_entropy"],
+    ["const-key-40", 40, (h) => `const key = '${h}';`, "high_entropy"],
+    ["hmac-env", 64, (h) => `HMAC_KEY=${h}`, "assignment"],
+    ["jwt-env", 64, (h) => `JWT_KEY=${h}`, "assignment"],
+  ];
+  for (const [id, length, build, kind] of hexKeys) {
+    const h = pick(rng, HEX, length);
+    add(`hex-key-${id}`, "high_entropy", [kind], build(h), h);
+  }
+  for (const [id, symbol] of [["star", "*"], ["ampersand", "&"], ["paren", "("], ["angle", "<"], ["pipe", "|"], ["brace", "{"], ["bracket", "["]]) {
+    const p = j(symbol, mixed(rng, 14));
+    add(`env-first-${id}`, "assignment", ["assignment"], `DB_PASSWORD=${p}`, p);
+  }
+  const listed = j("(", mixed(rng, 14));
+  add("env-first-compose-list", "assignment", ["assignment"], `  - POSTGRES_PASSWORD=${listed}`, listed);
+  // XML written by pretty-printers, CDATA, .NET settings, Java properties XML and plists.
+  const xmlMore: [string, (p: string) => string][] = [
+    ["own-line", (p) => `<password>\n  ${p}\n</password>`],
+    ["cdata", (p) => `<password><![CDATA[${p}]]></password>`],
+    ["setting-value", (p) => `<setting name="password" serializeAs="String">\n  <value>${p}</value>\n</setting>`],
+    ["properties-key", (p) => `<entry><key>api.secret</key><value>${p}</value></entry>`],
+    ["plist-key", (p) => `<key>ApiToken</key>\n<string>${p}</string>`],
+  ];
+  for (const [id, build] of xmlMore) {
+    const p = word();
+    add(`xml-${id}`, "assignment", ["assignment"], build(p), p);
+  }
+  const template = j(mixed(rng, 18), "${n}");
+  add("reference-inside-template", "assignment", ["assignment"], `const password = \`${template}\`;`, template);
+  return cases;
+}
+
 /** The whole corpus, in a fixed order. The same seed always gives the same cases. */
 export function plantedCorpus(seed = 0x5eed_c0de): PlantedCase[] {
   const rng = seeded(seed);
   return [
     ...providerCases(rng), ...privateKeyCases(rng), ...jwtCases(rng), ...assignmentCases(rng), ...urlCases(rng),
-    ...connectionCases(rng), ...authorizationCases(rng), ...emailCases(rng), ...entropyCases(rng),
+    ...connectionCases(rng), ...authorizationCases(rng), ...emailCases(rng), ...entropyCases(rng), ...configShapeCases(rng),
   ];
 }
 

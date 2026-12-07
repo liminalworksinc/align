@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { UNDO_KEEP_MS, applyToWorkingTree, branchSlug, conflictsWithWorkingTree, expireUndo, git, gitEnv, landAsBranch, pathBlocked, safeRepoPath, undoLast } from "../../src/supervision/v3/land.ts";
+import { ApplyLeftChanged, UNDO_KEEP_MS, applyToWorkingTree, branchSlug, conflictsWithWorkingTree, expireUndo, git, gitEnv, landAsBranch, pathBlocked, safeRepoPath, undoLast } from "../../src/supervision/v3/land.ts";
 import type { FileChange } from "../../src/supervision/v3/land.ts";
 import { openV3Store } from "../../src/supervision/v3/store.ts";
 import { V3Refusal } from "../../src/supervision/v3/types.ts";
@@ -242,7 +242,7 @@ test("a branch is built without touching the working tree, the index or HEAD", (
   assert.equal(r.git("rev-parse", "--abbrev-ref", "HEAD"), "main");
   assert.equal(r.git("status", "--porcelain"), statusBefore);
   assert.ok(fs.readFileSync(path.join(r.root, ".git/index")).equals(indexBefore));
-  assert.deepEqual(fs.readdirSync(path.join(r.home, "tmp")), []);
+  assert.equal(fs.existsSync(path.join(r.home, "tmp")), false, "the temporary folder it made is gone");
 
   // Two commits: the person's uncommitted work, then exactly the change.
   assert.equal(r.git("rev-parse", `${result.branch}~2`), r.base);
@@ -447,11 +447,154 @@ test("rollback failures keep v3_undo applied and preserve backups, and undoLast 
         { path: "a.ts", before: b("a\n"), after: b("A\n"), exec: false },
         { path: "b.ts", before: b("b\n"), after: b("B\n"), exec: false },
       ],
-    }), (err: unknown) => err instanceof V3Refusal && err.code === "apply_failed" && /could not be restored automatically: a\.ts/.test(err.message));
+    }), (err: unknown) => err instanceof ApplyLeftChanged && err.code === "apply_failed" && /could not be put back: a\.ts/.test(err.message));
   } finally { fs.renameSync = rename; }
   const rbRow = rRb.db.prepare("SELECT id, state FROM v3_undo").get() as { id: string; state: string };
   assert.equal(rbRow.state, "applied", "undo entry stays applied when rollback fails");
   assert.equal(fs.existsSync(path.join(rRb.home, "undo", rbRow.id, "0.before")), true, "backup preserved for unrestored a.ts");
   assert.deepEqual(undoLast(rRb.db, rRb.home, rRb.root, NOW + 5), { restored: ["a.ts"], not_restored: [] });
   assert.equal(read(rRb.root, "a.ts"), "a\n");
+});
+
+test("a file git converts on checkout is not a conflict, and the change is written the way git checks it out", () => {
+  const r = repo({ ".gitattributes": "*.bat text eol=crlf\n", "run.bat": "echo one\necho two\n", "old.bat": "echo old\n" });
+  // Check the files out again so they carry the line endings git gives them.
+  fs.rmSync(path.join(r.root, "run.bat"));
+  fs.rmSync(path.join(r.root, "old.bat"));
+  r.git("checkout", "--", "run.bat", "old.bat");
+  assert.equal(read(r.root, "run.bat"), "echo one\r\necho two\r\n");
+  // The snapshot holds what git stores, which has plain line endings.
+  const changes: FileChange[] = [
+    { path: "old.bat", before: b("echo old\n"), after: null, exec: false },
+    { path: "run.bat", before: b("echo one\necho two\n"), after: b("echo one\necho TWO\n"), exec: false },
+  ];
+  assert.deepEqual(conflictsWithWorkingTree(r.root, changes), []);
+  applyToWorkingTree(r.db, r.home, { repoRoot: r.root, conversationId: "c_crlf", changes, now: NOW });
+  assert.equal(read(r.root, "run.bat"), "echo one\r\necho TWO\r\n");
+  assert.equal(fs.existsSync(path.join(r.root, "old.bat")), false);
+  assert.equal(r.git("diff", "--numstat", "--", "run.bat"), "1\t1\trun.bat");
+  const undone = undoLast(r.db, r.home, r.root, NOW + 1);
+  assert.deepEqual([...undone.restored].sort(), ["old.bat", "run.bat"]);
+  assert.equal(read(r.root, "run.bat"), "echo one\r\necho two\r\n");
+  assert.equal(read(r.root, "old.bat"), "echo old\r\n");
+  assert.equal(r.git("status", "--porcelain"), "");
+  // A real edit is still a conflict.
+  fs.writeFileSync(path.join(r.root, "run.bat"), "echo one\r\nedited\r\n");
+  assert.deepEqual(conflictsWithWorkingTree(r.root, changes), ["run.bat"]);
+});
+
+test("a filter that drops content when git stores a file does not hide an edit, so that edit is never overwritten", () => {
+  // Like a notebook filter that strips outputs: lines the person added since the snapshot vanish when git stores the file.
+  const r = repo({ ".gitattributes": "*.nb filter=strip\n", "work.nb": "cell 1\ncell 2\n" });
+  r.git("config", "filter.strip.clean", "sed '/^OUTPUT/d'");
+  r.git("config", "filter.strip.smudge", "cat");
+  fs.writeFileSync(path.join(r.root, "work.nb"), "cell 1\nOUTPUT result 42\ncell 2\n");
+  const changes: FileChange[] = [{ path: "work.nb", before: b("cell 1\ncell 2\n"), after: b("cell 1 edited\ncell 2\n"), exec: false }];
+  assert.deepEqual(conflictsWithWorkingTree(r.root, changes), ["work.nb"]);
+  assert.throws(() => applyToWorkingTree(r.db, r.home, { repoRoot: r.root, conversationId: "c_strip", changes, now: NOW }), refusal("apply_failed"));
+  assert.equal(read(r.root, "work.nb"), "cell 1\nOUTPUT result 42\ncell 2\n");
+  assert.equal((r.db.prepare("SELECT COUNT(*) AS n FROM v3_undo").get() as { n: number }).n, 0);
+});
+
+test("an apply that cannot put every file back keeps the undo entry and the saved copies, and names the files", () => {
+  const r = repo({ "f0.txt": "mine 0\n", "f1.txt": "mine 1\n", "f2.txt": "mine 2\n" });
+  const changes: FileChange[] = [0, 1, 2].map(i => ({ path: `f${i}.txt`, before: b(`mine ${i}\n`), after: b(`ALIGN ${i}\n`), exec: false }));
+  const rename = fs.renameSync;
+  let calls = 0;
+  // The third write fails and so does every write after it, as on a full disk.
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (++calls >= 3) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+    rename(from, to);
+  }) as typeof fs.renameSync;
+  let refused: unknown;
+  try {
+    applyToWorkingTree(r.db, r.home, { repoRoot: r.root, conversationId: "c_full", changes, now: NOW });
+  } catch (err) { refused = err; } finally { fs.renameSync = rename; }
+  assert.ok(refused instanceof ApplyLeftChanged, String(refused));
+  assert.equal(refused.code, "apply_failed");
+  assert.deepEqual(refused.files, ["f0.txt", "f1.txt"]);
+  assert.match(refused.message, /could not be put back: f0\.txt, f1\.txt/);
+  assert.doesNotMatch(refused.message, /left as they were/);
+  assert.equal(read(r.root, "f0.txt"), "ALIGN 0\n");
+  assert.equal(read(r.root, "f2.txt"), "mine 2\n");
+  const row = r.db.prepare("SELECT id, state FROM v3_undo").get() as { id: string; state: string };
+  assert.equal(row.state, "applied");
+  // Once the problem is gone, undo puts the files back.
+  const undone = undoLast(r.db, r.home, r.root, NOW + 1);
+  assert.deepEqual([...undone.restored].sort(), ["f0.txt", "f1.txt"]);
+  assert.deepEqual(undone.not_restored, []);
+  for (const i of [0, 1, 2]) assert.equal(read(r.root, `f${i}.txt`), `mine ${i}\n`);
+  assert.equal(fs.existsSync(path.join(r.home, "undo", row.id)), false);
+});
+
+test("an apply that was rolled back does not hide the change before it from undo", () => {
+  const r = repo({ "a.txt": "one\n", "b.txt": "two\n" });
+  applyToWorkingTree(r.db, r.home, { repoRoot: r.root, conversationId: "c_a", now: NOW, changes: [{ path: "a.txt", before: b("one\n"), after: b("ONE\n"), exec: false }] });
+  const rename = fs.renameSync;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to) === path.join(r.root, "b.txt")) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    rename(from, to);
+  }) as typeof fs.renameSync;
+  try {
+    assert.throws(() => applyToWorkingTree(r.db, r.home, { repoRoot: r.root, conversationId: "c_b", now: NOW + 1000,
+      changes: [{ path: "b.txt", before: b("two\n"), after: b("TWO\n"), exec: false }] }), refusal("apply_failed"));
+  } finally { fs.renameSync = rename; }
+  assert.equal(read(r.root, "b.txt"), "two\n");
+  const undone = undoLast(r.db, r.home, r.root, NOW + 2000);
+  assert.deepEqual(undone.restored, ["a.txt"]);
+  assert.equal(read(r.root, "a.txt"), "one\n");
+});
+
+test("undo of a change to the executable bit alone puts the mode back", () => {
+  const r = repo({ "scripts/build.sh": "#!/bin/sh\n", "tool.sh": "#!/bin/sh\n" });
+  const mode = (rel: string) => fs.statSync(path.join(r.root, rel)).mode & 0o777;
+  fs.chmodSync(path.join(r.root, "scripts/build.sh"), 0o644);
+  fs.chmodSync(path.join(r.root, "tool.sh"), 0o755);
+  applyToWorkingTree(r.db, r.home, { repoRoot: r.root, conversationId: "c_mode", now: NOW, changes: [
+    { path: "scripts/build.sh", before: b("#!/bin/sh\n"), after: b("#!/bin/sh\n"), exec: true },
+    { path: "tool.sh", before: b("#!/bin/sh\n"), after: b("#!/bin/sh\n"), exec: false },
+  ] });
+  assert.equal(mode("scripts/build.sh"), 0o755);
+  assert.equal(mode("tool.sh"), 0o644);
+  const undone = undoLast(r.db, r.home, r.root, NOW + 1);
+  assert.deepEqual([...undone.restored].sort(), ["scripts/build.sh", "tool.sh"]);
+  assert.equal(mode("scripts/build.sh"), 0o644);
+  assert.equal(mode("tool.sh"), 0o755);
+});
+
+test("an undo that cannot write a file keeps its saved copy, so undo can be run again", () => {
+  const r = repo({ "src/a.ts": "my uncommitted edit\n", "b.ts": "b\n" });
+  const applied = applyToWorkingTree(r.db, r.home, { repoRoot: r.root, conversationId: "c_ro", now: NOW, changes: [
+    { path: "src/a.ts", before: b("my uncommitted edit\n"), after: b("MODEL EDIT\n"), exec: false },
+    { path: "b.ts", before: b("b\n"), after: b("B\n"), exec: false },
+  ] });
+  fs.chmodSync(path.join(r.root, "src"), 0o555);
+  let first;
+  try { first = undoLast(r.db, r.home, r.root, NOW + 1); } finally { fs.chmodSync(path.join(r.root, "src"), 0o755); }
+  assert.deepEqual(first.restored, ["b.ts"]);
+  assert.equal(first.not_restored.length, 1);
+  assert.equal(first.not_restored[0]!.path, "src/a.ts");
+  assert.match(first.not_restored[0]!.reason, /could not be written/);
+  assert.equal(read(r.root, "src/a.ts"), "MODEL EDIT\n");
+  assert.equal(fs.existsSync(path.join(r.home, "undo", applied.undoId)), true);
+  const second = undoLast(r.db, r.home, r.root, NOW + 2);
+  assert.deepEqual(second.restored, ["src/a.ts"]);
+  assert.deepEqual(second.not_restored, []);
+  assert.equal(read(r.root, "src/a.ts"), "my uncommitted edit\n");
+  assert.equal(fs.existsSync(path.join(r.home, "undo", applied.undoId)), false);
+  assert.throws(() => undoLast(r.db, r.home, r.root, NOW + 3), refusal("nothing_to_undo"));
+});
+
+test("a branch landing removes the temporary folder it made, and leaves one it was given", () => {
+  const r = repo({ "a.ts": "one\n" });
+  const made = path.join(r.home, "tmp", "branch-0001");
+  const change = [{ path: "a.ts", before: b("one\n"), after: b("ONE\n"), exec: false }];
+  landAsBranch({ repoRoot: r.root, baseCommit: r.base, slug: "made-0001", subject: "x", tmpDir: made, overlay: [], changes: change });
+  assert.equal(fs.existsSync(made), false);
+  const failed = path.join(r.home, "tmp", "branch-0002");
+  assert.throws(() => landAsBranch({ repoRoot: r.root, baseCommit: r.base, slug: "made-0001", subject: "x", tmpDir: failed, overlay: [], changes: change }), refusal("branch_exists"));
+  assert.equal(fs.existsSync(failed), false);
+  const given = path.join(r.home, "tmp");
+  landAsBranch({ repoRoot: r.root, baseCommit: r.base, slug: "given-0001", subject: "x", tmpDir: given, overlay: [], changes: change });
+  assert.deepEqual(fs.readdirSync(given), []);
 });

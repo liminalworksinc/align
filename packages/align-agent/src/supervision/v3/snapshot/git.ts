@@ -1,6 +1,7 @@
 // Safe git subprocess helpers, exclusion rules, snapshot cache management, and blob reading/materialization.
 import { isUtf8 } from "node:buffer";
 import { execFileSync, spawnSync } from "node:child_process";
+import type { ExecFileSyncOptionsWithBufferEncoding } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -49,7 +50,7 @@ export function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
  * The git program to start. The one found on the PATH is often a small launcher that looks for the real program every
  * time it runs (on a Mac, the one in /usr/bin), which adds a few milliseconds to each of the commands a request needs.
  * git is asked once where its programs are and the one there is started directly. It is asked again when the PATH
- * changes, and anything unexpected leaves the one on the PATH in use.
+ * changes or that program is gone, and anything unexpected leaves the one on the PATH in use.
  */
 let gitFound: { readonly searched: string | undefined; readonly program: string } | null = null;
 function gitProgram(): string {
@@ -57,7 +58,9 @@ function gitProgram(): string {
   if (gitFound !== null && gitFound.searched === searched) return gitFound.program;
   let program = "git";
   try {
-    const dir = execFileSync("git", ["--exec-path"], { encoding: "utf8", env: gitEnv(), stdio: ["ignore", "pipe", "ignore"] }).trim();
+    const dir = execFileSync("git", ["--exec-path"], {
+      encoding: "utf8", env: gitEnv(), stdio: ["ignore", "pipe", "ignore"], timeout: 10_000, killSignal: "SIGKILL",
+    }).trim();
     const candidate = path.join(dir, "git");
     if (path.isAbsolute(candidate) && fs.statSync(candidate).isFile()) program = fs.realpathSync(candidate);
   } catch { /* the one on the PATH */ }
@@ -65,10 +68,18 @@ function gitProgram(): string {
   return program;
 }
 
+/**
+ * The longest one git command may run. Every command runs in the daemon's own thread, so one that never ends (a
+ * filter program waiting on a lock, a file on a stalled disk) would stop every other request with it.
+ */
+const GIT_TIMEOUT_MS = 120_000;
+let gitTimeoutMs = GIT_TIMEOUT_MS;
+export function setGitTimeoutForTests(ms: number | null): void { gitTimeoutMs = ms ?? GIT_TIMEOUT_MS; }
+
 /** Overrides that neutralize any configured git clean/smudge/process filters before `git add`. */
 export function disableFilterFlags(cwd: string, env: NodeJS.ProcessEnv): string[] {
   const res = spawnSync(gitProgram(), [...GIT_FLAGS, "config", "--null", "--get-regexp", "^filter\\..*\\.(clean|smudge|process|required)$"],
-    { cwd, env, maxBuffer: 4 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+    { cwd, env, maxBuffer: 4 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"], timeout: gitTimeoutMs, killSignal: "SIGKILL" });
   if (res.status !== 0 || !res.stdout || res.stdout.length === 0) return [];
   const seen = new Set<string>();
   const flags: string[] = [];
@@ -91,23 +102,60 @@ function failure(error: unknown): GitFailure {
   return { status: typeof e.status === "number" ? e.status : null, stderr };
 }
 
+/**
+ * Start git and wait for it. The program found before may be gone: an upgrade removes the folder of the version it
+ * replaced while the PATH stays the same. Then nothing was started, and git is looked for again once.
+ */
+function runGit(cwd: string, env: NodeJS.ProcessEnv, args: readonly string[], input?: Buffer): Buffer {
+  const options: ExecFileSyncOptionsWithBufferEncoding = {
+    cwd, env, input, maxBuffer: MAX_GIT_OUTPUT, stdio: ["pipe", "pipe", "pipe"], timeout: gitTimeoutMs, killSignal: "SIGKILL",
+  };
+  const program = gitProgram();
+  try {
+    return execFileSync(program, [...GIT_FLAGS, ...args], options);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (program === "git" || (code !== "ENOENT" && code !== "EACCES") || typeof (error as { status?: unknown }).status === "number") throw error;
+    gitFound = null;
+    return execFileSync(gitProgram(), [...GIT_FLAGS, ...args], options);
+  }
+}
+
+function gitCommandName(args: readonly string[]): string {
+  let i = 0;
+  while (i < args.length) {
+    if (args[i] === "-c") { i += 2; continue; }
+    return args[i];
+  }
+  return args[0] ?? "command";
+}
+
+/** Why a command failed, in one line. */
+function failedWith(args: readonly string[], error: unknown): Error {
+  const name = gitCommandName(args);
+  if ((error as NodeJS.ErrnoException).code === "ETIMEDOUT") {
+    return new Error(`git ${name} took longer than ${gitTimeoutMs / 1000} seconds and was stopped.`);
+  }
+  const { stderr } = failure(error);
+  return new Error(`git ${name} failed: ${stderr.split("\n")[0] || "no message"}`);
+}
+
 export function git(cwd: string, env: NodeJS.ProcessEnv, args: readonly string[], input?: Buffer): Buffer {
   try {
-    return execFileSync(gitProgram(), [...GIT_FLAGS, ...args], { cwd, env, input, maxBuffer: MAX_GIT_OUTPUT, stdio: ["pipe", "pipe", "pipe"] });
+    return runGit(cwd, env, args, input);
   } catch (error) {
-    const { stderr } = failure(error);
-    throw new Error(`git ${args[0]} failed: ${stderr.split("\n")[0] || "no message"}`);
+    throw failedWith(args, error);
   }
 }
 
 /** Exit status of a command whose answer is its status, such as `diff-index --quiet`. */
 export function gitStatus(cwd: string, env: NodeJS.ProcessEnv, args: readonly string[]): number {
   try {
-    execFileSync(gitProgram(), [...GIT_FLAGS, ...args], { cwd, env, maxBuffer: MAX_GIT_OUTPUT, stdio: ["pipe", "pipe", "pipe"] });
+    runGit(cwd, env, args);
     return 0;
   } catch (error) {
-    const { status, stderr } = failure(error);
-    if (status === null) throw new Error(`git ${args[0]} failed: ${stderr.split("\n")[0] || "no message"}`);
+    const { status } = failure(error);
+    if (status === null) throw failedWith(args, error);
     return status;
   }
 }
@@ -295,7 +343,8 @@ export function isDenyListed(relPath: string): boolean {
   for (let i = 0; i < parts.length - 1; i++) if (DENY_DIRECTORIES.has(parts[i].toLowerCase())) return true;
   const base = parts[parts.length - 1].toLowerCase();
   if (DENY_ALLOWED.has(base)) return false;
-  if (DENY_NAMES.has(base) || base.startsWith(".env.")) return true;
+  // `.env*`: `.env.local` and also `.envrc`, `.env-prod` and `.env_staging`.
+  if (DENY_NAMES.has(base) || base.startsWith(".env")) return true;
   if (DENY_SUFFIXES.some((suffix) => base.endsWith(suffix)) || base.includes(".tfstate.")) return true;
   if (DENY_PREFIXES.some((prefix) => base.startsWith(prefix))) return true;
   return base.startsWith("credentials") && base.endsWith(".json");
@@ -427,8 +476,12 @@ export function seedTrees(top: string, read: NodeJS.ProcessEnv, write: NodeJS.Pr
 export const snapshotCounts = { classified: 0, reused: 0, filesRead: 0 };
 
 const KEPT_PER_REPO = 4;
+/**
+ * Changes whenever the rules below change, so an answer worked out under other rules is never read back. The number
+ * goes up by one whenever the code of a rule changes without its lists changing.
+ */
 const RULES_ID = (): string => createHash("sha256")
-  .update(JSON.stringify([3, MAX_FILE_BYTES, SNIFF_BYTES, [...DENY_ALLOWED], [...DENY_NAMES], DENY_SUFFIXES, DENY_PREFIXES, [...DENY_DIRECTORIES]])).digest("hex");
+  .update(JSON.stringify([4, MAX_FILE_BYTES, SNIFF_BYTES, [...DENY_ALLOWED], [...DENY_NAMES], DENY_SUFFIXES, DENY_PREFIXES, [...DENY_DIRECTORIES]])).digest("hex");
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const FILE_MODE = /^100(?:644|755)$/;
 const REASONS: ReadonlySet<string> = new Set<ExclusionReason>(["deny_list", "symlink", "submodule", "binary", "too_large"]);
@@ -511,6 +564,27 @@ export function writeKept(dir: string, name: string, kept: Kept): void {
       .map(other => ({ other, at: fs.statSync(path.join(dir, other)).mtimeMs })).sort((a, b) => b.at - a.at);
     for (const { other } of others.slice(KEPT_PER_REPO - 1)) fs.rmSync(path.join(dir, other), { force: true });
   } catch { /* the next request works it out again */ }
+}
+
+/**
+ * A file with a name on the deny list is kept out of `git add` by name, from lists taken just before it. One that
+ * appears or changes in between (a coding app writing a key file while the snapshot is built) is taken in all the
+ * same, and its content written into the cache. The tree leaves it out like any other, and this removes that content
+ * again. Content an ordinary file of the tree also has is left: it is that file's too.
+ */
+export function forgetLateArrivals(objectDir: string, listing: Buffer, denied: readonly string[]): void {
+  if (denied.length === 0) return;
+  const names = new Set(denied);
+  const theirs = new Set<string>();
+  const shared = new Set<string>();
+  for (const entry of parseIndex(listing)) {
+    if (names.has(entry.path)) theirs.add(entry.blob);
+    else if (!isDenyListed(entry.path)) shared.add(entry.blob);
+  }
+  for (const id of theirs) {
+    if (shared.has(id) || !OBJECT_ID.test(id)) continue;
+    try { fs.rmSync(path.join(objectDir, id.slice(0, 2), id.slice(2)), { force: true }); } catch { /* the sweep removes it with the folder */ }
+  }
 }
 
 export function isInside(parent: string, child: string): boolean {
