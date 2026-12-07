@@ -53,6 +53,11 @@ const KIND_LABEL: Record<Action, string> = {
   review: "Code review",
   change: "Edit request",
 };
+const ACTION_PLURAL: Record<Action, string> = {
+  message: "messages",
+  review: "code reviews",
+  change: "edit requests",
+};
 const STATE_WORDS: Record<Row["state"], string> = {
   pending_consent: "Waiting for answer",
   accepted: "Allowed, waiting for sender's computer",
@@ -357,6 +362,11 @@ export default function RelayInbox({
                 {data.requests.map((row) => {
                   const status = rowStatus(row);
                   const canAnswer = row.role === "recipient" && row.state === "pending_consent" && !row.held;
+                  const existingReceive = data.rules.find((r) => r.person_id === row.person.id && r.direction === "receive");
+                  const mergedActions: Action[] = ACTIONS.filter(
+                    (a) => a === row.action || (existingReceive?.actions.includes(a) ?? false),
+                  );
+                  const actionPlural = ACTION_PLURAL[row.action];
                   return (
                     <article key={row.id} className="space-y-3 rounded-(--radius-m) border border-(--line) bg-(--bg-raised) p-4">
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -409,12 +419,17 @@ export default function RelayInbox({
                               void write(
                                 "rules",
                                 "POST",
-                                { person_id: row.person.id, direction: "receive", actions: ACTIONS, draft_branch: false },
-                                "Always allowed. Waiting requests from this teammate were accepted.",
+                                {
+                                  person_id: row.person.id,
+                                  direction: "receive",
+                                  actions: mergedActions,
+                                  draft_branch: existingReceive?.draft_branch ?? false,
+                                },
+                                `Always allowed for ${actionPlural} from this teammate.`,
                               )
                             }
                           >
-                            Always allow
+                            Always allow {actionPlural}
                           </button>
                         )}
                         {row.role === "recipient" && (
