@@ -73,7 +73,7 @@ export function loadRunnerConfig(home: string, env: NodeJS.ProcessEnv = process.
   if (!docker) return null;
   const image = env.ALIGN_V3_RUNNER_IMAGE || saved.image || DEFAULT_RUNNER_IMAGE;
   if (!/@sha256:[a-f0-9]{64}$/.test(image)) {
-    throw new V3Refusal("runner_unavailable", "The container image must be pinned by digest.", "Set the image as name@sha256:<digest> and run `align v3 on` again.");
+    throw new V3Refusal("runner_unavailable", "The container image must be pinned by digest.", "Set the image as name@sha256:<digest> and run `align on` again.");
   }
   return Object.freeze({
     docker, host: host ?? null, image, home,
@@ -350,7 +350,7 @@ export class Runner {
   /** A ready container for one ask. Uses the warm one when it is alive, and starts its replacement. */
   async take(): Promise<RunnerSession> {
     const blocked = this.blocked();
-    if (blocked) throw new V3Refusal("stop_unconfirmed", `Align could not confirm that an earlier container stopped (${blocked}).`, "Run `align v3 status` to clear it.");
+    if (blocked) throw new V3Refusal("stop_unconfirmed", `Align could not confirm that an earlier container stopped (${blocked}).`, "Run `align on` or `align pause` to clear it.");
     this.#stopped = false;
     const epoch = this.#stopEpoch;
     let session = this.#idle && this.#idle.alive ? this.#idle : this.#start();
@@ -362,7 +362,7 @@ export class Runner {
       this.#starting.delete(session);
       await session.close().catch(() => false);
       if (this.#stopEpoch !== epoch) throw new RunnerError("the container runner was stopped while starting");
-      if (this.blocked()) throw new V3Refusal("stop_unconfirmed", `Align could not confirm that an earlier container stopped (${this.blocked()}).`, "Run `align v3 status` to clear it.");
+      if (this.blocked()) throw new V3Refusal("stop_unconfirmed", `Align could not confirm that an earlier container stopped (${this.blocked()}).`, "Run `align on` or `align pause` to clear it.");
       // The warm container may have died while idle. One fresh start, then give up.
       session = this.#start();
       this.#starting.add(session);

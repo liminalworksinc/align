@@ -61,6 +61,15 @@ test("the built helper passes its own self-test against the shared vectors", { s
   assert.match(done.stdout, /self-test: \d{3,} passed, 0 failed/);
 });
 
+test("the built helper embeds an Info.plist naming Align for macOS Touch ID prompts", { skip }, () => {
+  const otool = spawnSync("otool", ["-P", binary], { encoding: "utf8", timeout: 10_000 });
+  assert.equal(otool.status, 0, otool.stderr);
+  assert.match(otool.stdout, /<key>CFBundleDisplayName<\/key>\s*<string>Align<\/string>/);
+  assert.match(otool.stdout, /<key>CFBundleName<\/key>\s*<string>Align<\/string>/);
+  assert.match(otool.stdout, /<key>CFBundleIdentifier<\/key>\s*<string>io\.theliminalspace\.align\.confirm<\/string>/);
+  assert.match(otool.stdout, /<key>LSUIElement<\/key>\s*<true\/>/);
+});
+
 test("the built helper makes no approval key without a challenge it can show", { skip }, () => {
   const keyPath = path.join(root, "confirm-a", "key.blob");
   const refused: [string, string[], string][] = [

@@ -74,23 +74,23 @@ export function refuse(code: RefusalCode, what: string, next: string): never {
 const REFUSALS: Partial<Record<RefusalCode, readonly [string, string]>> = {
   decision_cancelled: ["You cancelled the approval, so nothing was sent.", "Ask again when you want the review."],
   decision_expired: ["The approval window timed out, so nothing was sent.", "Ask again and approve within two minutes."],
-  decision_invalid: ["The approval could not be verified, so nothing was sent.", "Run `align v3 status`, then ask again."],
+  decision_invalid: ["The approval could not be verified, so nothing was sent.", "Run `align permissions` or `align on`, then ask again."],
   decision_consumed: ["That approval was already used.", "Ask again."],
-  not_enrolled: ["This Mac has no approval key yet.", "Run `align v3 on` once, then ask again."],
+  not_enrolled: ["Touch ID approval is not set up on this Mac yet.", "Run `align on`."],
   turn_cap_reached: ["This conversation reached its turn limit.", "Ask again to start a fresh one."],
-  spend_cap_reached: ["Today's spending limit is reached.", "Raise it with `align v3 limit`, or wait until tomorrow."],
+  spend_cap_reached: ["Today's spending limit is reached.", "Raise it with `align limit`, or wait until tomorrow."],
   grant_mismatch: ["The request changed after it was authorized, so it was not sent.", "Ask again."],
   grant_expired: ["The authorization expired before the request could be sent.", "Ask again."],
   grant_used: ["That authorization was already used.", "Ask again."],
-  grant_invalid: ["The request could not be authorized.", "Run `align v3 status`, then ask again."],
-  send_failed: ["The request could not be sent. Nothing left this Mac.", "Check the network and `align v3 status`, then ask again."],
-  send_unknown: ["The request was sent but no answer came back. It was not retried.", "Ask again. `align v3 receipt` lists what was sent."],
-  bad_response: ["The provider returned an error.", "Ask again. If it repeats, run `align v3 status`."],
+  grant_invalid: ["The request could not be authorized.", "Run `align permissions`, then ask again."],
+  send_failed: ["The request could not be sent. Nothing left this Mac.", "Check your network connection, then ask again."],
+  send_unknown: ["The request was sent but no answer came back. It was not retried.", "Ask again. `align sent` lists what was sent."],
+  bad_response: ["The provider returned an error.", "Ask again. If it repeats, run `align on` to check your key and model."],
   authority_ended: ["Permission ended while the request was running, so the result was discarded.", "Ask again."],
   rule_suspended: ["The OpenAI key was replaced after this repository was approved, so nothing was sent.", "Ask again. The approval window shows once more."],
   conversation_closed: ["Another request for this session is still running.", "Wait for it to finish, then ask again."],
-  paused: ["Align is paused.", "Run `align v3 resume`, then ask again."],
-  record_failed: ["Align could not write its record of the transfer, so nothing was passed on.", "Check free disk space and `align v3 status`, then ask again."],
+  paused: ["Align is paused.", "Run `align resume`, then ask again."],
+  record_failed: ["Align could not write its record of the transfer, so nothing was passed on.", "Check free disk space, then ask again."],
   step_cap_reached: ["The change needed more steps than one request allows.", "Ask again with a smaller change."],
   patch_out_of_scope: ["The change reached outside what was asked for and was not approved, so nothing was changed.", "Ask again, or name the files it may touch."],
   patch_empty: ["No file was changed.", "Ask again with more detail about what to change."],
@@ -99,7 +99,7 @@ const REFUSALS: Partial<Record<RefusalCode, readonly [string, string]>> = {
   no_commits: ["The repository has no commit yet.", "Make a first commit, then ask again."],
 };
 export function refusalFor(code: RefusalCode, httpStatus?: number): V3Refusal {
-  const [what, next] = REFUSALS[code] ?? ["The request was refused.", "Run `align v3 status`."];
+  const [what, next] = REFUSALS[code] ?? ["The request was refused.", "Run `align permissions` or `align on`."];
   return new V3Refusal(code, httpStatus ? `${what} (HTTP ${httpStatus})` : what, next);
 }
 
@@ -108,7 +108,7 @@ export function preflight(rt: V3Runtime): void {
   if (rt.paused()) throw refusalFor("paused");
   if (!currentEnrollment(rt.db)) throw refusalFor("not_enrolled");
   if (!rt.hasKey()) {
-    refuse("config_missing", "No OpenAI key is configured for Align.", "Run `align v3 on` and paste the dedicated key when asked.");
+    refuse("config_missing", "No OpenAI key is configured for Align.", "Run `align on` and paste the dedicated key when asked.");
   }
 }
 
@@ -132,7 +132,7 @@ export async function ensureRepoRule(rt: V3Runtime, id: AskIdentity, snapshot: S
   const live = listRules(rt.db).filter(r => r.kind === "repo" && r.subject === snapshot.repoId);
   const wanted = canonicalJson(rt.cfg.destination);
   const key = rt.keyId();
-  if (key === null) refuse("config_missing", "No OpenAI key is configured for Align.", "Run `align v3 on` and paste the dedicated key when asked.");
+  if (key === null) refuse("config_missing", "No OpenAI key is configured for Align.", "Run `align on` and paste the dedicated key when asked.");
   const boundBy = (rule: RuleRecord): RepoRuleBinding | null => {
     try {
       const bound = JSON.parse(rule.binding) as RepoRuleBinding;
@@ -147,7 +147,7 @@ export async function ensureRepoRule(rt: V3Runtime, id: AskIdentity, snapshot: S
         bound.actions.includes(firstAsk.action)) return { rule, firstUse: false };
   }
   if (id.standingOnly) {
-    refuse("authority_ended", "No standing approval covers this repository for this work.", "Ask for it from your coding app, which shows the approval window.");
+    refuse("authority_ended", "No saved permission covers this repository for this work.", "Ask for it from your coding app, which shows the approval window.");
   }
   // Keep harnesses already approved for the same destination, so switching apps does not flip the rule back and forth.
   const returnTo = new Set<string>([id.harness]);

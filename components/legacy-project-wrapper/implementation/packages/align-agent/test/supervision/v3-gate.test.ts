@@ -188,13 +188,28 @@ test("the closed directory is recognized however a command reaches it, and a pat
 
 test("the commands that widen what Align may do are left to the person, and the rest of the commands pass", () => {
   const own: [string, string][] = [
+    ["align on", "align on"],
+    ["align on --model synthetic-model --skip-image", "align on"],
+    ["align resume", "align resume"],
+    ["align limit 50", "align limit"],
+    ["align approve rq_synthetic", "align approve"],
+    ["align drafts ann@example.invalid on", "align drafts"],
+    ["align sent --show " + "a".repeat(64), "align sent --show"],
+    ["align receipt --show " + "a".repeat(64), "align receipt --show"],
+    ["align inbox --json", "align inbox --json"],
+    ["align inbox --json | jq .received", "align inbox --json"],
+    ["align off --forget-keys", "align off --forget-keys"],
+    ["node /opt/synthetic/align/dist/cli.js on", "align on"],
+    ["npx align on", "align on"],
     ["align v3 on", "align v3 on"],
     ["align v3 on --model synthetic-model --skip-image", "align v3 on"],
     ["align v3 resume", "align v3 resume"],
     ["align v3 limit 50", "align v3 limit"],
     ["align v3 approve rq_synthetic", "align v3 approve"],
     ["align v3 drafts ann@example.invalid on", "align v3 drafts"],
+    ["align v3 sent --show " + "a".repeat(64), "align v3 sent --show"],
     ["align v3 receipt --show " + "a".repeat(64), "align v3 receipt --show"],
+    ["align v3 inbox --json", "align v3 inbox --json"],
     ["align v3 requests --json", "align v3 requests --json"],
     ["align v3 requests --json | jq .received", "align v3 requests --json"],
     ["align v3 off --forget-keys", "align v3 off --forget-keys"],
@@ -212,19 +227,26 @@ test("the commands that widen what Align may do are left to the person, and the 
     "align v3 status", "align v3 status --json", "align v3 pause", "align v3 off",
     "align v3 revoke --all", "align v3 decline rq_synthetic", "align v3 withdraw rq_synthetic", "align v3 requests",
     "align v3 drafts ann@example.invalid off", "align v3 receipt", "align v3 receipt --since 7d", "align v3 undo ch_synthetic",
-    "align v3 help", "align v3", "align status", "align sync", "align on", "align --version",
+    "align v3 help", "align v3", "align status", "align sync", "align --version",
+    "align pause", "align off", "align permissions", "align permissions remove --all", "align revoke --all",
+    "align sent", "align sent --since 7d", "align receipt", "align undo", "align inbox", "align requests --json",
+    "align decline rq_synthetic", "align withdraw rq_synthetic", "align drafts ann@example.invalid off",
     "echo align v3 on", "git commit -m \"align v3 on now asks in a window\"", "grep -rn \"align v3 on\" docs",
     "cat docs/align v3 on.md", "node scripts/build.js v3 on", "",
   ];
   for (const command of passes) assert.equal(ownCommand(command), null, command);
 
-  // The person's commands are theirs whether v3 is on or off: `align v3 on` is run while it is off.
+  // The person's commands are theirs whether Align is on or off: `align on` is run while it is off.
   for (const state of ["on", "off"] as const) {
     const home = alignHome(state);
-    const reason = gateReason(shell("align v3 on"), home);
-    assert.equal(reason, "Align: `align v3 on` is for the person at this Mac to run, in their own terminal. Ask them to run it. This tool call was not run.");
+    const reason = gateReason(shell("align on"), home);
+    assert.equal(reason, "Align: `align on` is for the person at this Mac to run, in their own terminal. Ask them to run it. This tool call was not run.");
+    const legacyReason = gateReason(shell("align v3 on"), home);
+    assert.equal(legacyReason, "Align: `align v3 on` is for the person at this Mac to run, in their own terminal. Ask them to run it. This tool call was not run.");
+    assert.match(gateReason(shell("align sent --show " + "b".repeat(64)), home) ?? "", /`align sent --show` is for the person/);
     assert.match(gateReason(shell("align v3 receipt --show " + "b".repeat(64)), home) ?? "", /`align v3 receipt --show` is for the person/);
     assert.equal(gateReason(shell("align v3 status"), home), null);
+    assert.equal(gateReason(shell("align pause"), home), null);
     assert.equal(gateReason(shell("align v3 pause"), home), null);
   }
 });

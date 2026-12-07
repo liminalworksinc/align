@@ -1,80 +1,53 @@
 # @liminal/align-agent
 
-The local half of goal sessions: the `align` CLI, Claude Code and Codex hooks, and local metering from transcripts.
-Workspace sync has no background daemon and no telemetry setup: hooks answer from local files and, at most every 10 to 30 seconds, start a
-short `align sync` in the background that makes one pass and exits. Optional local supervision (below) can run in the foreground or as an opt-in background user service.
+The local CLI and coding-app integration for Align: the `align` CLI, Claude Code and Codex hooks, local transcript metering, isolated Codex code reviews and undoable sandbox edits with macOS Touch ID approval, Teammate inbox coordination, and the optional Align background service.
 
-Provider traffic never passes through Align. Sessions are private until you share one, and only shared sessions ever
-reach the server. Wire contract: `docs/v2/WIRE.md`. Harness facts and sources: `HARNESS_FACTS.md`.
+Workspace sync has no background service and no telemetry setup: hooks answer from local files and, at most every 10 to 30 seconds, start a short `align sync` in the background that makes one pass and exits. The optional Align background service (`align supervise`, below) can run in the foreground or as an opt-in background user service.
+
+Provider traffic never passes through Align. Sessions are private until you share one, and only shared sessions ever reach the server. Wire contract: `docs/v2/WIRE.md`. Coding-app integration facts and sources: `HARNESS_FACTS.md`.
 
 Zero runtime dependencies (Node 24+: `node:sqlite`, `node:crypto`, `fetch`).
 
-## Local supervision
+## Isolated code reviews, sandbox edits, and Teammate inbox
 
-The same `align` build can keep a local execution ledger and show session
-briefs. Run `align install` for the shared Claude Code and Codex hooks, then
-`align supervise install` for the local runtime and MCP registration. Start with
-`align supervise up` in the foreground, or pass `--start` during installation
-to activate the background user service. In another terminal, run
-`align supervise brief` or `align supervise doctor`.
+Turn on local coordination on macOS with `align on` to ask Codex for an isolated code review or an undoable sandbox edit from your coding app, and to exchange reviews and edit requests through **Teammate inbox** (`/app/inbox`):
 
-Supervision stores its ledger in `~/.align-local` by default. Set
-`ALIGN_SUPERVISION_HOME` to use another directory, including when launching the
-agent harness. The supervision CLI and the optional stdio MCP command
-`align supervise mcp-stdio` connect through the user's private Unix socket.
-The installer registers local MCP as `align-supervise` in detected Claude Code,
-Codex and Antigravity installs, alongside any existing hosted `align` MCP.
-Use `--no-mcp` to skip registration.
+```sh
+align on                # set up Touch ID approval (/app/approval-key), provider key, isolated sandbox, and Teammate inbox
+align status            # check identity, sync, hooks, limits, and saved permissions
+align sent              # list everything sent off your computer (alias: align receipt)
+align sent --show <sha> # inspect the exact bytes of one transfer
+align undo              # reverse the most recent sandbox edit applied in this repository
+align permissions       # list saved permissions (`align permissions remove` or `align revoke` to end one)
+align limit 25          # set the daily spending limit in USD
+align pause             # immediately stop new requests and running sandboxes
+align resume            # allow new requests again (confirmed with Touch ID / Mac password)
+align inbox             # view teammate reviews and edit requests (`align approve`, `align decline`, `align withdraw`)
+align drafts <person> on  # save a teammate's edit requests on a new branch without touching your working files
+align off               # end all saved permissions and stop every isolated sandbox
+```
 
-The workspace hooks decide stop and hold first, then forward a passive
-observation when supervision is running. The supervision installer also registers
-passive hooks for detected Antigravity and OpenCode installs. Supervision can read
-supported local transcripts and capture prompts, tool arguments and results. This
-data belongs to the local ledger. Workspace sync uses its existing sharing rules.
+Every transfer and action is confirmed with macOS Touch ID (or your Mac password) unless covered by a saved permission you created, runs inside an isolated sandbox, and is logged locally. The older `align v3 <subcommand>` prefix remains available as a compatibility alias for all of these commands.
 
-This port starts from the standalone supervision repository's v0.3.2 source at
-`4b6553284f02b7dca04ede09c3cf01d48c3b7f9d`. Observation mode includes briefs,
-execution history, spend, steering provenance and retention.
+## Align background service (local supervision)
 
-Use `align supervise up --guardrails` to enforce local guardrails in Claude
-Code, Codex, Antigravity and OpenCode. Pass `--guardrails` to
-`align supervise install` to include that option in the user service definition.
-Workspace stops and goal holds take precedence. Guardrail checks use the running
-supervisor. Local rules can flag or deny
-matching calls. Manage them with `align supervise guardrail list|add|remove|check`
-from the terminal. For example, to block pushes for one session, run
-`align supervise guardrail add '{"scope":"session","target_id":"SESSION_ID","enforcement":"block","rule_type":"deny_git_push"}'`.
+The same `align` build can keep a local execution ledger and show session briefs through the optional Align background service. Run `align install` for the shared Claude Code and Codex hooks, then `align supervise install` for the local runtime and MCP registration. Start with `align supervise up` in the foreground, or pass `--start` during installation to activate the Align background service. In another terminal, run `align supervise brief` or `align supervise doctor`.
 
-Use `align supervise up --steering` to deliver queued local messages through
-Claude Code, Codex, Antigravity and OpenCode. The installer accepts the same flag
-for the user service. From a terminal, queue a message with
-`align supervise steer '{"target":"SESSION_ID","mode":"next_turn","message":"Confirm the result before continuing."}'`.
-The other modes are `mid_turn_advisory`, `mid_turn_interrupt` and
-`stop_gate`. An interrupt can deny a tool call. Antigravity and OpenCode
-can also deliver an interrupt in the next turn's context. Workspace stops
-and holds take precedence. A stop gate can continue the session once.
-OpenCode uses its local plugin client's asynchronous prompt for that mode
-and acknowledges it after the client accepts the request.
+Supervision stores its ledger in `~/.align-local` by default. Set `ALIGN_SUPERVISION_HOME` to use another directory, including when launching your coding app. The supervision CLI and the optional stdio MCP command `align supervise mcp-stdio` connect through the user's private Unix socket. The installer registers local MCP as `align-supervise` in detected Claude Code, Codex, and Antigravity installs, alongside any existing hosted `align` MCP. Use `--no-mcp` to skip registration.
 
-Steering receipts record the hook output or client acceptance. If a hook
-times out or a receipt is lost, a later eligible hook can receive the message.
+The workspace hooks decide stop and hold first, then forward a passive observation when the Align background service is running. The supervision installer also registers passive hooks for detected Antigravity and OpenCode installs. Supervision can read supported local transcripts and capture prompts, tool arguments, and results. This data belongs to the local ledger. Workspace sync uses its existing sharing rules.
 
-Pause a known local session from the terminal with
-`align supervise control '{"session_id":"SESSION_ID","action":"pause","reason":"Review the result"}'`.
-Use `resume` to lift that pause or `cancel_pending_steer` to cancel that session's
-queued steering. A local pause blocks tools even while the supervisor is offline.
-Claude Code and Codex also block prompt submission. Antigravity and OpenCode
-show the pause in prompt context. Workspace stops and holds retain precedence.
-A managed installation adopts the previous supervisor's private pause records.
+This local supervision runtime includes briefs, execution history, spend, steering provenance, and retention.
 
-Use `align supervise up --wake` to enable terminal wake requests. The installer
-accepts the same flag. After queuing steering, pass the returned message ID to
-`align supervise wake <message-id>`. A wake delivers through the target harness
-when it can safely continue, and otherwise returns a receipt explaining why
-the message remains queued. It checks workspace stops, goal holds, and local
-pauses before attempting delivery. Live Claude relay also needs the target
-harness to accept incoming session messages. OpenCode wake uses its recorded
-loopback server. Antigravity receives its queued messages at its hooks.
+Use `align supervise up --guardrails` to enforce local guardrails in Claude Code, Codex, Antigravity, and OpenCode. Pass `--guardrails` to `align supervise install` to include that option in the Align background service definition. Workspace stops and goal holds take precedence. Guardrail checks use the running Align background service. Local rules can flag or deny matching calls. Manage them with `align supervise guardrail list|add|remove|check` from the terminal. For example, to block pushes for one session, run `align supervise guardrail add '{"scope":"session","target_id":"SESSION_ID","enforcement":"block","rule_type":"deny_git_push"}'`.
+
+Use `align supervise up --steering` to deliver queued local messages through Claude Code, Codex, Antigravity, and OpenCode. The installer accepts the same flag for the Align background service. From a terminal, queue a message with `align supervise steer '{"target":"SESSION_ID","mode":"next_turn","message":"Confirm the result before continuing."}'`. The other modes are `mid_turn_advisory`, `mid_turn_interrupt`, and `stop_gate`. An interrupt can deny a tool call. Antigravity and OpenCode can also deliver an interrupt in the next turn's context. Workspace stops and holds take precedence. A stop gate can continue the session once. OpenCode uses its local plugin client's asynchronous prompt for that mode and acknowledges it after the client accepts the request.
+
+Steering receipts record the hook output or client acceptance. If a hook times out or a receipt is lost, a later eligible hook can receive the message.
+
+Pause a known local session from the terminal with `align supervise control '{"session_id":"SESSION_ID","action":"pause","reason":"Review the result"}'`. Use `resume` to lift that pause or `cancel_pending_steer` to cancel that session's queued steering. A local pause blocks tools even while the Align background service is offline. Claude Code and Codex also block prompt submission. Antigravity and OpenCode show the pause in prompt context. Workspace stops and holds retain precedence. A managed installation adopts the previous service's private pause records.
+
+Use `align supervise up --wake` to enable terminal wake requests. The installer accepts the same flag. After queuing steering, pass the returned message ID to `align supervise wake <message-id>`. A wake delivers through the target coding app when it can safely continue, and otherwise returns a receipt explaining why the message remains queued. It checks workspace stops, goal holds, and local pauses before attempting delivery. Live Claude relay also needs the target coding app to accept incoming session messages. OpenCode wake uses its recorded loopback server. Antigravity receives its queued messages at its hooks.
 
 Custom adapter manifests live in `~/.align-local/adapters/*.json`. The
 supervision installer registers detected adapters under `align-supervise`.
@@ -112,13 +85,13 @@ For a trace exporter, set `OTEL_EXPORTER_OTLP_PROTOCOL=http/json` and set
 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to the full URL from
 `align supervise ingress-url otlp`. The receiver accepts plain JSON or gzip.
 
-For a v0.3.2 upgrade, first run `align supervise install --dry-run` and back up
+For upgrading from a standalone supervision install, first run `align supervise install --dry-run` and back up
 the supervision home. Stop and unload the old user service, then run
 `align supervise install --retire-legacy`. The command checks recorded
 ownership and saves the old registration bytes. It keeps the SQLite ledger
-in place. Install the workspace hooks and new supervision as above.
+in place. Install the workspace hooks and Align background service as above.
 
-For rollback, stop the new supervisor and use `align supervise uninstall`.
+For rollback, stop the Align background service and use `align supervise uninstall`.
 If the workspace hooks were installed as part of the cutover, remove that
 installation with `align uninstall` before `align supervise rollback-legacy`.
 The workspace uninstall keeps the pairing key. Rollback refuses registrations
@@ -151,7 +124,7 @@ The workspace can block both proposed model choices. Both start off.
   `ALIGN_DECISION_GOOGLE_KEY` in the environment of the process running `align sync`.
 - `align data-sharing decision-model on workspace` opts in to the address a workspace owner set in People.
   It uses `ALIGN_DECISION_WORKSPACE_KEY` from the local worker. An owner can use HTTPS or loopback HTTP in
-  Mode L. After a change to the address, opt in again if you want to send to it. Add `--workspace <name>`
+  local mode. After a change to the address, opt in again if you want to send to it. Add `--workspace <name>`
   to choose where the decision setting applies.
 - Replace `on` with `off` to turn either choice off. `align analysis show <session>` shows locally recorded
   suggestions and feedback. A confirmed binding goes to Align with its goal id and sharing source.
@@ -198,8 +171,24 @@ both. A server saved by an earlier login is kept.
 ## Commands
 
 ```
-align login [--server <url> | --dev] [--name <name>] device flow; key-bound tokens; names your other paired devices
-align logout                                          revokes this device, wipes tokens and the device key; this
+align on [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]
+                                                      turn on Touch ID approval, isolated sandbox, and Teammate inbox
+align off [--forget-keys]                             end every saved permission and stop running sandboxes
+align pause | align resume                            immediately pause or resume new requests and sandboxes
+align sent [--since <hours>h|<days>d] [--conversation <id>] [--json]
+                                                      list everything sent off your computer (alias: align receipt)
+align sent --show <sha256>                            print the exact bytes of one transfer
+align undo [--cwd <dir>]                              reverse the most recent sandbox edit applied in a repository
+align permissions                                     list saved permissions (`align permissions remove` or `align revoke`)
+align limit <dollars>                                 set the daily spending limit
+align inbox [--json]                                  teammate code reviews and edit requests (also on /app/inbox)
+align approve <id> | align decline <id> | align withdraw <id>
+                                                      respond to a teammate request or withdraw one you sent
+align drafts <name or email> on|off                   save a teammate's edit requests on a new branch without touching working files
+align v3 <subcommand>                                 compatibility alias for the commands above
+
+align login [--server <url> | --dev] [--name <name>]  device flow; key-bound tokens; names your other paired computers
+align logout                                          revokes this computer, wipes tokens and the device key; this
                                                       machine's shares stop (sessions stopped or held from the web
                                                       stay blocked: after `align login`, `::align share` shares one
                                                       again and the web can lift it). If the server can't be
@@ -218,9 +207,9 @@ align team [--cwd <dir>]                              work in flight toward this
 align asks [--workspace W] [--all] [--json]           asks of your teams and your own asks, from the cache (offline)
 align config [drift on|off]                           local settings; drift notice on by default
 align stop-sharing <session>                          future usage stays local
-align delete-history <session> [--yes]                server hard delete (from any of your paired devices); totals change
+align delete-history <session> [--yes]                server hard delete (from any of your paired computers); totals change
 align bind <session> --goal <ref|none>                takes effect at the next prompt (root turn)
-align requests [--all] [--json] [--session <s>]      requests sent to your sessions and their answers (offline)
+align requests [--all] [--json] [--session <s>]       requests sent to your sessions and their answers (offline)
 align requests accept|decline <id> [--session S]      answer one; the receipt goes to the sender
 align latch status                                    stop latches and goal holds (they come from the web)
 align allocation [--workspace W] [--week YYYY-MM-DD] [--refresh] [--json]
@@ -228,7 +217,7 @@ align allocation [--workspace W] [--week YYYY-MM-DD] [--refresh] [--json]
                                                       unshared share (local only)
 align steering status [--workspace W]                 steering switch, lines shown this week, lines waiting to report
 align install [--claude] [--codex] [--dry-run]
-align uninstall [--purge]                             --purge also revokes this device first (its key goes)
+align uninstall [--purge]                             --purge also revokes this computer first (its key goes)
 align sync                                            one pass: spool, transcripts, outbox, directives, upload;
                                                       exits 1 naming the server when it can't be reached
 align doctor                                          checks plus hook latency
@@ -375,7 +364,7 @@ a log alive, without a size cap. Uninstall removes counters, including without `
 - **Past sessions.** `align share --dir <folder> --past <days>` writes the folder rule and also shares the sessions
   already metered on this machine in the last 1 to 14 days whose own recorded folders (the first one and any it later
   reported) are all the folder or inside it (`/work/app-secret` is not inside `/work/app`). Each is shared from its own
-  start after a preview that lists them by start time and harness. Sessions with no folder, sessions that were ever
+  start after a preview that lists them by start time and coding app. Sessions with no folder, sessions that were ever
   shared, and sessions whose shared history was deleted (on the web or with `align delete-history`) are skipped; a
   session shared before, even one whose history was deleted since, is only ever shared again from now, by an explicit
   `align share <session>` or `::align share`. The server also refuses an epoch that would start before history it already holds
@@ -458,7 +447,7 @@ without `--dir`; `align config` shows it. Otherwise the default is the only work
 ## Proposed model limit checks
 
 The CLI checks completed turns after sync when this machine has opted in and the workspace permits it. The
-workspace owner sets the decision service address in People. Use HTTPS, or HTTP on loopback in Mode L. Set
+workspace owner sets the decision service address in People. Use HTTPS, or HTTP on loopback in local mode. Set
 `ALIGN_DECISION_WORKSPACE_KEY` in the environment that runs sync.
 
 Run `align data-sharing model preview` and use the printed command to allow that recipient on this pairing
@@ -534,7 +523,7 @@ turn they may deliver one `[Align]` note at 80 percent and one at 100 percent pe
 A fresh known priced subtotal can cross a threshold even when it is a lower bound. An unpriced request alone
 cannot cross; unknown totals, future observations and session mismatches give no new crossing. Once a sync observes a crossing, it remains due at the next turn however long the pause within the same UTC month and team, unless a newer accepted read shows a removed budget or changed effective amount. Removing a budget clears due notes on the next successful pass. Claude Code can show a user-only warning at the next main-session tool call during a long turn, with no budget context added then. The next prompt still gets its context line. Each threshold has at most one user message and one context line across all delivery points and restarts. Codex user-only tool messages are not verified, so it keeps next-prompt behavior. Notes state
 what was reached, when the estimate was read, that work continues, that they grant no authority and that the person can ask for more in
-Align. Model-context notes contain no runnable command or instruction. The separate person-only message addresses the person and names Spend and the request command. There is no daemon.
+Align. Model-context notes contain no runnable command or instruction. The separate person-only message addresses the person and names Spend and the request command. Workspace sync uses no background service.
 
 Budget, burn, forecast, history and spend in no goal are visible only to that team's members and workspace owners. The monthly CSV names the same goal-bound team rows as the on-screen report. Hidden goals remain unnamed and other teams' spend in no goal remains unallocated.
 

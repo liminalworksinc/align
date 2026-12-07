@@ -16,9 +16,9 @@ export function crStatus(cr: ChangeRequest): { kind: StatusKind; label: string }
   if (cr.state === "countered") return { kind: "countered", label: "Change suggested" };
   if (cr.state === "approved") {
     if (cr.launch === "launched") return { kind: "launched", label: `Launched as v${cr.version}` };
-    if (cr.launch === "not_yet") return { kind: "held", label: "Approved, launch not yet" };
+    if (cr.launch === "not_yet") return { kind: "held", label: "Approved, not yet launched" };
     if (cr.launch === "superseded") return { kind: "draft", label: "Superseded before launch" };
-    return { kind: "approved", label: "Approved, not launched" };
+    return { kind: "approved", label: "Approved, not yet launched" };
   }
   if (cr.state === "rejected") return { kind: "declined", label: "Declined" };
   if (cr.state === "withdrawn") return { kind: "draft", label: "Withdrawn" };

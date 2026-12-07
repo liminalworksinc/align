@@ -53,7 +53,7 @@ export function cards(cr: ChangeRequest, me: string): Record<Node, { title: stri
     deciding: { title: "Waiting for a decision", meaning: "An approver approves it, suggests a change, or declines it." },
     declined: { title: "Declined", meaning: "Declined with a reason. The goal doesn't change." },
     approved: {
-      title: cr.launch === "not_yet" ? "Approved, launch not yet" : "Approved, not launched",
+      title: "Approved, not yet launched",
       meaning:
         cr.launch === "not_yet" && cr.launch_decided_by
           ? `${cr.launch_decided_by.id === me ? "You" : cr.launch_decided_by.name} chose Not yet ${when(cr.launch_decided_at)}. Align keeps serving v${cr.base_version}; v${v} can still be launched.`

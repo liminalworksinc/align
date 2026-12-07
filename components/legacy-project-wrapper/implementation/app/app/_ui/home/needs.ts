@@ -26,6 +26,7 @@ import type { BudgetRequestView } from "../../../../lib/v2/budgets";
 import type { StatusKind } from "../ds";
 import type { Alignment, ChangeRequest } from "../types";
 import { changeWaits, launchWaits, type HomePerson } from "../../../../lib/v2/home-core.mts";
+import { formatCodingApp } from "../../../../lib/v2/coding-app.mts";
 import { oneLine } from "../b/model";
 
 export type NeedKind = "launch" | "decide" | "outcome" | "returned" | "agent_declined" | "team_ask" | "alignment" | "app_behind" | "budget_request";
@@ -111,7 +112,7 @@ export const KIND_ORDER: NeedKind[] = ORDERS.approver;
 
 export const KIND_WORDS: Record<NeedKind, string> = {
   budget_request: "Budget request",
-  launch: "Approved, not launched",
+  launch: "Approved, not yet launched",
   decide: "Decision",
   outcome: "Outcome due",
   returned: "Your request came back",
@@ -411,7 +412,7 @@ function declinedNeeds(groups: NonNullable<NeedsInput["requests"]>, me: string):
       if (!declined.length) continue;
       const first = declined[0]!;
       const latest = declined.reduce((a, b) => (b.updated_at > a.updated_at ? b : a));
-      const who = `${first.harness}${first.repo_alias ? ` in ${first.repo_alias}` : ""}${declined.length > 1 ? ` and ${declined.length - 1} more` : ""}`;
+      const who = `${formatCodingApp(first.harness)}${first.repo_alias ? ` in ${first.repo_alias}` : ""}${declined.length > 1 ? ` and ${declined.length - 1} more` : ""}`;
       const e = none();
       e.agent_reported = declined.length;
       out.push({

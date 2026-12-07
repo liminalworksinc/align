@@ -93,7 +93,7 @@ export async function runStdio(endpoint: Endpoint, worker = false, cwd: string |
       if (r.status === 202 || !r.text) return;
       process.stdout.write(r.text.trim() + "\n");
     } catch (err) {
-      const out = errorFor(line, `align-d is not reachable at ${endpointName(endpoint)} (${(err as Error).message}); start it with \`align supervise up\``);
+      const out = errorFor(line, `Align background service is not reachable at ${endpointName(endpoint)} (${(err as Error).message}); start it with \`align supervise up\``);
       if (out) process.stdout.write(out + "\n");
     }
   }

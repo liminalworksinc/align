@@ -197,7 +197,7 @@ const alignExecLog: Tool = {
     // Raw rows past the retention window are gone: say so when this query reaches back that far.
     const rawFrom = rawCompleteSince(ctx.db);
     const reachesBack = rawFrom != null && (a.window ? resolveWindow(a.window as WindowSpec, ctx.now).from < rawFrom : !more || (page.length > 0 && page[page.length - 1].ts < rawFrom));
-    const coverage = reachesBack ? { retention: { raw_complete_since: iso(rawFrom), degraded: true, note: "older raw events expire by kind (align retention status shows the windows); spans and daily rollups keep the history" } } : {};
+    const coverage = reachesBack ? { retention: { raw_complete_since: iso(rawFrom), degraded: true, note: "older raw events expire by kind (align supervise retention status shows the windows); spans and daily rollups keep the history" } } : {};
     return { ...head, events: rows.map((x) => x.row), ...(messages.length ? { recent_assistant_messages: messages } : {}), ...(omitted ? { omitted_for_budget: omitted } : {}), ...coverage };
   },
 };
@@ -427,7 +427,7 @@ const alignGuardrail: Tool = {
 
 const alignControl: Tool = {
   name: "align_control",
-  description: "Pause a worker session (every tool call and prompt is refused until resumed; enforced even if align-d is unreachable), resume it, or cancel its pending steering messages.",
+  description: "Pause a worker session (every tool call and prompt is refused until resumed; enforced even if Align background service is unreachable), resume it, or cancel its pending steering messages.",
   inputSchema: {
     type: "object",
     properties: { session_id: ID, action: { type: "string", enum: ["pause", "resume", "cancel_pending_steer"] }, reason: { type: "string", minLength: 1, maxLength: 1000 } },

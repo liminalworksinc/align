@@ -410,6 +410,16 @@ private func checkArguments(_ run: inout SelfTestRun) {
     }
 }
 
+private func checkBundleIdentity(_ run: inout SelfTestRun) {
+    run.check("bundle: embedded Info.plist names Align for system prompts") {
+        let info = Bundle.main.infoDictionary
+        return (info?["CFBundleDisplayName"] as? String) == "Align" &&
+            (info?["CFBundleName"] as? String) == "Align" &&
+            Bundle.main.bundleIdentifier == "io.theliminalspace.align.confirm" &&
+            (info?["LSUIElement"] as? Bool) == true
+    }
+}
+
 func runSelfTest(vectorsPath: String?) -> Int32 {
     var run = SelfTestRun()
     checkCanonical(&run, vectorsPath: vectorsPath)
@@ -418,6 +428,7 @@ func runSelfTest(vectorsPath: String?) -> Int32 {
     checkDeviceID(&run)
     checkLabels(&run)
     checkArguments(&run)
+    checkBundleIdentity(&run)
     print("self-test: \(run.passed) passed, \(run.failed) failed")
     return run.failed == 0 ? exitOK : exitRefused
 }

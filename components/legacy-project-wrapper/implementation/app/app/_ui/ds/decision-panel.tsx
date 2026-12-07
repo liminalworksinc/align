@@ -21,7 +21,7 @@ const whoLower = (p: Person | null | undefined, me: string) => (!p ? "someone" :
 const people = (ps: Person[], me: string) => (ps.length ? ps.map((p) => whoLower(p, me)).join(" or ") : "nobody yet");
 
 function status(cr: ChangeRequest): { kind: StatusKind; label?: string } {
-  if (cr.state === "approved") return cr.launch === "launched" ? { kind: "launched", label: `Launched v${cr.version}` } : { kind: "approved", label: cr.launch === "not_yet" ? "Approved, not yet launched" : "Approved, not launched" };
+  if (cr.state === "approved") return cr.launch === "launched" ? { kind: "launched", label: `Launched v${cr.version}` } : { kind: "approved", label: "Approved, not yet launched" };
   if (cr.state === "pending") return { kind: "pending" };
   if (cr.state === "countered") return { kind: "countered" };
   if (cr.state === "rejected") return { kind: "declined" };

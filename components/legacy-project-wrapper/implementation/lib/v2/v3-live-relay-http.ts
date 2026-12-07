@@ -17,13 +17,13 @@ export const signed = z.strictObject({ payload: z.string().min(1).max(4096), sig
 
 export async function input<T>(req: Request, schema: z.ZodType<T>, max = 16 * 1024): Promise<T> {
   const parsed = schema.safeParse(await readJson(req, max));
-  if (!parsed.success) throw badRequest("Those relay fields are not valid.");
+  if (!parsed.success) throw badRequest("Those request fields are not valid.");
   return parsed.data;
 }
 export const noStore = (data: unknown) => Response.json(data, { headers: { "Cache-Control": "no-store" } });
 export function workspaceOf(req: Request): string {
   const parsed = workspaceId.safeParse(new URL(req.url).searchParams.get("workspace_id") ?? "");
-  if (!parsed.success) throw badRequest("Those relay fields are not valid.");
+  if (!parsed.success) throw badRequest("Those request fields are not valid.");
   return parsed.data;
 }
 

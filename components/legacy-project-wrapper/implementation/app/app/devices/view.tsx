@@ -47,7 +47,7 @@ export default function Devices({ me }: { me: Me }) {
     }, list.reload);
   if (act.reauth) {
     return (
-      <Shell me={me}>
+      <Shell me={me} tab="Your computers">
         <SignInAgain me={me} next="/app/devices">
           {act.reauth}
         </SignInAgain>
@@ -55,7 +55,7 @@ export default function Devices({ me }: { me: Me }) {
     );
   }
   return (
-    <Shell me={me}>
+    <Shell me={me} tab="Your computers">
       <h1 className={`${PAGE_H1} mb-5`}>Your devices</h1>
       <Panel className="mb-4">
         {list.loading && <Loading />}

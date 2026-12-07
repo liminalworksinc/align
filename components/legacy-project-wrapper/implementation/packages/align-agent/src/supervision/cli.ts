@@ -15,24 +15,24 @@ const USAGE = `usage: align supervise <command>
   up [--guardrails] [--steering] [--wake] [--proxy] [--otlp]
                              run the local supervisor in the foreground
   install --dry-run          inspect the existing supervision install and ledger
-  install --retire-legacy    save a recovery journal and retire the stopped v0.3.2 installation
+  install --retire-legacy    save a recovery journal and retire a previous standalone installation
   install [--no-mcp] [--guardrails] [--steering] [--wake] [--proxy] [--otlp] [--start]
                              install local service and MCP; start only with --start
   uninstall                  remove stopped supervision; retain its ledger
   rollback-legacy            restore a retired installation after stopping supervision
-  doctor                     check Node, align-d, the database, MCP and every installed hook
+  doctor                     check Node, Align background service, the database, MCP and every installed hook
   brief [--window 2h|24h|7d|30d] [--group-by project|workstream|repo|harness] [--json]
                              what is going on: what changed since your last brief, attention items, one block per project
   project list|assign|create|merge
-                             see and correct which project each workstream belongs to (align project for details)
+                             see and correct which project each workstream belongs to (align supervise project for details)
   guardrail list|add|remove|check [json]
                              manage local rules from the terminal
   steer <json>               queue a local steering message for a session or workstream
   wake <message-id>          attempt delivery of one queued message through its harness
   control <json>             pause, resume or cancel a session's queued steering
-  bridge status              show local-only Pilot 1 journal counts (no worker or transport starts)
+  bridge status              show local journal counts (no worker or transport starts)
   bridge relay --policy <absolute-path>
-                             explicitly run the fixed-fixture metadata relay in the foreground
+                             run the local metadata relay in the foreground
   retention status           raw-event retention windows, rows per class, and where raw history is complete from
   compact                    checkpoint the write-ahead log and rewrite the database to return free space
   mcp-stdio                  stdio MCP shim for clients without HTTP MCP support
@@ -246,7 +246,7 @@ export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = p
           `retention ${policy.enabled ? "on" : "off"}: light ${policy.light_days}d (reads, searches, control), routine ${policy.routine_days}d (commands that ran ok), forensic ${policy.forensic_days}d (edits, failures, tests and checks); commits, pushes and delivered steering kept`,
           ...(error ? [`  ${error} (defaults in use)`] : []),
           `raw history complete since: ${st.raw_complete_since ? new Date(st.raw_complete_since).toISOString() : "all of it (retention has not run)"}`,
-          `database ${mb(lay.db)} MB, write-ahead log ${mb(lay.db + "-wal")} MB, ${free} MB free inside (${incremental ? "align-d returns it in the background" : "run align supervise compact to return it and turn on background returns"})`,
+          `database ${mb(lay.db)} MB, write-ahead log ${mb(lay.db + "-wal")} MB, ${free} MB free inside (${incremental ? "Align background service returns it in the background" : "run align supervise compact to return it and turn on background returns"})`,
           ...st.classes.map((c) => `  ${c.class.padEnd(9)} ${String(c.rows).padStart(8)} rows, oldest ${c.oldest}${c.past_window ? " (expiring)" : ""}`),
         ];
         process.stdout.write(out.join("\n") + "\n");

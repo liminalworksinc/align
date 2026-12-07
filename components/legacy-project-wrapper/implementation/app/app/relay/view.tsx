@@ -1,55 +1,146 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Panel, StatusPill, ThemeSettingCompact } from "../_ui/ds";
+import { Shell, type WsSummary } from "../_ui/kit";
+import { PAGE_H1 } from "../_ui/page-title";
+import type { Me } from "../_ui/server";
 
 type Action = "message" | "review" | "change";
 type Row = {
-  id: string; role: "sender" | "recipient"; state: "pending_consent" | "accepted" | "deliverable"; held: boolean; held_by_you: boolean;
-  person: { id: string; label: string }; action: Action; summary: string; digest: string; bytes: number; expires_at: number;
+  id: string;
+  role: "sender" | "recipient";
+  state: "pending_consent" | "accepted" | "deliverable";
+  held: boolean;
+  held_by_you: boolean;
+  person: { id: string; label: string };
+  action: Action;
+  summary: string;
+  digest: string;
+  bytes: number;
+  expires_at: number;
 };
-type Rule = { id: string; person_id: string; direction: "send" | "receive"; actions: Action[]; draft_branch: boolean; source: "browser" | "device" };
+type Rule = {
+  id: string;
+  person_id: string;
+  direction: "send" | "receive";
+  actions: Action[];
+  draft_branch: boolean;
+  source: "browser" | "device";
+};
 type Inbox = {
-  workspace: { id: string; name: string }; account: { opted_in: boolean; held: boolean }; requests: Row[]; rules: Rule[];
-  people: { id: string; label: string }[]; computers: { name: string; key_id: string }[];
+  workspace: { id: string; name: string };
+  account: { opted_in: boolean; held: boolean };
+  requests: Row[];
+  rules: Rule[];
+  people: { id: string; label: string }[];
+  computers: { name: string; key_id: string }[];
 };
 type Failure = { message: string; signIn?: "required" | "again" };
 
-const button = "rounded border border-zinc-400 px-3 py-2 disabled:opacity-50";
+const BTN_BASE =
+  "inline-flex min-h-[36px] max-sm:min-h-[44px] items-center justify-center rounded-(--radius-s) border px-3.5 py-1.5 text-[14px] font-medium transition-[color,background-color,border-color,opacity] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--focus) disabled:cursor-not-allowed disabled:opacity-50";
+const BTN_PRIMARY = `${BTN_BASE} border-(--accent) bg-(--accent) text-(--text-on-accent) hover:border-(--accent-hover) hover:bg-(--accent-hover)`;
+const BTN_SECONDARY = `${BTN_BASE} border-(--edge) bg-(--bg-raised) text-(--text-1) hover:bg-(--bg-overlay)`;
+const BTN_DANGER = `${BTN_BASE} border-(--st-declined) bg-transparent text-(--st-declined) hover:bg-(--st-declined-soft)`;
+const FIELD_CLASS =
+  "min-h-[36px] max-sm:min-h-[44px] rounded-(--radius-s) border border-(--edge) bg-(--bg-inset) px-3 py-1.5 text-[14px] text-(--text-1) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--focus)";
+
 const ACTIONS: Action[] = ["change", "message", "review"];
-const kind: Record<Action, string> = { message: "Message", review: "Review request", change: "Change request" };
-const stateWords = {
-  pending_consent: "Waiting for the recipient's answer",
-  accepted: "Accepted. Waiting for the sender's computer to send it",
-  deliverable: "Waiting for the recipient's computer to take it",
+const KIND_LABEL: Record<Action, string> = {
+  message: "Message",
+  review: "Code review",
+  change: "Edit request",
+};
+const ACTION_PLURAL: Record<Action, string> = {
+  message: "messages",
+  review: "code reviews",
+  change: "edit requests",
+};
+const STATE_WORDS: Record<Row["state"], string> = {
+  pending_consent: "Waiting for answer",
+  accepted: "Allowed, waiting for sender's computer",
+  deliverable: "Ready for recipient's computer",
 };
 
 function failure(status: number, code: unknown, writing: boolean): Failure {
-  if (status === 401) return { message: "Sign in to open this page.", signIn: "required" };
+  if (status === 401) return { message: "Sign in to open your teammate inbox.", signIn: "required" };
   if (status === 403 && code === "reauth_required") return { message: "Sign in again first. Your change was not saved.", signIn: "again" };
   if (status === 503) return { message: "Requests between people are not available on this server yet." };
   if (writing) return { message: "Align couldn't apply that. The list below shows the current state." };
-  if (status === 404) return { message: "This page is not available. Check that you are a member of this workspace." };
-  return { message: "The page couldn't load." };
+  if (status === 404) return { message: "This inbox is not available. Check that you are a member of this workspace." };
+  return { message: "The inbox couldn't load." };
 }
 
-export default function RelayInbox({ workspace }: { workspace: string }) {
+function rowStatus(row: Row): { kind: "held" | "pending" | "approved" | "launched"; label: string } {
+  if (row.held) return { kind: "held", label: "Paused" };
+  if (row.state === "pending_consent") return { kind: "pending", label: STATE_WORDS.pending_consent };
+  if (row.state === "accepted") return { kind: "approved", label: STATE_WORDS.accepted };
+  return { kind: "launched", label: STATE_WORDS.deliverable };
+}
+
+export default function RelayInbox({
+  workspace: initialWorkspace,
+  me = null,
+  basePath = "/app/inbox",
+}: {
+  workspace?: string;
+  me?: Me | null;
+  basePath?: "/app/inbox" | "/app/relay";
+}) {
+  const [selectedWs, setSelectedWs] = useState<string | undefined>(initialWorkspace);
+  const [workspaces, setWorkspaces] = useState<WsSummary[] | null>(null);
+  const [wsLoaded, setWsLoaded] = useState(Boolean(initialWorkspace));
   const [data, setData] = useState<Inbox>();
   const [error, setError] = useState<Failure>();
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const lock = useRef(false);
-  const query = new URLSearchParams({ workspace_id: workspace });
 
   useEffect(() => {
+    if (initialWorkspace) return;
     const abort = new AbortController();
     void (async () => {
       try {
-        const response = await fetch(`/api/v2/v3/relay/requests?${new URLSearchParams({ workspace_id: workspace })}`, { cache: "no-store", signal: abort.signal });
+        const res = await fetch("/api/v2/workspaces", { cache: "no-store", signal: abort.signal });
+        const body = (await res.json().catch(() => null)) as { workspaces?: WsSummary[]; error?: string } | null;
+        if (abort.signal.aborted) return;
+        if (res.ok && Array.isArray(body?.workspaces)) {
+          setWorkspaces(body.workspaces);
+          if (body.workspaces.length > 0) setSelectedWs(body.workspaces[0]!.id);
+        } else {
+          setError(failure(res.status, body?.error, false));
+        }
+      } catch {
+        if (!abort.signal.aborted) setError({ message: "Align didn't answer." });
+      } finally {
+        if (!abort.signal.aborted) setWsLoaded(true);
+      }
+    })();
+    return () => abort.abort();
+  }, [initialWorkspace]);
+
+  const workspace = initialWorkspace ?? selectedWs;
+
+  useEffect(() => {
+    if (!workspace) return;
+    const abort = new AbortController();
+    void (async () => {
+      try {
+        const response = await fetch(`/api/v2/v3/relay/requests?${new URLSearchParams({ workspace_id: workspace })}`, {
+          cache: "no-store",
+          signal: abort.signal,
+        });
         const body = await response.json().catch(() => null);
         if (abort.signal.aborted) return;
-        if (response.ok) setData(body as Inbox);
-        else setError(failure(response.status, body?.error, false));
+        if (response.ok) {
+          setData(body as Inbox);
+          setError(undefined);
+        } else {
+          setError(failure(response.status, body?.error, false));
+        }
       } catch {
         if (!abort.signal.aborted) setError({ message: "Align didn't answer." });
       }
@@ -57,16 +148,22 @@ export default function RelayInbox({ workspace }: { workspace: string }) {
     return () => abort.abort();
   }, [workspace, refresh]);
 
-  const reload = () => { setError(undefined); setRefresh((n) => n + 1); };
+  const reload = () => {
+    setError(undefined);
+    setRefresh((n) => n + 1);
+  };
 
   async function write(path: string, method: "POST" | "DELETE", body: Record<string, unknown>, done: string) {
-    if (lock.current) return;
+    if (!workspace || lock.current) return;
     lock.current = true;
     setBusy(true);
     setNotice("");
+    setError(undefined);
     try {
       const response = await fetch(`/api/v2/v3/relay/${path}`, {
-        method, headers: { "content-type": "application/json" }, body: JSON.stringify({ workspace_id: workspace, ...body }),
+        method,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ workspace_id: workspace, ...body }),
       });
       if (response.ok) setNotice(done);
       else setError(failure(response.status, (await response.json().catch(() => null))?.error, true));
@@ -84,92 +181,392 @@ export default function RelayInbox({ workspace }: { workspace: string }) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     const direction = String(form.get("direction"));
-    void write("rules", "POST", {
-      person_id: String(form.get("person") ?? ""), direction, actions: ACTIONS,
-      draft_branch: direction === "receive" && form.get("draft") === "on",
-    }, "Rule saved.");
+    void write(
+      "rules",
+      "POST",
+      {
+        person_id: String(form.get("person") ?? ""),
+        direction,
+        actions: ACTIONS,
+        draft_branch: direction === "receive" && form.get("draft") === "on",
+      },
+      "Always-allowed rule saved.",
+    );
   }
 
-  const signIn = new URLSearchParams({ next: `/app/relay?${query}` });
+  const nextUrl = workspace ? `${basePath}?${new URLSearchParams({ workspace_id: workspace })}` : basePath;
+  const signIn = new URLSearchParams({ next: nextUrl });
   if (error?.signIn === "again") signIn.set("reauth", "1");
   const name = (id: string) => data?.people.find((p) => p.id === id)?.label ?? id;
 
-  return (
-    <main className="mx-auto max-w-3xl space-y-6 px-5 py-8 text-zinc-900">
-      <h1 className="text-3xl font-semibold">Requests between people{data ? ` · ${data.workspace.name}` : ""}</h1>
-      <p>A request goes from one person&apos;s computer to another&apos;s. Align holds only who, what kind, a size and a short summary until both people agree. The content is deleted from Align the moment the recipient&apos;s computer takes it, and after 72 hours at the latest.</p>
-      {notice && <p role="status">{notice}</p>}
-      {error && <div className="space-y-2 rounded border p-4">
-        <p role="alert">{error.message}</p>
-        <div className="flex flex-wrap gap-2">
-          {error.signIn && <a className={button} href={`/app/sign-in?${signIn}`}>{error.signIn === "again" ? "Sign in again" : "Sign in"}</a>}
-          <button className={button} onClick={reload}>Reload</button>
+  const content = (
+    <div className="mx-auto max-w-4xl space-y-5">
+      <header className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 space-y-1">
+          {data && (
+            <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-(--text-3)">
+              {data.workspace.name}
+            </p>
+          )}
+          <h1 className={PAGE_H1}>Teammate inbox</h1>
+          <p className="max-w-prose text-[15px] text-(--text-2)">
+            Messages, code reviews, and edit requests with teammates.
+          </p>
         </div>
-      </div>}
-      {!data && !error && <p role="status">Loading…</p>}
-      {data && <>
-        <section className="space-y-3" aria-busy={busy}>
-          <h2 className="text-xl font-medium">Your settings here</h2>
-          <p>{data.account.opted_in ? "Requests are on for you in this workspace." : "Requests are off for you in this workspace. Nobody can send you one."} {data.account.held ? "They are paused: nothing is sent or delivered until you resume." : ""}</p>
+        {!initialWorkspace && workspaces && workspaces.length > 1 && (
+          <label className="flex flex-col gap-1 text-[13px] text-(--text-2)">
+            <span>Workspace</span>
+            <select
+              className={FIELD_CLASS}
+              value={workspace ?? ""}
+              onChange={(e) => {
+                setData(undefined);
+                setError(undefined);
+                setNotice("");
+                setSelectedWs(e.target.value);
+              }}
+            >
+              {workspaces.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+      </header>
+
+      <p className="rounded-(--radius-m) border border-(--line) bg-(--bg-inset) px-4 py-3 text-[14px] text-(--text-2)">
+        Requests move directly from one teammate&apos;s computer to another&apos;s. Align holds only who, what kind, and a short summary until both people agree, and deletes the payload as soon as it is delivered (or after 72 hours at most).
+      </p>
+
+      {notice && (
+        <p role="status" className="rounded-(--radius-s) border border-(--st-approved)/40 bg-(--st-approved-soft) px-3.5 py-2.5 text-[14px] font-medium text-(--text-1)">
+          {notice}
+        </p>
+      )}
+
+      {error && (
+        <div className="space-y-3 rounded-(--radius-m) border border-(--st-declined)/40 bg-(--st-declined-soft) p-4">
+          <p role="alert" className="text-[14px] font-medium text-(--text-1)">
+            {error.message}
+          </p>
           <div className="flex flex-wrap gap-2">
-            <button className={button} disabled={busy} onClick={() => void write("account", "POST", { opted_in: !data.account.opted_in }, data.account.opted_in ? "Requests turned off. Anything waiting was stopped." : "Requests turned on.")}>
-              {data.account.opted_in ? "Turn requests off" : "Turn requests on"}
+            {error.signIn && (
+              <a className={BTN_PRIMARY} href={`/app/sign-in?${signIn}`}>
+                {error.signIn === "again" ? "Sign in again" : "Sign in"}
+              </a>
+            )}
+            <button type="button" className={BTN_SECONDARY} onClick={reload}>
+              Reload
             </button>
-            {data.account.opted_in && <button className={button} disabled={busy} onClick={() => void write("account", "POST", { held: !data.account.held }, data.account.held ? "Resumed. Requests a pause held stay held until you release each one." : "Paused.")}>
-              {data.account.held ? "Resume" : "Pause"}
-            </button>}
           </div>
-          <p className="text-sm">{data.computers.length === 0 ? "None of your computers has an approval key registered, so rules and acceptances are made on this page." : `Approval keys: ${data.computers.map((c) => c.name).join(", ")}.`}</p>
-        </section>
-        <section className="space-y-3" aria-busy={busy}>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-xl font-medium">Waiting</h2>
-            <button className={button} disabled={busy} onClick={reload}>Reload</button>
-          </div>
-          {data.requests.length === 0 && <p>Nothing is waiting.</p>}
-          {data.requests.map((row) => (
-            <article key={row.id} className="space-y-3 rounded border p-4">
-              <h3 className="font-medium">{kind[row.action]} · {row.held ? "Held by a pause" : stateWords[row.state]}</h3>
-              <dl className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-sm">
-                <dt>{row.role === "sender" ? "To" : "From"}</dt><dd className="break-all">{row.person.label}</dd>
-                <dt>Summary</dt><dd className="break-words">{row.summary || "(none)"}</dd>
-                <dt>Size</dt><dd>{row.bytes} bytes</dd>
-                <dt>SHA-256</dt><dd className="break-all"><code>{row.digest}</code></dd>
-                <dt>Expires</dt><dd>{new Date(row.expires_at).toLocaleString()}</dd>
-              </dl>
-              <div className="flex flex-wrap gap-2">
-                {row.role === "recipient" && row.state === "pending_consent" && !row.held && <button className={button} disabled={busy} onClick={() => void write(`requests/${row.id}`, "POST", { decision: "accept" }, "Accepted. The sender's computer sends it next.")}>Accept once</button>}
-                {row.role === "recipient" && <button className={button} disabled={busy} onClick={() => void write(`requests/${row.id}`, "POST", { decision: "deny" }, "Denied.")}>Deny</button>}
-                {row.role === "sender" && <button className={button} disabled={busy} onClick={() => void write(`requests/${row.id}`, "POST", { decision: "withdraw" }, "Withdrawn.")}>Withdraw</button>}
-                {row.held && row.held_by_you && <button className={button} disabled={busy} onClick={() => void write(`requests/${row.id}`, "POST", { decision: "release" }, "Released.")}>Release</button>}
+        </div>
+      )}
+
+      {wsLoaded && !workspace && !error && (
+        <Panel>
+          <p className="text-[15px] text-(--text-2)">
+            You are not in a workspace yet.{" "}
+            <Link href="/app" className="font-medium text-(--accent-text) underline">
+              Open your workspaces
+            </Link>{" "}
+            to create or join one.
+          </p>
+        </Panel>
+      )}
+
+      {workspace && !data && !error && (
+        <p role="status" className="text-[15px] text-(--text-3)">
+          Loading…
+        </p>
+      )}
+
+      {data && (
+        <div className="space-y-5" aria-busy={busy}>
+          <Panel
+            eyebrow="Settings"
+            title="Your inbox status"
+            actions={
+              <div className="flex flex-wrap items-center gap-2">
+                <StatusPill
+                  kind={data.account.held ? "held" : data.account.opted_in ? "approved" : "draft"}
+                  label={data.account.held ? "Paused" : data.account.opted_in ? "On" : "Off"}
+                  size="s"
+                />
               </div>
-            </article>
-          ))}
-        </section>
-        <section className="space-y-3" aria-busy={busy}>
-          <h2 className="text-xl font-medium">Standing rules</h2>
-          {data.rules.length === 0 && <p>You have no standing rules here. Without one, each request waits for your answer.</p>}
-          {data.rules.map((rule) => (
-            <div key={rule.id} className="flex flex-wrap items-center justify-between gap-2 rounded border p-3">
-              <p className="min-w-0 break-words">
-                {rule.direction === "send" ? `You may send requests to ${name(rule.person_id)}.` : `${name(rule.person_id)} may send you requests.`}
-                {rule.draft_branch ? " A request for changes may create a draft branch." : ""} {rule.source === "device" ? "Approved on your computer." : "Made on this page."}
+            }
+          >
+            <div className="space-y-3">
+              <p className="text-[14px] text-(--text-2)">
+                {data.account.opted_in
+                  ? "Teammate requests are on for you in this workspace."
+                  : "Teammate requests are off for you in this workspace. Nobody can send you one."}
+                {data.account.held ? " Delivery is paused: nothing is sent or delivered until you resume and release each item." : ""}
               </p>
-              <button className={button} disabled={busy} onClick={() => void write("rules", "DELETE", { id: rule.id }, "Rule removed. Requests that depended on it were stopped.")}>Remove</button>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  className={data.account.opted_in ? BTN_SECONDARY : BTN_PRIMARY}
+                  disabled={busy}
+                  onClick={() =>
+                    void write(
+                      "account",
+                      "POST",
+                      { opted_in: !data.account.opted_in },
+                      data.account.opted_in ? "Requests turned off. Anything waiting was stopped." : "Requests turned on.",
+                    )
+                  }
+                >
+                  {data.account.opted_in ? "Turn requests off" : "Turn requests on"}
+                </button>
+                {data.account.opted_in && (
+                  <button
+                    type="button"
+                    className={BTN_SECONDARY}
+                    disabled={busy}
+                    onClick={() =>
+                      void write(
+                        "account",
+                        "POST",
+                        { held: !data.account.held },
+                        data.account.held ? "Resumed. Paused requests stay paused until you release each one." : "Paused.",
+                      )
+                    }
+                  >
+                    {data.account.held ? "Resume" : "Pause"}
+                  </button>
+                )}
+              </div>
+              <p className="text-[13px] text-(--text-3)">
+                {data.computers.length === 0
+                  ? "No computer has Touch ID verified yet, so approvals and rules are managed on this page."
+                  : `Touch ID verified on: ${data.computers.map((c) => c.name).join(", ")}.`}
+              </p>
             </div>
-          ))}
-          {data.people.length > 0 && <form className="flex flex-wrap items-end gap-3 rounded border p-3" onSubmit={addRule}>
-            <label className="flex flex-col text-sm">Person
-              <select name="person" className="rounded border p-2" required>{data.people.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}</select>
-            </label>
-            <label className="flex flex-col text-sm">Direction
-              <select name="direction" className="rounded border p-2"><option value="receive">They may send to me</option><option value="send">I may send to them</option></select>
-            </label>
-            <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="draft" /> Their change requests may create a draft branch</label>
-            <button className={button} disabled={busy}>Add rule</button>
-          </form>}
-        </section>
-      </>}
-    </main>
+          </Panel>
+
+          <Panel
+            eyebrow="Queue"
+            title="Waiting"
+            actions={
+              <button type="button" className={BTN_SECONDARY} disabled={busy} onClick={reload}>
+                Reload
+              </button>
+            }
+          >
+            {data.requests.length === 0 ? (
+              <p className="text-[14px] text-(--text-2)">Nothing is waiting right now.</p>
+            ) : (
+              <div className="space-y-3">
+                {data.requests.map((row) => {
+                  const status = rowStatus(row);
+                  const canAnswer = row.role === "recipient" && row.state === "pending_consent" && !row.held;
+                  const existingReceive = data.rules.find((r) => r.person_id === row.person.id && r.direction === "receive");
+                  const mergedActions: Action[] = ACTIONS.filter(
+                    (a) => a === row.action || (existingReceive?.actions.includes(a) ?? false),
+                  );
+                  const actionPlural = ACTION_PLURAL[row.action];
+                  return (
+                    <article key={row.id} className="space-y-3 rounded-(--radius-m) border border-(--line) bg-(--bg-raised) p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-[15px] font-semibold text-(--text-1)">{KIND_LABEL[row.action]}</h3>
+                        <StatusPill kind={status.kind} label={status.label} size="s" />
+                      </div>
+                      <dl className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-[14px]">
+                        <dt className="text-(--text-3)">{row.role === "sender" ? "To" : "From"}</dt>
+                        <dd className="min-w-0 break-all text-(--text-1)">{row.person.label}</dd>
+                        <dt className="text-(--text-3)">Summary</dt>
+                        <dd className="min-w-0 break-words text-(--text-1)">{row.summary || "(none)"}</dd>
+                        <dt className="text-(--text-3)">Expires</dt>
+                        <dd className="text-(--text-2)">{new Date(row.expires_at).toLocaleString()}</dd>
+                      </dl>
+                      <details className="group/details text-[13px] text-(--text-2)">
+                        <summary className="inline-flex min-h-[32px] cursor-pointer list-none items-center gap-1.5 font-medium text-(--text-3) underline underline-offset-4 hover:text-(--text-1) [&::-webkit-details-marker]:hidden">
+                          <span aria-hidden="true" className="inline-block transition-transform group-open/details:rotate-90">
+                            ▸
+                          </span>
+                          Technical details
+                        </summary>
+                        <dl className="mt-2 grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 rounded-(--radius-s) border border-(--line) bg-(--bg-inset) p-2.5 font-mono text-[12px]">
+                          <dt className="text-(--text-3)">Size</dt>
+                          <dd className="text-(--text-2)">{row.bytes.toLocaleString()} bytes</dd>
+                          <dt className="text-(--text-3)">SHA-256</dt>
+                          <dd className="break-all text-(--text-2)">
+                            <code>{row.digest}</code>
+                          </dd>
+                        </dl>
+                      </details>
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        {canAnswer && (
+                          <button
+                            type="button"
+                            className={BTN_PRIMARY}
+                            disabled={busy}
+                            onClick={() =>
+                              void write(`requests/${row.id}`, "POST", { decision: "accept" }, "Allowed once. Your teammate's computer sends it next.")
+                            }
+                          >
+                            Allow once
+                          </button>
+                        )}
+                        {canAnswer && (
+                          <button
+                            type="button"
+                            className={BTN_SECONDARY}
+                            disabled={busy}
+                            onClick={() =>
+                              void write(
+                                "rules",
+                                "POST",
+                                {
+                                  person_id: row.person.id,
+                                  direction: "receive",
+                                  actions: mergedActions,
+                                  draft_branch: existingReceive?.draft_branch ?? false,
+                                },
+                                `Always allowed for ${actionPlural} from this teammate.`,
+                              )
+                            }
+                          >
+                            Always allow {actionPlural}
+                          </button>
+                        )}
+                        {row.role === "recipient" && (
+                          <button
+                            type="button"
+                            className={BTN_DANGER}
+                            disabled={busy}
+                            onClick={() => void write(`requests/${row.id}`, "POST", { decision: "deny" }, "Declined.")}
+                          >
+                            Decline
+                          </button>
+                        )}
+                        {row.role === "sender" && (
+                          <button
+                            type="button"
+                            className={BTN_SECONDARY}
+                            disabled={busy}
+                            onClick={() => void write(`requests/${row.id}`, "POST", { decision: "withdraw" }, "Withdrawn.")}
+                          >
+                            Withdraw
+                          </button>
+                        )}
+                        {row.held && row.held_by_you && (
+                          <button
+                            type="button"
+                            className={BTN_PRIMARY}
+                            disabled={busy}
+                            onClick={() => void write(`requests/${row.id}`, "POST", { decision: "release" }, "Released.")}
+                          >
+                            Release
+                          </button>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </Panel>
+
+          <Panel eyebrow="Permissions" title="Always allowed">
+            <div className="space-y-4">
+              {data.rules.length === 0 ? (
+                <p className="text-[14px] text-(--text-2)">
+                  No always-allowed teammates yet. Without one, each request waits for your answer.
+                </p>
+              ) : (
+                <ul className="space-y-2.5">
+                  {data.rules.map((rule) => (
+                    <li
+                      key={rule.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-(--radius-s) border border-(--line) bg-(--bg-raised) px-3.5 py-3"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <p className="break-words text-[14px] text-(--text-1)">
+                          {rule.direction === "send"
+                            ? `You can send requests to ${name(rule.person_id)}.`
+                            : `${name(rule.person_id)} can send requests to you.`}
+                          {rule.draft_branch ? " Edit requests can save on a new branch." : ""}
+                        </p>
+                        <p className="text-[12px] text-(--text-3)">
+                          {rule.source === "device" ? "Approved on your computer" : "Added on this page"}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        className={BTN_DANGER}
+                        disabled={busy}
+                        onClick={() =>
+                          void write("rules", "DELETE", { id: rule.id }, "Removed. Requests that depended on it were stopped.")
+                        }
+                      >
+                        Remove
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              {data.people.length > 0 && (
+                <form className="space-y-3 rounded-(--radius-m) border border-(--line) bg-(--bg-inset) p-4" onSubmit={addRule}>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="flex min-w-0 flex-col gap-1 text-[13px] font-medium text-(--text-2)">
+                      Teammate
+                      <select name="person" className={FIELD_CLASS} required>
+                        {data.people.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="flex min-w-0 flex-col gap-1 text-[13px] font-medium text-(--text-2)">
+                      Direction
+                      <select name="direction" className={FIELD_CLASS}>
+                        <option value="receive">They can send to me</option>
+                        <option value="send">I can send to them</option>
+                      </select>
+                    </label>
+                  </div>
+                  <label className="flex min-h-[36px] items-center gap-2.5 text-[14px] text-(--text-2) max-sm:min-h-[44px]">
+                    <input type="checkbox" name="draft" className="size-4 shrink-0 accent-(--accent)" />
+                    <span>Save their edit requests on a new branch (never touches your current files)</span>
+                  </label>
+                  <div>
+                    <button type="submit" className={BTN_PRIMARY} disabled={busy}>
+                      Always allow
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </Panel>
+        </div>
+      )}
+    </div>
+  );
+
+  if (me) {
+    return (
+      <Shell me={me} ws={workspace} tab="Teammate inbox">
+        {content}
+      </Shell>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-(--bg-page) text-(--text-1)">
+      <header className="border-b border-(--line) bg-(--bg-inset)">
+        <div className="mx-auto flex max-w-4xl items-center justify-between gap-4 px-5 py-3">
+          <Link href="/app" className="font-display text-[24px] leading-none text-(--text-1)">
+            Align
+          </Link>
+          <ThemeSettingCompact />
+        </div>
+      </header>
+      <main className="px-5 py-8">{content}</main>
+    </div>
   );
 }

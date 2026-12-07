@@ -14,6 +14,7 @@ import { count } from "@/lib/v2/plural.mts";
 import { shareAgainWords } from "@/lib/v2/share-again.mts";
 import type { AnySession, GoalLabel, MySession, StopStatus } from "../../../_ui/types";
 import { epochOriginLabel } from "@/lib/v2/epoch-origin.mts";
+import { formatCodingApp } from "@/lib/v2/coding-app.mts";
 
 const goalText = (g: GoalLabel | null | undefined) => (!g ? "no goal" : g.private ? "a goal you can't see" : g.title);
 
@@ -165,8 +166,8 @@ export default function Sessions({ me, ws }: { me: Me; ws: string }) {
           {d.data?.mine.map((s) => (
             <li key={s.session_key} className="py-3">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-[16px] font-medium text-(--text-1) [overflow-wrap:anywhere]">{s.title || s.repo_alias || `${s.harness} session`}</span>
-                <Pill>{s.harness}</Pill>
+                <span className="text-[16px] font-medium text-(--text-1) [overflow-wrap:anywhere]">{s.title || s.repo_alias || `${formatCodingApp(s.harness)} session`}</span>
+                <Pill>{formatCodingApp(s.harness)}</Pill>
                 <Pill tone={s.state === "shared" ? "green" : s.state === "suspended" ? "amber" : s.ended_reason ? "red" : "neutral"}>
                   {s.ended_reason === "device_signed_out" ? "ended: device signed out" : s.ended_reason === "member_removed" ? "ended: left the workspace" : s.state === "stopped" ? "not shared" : s.state}
                 </Pill>
@@ -284,7 +285,7 @@ export default function Sessions({ me, ws }: { me: Me; ws: string }) {
             {everyone.map((s, i) => (
               <li key={s.session_key} data-session-row={s.session_key} className="flex flex-wrap items-center gap-2 py-2 text-[15px]">
                 <span className="font-medium text-(--text-1)">{s.owner.name}</span>
-                <span className="text-(--text-2)">{s.repo_alias ? `${s.repo_alias} (${s.harness})` : `a ${s.harness} session`}</span>
+                <span className="text-(--text-2)">{s.repo_alias ? `${s.repo_alias} (${formatCodingApp(s.harness)})` : `a ${formatCodingApp(s.harness)} session`}</span>
                 {/* Titles stay private; the start time and the key's end tell one person's sessions apart (W3). */}
                 <span className="font-mono text-[12.5px] text-(--text-3)" data-session-detail>
                   started {when(s.started_at)} · …{s.session_key.slice(-6)}

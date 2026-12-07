@@ -170,7 +170,7 @@ const jobs = new Map<string, Job>();
 
 function refusal(err: unknown): Record<string, unknown> {
   if (err instanceof V3Refusal) return { status: "refused", code: err.code, message: err.message, next: err.next };
-  return { status: "refused", code: "tool_error", message: "Align could not finish this request.", next: "Run `align v3 status`." };
+  return { status: "refused", code: "tool_error", message: "Align could not finish this request.", next: "Run `align permissions` or `align on`." };
 }
 
 function sameOwner(a: JobOwner, b: JobOwner): boolean {
@@ -337,7 +337,7 @@ const alignChange: Tool = {
   name: "align_change",
   description: "Ask Codex to make a change in the repository you are working in. One call returns the finished result: a summary, " +
     "the diff and the test result. A clean change is applied to the working tree, never staged or committed, and align_undo " +
-    "reverses it. Otherwise it is saved as a branch and the working tree is left alone. Secrets are removed on this machine first.",
+    "reverses it. Otherwise it is saved on a new branch without touching your working files. Secrets are removed on this machine first.",
   inputSchema: {
     type: "object",
     properties: {
@@ -393,8 +393,8 @@ const alignUndo: Tool = {
         } catch { return false; }
       });
       if (!hasRule) {
-        return refusal(new V3Refusal("authority_ended", "No active repository approval covers undoing changes from this app.",
-          "Run `align v3 undo` in your terminal to undo the last change."));
+        return refusal(new V3Refusal("authority_ended", "No saved permission covers undoing changes from your coding app.",
+          "Run `align undo` in your terminal to undo the last change."));
       }
       const latest = rt.db.prepare("SELECT conversation_id, state FROM v3_undo WHERE repo_root = ? ORDER BY created_at DESC, rowid DESC LIMIT 1").get(top) as
         { conversation_id: string; state: string } | undefined;
@@ -403,7 +403,7 @@ const alignUndo: Tool = {
           { harness: string; session: string } | undefined;
         if (!conv || conv.harness !== harness || conv.session !== session) {
           return refusal(new V3Refusal("authority_ended", "That change was applied by another session, so this session cannot undo it.",
-            "Run `align v3 undo` in your terminal, or undo from the session that made the change."));
+            "Run `align undo` in your terminal, or undo from the session that made the change."));
         }
       }
       return { status: "done", ...undo(rt, folder) };
@@ -439,7 +439,7 @@ const alignReceipt: Tool = {
         bytes: r.bytes, sha256: r.sha256, secrets_removed: r.redactions, outcome: r.outcome,
         cost_usd: r.costMicros == null ? undefined : Math.round(r.costMicros / 100) / 10_000,
       })),
-      next: "Run `align v3 receipt --show <sha256>` in a terminal to read the exact bytes of one transfer.",
+      next: "Run `align sent --show <sha256>` in a terminal to read the exact bytes of one transfer.",
     };
   },
 };
@@ -448,7 +448,7 @@ const alignReceipt: Tool = {
 
 const NO_RELAY = {
   status: "refused", code: "relay_unavailable", message: "Requests between people are not set up on this Mac.",
-  next: "Sign in with `align login`, then run `align v3 on`.",
+  next: "Sign in with `align login`, then run `align on`.",
 };
 const who = (ctx: ToolCtx): { harness: string; session: string } => ({ harness: harnessFor(ctx), session: ctx.mcp_session_id ?? "local" });
 
