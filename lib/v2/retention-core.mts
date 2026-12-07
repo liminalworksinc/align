@@ -1,6 +1,8 @@
 import { eventActor, purgeWorkspace, RESTORE_DAYS, sessionMaxDays, testIdpEnabled, type Sql } from "./core.mts";
 import { deleteExpiredExcerpts } from "./excerpt-retention.mts";
-import { deleteOldLiveRelayRows, expireLiveHandoffs } from "./v3-relay-retention.mts";
+import {
+  deleteOldLiveRelayRows, expireLiveHandoffs, RELAY_RETENTION_BATCH, RELAY_RETENTION_MAX_BATCHES,
+} from "./v3-relay-retention.mts";
 
 // The retention schedule (docs/RETENTION.md): one idempotent job, runRetention(db, tx, now), run by the server at every
 // start and every 24 hours (lib/v2/retention.ts, instrumentation.ts), and by the operator with
@@ -130,6 +132,13 @@ export const PERSON_COLUMNS: readonly (readonly [table: string, column: string])
   ["v2_reallocation_approvals", "user_id"],
 ];
 
+/** The live relay's columns (migration 38) that name a person. pseudonymise() deletes the rows that are about the
+ *  person and renames them where they only ended someone else's rule or request. */
+const LIVE_RELAY_PERSON_COLUMNS = [
+  ["v3_person_rules", "owner_id"], ["v3_person_rules", "peer_id"], ["v3_person_rules", "revoked_by"], ["v3_relay_accounts", "user_id"],
+  ["v3_handoffs", "sender_id"], ["v3_handoffs", "recipient_id"], ["v3_handoffs", "decided_by"],
+] as const;
+
 /** Every workspace whose rows name this person (or hold their pending departure). */
 export function workspacesNaming(db: Sql, userId: string): string[] {
   const parts = PERSON_COLUMNS.map(([t, c]) => `SELECT ws_id FROM ${t} WHERE ${c} = ?1 AND ws_id IS NOT NULL`);
@@ -139,6 +148,7 @@ export function workspacesNaming(db: Sql, userId: string): string[] {
   parts.push("SELECT ws_id FROM v2_directives WHERE goal_json IS NOT NULL AND json_extract(goal_json, '$.owner.id') = ?1");
   parts.push("SELECT ws_id FROM v2_directives WHERE hold_json IS NOT NULL AND json_extract(hold_json, '$.by') = ?1");
   parts.push("SELECT ws_id FROM v2_invites WHERE accepted_by = ?1");
+  if (tableExists(db, "v3_handoffs")) for (const [t, c] of LIVE_RELAY_PERSON_COLUMNS) parts.push(`SELECT ws_id FROM ${t} WHERE ${c} = ?1`);
   return db.all<{ ws_id: string }>(parts.join(" UNION "), userId).map((r) => r.ws_id);
 }
 
@@ -183,6 +193,18 @@ export function pseudonymise(db: Sql, wsId: string, userId: string, at: string, 
   );
   // A hold or release directive names who held or released the goal.
   db.run("UPDATE v2_directives SET hold_json = json_set(hold_json, '$.by', ?) WHERE ws_id = ? AND hold_json IS NOT NULL AND json_extract(hold_json, '$.by') = ?", pid, wsId, userId);
+  // The live relay (migration 38). Leaving ended everything of theirs there (closeLiveHandoffsFor), so their ended
+  // rules, their settings and their finished requests go now: the database keeps a request's people fixed, so it
+  // cannot be renamed, and it would otherwise stay until 30 days after its deadline, at most 3 days from now. Where
+  // they only ended someone else's rule or request, they are renamed.
+  if (tableExists(db, "v3_handoffs")) {
+    db.run(`DELETE FROM v3_handoffs WHERE ws_id = ? AND (sender_id = ? OR recipient_id = ?)
+      AND state NOT IN ('pending_consent','accepted','deliverable')`, wsId, userId, userId);
+    db.run("DELETE FROM v3_person_rules WHERE ws_id = ? AND (owner_id = ? OR peer_id = ?) AND revoked_at IS NOT NULL", wsId, userId, userId);
+    db.run("DELETE FROM v3_relay_accounts WHERE ws_id = ? AND user_id = ?", wsId, userId);
+    db.run("UPDATE v3_person_rules SET revoked_by = ? WHERE ws_id = ? AND revoked_by = ?", pid, wsId, userId);
+    db.run("UPDATE v3_handoffs SET decided_by = ? WHERE ws_id = ? AND decided_by = ?", pid, wsId, userId);
+  }
   return pid;
 }
 
@@ -265,7 +287,9 @@ interface StepOptions {
   secret: string;
 }
 
-const STEPS: ((db: Sql, now: Date, c: RetentionCounts, o: StepOptions) => void)[] = [
+/** A step returns true when a bounded batch came back full: runRetention runs it again, each time in its own
+ *  transaction, until it does not. */
+const STEPS: ((db: Sql, now: Date, c: RetentionCounts, o: StepOptions) => boolean | void)[] = [
   // 1. Deleted workspaces past the restore window.
   (db, now, c) => {
     for (const w of db.all<{ id: string }>("SELECT id FROM v2_workspaces WHERE deleted_at IS NOT NULL AND deleted_at <= ?", daysBefore(now, RESTORE_DAYS))) {
@@ -358,12 +382,16 @@ const STEPS: ((db: Sql, now: Date, c: RetentionCounts, o: StepOptions) => void)[
     if (tableExists(db, "v2_deleted_sessions")) c.deleted_session_markers_deleted += db.run("DELETE FROM v2_deleted_sessions WHERE deleted_at < ?", monthsBefore(now, DELETED_SESSION_MONTHS));
   },
   // 11. Requests between people (the live relay): past its deadline a request expires and its bytes are deleted;
-  //     the record of a finished request keeps 30 days. Runs whether or not the relay is switched on.
+  //     the record of a finished request keeps 30 days. Runs whether or not the relay is switched on, in batches
+  //     until none is left.
   (db, now, c) => {
     if (!tableExists(db, "v3_handoffs")) return;
     const at = now.getTime();
-    c.handoffs_expired += expireLiveHandoffs(db, at);
-    c.handoffs_deleted += deleteOldLiveRelayRows(db, at);
+    const expired = expireLiveHandoffs(db, at), deleted = deleteOldLiveRelayRows(db, at);
+    c.handoffs_expired += expired;
+    c.handoffs_deleted += deleted;
+    const sweepCap = RELAY_RETENTION_BATCH * RELAY_RETENTION_MAX_BATCHES;
+    return expired >= sweepCap || deleted >= sweepCap;
   },
 ];
 
@@ -373,7 +401,8 @@ const ROLLBACK = Symbol("dry run");
 export type Tx = <T>(fn: () => T) => T | Promise<T>;
 
 /** Apply the schedule as of `now`. Each step is one transaction; a dry run does every step in one transaction and
- *  rolls it back, so its counts are exactly what a real run would do. Bounded steps may need repeated runs. `env` gives
+ *  rolls it back, so its counts are exactly what a real run would do. A bounded step that fills its batch runs again
+ *  until it does not, each run in its own transaction (in the dry run's one transaction). `env` gives
  *  ALIGN_SESSION_MAX_DAYS, read as the server reads it; `secret` is ALIGN_SECRET, which keys the product events'
  *  actor hash (cleared for a person who becomes a former member). */
 export async function runRetention(
@@ -406,7 +435,7 @@ export async function runRetention(
   if (dryRun) {
     try {
       await tx(() => {
-        for (const s of STEPS) s(db, now, c, { env, secret });
+        for (const s of STEPS) while (s(db, now, c, { env, secret }) === true);
         throw ROLLBACK;
       });
     } catch (e) {
@@ -414,7 +443,7 @@ export async function runRetention(
     }
     return c;
   }
-  for (const s of STEPS) await tx(() => s(db, now, c, { env, secret }));
+  for (const s of STEPS) while ((await tx(() => s(db, now, c, { env, secret }))) === true);
   return c;
 }
 

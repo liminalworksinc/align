@@ -361,12 +361,15 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   lockFile(lay.pidFile);
   const timers: NodeJS.Timeout[] = [];
   // Live v3, when `align v3 on` turned it on for this home: recover interrupted work, keep one sealed container
-  // ready and poll for requests from other people. With v3 off this loads nothing: it only looks for the switch file
-  // every 30 seconds, so `align v3 on` takes effect without restarting the daemon.
+  // ready and poll for requests from other people. A home where v3 was set up and then turned off still gets its
+  // retention sweep, so a restart after `align v3 off` never keeps stored bytes past their time. With v3 never set up
+  // this loads nothing: it only looks for the switch file every 30 seconds, so `align v3 on` takes effect without
+  // restarting the daemon.
   let v3Started = false;
   if (opts.privateSocket) {
     const startV3 = (): boolean => {
-      if (!v3EnabledAt(lay.home)) return false;
+      const setUp = process.env.ALIGN_V3 !== "0" && fs.existsSync(path.join(lay.home, "v3", "state.db"));
+      if (!v3EnabledAt(lay.home) && !setUp) return false;
       v3Started = true;
       void import("./v3/tools.ts").then((m) => m.startV3Runtime(lay.home)).catch(() => {});
       return true;

@@ -1,14 +1,15 @@
 #!/usr/bin/env node
-// The live relay's database rules, checked by direct SQL against a disposable schema 38 database, and the approval
-// statement and signature format, checked against the local agent's own code. No server, account or network.
+// The live relay's database rules, checked by direct SQL against a disposable schema 38 database, the relay's own
+// logic called in-process against the same database, and the approval statement and signature format, checked against
+// the local agent's own code. No server, account or network.
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { createRequire, registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, extname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { after, before, test } from "node:test";
+import { after, before, mock, test } from "node:test";
 
 const LIB = new URL("../lib/", import.meta.url).href;
 const hook = registerHooks({
@@ -23,12 +24,24 @@ const hook = registerHooks({
 });
 const { dbFile, migrate, openDb } = await import("../lib/v2/db.ts");
 const { SCHEMA_VERSION, softDeleteWorkspace } = await import("../lib/v2/core.mts");
+const { pseudonymise, runRetention, workspacesNaming } = await import("../lib/v2/retention-core.mts");
 const { flushExcerptStorage } = await import("../lib/v2/excerpt-retention.mts");
 const { expireOptionalSessionData } = await import("../lib/v2/retention.ts");
 const policy = await import("../lib/v2/v3-relay-policy.mts");
 const server = await import("../lib/v2/v3-approval.mts");
 const { closeLiveHandoffsFor, expireLiveHandoffs, deleteOldLiveRelayRows, HANDOFF_MAX_MS, RELAY_RETENTION_BATCH } = await import("../lib/v2/v3-relay-retention.mts");
 hook.deregister();
+// The relay's server module uses TypeScript that Node cannot strip, so it is loaded through jiti, as Next would
+// compile it. It shares the database connection opened below (lib/v2/db.ts keeps it on globalThis).
+let relayModule;
+async function relay() {
+  if (!relayModule) {
+    const { createJiti } = await import(createRequire(import.meta.url).resolve("jiti"));
+    const root = new URL("../", import.meta.url).pathname;
+    relayModule = await createJiti(import.meta.url, { alias: { "@/": root } }).import(new URL("../lib/v2/v3-live-relay.ts", import.meta.url).pathname);
+  }
+  return relayModule;
+}
 // The local agent's own statement builder, canonical JSON, and signature check.
 const agentStatement = await import("../packages/align-agent/src/supervision/v3/statement.ts");
 const agentCanonical = await import("../packages/align-agent/src/supervision/v3/canonical.ts");
@@ -53,6 +66,7 @@ before(() => {
   process.env.ALIGN_DATA_DIR = dir;
   process.env.ALIGN_SCHEMA_MAX = String(SCHEMA_VERSION);
   process.env.HOSTED = "";
+  process.env.ALIGN_V3_RELAY = "1";
   delete process.env.ALIGN_TEST_IDP;
   const file = dbFile();
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
@@ -71,6 +85,10 @@ before(() => {
     INSERT INTO v3_relay_accounts(ws_id,user_id,opted_in,held,revision,updated_at) VALUES ('ws_one','ann',1,0,1,1), ('ws_one','bo',1,0,1,1);`);
 });
 after(() => {
+  if (globalThis.alignOptionalExpiry) {
+    clearTimeout(globalThis.alignOptionalExpiry);
+    delete globalThis.alignOptionalExpiry;
+  }
   const opened = globalThis.__alignV2Db;
   if (opened) { opened.domain.close(); opened.auth.close(); delete globalThis.__alignV2Db; }
   for (const [key, value] of Object.entries(saved)) {
@@ -482,4 +500,285 @@ test("expireOptionalSessionData expires due v3_handoffs even when devices are of
     DIGEST, nowMs - 120_000, nowMs - 1_000);
   await expireOptionalSessionData();
   assert.equal(row("SELECT state FROM v3_handoffs WHERE id='ho_opt_exp'").state, "expired");
+});
+
+// ---- the relay's own logic, called in-process against the same database ----
+// Each test has its own workspace and people, so the earlier tests' rows do not matter. Times are real: the relay reads
+// the clock itself.
+
+const ALL = ["change", "message", "review"];
+const TEXT = "please look at this";
+const TEXT_SHA = createHash("sha256").update(TEXT, "utf8").digest("hex");
+const TEXT_BYTES = Buffer.byteLength(TEXT);
+let teams = 0;
+/** A workspace whose people all take requests, each with one paired computer granted it. The first is its owner. */
+function team(names) {
+  const ws = `ws_team${++teams}`;
+  const out = { ws };
+  names.forEach((name, i) => {
+    const id = `${name}${teams}`, deviceId = `dev_${id}`;
+    exec("INSERT INTO ba_user VALUES (?,?,?)", id, name, `${id}@example.test`);
+    if (i === 0) exec("INSERT INTO v2_workspaces(id,name,created_by,created_at) VALUES (?,?,?,'2001-01-01')", ws, `Team ${teams}`, id);
+    exec("INSERT INTO v2_members(ws_id,user_id,role,created_at) VALUES (?,?,?,'2001-01-01')", ws, id, i === 0 ? "owner" : "member");
+    exec("INSERT INTO v2_devices(id,user_id,name,public_key,created_at) VALUES (?,?,?,?,'2001-01-01')", deviceId, id, `${name} laptop`, `key_${id}`);
+    exec("INSERT INTO v2_device_grants(device_id,ws_id) VALUES (?,?)", deviceId, ws);
+    exec("INSERT INTO v3_relay_accounts(ws_id,user_id,opted_in,held,revision,updated_at) VALUES (?,?,1,0,1,1)", ws, id);
+    out[name] = { id, browser: { via: "browser", user: id },
+      device: { kind: "device", user: { id, name, email: `${id}@example.test` }, deviceId, deviceName: `${name} laptop`, grants: new Set([ws]) } };
+  });
+  return out;
+}
+/** Standing rules both ways: `from` may send to `to`, and `to` takes every kind from `from`. */
+async function rules(R, t, from, to, draftBranch = false) {
+  await R.createPersonRule(t[from].browser, t.ws, t[to].id, "send", ALL, false);
+  return R.createPersonRule(t[to].browser, t.ws, t[from].id, "receive", ALL, draftBranch);
+}
+const propose = (R, t, from, to, action = "review", expiresAt = Date.now() + 3_600_000) => R.proposeHandoff(t[from].device, {
+  workspace: t.ws, correlation: R.newCorrelationId(), recipient: t[to].id, action, expiresAt, digest: TEXT_SHA, bytes: TEXT_BYTES, summary: "look" });
+const upload = (R, t, from, h) => R.uploadHandoff(t[from].device, t.ws, h.id, h.grant_id, TEXT_SHA, TEXT_BYTES, TEXT);
+const live = (id) => ({ ...row("SELECT state, payload, draft_branch, decided_by FROM v3_handoffs WHERE id=?", id) });
+
+test("removing one rule leaves the requests that did not lean on it", async () => {
+  const R = await relay();
+  const t = team(["ann", "bo", "cy"]);
+  const forBo = await rules(R, t, "bo", "ann");
+  const forCy = await R.createPersonRule(t.ann.browser, t.ws, t.cy.id, "receive", ALL, false);
+  const h = await propose(R, t, "bo", "ann");
+  assert.equal(h.state, "accepted");
+  assert.ok(h.grant_id);
+  // Ann ends her rule for Cy while Bo's computer has not sent yet. Bo's request never leaned on it.
+  await R.revokePersonRule({ user: t.ann.id }, t.ws, forCy.id);
+  assert.equal((await upload(R, t, "bo", h)).state, "deliverable");
+  // The rule a request did lean on still takes it along.
+  const next = await propose(R, t, "bo", "ann");
+  assert.equal(next.state, "accepted");
+  await R.revokePersonRule({ user: t.ann.id }, t.ws, forBo.id);
+  assert.equal(live(next.id).state, "denied");
+  assert.ok(row("SELECT voided_at FROM v3_delivery_grants WHERE handoff_id=?", next.id).voided_at);
+  await assert.rejects(upload(R, t, "bo", next), { code: "grant_void" });
+});
+
+/** A throwaway approval key for one person's computer, registered as their browser would confirm it. */
+async function approvalKey(R, t, name) {
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const jwk = publicKey.export({ format: "jwk" });
+  const x963 = Buffer.concat([Buffer.from([4]), Buffer.from(jwk.x, "base64url"), Buffer.from(jwk.y, "base64url")]).toString("base64");
+  const asked = await R.requestApprovalKey(t[name].device, x963);
+  await R.confirmApprovalKey(t[name].id, asked.code);
+  const keyId = server.approvalKeyId(x963);
+  let nonces = 0;
+  /** "Allow once" in a window about one request from `peer`, naming that one kind of request. */
+  const once = (peer, direction, action, item) => {
+    const p = row("SELECT name, email FROM ba_user WHERE id = ?", t[peer].id);
+    const w = row("SELECT id, name FROM v2_workspaces WHERE id = ?", t.ws);
+    const { statement, binding } = server.personRuleStatement({ person: server.personLabel(p), workspace: server.workspaceLabel(w), direction,
+      actions: [action], draftBranch: false });
+    const nonce = `n${++nonces}`;
+    const payload = agentCanonical.canonicalJson({ v: 1, kind: "person_rule", nonce, statement_sha256: server.sha256Hex(statement), decision: "once",
+      challenge_id: server.challengeIdFor(nonce, server.sha256Hex(server.ruleScope("person", server.personSubject(t.ws, t[peer].id, direction), binding)),
+        server.sha256Hex(item)),
+      device_id: keyId, policy_rev: 1, decided_at: Date.now(), helper_version: "test" });
+    return { payload, signature: sign("sha256", Buffer.from(payload, "utf8"), { key: privateKey, dsaEncoding: "der" }).toString("base64") };
+  };
+  return { keyId, once };
+}
+
+test("a new approval key ends the requests the old key answered once, and only those", async () => {
+  const R = await relay();
+  const t = team(["ann", "bo"]);
+  await R.createPersonRule(t.ann.browser, t.ws, t.bo.id, "send", ALL, false);
+  const key = await approvalKey(R, t, "bo");
+  // Bo has no rule for Ann: he answers each request himself, one on his computer and one in his browser.
+  const onDevice = await propose(R, t, "ann", "bo", "message");
+  const inBrowser = await propose(R, t, "ann", "bo", "message");
+  assert.equal(onDevice.state, "pending_consent");
+  const item = server.relayItem({ purpose: "accept", id: onDevice.id, action: "message", digest: TEXT_SHA, bytes: TEXT_BYTES });
+  assert.equal((await R.decideHandoff({ via: "device", device: t.bo.device, signed: key.once("ann", "receive", "message", item) }, t.ws, onDevice.id, "accept")).state, "accepted");
+  assert.equal((await R.decideHandoff(t.bo.browser, t.ws, inBrowser.id, "accept")).state, "accepted");
+  // Bo replaces the key on his computer, for example because he no longer trusts the old one.
+  await approvalKey(R, t, "bo");
+  assert.deepEqual(live(onDevice.id), { state: "denied", payload: null, draft_branch: 0, decided_by: t.bo.id });
+  assert.ok(row("SELECT voided_at FROM v3_delivery_grants WHERE handoff_id=?", onDevice.id).voided_at);
+  const grantOf = (id) => row("SELECT id FROM v3_delivery_grants WHERE handoff_id=?", id).id;
+  await assert.rejects(upload(R, t, "ann", { id: onDevice.id, grant_id: grantOf(onDevice.id) }), { code: "grant_void" });
+  // What he answered in his browser was not the key's, and stands.
+  assert.equal((await upload(R, t, "ann", { id: inBrowser.id, grant_id: grantOf(inBrowser.id) })).state, "deliverable");
+});
+
+test("the page can tell whether the other person's pause also holds a request", async () => {
+  const R = await relay();
+  const t = team(["ann", "bo"]);
+  await R.createPersonRule(t.ann.browser, t.ws, t.bo.id, "send", ALL, false);
+  const h = await propose(R, t, "ann", "bo", "message");
+  const seenBy = (name) => R.relayInbox(t[name].id, t.ws).requests.find((r) => r.id === h.id);
+  await R.setRelayAccount({ user: t.bo.id }, t.ws, { held: true });
+  await R.setRelayAccount({ user: t.bo.id }, t.ws, { held: false });
+  assert.deepEqual([seenBy("bo").held_by_you, seenBy("bo").held_by_other], [true, false]);
+  assert.deepEqual([seenBy("ann").held_by_you, seenBy("ann").held_by_other], [false, true]);
+  // Ann's pause holds it too: Bo's release then lifts only his hold, and accepts nothing.
+  await R.setRelayAccount({ user: t.ann.id }, t.ws, { held: true });
+  assert.deepEqual([seenBy("bo").held_by_you, seenBy("bo").held_by_other], [true, true]);
+  const released = await R.decideHandoff(t.bo.browser, t.ws, h.id, "release");
+  assert.deepEqual([released.state, released.held, released.held_by_you, released.held_by_other], ["pending_consent", true, false, true]);
+});
+
+test("the cap on waiting requests counts every open one, however old", async () => {
+  const R = await relay();
+  const t = team(["ann", "bo"]);
+  await R.createPersonRule(t.ann.browser, t.ws, t.bo.id, "send", ALL, false);
+  // 32 requests made two days ago, still waiting: their deadlines are a day away.
+  const made = Date.now() - 2 * 86_400_000;
+  for (let i = 0; i < 32; i++) {
+    exec(`INSERT INTO v3_handoffs(id,ws_id,sender_id,recipient_id,sender_device_id,correlation_id,action,summary,payload_digest,payload_bytes,
+      state,sender_authority,seq,created_at,expires_at) VALUES(?,?,?,?,?,?,'message','',?,5,'pending_consent','once',0,?,?)`,
+      `ho_old_${t.ws}_${i}`, t.ws, t.ann.id, t.bo.id, t.ann.device.deviceId, `old${i}`, DIGEST, made, made + HANDOFF_MAX_MS);
+  }
+  await assert.rejects(propose(R, t, "ann", "bo"), { code: "relay_conflict" });
+});
+
+test("turning draft branches off narrows the requests the replaced rule keeps", async () => {
+  const R = await relay();
+  const t = team(["ann", "bo"]);
+  await rules(R, t, "ann", "bo", true);
+  const h = await propose(R, t, "ann", "bo", "change");
+  assert.equal(h.state, "accepted");
+  assert.equal(live(h.id).draft_branch, 1);
+  // Bo replaces his rule with one that allows no draft branch. The request is still covered, so it is kept.
+  await R.createPersonRule(t.bo.browser, t.ws, t.ann.id, "receive", ALL, false);
+  assert.deepEqual(live(h.id), { state: "accepted", payload: null, draft_branch: 0, decided_by: t.bo.id });
+  await upload(R, t, "ann", h);
+  assert.equal((await R.claimHandoff(t.bo.device, t.ws, h.id)).draft_branch, false);
+  // Allowing drafts again later does not turn them on for a request accepted without.
+  const again = await propose(R, t, "ann", "bo", "change");
+  await R.createPersonRule(t.bo.browser, t.ws, t.ann.id, "receive", ALL, true);
+  assert.equal(live(again.id).draft_branch, 0);
+});
+
+test("the sender replacing their send rule leaves the recipient's draft branch alone", async () => {
+  const R = await relay();
+  const t = team(["ann", "bo"]);
+  await rules(R, t, "ann", "bo", true);
+  const h = await propose(R, t, "ann", "bo", "change");
+  assert.equal(live(h.id).draft_branch, 1);
+  // A send rule never allows a draft branch, so replacing one must not take away what Bo's receive rule allowed.
+  await R.createPersonRule(t.ann.browser, t.ws, t.bo.id, "send", ["change", "message"], false);
+  assert.deepEqual(live(h.id), { state: "accepted", payload: null, draft_branch: 1, decided_by: t.bo.id });
+  await upload(R, t, "ann", h);
+  assert.equal((await R.claimHandoff(t.bo.device, t.ws, h.id)).draft_branch, true);
+});
+
+test("the upload limit fits the largest request however its text is escaped", async () => {
+  const { MAX_PAYLOAD_BYTES, MAX_UPLOAD_BODY_BYTES } = await relay();
+  assert.ok(Number.isInteger(MAX_UPLOAD_BODY_BYTES));
+  // JSON writes most control characters as six bytes each (\u0000). Every byte of a request may be one.
+  for (const unit of ["\u0000", "\u001b", "\r", "\"", "é", "🚀"]) {
+    const payload = unit.repeat(Math.floor(MAX_PAYLOAD_BYTES / Buffer.byteLength(unit)));
+    const body = JSON.stringify({ workspace_id: `ws_${"x".repeat(90)}`, grant_id: "g".repeat(96), digest: "a".repeat(64), bytes: MAX_PAYLOAD_BYTES, payload });
+    assert.ok(Buffer.byteLength(body) <= MAX_UPLOAD_BODY_BYTES, `${JSON.stringify(unit)}: ${Buffer.byteLength(body)}`);
+  }
+});
+
+test("deleting a workspace ends what is in flight there, and a restore revives none of it", async () => {
+  const R = await relay();
+  const t = team(["ann", "bo"]);
+  await rules(R, t, "ann", "bo");
+  const waiting = await propose(R, t, "ann", "bo");
+  const stored = await propose(R, t, "ann", "bo");
+  await upload(R, t, "ann", stored);
+  assert.equal(live(stored.id).state, "deliverable");
+  const at = new Date();
+  assert.equal(softDeleteWorkspace(sqlPort(), t.ws, t.ann.id, at.toISOString()), true);
+  assert.deepEqual(live(waiting.id), { state: "withdrawn", payload: null, draft_branch: 0, decided_by: t.ann.id });
+  assert.deepEqual(live(stored.id), { state: "withdrawn", payload: null, draft_branch: 0, decided_by: t.ann.id });
+  assert.ok(row("SELECT voided_at FROM v3_delivery_grants WHERE handoff_id=?", waiting.id).voided_at);
+  assert.equal(row("SELECT COUNT(*) AS n FROM v3_person_rules WHERE ws_id=? AND revoked_at IS NULL", t.ws).n, 0);
+  assert.deepEqual(db.prepare("SELECT opted_in, revision FROM v3_relay_accounts WHERE ws_id=? ORDER BY user_id").all(t.ws).map((r) => ({ ...r })),
+    [{ opted_in: 0, revision: 2 }, { opted_in: 0, revision: 2 }]);
+  // The owner restores it. Nothing waiting before the deletion moves again.
+  exec("UPDATE v2_workspaces SET deleted_at=NULL WHERE id=?", t.ws);
+  await assert.rejects(upload(R, t, "ann", waiting), { code: "grant_void" });
+  await assert.rejects(R.claimHandoff(t.bo.device, t.ws, stored.id), { code: "relay_conflict" });
+  // An operator's deletion has no actor.
+  const u = team(["cy", "dee"]);
+  await rules(R, u, "cy", "dee");
+  const h = await propose(R, u, "cy", "dee");
+  assert.equal(softDeleteWorkspace(sqlPort(), u.ws, null, at.toISOString()), true);
+  assert.deepEqual(live(h.id), { state: "withdrawn", payload: null, draft_branch: 0, decided_by: null });
+});
+
+test("a former member's relay rows go, and whoever ended them is renamed", async () => {
+  const R = await relay();
+  const t = team(["ann", "bo", "cy"]);
+  await rules(R, t, "ann", "bo");
+  await rules(R, t, "bo", "ann");
+  const h = await propose(R, t, "ann", "bo");
+  const finished = await propose(R, t, "bo", "ann");
+  await upload(R, t, "bo", finished);
+  await R.claimHandoff(t.ann.device, t.ws, finished.id);
+  // Cy, an owner, makes Bo a Viewer: Bo's request and rules end, in Cy's name.
+  closeLiveHandoffsFor(sqlPort(), t.ws, t.bo.id, t.cy.id, Date.now());
+  assert.equal(live(h.id).decided_by, t.cy.id);
+  // Cy then deletes their account. Every workspace whose relay rows name Cy is found, and Cy is renamed there.
+  assert.ok(workspacesNaming(sqlPort(), t.cy.id).includes(t.ws));
+  exec("DELETE FROM v2_members WHERE ws_id=? AND user_id=?", t.ws, t.cy.id);
+  const cy = pseudonymise(sqlPort(), t.ws, t.cy.id, new Date().toISOString(), "test-secret");
+  assert.equal(live(h.id).decided_by, cy);
+  assert.equal(row("SELECT COUNT(*) AS n FROM v3_person_rules WHERE ws_id=? AND revoked_by=?", t.ws, t.cy.id).n, 0);
+  assert.ok(row("SELECT COUNT(*) AS n FROM v3_person_rules WHERE ws_id=? AND revoked_by=?", t.ws, cy).n > 0);
+  // Bo leaves, and 30 days later becomes a former member: no relay row in the workspace names Bo any more.
+  exec("DELETE FROM v2_members WHERE ws_id=? AND user_id=?", t.ws, t.bo.id);
+  pseudonymise(sqlPort(), t.ws, t.bo.id, new Date().toISOString(), "test-secret");
+  const naming = (user) => ({
+    rules: row("SELECT COUNT(*) AS n FROM v3_person_rules WHERE ws_id=? AND (owner_id=? OR peer_id=? OR revoked_by=?)", t.ws, user, user, user).n,
+    accounts: row("SELECT COUNT(*) AS n FROM v3_relay_accounts WHERE ws_id=? AND user_id=?", t.ws, user).n,
+    requests: row("SELECT COUNT(*) AS n FROM v3_handoffs WHERE ws_id=? AND (sender_id=? OR recipient_id=? OR decided_by=?)", t.ws, user, user, user).n,
+  });
+  assert.deepEqual(naming(t.bo.id), { rules: 0, accounts: 0, requests: 0 });
+  assert.equal(workspacesNaming(sqlPort(), t.bo.id).includes(t.ws), false);
+  // Ann is still there, with her own settings.
+  assert.equal(naming(t.ann.id).accounts, 1);
+});
+
+test("the daily job clears every overdue request and old record, not one batch", async () => {
+  const t = team(["ann", "bo"]);
+  const start = NOW + 10 * 86_400_000, due = start + 120_000;
+  for (let i = 0; i < 300; i++) {
+    exec(`INSERT INTO v3_handoffs(id,ws_id,sender_id,recipient_id,sender_device_id,correlation_id,action,summary,payload_digest,payload_bytes,
+      state,sender_authority,seq,created_at,expires_at) VALUES(?,?,?,?,?,?,'message','',?,5,'pending_consent','once',0,?,?)`,
+      `ho_many_${i}`, t.ws, t.ann.id, t.bo.id, t.ann.device.deviceId, `many${i}`, DIGEST, start, due);
+  }
+  const transaction = (fn) => {
+    db.exec("BEGIN IMMEDIATE");
+    try { const out = fn(); db.exec("COMMIT"); return out; } catch (e) { db.exec("ROLLBACK"); throw e; }
+  };
+  const open = () => row("SELECT COUNT(*) AS n FROM v3_handoffs WHERE ws_id=? AND state='pending_consent'", t.ws).n;
+  const kept = () => row("SELECT COUNT(*) AS n FROM v3_handoffs WHERE ws_id=?", t.ws).n;
+  const options = { secret: "test-secret", env: {} };
+  // A dry run counts what a real run would do, and changes nothing.
+  assert.ok((await runRetention(sqlPort(), transaction, new Date(due), { ...options, dryRun: true })).handoffs_expired >= 300);
+  assert.equal(open(), 300);
+  assert.ok((await runRetention(sqlPort(), transaction, new Date(due), options)).handoffs_expired >= 300);
+  assert.equal(open(), 0);
+  assert.ok((await runRetention(sqlPort(), transaction, new Date(due + 31 * 86_400_000), options)).handoffs_deleted >= 300);
+  assert.equal(kept(), 0);
+});
+
+test("bytes nobody takes are deleted at their deadline, without waiting for a poll or the daily job", async () => {
+  const R = await relay();
+  const t = team(["ann", "bo"]);
+  await rules(R, t, "ann", "bo");
+  mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  try {
+    const h = await propose(R, t, "ann", "bo", "message", Date.now() + 61_000);
+    await upload(R, t, "ann", h);
+    assert.equal(live(h.id).payload, TEXT);
+    mock.timers.tick(60_999);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(live(h.id).payload, TEXT);
+    mock.timers.tick(1);
+    for (let i = 0; i < 5 && live(h.id).state !== "expired"; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(live(h.id), { state: "expired", payload: null, draft_branch: 0, decided_by: t.bo.id });
+  } finally {
+    mock.timers.reset();
+  }
 });

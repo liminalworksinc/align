@@ -3,10 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { REDACTED, mostlyRedacted, redactForEgress } from "../redact.ts";
-import type { Snapshot } from "../types.ts";
+import type { RedactionReport, Snapshot } from "../types.ts";
 import {
-  ALL_ZERO_SHA, MAX_FILE_BYTES, alternateEntry, blobSizes, eachBlob, git, gitEnv, isBinary, isDenyListed, line,
-  parseRawDiff, snapshotAbsent, snapshotChanges, snapshotEnv, snapshotHeld, writeEnvFor, type RawDiffEntry,
+  ALL_ZERO_SHA, KEEP_READ_BYTES, MAX_FILE_BYTES, alternateEntry, blobSizes, eachBlob, git, gitEnv, isBinary,
+  isDenyListed, line, parseRawDiff, snapshotAbsent, snapshotChanges, snapshotEnv, snapshotHeld, writeEnvFor,
+  type RawDiffEntry,
 } from "./git.ts";
 
 /** One diff command names at most this many paths, in at most this many bytes. More paths take more commands. */
@@ -70,12 +71,22 @@ function rawDiffForPaths(snapshot: Snapshot, paths: readonly string[], maxBytes 
   return parts.length === 1 ? parts[0] : Buffer.concat(parts);
 }
 
+export interface RedactedDiffOptions {
+  readonly maxBytes?: number;
+  readonly maxJudgeBytes?: number;
+  readonly read?: Map<string, Buffer>;
+  readonly reports?: Map<string, RedactionReport>;
+  readonly secretHeavy?: Set<string>;
+}
+
 /**
  * Redacts full HEAD and snapshot blobs of changed files before diffing so `--unified=3` context can never slice
  * multiline secrets or PEM blocks, and drops `mostlyRedacted` files from the diff altogether. When no changed blob
  * requires redaction, falls back directly to the fast tree-to-tree diff path.
  */
-export function redactedDiff(snapshot: Snapshot, maxBytes = Number.POSITIVE_INFINITY): { readonly text: string; readonly redactions: number } | null {
+export function redactedDiff(snapshot: Snapshot, options: RedactedDiffOptions = {}): { readonly text: string; readonly redactions: number } | null {
+  const maxBytes = options.maxBytes ?? Number.POSITIVE_INFINITY;
+  const maxJudgeBytes = options.maxJudgeBytes ?? Number.POSITIVE_INFINITY;
   const allowed = diffPaths(snapshot);
   if (allowed === null || allowed.length === 0) return null;
   const env = snapshotEnv(snapshot);
@@ -100,36 +111,99 @@ export function redactedDiff(snapshot: Snapshot, maxBytes = Number.POSITIVE_INFI
   if (diffEntries.length === 0) return null;
 
   const blobIds = new Set<string>();
+  const primaryBlobIds = new Set<string>();
   for (const entry of diffEntries) {
-    if (!ALL_ZERO_SHA.test(entry.oldSha) && (entry.oldMode === "100644" || entry.oldMode === "100755")) blobIds.add(entry.oldSha);
-    if (!ALL_ZERO_SHA.test(entry.newSha) && (entry.newMode === "100644" || entry.newMode === "100755")) blobIds.add(entry.newSha);
+    const oldPresent = !ALL_ZERO_SHA.test(entry.oldSha) && (entry.oldMode === "100644" || entry.oldMode === "100755");
+    const newPresent = !ALL_ZERO_SHA.test(entry.newSha) && (entry.newMode === "100644" || entry.newMode === "100755");
+    if (oldPresent) blobIds.add(entry.oldSha);
+    if (newPresent) {
+      blobIds.add(entry.newSha);
+      primaryBlobIds.add(entry.newSha);
+    } else if (oldPresent) {
+      primaryBlobIds.add(entry.oldSha);
+    }
   }
   const sizes = blobSizes(snapshot.repoRoot, env, [...blobIds]);
+  let primaryBytes = 0;
+  for (const id of primaryBlobIds) {
+    const sz = sizes.get(id) ?? 0;
+    if (sz <= MAX_FILE_BYTES) primaryBytes += sz;
+  }
   const toRead: (readonly [string, number])[] = [];
   const dropBlob = new Set<string>();
+  let totalReadBytes = 0;
   for (const id of blobIds) {
     const sz = sizes.get(id) ?? 0;
     if (sz > MAX_FILE_BYTES) dropBlob.add(id);
-    else toRead.push([id, sz]);
+    else {
+      totalReadBytes += sz;
+      toRead.push([id, sz]);
+    }
   }
+  // Only so much changed-file text is judged for secrets. Past that, drop the diff whole rather than send it unjudged.
+  if (primaryBytes > maxJudgeBytes || totalReadBytes > maxJudgeBytes * 2) return null;
+
   const redactedBlobs = new Map<string, { readonly count: number; readonly bytes: Buffer }>();
-  eachBlob(snapshot.repoRoot, env, toRead, (id, bytes) => {
+  const mostlyRedactedBlobs = new Set<string>();
+  let reportBytes = 0;
+  const judge = (id: string, bytes: Buffer): void => {
     if (isBinary(bytes)) { dropBlob.add(id); return; }
     const rep = redactForEgress(bytes.toString("utf8"));
-    if (mostlyRedacted(rep)) { dropBlob.add(id); return; }
+    if (options.reports && reportBytes + bytes.length <= KEEP_READ_BYTES) {
+      options.reports.set(id, rep);
+      reportBytes += bytes.length;
+      if (options.read && !options.read.has(id)) options.read.set(id, Buffer.from(bytes));
+    }
+    if (mostlyRedacted(rep)) {
+      dropBlob.add(id);
+      mostlyRedactedBlobs.add(id);
+      return;
+    }
     if (rep.count > 0) redactedBlobs.set(id, { count: rep.count, bytes: Buffer.from(rep.text, "utf8") });
-  });
+  };
+  const unread: (readonly [string, number])[] = [];
+  for (const pair of toRead) {
+    const had = options.read?.get(pair[0]);
+    if (had) judge(pair[0], had);
+    else unread.push(pair);
+  }
+  eachBlob(snapshot.repoRoot, env, unread, (id, bytes) => { judge(id, bytes); });
+  if (options.secretHeavy) {
+    for (const file of snapshot.files) if (mostlyRedactedBlobs.has(file.blob)) options.secretHeavy.add(file.path);
+  }
 
-  const kept: RawDiffEntry[] = [];
-  let anyRedacted = false;
-  let blobRedactionBudget = 0;
+  const preliminaryKept: RawDiffEntry[] = [];
+  const droppedPaths = new Set<string>();
   for (const entry of diffEntries) {
     const oldPresent = !ALL_ZERO_SHA.test(entry.oldSha);
     const newPresent = !ALL_ZERO_SHA.test(entry.newSha);
-    if ((oldPresent && dropBlob.has(entry.oldSha)) || (newPresent && dropBlob.has(entry.newSha))) continue;
+    if ((oldPresent && dropBlob.has(entry.oldSha)) || (newPresent && dropBlob.has(entry.newSha))) {
+      droppedPaths.add(entry.path);
+      continue;
+    }
     if ((oldPresent && entry.oldMode !== "100644" && entry.oldMode !== "100755") ||
-        (newPresent && entry.newMode !== "100644" && entry.newMode !== "100755")) continue;
-    kept.push(entry);
+        (newPresent && entry.newMode !== "100644" && entry.newMode !== "100755")) {
+      droppedPaths.add(entry.path);
+      continue;
+    }
+    preliminaryKept.push(entry);
+  }
+  // A path that was a file and became a folder holding a dropped file (or vice versa) must not be named in a
+  // tree-to-tree diff, because git matches a pathspec against everything under a folder of the same name.
+  const blockedFolders = new Set<string>();
+  for (const heldBack of droppedPaths) {
+    for (let cut = heldBack.lastIndexOf("/"); cut > 0; cut = heldBack.lastIndexOf("/", cut - 1)) {
+      blockedFolders.add(heldBack.slice(0, cut));
+    }
+  }
+  const kept = blockedFolders.size === 0 ? preliminaryKept : preliminaryKept.filter((entry) => !blockedFolders.has(entry.path));
+  if (kept.length === 0) return null;
+
+  let anyRedacted = false;
+  let blobRedactionBudget = 0;
+  for (const entry of kept) {
+    const oldPresent = !ALL_ZERO_SHA.test(entry.oldSha);
+    const newPresent = !ALL_ZERO_SHA.test(entry.newSha);
     const oldRed = oldPresent ? redactedBlobs.get(entry.oldSha) : undefined;
     const newRed = newPresent ? redactedBlobs.get(entry.newSha) : undefined;
     if (oldRed || newRed) {
@@ -137,7 +211,6 @@ export function redactedDiff(snapshot: Snapshot, maxBytes = Number.POSITIVE_INFI
       blobRedactionBudget += (oldRed?.count ?? 0) + (newRed?.count ?? 0);
     }
   }
-  if (kept.length === 0) return null;
 
   if (!anyRedacted) {
     const keptPaths = kept.map((entry) => entry.path).sort();

@@ -52,6 +52,8 @@ export interface RuntimeOptions {
   readonly helper?: HelperPort;
   readonly transport?: Transport;
   readonly runner?: Runner;
+  /** An open store for this home. A runtime made to replace another one with new settings shares its store. */
+  readonly db?: V3Db;
   readonly notify?: (title: string, text: string) => void;
   /** Overrides applied on top of the loaded configuration. Tests use it to shrink limits. */
   readonly configure?: (cfg: V3Config) => V3Config;
@@ -104,7 +106,7 @@ export function createRuntime(options: RuntimeOptions = {}): V3Runtime {
   const env = options.env ?? process.env;
   const loaded = loadV3Config(env, options.now ?? Date.now);
   const cfg = options.configure ? options.configure(loaded) : loaded;
-  const db = openV3Store(cfg.home);
+  const db = options.db ?? openV3Store(cfg.home);
   const keys = loadOrCreateIssuerKey(cfg.home);
   if (options.recover) {
     // A start that cannot close what was open must not go on to issue new authority next to it.

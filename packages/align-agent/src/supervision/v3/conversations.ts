@@ -99,6 +99,27 @@ export function isOpen(db: V3Db, conversationId: string, now: number): boolean {
   } catch { return false; }
 }
 
+/**
+ * Reasons beginTurn closes a conversation for: to keep one open conversation per session and repository when a new turn
+ * starts. None of them takes anything away that the person allowed.
+ */
+const closedForNewTurn = new Set(["expired", "rule_changed", "replaced", "superseded"]);
+
+/**
+ * True while a turn that started at `startedAt` may finish: the conversation had not expired when the turn started,
+ * and it is still open or was closed only because a later turn started. A conversation that was ended on purpose
+ * (an "Allow once" spent, a restart) ends the turn.
+ */
+export function turnMayFinish(db: V3Db, conversationId: string, startedAt: number): boolean {
+  try {
+    if (typeof conversationId !== "string" || !safeInt(startedAt)) return false;
+    const row = db.prepare("SELECT state, close_reason, expires_at FROM v3_conversations WHERE id = ?").get(conversationId) as
+      { state: string; close_reason: string | null; expires_at: number } | undefined;
+    if (row === undefined || !safeInt(row.expires_at) || startedAt >= row.expires_at) return false;
+    return row.state === "open" || (row.state === "closed" && closedForNewTurn.has(row.close_reason ?? ""));
+  } catch { return false; }
+}
+
 /** Close one conversation and void its outstanding grants. True only when this call closed it. */
 export function closeConversation(db: V3Db, conversationId: string, reason: string): boolean {
   if (typeof conversationId !== "string") return false;

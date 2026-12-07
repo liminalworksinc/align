@@ -5,20 +5,19 @@ import { sha256Hex } from "../grants.ts";
 import { readExactBlob, storeExactBlob, updateTransferOutcome } from "../receipts.ts";
 import { redactForEgress } from "../redact.ts";
 import { MAX_RELAY_BYTES, MAX_SUMMARY_CHARS, RELAY_ACTIONS } from "../relay-client.ts";
-import type { RelayItem } from "../relay-client.ts";
+import type { RelayItem, RelayRefused } from "../relay-client.ts";
 import { consumeOnceRule, currentEnrollment, ruleStillValid } from "../rules.ts";
-import { relayItem } from "../statement.ts";
 import { v3Tx } from "../store.ts";
 import { V3Refusal } from "../types.ts";
 import type { RuleRecord, SignedDecision } from "../types.ts";
 import {
-  askPersonRule, directory, ensureApprovalKey, linkOf, personRules, reconcileRules, registerRule, resolvePerson,
+  askPersonRule, authorityFor, denyOnServer, directory, linkOf, personRules, reconcileRules, registerRule, resolvePerson,
   resolveWorkspace, signedOf, standingRule, workspaceLabel,
 } from "./rules.ts";
 import {
-  ASK_AGAIN_MS, BROWSER_RULE, HELD_BY_ME, HELD_BY_THEM, INLINE_BODY_BYTES, IN_SQL, MAX_UPLOAD_ATTEMPTS, NOT_HELD,
-  OUT_SQL, REQUEST_LIFETIME_MS, conversationOf, fromServer, grantAndRecord, holdOf, inEntry, inRow, isAuthStopped,
-  outEntry, outRow, refusal, sentence, setIn, setOut,
+  ASK_AGAIN_MS, BROWSER_RULE, HELD_BY_ME, HELD_BY_THEM, INLINE_BODY_BYTES, IN_RANK, IN_SQL, MAX_UPLOAD_ATTEMPTS,
+  OPEN_IN, OPEN_OUT, OUT_RANK, OUT_SQL, REQUEST_LIFETIME_MS, conversationOf, fromServer, giveBackLease, grantAndRecord,
+  holdOf, inEntry, inRow, isAuthStopped, mark, markOf, outEntry, outRow, refusal, sentence, setIn, setOut, takeLease,
   type InRow, type InState, type InboxEntry, type OutRow, type OutState, type OutboxEntry, type Relay,
   type RelayStatus, type RequestBody, type SendRequest, type SendResult, type SessionRef, type WaitingNotice,
 } from "./wire.ts";
@@ -32,7 +31,11 @@ function oneLine(text: string): string {
 function summaryFor(given: string | undefined, body: string): string {
   const source = given !== undefined && given.trim().length > 0 ? given : body.trim().split("\n", 1)[0] ?? "";
   const line = oneLine(redactForEgress(source).text);
-  return line.length <= MAX_SUMMARY_CHARS ? line : `${line.slice(0, MAX_SUMMARY_CHARS - 3).trimEnd()}...`;
+  if (line.length <= MAX_SUMMARY_CHARS) return line;
+  // The cut counts UTF-16 units and may fall inside a character, which the server refuses. Such a half is dropped.
+  let cut = line.slice(0, MAX_SUMMARY_CHARS - 3);
+  if (/[\ud800-\udbff]$/.test(cut)) cut = cut.slice(0, -1);
+  return `${cut.trimEnd()}...`;
 }
 
 /**
@@ -97,9 +100,11 @@ export async function send(relay: Relay, request: SendRequest): Promise<SendResu
   let firstUse = false;
   let once: SignedDecision | undefined;
   if (rule && !linkOf(relay, rule.id)?.remote_id) {
-    const registered = await registerRule(relay, rule.id);
+    const registered = await registerRule(relay, rule.id, true);
     if (!registered.ok) {
       if (registered.code !== "decision_invalid" && registered.code !== "decision_used") stop("failed", fromServer(relay, registered, workspaceId));
+      // A lookup that failed after decision_used keeps the rule: it may be on the server. Ask the server again later.
+      if (ruleStillValid(db, rule.id)) stop("failed", fromServer(relay, { ...registered, status: 0 }, workspaceId));
       rule = null;
     }
   }
@@ -108,23 +113,22 @@ export async function send(relay: Relay, request: SendRequest): Promise<SendResu
   let ruleId: string | null = rule ? rule.id : browserSend ? BROWSER_RULE : null;
   if (!ruleId) {
     if (!dir.approval_key.registered) {
-      const key = await ensureApprovalKey(relay).catch((error: unknown) => stop("failed", error instanceof V3Refusal ? error : refusal("relay_unavailable")));
-      if (!key.registered) {
-        stop("failed", refusal("relay_refused", "This Mac's approval key is not registered with your Align account yet.",
-          `Open ${key.url} in your browser and confirm, then ask again.`));
-      }
+      // A new code is asked for only by `align on`. Asking here on every send would void the code the person is
+      // confirming in the browser right now, and use up the server's hourly allowance.
+      stop("failed", refusal("relay_refused", "This Mac's approval key is not registered with your Align account yet.",
+        "Run `align on` and confirm the key in the browser, then ask again."));
     }
     firstUse = true;
     // What is signed names this request: its id, its kind and its exact bytes. "Allow once" is good for nothing else.
     const made = await askPersonRule(relay, {
       workspace: dir.workspace, person, direction: "send", draftBranch: false, choices: ["always", "once"],
-      item: relayItem({ purpose: "send", id, action: request.action, digest, bytes: bytes.byteLength }),
+      about: { purpose: "send", id, action: request.action, digest, bytes: bytes.byteLength },
     });
     if (typeof made === "string") return stop(made === "decision_cancelled" ? "cancelled" : "failed", refusal(made));
     rule = made;
     ruleId = made.id;
     if (made.scope === "always") {
-      const registered = await registerRule(relay, made.id);
+      const registered = await registerRule(relay, made.id, true);
       if (!registered.ok) stop("failed", fromServer(relay, registered, workspaceId));
     } else {
       // "Allow once" is spent here, before anything is sent, and travels with this one proposal.
@@ -146,16 +150,39 @@ export async function send(relay: Relay, request: SendRequest): Promise<SendResu
     workspace_id: workspaceId, correlation_id: id, recipient_id: person.id, action: request.action, expires_at: expiresAt, digest,
     bytes: bytes.byteLength, summary, ...(replyTo ? { reply_to: replyTo } : {}), ...(once ? { signed: once } : {}),
   };
+  const unanswered = (r: RelayRefused): boolean =>
+    r.status === 0 || r.code === "bad_answer" || (r.status >= 500 && r.code !== "relay_schema_unavailable");
   let proposed = await client.propose(proposal);
+  // A try with no answer may have made the request on the server all the same.
+  const lostOnce = !proposed.ok && unanswered(proposed);
   // The same id is safe to present again: the server answers with the request it already has.
   if (!proposed.ok && (proposed.status === 0 || proposed.status >= 500) && proposed.code !== "paused") {
-    if (rt.paused()) return stop("failed", refusal("paused"));
-    if (!once && ruleId !== BROWSER_RULE && !ruleStillValid(db, ruleId)) return stop("failed", refusal("authority_ended"));
+    if (rt.paused()) {
+      if (lostOnce && !outRow(relay, id)?.remote_id) mark(relay, "propose", id, workspaceId);
+      return stop("failed", refusal("paused"));
+    }
+    if (!once && ruleId !== BROWSER_RULE && !ruleStillValid(db, ruleId)) {
+      if (lostOnce && !outRow(relay, id)?.remote_id) mark(relay, "propose", id, workspaceId);
+      return stop("failed", refusal("authority_ended"));
+    }
     proposed = await client.propose(proposal);
   }
-  if (!proposed.ok) return stop("failed", fromServer(relay, proposed, workspaceId));
-  noteSent(relay, proposed.value);
-  if (proposed.value.state === "accepted" && proposed.value.grant_id) await upload(relay, id);
+  if (!proposed.ok && (lostOnce || unanswered(proposed))) {
+    // The daemon's poll may have found the request meanwhile, by this computer's id for it, and moved it on. Then it
+    // was sent, and that is what the person is told.
+    const known = outRow(relay, id);
+    if (!known?.remote_id) {
+      // Otherwise the server may have it anyway. If it does, the next pass finds it by this computer's id for it and
+      // withdraws it: the person was told it was not sent.
+      mark(relay, "propose", id, workspaceId);
+      return stop("failed", refusal("relay_unavailable", "The Align server did not answer, so the request may not have been sent.",
+        "Align withdraws it if it did reach the server. Check the network and `align status`, then ask again."));
+    }
+  } else if (!proposed.ok) return stop("failed", fromServer(relay, proposed, workspaceId));
+  else {
+    noteSent(relay, proposed.value);
+    if (proposed.value.state === "accepted" && proposed.value.grant_id) await upload(relay, id);
+  }
 
   const row = outRow(relay, id)!;
   const entry = outEntry(row);
@@ -173,9 +200,21 @@ export function noteSent(relay: Relay, item: RelayItem): OutRow | null {
   // The server must be describing the request that was approved here.
   if (item.digest !== row.sha256 || item.bytes !== row.byte_length || item.person.id !== row.recipient || item.action !== row.action) return null;
   const arrived = item.state === "deliverable" || item.state === "claimed";
+  // A proposal whose answers were lost did reach the server. Its id there is kept so the next step can withdraw it.
+  // Once its bytes are on the server it was sent after all, and is recorded as below.
+  if (row.state === "failed" && row.remote_id === null && markOf(relay, "propose", row.id) !== null) {
+    if (item.state === "pending_consent" || item.state === "accepted") {
+      relay.rt.db.prepare("UPDATE v3_outbox SET remote_id = ? WHERE id = ?").run(item.id, row.id);
+      return null;
+    }
+    mark(relay, "propose", row.id, null);
+  }
   // A request this computer gave up on is left alone, unless the server has its bytes: then an upload did arrive and
   // only its answer was lost, and the record says so.
   if (row.state === "cancelled" || (row.state === "failed" && !arrived)) return null;
+  // An answer read before something this computer already did (an upload, a withdrawal, the other process's work)
+  // never moves the request back. Acting on it would upload again and then withdraw a request that had arrived.
+  if (row.state !== "failed" && OUT_RANK[item.state] < OUT_RANK[row.state]) return null;
   const grant = item.state === "accepted" ? item.grant_id ?? null : null;
   setOut(relay, row.id, item.state, { remote: item.id, grant, held: holdOf(item), note: null });
   if (arrived) settleUpload(relay, row.id);
@@ -202,20 +241,29 @@ export async function upload(relay: Relay, id: string): Promise<"sent" | "refuse
   const { rt, client } = relay;
   const { cfg, db } = rt;
   const lock = `out:${id}`;
-  if (relay.live.busy.has(lock) || rt.paused()) return "skipped";
-  relay.live.busy.add(lock);
+  if (rt.paused()) return "skipped";
+  // The lease spans processes: the CLI and the daemon may both be about to upload this request.
+  const token = takeLease(relay, lock);
+  if (!token) return "skipped";
   try {
+    // Read under the lease, so it reflects whatever another process finished before.
     const row = outRow(relay, id);
     if (!row || row.state !== "accepted" || row.held || !row.grant_id || !row.remote_id) return "skipped";
     // The try before this one got no answer, so its bytes may be on the server already.
     const unanswered = row.transfer_id !== null && (db.prepare("SELECT outcome FROM v3_transfers WHERE id = ?")
       .get(row.transfer_id) as { outcome: string } | undefined)?.outcome === "unknown";
+    // A try already arrived: the server has the bytes, whatever this row says.
+    const delivered = (db.prepare(`SELECT COUNT(*) AS n FROM v3_transfers WHERE conversation_id = ? AND direction = 'to_relay' AND outcome = 'sent'`)
+      .get(conversationOf(id)) as { n: number }).n > 0;
     const end = async (note: string): Promise<"refused"> => {
       await client.decide(row.workspace, row.remote_id!, "withdraw");
       setOut(relay, id, "withdrawn", { note, grant: null });
       return "refused";
     };
-    if (!row.rule_id || (row.rule_id !== BROWSER_RULE && !ruleStillValid(db, row.rule_id))) {
+    const ruleId = !row.rule_id ? null
+      : row.rule_id === BROWSER_RULE ? BROWSER_RULE
+      : authorityFor(relay, row.rule_id, row.workspace, row.recipient, "send", row.action);
+    if (!ruleId) {
       return await end("Your approval for this person ended before the request was delivered, so it was withdrawn.");
     }
     const bytes = readExactBlob(cfg.home, row.sha256);
@@ -223,7 +271,7 @@ export async function upload(relay: Relay, id: string): Promise<"sent" | "refuse
     let transfer: number;
     try {
       transfer = grantAndRecord(relay, {
-        ruleId: row.rule_id, conversation: conversationOf(id), step: row.attempts, kind: "relay", audience: `relay:${row.workspace}:${row.recipient}`,
+        ruleId, conversation: conversationOf(id), step: row.attempts, kind: "relay", audience: `relay:${row.workspace}:${row.recipient}`,
         direction: "to_relay", destination: `${row.recipient_label} in ${row.workspace_label}`, redactions: row.redactions, outcome: "unknown",
       }, bytes);
     } catch (error) {
@@ -254,10 +302,10 @@ export async function upload(relay: Relay, id: string): Promise<"sent" | "refuse
     // The server refuses bytes it already has. After a try that got no answer that may be all this is, and withdrawing
     // would take back a request that arrived. What the server says next settles it: delivered, or still waiting, in
     // which case the next refusal withdraws.
-    if (unanswered && answer.status === 409) return "refused";
+    if ((unanswered || delivered) && answer.status === 409) return "refused";
     return await end(`${sentence(answer.message)} The request was withdrawn.`);
   } finally {
-    relay.live.busy.delete(lock);
+    giveBackLease(relay, lock, token);
   }
 }
 
@@ -302,29 +350,44 @@ async function askToReceive(relay: Relay, row: InRow): Promise<"accepted" | "den
   const { rt, client } = relay;
   const { db, cfg } = rt;
   if (rt.paused() || !currentEnrollment(db)) return "left";
+  // Set before the first wait. Another first request from the same sender in the same poll batch is looked at while
+  // the directory is read, and this is what tells it a window about that sender is already on its way.
   db.prepare("UPDATE v3_relay_in SET asked_at = ? WHERE id = ?").run(cfg.now(), row.id);
+  // A window that could not be shown was never asked, and is still owed: a later pass shows it (askOwed).
+  const owed = (): "left" => {
+    db.prepare("UPDATE v3_relay_in SET asked_at = NULL WHERE id = ?").run(row.id);
+    mark(relay, "ask", row.id, "1");
+    return "left";
+  };
   // The names in the window come from the server's own records, fetched now, never from the request.
   const dir = await client.directory(row.workspace);
-  if (!dir.ok) return "left";
+  if (!dir.ok) return owed();
   const person = dir.value.people.find(p => p.id === row.sender);
   if (!person) return "left";
   if (!dir.value.approval_key.registered) {
     rt.notifyOnce("relay-approval-key", "Align", `A request from ${person.name} is waiting. Run \`align on\` to register this Mac's approval key, then answer it.`);
-    return "left";
+    return owed();
   }
+  mark(relay, "ask", row.id, null);
   const made = await askPersonRule(relay, {
     workspace: dir.value.workspace, person, direction: "receive", draftBranch: false, choices: ["always", "once"],
-    item: relayItem({ purpose: "accept", id: row.id, action: row.action, digest: row.sha256, bytes: row.byte_length }),
+    about: { purpose: "accept", id: row.id, action: row.action, digest: row.sha256, bytes: row.byte_length },
   });
   if (made === "decision_cancelled") {
-    const denied = await client.decide(row.workspace, row.id, "deny");
-    if (denied.ok || denied.code === "relay_conflict") setIn(relay, row.id, "denied");
+    await denyOnServer(relay, row);
     return "denied";
   }
   if (typeof made === "string") return "left";
+  // The person said yes, and it did not take. They are told, and `align approve` asks again.
+  const unanswered = (): "left" => {
+    rt.notifyOnce(`relay-not-accepted:${row.id}`, "Align", `Your approval of the request from ${person.name} did not reach the Align server. ` +
+      `Run \`align approve ${row.id}\` to answer it again.`);
+    return "left";
+  };
   if (made.scope === "always") {
-    const registered = await registerRule(relay, made.id);
-    if (!registered.ok) return "left";
+    const registered = await registerRule(relay, made.id, true);
+    // A rule still waiting to register is sent by the next pass, and it answers this request then.
+    if (!registered.ok) return linkOf(relay, made.id) ? "left" : unanswered();
     if (registered.accepted.includes(row.id)) {
       db.prepare("UPDATE v3_relay_in SET rule_id = ? WHERE id = ?").run(made.id, row.id);
       setIn(relay, row.id, "accepted");
@@ -332,40 +395,52 @@ async function askToReceive(relay: Relay, row: InRow): Promise<"accepted" | "den
     return "accepted";
   }
   const signed = signedOf(relay, made.id);
-  if (!signed || !consumeOnceRule(db, made.id, cfg.now())) return "left";
-  if (!dir.value.account.opted_in && !(await client.setAccount(row.workspace, { opted_in: true })).ok) return "left";
+  if (!signed || !consumeOnceRule(db, made.id, cfg.now())) return unanswered();
+  if (!dir.value.account.opted_in && !(await client.setAccount(row.workspace, { opted_in: true })).ok) return unanswered();
   const answer = await client.decide(row.workspace, row.id, "accept", signed);
-  if (!answer.ok) return "left";
+  if (!answer.ok) return unanswered();
   db.prepare("UPDATE v3_relay_in SET rule_id = ? WHERE id = ?").run(made.id, row.id);
   setIn(relay, row.id, "accepted");
   return "accepted";
 }
 
 /** True when a window about this sender was shown recently and went unanswered or was denied. */
-function askedLately(relay: Relay, row: InRow): boolean {
+export function askedLately(relay: Relay, row: InRow): boolean {
   const last = relay.rt.db.prepare(`SELECT MAX(r.asked_at) AS at FROM v3_relay_in r JOIN v3_inbox i ON i.id = r.id
     WHERE i.workspace = ? AND i.sender = ? AND r.id <> ?`).get(row.workspace, row.sender, row.id) as { at: number | null };
   return last.at !== null && relay.rt.cfg.now() - last.at < ASK_AGAIN_MS;
 }
 
 /** Take the bytes of a deliverable request, check them, store them, record the transfer and tell whoever listens. */
-export async function claim(relay: Relay, row: InRow): Promise<boolean> {
+export async function claim(relay: Relay, given: InRow): Promise<boolean> {
   const { rt, client } = relay;
   const { cfg, db } = rt;
-  const lock = `in:${row.id}`;
-  if (relay.live.busy.has(lock) || rt.paused()) return false;
-  relay.live.busy.add(lock);
+  const lock = `in:${given.id}`;
+  if (rt.paused()) return false;
+  // The lease spans processes: the CLI and the daemon may both be about to claim this request.
+  const token = takeLease(relay, lock);
+  if (!token) return false;
   try {
+    // Read under the lease: another process may have taken it already.
+    const row = inRow(relay, given.id);
+    if (!row || row.state !== "ready" || row.held) return false;
     const standing = standingRule(relay, row.workspace, row.sender, "receive");
     const covering = standing && standing.binding.actions.includes(row.action) ? standing : null;
     const ruleId = covering?.rule.id ?? (row.rule_id && ruleStillValid(db, row.rule_id) ? row.rule_id : BROWSER_RULE);
     const answer = await client.claim(row.workspace, row.id);
     if (!answer.ok) {
-      if (answer.status >= 400 && answer.status < 500 && answer.code !== "relay_held" && !isAuthStopped(answer.code)) {
-        setIn(relay, row.id, "failed", { note: sentence(answer.message) });
-      }
+      if (isAuthStopped(answer.code)) return false;
+      // No answer: the server hands the bytes over once and keeps no copy, so they may now be nowhere. That is
+      // remembered, and the next answer about this request settles it.
+      if (answer.status === 0 || answer.status >= 500 || answer.code === "bad_answer") { mark(relay, "claim", row.id, "1"); return false; }
+      // No longer deliverable (taken, by this computer with the answer lost or by another of this person's, or ended
+      // some other way), or the relay is off for now. A refusal does not say which. The server's next answer does
+      // (noteReceived), so the row is left as it is.
+      if (answer.code === "relay_held" || answer.code === "relay_conflict" || answer.status === 404) return false;
+      setIn(relay, row.id, "failed", { note: sentence(answer.message) });
       return false;
     }
+    mark(relay, "claim", row.id, null);
     const bytes = Buffer.from(answer.value.payload, "utf8");
     // The bytes must be the ones both people agreed to: the digest and length recorded before they arrived.
     if (bytes.byteLength !== row.byte_length || sha256Hex(bytes) !== row.sha256 || answer.value.digest !== row.sha256) {
@@ -400,8 +475,20 @@ export async function claim(relay: Relay, row: InRow): Promise<boolean> {
     }
     return true;
   } finally {
-    relay.live.busy.delete(lock);
+    giveBackLease(relay, lock, token);
   }
+}
+
+/**
+ * A claim got no answer and the server no longer has the request: its bytes may have been handed over on the way and
+ * lost. The person is told so, and that the sender can send it again. It is not a damaged delivery.
+ */
+function lostOnTheWay(relay: Relay, id: string): void {
+  mark(relay, "claim", id, null);
+  const row = inRow(relay, id);
+  if (!row || row.state === "received") return;
+  setIn(relay, id, "lost", { note: null });
+  relay.rt.notifyOnce(`relay-lost:${id}`, "Align", `A request from ${row.sender_label} may have been lost on the way to this Mac. Ask them to send it again.`);
 }
 
 /** Requests addressed to this person, newest first. No bodies. */
@@ -420,8 +507,10 @@ function handOver(relay: Relay, who: SessionRef, row: InRow, inlineLimit: number
   const safe = redactForEgress(stored.toString("utf8"));
   const bytes = Buffer.from(safe.text, "utf8");
   const shown = db.prepare("SELECT COUNT(*) AS n FROM v3_transfers WHERE conversation_id = ? AND direction = 'to_harness'").get(conversationOf(row.id)) as { n: number };
+  const ruleId = row.rule_id === null || row.rule_id === BROWSER_RULE ? BROWSER_RULE
+    : authorityFor(relay, row.rule_id, row.workspace, row.sender, "receive", row.action) ?? row.rule_id;
   grantAndRecord(relay, {
-    ruleId: row.rule_id ?? BROWSER_RULE, conversation: conversationOf(row.id), step: shown.n + 1, kind: "return",
+    ruleId, conversation: conversationOf(row.id), step: shown.n + 1, kind: "return",
     audience: `harness:${who.harness}:${who.session}`, direction: "to_harness", destination: `harness:${who.harness}`, redactions: safe.count, outcome: "sent",
   }, bytes);
   db.prepare("UPDATE v3_inbox SET surfaced_at = COALESCE(surfaced_at, ?) WHERE id = ?").run(cfg.now(), row.id);
@@ -522,31 +611,54 @@ export async function noteReceived(relay: Relay, item: RelayItem, options: { ask
   // A request never changes who sent it, what kind it is, or which bytes it stands for.
   if (item.workspace_id !== row.workspace || item.person.id !== row.sender || item.digest !== row.sha256 || item.bytes !== row.byte_length ||
       item.action !== row.action) return done;
-  if (row.state === "received" || row.state === "failed") return done;
-  if (item.state === "claimed") { setIn(relay, row.id, "elsewhere", { held: NOT_HELD }); return done; }
+  if (row.state === "received" || row.state === "failed" || row.state === "lost") return done;
+  const ended = IN_RANK[IN_STATES[item.state]] === 4;
+  // Taken from the server after a claim here got no answer: perhaps by another of this person's computers, perhaps
+  // by this one with the answer lost.
+  if (item.state === "claimed" && markOf(relay, "claim", row.id) !== null) { lostOnTheWay(relay, row.id); return done; }
+  if (ended) {
+    mark(relay, "claim", row.id, null);
+    // The server's word on how it ended stands. A decline it had not heard yet is no longer owed.
+    mark(relay, "deny", row.id, null);
+    mark(relay, "ask", row.id, null);
+    setIn(relay, row.id, IN_STATES[item.state]);
+    return done;
+  }
+  // Declined here, or ended, while the server still has it open: it stays that way here and is never claimed. The
+  // decline is still owed to the server and goes with the next pass. An answer older than what is known here is
+  // ignored too.
+  if (IN_RANK[IN_STATES[item.state]] < IN_RANK[row.state]) return done;
   setIn(relay, row.id, IN_STATES[item.state], { held: holdOf(item) });
   if (rt.paused() || item.held) return done;
   if (item.state === "deliverable") {
     done.claimed = await claim(relay, inRow(relay, row.id)!);
   } else if (item.state === "pending_consent" && options.ask && row.asked_at === null && !askedLately(relay, row)) {
-    // The first request from this person in this workspace: one window. The poller does not wait for the answer,
-    // so a window left open never delays a delivery from someone else.
-    const waiting = row;
-    const ask = async (): Promise<void> => {
-      done.asked = true;
-      const asking = askToReceive(relay, waiting).then(() => undefined, () => undefined);
-      if (!options.background) await asking;
-    };
-    const standing = standingRule(relay, row.workspace, row.sender, "receive");
-    if (standing && !linkOf(relay, standing.rule.id)?.remote_id) await registerRule(relay, standing.rule.id);
-    else if (standing) {
-      // This computer has a rule the server did not apply: it was revoked there. Check, then ask.
-      const listed = await relay.client.rules(row.workspace);
-      if (listed.ok) reconcileRules(relay, row.workspace, listed.value);
-      if (!standingRule(relay, row.workspace, row.sender, "receive")) await ask();
-    } else await ask();
+    await firstWindow(relay, inRow(relay, row.id)!, done, options.background === true);
   }
   return done;
+}
+
+/**
+ * The first request from this person in this workspace: one window. The poller does not wait for the answer, so a
+ * window left open never delays a delivery from someone else.
+ */
+export async function firstWindow(relay: Relay, row: InRow, done: { asked: boolean }, background: boolean): Promise<void> {
+  const ask = async (): Promise<void> => {
+    done.asked = true;
+    const asking = askToReceive(relay, row).then(() => undefined, () => undefined);
+    if (!background) await asking;
+  };
+  const standing = standingRule(relay, row.workspace, row.sender, "receive");
+  if (standing && !linkOf(relay, standing.rule.id)?.remote_id) {
+    await registerRule(relay, standing.rule.id, false);
+    // A rule the server will never take was dropped: nothing answers this request now, so the person is asked.
+    if (!standingRule(relay, row.workspace, row.sender, "receive")) await ask();
+  } else if (standing) {
+    // This computer has a rule the server did not apply: it was revoked there. Check, then ask.
+    const listed = await relay.client.rules(row.workspace);
+    if (listed.ok) reconcileRules(relay, row.workspace, listed.value);
+    if (!standingRule(relay, row.workspace, row.sender, "receive")) await ask();
+  } else await ask();
 }
 
 /**
@@ -560,6 +672,10 @@ export async function approve(relay: Relay, requestId: string): Promise<InboxEnt
   const mine = outRow(relay, requestId);
   const theirs = mine ? undefined : inRow(relay, requestId);
   if (!mine && !theirs) throw refusal("relay_refused", "There is no request with that id.", "List the inbox, then ask again.");
+  // The server keeps a pause's hold flags on a request after it ended. An ended request has nothing left to release.
+  if (mine ? !OPEN_OUT.includes(mine.state) : !OPEN_IN.includes(theirs!.state)) {
+    throw refusal("relay_refused", sentence(mine ? outEntry(mine).note : inEntry(theirs!).note), "List the inbox to see where it stands.");
+  }
   const held = mine ? mine.held : theirs!.held;
   if (theirs && !held) {
     if (theirs.state !== "waiting") throw refusal("relay_refused", sentence(inEntry(theirs).note), "List the inbox to see where it stands.");
@@ -581,7 +697,7 @@ export async function approve(relay: Relay, requestId: string): Promise<InboxEnt
   const about = mine ?? theirs!;
   const made = await askPersonRule(relay, {
     workspace: dir.workspace, person, direction: mine ? "send" : "receive", draftBranch: false, choices: ["once"],
-    item: relayItem({ purpose: "release", id: remote, action: about.action, digest: about.sha256, bytes: about.byte_length }),
+    about: { purpose: "release", id: remote, action: about.action, digest: about.sha256, bytes: about.byte_length, shownId: about.id },
   });
   if (typeof made === "string") throw refusal(made);
   const signed = signedOf(relay, made.id);

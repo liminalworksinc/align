@@ -1,12 +1,19 @@
 // The single choke point between a prepared request and the transport. It does not trust its caller: the grant is
 // rechecked against the actual bytes right before the write, money is reserved first, and every attempt that got as
-// far as a reservation is recorded. Nothing in this file logs.
+// far as a reservation is recorded. If the daemon stops between the reservation and the write, no byte has left and no
+// row is written, and the reservation still counts for that day when the daemon starts again. Nothing in this file logs.
 import { parseResponse } from "./responses.ts";
 import type {
   DispatchOutcome, Grant, GrantCheck, GrantClaim, RefusalCode, SendState, Transport, TransportResult, V3Config, WireFacts,
 } from "./types.ts";
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+/**
+ * The provider sends nothing until it has written the whole answer, so the wait has to cover writing every output token
+ * the request allows. This is a slow rate (20 tokens a second). An answer cut off by the wait is billed and lost, and
+ * it is never asked for again automatically, so waiting too long costs less than giving up too early.
+ */
+const ANSWER_MS_PER_OUTPUT_TOKEN = 50;
 
 export interface BrokerPorts {
   /** Atomically verify and consume the grant for exactly these bytes. Must be called once, right before the write. */
@@ -172,7 +179,8 @@ export class Broker {
     };
     let result: TransportResult;
     try {
-      result = await this.#transport.post(body, { timeoutMs: cfg.limits.requestTimeoutMs, beforeWrite });
+      const timeoutMs = cfg.limits.requestTimeoutMs + maxOutputTokens * ANSWER_MS_PER_OUTPUT_TOKEN;
+      result = await this.#transport.post(body, { timeoutMs, beforeWrite });
     } catch {
       result = { send: gate === "ok" ? "unknown" : "no_send", status: null, body: null };
     }

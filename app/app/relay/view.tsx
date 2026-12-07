@@ -14,6 +14,7 @@ type Row = {
   state: "pending_consent" | "accepted" | "deliverable";
   held: boolean;
   held_by_you: boolean;
+  held_by_other: boolean;
   person: { id: string; label: string };
   action: Action;
   summary: string;
@@ -63,6 +64,14 @@ const STATE_WORDS: Record<Row["state"], string> = {
   accepted: "Allowed, waiting for sender's computer",
   deliverable: "Ready for recipient's computer",
 };
+
+/** What a recipient's release of a waiting request did, from the request as the server returned it. */
+function released(answer: unknown): string {
+  const after = answer as { state?: string; held?: boolean } | null;
+  if (after?.state === "accepted") return "Released and allowed once. Your teammate's computer sends it next.";
+  if (after?.held) return "Released. The other person's pause still holds it, and it will wait for your answer again after that.";
+  return "Released. It is waiting for your answer.";
+}
 
 function failure(status: number, code: unknown, writing: boolean): Failure {
   if (status === 401) return { message: "Sign in to open your teammate inbox.", signIn: "required" };
@@ -153,11 +162,13 @@ export default function RelayInbox({
     setRefresh((n) => n + 1);
   };
 
-  async function write(path: string, method: "POST" | "DELETE", body: Record<string, unknown>, done: string) {
+  /** `done` is the notice on success, or a function of the answer when what happened depends on it. */
+  async function write(path: string, method: "POST" | "DELETE", body: Record<string, unknown>, done: string | ((answer: unknown) => string)) {
     if (!workspace || lock.current) return;
     lock.current = true;
     setBusy(true);
     setNotice("");
+    // A new action replaces the last one's outcome, refused or not.
     setError(undefined);
     try {
       const response = await fetch(`/api/v2/v3/relay/${path}`, {
@@ -165,7 +176,7 @@ export default function RelayInbox({
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ workspace_id: workspace, ...body }),
       });
-      if (response.ok) setNotice(done);
+      if (response.ok) setNotice(typeof done === "string" ? done : done(await response.json().catch(() => null)));
       else setError(failure(response.status, (await response.json().catch(() => null))?.error, true));
       setRefresh((n) => n + 1);
     } catch {
@@ -453,14 +464,34 @@ export default function RelayInbox({
                           </button>
                         )}
                         {row.held && row.held_by_you && (
-                          <button
-                            type="button"
-                            className={BTN_PRIMARY}
-                            disabled={busy}
-                            onClick={() => void write(`requests/${row.id}`, "POST", { decision: "release" }, "Released.")}
-                          >
-                            Release
-                          </button>
+                          row.role === "recipient" && row.state === "pending_consent" && !data.account.held && !row.held_by_other ? (
+                            // Releasing a request that still waits for your answer is your answer: it is allowed once.
+                            // While you are paused, or the other person's pause also holds it, it only lifts your hold.
+                            <button
+                              type="button"
+                              className={BTN_PRIMARY}
+                              disabled={busy}
+                              onClick={() => void write(`requests/${row.id}`, "POST", { decision: "release" }, released)}
+                            >
+                              Release and allow once
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className={BTN_PRIMARY}
+                              disabled={busy}
+                              onClick={() =>
+                                void write(
+                                  `requests/${row.id}`,
+                                  "POST",
+                                  { decision: "release" },
+                                  row.held_by_other ? "Released. The other person's pause still holds it." : "Released.",
+                                )
+                              }
+                            >
+                              Release
+                            </button>
+                          )
                         )}
                       </div>
                     </article>

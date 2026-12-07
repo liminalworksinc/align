@@ -9,8 +9,13 @@ import {
 } from "../v3-approval.mts";
 import { isV3LiveRelayOn, LIVE_RELAY_SCHEMA } from "../v3-relay-policy.mts";
 import { markRelayPayloadCleanup } from "../v3-relay-retention.mts";
+import { scheduleOptionalSessionExpiry } from "../retention";
 
 export const MAX_PAYLOAD_BYTES = 256 * 1024;
+/** The largest upload body read. JSON writes a control character as six bytes (\u0000), and a request's text may be
+ *  nothing else, so a body may be six times its text and still be one the sender was allowed to propose. The body is
+ *  cut off at this size before it is parsed. */
+export const MAX_UPLOAD_BODY_BYTES = 6 * MAX_PAYLOAD_BYTES + 4096;
 export const MAX_SUMMARY_CHARS = 200;
 export const MIN_LIFETIME_MS = 60_000;
 export const OUTSTANDING_PER_SENDER = 32;
@@ -71,6 +76,7 @@ export function needLiveRelay() {
     throw new V2Error(503, "relay_schema_unavailable", "Requests between people are not available on this server yet.");
   }
   schemaReady = true;
+  scheduleOptionalSessionExpiry();
 }
 
 // ---- people, workspaces, devices ----
@@ -109,7 +115,8 @@ export function ensureAccount(ws: string, user: string, now: number) {
   run(`INSERT INTO v3_relay_accounts(ws_id, user_id, opted_in, held, revision, updated_at) VALUES(?,?,0,0,1,?)
     ON CONFLICT(ws_id, user_id) DO NOTHING`, ws, user, now);
 }
-/** Anything that takes authority away moves the person's revision, which every outstanding delivery grant binds. */
+/** Taking away all of a person's authority (turning requests off) moves their revision, which every outstanding
+ *  delivery grant binds. Ending one rule does not: it closes the requests that leaned on it (revokeRuleRow). */
 export function bump(ws: string, user: string, now: number) {
   ensureAccount(ws, user, now);
   run("UPDATE v3_relay_accounts SET revision = revision + 1, updated_at = ? WHERE ws_id = ? AND user_id = ?", now, ws, user);
@@ -149,7 +156,9 @@ export const ruleView = (r: Rule) => ({
   actions: JSON.parse(r.actions) as RelayAction[], draft_branch: !!r.draft_branch, source: r.source, created_at: r.created_at,
 });
 
-/** Caller holds the transaction. A revoked rule takes the requests that leaned on it with it. */
+/** Caller holds the transaction. A revoked rule takes the requests that leaned on it with it, and only those: closing
+ *  them voids their grants. It does not move the owner's revision, which would void the grants of every other request
+ *  they have in flight, under other rules or a one-time answer. */
 export function revokeRuleRow(id: string, actor: string | null, now: number) {
   const r = get<Rule>("SELECT id, ws_id, owner_id, peer_id, direction, actions, draft_branch, source, created_at FROM v3_person_rules WHERE id = ? AND revoked_at IS NULL", id);
   if (!r) return false;

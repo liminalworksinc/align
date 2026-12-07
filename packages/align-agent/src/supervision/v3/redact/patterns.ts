@@ -26,6 +26,10 @@ export interface Span { s: number; e: number; kind: RedactionKind | null }
 export const MAX_PASSES = 6;
 export const PEM_MAX = 64 * 1024;
 export const KEY_MAX = 64;
+/** Long env and dotted property names run further back from the secret word than KEY_MAX. */
+export const KEY_BACK_MAX = 512;
+/** How far an XML tag or its element text is followed from a secret-named key. */
+export const XML_SCAN = 256;
 export const QUOTED_MAX = 8 * 1024;
 export const BARE_MAX = 1024;
 export const AUTHORITY_MAX = 1024;
@@ -88,8 +92,88 @@ export function isPlaceholder(value: string): boolean {
 
 /** Shell, template and format references: the value names where the secret lives instead of holding it. */
 const REFERENCE = /^\$[A-Za-z_({0-9]|^%[A-Za-z_][A-Za-z0-9_]*%$|\$\{|#\{|\{\{|<%|%\(|\$\(|%[sdvq](?![A-Za-z0-9])|\{[A-Za-z_][A-Za-z0-9_.]*\}|\{\d*\}/;
+/** A value that starts with a variable or an expansion, or is one `%NAME%`. */
+const REFERENCE_START = /^\$[A-Za-z_({0-9]|^%[A-Za-z_][A-Za-z0-9_]*%$/;
+/** One complete reference: `${X}`, `#{X}`, `{{ x }}`, `<%= x %>`, `%(x)s`, `$(cmd)`, `{name}`, `{0}`, `%s`. */
+const REFERENCE_GROUP_SOURCE = "\\$\\{[^{}\\n]{0,200}\\}|#\\{[^{}\\n]{0,200}\\}|\\{\\{[^\\n]{0,200}?\\}\\}|<%[^\\n]{0,200}?%>" +
+  "|%\\([A-Za-z_][A-Za-z0-9_.-]{0,80}\\)[A-Za-z]?|\\$\\([^()\\n]{0,200}\\)|\\{[A-Za-z_][A-Za-z0-9_.]{0,80}\\}|\\{\\d{0,3}\\}" +
+  "|%[sdvq](?![A-Za-z0-9])";
+const REFERENCE_GROUP = new RegExp(REFERENCE_GROUP_SOURCE, "g");
+export const REFERENCE_GROUP_AT_START = new RegExp(`^(?:${REFERENCE_GROUP_SOURCE})`);
+/** Letters and digits a value may keep beside its references, as in `Bearer ${TOKEN}` or `sk_live_{key}`. */
+const REFERENCE_LITERAL_MAX = 8;
+/** Longest unbroken run of letters and digits a template may keep between its expansions, as in `pw-${name}-fixture`. */
+const TEMPLATE_RUN_MAX = 11;
+
+const letterIndex = (c: number): number => (c >= 97 && c <= 122 ? c - 97 : c >= 65 && c <= 90 ? c - 65 : -1);
+
+/** Pairs of adjacent characters in [from, to) and how many of them are common letter pairs. */
+export function pairStats(s: string, from: number, to: number): { pairs: number; hits: number; scored: number } {
+  let pairs = 0;
+  let hits = 0;
+  let scored = 0;
+  let i = from;
+  while (i < to) {
+    while (i < to && !inTable(ALNUM, s.charCodeAt(i))) i++;
+    let a = i;
+    while (i < to && inTable(ALNUM, s.charCodeAt(i))) i++;
+    let b = i;
+    const length = b - a;
+    if (length < 2) continue;
+    // Digits at either end of a part are structure (arm64, sha256, v2), and so is a whole digest between separators.
+    if ((length === 40 || length === 64) && LOWER_HEX_ONLY.test(s.slice(a, b))) continue;
+    while (a < b && isDigit(s.charCodeAt(a))) a++;
+    while (b > a && isDigit(s.charCodeAt(b - 1))) b--;
+    if (b - a < 2) continue;
+    scored += b - a;
+    let previous = letterIndex(s.charCodeAt(a));
+    for (let k = a + 1; k < b; k++) {
+      const current = letterIndex(s.charCodeAt(k));
+      pairs++;
+      if (previous >= 0 && current >= 0 && COMMON_PAIRS[previous * 26 + current] === 1) hits++;
+      previous = current;
+    }
+  }
+  return { pairs, hits, scored };
+}
+
+export function readsAsWords(token: string): boolean {
+  const { pairs, hits } = pairStats(token, 0, token.length);
+  return pairs > 0 && hits >= WORD_PAIR_SHARE * pairs;
+}
+
+/**
+ * A template whose expansions break its literal text into short pieces or plain words, such as a name, a label or a
+ * path (`${base}/authentication/tokens`), rather than one long literal that hides a secret.
+ */
+export function computedTemplate(value: string): boolean {
+  const v = value.length > 512 ? value.slice(0, 512) : value;
+  const rest = v.replace(REFERENCE_GROUP, " ");
+  if (rest === v) return false;
+  for (const run of rest.split(/[^A-Za-z0-9]+/)) if (run.length > TEMPLATE_RUN_MAX && !readsAsWords(run)) return false;
+  return true;
+}
+
+/**
+ * A reference holds no secret only when it is the whole value, or when little but references is left. A random
+ * password can hold `#{`, `$(` or `{}` by chance, so an opener alone, or a group beside a long literal, keeps nothing.
+ */
 export function isReference(value: string): boolean {
-  return REFERENCE.test(value.length > 512 ? value.slice(0, 512) : value);
+  const v = value.length > 512 ? value.slice(0, 512) : value;
+  if (!REFERENCE.test(v)) return false;
+  // `${n}Sup3rS3cretP4ssw0rd`: a complete expansion at the start does not hide the long literal after it. An expansion
+  // cut off by a blank, as `$(cat /run/secrets/db)` is in a bare value, stays a reference.
+  if (REFERENCE_START.test(v)) return !(/^\$[({]/.test(v) && REFERENCE_GROUP_AT_START.test(v)) || computedTemplate(v);
+  let rest = v;
+  for (let k = 0; k < 3; k++) {
+    const next = rest.replace(REFERENCE_GROUP, " ");
+    if (next === rest) break;
+    rest = next;
+  }
+  if (rest === v) return false;
+  let literal = 0;
+  for (let i = 0; i < rest.length; i++) if (inTable(ALNUM, rest.charCodeAt(i))) literal++;
+  return literal <= REFERENCE_LITERAL_MAX;
 }
 
 // ---- Provider tokens -------------------------------------------------------------------------------------------
@@ -207,6 +291,24 @@ export const NEGATION = /^!{1,2}[A-Za-z_$(]/;
 export const NEXT_WORD = /^[ \t]+[A-Za-z]/;
 /** `;Password=...;Encrypt=true`: the semicolon separates fields of a connection string. */
 export const NEXT_PAIR = /^;\s{0,2}[A-Za-z][A-Za-z0-9 _.-]{0,40}=/;
+/** `"...;Password=...;"`: a `;` right before the closing quote ends the last field of a connection string. */
+export const FIELD_LIST_END = /^;\s{0,2}["'`]/;
+export const FIELD_NAME_CODE = /[.()[\]{}$]|^(?:var|let|const|new)\s/;
+/** `e.encryptionKey`: a member read, which a connection-string field before the key does not make a literal. */
+export const MEMBER_READ = /^[A-Za-z_$][A-Za-z0-9_$]*\.[A-Za-z_$][A-Za-z0-9_$]*$/;
+/** The first item of an object or a list: a name, a quoted string or a number, then `:` or `,`. */
+export const LITERAL_OPEN = /^[{[(][ \t]*(?:(?:\.\.\.)?[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*){0,4}|"[^"\n]{0,80}"|'[^'\n]{0,80}'|-?\d+(?:\.\d+)?)[ \t]*[:,]/;
+export const TYPE_SUFFIX = /^(?:[[\]|?(){}<>,;=]|\.[A-Za-z_$])/;
+export const XML_NAME_ATTR = /(?:^|\s)(?:key|name)[ \t]{0,2}=[ \t]{0,2}["']$/i;
+export const XML_KEY_ATTR = /\skey[ \t]{0,2}=[ \t]{0,2}["']$/i;
+export const XML_VALUE_ATTR = /\svalue[ \t]{0,2}=[ \t]{0,2}(?=["'])/i;
+/** The child or the next element that holds the value in `<setting><value>`, Java properties XML and plists. */
+export const XML_VALUE_ELEMENT = /^<(value|string|data)>/;
+/** HTML elements that React gives a `key`. In JSX, `key` names the list item and `value` is a form value. */
+export const HTML_TAGS = new Set([
+  "option", "optgroup", "input", "select", "button", "textarea", "label", "li", "ul", "ol", "a", "div", "span", "p",
+  "tr", "td", "th", "img", "form", "section", "article", "nav", "menuitem", "datalist",
+]);
 export const OPERATOR_AFTER = /^\s{0,4}(?:\+|\|\||&&|\?\?|\?\s|===?|!==?|<=|>=)/;
 export const KNOWN_ROOTS = new Set([
   "this", "self", "cls", "super", "process", "os", "env", "config", "cfg", "conf", "settings", "opts", "options", "args",
@@ -279,6 +381,36 @@ export const LOWER_HEX_ONLY = /^[0-9a-f]+$/;
 export const INTEGRITY = /^sha(?:1|256|384|512)-[A-Za-z0-9+\/]+$/;
 export const UUID_INSIDE = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/g;
 
+/** Words before a hex string that say it is a content hash: commit ids, digests, lockfile checksums, refs. */
+export const DIGEST_WORDS = new Set([
+  "sha", "shas", "md", "hash", "hashes", "digest", "digests", "checksum", "checksums", "sum", "sums", "commit", "commits",
+  "integrity", "oid", "oids", "rev", "revs", "revision", "etag", "head", "heads", "parent", "parents", "tree", "trees",
+  "ref", "refs", "blob", "blobs", "tag", "tags", "fingerprint", "version", "before", "after", "merge", "base", "cache",
+  "id", "ids", "git", "checkout", "resolved", "lock", "object", "pick", "fixup", "squash", "revert", "cherry",
+]);
+/**
+ * Words before a hex string that say it is key material: the name it is given (`key`, `secret`, `salt`) or the call
+ * that takes it (`jwt.encode`, `hmac.new`, `createHmac`). Content hashes are far more common, in file-hash maps, run
+ * receipts and fixtures, so a hex literal with neither kind of word nearby stays.
+ */
+export const KEY_WORDS = new Set([
+  "key", "keys", "secret", "secrets", "hmac", "jwt", "jws", "jwe", "signing", "sign", "cipher", "encrypt", "encryption",
+  "decrypt", "decryption", "aes", "salt", "seed", "nonce", "iv", "private", "priv", "passphrase", "password", "token",
+  "mac", "hkdf", "kdf", "pepper", "otp", "totp", "credential", "credentials",
+]);
+export const WORD_SPLIT = /[^A-Za-z]+|(?<=[a-z])(?=[A-Z])/;
+/**
+ * A quoted hash algorithm name such as `"sha256"` in `createHmac("sha256", key)` names the algorithm, not what the next
+ * argument is. Followed by a colon it is a label, as in `"sha256": "..."`, and it stays.
+ */
+export const ALGORITHM_LITERAL = /(["'`])(?:sha-?\d{1,3}|md5|blake2[bs]?)\1(?!\s{0,2}:)/gi;
+/** How far back on its line a word may name a hex literal as a key. */
+export const HEX_NAME_REACH = 64;
+/** A path or a file name, as in `"lib/secret.ts": "..."`: a map of file hashes, whatever words the path holds. */
+export const PATH_WORDS = /[^\s"'`,:;=()[\]{}]*\/[^\s"'`,:;=()[\]{}]*|(["'])[^"'\s]{1,200}\.[A-Za-z0-9]{1,5}\1/g;
+/** What sits between two elements of a list, nested lists included: commas, brackets, blanks and line breaks. */
+export const HEX_LIST_GAP = /^[\s,[\]]*$/;
+
 // ---- Key classification ----------------------------------------------------------------------------------------
 
 export interface KeyInfo {
@@ -295,6 +427,8 @@ export interface KeyInfo {
   readonly privateKey: boolean;
   readonly workingDirectory: boolean;
   readonly codeRoot: boolean;
+  /** The name has a dot: a property or a member such as `e.CONNECTION_TOKEN_CHARS`, never an env variable. */
+  readonly dotted: boolean;
 }
 
 export const KEY_HINT = /secret|token|pass|pwd|key|auth|cred|dsn|sig/gi;
@@ -305,7 +439,8 @@ const SUFFIX_WORDS = [
 const EXACT_WORDS = new Set(["auth", "authorization", "oauth", "cred", "sig", "signature"]);
 const KEY_QUALIFIERS = new Set([
   "api", "access", "private", "secret", "signing", "encryption", "encrypt", "master", "shared", "account", "auth", "ssh",
-  "deploy", "app", "service", "role", "session", "jwt", "hmac", "cookie", "webhook", "client", "admin", "license", "openai", "stripe",
+  "deploy", "app", "service", "role", "session", "jwt", "hmac", "aes", "cipher", "cookie", "webhook", "client", "admin",
+  "license", "openai", "stripe",
 ]);
 const TOKEN_QUALIFIERS = new Set([
   "api", "access", "auth", "refresh", "bearer", "secret", "session", "personal", "deploy", "bot", "app", "oauth", "csrf",
@@ -376,6 +511,7 @@ function classifyKeyUncached(name: string): KeyInfo | null {
     privateKey: flat === "privatekey",
     workingDirectory: flat === "pwd" || flat === "oldpwd",
     codeRoot: CODE_ROOT.test(name),
+    dotted: name.includes("."),
   };
 }
 

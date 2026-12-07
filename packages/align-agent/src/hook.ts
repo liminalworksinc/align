@@ -12,7 +12,7 @@ import { kickSync } from "./hooks/autostart.ts";
 import { denyOutput, failureDeny, failureDenyUncounted, latchDenyUncounted, latchedOnFailure, postToolUse, preToolUse, sessionStart, settleTurn, stop, userPromptSubmit, type HookInput, type HookOutput } from "./hooks/handlers.ts";
 import { MIN_NODE, unsupportedNode } from "./node-version.ts";
 import { localPauseReason } from "./supervision/pause.ts";
-import { gateArmed } from "./supervision/v3/armed.ts";
+import { gateArmed, recordedSupervisionHome } from "./supervision/v3/armed.ts";
 import { localGate } from "./supervision/v3/gate-local.ts";
 import type { HookDenial, SteeringOffer } from "./supervision/workspace-hook.ts";
 
@@ -25,7 +25,9 @@ const event = process.argv[3] || "";
 const postInstalled = process.argv.slice(4).includes("--post-tool-use");
 const harness: Harness | null = harnessArg === "claude" || harnessArg === "claude-code" ? "claude-code" : harnessArg === "codex" ? "codex" : null;
 const home = alignHomeForHook(process.argv[1] || "", process.env);
-const supervisionHome = process.env.ALIGN_SUPERVISION_HOME || path.join(process.env.HOME || "/", ".align-local");
+// The supervision directory: the variable, else the one `align on` noted in this Align home (a coding app opened
+// from the Dock does not carry the variable), else the default.
+const supervisionHome = process.env.ALIGN_SUPERVISION_HOME || recordedSupervisionHome(home) || path.join(process.env.HOME || "/", ".align-local");
 let settled = false;
 /** The session this PreToolUse call is for, once its input has been read. */
 let sessionId: string | null = null;

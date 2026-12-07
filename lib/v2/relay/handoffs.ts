@@ -35,7 +35,8 @@ function view(h: Handoff, viewer: string, now: number) {
   const g = sender && state === "accepted" ? grantOf(h.id) : undefined;
   return {
     id: h.id, workspace_id: h.ws_id, role: sender ? "sender" as const : "recipient" as const, state, held: !!h.held,
-    held_by_you: !!(sender ? h.held_sender : h.held_recipient), person: { id: peer?.id ?? "", label: peer ? personLabel(peer) : "" },
+    held_by_you: !!(sender ? h.held_sender : h.held_recipient), held_by_other: !!(sender ? h.held_recipient : h.held_sender),
+    person: { id: peer?.id ?? "", label: peer ? personLabel(peer) : "" },
     action: h.action, summary: h.summary, digest: h.payload_digest, bytes: h.payload_bytes, reply_to: h.reply_to,
     created_at: h.created_at, expires_at: h.expires_at, seq: h.seq,
     ...(sender ? { correlation_id: h.correlation_id } : { draft_branch: !!h.draft_branch }),
@@ -211,7 +212,7 @@ export async function claimHandoff(p: DevicePrincipal, ws: string, id: string) {
     if (typeof body !== "string" || sha256hex(Buffer.from(body, "utf8")) !== h.payload_digest) throw grantVoid();
     const currentRule = h.recipient_authority === "rule" ? liveRule(ws, h.recipient_id, h.sender_id, "receive") : undefined;
     const draftBranch = h.recipient_authority === "rule"
-      ? (!!currentRule?.draft_branch && h.action === "change")
+      ? (!!h.draft_branch && !!currentRule?.draft_branch && h.action === "change")
       : !!h.draft_branch;
     if (run("UPDATE v3_handoffs SET state = 'claimed', payload = NULL, draft_branch = ?, claimed_at = ?, seq = ? WHERE id = ? AND state = 'deliverable' AND held = 0 AND expires_at > ?",
       +draftBranch, now, nextSeq(), h.id, now) !== 1) throw wrongState();

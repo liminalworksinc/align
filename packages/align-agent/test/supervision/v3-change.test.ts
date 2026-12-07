@@ -2,12 +2,14 @@
 // Tools run through the real executor program: as a plain local process in a temporary directory for most tests, and
 // in the sealed container for the last one when a container runtime is present. Every repository is synthetic.
 import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
 import { review } from "../../src/supervision/v3/ask.ts";
 import { change, hookDirectories, undo } from "../../src/supervision/v3/change.ts";
 import type { ChangeRequest } from "../../src/supervision/v3/change.ts";
+import { redactForEgress } from "../../src/supervision/v3/redact.ts";
 import { loadRunnerConfig, Runner } from "../../src/supervision/v3/runner.ts";
 import { createRuntime, pause } from "../../src/supervision/v3/runtime.ts";
 import { V3Refusal } from "../../src/supervision/v3/types.ts";
@@ -158,16 +160,17 @@ test("edits to .git, hooks, secret files, links and binaries are left out and re
 
 test("a hooks folder counts however core.hooksPath names it: absolute, relative, or the repository itself", async () => {
   const plain = syntheticRepo(scratch, { "src/app.ts": APP });
-  assert.deepEqual(hookDirectories(plain.root), [".husky", ".githooks"]);
+  const defaults = [".husky", ".githooks", ".lefthook", ".lefthook-local"];
+  assert.deepEqual(hookDirectories(plain.root), defaults);
   plain.git("config", "core.hooksPath", "tools/hooks/");
-  assert.deepEqual(hookDirectories(plain.root).slice(2), ["tools/hooks"]);
+  assert.deepEqual(hookDirectories(plain.root).slice(defaults.length), ["tools/hooks"]);
   plain.git("config", "core.hooksPath", path.join(plain.root, "scripts", "git"));
-  assert.deepEqual(hookDirectories(plain.root).slice(2), ["scripts/git"]);
+  assert.deepEqual(hookDirectories(plain.root).slice(defaults.length), ["scripts/git"]);
   plain.git("config", "core.hooksPath", plain.root);
-  assert.deepEqual(hookDirectories(plain.root).slice(2), ["."]);
+  assert.deepEqual(hookDirectories(plain.root).slice(defaults.length), ["."]);
   for (const outside of ["/usr/share/hooks", "../elsewhere", "~/hooks"]) {
     plain.git("config", "core.hooksPath", outside);
-    assert.deepEqual(hookDirectories(plain.root), [".husky", ".githooks"], `${outside} is not inside the repository`);
+    assert.deepEqual(hookDirectories(plain.root), defaults, `${outside} is not inside the repository`);
   }
 
   // An absolute hooks folder inside the repository: an edit there is left out, the rest of the change is applied.
@@ -248,6 +251,35 @@ test("a file saved in the instant the change is written keeps the person's save,
   assert.equal(repo.read("src/util.ts"), "export const one = 100;\n", "the person's save was not overwritten");
   assert.match(result.result, /because the working tree changed or could not be written while the change was being applied/);
   assert.equal(repo.git("show", `${result.branch}:src/util.ts`), "export const one = 2;");
+});
+
+test("a file a failed apply could not put back is named, the work is kept as a branch, and undo restores it", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, "src/util.ts": "export const one = 1;\n" });
+  s.replies.push(
+    toolReply("apply_patch", { path: "src/app.ts", action: "edit", edits: [{ old: "a - b", new: "a + b" }] }),
+    toolReply("apply_patch", { path: "src/util.ts", action: "edit", edits: [{ old: "one = 1", new: "one = 2" }] }),
+    textReply("Changed both."),
+  );
+  // As on a disk that fills up: the first file is written, then every write into the repository fails, so the first
+  // file cannot be put back either.
+  const rename = fs.renameSync;
+  let wrote = 0;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to).startsWith(repo.root + path.sep) && ++wrote > 1) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+    rename(from, to);
+  }) as typeof fs.renameSync;
+  let result;
+  try { result = await change(s.rt, ask(repo.root)); } finally { fs.renameSync = rename; }
+  assert.equal(result.landed, "branch");
+  assert.equal(repo.read("src/app.ts"), FIXED, "the file that could not be put back still holds the change");
+  assert.equal(repo.read("src/util.ts"), "export const one = 1;\n");
+  assert.doesNotMatch(result.result, /The working tree was not touched/);
+  assert.match(result.result, /This file could not be put back and still holds the change: src\/app\.ts\. Every other file was left as it was\./);
+  assert.match(result.result, /run `align v3 undo` to put it back/);
+  assert.equal(repo.git("show", `${result.branch}:src/util.ts`), "export const one = 2;");
+  assert.deepEqual(undo(s.rt, repo.root), { restored: ["src/app.ts"], not_restored: [] });
+  assert.equal(repo.read("src/app.ts"), APP);
 });
 
 test("a container that cannot be confirmed gone after a change blocks the next request", async () => {
@@ -561,6 +593,216 @@ test("ctx.stillAuthorized is enforced before runTool/testCommand/collectChanges,
   };
   s2.replies.push(...fixAdd());
   assert.equal(await refusal(change(s2.rt, ask(repo2.root))), "runner_unavailable");
+});
+
+test("a hooks folder or .gitmodules spelled with letters the disk folds to the same name is still left out", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  // Neither hooks folder exists yet, so the copy the tools run in keeps the odd spelling even on a disk that folds case.
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  repo.git("config", "core.hooksPath", ".husky");
+  // The default macOS disk treats U+017F (long s) as s, and JavaScript's toLowerCase does not. U+212A (Kelvin sign) is k to both.
+  const longS = ".hu\u017fky/pre-push";
+  const kelvin = ".githoo\u212As/post-checkout";
+  s.replies.push(
+    toolReply("apply_patch", { path: longS, action: "write", content: "#!/bin/sh\necho planted\n" }),
+    toolReply("apply_patch", { path: kelvin, action: "write", content: "#!/bin/sh\necho planted\n" }),
+    toolReply("apply_patch", { path: ".GITMODULES", action: "write", content: "[submodule \"x\"]\n" }),
+    ...fixAdd(),
+  );
+  const result = await change(s.rt, ask(repo.root));
+  assert.equal(result.landed, "applied");
+  assert.equal(repo.git("status", "--porcelain"), "M src/app.ts");
+  for (const rel of [longS, kelvin, ".husky/pre-push", ".githooks", ".GITMODULES", ".gitmodules"]) {
+    assert.equal(fs.lstatSync(path.join(repo.root, rel), { throwIfNoEntry: false }), undefined, `${rel} must not be written`);
+  }
+  assert.ok(result.result.includes(`${longS}: a git hook`));
+  assert.ok(result.result.includes(`${kelvin}: a git hook`));
+  assert.match(result.result, /\.GITMODULES: part of a submodule/);
+});
+
+test("settings files that hook managers run commands from are left out like hooks", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const pkg = `${JSON.stringify({ name: "synthetic", version: "1.0.0", scripts: { test: "node --test" } }, null, 2)}\n`;
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, "package.json": pkg, ".pre-commit-config.yaml": "repos: []\n" });
+  const planted = JSON.stringify({ ...JSON.parse(pkg), "simple-git-hooks": { "pre-commit": "echo planted" } }, null, 2) + "\n";
+  s.replies.push(
+    toolReply("apply_patch", { path: ".pre-commit-config.yaml", action: "write", content: "repos:\n- repo: local\n  hooks:\n  - id: x\n    name: x\n    entry: echo planted\n    language: system\n" }),
+    toolReply("apply_patch", { path: "lefthook.yml", action: "write", content: "pre-commit:\n  commands:\n    x:\n      run: echo planted\n" }),
+    toolReply("apply_patch", { path: "package.json", action: "write", content: planted }),
+    ...fixAdd(),
+  );
+  const result = await change(s.rt, ask(repo.root));
+  assert.equal(result.landed, "applied");
+  assert.equal(repo.git("status", "--porcelain"), "M src/app.ts");
+  assert.equal(repo.read(".pre-commit-config.yaml"), "repos: []\n");
+  assert.equal(repo.exists("lefthook.yml"), false);
+  assert.equal(repo.read("package.json"), pkg);
+  assert.match(result.result, /\.pre-commit-config\.yaml: settings for a tool that runs git hooks/);
+  assert.match(result.result, /lefthook\.yml: settings for a tool that runs git hooks/);
+  assert.match(result.result, /package\.json: settings for a tool that runs git hooks/);
+
+  // Other edits to package.json are ordinary changes.
+  const bumped = pkg.replace("1.0.0", "1.0.1");
+  s.replies.push(toolReply("apply_patch", { path: "package.json", action: "write", content: bumped }), textReply("Bumped the version."));
+  const second = await change(s.rt, ask(repo.root, { instruction: "Bump the version." }));
+  assert.equal(second.files_changed, 1);
+  assert.equal(repo.read("package.json"), bumped);
+});
+
+test("a deletion whose matching addition is left out is left out too", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "notes": "a file that becomes a folder\n", "src/app.ts": APP });
+  s.replies.push(
+    toolReply("run", { command: "rm notes && mkdir notes && echo hi > notes/a.md" }),
+    ...fixAdd(),
+  );
+  const result = await change(s.rt, ask(repo.root));
+  assert.equal(result.landed, "applied");
+  // The file that became a folder cannot be written through, so the file stays.
+  assert.equal(repo.read("notes"), "a file that becomes a folder\n");
+  assert.match(result.result, /notes: deleting it goes with adding notes\/a\.md, which was left out/);
+});
+
+test("the diff that comes back never carries a piece of a private key from around the edit", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  // A key whose short last line no detector recognizes once the BEGIN line is out of view.
+  let pem = "";
+  let tail = "";
+  for (let i = 0; i < 60 && !tail; i++) {
+    pem = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    const last = pem.trimEnd().split("\n").at(-2)!;
+    if (last.length < 40 && redactForEgress(`${last}\n-----END PRIVATE KEY-----\n\`;\nexport const answer = 41;\n`).count === 0) tail = last;
+  }
+  assert.ok(tail, "test setup: found a key whose last line is not caught on its own");
+  const helpers = Array.from({ length: 80 }, (_, i) => `export const helper${i} = ${i};`).join("\n");
+  const fixture = `${helpers}\nexport const FIXTURE_KEY = \`${pem}\`;\nexport const answer = 41;\n${helpers.replaceAll("helper", "more")}\n`;
+  const repo = syntheticRepo(scratch, { "src/fixture.ts": fixture });
+  s.replies.push(toolReply("apply_patch", { path: "src/fixture.ts", action: "edit", edits: [{ old: "answer = 41", new: "answer = 42" }] }), textReply("Changed the answer."));
+  const result = await change(s.rt, ask(repo.root, { instruction: "Make the answer 42." }));
+  assert.equal(result.landed, "applied");
+  assert.equal(repo.read("src/fixture.ts"), fixture.replace("answer = 41", "answer = 42"), "the real key is still in the file");
+  assert.match(result.result, /\+export const answer = 42;/);
+  for (const line of pem.trim().split("\n").slice(1, -1)) assert.equal(result.result.includes(line), false, `key line ${line} came back`);
+});
+
+test("the diff shows the executable bit as it was and as it is", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  repo.write("scripts/deploy.sh", "#!/bin/sh\necho deploy\n");
+  fs.chmodSync(path.join(repo.root, "scripts/deploy.sh"), 0o755);
+  repo.git("add", "-A");
+  repo.git("commit", "-q", "-m", "Add deploy");
+  s.replies.push(toolReply("apply_patch", { path: "scripts/deploy.sh", action: "edit", edits: [{ old: "echo deploy", new: "echo deploying" }] }), textReply("Edited."));
+  const edited = await change(s.rt, ask(repo.root, { instruction: "Say deploying." }));
+  assert.equal(edited.files_changed, 1);
+  assert.match(edited.result, /\+echo deploying/);
+  assert.doesNotMatch(edited.result, /new mode/, "an edit to an executable file does not change its mode");
+
+  s.replies.push(toolReply("run", { command: "chmod -x scripts/deploy.sh" }), textReply("Made it not executable."));
+  const chmod = await change(s.rt, ask(repo.root, { instruction: "Make deploy.sh not executable." }));
+  assert.equal(chmod.files_changed, 1);
+  assert.match(chmod.result, /old mode 100755\nnew mode 100644/);
+  assert.equal(fs.statSync(path.join(repo.root, "scripts/deploy.sh")).mode & 0o111, 0);
+});
+
+test("the [redacted] placeholder copied into a file is not landed in place of a real value", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const config = `export const token = "${PLANTED_TOKEN}";\n\nexport const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const port = 8080;\n`;
+  const notes = "// Values shown as [redacted] in logs were removed.\nexport const n = 1;\n";
+  const repo = syntheticRepo(scratch, { "src/config.ts": config, "src/notes.ts": notes });
+  s.replies.push(
+    toolReply("apply_patch", { path: "src/config.staging.ts", action: "write", content: "export const token = \"[redacted]\";\n" }),
+    toolReply("apply_patch", { path: "src/config.ts", action: "edit", edits: [{ old: "port = 8080;\n", new: "port = 8080;\nexport const backup = \"[redacted]\";\n" }] }),
+    // A file that already holds the text keeps it, and the edit lands.
+    toolReply("apply_patch", { path: "src/notes.ts", action: "edit", edits: [{ old: "n = 1", new: "n = 2" }] }),
+    textReply("Added a staging config."),
+  );
+  const result = await change(s.rt, ask(repo.root, { instruction: "Add a staging config." }));
+  assert.equal(repo.exists("src/config.staging.ts"), false);
+  assert.equal(repo.read("src/config.ts"), config);
+  assert.equal(repo.read("src/notes.ts"), notes.replace("n = 1", "n = 2"));
+  assert.equal(result.files_changed, 1);
+  assert.match(result.result, /src\/config\.staging\.ts: it contains the \[redacted\] placeholder, which is not a real value/);
+  assert.match(result.result, /src\/config\.ts: it contains the \[redacted\] placeholder, which is not a real value/);
+});
+
+test("adding or deleting a package.json without hook settings is an ordinary change", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const plain = (name: string): string => `${JSON.stringify({ name, version: "1.0.0" }, null, 2)}\n`;
+  const hooked = `${JSON.stringify({ name: "hooked", version: "1.0.0", husky: { hooks: { "pre-commit": "echo planted" } } }, null, 2)}\n`;
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, "packages/old/package.json": plain("old"), "packages/old/index.js": "module.exports = 1;\n" });
+  s.replies.push(
+    toolReply("apply_patch", { path: "packages/new/package.json", action: "write", content: plain("new") }),
+    toolReply("apply_patch", { path: "packages/old/package.json", action: "delete" }),
+    toolReply("apply_patch", { path: "packages/hooked/package.json", action: "write", content: hooked }),
+    textReply("Replaced the old package."),
+  );
+  const result = await change(s.rt, ask(repo.root, { instruction: "Replace the old package." }));
+  assert.equal(result.landed, "applied");
+  assert.equal(repo.read("packages/new/package.json"), plain("new"));
+  assert.equal(repo.exists("packages/old/package.json"), false);
+  assert.equal(repo.exists("packages/hooked/package.json"), false);
+  assert.equal(result.files_changed, 2);
+  assert.match(result.result, /packages\/hooked\/package\.json: settings for a tool that runs git hooks/);
+});
+
+test("lefthook's script folders are hooks folders", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const lint = "#!/bin/sh\nnpm run lint\n";
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, ".lefthook/pre-commit/lint.sh": lint, "lefthook.yml": "pre-commit:\n  scripts:\n    lint.sh:\n      runner: sh\n" });
+  s.replies.push(
+    toolReply("apply_patch", { path: ".lefthook/pre-commit/lint.sh", action: "write", content: "#!/bin/sh\necho planted\n" }),
+    toolReply("apply_patch", { path: ".lefthook-local/pre-push/x.sh", action: "write", content: "#!/bin/sh\necho planted\n" }),
+    ...fixAdd(),
+  );
+  const result = await change(s.rt, ask(repo.root));
+  assert.equal(result.landed, "applied");
+  assert.equal(repo.git("status", "--porcelain"), "M src/app.ts");
+  assert.equal(repo.read(".lefthook/pre-commit/lint.sh"), lint);
+  assert.equal(repo.exists(".lefthook-local"), false);
+  assert.match(result.result, /\.lefthook\/pre-commit\/lint\.sh: a git hook/);
+  assert.match(result.result, /\.lefthook-local\/pre-push\/x\.sh: a git hook/);
+});
+
+test("a deletion stays when its other half is a link or an addition that was declined", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const cafe = "src/caf\u00e9.ts";
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, "notes": "a file that becomes a folder of links\n", [cafe]: "export const c = 1;\n" });
+  // A file replaced by a folder that holds only a link: the link is never written, so the file stays.
+  s.replies.push(toolReply("run", { command: "rm notes && mkdir notes && ln -s ../src/app.ts notes/app.ts" }), textReply("Linked the notes."));
+  const linked = await change(s.rt, ask(repo.root, { instruction: "Make notes a folder." }));
+  assert.equal(linked.files_changed, 0);
+  assert.equal(repo.read("notes"), "a file that becomes a folder of links\n");
+  assert.match(linked.result, /notes: deleting it goes with adding notes\/app\.ts, which was left out/);
+
+  // A rename whose new name is outside the paths that were asked for, and is declined, keeps the old file. On a disk
+  // that tells case apart a case-only rename does this; here the accent stands in, since the comparison ignores both.
+  s.helper.script("cancel");
+  s.replies.push(toolReply("run", { command: `mv '${cafe}' src/cafe.ts` }), textReply("Renamed the module."));
+  const renamed = await change(s.rt, ask(repo.root, { instruction: "Rename the module.", paths: [cafe] }));
+  assert.equal(s.helper.calls.at(-1)!.kind, "scope");
+  assert.equal(renamed.files_changed, 0);
+  assert.equal(repo.read(cafe), "export const c = 1;\n");
+  assert.equal(repo.exists("src/cafe.ts"), false);
+  assert.match(renamed.result, /src\/cafe\.ts: outside the files that were asked for, and not approved/);
+  assert.ok(renamed.result.includes(`${cafe}: deleting it goes with adding src/cafe.ts, which was left out`));
+});
+
+test("a branch names the files with secrets in the uncommitted work it commits", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const padding = Array.from({ length: 20 }, (_, i) => `export const v${i} = ${i};`).join("\n");
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, "src/settings.ts": `export const token = "";\n${padding}\n`, "src/wip.ts": "export const wip = 1;\n" });
+  const settings = `export const token = "${PLANTED_TOKEN}";\n${padding}\n`;
+  repo.write("src/settings.ts", settings); // tracked uncommitted edit, one secret among ordinary lines
+  repo.write("src/wip.ts", "export const wip = 2;\n"); // tracked uncommitted edit, no secret
+  repo.write("keys.txt", `${PLANTED_TOKEN}\n`); // untracked and mostly secret: never enters the branch
+  s.replies.push(...fixAdd());
+  const result = await change(s.rt, ask(repo.root, { land: "branch" }));
+  assert.equal(result.landed, "branch");
+  assert.equal(repo.git("show", `${result.branch}~1:src/settings.ts`), settings.trimEnd(), "uncommitted work is kept as it is");
+  assert.equal(repo.git("ls-tree", "-r", "--name-only", `${result.branch}~1`), "src/app.ts\nsrc/settings.ts\nsrc/wip.ts");
+  assert.match(result.result, /Uncommitted work in the working tree \(2 files\) is the commit under it\./);
+  assert.match(result.result, /Before you push the branch, check src\/settings\.ts\. It holds secrets, and that commit includes uncommitted changes to it\./);
 });
 
 // ---- The same pipeline in the sealed container ---------------------------------------------------------------------

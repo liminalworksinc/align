@@ -200,16 +200,25 @@ export function releaseSpend(db: V3Db, reservationId: string): boolean {
 /**
  * A person raised today's limit in the approval window. `signed` is that decision, for exactly this day and amount,
  * and it is stored with the raise so the raise can be checked each time it is read. `ruleId` records which rule the
- * request ran under. Never lowers: true only when the stored limit for the day went up. The effective limit is never
- * below the standing one.
+ * request ran under. Never lowers a raise that still counts: true only when the limit for the day went up. A stored
+ * raise whose decision no longer verifies, for example one signed by a replaced approval key, counts for nothing and
+ * is replaced, whatever its amount. The effective limit is never below the standing one.
  */
 export function raiseDailyLimit(db: V3Db, day: string, micros: number, ruleId: string, signed: SignedDecision): boolean {
   if (!isDay(day) || !safeInt(micros, 1) || !isV3Id(ruleId) || typeof signed !== "object" || signed === null) return false;
   if (!decisionCovers(db, "raise_limit", { what: limitScope({ day, micros }), item: null }, signed)) return false;
-  return changed(db, `INSERT INTO v3_day_limits(day, daily_micros, rule_id, decision_payload, decision_signature) VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(day) DO UPDATE SET daily_micros = excluded.daily_micros, rule_id = excluded.rule_id,
-      decision_payload = excluded.decision_payload, decision_signature = excluded.decision_signature
-    WHERE excluded.daily_micros > v3_day_limits.daily_micros`, day, micros, ruleId, signed.payload, signed.signature);
+  return v3Atomic(db, () => {
+    const row = db.prepare("SELECT daily_micros, decision_payload, decision_signature FROM v3_day_limits WHERE day = ?").get(day) as
+      DayLimitRow | undefined;
+    const counts = row !== undefined && safeInt(row.daily_micros) && decisionCovers(db, "raise_limit",
+      { what: limitScope({ day, micros: row.daily_micros }), item: null },
+      { payload: row.decision_payload, signature: row.decision_signature });
+    if (counts && row.daily_micros >= micros) return false;
+    return Number(db.prepare(`INSERT INTO v3_day_limits(day, daily_micros, rule_id, decision_payload, decision_signature)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT(day) DO UPDATE SET daily_micros = excluded.daily_micros, rule_id = excluded.rule_id,
+        decision_payload = excluded.decision_payload, decision_signature = excluded.decision_signature`)
+      .run(day, micros, ruleId, signed.payload, signed.signature).changes) === 1;
+  }, false);
 }
 
 /**

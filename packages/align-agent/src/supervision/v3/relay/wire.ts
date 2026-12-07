@@ -1,4 +1,5 @@
 // Shared relay types, local row accessors, refusal translation, and single-use grant recording.
+import { randomBytes } from "node:crypto";
 import { untrusted } from "../../untrusted.ts";
 import { consumeGrant, issueGrant, sha256Hex } from "../grants.ts";
 import { recordTransfer } from "../receipts.ts";
@@ -7,7 +8,7 @@ import { RelayClient } from "../relay-client.ts";
 import type { RelayRefused, RelayWire } from "../relay-client.ts";
 import { ruleStillValid } from "../rules.ts";
 import type { V3Runtime } from "../runtime.ts";
-import { ensureRelayTables, policyRev } from "../store.ts";
+import { ensureRelayTables, policyRev, relayMeta, setRelayMeta } from "../store.ts";
 import { V3Refusal } from "../types.ts";
 import type { GrantClaim, RefusalCode, RelayAction, RelayDirection } from "../types.ts";
 
@@ -30,7 +31,7 @@ export interface SendRequest extends SessionRef {
 
 export type OutState = "draft" | "cancelled" | "failed" | "pending_consent" | "accepted" | "deliverable" | "claimed" | "denied" |
   "withdrawn" | "expired";
-export type InState = "waiting" | "accepted" | "ready" | "received" | "denied" | "withdrawn" | "expired" | "failed" | "elsewhere";
+export type InState = "waiting" | "accepted" | "ready" | "received" | "denied" | "withdrawn" | "expired" | "failed" | "elsewhere" | "lost";
 
 export interface SendResult {
   readonly request_id: string;
@@ -118,7 +119,10 @@ export interface Relay {
   readonly rt: V3Runtime;
   readonly client: RelayClient;
   readonly options: RelayOptions;
-  /** In-memory only: what is being uploaded or claimed right now, and the one approval window at a time. */
+  /**
+   * In-memory only: what this relay is uploading or claiming right now (a lease in the database covers other
+   * processes, see takeLease), and the one approval window at a time.
+   */
   readonly live: { readonly busy: Set<string>; window: Promise<void>; polling: Promise<PollReport> | null };
 }
 
@@ -266,19 +270,78 @@ export type Hold = typeof NOT_HELD | typeof HELD_BY_ME | typeof HELD_BY_THEM;
 /** This person's own hold comes first: it is the one their decision can lift. */
 export const holdOf = (item: { held: boolean; held_by_you: boolean }): Hold => !item.held ? NOT_HELD : item.held_by_you ? HELD_BY_ME : HELD_BY_THEM;
 
+/**
+ * How far along a request is. A poll answer is read first and acted on later, so an answer can be older than what
+ * this computer already knows. One that would move a request back is ignored. Ended requests share the last place.
+ */
+export const OUT_RANK: Record<OutState, number> = {
+  draft: 0, pending_consent: 1, accepted: 2, deliverable: 3, cancelled: 4, failed: 4, claimed: 4, denied: 4, withdrawn: 4, expired: 4,
+};
+export const IN_RANK: Record<InState, number> = {
+  waiting: 1, accepted: 2, ready: 3, received: 4, denied: 4, withdrawn: 4, expired: 4, failed: 4, elsewhere: 4, lost: 4,
+};
+export const OPEN_IN: readonly InState[] = ["waiting", "accepted", "ready"];
+export const OPEN_OUT: readonly OutState[] = ["pending_consent", "accepted", "deliverable"];
+
 export function setOut(relay: Relay, id: string, state: OutState, more: { note?: string | null; remote?: string; grant?: string | null; held?: Hold } = {}): void {
   const { db, cfg } = relay.rt;
+  // A pause holds only what is still open. The server keeps its hold flags on ended requests, so they are dropped here.
+  const held = OUT_RANK[state] === 4 ? NOT_HELD : more.held;
   db.prepare("UPDATE v3_outbox SET state = ?, remote_id = COALESCE(?, remote_id), updated_at = ? WHERE id = ?").run(state, more.remote ?? null, cfg.now(), id);
   if (more.note !== undefined) db.prepare("UPDATE v3_relay_out SET note = ? WHERE id = ?").run(more.note, id);
   if (more.grant !== undefined) db.prepare("UPDATE v3_relay_out SET grant_id = ? WHERE id = ?").run(more.grant, id);
-  if (more.held !== undefined) db.prepare("UPDATE v3_relay_out SET held = ? WHERE id = ?").run(more.held, id);
+  if (held !== undefined) db.prepare("UPDATE v3_relay_out SET held = ? WHERE id = ?").run(held, id);
 }
 
 export function setIn(relay: Relay, id: string, state: InState, more: { note?: string | null; held?: Hold } = {}): void {
   const { db } = relay.rt;
+  const held = IN_RANK[state] === 4 ? NOT_HELD : more.held;
   db.prepare("UPDATE v3_inbox SET state = ? WHERE id = ?").run(state, id);
   if (more.note !== undefined) db.prepare("UPDATE v3_relay_in SET note = ? WHERE id = ?").run(more.note, id);
-  if (more.held !== undefined) db.prepare("UPDATE v3_relay_in SET held = ? WHERE id = ?").run(more.held, id);
+  if (held !== undefined) db.prepare("UPDATE v3_relay_in SET held = ? WHERE id = ?").run(held, id);
+}
+
+// ---- Work that must happen once across processes ---------------------------------------------------------------
+
+/** How long one process may hold a request while it uploads or claims it: longer than the slowest of those calls. */
+const LEASE_MS = 2 * 60_000;
+const leaseKey = (lock: string): string => `relay_lease:${lock}`;
+
+/**
+ * Take the right to upload or claim one request. The CLI and the daemon each open their own relay on the same
+ * database, so the claim is a row in that database that only one of them can win. It lapses on its own if the
+ * process that took it dies. Returns the token to give back, or null when someone else holds it.
+ */
+export function takeLease(relay: Relay, lock: string): string | null {
+  if (relay.live.busy.has(lock)) return null;
+  const now = relay.rt.cfg.now();
+  const token = `${now + LEASE_MS} ${randomBytes(8).toString("hex")}`;
+  try {
+    // The value starts with when it lapses, so a held lease is replaced only once that time has passed.
+    const won = relay.rt.db.prepare(`INSERT INTO v3_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      WHERE CAST(v3_meta.value AS INTEGER) <= ?`).run(leaseKey(lock), token, now);
+    if (Number(won.changes) !== 1) return null;
+  } catch { return null; }
+  relay.live.busy.add(lock);
+  return token;
+}
+
+export function giveBackLease(relay: Relay, lock: string, token: string): void {
+  relay.live.busy.delete(lock);
+  try { relay.rt.db.prepare("DELETE FROM v3_meta WHERE key = ? AND value = ?").run(leaseKey(lock), token); } catch { /* It lapses on its own. */ }
+}
+
+/** Notes this computer keeps about single requests, by kind, in v3_meta. */
+export type Mark = "deny" | "claim" | "propose" | "ask";
+const markPrefix = (relay: Relay, kind: Mark): string => `relay_${kind}:${relay.options.server}:`;
+export function mark(relay: Relay, kind: Mark, id: string, value: string | null): void {
+  try { setRelayMeta(relay.rt.db, markPrefix(relay, kind) + id, value); } catch { /* Best effort: the next pass looks again. */ }
+}
+export const markOf = (relay: Relay, kind: Mark, id: string): string | null => relayMeta(relay.rt.db, markPrefix(relay, kind) + id);
+export function allMarked(relay: Relay, kind: Mark): { id: string; value: string }[] {
+  const prefix = markPrefix(relay, kind);
+  const rows = relay.rt.db.prepare("SELECT key, value FROM v3_meta WHERE substr(key, 1, ?) = ?").all(prefix.length, prefix) as { key: string; value: string }[];
+  return rows.map(r => ({ id: r.key.slice(prefix.length), value: r.value }));
 }
 
 const OUT_NOTES: Record<OutState, string> = {
@@ -303,6 +366,8 @@ const IN_NOTES: Record<InState, string> = {
   expired: "Expired before it arrived.",
   failed: "It arrived damaged and was discarded.",
   elsewhere: "Received on another of your computers.",
+  lost: "It may have been lost on the way. This Mac asked for it, no answer came back, and the Align server no longer keeps a copy. " +
+    "Ask the sender to send it again.",
 };
 const HELD_NOTE = "Held by a pause. It keeps its deadline.";
 const HELD_BY_THEM_NOTE = "Held by the other person's pause until they release it. It keeps its deadline.";

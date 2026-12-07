@@ -12,7 +12,7 @@
 // hours, and are deleted the moment the recipient's computer takes them. Migration 38's triggers hold the same rules
 // in the database, so a bug here cannot deliver twice or skip a step.
 
-export { MAX_PAYLOAD_BYTES, MAX_SUMMARY_CHARS, needLiveRelay, type Decider, type HandoffState } from "./relay/shared";
+export { MAX_PAYLOAD_BYTES, MAX_SUMMARY_CHARS, MAX_UPLOAD_BODY_BYTES, needLiveRelay, type Decider, type HandoffState } from "./relay/shared";
 export { confirmApprovalKey, lookupApprovalKeyRequest, normalizeKeyCode, requestApprovalKey, setRelayAccount } from "./relay/accounts";
 export { createPersonRule, listPersonRules, revokePersonRule } from "./relay/rules";
 export {

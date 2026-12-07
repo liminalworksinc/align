@@ -139,11 +139,31 @@ test("a good response is settled at actual cost, recorded and returned", async (
     response: { text: "fine", toolCalls: [], outputItems: output, inputTokens: 10, outputTokens: 4, truncated: false },
   });
   assert.deepEqual(h.calls, [...START, ...GATE, "actual:10:4", "settle:res-1:14", "update:1:sent", "authorized"]);
-  assert.equal(timeoutSeen, 1_234);
+  assert.ok(timeoutSeen > 1_234, "the wait covers more than connecting and sending");
   assert.deepEqual(h.transport.sent, [body]);
   assert.equal(h.transport.attempts, 1);
   const row = { ...expectedRow, outcome: "sent", ...billed, costMicros: ACTUAL };
   assert.deepEqual(h.transfers, [{ id: 1, bytes: body, now: NOW, row }]);
+});
+
+test("the wait for an answer covers the provider writing every output token the request allows", async () => {
+  const seen: number[] = [];
+  const h = setup();
+  const watched: Transport = {
+    host: h.transport.host, path: h.transport.path,
+    post: (bytes, options) => { seen.push(options.timeoutMs); return h.transport.post(bytes, options); },
+  };
+  const broker = new Broker(h.ports, cfg, watched);
+  await broker.dispatch(h.request({ maxOutputTokens: 128 }));
+  await broker.dispatch(h.request({ maxOutputTokens: 256 }));
+  assert.ok(seen[1] > seen[0], "more output allowed, longer wait");
+
+  // At the shipped limits a long answer is not cut off at two minutes: the provider sends nothing until it has
+  // written the whole answer, and an answer that is billed and then lost cannot be asked for again automatically.
+  const shipped: V3Config = { ...cfg, limits: { ...DEFAULT_LIMITS } };
+  const big = new Broker(h.ports, shipped, watched);
+  await big.dispatch(h.request({ maxOutputTokens: DEFAULT_LIMITS.outputTokens }));
+  assert.ok(seen[2] >= DEFAULT_LIMITS.requestTimeoutMs + 5 * 60_000, `waited ${seen[2]} ms`);
 });
 
 test("the grant is consumed exactly once, after the reservation and the connection, before the body is sent", async () => {

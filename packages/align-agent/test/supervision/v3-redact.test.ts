@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { mostlyRedacted, redactForEgress, REDACTED } from "../../src/supervision/v3/redact.ts";
 import type { RedactionReport } from "../../src/supervision/v3/types.ts";
-import { ALNUM, BASE64, CARRIERS, HEX, mixed, pick, plantedCorpus, seeded } from "./v3-corpus/planted.ts";
+import { ALNUM, BASE64, CARRIERS, DIGITS, HEX, LOWER, UPPER, mixed, pick, plantedCorpus, seeded } from "./v3-corpus/planted.ts";
 import type { PlantedCase } from "./v3-corpus/planted.ts";
 
 const ENGINE_DIR = path.join(import.meta.dirname, "..", "..", "src", "supervision", "engine");
@@ -264,6 +264,279 @@ test("only the secret is taken, and the words around it stay", () => {
   }
 });
 
+/** Each input comes back exactly as expected, sound, and with nothing left of the secrets. */
+function expectRedacted(cases: readonly (readonly [string, string])[], secrets: readonly string[] = []): void {
+  const wrong: string[] = [];
+  for (const [input, expected] of cases) {
+    const report = redactForEgress(input);
+    if (report.text !== expected) wrong.push(`${input}\n  got      ${report.text}\n  expected ${expected}`);
+    const broken = unsound(input, report);
+    if (broken !== null) wrong.push(`${input}: ${broken}`);
+    for (const secret of secrets) if (input.includes(secret) && report.text.includes(secret)) wrong.push(`${input}: ${secret} survived`);
+  }
+  assert.deepEqual(wrong, []);
+}
+
+function expectKept(inputs: readonly string[]): void {
+  const changed: string[] = [];
+  for (const input of inputs) {
+    const report = redactForEgress(input);
+    if (report.count !== 0 || report.text !== input) changed.push(`${input} -> ${report.text}`);
+  }
+  assert.deepEqual(changed, []);
+}
+
+test("the last field of a connection string is redacted even when a semicolon closes it", () => {
+  const rng = seeded(0x00c0ffe1);
+  // Shaped like an identifier, which is what a statement such as `token = next;` holds.
+  const p = [pick(rng, UPPER, 1), pick(rng, LOWER, 6), pick(rng, DIGITS, 4)].join("");
+  const words = ["Correct", "Horse", "Staple"].join("");
+  expectRedacted([
+    [`"DefaultConnection": "Server=.;Database=App;User Id=sa;Password=${p};"`, `"DefaultConnection": "Server=.;Database=App;User Id=sa;Password=${REDACTED};"`],
+    [`Host=db;Username=app;Password=${p};`, `Host=db;Username=app;Password=${REDACTED};`],
+    [`Server=db;Uid=app;Pwd=${p};`, `Server=db;Uid=app;Pwd=${REDACTED};`],
+    [`conn = "Data Source=db;Initial Catalog=x;Password=${p};"`, `conn = "Data Source=db;Initial Catalog=x;Password=${REDACTED};"`],
+    [`<add name="x" connectionString="Server=.;Database=App;Password=${p}" />`, `<add name="x" connectionString="Server=.;Database=App;Password=${REDACTED}" />`],
+    [`"Password=${p};"`, `"Password=${REDACTED};"`],
+    [`Server=db;Password=${words};Encrypt=true`, `Server=db;Password=${REDACTED};Encrypt=true`],
+  ], [p, words]);
+  // Statements, the working directory and loop headers stay.
+  expectKept([
+    "this.token = token;",
+    "x = 1; password = next;",
+    "a=1;b=2;token=getToken();",
+    "PWD=/home/build/project",
+    "export PATH=/usr/bin; PWD=/srv/app;",
+    'cd "$PWD"; OLDPWD=previous;',
+    "for (let i=0;passCount<3;i++) {}",
+    // Minified code chains statements with `;` and no blanks, which is not a connection string.
+    "this.events=new n;this.encryptionKey=e.encryptionKey;",
+    "o=r.opts;this.authToken=o.authToken;",
+    "var n=t.x;apiKey=n.apiKey;",
+    "let i=0;token=nextToken;",
+  ]);
+});
+
+test("a capitalised password after a colon is not read as a type annotation", () => {
+  const rng = seeded(0x00c0ffe2);
+  const word = (): string => [pick(rng, UPPER, 1), pick(rng, LOWER, 6)].join("");
+  const at = [word(), "@", pick(rng, DIGITS, 3)].join("");
+  const bang = [word(), "@", pick(rng, DIGITS, 4), "!"].join("");
+  const amp = [word(), "&", word(), pick(rng, DIGITS, 1)].join("");
+  const hyphen = [word(), "-", word(), "-", pick(rng, DIGITS, 3)].join("");
+  const hash = [word(), "#", pick(rng, LOWER, 3), pick(rng, DIGITS, 3)].join("");
+  expectRedacted([
+    [`password: ${at}`, `password: ${REDACTED}`],
+    [`POSTGRES_PASSWORD: ${at}`, `POSTGRES_PASSWORD: ${REDACTED}`],
+    [`admin_password: ${bang}`, `admin_password: ${REDACTED}`],
+    [`redis_password: ${amp}`, `redis_password: ${REDACTED}`],
+    [`secret_key: ${hyphen}`, `secret_key: ${REDACTED}`],
+    [`api_key: ${hash}`, `api_key: ${REDACTED}`],
+    [`services:\n  db:\n    environment:\n      POSTGRES_PASSWORD: ${at}\n`, `services:\n  db:\n    environment:\n      POSTGRES_PASSWORD: ${REDACTED}\n`],
+  ], [at, bang, amp, hyphen, hash]);
+  expectKept([
+    "token: Promise<void>",
+    "password: Optional[str] = None",
+    "token: Foo.Bar;",
+    "secret: Buffer | null",
+    "auth: AuthConfig;",
+    "password?: Password,",
+    "credentials: Credentials[] = []",
+    "token: TokenSet & Extra",
+    "apiKey: ApiKey|undefined",
+    "def login(password: Secret[str]) -> None:",
+    "let token: Token?",
+    // GraphQL marks a non-null field type with `!`.
+    "type User {\n  authToken: AuthToken!\n  apiKey: ApiKey!\n}",
+    "input Login { password: Password! }",
+  ]);
+});
+
+test("secrets in XML elements and in key, name and value attributes are redacted", () => {
+  const rng = seeded(0x00c0ffe3);
+  const p = [pick(rng, UPPER, 1), pick(rng, LOWER, 6), pick(rng, DIGITS, 4)].join("");
+  const hex = pick(rng, HEX, 64);
+  expectRedacted([
+    [`<property name="hibernate.connection.password">${p}</property>`, `<property name="hibernate.connection.password">${REDACTED}</property>`],
+    [`<add key="DbPassword" value="${p}"/>`, `<add key="DbPassword" value="${REDACTED}"/>`],
+    [`<password>${p}</password>`, `<password>${REDACTED}</password>`],
+    [`<db:password> ${p} </db:password>`, `<db:password> ${REDACTED} </db:password>`],
+    [`<entry key="api.secret">${p}</entry>`, `<entry key="api.secret">${REDACTED}</entry>`],
+    [`<string name="api_key">${p}</string>`, `<string name="api_key">${REDACTED}</string>`],
+    [`<property name="javax.persistence.jdbc.password" value="${p}"/>`, `<property name="javax.persistence.jdbc.password" value="${REDACTED}"/>`],
+    [`<password>\n  ${p}\n</password>`, `<password>\n  ${REDACTED}\n</password>`],
+    [`<password><![CDATA[${p}]]></password>`, `<password><![CDATA[${REDACTED}]]></password>`],
+    [`<setting name="password" serializeAs="String"><value>${p}</value></setting>`,
+      `<setting name="password" serializeAs="String"><value>${REDACTED}</value></setting>`],
+    [`<setting name="password" serializeAs="String">\n  <value>${p}</value>\n</setting>`,
+      `<setting name="password" serializeAs="String">\n  <value>${REDACTED}</value>\n</setting>`],
+    [`<entry><key>api.secret</key><value>${p}</value></entry>`, `<entry><key>api.secret</key><value>${REDACTED}</value></entry>`],
+    [`<dict>\n  <key>ApiToken</key>\n  <string>${p}</string>\n</dict>`, `<dict>\n  <key>ApiToken</key>\n  <string>${REDACTED}</string>\n</dict>`],
+    [`<servers>\n  <server>\n    <id>internal</id>\n    <username>deploy</username>\n    <password>${p}</password>\n  </server>\n</servers>\n`,
+      `<servers>\n  <server>\n    <id>internal</id>\n    <username>deploy</username>\n    <password>${REDACTED}</password>\n  </server>\n</servers>\n`],
+  ], [p]);
+  // Markup that names a secret without holding one, type arguments, and XML with no secret in it stay.
+  expectKept([
+    '<input type="password" name="password" value="" />',
+    '<label for="password">Password</label>',
+    '<Field name="password">Enter your password</Field>',
+    "const tokens: Array<Token> = [];",
+    "const [token, setToken] = useState<Token>(null); return <b>{token}</b>;",
+    '<string name="password_hint">Use eight characters or more</string>',
+    '<property name="db.password" value="${DB_PASSWORD}"/>',
+    "<password>${env.DB_PASSWORD}</password>",
+    "<dependency><groupId>org.example</groupId><artifactId>tool</artifactId><version>1.2.3</version></dependency>",
+    '<add key="LogLevel" value="Information"/>',
+    `<sha256 value="${hex}"/>`,
+    "</password>",
+    // React list keys and UI labels in JSX name a secret without holding one.
+    '<option key="token" value="bearerAuth">Bearer token</option>',
+    '<SelectItem key="api_key" value="apiKeyAuth">API key</SelectItem>',
+    '<Tab key="secrets" value="secretsPanel">',
+    "<ApiKey>Copied</ApiKey>",
+    "<SecretKey>Reveal</SecretKey>",
+    "<password>\n  <hint>Use eight characters or more</hint>\n</password>",
+    "<key>ApiToken</key>\n<string>${API_TOKEN}</string>",
+  ]);
+});
+
+test("a value is a reference only when references make up nearly all of it", () => {
+  const rng = seeded(0x00c0ffe4);
+  const around = (piece: string): string => [mixed(rng, 5), piece, mixed(rng, 9)].join("");
+  const ruby = around("#{");
+  const shell = around("$(");
+  const mustache = around("{{");
+  const braces = around("{}");
+  const verb = around("%s!");
+  const erb = around("<%");
+  const url = around("#{");
+  const azure = [mixed(rng, 3), "${XYZ}", mixed(rng, 11)].join("");
+  const template = [mixed(rng, 18), "${n}"].join("");
+  const leading = ["${n}", mixed(rng, 18)].join("");
+  expectRedacted([
+    [`DB_PASSWORD=${ruby}`, `DB_PASSWORD=${REDACTED}`],
+    [`password: "${shell}"`, `password: "${REDACTED}"`],
+    [`SECRET_KEY="${mustache}"`, `SECRET_KEY="${REDACTED}"`],
+    [`api_key = "${braces}"`, `api_key = "${REDACTED}"`],
+    [`DB_PASSWORD="${verb}"`, `DB_PASSWORD="${REDACTED}"`],
+    [`DB_PASSWORD="${erb}"`, `DB_PASSWORD="${REDACTED}"`],
+    [`postgres://app:${url}@db.internal:5432/app`, `postgres://app:${REDACTED}@db.internal:5432/app`],
+    [`AccountName=acct;AccountKey=${azure}`, `AccountName=acct;AccountKey=${REDACTED}`],
+    ["const password = `" + template + "`;", `const password = \`${REDACTED}\`;`],
+    [`DB_PASSWORD="${leading}"`, `DB_PASSWORD="${REDACTED}"`],
+  ], [ruby, shell, mustache, braces, verb, erb, url, azure, template, leading]);
+  expectKept([
+    'header: "Bearer ${TOKEN}"',
+    'password: "{{ .Values.db.password }}"',
+    "PASSWORD={{ .Values.password }}",
+    "password: #{ENV['DB_PASSWORD']}",
+    "token: \"<%= ENV['DEPLOY_TOKEN'] %>\"",
+    'token = f"{prefix}{suffix}"',
+    "const password = `pw-${name}-${run}-fixture`;",
+    'url = "postgres://${DB_USER}:${DB_PASS}@db/app"',
+    "token: ${{ secrets.DEPLOY_TOKEN }}  # deploy token for production",
+    "const secret = `projects/${project}/secrets/applicationdatabase/versions/latest`;",
+    'password: "${DB_PASSWORD:-changeme}"',
+    'TOKEN="$(gh auth token)"',
+    "DB_PASSWORD=$(cat /run/secrets/db)",
+    'CREDENTIALS="${HOME}/.config/gcloud/credentials"',
+  ]);
+});
+
+test("secret-named keys longer than the usual bound are still read whole", () => {
+  const rng = seeded(0x00c0ffe5);
+  const chosen = (): string => [pick(rng, UPPER, 1), pick(rng, LOWER, 5), pick(rng, DIGITS, 4), "!"].join("");
+  const env = chosen();
+  const property = chosen();
+  const longEnv = "MYAPP_INTEGRATION_ENVIRONMENT_STAGING_PRIMARY_DATABASE_REPLICA_POOL_PASSWORD";
+  const longProperty = "spring.datasource.hikari.data-source-properties.connection.primary.password";
+  expectRedacted([
+    [`${longEnv}=${env}`, `${longEnv}=${REDACTED}`],
+    [`export ${longEnv}="${env}"`, `export ${longEnv}="${REDACTED}"`],
+    [`${longProperty}=${property}`, `${longProperty}=${REDACTED}`],
+  ], [env, property]);
+  expectKept([
+    "MYAPP_INTEGRATION_ENVIRONMENT_STAGING_PRIMARY_DATABASE_REPLICA_POOL_PASSWORD_MIN_LENGTH=12",
+    `${longProperty}-file=/run/secrets/db`,
+  ]);
+});
+
+test("a generated hex key is redacted as a string literal, and digests in git output and lockfiles stay", () => {
+  const rng = seeded(0x00c0ffe6);
+  const hex64 = (): string => pick(rng, HEX, 64);
+  const hex40 = (): string => pick(rng, HEX, 40);
+  const keys = [hex64(), hex64(), hex64(), hex64(), hex40(), hex64(), hex64()];
+  expectRedacted([
+    [`jwt.encode(payload, "${keys[0]}", algorithm="HS256")`, `jwt.encode(payload, "${REDACTED}", algorithm="HS256")`],
+    [`hmac.new(b"${keys[1]}", msg, sha256)`, `hmac.new(b"${REDACTED}", msg, sha256)`],
+    [`createHmac("sha256", "${keys[2]}")`, `createHmac("sha256", "${REDACTED}")`],
+    [`const key = "${keys[3]}";`, `const key = "${REDACTED}";`],
+    [`const key = '${keys[4]}';`, `const key = '${REDACTED}';`],
+    [`HMAC_KEY=${keys[5]}`, `HMAC_KEY=${REDACTED}`],
+    [`JWT_KEY=${keys[6]}`, `JWT_KEY=${REDACTED}`],
+    // A list of keys stays a list of keys: each element is redacted, not only the first.
+    [`signing_keys = [\n    "${keys[0]}",\n    "${keys[1]}",\n]`, `signing_keys = [\n    "${REDACTED}",\n    "${REDACTED}",\n]`],
+  ], keys);
+  const commit = hex40();
+  const parent = hex40();
+  const digest = hex64();
+  expectKept([
+    `commit ${commit}\nMerge: ${commit.slice(0, 7)} ${parent.slice(0, 7)}\nAuthor: Dev <dev at example>\n`,
+    `${commit} refs/heads/main\n${parent} refs/tags/v1.0.0`,
+    `"sha": "${commit}",`,
+    `"sha256": "${digest}",`,
+    `"gitHead": "${commit}",`,
+    `"before": "${parent}", "after": "${commit}",`,
+    `checksum = "${digest}"`,
+    `"integrity": "${digest}"`,
+    `- uses: actions/checkout@${commit} # v4.1.1`,
+    `image: registry.example.test/app@sha256:${digest}`,
+    `Pinned to \`${commit}\` in the release notes.`,
+    `{\n  "name": "artifact-digest",\n  "value": "${digest}"\n}`,
+    `const expected = sha256Hex(body);\nassert.equal(expected, "${digest}");`,
+    ".secret-banner { color: #ff0000; background: #fff; }",
+    // Every element of a list of commits, not only the one under the word that names the list.
+    `{\n  "commits": [\n    "${commit}",\n    "${parent}",\n    "${hex40()}"\n  ]\n}`,
+    `shas = [\n    '${commit}',\n    '${parent}',\n]`,
+    // Hex with no word for a key near it: file-hash maps, run receipts, pinned commits, curve constants.
+    `{\n  "lib/secret.ts": "${digest}",\n  "scripts/sign-in-link.mjs": "${hex64()}"\n}`,
+    `{"schema":"app/private-characterization@1","matrix":[{"records":2592,"sha256":"${digest}"}]}`,
+    `  "run_identity": "${digest}",`,
+    `expected_sdk = '${commit}'`,
+    `{"foreign_key_violations":0,"insert_writes":4,"qualified_dependencies":{"http-errors":{"entry":"${digest}"}}}`,
+    `curve:{p:"${hex64()}",g:["${hex64()}","${hex64()}"]}`,
+    `edges:[["${digest}","${hex64()}"],["${hex64()}","${hex64()}"]]`,
+  ]);
+});
+
+test("an env-style value that starts with a symbol is still the value", () => {
+  const rng = seeded(0x00c0ffe7);
+  const values = ["*", "&", "(", "<", "|", "{", "["].map((symbol) => [symbol, mixed(rng, 12)].join(""));
+  const listed = ["(", mixed(rng, 12)].join("");
+  expectRedacted([
+    ...values.map((value): [string, string] => [`DB_PASSWORD=${value}`, `DB_PASSWORD=${REDACTED}`]),
+    [`export API_TOKEN=${values[4]}`, `export API_TOKEN=${REDACTED}`],
+    [`  - POSTGRES_PASSWORD=${listed}`, `  - POSTGRES_PASSWORD=${REDACTED}`],
+  ], [...values, listed]);
+  // Placeholders, templates, heredocs, empty lists and YAML anchors stay.
+  expectKept([
+    "API_KEY=<your-key>",
+    "For live replan, put `MCP_TOKEN=<random hex>` in `.env.local` and restart the server.",
+    "PASSWORD={{ .Values.password }}",
+    "TOKENS=()",
+    "SECRETS=[]",
+    "SECRET=[redacted]",
+    "CERT=<<EOF",
+    "password: *default_password",
+    "auth: &auth_defaults",
+    // Object and list literals assigned to constants, as minified bundles write them.
+    'var API_KEYS={prod:"abcdef",dev:"x"};',
+    'export const DEFAULT_TOKEN_OPTIONS={expiresIn:3600,algorithm:"HS256"};',
+    "TOKEN_LIST=[alpha, beta]",
+    "e.CONNECTION_TOKEN_CHARS=[...e.HTAB,...e.SP,33,34,35];",
+  ]);
+});
+
 test("overlapping matches are one redaction, named by the longest match", () => {
   const rng = seeded(0x0ddba11);
   const jwt = byId("jwt-hs256").fragment;
@@ -443,6 +716,12 @@ test("512 KB is scanned well inside the time limit, hostile shapes included", (t
     ["markers", fill(`${REDACTED}password=${REDACTED}x `)],
     ["slashes", fill("ab/")],
     ["lone surrogates", fill("\ud800")],
+    ["XML elements", fill("<password>abc123</password><password>")],
+    ["XML key attributes", fill('<add key="password" value="')],
+    ["connection-string fields", fill("Server=a;Password=bcd;")],
+    ["quoted hex", fill(`"${"0123456789abcdef".repeat(4).split("").reverse().join("")}" `)],
+    ["long key names", fill(`${"a_".repeat(200)}password=abc123 `)],
+    ["reference pieces", fill("password=\"#{${{a}{}%s<%$(\"\n")],
   ];
   redactForEgress(realistic.slice(0, 64 * 1024)); // Warm the code paths so the first measurement is not compile time.
   for (const [name, input] of shapes) {

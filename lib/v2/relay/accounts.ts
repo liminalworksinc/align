@@ -5,7 +5,7 @@ import { badRequest, notFound, V2Error } from "../errors";
 import { sha256hex } from "../ids";
 import { approvalKeyId } from "../v3-approval.mts";
 import {
-  account, approvalKey, bump, closeOpen, CODE_ALPHABET, device, ensureAccount, KEY_REQUEST_MS,
+  account, approvalKey, bump, close, closeOpen, CODE_ALPHABET, device, ensureAccount, KEY_REQUEST_MS,
   KEY_REQUESTS_PER_HOUR, member, needLiveRelay, nextSeq, OPEN, ref, revokeRuleRow,
 } from "./shared";
 
@@ -117,6 +117,14 @@ export async function confirmApprovalKey(user: string, input: unknown) {
     if (old && old.key_id !== request.key_id) {
       for (const r of all<{ id: string; ws_id: string }>(`SELECT id, ws_id FROM v3_person_rules
         WHERE owner_id = ? AND key_id = ? AND revoked_at IS NULL`, user, old.key_id)) revokeRuleRow(r.id, user, now);
+      // So do the requests still open on a one-time answer the old key signed: to send one, accept one or release one.
+      // The decision names the request it was for. Answers given in a browser are not the key's, and stand.
+      for (const h of all<{ id: string; sender_id: string }>(`SELECT h.id, h.sender_id FROM v3_relay_decisions d
+        JOIN v3_handoffs h ON h.id = substr(d.used_for, instr(d.used_for, ':') + 1)
+        WHERE d.key_id = ? AND d.user_id = ? AND (d.used_for LIKE 'send:%' OR d.used_for LIKE 'accept:%' OR d.used_for LIKE 'release:%')
+          AND h.state IN (${OPEN}) ORDER BY h.seq`, old.key_id, user)) {
+        close(h.id, h.sender_id === user ? "withdrawn" : "denied", user, now);
+      }
     }
     run(`INSERT INTO v3_approval_keys(device_id, user_id, key_id, public_key, registered_at) VALUES(?,?,?,?,?)
       ON CONFLICT(device_id) DO UPDATE SET user_id = excluded.user_id, key_id = excluded.key_id,

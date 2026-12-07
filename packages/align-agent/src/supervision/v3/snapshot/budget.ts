@@ -1,6 +1,6 @@
 // Prompt-ranked, redacted file selection under byte and context budgets.
 import { mostlyRedacted, redactForEgress } from "../redact.ts";
-import type { LeftOutReason, Selection, Snapshot, SnapshotFile } from "../types.ts";
+import type { LeftOutReason, RedactionReport, Selection, Snapshot, SnapshotFile } from "../types.ts";
 import { wordMatcher, wordsInBytes } from "../words.ts";
 import { redactedDiff } from "./diff.ts";
 import { KEEP_READ_BYTES, byPath, eachBlob, git, nulList, snapshotChanges, snapshotContent, snapshotEnv } from "./git.ts";
@@ -71,28 +71,31 @@ export function selectForBudget(snapshot: Snapshot, prompt: string, limitBytes: 
   let used = 0;
   let redactions = 0;
 
+  // Which files changed since the last commit. The snapshot found that out when it was built. One that was put
+  // together from another (its files narrowed to some paths) asks git.
+  const changed: ReadonlySet<string> = snapshotChanges.get(snapshot) ??
+    new Set(nulList(git(snapshot.repoRoot, env, ["diff", "--name-only", "--no-renames", "-z", snapshot.baseCommit, snapshot.treeId]))
+      .map((raw) => raw.toString("utf8")));
+  // What was read while the snapshot was worked out is used here and not read again.
+  const read = snapshotContent.get(snapshot) ?? new Map<string, Buffer>();
+  snapshotContent.delete(snapshot);
+
   // The diff goes first and whole. One that cannot fit is dropped, never cut. A raw diff several times the budget
   // is dropped without scanning it: redaction would have to remove most of it for it to fit.
   let diff: string | null = null;
   const largest = limit * 4 + 1024 * 1024;
-  const diffResult = redactedDiff(snapshot, largest);
+  const reports = new Map<string, RedactionReport>();
+  const secretHeavy = new Set<string>();
+  const diffResult = redactedDiff(snapshot, { maxBytes: largest, maxJudgeBytes: KEEP_READ_BYTES, read, reports, secretHeavy });
   if (diffResult && utf8Bytes(diffSection(diffResult.text)) <= limit) {
     diff = diffResult.text;
     used = utf8Bytes(diffSection(diff));
     redactions += diffResult.redactions;
   }
 
-  // Which files changed since the last commit. The snapshot found that out when it was built. One that was put
-  // together from another (its files narrowed to some paths) asks git.
-  const changed: ReadonlySet<string> = snapshotChanges.get(snapshot) ??
-    new Set(nulList(git(snapshot.repoRoot, env, ["diff", "--name-only", "--no-renames", "-z", snapshot.baseCommit, snapshot.treeId]))
-      .map((raw) => raw.toString("utf8")));
   const lowerPrompt = prompt.toLowerCase();
   const words = promptWords(prompt);
   const scores = new Map<string, number>();
-  // What was read while the snapshot was worked out is used here and not read again.
-  const read = snapshotContent.get(snapshot) ?? new Map<string, Buffer>();
-  snapshotContent.delete(snapshot);
   if (words.size > 0) {
     // Contents are searched for prompt words up to a fixed total, smallest files first. Past that, a file is ranked
     // by its path alone.
@@ -119,7 +122,8 @@ export function selectForBudget(snapshot: Snapshot, prompt: string, limitBytes: 
     });
     for (const file of snapshot.files) scores.set(file.path, wordScore(words, file.path, inText.get(file.blob)));
   }
-  const ranked: Ranked[] = snapshot.files.map((file) => {
+  for (const file of snapshot.files) if (secretHeavy.has(file.path)) leftOut.push({ path: file.path, reason: "mostly_redacted" });
+  const ranked: Ranked[] = snapshot.files.filter((file) => !secretHeavy.has(file.path)).map((file) => {
     const lowerPath = file.path.toLowerCase();
     const base = lowerPath.slice(lowerPath.lastIndexOf("/") + 1);
     const named = mentioned(lowerPrompt, lowerPath) ? 0
@@ -146,7 +150,7 @@ export function selectForBudget(snapshot: Snapshot, prompt: string, limitBytes: 
   };
   const consider = (entry: Ranked, bytes: Buffer): void => {
     const { file } = entry;
-    const report = redactForEgress(bytes.toString("utf8"));
+    const report = reports.get(file.blob) ?? redactForEgress(bytes.toString("utf8"));
     if (mostlyRedacted(report)) { leftOut.push({ path: file.path, reason: "mostly_redacted" }); return; }
     const heading = included.length === 0 ? utf8Bytes(`${FILES_HEADING}\n`) + (diff === null ? 0 : 1) : 0;
     // The file's name is sent too, so it is redacted like the text: a name that holds a token or an address loses that part.
@@ -185,7 +189,7 @@ export function selectForBudget(snapshot: Snapshot, prompt: string, limitBytes: 
     for (const [id, bytes] of new Map(batch.map((entry) => [entry.file.blob, entry.file.bytes] as const))) {
       const had = read.get(id);
       if (had) contents.set(id, had);
-      else unread.push([id, bytes]);
+      else if (!reports.has(id)) unread.push([id, bytes]);
     }
     eachBlob(snapshot.repoRoot, env, unread, (id, bytes) => { contents.set(id, Buffer.from(bytes)); });
     for (const entry of batch) {

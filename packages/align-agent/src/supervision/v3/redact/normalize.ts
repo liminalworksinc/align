@@ -2,11 +2,13 @@
 import { REDACTED } from "../../../redact.ts";
 import type { RedactionReport } from "../types.ts";
 import {
-  ALNUM, COMMON_PAIRS, ENTROPY_MIN, ENTROPY_MIN_LENGTH, HEX_ONLY, INTEGRITY, KEEP_WORDS, LOWER_HEX_ONLY,
+  ENTROPY_MIN, ENTROPY_MIN_LENGTH, HEX_ONLY, INTEGRITY, KEEP_WORDS, LOWER_HEX_ONLY,
   MIN_VALUE, PATH_VALUE, PATH_WORD, RANK, SENTENCE_END, SENTENCE_START, STOP_WORDS, URL_VALUE, UUID_INSIDE,
-  WORD_PAIR_SHARE, inTable, isDigit, isPlaceholder, isReference, numericKept, sameAsKey,
+  WORD_PAIR_SHARE, isPlaceholder, isReference, numericKept, pairStats, readsAsWords, sameAsKey,
   type KeyInfo, type RedactionKind, type Span,
 } from "./patterns.ts";
+
+export { readsAsWords };
 
 // ---- Prose helpers ---------------------------------------------------------------------------------------------
 
@@ -27,9 +29,7 @@ export function startsSentence(token: string, rest: string): boolean {
 
 // ---- Entropy and letter-pair scoring ---------------------------------------------------------------------------
 
-const letterIndex = (c: number): number => (c >= 97 && c <= 122 ? c - 97 : c >= 65 && c <= 90 ? c - 65 : -1);
-
-function shannon(s: string): number {
+export function shannon(s: string): number {
   const counts = new Uint32Array(128);
   const n = s.length;
   for (let i = 0; i < n; i++) counts[s.charCodeAt(i) & 127]++;
@@ -42,43 +42,8 @@ function shannon(s: string): number {
   return h;
 }
 
-/** Pairs of adjacent characters in [from, to) and how many of them are common letter pairs. */
-function pairStats(s: string, from: number, to: number): { pairs: number; hits: number; scored: number } {
-  let pairs = 0;
-  let hits = 0;
-  let scored = 0;
-  let i = from;
-  while (i < to) {
-    while (i < to && !inTable(ALNUM, s.charCodeAt(i))) i++;
-    let a = i;
-    while (i < to && inTable(ALNUM, s.charCodeAt(i))) i++;
-    let b = i;
-    const length = b - a;
-    if (length < 2) continue;
-    // Digits at either end of a part are structure (arm64, sha256, v2), and so is a whole digest between separators.
-    if ((length === 40 || length === 64) && LOWER_HEX_ONLY.test(s.slice(a, b))) continue;
-    while (a < b && isDigit(s.charCodeAt(a))) a++;
-    while (b > a && isDigit(s.charCodeAt(b - 1))) b--;
-    if (b - a < 2) continue;
-    scored += b - a;
-    let previous = letterIndex(s.charCodeAt(a));
-    for (let k = a + 1; k < b; k++) {
-      const current = letterIndex(s.charCodeAt(k));
-      pairs++;
-      if (previous >= 0 && current >= 0 && COMMON_PAIRS[previous * 26 + current] === 1) hits++;
-      previous = current;
-    }
-  }
-  return { pairs, hits, scored };
-}
-
-export function readsAsWords(token: string): boolean {
-  const { pairs, hits } = pairStats(token, 0, token.length);
-  return pairs > 0 && hits >= WORD_PAIR_SHARE * pairs;
-}
-
 /** Alphabets and counting runs such as "ABCDEF..." or "0123456789abcdef": half or more of the steps are +1. */
-function isSequence(token: string): boolean {
+export function isSequence(token: string): boolean {
   let steps = 0;
   for (let i = 1; i < token.length; i++) if (token.charCodeAt(i) - token.charCodeAt(i - 1) === 1) steps++;
   return steps * 2 >= token.length - 1;

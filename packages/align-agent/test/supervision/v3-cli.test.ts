@@ -1,9 +1,11 @@
 // `align v3`: the one switch and the commands beside it, on a temporary Align home with a software approval key, an
 // in-process provider and a stand-in container command. Every repository and every key here is synthetic.
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { review } from "../../src/supervision/v3/ask.ts";
 import { change } from "../../src/supervision/v3/change.ts";
 import { v3Command } from "../../src/supervision/v3/cli.ts";
@@ -14,6 +16,7 @@ import { resumeStatement, turnOnStatement } from "../../src/supervision/v3/state
 import { mockTransport } from "../../src/supervision/v3/transport.ts";
 import type { MockReply } from "../../src/supervision/v3/transport.ts";
 import { V3Refusal } from "../../src/supervision/v3/types.ts";
+import type { Transport } from "../../src/supervision/v3/types.ts";
 import { readRelayLink } from "../../src/supervision/v3/relay-host.ts";
 import { lastWindow, sinceRequest } from "../../src/supervision/v3/window-time.ts";
 import { FakeRelayServer } from "./v3-support/relay-server.ts";
@@ -61,6 +64,20 @@ function setup(more: NodeJS.ProcessEnv = {}): Setup {
   };
 }
 const daemon = (s: Setup) => createRuntime({ env: s.env, helper: s.helper, transport: s.transport, recover: true, notify: () => {} });
+
+const PACKAGE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+/** The workspace agent's hook, run as a coding app runs it. */
+function runHook(args: string[], payload: unknown, env: NodeJS.ProcessEnv): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(PACKAGE, "src", "hook.ts"), ...args], { env, cwd: PACKAGE });
+    let stdout = "", stderr = "";
+    child.stdout.on("data", chunk => (stdout += chunk));
+    child.stderr.on("data", chunk => (stderr += chunk));
+    child.on("error", reject);
+    child.on("close", code => resolve({ code: code ?? -1, stdout, stderr }));
+    child.stdin.end(JSON.stringify(payload));
+  });
+}
 const unavailable: MockReply = { kind: "response", status: 404, body: JSON.stringify({ error: { code: "model_not_found" } }) };
 
 test("on a clean home, `align v3 on` and one request give a review with no other setting", async () => {
@@ -220,6 +237,132 @@ test("`align v3 on` leaves v3 off when the key is refused, the provider is unrea
   assert.match(none.err.join("\n"), /This key cannot use the model synthetic-model\./);
   assert.equal(v3EnabledAt(none.home, none.env), false);
   assert.ok(!(refused.printed() + down.printed() + none.printed()).includes(SYNTHETIC_KEY));
+});
+
+test("a new key that fails its check never takes the place of the stored one, also while v3 is on", async () => {
+  const s = setup();
+  const keyFile = path.join(s.home, "v3", "openai.key");
+  const first = path.join(scratch, `first-key-${Date.now()}`);
+  fs.writeFileSync(first, `${SYNTHETIC_KEY}\n`, { mode: 0o600 });
+  assert.equal(await s.run("on", "--key-file", first), 0, s.err.join("\n"));
+  assert.equal(fs.readFileSync(keyFile, "utf8").trim(), SYNTHETIC_KEY);
+
+  const other = SYNTHETIC_KEY.replace("Qm7", "Yy8");
+  const second = path.join(scratch, `second-key-${Date.now()}`);
+  fs.writeFileSync(second, `${other}\n`, { mode: 0o600 });
+  const failures: [MockReply, string[], RegExp][] = [
+    [{ kind: "response", status: 401, body: "{}" }, [], /OpenAI refused the key\./],
+    [{ kind: "response", status: 429, body: "{}" }, [], /over its rate limit/],
+    [{ kind: "never_connect" }, [], /could not get an answer from api\.openai\.com/],
+    [unavailable, ["--model", "synthetic-model"], /This key cannot use the model synthetic-model\./],
+  ];
+  for (const [reply, more, said] of failures) {
+    s.replies.push(reply);
+    assert.equal(await s.run("on", "--key-file", second, ...more), 1, String(said));
+    assert.match(s.err.at(-1)!, said);
+    assert.equal(fs.readFileSync(keyFile, "utf8").trim(), SYNTHETIC_KEY, `the working key is kept: ${String(said)}`);
+    assert.equal(v3EnabledAt(s.home, s.env), true, "v3 stays on with the key it had");
+  }
+  assert.equal(fs.readdirSync(path.join(s.home, "v3")).filter(name => name.startsWith("openai.key.")).length, 0, "no stray copy of a key");
+
+  // A key that passes its check replaces the stored one.
+  assert.equal(await s.run("on", "--key-file", second), 0, s.err.join("\n"));
+  assert.equal(fs.readFileSync(keyFile, "utf8").trim(), other);
+  assert.ok(!s.printed().includes(SYNTHETIC_KEY) && !s.printed().includes(other));
+});
+
+test("the key check sends with the key being set up, not the one already stored", async () => {
+  const s = setup();
+  const keyFile = path.join(s.home, "v3", "openai.key");
+  const first = path.join(scratch, `stored-key-${Date.now()}`);
+  fs.writeFileSync(first, `${SYNTHETIC_KEY}\n`, { mode: 0o600 });
+  assert.equal(await s.run("on", "--key-file", first), 0, s.err.join("\n"));
+
+  // The provider accepts only the stored key. A check sent with the stored key would pass and store the refused one.
+  const sentWith: (string | null)[] = [];
+  const checkTransport = (readKey: () => string | null): Transport => ({
+    host: s.transport.host, path: s.transport.path,
+    post: (body, options) => {
+      const used = readKey();
+      sentWith.push(used);
+      return mockTransport(() => used === SYNTHETIC_KEY ? textReply("ok") : { kind: "response", status: 401, body: "{}" }).post(body, options);
+    },
+  });
+  const run = (...argv: string[]) => v3Command(argv, s.env, {
+    helper: s.helper, transport: s.transport, checkTransport, out: text => { s.out.push(text); }, err: text => { s.err.push(text); },
+    health: async () => null,
+  });
+  const other = SYNTHETIC_KEY.replace("Qm7", "Zz9");
+  const second = path.join(scratch, `refused-key-${Date.now()}`);
+  fs.writeFileSync(second, `${other}\n`, { mode: 0o600 });
+  assert.equal(await run("on", "--key-file", second), 1);
+  assert.match(s.err.at(-1)!, /OpenAI refused the key\./);
+  assert.deepEqual(sentWith, [other], "the check used the new key");
+  assert.equal(fs.readFileSync(keyFile, "utf8").trim(), SYNTHETIC_KEY);
+
+  // With no key given, the check uses the stored one.
+  sentWith.length = 0;
+  assert.equal(await run("on"), 0, s.err.join("\n"));
+  assert.deepEqual(sentWith, [SYNTHETIC_KEY]);
+  assert.ok(!s.printed().includes(SYNTHETIC_KEY) && !s.printed().includes(other));
+});
+
+test("on and status describe the hook by what it does in every mode, and say when no hook is installed", async () => {
+  const s = setup({ ALIGN_OPENAI_API_KEY: SYNTHETIC_KEY });
+  const workspaceHome = fs.mkdtempSync(path.join(scratch, "workspace-"));
+  const run = (...argv: string[]) => v3Command(argv, s.env, {
+    helper: s.helper, transport: s.transport, out: text => { s.out.push(text); }, err: text => { s.err.push(text); },
+    health: async () => ({ guardrails: false }), workspaceHome,
+  });
+
+  // The daemon runs without guardrails. The hook still refuses an agent started in a shell, so nothing says otherwise.
+  assert.equal(await run("on"), 0, s.err.join("\n"));
+  assert.doesNotMatch(s.out.at(-1)!, /nothing is blocked|observing only/);
+  assert.match(s.out.at(-1)!, /No Align hook is installed for Claude Code or Codex/);
+  assert.match(s.out.at(-1)!, /Run `align install`\./);
+  assert.equal(await run("status", "--json"), 0);
+  assert.equal(JSON.parse(s.out.at(-1)!).hook_installed, false);
+
+  // With the hook installed, the line says what it does, whether or not the daemon enforces guardrails.
+  fs.mkdirSync(path.join(workspaceHome, "bin", "current"), { recursive: true });
+  fs.writeFileSync(path.join(workspaceHome, "bin", "current", "hook.js"), "// synthetic\n");
+  assert.equal(await run("status"), 0);
+  assert.match(s.out.at(-1)!, /The hook sends an agent that starts codex, claude, opencode or gemini in a shell to the Align tools/);
+  assert.doesNotMatch(s.out.at(-1)!, /No Align hook is installed|nothing is blocked/);
+  assert.equal(await run("status", "--json"), 0);
+  assert.equal(JSON.parse(s.out.at(-1)!).hook_installed, true);
+});
+
+test("`align on` with its own supervision folder records it, so the workspace hook applies the gate without the variable", async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(scratch, "custom-")));
+  const supervision = path.join(root, "data", "sup");
+  const workspaceHome = path.join(root, ".align");
+  fs.mkdirSync(workspaceHome, { recursive: true });
+  const s = setup({ ALIGN_OPENAI_API_KEY: SYNTHETIC_KEY, ALIGN_HOME: supervision });
+  const run = (...argv: string[]) => v3Command(argv, s.env, {
+    helper: s.helper, transport: s.transport, out: text => { s.out.push(text); }, err: text => { s.err.push(text); }, health: async () => null,
+    workspaceHome,
+  });
+  assert.equal(await run("on"), 0, s.err.join("\n"));
+
+  // The coding app was opened from the Dock: ALIGN_SUPERVISION_HOME is not in its environment.
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, ALIGN_HOME: workspaceHome, ALIGN_NO_AUTOSTART: "1" };
+  delete env.ALIGN_SUPERVISION_HOME;
+  delete env.ALIGN_V3;
+  const hook = (tool_name: string, tool_input: unknown) => runHook(["claude", "PreToolUse", "--post-tool-use"],
+    { session_id: "synthetic-session", tool_use_id: "synthetic-call", cwd: root, tool_name, tool_input }, env);
+  const decision = (out: string) => ((JSON.parse(out || "{}").hookSpecificOutput ?? {}) as Record<string, unknown>).permissionDecision;
+  const launch = await hook("Bash", { command: "codex exec \"fix the bug\"" });
+  assert.equal(decision(launch.stdout), "deny", launch.stderr);
+  assert.equal(decision((await hook("Read", { file_path: path.join(supervision, "v3", "openai.key") })).stdout), "deny");
+  assert.equal(decision((await hook("Bash", { command: "npm test" })).stdout), undefined);
+
+  // The noted folder is removed later. The hook goes back to the default folder, where v3 is set up, and stays armed.
+  fs.rmSync(supervision, { recursive: true, force: true });
+  fs.mkdirSync(path.join(root, ".align-local", "v3"), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(root, ".align-local", "v3", "enabled"), "", { mode: 0o600 });
+  const after = await hook("Bash", { command: "codex exec \"fix the bug\"" });
+  assert.equal(decision(after.stdout), "deny", after.stderr);
 });
 
 test("status says what is in force and never shows a key; before setup it creates nothing", async () => {
@@ -385,8 +528,10 @@ test("receipt lists what left this machine and prints the exact bytes of one tra
 
   assert.equal(await s.run("receipt"), 0);
   const listing = s.out.at(-1)!;
-  assert.match(listing, /^3 transfers, \d+ bytes, 0 secrets removed, \$0\.\d\d\./, "the check of the key, the request and the review returned");
-  assert.match(listing, /sent to api\.openai\.com\/v1\/responses \(.+\)  \d+ bytes  0 removed  sent/);
+  // The three transfers cost less than a cent. Two decimals would print that as $0.00, so it is printed in full.
+  assert.match(listing, /^3 transfers, \d+ bytes, 0 secrets removed, \$0\.00\d*[1-9]\./, "the check of the key, the request and the review returned");
+  assert.match(listing, /sent to api\.openai\.com\/v1\/responses \(.+\)  \d+ bytes  0 removed  sent  \$0\.00\d*[1-9]  /);
+  assert.doesNotMatch(listing, /\$0\.00[ .]/, "nothing that was paid for reads as free");
   assert.match(listing, /returned to harness:antigravity  \d+ bytes  0 removed  sent/);
 
   assert.equal(await s.run("receipt", "--conversation", result.receipt, "--json"), 0);
@@ -497,6 +642,22 @@ test("undo from the terminal reverses the last applied change", async () => {
   assert.equal(code, 0);
   assert.match(out.join("\n"), /Restored 1 file\.\n  src\/app\.ts/);
   assert.equal(repo.read("src/app.ts"), APP);
+});
+
+test("undo from the terminal names each file it left as it is, and why", async () => {
+  const stack = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  stack.replies.push(toolReply("apply_patch", { path: "src/app.ts", action: "edit", edits: [{ old: "a - b", new: "a + b" }] }), textReply("Fixed."));
+  await change(stack.rt, { harness: "antigravity", session: "s1", cwd: repo.root, instruction: "Fix add." });
+  repo.write("src/app.ts", `${repo.read("src/app.ts")}// edited by the person\n`);
+
+  const out: string[] = [];
+  const env = { ...process.env, ALIGN_HOME: path.dirname(stack.home), ALIGN_V3_DOCKER: fakeDocker };
+  assert.equal(await v3Command(["undo", "--cwd", repo.root], env, { helper: stack.helper, transport: stack.transport, out: text => { out.push(text); }, err: () => {} }), 0);
+  const printed = out.join("\n");
+  assert.doesNotMatch(printed, /\[object Object\]/);
+  assert.match(printed, /Restored 0 files\.\nLeft as they are:\n  src\/app\.ts: it was edited after Align wrote it/);
+  assert.match(repo.read("src/app.ts"), /edited by the person/);
 });
 
 test("off ends every rule and the tools, keeps the record, and can forget the keys", async () => {

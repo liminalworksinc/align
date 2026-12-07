@@ -69,6 +69,13 @@ export class FakeRelayServer {
   readonly rules: Rule[] = [];
   readonly handoffs: Handoff[] = [];
   readonly usedDecisions = new Set<string>();
+  /** One-time decisions signed on a device, by request: who signed and with which key. A replaced key ends them. */
+  readonly #onceBy = new Map<string, { user: string; key_id: string }[]>();
+  #noteOnce(handoff: string, user: string, keyId: string): void {
+    const list = this.#onceBy.get(handoff) ?? [];
+    list.push({ user, key_id: keyId });
+    this.#onceBy.set(handoff, list);
+  }
   #seq = 0;
 
   constructor(now: () => number) { this.now = now; }
@@ -122,7 +129,14 @@ export class FakeRelayServer {
         const r = this.keyRequests.get(code);
         if (!r || r.user !== user || r.expires_at <= this.now()) throw notFound();
         const old = this.keys.get(r.device);
-        if (old && old.key_id !== r.key_id) for (const rule of this.rules) if (!rule.revoked && rule.key_id === old.key_id) this.#revokeRule(rule);
+        if (old && old.key_id !== r.key_id) {
+          for (const rule of this.rules) if (!rule.revoked && rule.key_id === old.key_id) this.#revokeRule(rule);
+          // A request that stands on a one-time decision the old key signed ends too, as on the server.
+          for (const h of this.handoffs) {
+            if (!(this.#onceBy.get(h.id) ?? []).some(o => o.user === r.user && o.key_id === old.key_id)) continue;
+            this.#close(h, h.sender === r.user ? "withdrawn" : "denied");
+          }
+        }
         this.keys.set(r.device, { key_id: r.key_id, public_key: r.public_key });
         this.keyRequests.delete(code);
       },
@@ -222,9 +236,10 @@ export class FakeRelayServer {
     h.state = state; h.payload = null; h.seq = this.#next();
     return true;
   }
+  /** Ends one rule and the requests that leaned on it, and only those. The owner's revision stays: moving it would void
+   *  the grants of every other request they have in flight (revokeRuleRow in lib/v2/v3-live-relay.ts). */
   #revokeRule(rule: Rule): void {
     rule.revoked = true;
-    this.#account(rule.ws, rule.owner).revision++;
     for (const h of this.handoffs) {
       if (h.ws === rule.ws && (rule.direction === "send" ? h.sender_rule : h.recipient_rule) === rule.id) this.#close(h, rule.direction === "send" ? "withdrawn" : "denied");
     }
@@ -285,7 +300,7 @@ export class FakeRelayServer {
     const g = sender && state === "accepted" ? h.grant : null;
     return {
       id: h.id, workspace_id: h.ws, role: sender ? "sender" : "recipient", state, held: h.held,
-      held_by_you: sender ? h.held_sender : h.held_recipient,
+      held_by_you: sender ? h.held_sender : h.held_recipient, held_by_other: sender ? h.held_recipient : h.held_sender,
       person: { id: peer.id, label: personLabel(peer) }, action: h.action, summary: h.summary, digest: h.digest, bytes: h.bytes,
       reply_to: h.reply_to, created_at: h.created_at, expires_at: h.expires_at, seq: h.seq,
       ...(sender ? { correlation_id: h.correlation } : { draft_branch: h.draft_branch }),
@@ -369,7 +384,10 @@ export class FakeRelayServer {
       for (const h of this.handoffs) {
         if (h.ws !== ws || h.sender !== sender || h.recipient !== recipient || !OPEN.includes(h.state)) continue;
         if (direction === "send" && h.sender_rule === old.id) { if (actions.includes(h.action)) h.sender_rule = rule.id; else this.#close(h, "withdrawn"); }
-        if (direction === "receive" && h.recipient_rule === old.id) { if (actions.includes(h.action)) h.recipient_rule = rule.id; else this.#close(h, "denied"); }
+        // A kept request keeps a draft branch only if the new rule still allows one.
+        if (direction === "receive" && h.recipient_rule === old.id) {
+          if (actions.includes(h.action)) { h.recipient_rule = rule.id; h.draft_branch = h.draft_branch && draftBranch; } else this.#close(h, "denied");
+        }
       }
     }
     const accepted: string[] = [];
@@ -384,7 +402,9 @@ export class FakeRelayServer {
   #propose(sender: string, deviceId: string, ws: string, b: Record<string, unknown>) {
     const allowed = ["workspace_id", "correlation_id", "recipient_id", "action", "expires_at", "digest", "bytes", "summary", "reply_to", "signed"];
     // Exactly the fields a proposal carries. There is no field for the bytes.
-    if (Object.keys(b).some(k => !allowed.includes(k)) || typeof b.summary !== "string" || b.summary.length > 200 ||
+    // The summary is checked as the route checks it (app/api/v2/v3/relay/requests/route.ts): whole characters only, no controls.
+    if (Object.keys(b).some(k => !allowed.includes(k)) || typeof b.summary !== "string" || b.summary.length > 200 || !b.summary.isWellFormed() ||
+        /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(b.summary) ||
         typeof b.digest !== "string" || !/^[a-f0-9]{64}$/.test(b.digest) || typeof b.bytes !== "number" || b.bytes < 1 || b.bytes > 256 * 1024 ||
         typeof b.expires_at !== "number" || typeof b.correlation_id !== "string" || !["message", "review", "change"].includes(String(b.action))) {
       throw new Refuse(400, "bad_request", "Those relay fields are not valid.");
@@ -409,11 +429,12 @@ export class FakeRelayServer {
     }
     const rule = this.#liveRule(ws, sender, recipient, "send");
     let authority: "rule" | "once";
+    let onceKey: string | null = null;
     if (rule?.actions.includes(action)) authority = "rule";
     else if (b.signed !== undefined) {
       // A one-time approval is for this request: this id, this kind and these bytes.
-      this.#consumeSigned(deviceId, b.signed, this.#onceStatements(ws, recipient, "send", action), personSubject(ws, recipient, "send"),
-        this.#itemOf("send", b.correlation_id, { action, digest: b.digest, bytes: b.bytes }), "once");
+      onceKey = this.#consumeSigned(deviceId, b.signed, this.#onceStatements(ws, recipient, "send", action), personSubject(ws, recipient, "send"),
+        this.#itemOf("send", b.correlation_id, { action, digest: b.digest, bytes: b.bytes }), "once").key_id;
       authority = "once";
     }
     else throw new Refuse(403, "relay_send_not_approved", "Approve sending to this person on your computer or in the browser first.");
@@ -425,6 +446,7 @@ export class FakeRelayServer {
       recipient_rule: null, draft_branch: false, payload: null, seq: this.#next(), created_at: now, expires_at: b.expires_at, grant: null,
     };
     this.handoffs.push(h);
+    if (onceKey !== null) this.#noteOnce(h.id, sender, onceKey);
     if (theirs.held) { h.held = true; h.held_recipient = true; } else this.#acceptUnderRule(h);
     return this.#view(h, sender);
   }
@@ -444,8 +466,9 @@ export class FakeRelayServer {
     const person = (purpose: "accept" | "release"): void => {
       if (by.via === "browser") return;
       if (by.signed === undefined) throw new Refuse(403, "relay_needs_person", "Only the person can do this: in a browser signed in recently, or in the approval window on their computer.");
-      this.#consumeSigned(by.device, by.signed, this.#onceStatements(ws, peer, direction, h.action), personSubject(ws, peer, direction),
+      const { key_id: keyId } = this.#consumeSigned(by.device, by.signed, this.#onceStatements(ws, peer, direction, h.action), personSubject(ws, peer, direction),
         this.#itemOf(purpose, h.id, h), "once");
+      this.#noteOnce(h.id, user, keyId);
     };
     if (decision === "release") {
       // Releasing lifts only this person's hold. The request stays held while the other person's hold stands.

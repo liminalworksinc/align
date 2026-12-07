@@ -8,15 +8,15 @@ import path from "node:path";
 import type { ExclusionReason, Snapshot, SnapshotFile } from "./types.ts";
 import {
   ALL_ZERO_SHA, KEEP_READ_BYTES, MAX_FILE_BYTES, blobSizes, byPath, copyStagedBlobs, disableFilterFlags, eachBlob,
-  git, identify, isBinary, isDenyListed, isInside, keptName, knownContent, line, nulJoin, nulList, objectEnvFor,
-  parseIndex, parseRawDiff, readKept, seedIndex, seedTrees, snapshotAbsent, snapshotChanges, snapshotContent,
-  snapshotCounts, snapshotEnvs, snapshotHeld, writeEnvFor, writeKept,
+  forgetLateArrivals, git, identify, isBinary, isDenyListed, isInside, keptName, knownContent, line, nulJoin, nulList,
+  objectEnvFor, parseIndex, parseRawDiff, readKept, seedIndex, seedTrees, snapshotAbsent, snapshotChanges,
+  snapshotContent, snapshotCounts, snapshotEnvs, snapshotHeld, writeEnvFor, writeKept,
   type ContentReason, type IndexEntry, type RawDiffEntry,
 } from "./snapshot/git.ts";
 
 export {
   MAX_FILE_BYTES, eachSnapshotFile, isBinary, isDenyListed, materializeSnapshot, narrowSnapshot, pruneSnapshotCache,
-  readSnapshotFile, repoIdentity, snapshotCounts,
+  readSnapshotFile, repoIdentity, setGitTimeoutForTests, snapshotCounts,
 } from "./snapshot/git.ts";
 export { snapshotDiff } from "./snapshot/diff.ts";
 export { renderSelection, selectForBudget } from "./snapshot/budget.ts";
@@ -68,9 +68,28 @@ export function buildSnapshot(repoRoot: string, options: SnapshotOptions): Snaps
     const present = (raw: Buffer): boolean => {
       try { fs.lstatSync(Buffer.concat([Buffer.from(`${top}/`), raw])); return true; } catch { return false; }
     };
-    for (const raw of stale) if (guarded(raw) && present(raw)) skip(raw);
-    // Untracked files over the size limit are left out before `git add`, so a stray large file is never copied
-    // into the cache. The outcome is the same as excluding it afterwards.
+    // Files over the size limit are left out before `git add`, so a large file is never copied into the cache: the
+    // cache keeps every version it is given until the repository goes unused. The outcome is the same as excluding
+    // it afterwards.
+    const tooLarge = (raw: Buffer): boolean => {
+      if (!isUtf8(raw)) return false;
+      try {
+        const stat = fs.lstatSync(path.join(top, raw.toString("utf8")));
+        return stat.isFile() && stat.size > MAX_FILE_BYTES;
+      } catch { return false; }
+    };
+    // A tracked one also loses the entry the index has for it, or the older version staged there would be taken.
+    const dropped: Buffer[] = [];
+    for (const raw of stale) {
+      if (guarded(raw)) {
+        if (present(raw)) skip(raw);
+      } else if (tooLarge(raw)) {
+        skip(raw);
+        dropped.push(raw);
+        excluded.set(raw.toString("utf8"), "too_large");
+      }
+    }
+    if (dropped.length > 0) git(top, write, [...filterFlags, "update-index", "--force-remove", "-z", "--stdin"], nulJoin(dropped));
     const untracked = nulList(git(top, env, ["ls-files", "-z", "--others", "--exclude-standard", "--", ...paths]));
     for (const raw of untracked) {
       if (raw[raw.length - 1] === 47) continue;
@@ -78,14 +97,10 @@ export function buildSnapshot(repoRoot: string, options: SnapshotOptions): Snaps
       if (isDenyListed(relative)) {
         skip(raw);
         excluded.set(relative, "deny_list");
-        continue;
+      } else if (tooLarge(raw)) {
+        skip(raw);
+        excluded.set(relative, "too_large");
       }
-      if (!isUtf8(raw)) continue;
-      let stat: fs.Stats;
-      try { stat = fs.lstatSync(path.join(top, relative)); } catch { continue; }
-      if (!stat.isFile() || stat.size <= MAX_FILE_BYTES) continue;
-      skip(raw);
-      excluded.set(relative, "too_large");
     }
     git(top, write, [...filterFlags, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], nulJoin([...pathspecs, ...skipped]));
     // Every path whose content or mode differs from the last commit, before anything is left out.
@@ -127,6 +142,7 @@ export function buildSnapshot(repoRoot: string, options: SnapshotOptions): Snaps
 
     // The same tree as an earlier request: which of its files are sent was worked out then.
     const listing = git(top, env, ["ls-files", "-s", "-z"]);
+    forgetLateArrivals(objectDir, listing, [...differing].filter(isDenyListed));
     const keptFile = path.join(keptDir, keptName(listing, excluded));
     const readEnv = objectEnvFor(layout.objects, objectDir);
     const content = new Map<string, Buffer>();

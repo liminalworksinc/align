@@ -87,6 +87,59 @@ test("a removal the runtime does not confirm blocks new requests", async () => {
   assert.equal(await runner.release({ name: "x", close: async () => { throw new Error("runtime gone"); } } as unknown as RunnerSession), false, "a failure is not a confirmation");
 });
 
+test("clearing an unconfirmed stop removes only the containers it names, never a change running in another", () => {
+  const dir = fs.mkdtempSync(path.join(home, "recheck-"));
+  // A stand-in for the container program. It knows two containers: the one left behind and one running a change.
+  const log = path.join(dir, "calls.log");
+  const state = path.join(dir, "present");
+  fs.writeFileSync(state, "align-v3-aaaaaaaaaaaa\nalign-v3-bbbbbbbbbbbb\n");
+  const fakeDocker = path.join(dir, "docker");
+  fs.writeFileSync(fakeDocker, `#!/bin/sh
+echo "$*" >> "${log}"
+if [ "$1" = "rm" ]; then shift 2; for n in "$@"; do grep -v "^$n$" "${state}" > "${state}.new"; mv "${state}.new" "${state}"; done; exit 0; fi
+if [ "$1" = "container" ] && [ "$2" = "inspect" ]; then n="$5"; if grep -q "^$n$" "${state}"; then echo id; exit 0; fi; echo "Error: No such container: $n" >&2; exit 1; fi
+if [ "$1" = "ps" ]; then cat "${state}"; exit 0; fi
+exit 1
+`, { mode: 0o755 });
+  const own = fs.mkdtempSync(path.join(dir, "home-"));
+  const runner = new Runner({ docker: fakeDocker, host: null, image: DEFAULT_RUNNER_IMAGE, memoryMb: 1024, cpus: 2, pids: 256, workMb: 512, home: own });
+  fs.mkdirSync(path.join(own, "runner"), { recursive: true });
+  fs.writeFileSync(path.join(own, "runner", "stop-unconfirmed"), "still present: align-v3-aaaaaaaaaaaa");
+  assert.equal(runner.recheckUnconfirmed(), true);
+  assert.equal(runner.blocked(), null);
+  assert.equal(fs.readFileSync(state, "utf8"), "align-v3-bbbbbbbbbbbb\n", "the container running a change is still there");
+  assert.doesNotMatch(fs.readFileSync(log, "utf8"), /^ps /m, "nothing listed every container of the home");
+  // A runtime that does not answer confirms nothing.
+  fs.writeFileSync(fakeDocker, "#!/bin/sh\necho 'Cannot connect to the Docker daemon' >&2\nexit 1\n", { mode: 0o755 });
+  fs.writeFileSync(path.join(own, "runner", "stop-unconfirmed"), "still present: align-v3-bbbbbbbbbbbb");
+  assert.equal(runner.recheckUnconfirmed(), false);
+  assert.equal(runner.blocked(), "still present: align-v3-bbbbbbbbbbbb");
+});
+
+test("the sealed container runs only on a runtime reached through a local socket", async () => {
+  const dir = fs.mkdtempSync(path.join(home, "remote-"));
+  // A stand-in for the container program that records each time it is started and then fails.
+  const log = path.join(dir, "started.log");
+  const fakeDocker = path.join(dir, "docker");
+  fs.writeFileSync(fakeDocker, `#!/bin/sh
+echo "$DOCKER_HOST $1" >> "${log}"
+exit 1
+`, { mode: 0o755 });
+  const runnerFor = (host: string | null) =>
+    new Runner({ docker: fakeDocker, host, image: DEFAULT_RUNNER_IMAGE, memoryMb: 1024, cpus: 2, pids: 256, workMb: 512, home: fs.mkdtempSync(path.join(dir, "home-")) });
+  for (const host of ["tcp://10.0.0.5:2375", "ssh://me@buildbox", "unix://relative/docker.sock", "fd://"]) {
+    const runner = runnerFor(host);
+    await assert.rejects(runner.take(), (err: unknown) => err instanceof V3Refusal && err.code === "runner_unavailable" && /not reached through a socket on this Mac/.test(err.message), host);
+    runner.warm();
+  }
+  assert.equal(fs.existsSync(log), false, "nothing was started on another machine");
+  // A local socket, or none (the program's own default, /var/run/docker.sock), is used. The stand-in fails to start.
+  for (const host of [`unix://${path.join(dir, "docker.sock")}`, null]) {
+    await assert.rejects(runnerFor(host).take(), (err: unknown) => err instanceof V3Refusal && /could not start/.test(err.message), String(host));
+  }
+  assert.match(fs.readFileSync(log, "utf8"), /^unix:\/\/.*docker\.sock run\n/);
+});
+
 test("the container runtime is present when required", () => {
   if (required) assert.ok(available, "ALIGN_V3_RUNNER_REQUIRED=1 but no container runtime with the pinned image was found");
 });

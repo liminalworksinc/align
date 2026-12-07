@@ -7,10 +7,10 @@ import type { Tool, ToolCtx } from "../mcp/tools.ts";
 import { headerHarnessFor } from "../mcp/server.ts";
 import type { Schema } from "../mcp/validate.ts";
 import { untrusted } from "../untrusted.ts";
-import { refusalFor, review } from "./ask.ts";
+import { refusalFor, review, usd } from "./ask.ts";
 import { change, undo } from "./change.ts";
 import { listTransfers, summarizeTransfers } from "./receipts.ts";
-import { enabledMarker, v3Home } from "./config.ts";
+import { enabledMarker, loadV3Config, v3Home } from "./config.ts";
 import { hostRelay, readRelayLink } from "./relay-host.ts";
 import type { HostedRelay } from "./relay-host.ts";
 import { inbox, outbox, pendingForSession, readRequest, relayStatus, send, waitingNotices } from "./relay.ts";
@@ -18,9 +18,10 @@ import type { Relay, RequestBody, WaitingNotice } from "./relay.ts";
 import { currentEnrollment, listRules } from "./rules.ts";
 import { createRuntime, sweepRetention } from "./runtime.ts";
 import type { V3Runtime } from "./runtime.ts";
+import type { Runner } from "./runner.ts";
 import { repoIdentity } from "./snapshot.ts";
 import { V3Refusal } from "./types.ts";
-import type { RepoRuleBinding } from "./types.ts";
+import type { RepoRuleBinding, V3Config } from "./types.ts";
 import { sinceRequest } from "./window-time.ts";
 
 const S: Schema = { type: "string" };
@@ -37,20 +38,43 @@ const MAX_JOBS_PER_SESSION = 8;
 
 const runtimes = new Map<string, V3Runtime>();
 let replaced: V3Runtime | null = null;
+/** The saved settings a runtime holds for its whole life: where requests go, what they cost and the limits. */
+const settingsOf = (cfg: V3Config): string => JSON.stringify([cfg.destination, cfg.prices, cfg.limits]);
 /**
  * One runtime per Align home, which in a daemon means one. The daemon passes its own home, so the runtime never
  * touches another one. Tests replace it.
+ *
+ * `align on --model` and `align limit` write config.json while the daemon runs. A runtime keeps the settings it
+ * was made with, so when they changed it is replaced: the next request uses the new ones, and work already running
+ * finishes with the runtime it started with. The two share the store and, when one was started, the container runner.
  */
 export function v3Runtime(alignHomeDir: string | null = null): V3Runtime {
   if (replaced) return replaced;
   const env = alignHomeDir ? { ...process.env, ALIGN_HOME: alignHomeDir } : process.env;
   const key = v3Home(env);
   let runtime = runtimes.get(key);
+  const first = runtime === undefined;
+  let runner: Runner | undefined;
+  let db: V3Runtime["db"] | undefined;
+  let recover = true;
+  if (runtime && settingsOf(runtime.cfg) !== settingsOf(loadV3Config(env, runtime.cfg.now))) {
+    const old = runtime;
+    runtime = undefined;
+    // Recovery is for a daemon's start only: here it would end the work the old runtime still has open.
+    recover = false;
+    db = old.db;
+    try { runner = old.runner(); } catch { runner = undefined; /* no container runtime: the new one looks again */ }
+    // Requests between people are bound to the destination too, so their poll is started again with the new runtime.
+    const hosted = relays.get(old);
+    if (hosted) { relays.delete(old); void hosted.stop().catch(() => undefined); }
+  }
   if (!runtime) {
-    const created = createRuntime({ env, recover: true });
-    runtimes.set(key, runtime = created);
-    // A process that ends without closing its daemon still removes its containers.
-    process.once("exit", () => { try { created.stopRunner(); } catch { /* reported on the next start through the stop marker */ } });
+    runtimes.set(key, runtime = createRuntime({ env, recover, runner, db }));
+    // A process that ends without closing its daemon still removes its containers. One hook per home, for whichever
+    // runtime is current then: a replaced runtime shares its runner with the one that took its place.
+    if (first) {
+      process.once("exit", () => { try { runtimes.get(key)?.stopRunner(); } catch { /* reported on the next start through the stop marker */ } });
+    }
   }
   return runtime;
 }
@@ -95,8 +119,9 @@ export function relayLinked(alignHomeDir: string | null): boolean {
   try { return readRelayLink(v3Home({ ...process.env, ALIGN_HOME: alignHomeDir })) !== null; } catch { return false; }
 }
 /**
- * Called as the daemon starts with v3 turned on by `align v3 on`: recovers interrupted work and keeps one sealed
- * container ready, so the first change does not wait for one to start. Never throws.
+ * Called as the daemon starts with Align turned on by `align on`, or set up here and turned off since: recovers
+ * interrupted work and keeps one sealed container ready while Align is on, so the first change does not wait for one
+ * to start, and sweeps what is past its time either way. Never throws.
  */
 export function startV3Runtime(alignHomeDir: string): void {
   // One tick, now and every 30 seconds, follows `align v3 on` and `off` run while the daemon is up. While v3 is off
@@ -163,6 +188,8 @@ interface Job {
   readonly promise: Promise<Record<string, unknown>>;
   settled: Record<string, unknown> | null;
   readonly startedAt: number;
+  /** When the result was ready. A result is kept for its caller from then, however long the work took. */
+  settledAt: number | null;
   readonly session: string;
   readonly home: string | null;
 }
@@ -183,8 +210,9 @@ function evictOldestSettled(filter?: (job: Job) => boolean): boolean {
   for (const [id, job] of jobs) {
     if (!job.settled) continue;
     if (filter && !filter(job)) continue;
-    if (job.startedAt < oldestAt) {
-      oldestAt = job.startedAt;
+    const when = job.settledAt ?? job.startedAt;
+    if (when < oldestAt) {
+      oldestAt = when;
       oldestId = id;
     }
   }
@@ -195,7 +223,7 @@ function evictOldestSettled(filter?: (job: Job) => boolean): boolean {
 
 function startJob(owner: JobOwner, work: () => Promise<Record<string, unknown>>): string {
   const now = Date.now();
-  for (const [id, job] of jobs) if (job.settled && now - job.startedAt > JOB_TTL_MS) jobs.delete(id);
+  for (const [id, job] of jobs) if (job.settledAt !== null && now - job.settledAt > JOB_TTL_MS) jobs.delete(id);
   const countForOwner = (): number => {
     let n = 0;
     for (const job of jobs.values()) if (sameOwner(job, owner)) n++;
@@ -212,8 +240,8 @@ function startJob(owner: JobOwner, work: () => Promise<Record<string, unknown>>)
     }
   }
   const handle = `a_${randomBytes(12).toString("hex")}`;
-  const job: Job = { promise: work().catch(refusal), settled: null, startedAt: now, session: owner.session, home: owner.home };
-  void job.promise.then(value => { job.settled = value; });
+  const job: Job = { promise: work().catch(refusal), settled: null, startedAt: now, settledAt: null, session: owner.session, home: owner.home };
+  void job.promise.then(value => { job.settled = value; job.settledAt = Date.now(); });
   jobs.set(handle, job);
   return handle;
 }
@@ -221,7 +249,11 @@ function startJob(owner: JobOwner, work: () => Promise<Record<string, unknown>>)
 async function awaitJob(owner: JobOwner, handle: string, waitMs: number): Promise<Record<string, unknown>> {
   const job = jobs.get(handle);
   if (!job || !sameOwner(job, owner)) {
-    return { status: "refused", code: "tool_error", message: "No such request, or its result was already collected.", next: "Ask again." };
+    // The work may have finished and a change may already be in the working tree, so asking again could make it twice.
+    return {
+      status: "refused", code: "tool_error", message: "No such request, or its result was already collected.",
+      next: "Before asking again, check `git status` for a change Align already applied, and call align_receipt to see what was sent.",
+    };
   }
   if (!job.settled) {
     let value: Record<string, unknown> | null = null;
@@ -290,7 +322,13 @@ export function folderFor(ctx: ToolCtx, given: string | undefined): string {
   const folder = path.resolve(session, given);
   if (isInside(realFolder(session), realFolder(folder))) return folder;
   const here = repositoryOf(session);
-  if (typeof here === "string") return folder;
+  if (here === "none") return folder;
+  // A session in a repository Align cannot read (no commit yet, a branch with none) is still in that repository. Its
+  // folder is the only one it may name: leaving cwd out gives the reason Align cannot read it.
+  if (here === "unreadable") {
+    throw new V3Refusal("outside_session", `This session works in ${session}, and ${folder} is outside it.`,
+      "Leave cwd out to use the folder this session is in. For another repository, ask from a session started there.");
+  }
   const there = repositoryOf(folder);
   // Another folder or worktree of the repository the session is in.
   if (typeof there !== "string" && there.repoId === here.repoId) return folder;
@@ -433,11 +471,11 @@ const alignReceipt: Tool = {
     const rows = listTransfers(rt.db, { ...filter, limit: args.limit ?? 50 });
     return {
       transfers: summary.transfers, bytes: summary.bytes, secrets_removed: summary.redactions,
-      cost_usd: Math.round(summary.costMicros / 100) / 10_000, by_outcome: summary.byOutcome,
+      cost_usd: usd(summary.costMicros), by_outcome: summary.byOutcome,
       items: rows.map(r => ({
         at: new Date(r.ts).toISOString(), direction: r.direction, destination: r.destination, model: r.model ?? undefined,
         bytes: r.bytes, sha256: r.sha256, secrets_removed: r.redactions, outcome: r.outcome,
-        cost_usd: r.costMicros == null ? undefined : Math.round(r.costMicros / 100) / 10_000,
+        cost_usd: r.costMicros == null ? undefined : usd(r.costMicros),
       })),
       next: "Run `align sent --show <sha256>` in a terminal to read the exact bytes of one transfer.",
     };

@@ -288,6 +288,29 @@ test("a one-day raise counts only with the decision the person signed for that d
   assert.equal(dailyLimitMicros(db, cfg, today), 1_000);
 });
 
+test("a raise replaces a stored one-day raise that no longer verifies, even a larger one", async t => {
+  const { db, cfg } = setup(t);
+  const approve = await approver(db, cfg);
+  assert.equal(raiseDailyLimit(db, today, 20_000, "r_raise-1", await approve(today, 20_000)), true);
+  assert.equal(dailyLimitMicros(db, cfg, today), 20_000);
+
+  // A new approval key ends the old raise. The next raise, signed with the new key, is for less than the old number.
+  const again = await approver(db, cfg);
+  assert.equal(dailyLimitMicros(db, cfg, today), 1_000);
+  assert.equal(raiseDailyLimit(db, today, 10_000, "r_raise-2", await again(today, 10_000)), true);
+  assert.equal(dailyLimitMicros(db, cfg, today), 10_000);
+  assert.deepEqual(dayRow(db, today), { day: today, daily_micros: 10_000, rule_id: "r_raise-2" });
+  assert.equal(typeof reserveSpend(db, cfg, conversation, 6_000, noon), "string");
+
+  // A row from before decisions were stored, with no decision, is replaced the same way.
+  db.prepare("INSERT INTO v3_day_limits(day, daily_micros, rule_id) VALUES (?, 900000000, 'r_none')").run(tomorrow);
+  assert.equal(raiseDailyLimit(db, tomorrow, 5_000, "r_raise-3", await again(tomorrow, 5_000)), true);
+  assert.equal(dailyLimitMicros(db, cfg, tomorrow), 5_000);
+  // A raise that still verifies is never lowered.
+  assert.equal(raiseDailyLimit(db, tomorrow, 4_000, "r_raise-4", await again(tomorrow, 4_000)), false);
+  assert.equal(dailyLimitMicros(db, cfg, tomorrow), 5_000);
+});
+
 test("the standing limit goes down without a signature and up only with one", async t => {
   const { db, cfg, reserve } = setup(t);
   const approve = await approver(db, cfg);

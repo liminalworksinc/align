@@ -40,13 +40,19 @@ const blobPath = (home: string, sha256: string) => path.join(home, "blobs", sha2
 
 // ---- Exact blobs -----------------------------------------------------------------------------------------------
 
-/** putBlob, then proof that the stored file holds exactly these bytes. A partial file left by a crash is replaced. */
+/**
+ * putBlob, then proof that the stored file holds exactly these bytes. A partial file left by a crash is replaced. The
+ * file's time is set to now even when it already existed, because pruning removes bytes no record names by that time.
+ */
 export function storeExactBlob(home: string, sha256: string, bytes: Buffer): boolean {
   if (!isSha256(sha256)) return false;
   for (let attempt = 0; attempt < 2; attempt++) {
     try { putBlob(home, sha256, bytes); } catch { /* Another writer may have created it first. The read below decides. */ }
     try {
-      if (getBlob(home, sha256)?.equals(bytes)) return true;
+      if (getBlob(home, sha256)?.equals(bytes)) {
+        try { const at = new Date(); fs.utimesSync(blobPath(home, sha256), at, at); } catch { /* It is stored all the same. */ }
+        return true;
+      }
       fs.rmSync(blobPath(home, sha256), { force: true });
     } catch { return false; }
   }
@@ -190,8 +196,10 @@ export function summarizeTransfers(db: V3Db, filter?: { conversationId?: string;
 export const TRANSFER_KEEP_MS = 30 * 24 * 60 * 60_000;
 
 /**
- * Delete stored bytes last used more than `olderThanMs` ago: by a transfer, or by a request between people, sent or
- * not. Rows are kept, so the record still says what moved and when. Returns blobs removed.
+ * Delete stored bytes last used more than `olderThanMs` ago: by a transfer, by a request between people, sent or not,
+ * or by the history of a conversation that has closed. Bytes no record names, left by a write that failed or a crash
+ * between storing them and writing their row, go once the file itself is that old. Rows are kept, so the record still
+ * says what moved and when. Returns blobs removed.
  */
 export function pruneTransferBlobs(db: V3Db, home: string, olderThanMs: number, now: number): number {
   try {
@@ -218,25 +226,44 @@ export function pruneTransferBlobs(db: V3Db, home: string, olderThanMs: number, 
         UNION ALL SELECT sha256, received_at AS at FROM v3_inbox`;
       const recent = db.prepare(`SELECT DISTINCT sha256 FROM (${uses}) WHERE at >= ?`).all(cutoff) as { sha256: string }[];
       for (const { sha256 } of recent) keep.add(sha256);
-      const old = db.prepare(`SELECT DISTINCT sha256 FROM (${uses}) WHERE at < ?`).all(cutoff) as { sha256: string }[];
-      for (const { sha256 } of old) {
+      const old = new Set((db.prepare(`SELECT DISTINCT sha256 FROM (${uses}) WHERE at < ?`).all(cutoff) as { sha256: string }[])
+        .map(row => row.sha256));
+      // What a closed conversation remembered was last used at its last turn. Its question is in no transfer.
+      const closed = db.prepare("SELECT history, last_at FROM v3_conversations WHERE state = 'closed'").all() as
+        { history: string; last_at: number }[];
+      for (const { history, last_at } of closed) {
+        let refs: unknown;
+        try { refs = JSON.parse(history); } catch { continue; }
+        if (!Array.isArray(refs)) continue;
+        for (const ref of refs as { sha256?: unknown }[]) {
+          if (typeof ref?.sha256 !== "string") continue;
+          if (safeInt(last_at) && last_at < cutoff) old.add(ref.sha256);
+          else keep.add(ref.sha256);
+        }
+      }
+      // Bytes stored again since the cutoff may be about to get a new row, written outside this lock, so they stay
+      // until a later sweep. Non-regular files (such as symlinks) are left untouched.
+      const keepOnDisk = (sha256: string): boolean => {
+        const stat = fs.lstatSync(blobPath(home, sha256));
+        return !stat.isFile() || stat.mtimeMs >= cutoff;
+      };
+      for (const sha256 of old) {
         if (!isSha256(sha256) || keep.has(sha256)) continue;
         try {
+          if (keepOnDisk(sha256)) continue;
           fs.unlinkSync(blobPath(home, sha256));
           removed++;
         } catch { /* Already removed. */ }
       }
-      // Also sweep closed-conversation history blobs and crash-orphaned blobs on disk older than the cutoff.
+      // Also sweep crash-orphaned blobs on disk older than the cutoff.
       const blobsDir = path.join(home, "blobs");
       let entries: string[] = [];
       try { entries = fs.readdirSync(blobsDir); } catch { /* No blobs directory yet. */ }
       for (const name of entries) {
-        if (!isSha256(name) || keep.has(name)) continue;
-        const file = path.join(blobsDir, name);
+        if (!isSha256(name) || keep.has(name) || old.has(name)) continue;
         try {
-          const stat = fs.lstatSync(file);
-          if (!stat.isFile() || stat.mtimeMs >= cutoff) continue;
-          fs.unlinkSync(file);
+          if (keepOnDisk(name)) continue;
+          fs.unlinkSync(blobPath(home, name));
           removed++;
         } catch { /* Already removed. */ }
       }
