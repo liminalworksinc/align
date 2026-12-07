@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Lightweight documentation hygiene check:
-// 1. Verifies zero broken relative markdown links in README.md, AGENTS.md, CLAUDE.md, SECURITY.md, and active docs/.
-// 2. Verifies zero leaked local user paths or file-scheme URLs in README.md, AGENTS.md, CLAUDE.md, SECURITY.md, and all docs/.
+// 1. Verifies zero broken relative markdown links in README.md, AGENTS.md, CLAUDE.md, SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, and active docs/.
+// 2. Verifies zero leaked local user paths or file-scheme URLs in README.md, AGENTS.md, CLAUDE.md, SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, and all docs/.
 // 3. Verifies removed scaffolding directories (components/, .literate/, flavors/, skills/) are absent.
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
@@ -49,7 +49,15 @@ for (const dir of FORBIDDEN_DIRS) {
   }
 }
 
-const rootDocs = ["README.md", "AGENTS.md", "CLAUDE.md", "SECURITY.md", "packages/align-agent/README.md"]
+const rootDocs = [
+  "README.md",
+  "AGENTS.md",
+  "CLAUDE.md",
+  "SECURITY.md",
+  "CONTRIBUTING.md",
+  "CODE_OF_CONDUCT.md",
+  "packages/align-agent/README.md",
+]
   .map((f) => path.join(ROOT, f))
   .filter((f) => existsSync(f));
 

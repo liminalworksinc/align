@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Email **[SECURITY CONTACT EMAIL]**. Please don't open a public issue or pull request for a security problem.
+Email **ops@theliminalspace.io** or report privately via [GitHub Private Vulnerability Reporting](https://github.com/liminalworksinc/align/security/advisories/new). Please don't open a public issue or pull request for a security problem.
 
 Include what you can:
 

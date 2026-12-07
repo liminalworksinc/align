@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/liminalworksinc/align/security/advisories/new
+    about: Privately report a security vulnerability to the Align maintainers.
+  - name: Documentation & Getting Started
+    url: https://github.com/liminalworksinc/align/blob/main/docs/user/getting-started.md
+    about: Read the Align setup guide, CLI workflow, and usage documentation.
+  - name: Contributing Guide
+    url: https://github.com/liminalworksinc/align/blob/main/CONTRIBUTING.md
+    about: Learn how to set up a local worktree, run tests, and contribute code or translations.
