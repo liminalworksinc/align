@@ -650,3 +650,44 @@ test("gate hardens macOS case-insensitivity, bare symlinks, word/link limit over
   const paddingPaths = Array.from({ length: 40 }, (_, i) => `/tmp/nonexistent-pad-${i}/a`).join(" ");
   assert.match(gateReason(shell(`ls ${paddingPaths} && cat v3/openai.key`), home, { cwd: home }) ?? "", CLOSED, "past MAX_LINK_CHECKS targeting v3");
 });
+
+test("gate and hook unwrap Antigravity nested toolCall PreToolUse payloads", async () => {
+  const home = prepare(path.join(scratch, "agy-toolcall-home", ".align-local"), "on");
+  const key = path.join(home, "v3", "openai.key");
+  fs.writeFileSync(key, "synthetic", { mode: 0o600 });
+  const env = { ALIGN_HOME: home };
+
+  const codex = await run("src/supervision/hook.ts", ["antigravity", "PreToolUse"], {
+    hookEventName: "PreToolUse",
+    cwd: scratch,
+    toolCall: { id: "t1", name: "run_command", args: { CommandLine: "codex review src/app.ts" } },
+  }, env);
+  assert.equal(codex.code, 0);
+  const codexOut = JSON.parse(codex.stdout);
+  assert.equal(codexOut.decision, "deny");
+  assert.match(codexOut.reason, /do not start codex in a shell/);
+
+  const alignOn = await run("src/supervision/hook.ts", ["antigravity", "PreToolUse"], {
+    hookEventName: "PreToolUse",
+    workspacePaths: [scratch],
+    toolCall: { id: "t2", name: "run_command", args: { CommandLine: "align on" } },
+  }, env);
+  assert.equal(alignOn.code, 0);
+  assert.equal(JSON.parse(alignOn.stdout).decision, "deny");
+
+  const readKey = await run("src/supervision/hook.ts", ["antigravity", "PreToolUse"], {
+    hookEventName: "PreToolUse",
+    cwd: scratch,
+    toolCall: { id: "t3", name: "read_file", args: { Path: key } },
+  }, env);
+  assert.equal(readKey.code, 0);
+  assert.equal(JSON.parse(readKey.stdout).decision, "deny");
+
+  const safe = await run("src/supervision/hook.ts", ["antigravity", "PreToolUse"], {
+    hookEventName: "PreToolUse",
+    cwd: scratch,
+    toolCall: { id: "t4", name: "run_command", args: { CommandLine: "ls -la" } },
+  }, env);
+  assert.equal(safe.code, 0);
+  assert.equal(safe.stdout.trim(), "{}");
+});
