@@ -37,6 +37,10 @@ function field(body: Record<string, unknown>, ...names: string[]): unknown {
   return undefined;
 }
 const text = (value: unknown): string | null => typeof value === "string" && value ? value : null;
+const obj = (value: unknown): Record<string, unknown> | null =>
+  typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+const firstString = (value: unknown): string | null =>
+  Array.isArray(value) ? text(value.find((item) => typeof item === "string" && item.length > 0)) : null;
 
 /**
  * The same for a hook payload as the coding app wrote it, read with the field names the daemon's hook handler reads
@@ -45,12 +49,21 @@ const text = (value: unknown): string | null => typeof value === "string" && val
 export function localGate(alignHomeDir: string, payload: string | Record<string, unknown>, cwd: string | null = null): string | null {
   try {
     const body: unknown = typeof payload === "string" ? JSON.parse(payload) : payload;
-    if (typeof body !== "object" || body === null || Array.isArray(body)) return null;
-    const fields = body as Record<string, unknown>;
+    const fields = obj(body);
+    if (!fields) return null;
+    // Antigravity PreToolUse wraps tool fields inside `toolCall: { id, name, args }`.
+    const nested = obj(field(fields, "tool_call"));
+    const toolName = text(field(fields, "tool_name", "tool")) ?? (nested ? text(field(nested, "name", "tool_name", "tool")) : null);
+    const toolInput = field(fields, "tool_input", "args", "input", "tool_args", "arguments")
+      ?? (nested ? field(nested, "args", "tool_input", "input", "tool_args", "arguments") : undefined)
+      ?? null;
+    const resolvedCwd = text(field(fields, "cwd", "workspace_root", "directory", "workspace"))
+      ?? firstString(field(fields, "workspace_paths"))
+      ?? cwd;
     return gateCall(alignHomeDir, {
-      tool_name: text(field(fields, "tool_name", "tool")),
-      tool_input: field(fields, "tool_input", "args", "input", "tool_args", "arguments") ?? null,
-      cwd: text(field(fields, "cwd", "workspace_root", "directory", "workspace")) ?? cwd,
+      tool_name: toolName,
+      tool_input: toolInput,
+      cwd: resolvedCwd,
     });
   } catch {
     return null;

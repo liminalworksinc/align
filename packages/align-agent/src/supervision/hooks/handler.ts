@@ -121,18 +121,29 @@ export function parseHookInput(harnessParam: string, eventParam: string, body: R
   };
   const notifType = str(get("notification_type", "type"));
   const notifMsg = str(get("message"));
+  const rawToolCall = field(body, "tool_call");
+  const nestedCall = typeof rawToolCall === "object" && rawToolCall !== null && !Array.isArray(rawToolCall)
+    ? (rawToolCall as Record<string, unknown>)
+    : null;
+  const rawWorkspacePaths = field(body, "workspace_paths");
+  const firstWorkspacePath = Array.isArray(rawWorkspacePaths)
+    ? str(rawWorkspacePaths.find((item) => typeof item === "string" && item.length > 0))
+    : null;
   return {
     harness: known?.harness ?? manifest!.id,
     flavor: known?.flavor ?? "manifest",
     event,
     native_event: eventParam,
     session_id: str(get("session_id", "conversation_id", "sessionID", "thread_id")) ?? "",
-    cwd: str(get("cwd", "workspace_root", "directory", "workspace")),
+    cwd: str(get("cwd", "workspace_root", "directory", "workspace")) ?? firstWorkspacePath,
     transcript_path: str(get("transcript_path")),
-    tool_name: str(get("tool_name", "tool")),
-    tool_input: get("tool_input", "args", "input", "tool_args", "arguments") ?? null,
+    tool_name: str(get("tool_name", "tool")) ?? (nestedCall ? str(field(nestedCall, "name", "tool_name", "tool")) : null),
+    tool_input: get("tool_input", "args", "input", "tool_args", "arguments")
+      ?? (nestedCall ? field(nestedCall, "args", "tool_input", "input", "tool_args", "arguments") : undefined)
+      ?? null,
     tool_response: get("tool_response", "tool_output", "output", "result") ?? null,
-    call_id: str(get("tool_use_id", "call_id", "callID", "tool_call_id", "toolCallId", "id")),
+    call_id: str(get("tool_use_id", "call_id", "callID", "tool_call_id", "toolCallId", "id"))
+      ?? (nestedCall ? str(field(nestedCall, "id", "tool_call_id", "call_id")) : null),
     model: str(get("model", "model_id", "modelID")),
     agent_id: str(get("agent_id")),
     continuation_active: !!get("continuation_active", "stop_hook_active"),
