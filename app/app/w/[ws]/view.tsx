@@ -19,6 +19,9 @@ import FirstRun from "./first-run";
 import type { HomeBudgets } from "./spend/budgets";
 import { ReviewDrawer, useReview } from "./review-drawer";
 import type { EvidenceClass, HomePerson } from "@/lib/v2/home-core.mts";
+import { mergeSessionLists, unmeteredSessionsNote, type SessionCapabilityInput } from "@/lib/paste-lines";
+
+type HomeSession = SessionCapabilityInput & { session_key: string };
 
 // Home (LIM-2472 direction, 2026-11-05), in this order: Needs you (NeedsList: the one ranked list, with its filters and
 // search), Since you last looked (_ui/home/since.tsx), Goals, one line per goal (_ui/home/goal-lines.tsx). Sessions live on
@@ -83,6 +86,8 @@ export default function Home({ me, ws, creation }: { me: Me; ws: string; creatio
   // Read only for the empty state, the one place Home needs the role.
   const list = useRead<{ workspaces: { id: string; role: "owner" | "member" | "viewer" }[] }>(h?.goals?.length === 0 ? "/api/v2/workspaces" : null);
   const role = list.data?.workspaces.find((w) => w.id === ws)?.role ?? null;
+  const sessions = useRead<{ mine: HomeSession[]; all: HomeSession[] | null }>(h && h.goals !== null ? `/api/v2/workspaces/${ws}/sessions` : null);
+  const unmeteredNote = sessions.data ? unmeteredSessionsNote(mergeSessionLists(sessions.data.mine, sessions.data.all)) : null;
   // Stable (the reloads are): FirstRun's polling restarts whenever onSeen changes.
   const { reload: reloadHome } = d;
   const { reload: reloadChanges } = c;
@@ -100,6 +105,7 @@ export default function Home({ me, ws, creation }: { me: Me; ws: string; creatio
     reloadFeed();
   }, [reloadAll, reloadFeed]);
   useLiveReload(ws, ["home", "changes", "goals", "alignments"], reloadLive);
+  useLiveReload(ws, ["sessions"], sessions.reload);
   // "Since you last looked" reads again once a minute while Home stays open (specs/align/interface.md, Workspace Home),
   // and the Needs-you list with it, so its count never trails what Since shows (PR 68 audit Low 2).
   const refreshSince = reloadAll;
@@ -184,6 +190,11 @@ export default function Home({ me, ws, creation }: { me: Me; ws: string; creatio
             <Since budgetCrossings={h.budget_crossings} ws={ws} me={me.id} changes={c.data ? allCrs : null} goals={h.goals} apps={h.apps?.items ?? null} onReview={(goal, id) => setReview({ goal, id })} onRefresh={refreshSince} />
             <GoalLines ws={ws} goals={h.goals} changes={c.data ? allCrs : null} feed={feed.data?.goals ?? null} presence={live.presence} canCreate={role === "owner" || role === "member"} onReview={(goal, id) => setReview({ goal, id })} />
           </>
+        )}
+        {h && h.goals !== null && unmeteredNote && (
+          <p className="text-[13px] text-(--text-3)" data-home-unmetered-note>
+            {unmeteredNote}
+          </p>
         )}
 
         {/* The drawers break words only where needed, so a short label ("Close", "Esc") never splits at 320. */}

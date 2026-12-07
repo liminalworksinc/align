@@ -31,6 +31,205 @@ export function codexLine(url: string): string | null {
   return u ? `codex mcp add align --url ${shq(u)}` : null;
 }
 
+/** Antigravity: install local hooks + MCP via align CLI and pair with this server. */
+export function antigravityLine(url: string): string | null {
+  const u = safeMcpUrl(url);
+  if (!u) return null;
+  const origin = u.slice(0, -"/api/mcp".length);
+  return `align install --antigravity && align login --server ${shq(origin)}`;
+}
+
+/** Cursor: install local hooks + MCP via align CLI and pair with this server. */
+export function cursorLine(url: string): string | null {
+  const u = safeMcpUrl(url);
+  if (!u) return null;
+  const origin = u.slice(0, -"/api/mcp".length);
+  return `align install --cursor && align login --server ${shq(origin)}`;
+}
+
+/** Cursor MCP-only JSON snippet (~/.cursor/mcp.json), or null for an unsafe URL. */
+export function cursorMcpJson(url: string): string | null {
+  const u = safeMcpUrl(url);
+  return u ? JSON.stringify({ mcpServers: { align: { url: u } } }, null, 2) : null;
+}
+
+/** Gemini CLI: add Align's OAuth HTTP MCP server; the user then runs /mcp auth align inside Gemini CLI. */
+export function geminiCliLine(url: string): string | null {
+  const u = safeMcpUrl(url);
+  return u ? `gemini mcp add --transport http align ${shq(u)}` : null;
+}
+
+export type HarnessSnippetId = "claude-code" | "codex" | "antigravity" | "cursor" | "gemini-cli";
+
+export interface HarnessSetupSnippet {
+  id: HarnessSnippetId;
+  label: string;
+  line: string | null;
+}
+
+/** All 5 first-class coding harnesses in Apps-tab display order (Claude Code and Codex stay first). */
+export function harnessSetupSnippets(url: string): HarnessSetupSnippet[] {
+  return [
+    { id: "claude-code", label: "Claude Code", line: claudeCodeLine(url) },
+    { id: "codex", label: "Codex", line: codexLine(url) },
+    { id: "antigravity", label: "Antigravity", line: antigravityLine(url) },
+    { id: "cursor", label: "Cursor", line: cursorLine(url) },
+    { id: "gemini-cli", label: "Gemini CLI", line: geminiCliLine(url) },
+  ];
+}
+
+export type EnforcementTier = "hard_fail_closed" | "advisory_hooks" | "mcp_read_only";
+export type MeteringFidelity = "exact_tokens" | "plugin_reported" | "partial_unmetered" | "none";
+
+export interface SessionCapabilityInput {
+  harness: string;
+  enforcement_tier?: EnforcementTier | string | null;
+  metering_fidelity?: MeteringFidelity | string | null;
+  bypasses_pre_tool?: readonly string[] | null;
+  bypasses_pre_tool_json?: string | null;
+}
+
+export interface SessionHonesty {
+  harness: string;
+  enforcementTier: EnforcementTier | null;
+  enforcementLabel: string | null;
+  enforcementTone: "green" | "amber" | "neutral";
+  meteringFidelity: MeteringFidelity | null;
+  spendUnmeteredLocally: boolean;
+  meteringLabel: string | null;
+  bypassesPreTool: string[];
+  hostedToolCaveat: string | null;
+  canHardStop: boolean;
+}
+
+const HARNESS_ALIASES: Record<string, string> = {
+  claude: "claude-code",
+  "claude-code": "claude-code",
+  codex: "codex",
+  agy: "antigravity",
+  antigravity: "antigravity",
+  "antigravity-client": "antigravity",
+  cursor: "cursor",
+  gemini: "gemini-cli",
+  "gemini-cli": "gemini-cli",
+  opencode: "opencode",
+};
+
+const HARNESS_LABELS: Record<string, string> = {
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  cursor: "Cursor",
+  "gemini-cli": "Gemini CLI",
+  opencode: "OpenCode",
+};
+
+const DEFAULT_ENFORCEMENT: Record<string, EnforcementTier> = {
+  "claude-code": "hard_fail_closed",
+  codex: "hard_fail_closed",
+  antigravity: "hard_fail_closed",
+  cursor: "hard_fail_closed",
+  "gemini-cli": "hard_fail_closed",
+  opencode: "hard_fail_closed",
+};
+
+const DEFAULT_METERING: Record<string, MeteringFidelity> = {
+  "claude-code": "exact_tokens",
+  codex: "exact_tokens",
+  antigravity: "exact_tokens",
+  cursor: "partial_unmetered",
+  "gemini-cli": "exact_tokens",
+  opencode: "plugin_reported",
+};
+
+const ENFORCEMENT_LABELS: Record<EnforcementTier, { label: string; tone: "green" | "amber" | "neutral"; canHardStop: boolean }> = {
+  hard_fail_closed: { label: "Tool gate active", tone: "green", canHardStop: true },
+  advisory_hooks: { label: "Context only", tone: "amber", canHardStop: false },
+  mcp_read_only: { label: "Read-only MCP", tone: "neutral", canHardStop: false },
+};
+
+function normalizeHarness(harness: string): string {
+  const key = (harness ?? "").trim().toLowerCase();
+  return HARNESS_ALIASES[key] ?? key;
+}
+
+function parseBypasses(input: SessionCapabilityInput, normalizedHarness: string, tier: EnforcementTier | null): string[] {
+  if (Array.isArray(input.bypasses_pre_tool)) {
+    return input.bypasses_pre_tool.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim());
+  }
+  if (typeof input.bypasses_pre_tool_json === "string" && input.bypasses_pre_tool_json.trim().length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(input.bypasses_pre_tool_json);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim());
+      }
+    } catch {
+      return [];
+    }
+  }
+  if (input.bypasses_pre_tool == null && input.bypasses_pre_tool_json == null && normalizedHarness === "codex" && tier === "hard_fail_closed") {
+    return ["web_search"];
+  }
+  return [];
+}
+
+/** Resolve honest enforcement, hosted-tool bypasses, and local metering state for any session row (including legacy rows). */
+export function resolveSessionHonesty(input: SessionCapabilityInput): SessionHonesty {
+  const harness = normalizeHarness(input.harness);
+  const rawTier = input.enforcement_tier;
+  const enforcementTier: EnforcementTier | null =
+    rawTier === "hard_fail_closed" || rawTier === "advisory_hooks" || rawTier === "mcp_read_only"
+      ? rawTier
+      : (DEFAULT_ENFORCEMENT[harness] ?? null);
+  const rawMetering = input.metering_fidelity;
+  const meteringFidelity: MeteringFidelity | null =
+    rawMetering === "exact_tokens" || rawMetering === "plugin_reported" || rawMetering === "partial_unmetered" || rawMetering === "none"
+      ? rawMetering
+      : (DEFAULT_METERING[harness] ?? null);
+  const bypassesPreTool = parseBypasses(input, harness, enforcementTier);
+  const tierMeta = enforcementTier ? ENFORCEMENT_LABELS[enforcementTier] : null;
+  const spendUnmeteredLocally = meteringFidelity === "partial_unmetered" || meteringFidelity === "none";
+  const hostedToolCaveat =
+    enforcementTier === "hard_fail_closed" && bypassesPreTool.length > 0
+      ? harness === "codex"
+        ? `Codex hosted tools (${bypassesPreTool.join(", ")}) run outside PreToolUse hooks.`
+        : `Hosted tools (${bypassesPreTool.join(", ")}) run outside PreToolUse hooks.`
+      : null;
+
+  return {
+    harness,
+    enforcementTier,
+    enforcementLabel: tierMeta ? tierMeta.label : null,
+    enforcementTone: tierMeta ? tierMeta.tone : "neutral",
+    meteringFidelity,
+    spendUnmeteredLocally,
+    meteringLabel: spendUnmeteredLocally ? "Spend not metered locally" : null,
+    bypassesPreTool,
+    hostedToolCaveat,
+    canHardStop: tierMeta ? tierMeta.canHardStop : true,
+  };
+}
+
+/** Deduplicate workspace sessions from { mine, all } by session_key while preserving fields from the richer entry. */
+export function mergeSessionLists<T extends { session_key: string }>(mine: readonly T[] | null | undefined, all: readonly T[] | null | undefined): T[] {
+  const byKey = new Map<string, T>();
+  for (const s of all ?? []) byKey.set(s.session_key, s);
+  for (const s of mine ?? []) byKey.set(s.session_key, s);
+  return [...byKey.values()];
+}
+
+/** Truthful footnote for Spend and Home whenever any workspace session is unmetered locally, else null. */
+export function unmeteredSessionsNote(sessions: readonly SessionCapabilityInput[]): string | null {
+  const unmetered = sessions.map((s) => resolveSessionHonesty(s)).filter((h) => h.spendUnmeteredLocally);
+  if (unmetered.length === 0) return null;
+  const labels = [...new Set(unmetered.map((h) => HARNESS_LABELS[h.harness] ?? (h.harness || "coding app")))];
+  const n = unmetered.length;
+  if (labels.length === 1) {
+    return `Spend totals exclude ${n === 1 ? `1 ${labels[0]} session` : `${n} ${labels[0]} sessions`} (spend not metered locally).`;
+  }
+  return `Spend totals exclude ${n === 1 ? "1 session" : `${n} sessions`} whose spend is not metered locally (${labels.join(", ")}).`;
+}
+
 /** A published align CLI release (LIM-2504): its version and the sha256 of its tarball, from the release workflow's
  *  output (.github/workflows/agent-release.yml) after the founder checks its attestation. */
 export interface AgentRelease {

@@ -14,6 +14,38 @@ import { shareAgainWords } from "@/lib/v2/share-again.mts";
 import type { AnySession, GoalLabel, MySession, StopStatus } from "../../../_ui/types";
 import { epochOriginLabel } from "@/lib/v2/epoch-origin.mts";
 import { formatCodingApp } from "@/lib/v2/coding-app.mts";
+import { resolveSessionHonesty, type EnforcementTier, type MeteringFidelity, type SessionHonesty } from "@/lib/paste-lines";
+
+type SessionWithCaps<T> = T & {
+  enforcement_tier?: EnforcementTier | string | null;
+  metering_fidelity?: MeteringFidelity | string | null;
+  bypasses_pre_tool?: readonly string[] | null;
+  bypasses_pre_tool_json?: string | null;
+};
+type MySessionView = SessionWithCaps<MySession>;
+type AnySessionView = SessionWithCaps<AnySession>;
+
+function EnforcementBadges({ h }: { h: SessionHonesty }) {
+  return (
+    <>
+      {h.enforcementLabel && h.enforcementTier && (
+        <span data-enforcement-tier={h.enforcementTier} className="inline-flex max-w-full">
+          <Pill tone={h.enforcementTone}>{h.enforcementLabel}</Pill>
+        </span>
+      )}
+      {h.hostedToolCaveat && (
+        <span data-hosted-tool-caveat title={h.hostedToolCaveat} className="inline-flex max-w-full">
+          <Pill tone="neutral">Hosted tools outside hook</Pill>
+        </span>
+      )}
+      {h.spendUnmeteredLocally && h.meteringFidelity && h.meteringLabel && (
+        <span data-metering-fidelity={h.meteringFidelity} className="inline-flex max-w-full">
+          <Pill tone="amber">{h.meteringLabel}</Pill>
+        </span>
+      )}
+    </>
+  );
+}
 
 const goalText = (g: GoalLabel | null | undefined) => (!g ? "no goal" : g.private ? "a goal you can't see" : g.title);
 
@@ -88,12 +120,12 @@ function RowRefusal({ text }: { text: string }) {
 interface Refused {
   key: string;
   text: string;
-  row: AnySession | null;
+  row: AnySessionView | null;
   index: number;
 }
 
 export default function Sessions({ me, ws }: { me: Me; ws: string }) {
-  const d = useApi<{ mine: MySession[]; all: AnySession[] | null }>(`/api/v2/workspaces/${ws}/sessions`);
+  const d = useApi<{ mine: MySessionView[]; all: AnySessionView[] | null }>(`/api/v2/workspaces/${ws}/sessions`);
   // Live (LIM-2503): read again when this person's view of it moves (a stop, a resume, a decision in another window).
   useLiveReload(ws, ["sessions", "presence"], d.reload);
   const holds = useApi<{ holds: { goal: { id: string; title: string }; held_by: { id: string; name: string }; reason: string | null; held_at: string }[] }>(`/api/v2/workspaces/${ws}/holds`);
@@ -113,7 +145,7 @@ export default function Sessions({ me, ws }: { me: Me; ws: string }) {
   /** Stop or Resume. Refused because the session's sharing ended since the page loaded (its person left, or its
    *  machine signed out): the page reloads, so no ended row keeps offering them, and the refusal is shown and focused
    *  at that session's row, kept in place in the owner's list though the session has left it (W2). */
-  const stopOrResume = (key: string, verb: "stop" | "resume", row: AnySession | null = null, index = 0) =>
+  const stopOrResume = (key: string, verb: "stop" | "resume", row: AnySessionView | null = null, index = 0) =>
     act.run(async () => {
       setAlreadyDeleted(false);
       setRefused(null);
@@ -158,11 +190,13 @@ export default function Sessions({ me, ws }: { me: Me; ws: string }) {
       <Panel eyebrow="Your machine" title="Yours">
         {d.data?.mine.length === 0 && (
           <Note>
-            You have not shared a session in this workspace. To share one, pair your machine with the align CLI (<Link href="/app/devices" className="text-(--accent-text) underline">Devices</Link>), then run ::align share in a Claude Code or Codex session.
+            You have not shared a session in this workspace. To share one, pair your machine with the align CLI (<Link href="/app/devices" className="text-(--accent-text) underline">Devices</Link>), then run ::align share in a Claude Code, Codex, Antigravity, Cursor, or Gemini CLI session.
           </Note>
         )}
         <ul className="divide-y divide-(--line)">
-          {d.data?.mine.map((s) => (
+          {d.data?.mine.map((s) => {
+            const h = resolveSessionHonesty(s);
+            return (
             <li key={s.session_key} className="py-3">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[16px] font-medium text-(--text-1) [overflow-wrap:anywhere]">{s.title || s.repo_alias || `${formatCodingApp(s.harness)} session`}</span>
@@ -170,6 +204,7 @@ export default function Sessions({ me, ws }: { me: Me; ws: string }) {
                 <Pill tone={s.state === "shared" ? "green" : s.state === "suspended" ? "amber" : s.ended_reason ? "red" : "neutral"}>
                   {s.ended_reason === "device_signed_out" ? "ended: device signed out" : s.ended_reason === "member_removed" ? "ended: left the workspace" : s.state === "stopped" ? "not shared" : s.state}
                 </Pill>
+                <EnforcementBadges h={h} />
                 <StopStatusPills s={s.stop_status} stopped={s.agent_stopped} ended={!!s.ended_reason} />
               </div>
               <p className="mt-1 text-[14px] text-(--text-2)">
@@ -186,8 +221,22 @@ export default function Sessions({ me, ws }: { me: Me; ws: string }) {
                 .{" "}
                 {s.current_epoch && `${epochOriginLabel(s.current_epoch.origin)}. `}
                 {s.last_epoch && `Last binding: ${epochOriginLabel(s.last_epoch.origin)}. `}
-                {count(s.usage.requests, "request", undefined, num)}, {num(s.usage.input + s.usage.output)} input and output tokens.
+                {h.spendUnmeteredLocally
+                  ? s.usage.requests > 0
+                    ? `${count(s.usage.requests, "request", undefined, num)} observed; spend not metered locally.`
+                    : "Spend not metered locally."
+                  : `${count(s.usage.requests, "request", undefined, num)}, ${num(s.usage.input + s.usage.output)} input and output tokens.`}
               </p>
+              {h.hostedToolCaveat && (
+                <p className="mt-1 text-[13px] text-(--text-3) [overflow-wrap:anywhere]" data-hosted-tool-note>
+                  {h.hostedToolCaveat}
+                </p>
+              )}
+              {!h.canHardStop && s.state !== "stopped" && (
+                <p className="mt-1 text-[13px] text-(--text-3)" data-enforcement-limit>
+                  This connection cannot block tools or enforce a local stop.
+                </p>
+              )}
               {s.earlier_bindings.length > 0 && (
                 <details className="mt-2 text-[14px] text-(--text-2)">
                   <summary className="min-h-[44px] cursor-pointer content-center font-medium text-(--text-1)">Earlier bindings</summary>
@@ -230,7 +279,7 @@ export default function Sessions({ me, ws }: { me: Me; ws: string }) {
                       Resume agent
                     </Btn>
                   ) : (
-                    <Btn kind="secondary" disabled={act.busy} onClick={() => void stopOrResume(s.session_key, "stop")}>
+                    <Btn kind="secondary" disabled={act.busy || !h.canHardStop} onClick={() => void stopOrResume(s.session_key, "stop")}>
                       Stop agent
                     </Btn>
                   ))}
@@ -273,7 +322,8 @@ export default function Sessions({ me, ws }: { me: Me; ws: string }) {
                 </Btn>
               </div>
             </li>
-          ))}
+            );
+          })}
         </ul>
       </Panel>
       {everyone && (
@@ -281,7 +331,9 @@ export default function Sessions({ me, ws }: { me: Me; ws: string }) {
           <Note>As an owner you can stop or resume any shared session&apos;s agent. Titles and usage stay with each person.</Note>
           {everyone.length === 0 && <p className="text-[14px] text-(--text-2)">Nobody has shared a session in this workspace yet.</p>}
           <ul className="divide-y divide-(--line)">
-            {everyone.map((s, i) => (
+            {everyone.map((s, i) => {
+              const h = resolveSessionHonesty(s);
+              return (
               <li key={s.session_key} data-session-row={s.session_key} className="flex flex-wrap items-center gap-2 py-2 text-[15px]">
                 <span className="font-medium text-(--text-1)">{s.owner.name}</span>
                 <span className="text-(--text-2)">{s.repo_alias ? `${s.repo_alias} (${formatCodingApp(s.harness)})` : `a ${formatCodingApp(s.harness)} session`}</span>
@@ -294,6 +346,7 @@ export default function Sessions({ me, ws }: { me: Me; ws: string }) {
                     {s.origin_scope === "last" && "Last binding: "}{epochOriginLabel(s.origin)}
                   </span>
                 )}
+                <EnforcementBadges h={h} />
                 {refused?.key === s.session_key ? (
                   // Its sharing ended: no Stop or Resume reaches it any more, so none is offered.
                   <RowRefusal text={refused.text} />
@@ -306,7 +359,7 @@ export default function Sessions({ me, ws }: { me: Me; ws: string }) {
                           Resume agent
                         </Btn>
                       ) : (
-                        <Btn kind="secondary" disabled={act.busy} onClick={() => void stopOrResume(s.session_key, "stop", s, i)}>
+                        <Btn kind="secondary" disabled={act.busy || !h.canHardStop} onClick={() => void stopOrResume(s.session_key, "stop", s, i)}>
                           Stop agent
                         </Btn>
                       )}
@@ -314,7 +367,8 @@ export default function Sessions({ me, ws }: { me: Me; ws: string }) {
                   </>
                 )}
               </li>
-            ))}
+              );
+            })}
           </ul>
         </Panel>
       )}
