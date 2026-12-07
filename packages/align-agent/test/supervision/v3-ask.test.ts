@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { after, test } from "node:test";
-import { forgetRepo, recentHistory, review } from "../../src/supervision/v3/ask.ts";
+import { dollars, forgetRepo, recentHistory, repoPaths, review, usd } from "../../src/supervision/v3/ask.ts";
 import type { ReviewRequest } from "../../src/supervision/v3/ask.ts";
 import { keyFingerprint, OPENAI_HOST, OPENAI_PATH } from "../../src/supervision/v3/config.ts";
 import { listTransfers, transferBytes } from "../../src/supervision/v3/receipts.ts";
@@ -11,6 +11,7 @@ import { listRules } from "../../src/supervision/v3/rules.ts";
 import { pause } from "../../src/supervision/v3/runtime.ts";
 import { setDailyLimit } from "../../src/supervision/v3/spend.ts";
 import { mockTransport } from "../../src/supervision/v3/transport.ts";
+import type { MockReply } from "../../src/supervision/v3/transport.ts";
 import { V3Refusal } from "../../src/supervision/v3/types.ts";
 import type { RefusalCode, Transport } from "../../src/supervision/v3/types.ts";
 import { endPause, lateReply, makeStack, scratchDir, storedBlobs, syntheticRepo, textReply } from "./v3-support/stack.ts";
@@ -63,8 +64,26 @@ test("first review in a new repository: one window, one send, the review in the 
   assert.deepEqual(transfers.map(t => [t.direction, t.outcome]).sort(), [["to_harness", "sent"], ["to_provider", "sent"]]);
   const sent = transfers.find(t => t.direction === "to_provider")!;
   assert.deepEqual(transferBytes(s.home, sent.sha256), s.transport.sent[0], "the receipt holds the exact bytes that left");
+  // This request cost a few millionths of a dollar. The result gives the recorded cost exactly and never calls it free.
+  assert.ok(sent.costMicros! > 0 && sent.costMicros! < 50, `the test needs a cost under 50 micro-dollars, got ${sent.costMicros}`);
+  assert.equal(result.cost_usd, sent.costMicros! / 1_000_000);
   assert.equal(s.notifications.length, 1, "one quiet notification");
   assert.match(s.notifications[0].text, /2 files .* to OpenAI\. 0 secrets removed first\./);
+});
+
+test("an amount has two decimals, and is printed in full when two decimals would call something spent free", () => {
+  const cases: Array<[number, string, number]> = [
+    [0, "$0.00", 0], [5_000_000, "$5.00", 5], [7_500_000, "$7.50", 7.5], [12_345, "$0.01", 0.012345],
+    [1, "$0.000001", 0.000001], [20, "$0.00002", 0.00002], [43, "$0.000043", 0.000043], [4_900, "$0.0049", 0.0049],
+  ];
+  for (const [micros, text, number] of cases) {
+    assert.equal(dollars(micros), text, String(micros));
+    assert.equal(usd(micros), number, String(micros));
+  }
+  for (let micros = 1; micros <= 20_000; micros++) {
+    assert.notEqual(dollars(micros), "$0.00", String(micros));
+    assert.ok(usd(micros) > 0);
+  }
 });
 
 test("a second review in the same session: no window, same conversation, earlier turns resent", async () => {
@@ -529,4 +548,183 @@ test("resent history is the newest turns that fit, whole turns only", () => {
   assert.deepEqual(recentHistory(history, 150).map(e => e.text.slice(0, 2)), ["q3", "a3"]);
   assert.deepEqual(recentHistory(history, 50), [], "a turn that does not fit is left out whole");
   assert.deepEqual(recentHistory([], 100), []);
+});
+
+/** Hold every approval window open for `ms`, as a person reading it would. */
+function slowWindows(s: { helper: { decide: (...args: never[]) => Promise<unknown> } }, ms: number): void {
+  const decide = s.helper.decide.bind(s.helper);
+  (s.helper as { decide: unknown }).decide = async (...args: never[]) => {
+    await new Promise(resolve => { setTimeout(resolve, ms); });
+    return decide(...args);
+  };
+}
+
+test("asks that arrive together in a repository with no rule share one window", async () => {
+  const s = await makeStack(scratch);
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  slowWindows(s, 100);
+
+  const [a, b] = await Promise.all([
+    review(s.rt, ask(repo.root, { session: "s-a" })),
+    review(s.rt, ask(repo.root, { session: "s-b" })),
+  ]);
+  assert.equal(s.helper.calls.length, 1, "one approval window per repository");
+  assert.equal(a.first_use, true);
+  assert.equal(b.first_use, false, "the second ask used the rule the first window made");
+  assert.equal(listRules(s.rt.db).length, 1);
+
+  // Two coding apps asking at once: the second window keeps the app the first one approved, so neither app is asked
+  // again afterwards.
+  const other = syntheticRepo(scratch, { "src/app.ts": APP });
+  const results = await Promise.all([
+    review(s.rt, ask(other.root, { harness: "claude-code", session: "cc-1" })),
+    review(s.rt, ask(other.root, { harness: "codex", session: "cx-1" })),
+  ]);
+  assert.equal(results.length, 2);
+  const windows = s.helper.calls.length;
+  assert.match(s.helper.calls.at(-1)!.statement, /Claude Code/);
+  await review(s.rt, ask(other.root, { harness: "claude-code", session: "cc-1" }));
+  await review(s.rt, ask(other.root, { harness: "codex", session: "cx-1" }));
+  assert.equal(s.helper.calls.length, windows, "no further window for either app");
+});
+
+/** A reply the provider holds back: `sending` settles once the request was written, and the answer waits for `release`. */
+function heldReply(text: string): { reply: MockReply; sending: Promise<void>; release: () => void } {
+  let sent!: () => void;
+  let release!: () => void;
+  const sending = new Promise<void>(resolve => { sent = resolve; });
+  const released = new Promise<void>(resolve => { release = resolve; });
+  const plain = textReply(text);
+  if (plain.kind !== "response") throw new Error("test setup: textReply gives a response");
+  const body = plain.body;
+  return {
+    sending, release,
+    reply: { kind: "response", status: plain.status, body: async () => { sent(); await released; return body as string; } },
+  };
+}
+
+test("an answer under way is kept when another coding app's approval replaces the repository rule", async () => {
+  const s = await makeStack(scratch);
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  await review(s.rt, ask(repo.root, { harness: "claude-code", session: "cc-1" }));
+  assert.equal(s.helper.calls.length, 1);
+
+  // Claude Code's next question is with the provider when Codex asks for the first time and the person approves.
+  const held = heldReply("Claude Code's answer.");
+  s.replies.push(held.reply, textReply("Codex's answer."));
+  const first = review(s.rt, ask(repo.root, { harness: "claude-code", session: "cc-1" }));
+  await held.sending;
+  const second = await review(s.rt, ask(repo.root, { harness: "codex", session: "cx-1" }));
+  assert.equal(s.helper.calls.length, 2, "Codex needed its own window");
+  assert.equal(listRules(s.rt.db).length, 1, "the new rule replaced the old one");
+  held.release();
+  const done = await first;
+  assert.equal(done.review, "Claude Code's answer.");
+  assert.equal(second.review, "Codex's answer.");
+  const outcomes = listTransfers(s.rt.db).filter(t => t.direction === "to_provider").map(t => t.outcome);
+  assert.deepEqual(outcomes, ["sent", "sent", "sent"], "nothing paid for was discarded");
+
+  // A rule marked replaced with no live rule that covers this app still ends the turn under way.
+  const later = heldReply("Never returned.");
+  s.replies.push(later.reply);
+  const third = review(s.rt, ask(repo.root, { harness: "codex", session: "cx-1" }));
+  await later.sending;
+  s.rt.db.prepare("UPDATE v3_rules SET revoked_at = ?, revoke_reason = 'replaced' WHERE revoked_at IS NULL").run(s.rt.cfg.now());
+  later.release();
+  assert.equal(await refusal(third), "authority_ended");
+});
+
+test("a turn under way keeps its answer when the same session asks again after the conversation expired", async () => {
+  const s = await makeStack(scratch);
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  const first = await review(s.rt, ask(repo.root));
+
+  s.clock.skewMs = s.rt.cfg.limits.conversationMs - 30_000;
+  const held = heldReply("Arrived after another question closed the conversation.");
+  s.replies.push(held.reply, textReply("The parallel question's answer."));
+  const running = review(s.rt, ask(repo.root));
+  await held.sending;
+  s.clock.skewMs += 60_000;
+  const parallel = await review(s.rt, ask(repo.root));
+  assert.notEqual(parallel.receipt, first.receipt, "the expired conversation is not continued");
+  held.release();
+  const done = await running;
+  assert.equal(done.review, "Arrived after another question closed the conversation.");
+  assert.equal(done.receipt, first.receipt);
+  const outcomes = listTransfers(s.rt.db, { conversationId: first.receipt }).filter(t => t.direction === "to_provider").map(t => t.outcome);
+  assert.deepEqual(outcomes, ["sent", "sent"], "nothing paid for was discarded");
+});
+
+test("an absolute named path through a symbolic link to the repository is inside it", async () => {
+  const s = await makeStack(scratch);
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, "README.md": "# Synthetic\n" });
+  const link = `${scratch}/link-${Math.random().toString(16).slice(2, 10)}`;
+  fs.symlinkSync(repo.root, link);
+
+  assert.deepEqual(repoPaths(repo.root, link, [`${link}/src/app.ts`]), ["src/app.ts"]);
+  assert.deepEqual(repoPaths(repo.root, repo.root, [`${link}/src/app.ts`]), ["src/app.ts"], "whatever form the working directory is in");
+  assert.deepEqual(repoPaths(repo.root, link, [`${link}/src/not-yet.ts`]), ["src/not-yet.ts"], "a file that does not exist yet");
+  assert.equal(repoPaths(repo.root, link, [link]), null, "the repository itself means no limit");
+  assert.deepEqual(repoPaths(repo.root, link, ["src/app.ts"]), ["src/app.ts"]);
+  assert.deepEqual(repoPaths(repo.root, link, [`${scratch}/elsewhere.ts`, "/etc/hosts"]), [], "outside stays outside");
+
+  const result = await review(s.rt, ask(link, { paths: [`${link}/src/app.ts`] }));
+  assert.equal(result.files_sent, 1);
+});
+
+test("a turn that starts before its conversation expires keeps its answer when the answer arrives after", async () => {
+  const s = await makeStack(scratch);
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  const first = await review(s.rt, ask(repo.root));
+
+  s.clock.skewMs = s.rt.cfg.limits.conversationMs - 30_000;
+  s.replies.push(lateReply(textReply("Arrived after the conversation's time ran out."), () => { s.clock.skewMs += 60_000; }));
+  const second = await review(s.rt, ask(repo.root));
+  assert.equal(second.review, "Arrived after the conversation's time ran out.");
+  assert.equal(second.receipt, first.receipt);
+  const outcomes = listTransfers(s.rt.db, { conversationId: first.receipt }).filter(t => t.direction === "to_provider").map(t => t.outcome);
+  assert.deepEqual(outcomes, ["sent", "sent"], "nothing paid for was discarded");
+
+  // The next ask starts a fresh conversation: the expiry still ends the old one for new turns.
+  const third = await review(s.rt, ask(repo.root));
+  assert.notEqual(third.receipt, first.receipt);
+  assert.equal(s.helper.calls.length, 1);
+});
+
+test("an answer cut off before any text says so, and a lost answer points at a command that exists", async () => {
+  const s = await makeStack(scratch);
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  s.replies.push({
+    kind: "response", status: 200,
+    body: JSON.stringify({
+      object: "response", status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, error: null,
+      output: [{ type: "reasoning", id: "rs_1", summary: [] }], usage: { input_tokens: 100, output_tokens: 8_192 },
+    }),
+  });
+  const cut = await review(s.rt, ask(repo.root)).then(() => null, (err: unknown) => err);
+  assert.ok(cut instanceof V3Refusal);
+  assert.equal(cut.code, "bad_response");
+  assert.doesNotMatch(cut.message, /provider returned an error/i);
+  assert.match(cut.message, /output allowance/);
+  assert.match(cut.next, /fewer files/);
+
+  s.replies.push({ kind: "disconnect_before_response" });
+  const lost = await review(s.rt, ask(repo.root)).then(() => null, (err: unknown) => err);
+  assert.ok(lost instanceof V3Refusal);
+  assert.equal(lost.code, "send_unknown");
+  assert.match(lost.next, /`align sent`/);
+});
+
+test("two asks that hit the daily limit together both go through once the person approves", async () => {
+  const s = await makeStack(scratch, { limits: { dailyMicros: 1 } });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  s.helper.script("always", "cancel");
+  assert.equal(await refusal(review(s.rt, ask(repo.root))), "spend_cap_reached");
+  slowWindows(s, 100);
+
+  const results = await Promise.all([
+    review(s.rt, ask(repo.root, { session: "s-a" })),
+    review(s.rt, ask(repo.root, { session: "s-b" })),
+  ]);
+  assert.deepEqual(results.map(r => r.status), ["done", "done"]);
 });

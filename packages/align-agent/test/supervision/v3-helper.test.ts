@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { canonicalJson } from "../../src/supervision/v3/canonical.ts";
 import { deviceIdFor, swiftHelper, verifyDecision } from "../../src/supervision/v3/helper.ts";
 import type { Challenge, DecisionPayload, SignedDecision } from "../../src/supervision/v3/types.ts";
 import { softwareHelper } from "./v3-support/software-helper.ts";
 
+const PACKAGE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const T0 = Date.parse("2026-12-04T10:00:00.000Z");
 
 function sha256Hex(text: string): string {
@@ -510,4 +513,59 @@ test("when the helper says when its window was shown, that goes with the outcome
   // A window that could not be shown has no time, whatever the line says.
   fake.behave({ stdout: line({ status: "unavailable", reason: "no_window_session", shown_at: 1_764_000_000_123 }), exit: 3 });
   assert.deepEqual(await helper.decide(challenge), { status: "unavailable" });
+});
+
+test("a challenge folder left by a process that ended while its window was open is removed once no window can still use it", async () => {
+  const fake = fakeHelper();
+  fs.mkdirSync(fake.tmpDir, { recursive: true, mode: 0o700 });
+  const left = (name: string, ageMs: number): string => {
+    const dir = path.join(fake.tmpDir, name);
+    fs.mkdirSync(dir, { mode: 0o700 });
+    fs.writeFileSync(path.join(dir, "challenge.json"), "{\"detail\":\"synthetic request text\"}", { mode: 0o600 });
+    const at = new Date(Date.now() - ageMs);
+    fs.utimesSync(dir, at, at);
+    return dir;
+  };
+  const old = left("challenge-old", 16 * 60_000);
+  const recent = left("challenge-recent", 60_000);
+  const other = left("merge-old", 16 * 60_000);
+  const helper = swiftHelper(fake);
+  assert.equal(fs.existsSync(old), false, "no window lasts this long, so nothing can still read it");
+  assert.equal(fs.existsSync(recent), true, "another process may still be showing it");
+  assert.equal(fs.existsSync(other), true, "only challenge folders are this helper's");
+
+  // A new window in a process that keeps running clears what has gone stale since.
+  fs.utimesSync(recent, new Date(Date.now() - 16 * 60_000), new Date(Date.now() - 16 * 60_000));
+  fake.behave({ stdout: line({ status: "cancelled" }) });
+  assert.deepEqual(await helper.decide(challengeAt(Date.now())), { status: "cancelled" });
+  assert.deepEqual(fs.readdirSync(fake.tmpDir), ["merge-old"]);
+});
+
+test("a process that exits while a window is open closes the window and removes its challenge", async () => {
+  const fake = fakeHelper();
+  const pidFile = path.join(fake.root, "helper.pid");
+  // This helper shows its window and waits for a person who never comes.
+  fs.writeFileSync(fake.binary, `#!/usr/bin/env node
+require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+setTimeout(() => {}, 60_000);
+`, { mode: 0o700 });
+  const host = path.join(fake.root, "host.ts");
+  const helperModule = path.join(PACKAGE_DIR, "src", "supervision", "v3", "helper.ts");
+  fs.writeFileSync(host, `import fs from "node:fs";
+import { swiftHelper } from ${JSON.stringify(helperModule)};
+const helper = swiftHelper(${JSON.stringify({ binary: fake.binary, keyPath: fake.keyPath, tmpDir: fake.tmpDir })});
+void helper.decide(${JSON.stringify(challengeAt(Date.now()))});
+const waitForWindow = setInterval(() => { if (fs.existsSync(${JSON.stringify(pidFile)})) { clearInterval(waitForWindow); process.exit(0); } }, 20);
+`);
+  const exited = await new Promise<number | null>((resolve, reject) => {
+    const child = spawn(process.execPath, ["--import", path.join(PACKAGE_DIR, "test", "hermetic.ts"), host], { stdio: "ignore", env: process.env });
+    child.on("error", reject);
+    child.on("exit", code => resolve(code));
+  });
+  assert.equal(exited, 0);
+  const pid = Number(fs.readFileSync(pidFile, "utf8"));
+  const alive = (): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  for (let i = 0; i < 100 && alive(); i++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(alive(), false, "the helper does not outlive the process that asked");
+  assert.deepEqual(fs.readdirSync(fake.tmpDir), []);
 });

@@ -8,7 +8,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentMayRead } from "../../hooks/siblings.ts";
 import { ensurePrivateDir, writeFileAtomic, writeJsonAtomic } from "../../shared/fsx.ts";
-import { repoFolder } from "./ask.ts";
+import { recordSupervisionHome } from "./armed.ts";
+import { dollars, repoFolder, usd } from "./ask.ts";
 import { MODEL_PREFERENCE, enabledMarker, loadV3Config, pricesFor, readOpenAIKey, v3EnabledAt, v3Home } from "./config.ts";
 import { undoLast } from "./land.ts";
 import { listTransfers, recordTransfer, summarizeTransfers, transferBytes, updateTransferOutcome } from "./receipts.ts";
@@ -17,6 +18,7 @@ import type { RelayWire } from "./relay-client.ts";
 import { approve, decline, inbox, outbox, personRules, relayStatus, revokePerson, setDraftBranch, syncPause, turnOff, turnOn, withdraw } from "./relay.ts";
 import type { Relay } from "./relay.ts";
 import { buildRequestBody, parseResponse, userText } from "./responses.ts";
+import { httpsTransport } from "./transport.ts";
 import { currentEnrollment, enroll, listRules, requestDecision, revokeRules } from "./rules.ts";
 import { Runner, loadRunnerConfig } from "./runner.ts";
 import { createRuntime, helperBinaryPath, pause, pauseMarker, pausedSince, resume } from "./runtime.ts";
@@ -67,6 +69,11 @@ export interface V3CliDeps {
   /** Tests inject these. Production uses the Swift helper and the pinned HTTPS transport. */
   readonly helper?: HelperPort;
   readonly transport?: Transport;
+  /**
+   * Tests inject this to see which key the check in `align on` sends with. Production builds the pinned HTTPS
+   * transport around the same key reader.
+   */
+  readonly checkTransport?: (readKey: () => string | null) => Transport;
   /** Asks for the provider key once, without showing it. Null when there is nobody to ask. */
   readonly readSecret?: (question: string) => Promise<string | null>;
   /** The running daemon's health answer, or null when it is not running. */
@@ -89,7 +96,6 @@ class Stop extends Error {
     this.exit = exit;
   }
 }
-const dollars = (micros: number): string => `$${(micros / 1_000_000).toFixed(2)}`;
 const when = (ts: number): string => new Date(ts).toISOString().replace(/\.\d+Z$/, "Z");
 
 function flagValue(args: string[], name: string): string | undefined {
@@ -249,7 +255,7 @@ export const SETUP_RECORD = "setup";
  * leaves this machine like any other request, so it is in the record like any other: the row is written before the
  * first byte goes, and says afterwards what became of it. With no row there is no send.
  */
-async function probeModel(rt: V3Runtime, model: string, check: { readonly id: string; readonly step: number }): Promise<Probe> {
+async function probeModel(rt: V3Runtime, transport: Transport, model: string, check: { readonly id: string; readonly step: number }): Promise<Probe> {
   const { cfg, db } = rt;
   const body = buildRequestBody({ model, instructions: "Reply with the single word ok.", input: [userText("ok")], maxOutputTokens: 16 });
   let row: number | null = null;
@@ -271,7 +277,7 @@ async function probeModel(rt: V3Runtime, model: string, check: { readonly id: st
   };
   let result;
   // A row already written stays "unknown" here: the bytes may have left before the failure.
-  try { result = await rt.transport.post(body, { timeoutMs: 30_000, beforeWrite }); } catch { return unrecorded ? "unrecorded" : "unreachable"; }
+  try { result = await transport.post(body, { timeoutMs: 30_000, beforeWrite }); } catch { return unrecorded ? "unrecorded" : "unreachable"; }
   if (result.send === "no_send") { became("refused"); return unrecorded ? "unrecorded" : "unreachable"; }
   if (result.send !== "sent" || result.status === null) return "unreachable";
   const reply = result.status === 200 && result.body ? parseResponse(result.body) : null;
@@ -319,7 +325,8 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
   fs.chmodSync(home, 0o700);
 
   // 1. The provider key: given now, already in the environment, already stored, or asked for once. It is stored
-  // only after the person has approved in the window below.
+  // only after the person has approved in the window below and the provider has accepted it, so a key that fails
+  // its check never takes the place of one that works.
   const stored = path.join(home, "openai.key");
   let key: string | null = null;
   if (keyFile) {
@@ -351,14 +358,16 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
     const decided = await requestDecision(db, cfg, rt.helper, { kind: "resume", statement: turnOnStatement(), scope: { what: turnOnScope(), item: null } });
     if (typeof decided === "string") throw notApproved(decided, "align on");
   }
-  if (key) writeSecret(stored, key);
 
-  // 3. The key works, and the first model in the preference list that this account can use.
+  // 3. The key works, and the first model in the preference list that this account can use. The check sends with the
+  // new key itself, before it is stored.
+  const readKey = (): string | null => key ?? readOpenAIKey(home, env);
+  const probeTransport = deps.checkTransport ? deps.checkTransport(readKey) : deps.transport ?? httpsTransport({ readKey });
   const candidates = wantedModel ? [wantedModel] : env.ALIGN_OPENAI_MODEL ? [env.ALIGN_OPENAI_MODEL] : [...MODEL_PREFERENCE];
   let model: string | null = null;
   const check = `${SETUP_RECORD}_${cfg.now().toString(36)}`;
   for (const [step, candidate] of candidates.entries()) {
-    const probe = await probeModel(rt, candidate, { id: check, step });
+    const probe = await probeModel(rt, probeTransport, candidate, { id: check, step });
     if (probe === "ok") { model = candidate; break; }
     if (probe === "unrecorded") throw new Stop("Align could not write its record of what is sent, so nothing was sent.", "Check that the disk is not full, then run `align on` again.");
     if (probe === "key_refused") throw new Stop("OpenAI refused the key.", "Check the key, then run `align on --key-file <path>`.");
@@ -369,6 +378,7 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
     throw new Stop(`This key cannot use ${candidates.length === 1 ? `the model ${candidates[0]}` : "any of the models Align knows"}.`,
       "Run `align on --model <id>` with a model this key can use.");
   }
+  if (key) writeSecret(stored, key);
   saveConfig(home, { model });
 
   // 4. The sealed container image, so the first change does not wait for a download.
@@ -409,6 +419,9 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
 
   // 6. The switch itself, last, so a failed setup never leaves Align half on.
   fs.writeFileSync(marker, `${when(cfg.now())}\n`, { mode: 0o600 });
+  // The workspace hook of Claude Code and Codex finds this supervision directory from the note, also when the coding
+  // app was started without ALIGN_SUPERVISION_HOME.
+  if (deps.workspaceHome) recordSupervisionHome(deps.workspaceHome, path.resolve(path.dirname(home)));
 
   const config = loadV3Config(env, deps.now ?? Date.now);
   const health = await (deps.health ?? (() => daemonHealth(path.dirname(home))))();
@@ -420,18 +433,36 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
     `  Approval key: ${enrolled.deviceId}`,
     `  ${container}`,
     `  ${requests}`,
-    `  ${hookLine(health)}`,
+    ...hookLines(health, true, workspaceHookInstalled(deps)).map(line => `  ${line}`),
     "One small fixed request with no code in it was sent to api.openai.com to check the key. It is in `align sent`.",
     "Start a new session in your coding app. Then ask it to have Codex review or change something.",
   ].join("\n"));
   return 0;
 }
 
-function hookLine(health: { readonly guardrails?: boolean } | null): string {
-  if (!health) return "Align is not running. Start it with `align supervise up`, and the tools appear in your coding app.";
-  return health.guardrails
-    ? "The hook is enforcing: starting codex, claude, opencode or gemini in a shell is redirected to the Align tools."
-    : "The hook is observing only: your coding app is told to use the Align tools, and nothing is blocked.";
+/**
+ * Whether the workspace agent's hook is installed. In Claude Code and Codex it is the one that applies the three
+ * rules: `align supervise install` gives those apps the tools only. Null when there is no workspace home to look in.
+ */
+function workspaceHookInstalled(deps: V3CliDeps): boolean | null {
+  if (!deps.workspaceHome) return null;
+  return fs.existsSync(path.join(deps.workspaceHome, "bin", "current", "hook.js"));
+}
+
+/**
+ * What the hook does, said from Align's own state. Every hook applies the rules itself, in every mode and with the daemon
+ * stopped, so the daemon's guardrails setting has no part in it.
+ */
+function hookLines(health: unknown, on: boolean, hookInstalled: boolean | null): string[] {
+  const lines = health ? [] : ["Align is not running. Start it with `align supervise up`, and the tools appear in your coding app."];
+  if (hookInstalled === false) {
+    lines.push("No Align hook is installed for Claude Code or Codex, so in those apps nothing sends an agent that starts codex, claude, opencode or gemini in a shell to the Align tools. Run `align install`.");
+  } else {
+    lines.push(on
+      ? "The hook sends an agent that starts codex, claude, opencode or gemini in a shell to the Align tools, and keeps agents out of the folder that holds Align's keys, whether or not Align is running."
+      : "While Align is off the hook only keeps agents out of the folder that holds Align's keys.");
+  }
+  return lines;
 }
 
 // ---- off, pause, resume --------------------------------------------------------------------------------------------
@@ -578,21 +609,24 @@ async function status(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, i
   let container: { runtime: boolean; image: boolean; stop_unconfirmed: string | null } = { runtime: false, image: false, stop_unconfirmed: null };
   if (runnerConfig) {
     const runner = new Runner(runnerConfig);
-    // A stop that could not be confirmed earlier is tried again here, which is how it gets cleared.
-    if (runner.blocked()) runner.stopAll();
+    // A stop that could not be confirmed earlier is checked again here, which is how it gets cleared. Only the
+    // containers it names are removed: a change may be running in another one.
+    const recheck = (runner as Runner & { recheckUnconfirmed?: () => boolean }).recheckUnconfirmed;
+    if (typeof recheck === "function") recheck.call(runner);
+    else if (runner.blocked()) runner.stopAll();
     container = { runtime: true, image: runner.imagePresent(), stop_unconfirmed: runner.blocked() };
   }
   const health = await (deps.health ?? (() => daemonHealth(alignHomeDir)))();
   const report = {
     on: enabled, set_up: true, paused: fs.existsSync(pauseMarker(cfg)),
     model: cfg.destination.model, price_known: !cfg.prices.assumed, account: cfg.destination.account, retention: cfg.destination.retention,
-    daily_limit_usd: dailyLimitMicros(db, cfg, day) / 1_000_000, spent_today_usd: Math.round(spentMicros(db, day) / 100) / 10_000,
+    daily_limit_usd: dailyLimitMicros(db, cfg, day) / 1_000_000, spent_today_usd: usd(spentMicros(db, day)),
     limits: {
       input_kb_per_request: Math.round(cfg.limits.inputBytes / 1024), steps_per_change: cfg.limits.stepsPerChange,
       minutes_per_change: Math.round(cfg.limits.changeMs / 60_000), turns_per_conversation: cfg.limits.turnsPerConversation,
     },
     provider_key: rt.hasKey(), approval_key: enrollment ? enrollment.deviceId : null,
-    rules, container, daemon_running: health !== null, hook_enforcing: health?.guardrails === true,
+    rules, container, daemon_running: health !== null, hook_installed: workspaceHookInstalled(deps),
     requests: (() => { try { const relay = relayOf(rt, deps); return relay ? relayStatus(relay) : null; } catch { return null; } })(),
     last_window: lastWindow(db),
   };
@@ -608,7 +642,7 @@ async function status(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, i
     container.runtime
       ? `  Containers: ${container.stop_unconfirmed ? `a stop could not be confirmed (${container.stop_unconfirmed}). Start the container runtime and run this again.` : container.image ? "ready." : "the image is not downloaded. Run `align on`."}`
       : "  Containers: no container runtime found. Reviews work. Changes need Docker, Colima or OrbStack running.",
-    `  ${hookLine(health)}`,
+    ...hookLines(health, report.on, report.hook_installed).map(line => `  ${line}`),
     report.requests
       ? `  Requests between people: ${report.requests.unread} unread, ${report.requests.waiting_for_you} waiting for you, ${report.requests.in_flight} on their way, ${report.requests.held} held. \`align inbox\` lists them.`
       : "  Requests between people: not set up on this Mac.",
@@ -648,7 +682,7 @@ function receipt(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io
   const summary = summarizeTransfers(rt.db, filter);
   const rows = listTransfers(rt.db, { ...filter, limit: 200 });
   if (json) {
-    io.out(JSON.stringify({ transfers: summary.transfers, bytes: summary.bytes, secrets_removed: summary.redactions, cost_usd: summary.costMicros / 1_000_000, by_outcome: summary.byOutcome, items: rows }));
+    io.out(JSON.stringify({ transfers: summary.transfers, bytes: summary.bytes, secrets_removed: summary.redactions, cost_usd: usd(summary.costMicros), by_outcome: summary.byOutcome, items: rows }));
     return 0;
   }
   const lines = [`${summary.transfers} transfers, ${summary.bytes} bytes, ${summary.redactions} secrets removed, ${dollars(summary.costMicros)}.`];
@@ -667,9 +701,8 @@ function undoCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io
   const rt = existing(env, deps);
   const result = undoLast(rt.db, rt.cfg.home, repoIdentity(cwd).top, rt.cfg.now());
   const lines = [`Restored ${result.restored.length} ${result.restored.length === 1 ? "file" : "files"}.`, ...result.restored.map(file => `  ${file}`)];
-  if (result.not_restored.length) {
-    lines.push("Left as they are, because they changed after Align wrote them:", ...result.not_restored.map(file => `  ${file}`));
-  }
+  // Each file says why it was left: edited since, no longer a regular file, or its saved copy could not be used.
+  if (result.not_restored.length) lines.push("Left as they are:", ...result.not_restored.map(file => `  ${file.path}: ${file.reason}`));
   io.out(lines.join("\n"));
   return 0;
 }

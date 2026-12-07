@@ -1,7 +1,7 @@
 // The live v3 tools as a harness reaches them: through the MCP server's request handler. With the switch off the
 // catalog is what it always was and nothing is written. Every repository is synthetic.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -15,7 +15,8 @@ import { openPairedRelay } from "../../src/supervision/v3/relay-host.ts";
 import { pollOnce, send as relaySend, turnOn as relayTurnOn } from "../../src/supervision/v3/relay.ts";
 import { listRules, revokeRules } from "../../src/supervision/v3/rules.ts";
 import { pause } from "../../src/supervision/v3/runtime.ts";
-import { setV3RelayForTests, setV3RuntimeForTests } from "../../src/supervision/v3/tools.ts";
+import type { ToolCtx } from "../../src/supervision/mcp/tools.ts";
+import { V3_TOOL_MAP, setV3RelayForTests, setV3RuntimeForTests, v3Runtime } from "../../src/supervision/v3/tools.ts";
 import { lastWindow } from "../../src/supervision/v3/window-time.ts";
 import { daemon, request } from "./helpers.ts";
 import { FakeRelayServer } from "./v3-support/relay-server.ts";
@@ -155,6 +156,12 @@ test("a review and a change through the MCP server: one call each, results marke
   const receipt = await call(db, session, "align_receipt", { receipt: reviewed.out.receipt });
   assert.equal(receipt.out.transfers, 5, "one review request, two change steps, and two results returned");
   assert.ok(receipt.out.items.every((item: { outcome: string }) => item.outcome === "sent"));
+  // Three small requests were paid for. Each cost is listed exactly, and the total is their sum, not zero.
+  const paid = receipt.out.items.filter((item: { direction: string }) => item.direction === "to_provider") as { cost_usd: number }[];
+  assert.equal(paid.length, 3);
+  assert.ok(paid.every(item => item.cost_usd > 0), JSON.stringify(paid.map(item => item.cost_usd)));
+  assert.equal(Math.round(receipt.out.cost_usd * 1_000_000), paid.reduce((sum, item) => sum + Math.round(item.cost_usd * 1_000_000), 0));
+  assert.ok(reviewed.out.cost_usd > 0 && changed.out.cost_usd > 0);
 });
 
 test("a call that outlasts its wait returns a handle, and align_wait returns the result once", async () => {
@@ -254,6 +261,85 @@ test("the session's folder comes from the program the coding app started, so the
   assert.equal((await call(db, session, "align_change", { instruction: "Fix add." }, true)).out.code, "folder_unknown");
   assert.equal((await call(db, session, "align_undo", {}, true)).out.code, "folder_unknown");
   assert.equal((await call(db, session, "align_review", { prompt: "Review add.", cwd: repo.root }, true)).out.status, "done");
+});
+
+test("a session in a repository Align cannot read cannot point cwd at another repository", async () => {
+  const s = await makeStack(scratch);
+  process.env.ALIGN_V3 = "1";
+  setV3RuntimeForTests(s.rt);
+  const db = agentDb();
+  const session = await connect(db, "antigravity-client");
+  const other = syntheticRepo(scratch, { "lib/other.ts": "export const other = 1;\n" });
+  // Just after `git init`, with no commit yet.
+  const fresh = fs.realpathSync(fs.mkdtempSync(path.join(scratch, "fresh-")));
+  execFileSync("git", ["-C", fresh, "init", "-q", "-b", "main"]);
+  fs.mkdirSync(path.join(fresh, "src"));
+  // A repository whose agent switched to a branch with no commit, which makes it unreadable on purpose.
+  const orphan = syntheticRepo(scratch, { "src/app.ts": APP });
+  orphan.git("checkout", "-q", "--orphan", "synthetic-empty");
+
+  for (const folder of [fresh, orphan.root]) {
+    for (const cwd of [other.root, path.join(other.root, "lib")]) {
+      const refused = await call(db, session, "align_review", { prompt: "Review it.", cwd }, true, folder);
+      assert.deepEqual([refused.out.status, refused.out.code], ["refused", "outside_session"], `${folder} -> ${cwd}`);
+      assert.match(refused.out.next, /^Leave cwd out/);
+      assert.equal((await call(db, session, "align_change", { instruction: "Change it.", cwd }, true, folder)).out.code, "outside_session");
+      assert.equal((await call(db, session, "align_undo", { cwd }, true, folder)).out.code, "outside_session");
+    }
+    // A folder inside the session's own folder is still that session's, and the request says what is wrong with it.
+    const inside = await call(db, session, "align_review", { prompt: "Review it.", cwd: path.join(folder, "src") }, true, folder);
+    assert.equal(inside.out.status, "refused");
+    assert.notEqual(inside.out.code, "outside_session");
+  }
+  assert.equal(s.transport.sent.length, 0, "nothing was sent");
+  assert.equal(s.helper.calls.length, 0, "and no window was shown");
+});
+
+test("a finished result is kept for its caller however long the work took, and a lost one is not asked again blindly", async () => {
+  // A relay whose sends are refused at once, so each job ends as soon as it starts and the clock decides the rest.
+  setV3RuntimeForTests({ cfg: { home: path.join(scratch, "unused") }, paused: () => false } as unknown as Parameters<typeof setV3RuntimeForTests>[0]);
+  setV3RelayForTests({ rt: { paused: () => true, cfg: {}, db: {} }, client: {}, options: {} } as unknown as Parameters<typeof setV3RelayForTests>[0]);
+  const ctx = { db: { prepare: () => ({ get: () => undefined }) }, mcp_session_id: null, home: null } as unknown as ToolCtx;
+  const send = V3_TOOL_MAP.get("align_send")!, wait = V3_TOOL_MAP.get("align_wait")!;
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    // A long change: it started twelve minutes before it finished.
+    const started = send.handler(ctx, { action: "message", body: "Synthetic request.", to: "ann@example.invalid", wait_sec: 0 }) as Promise<Record<string, any>>;
+    now += 12 * 60_000;
+    const first = await started;
+    assert.equal(first.status, "running");
+    await new Promise(resolve => setImmediate(resolve));
+    // Another session asks for something before the first caller comes back.
+    await send.handler(ctx, { action: "message", body: "Another request.", to: "ann@example.invalid", wait_sec: 0 });
+    const collected = await wait.handler(ctx, { handle: first.handle, wait_sec: 0 }) as Record<string, any>;
+    assert.deepEqual([collected.status, collected.code], ["refused", "paused"], "the result is still there");
+
+    // Collected once: the handle is spent, and the answer does not invite running the work a second time.
+    const gone = await wait.handler(ctx, { handle: first.handle, wait_sec: 0 }) as Record<string, any>;
+    assert.equal(gone.code, "tool_error");
+    assert.doesNotMatch(gone.next, /^Ask again\.$/);
+    assert.match(gone.next, /align_receipt/);
+    assert.match(gone.next, /git status/);
+  } finally {
+    Date.now = realNow;
+    setV3RelayForTests(undefined);
+  }
+});
+
+test("v3Runtime reloads settings when config.json changes while the daemon runs", () => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(scratch, "reload-")));
+  const v3Dir = path.join(home, "v3");
+  fs.mkdirSync(v3Dir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(v3Dir, "config.json"), JSON.stringify({ model: "gpt-5.4" }), { mode: 0o600 });
+  const first = v3Runtime(home);
+  assert.equal(first.cfg.destination.model, "gpt-5.4");
+  assert.equal(v3Runtime(home), first, "unchanged settings reuse the same runtime");
+  fs.writeFileSync(path.join(v3Dir, "config.json"), JSON.stringify({ model: "gpt-5.4-mini" }), { mode: 0o600 });
+  const reloaded = v3Runtime(home);
+  assert.notEqual(reloaded, first, "changed settings replace the runtime");
+  assert.equal(reloaded.cfg.destination.model, "gpt-5.4-mini");
 });
 
 test("a client that reported its folder is not asked for one: the listing and the instructions leave cwd out", async () => {

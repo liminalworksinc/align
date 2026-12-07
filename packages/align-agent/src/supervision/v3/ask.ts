@@ -4,7 +4,8 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { canonicalJson } from "./canonical.ts";
-import { appendHistory, beginTurn, closeConversation, isOpen, readHistory } from "./conversations.ts";
+import * as conversations from "./conversations.ts";
+import { appendHistory, beginTurn, closeConversation, readHistory } from "./conversations.ts";
 import type { HistoryEntry, TurnTicket } from "./conversations.ts";
 import { consumeGrant, issueGrant } from "./grants.ts";
 import { git, gitEnv } from "./land.ts";
@@ -63,9 +64,17 @@ export interface ReviewResult {
 }
 
 const sha256 = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex");
-export const usd = (micros: number): number => Math.round(micros / 100) / 10_000;
+/** Whole micro-dollars as dollars, exact. Never rounded further: a small request that cost something must not read as free. */
+export const usd = (micros: number): number => Math.round(micros) / 1_000_000;
 export const kb = (bytes: number): string => `${Math.max(1, Math.round(bytes / 1024))} KB`;
-const dollars = (micros: number): string => `$${(micros / 1_000_000).toFixed(2)}`;
+/**
+ * An amount for a person to read. Two decimals, as money is written, unless that would print something spent as $0.00.
+ * Then it is printed to the millionth, so a request that cost something never reads as free.
+ */
+export const dollars = (micros: number): string => {
+  const cents = `$${(micros / 1_000_000).toFixed(2)}`;
+  return micros > 0 && cents === "$0.00" ? `$${(micros / 1_000_000).toFixed(6).replace(/0+$/, "")}` : cents;
+};
 
 export function refuse(code: RefusalCode, what: string, next: string): never {
   throw new V3Refusal(code, what, next);
@@ -126,29 +135,67 @@ function boundKey(rule: RuleRecord): string | null {
  * destination, a replaced key, or a harness the person has not approved for this repository, shows the window again
  * with the new facts.
  */
-export async function ensureRepoRule(rt: V3Runtime, id: AskIdentity, snapshot: Snapshot, firstAsk: {
+export async function ensureRepoRule(rt: V3Runtime, id: AskIdentity, snapshot: Snapshot, firstAsk: FirstAsk):
+  Promise<{ rule: RuleRecord; firstUse: boolean }> {
+  const covered = coveringRule(rt, id, snapshot.repoId, firstAsk.action);
+  if (covered) return { rule: covered, firstUse: false };
+  // One window per repository: asks that arrive together wait for each other here, and each one reads the rules again
+  // when its turn comes. So a second ask uses the rule the first window just made, or, when it still needs a window,
+  // that window keeps the coding apps the first one approved.
+  let chains = repoWindows.get(rt.db);
+  if (!chains) repoWindows.set(rt.db, chains = new Map());
+  const before = chains.get(snapshot.repoId) ?? Promise.resolve();
+  const mine = before.then(() => ruleOrWindow(rt, id, snapshot, firstAsk));
+  const settled = mine.then(() => undefined, () => undefined);
+  chains.set(snapshot.repoId, settled);
+  try {
+    return await mine;
+  } finally {
+    if (chains.get(snapshot.repoId) === settled) chains.delete(snapshot.repoId);
+  }
+}
+type FirstAsk = {
   action: "review" | "change"; files: number; bytes: number; secretsRemoved: number; leftOut: number; exactRequest: string;
-}): Promise<{ rule: RuleRecord; firstUse: boolean }> {
-  const live = listRules(rt.db).filter(r => r.kind === "repo" && r.subject === snapshot.repoId);
+};
+/** The newest pending repository decision per store and repository. */
+const repoWindows = new WeakMap<object, Map<string, Promise<void>>>();
+
+function boundBy(rule: RuleRecord): RepoRuleBinding | null {
+  try {
+    const bound = JSON.parse(rule.binding) as RepoRuleBinding;
+    return Array.isArray(bound.returnTo) && Array.isArray(bound.actions) && typeof bound.destination === "object" && bound.destination !== null &&
+      typeof bound.key === "string" ? bound : null;
+  } catch { return null; }
+}
+
+/** The live repo rules, and whether a rule's terms match what would be sent now: the destination and the key. */
+function repoTerms(rt: V3Runtime, repoId: string): { live: RuleRecord[]; key: string; sameTerms: (bound: RepoRuleBinding) => boolean } {
+  const live = listRules(rt.db).filter(r => r.kind === "repo" && r.subject === repoId);
   const wanted = canonicalJson(rt.cfg.destination);
   const key = rt.keyId();
   if (key === null) refuse("config_missing", "No OpenAI key is configured for Align.", "Run `align on` and paste the dedicated key when asked.");
-  const boundBy = (rule: RuleRecord): RepoRuleBinding | null => {
-    try {
-      const bound = JSON.parse(rule.binding) as RepoRuleBinding;
-      return Array.isArray(bound.returnTo) && Array.isArray(bound.actions) && typeof bound.destination === "object" && bound.destination !== null &&
-        typeof bound.key === "string" ? bound : null;
-    } catch { return null; }
-  };
-  const sameTerms = (bound: RepoRuleBinding): boolean => canonicalJson(bound.destination) === wanted && bound.key === key;
+  return { live, key, sameTerms: bound => canonicalJson(bound.destination) === wanted && bound.key === key };
+}
+
+/** The standing rule that covers this ask as it is, or null. */
+function coveringRule(rt: V3Runtime, id: AskIdentity, repoId: string, action: FirstAsk["action"]): RuleRecord | null {
+  const { live, sameTerms } = repoTerms(rt, repoId);
   for (const rule of live) {
     const bound = boundBy(rule);
     if (bound && rule.scope === "always" && sameTerms(bound) && bound.returnTo.includes(id.harness) &&
-        bound.actions.includes(firstAsk.action)) return { rule, firstUse: false };
+        bound.actions.includes(action)) return rule;
   }
+  return null;
+}
+
+async function ruleOrWindow(rt: V3Runtime, id: AskIdentity, snapshot: Snapshot, firstAsk: FirstAsk):
+  Promise<{ rule: RuleRecord; firstUse: boolean }> {
+  const covered = coveringRule(rt, id, snapshot.repoId, firstAsk.action);
+  if (covered) return { rule: covered, firstUse: false };
   if (id.standingOnly) {
     refuse("authority_ended", "No saved permission covers this repository for this work.", "Ask for it from your coding app, which shows the approval window.");
   }
+  const { live, key, sameTerms } = repoTerms(rt, snapshot.repoId);
   // Keep harnesses already approved for the same destination, so switching apps does not flip the rule back and forth.
   const returnTo = new Set<string>([id.harness]);
   for (const rule of live) {
@@ -205,6 +252,8 @@ export interface TurnContext {
 export function openTurn(rt: V3Runtime, id: AskIdentity, rule: RuleRecord, repoId: string, kind: "review" | "change"): TurnContext {
   const { cfg, db } = rt;
   if (rt.paused()) throw refusalFor("paused");
+  // Read before the turn is counted, so a conversation that admits this turn is still open at this time.
+  const startedAt = cfg.now();
   const key = { ruleId: rule.id, repoId, harness: id.harness, session: id.session, kind };
   let ticket = beginTurn(db, cfg, key);
   if (ticket === "turn_cap_reached") ticket = beginTurn(db, cfg, key, { forceNew: true });
@@ -215,9 +264,45 @@ export function openTurn(rt: V3Runtime, id: AskIdentity, rule: RuleRecord, repoI
     throw refusalFor("decision_consumed");
   }
   const rev = policyRev(db);
+  // The conversation's fixed expiry stops a new turn from starting. A turn already under way runs to its own limits,
+  // so an answer that was paid for is not thrown away because the clock passed the expiry while it was being written,
+  // or because a later turn from the same session closed the conversation for that reason. A conversation ended on
+  // purpose, a pause, a revoked rule or a policy change still ends it at once.
   const stillAuthorized = (): boolean => !rt.paused() && policyRev(db) === rev &&
-    isOpen(db, turn.conversationId, cfg.now()) && ruleStillValid(db, rule.id);
+    canTurnFinish(db, turn.conversationId, startedAt) && (ruleStillValid(db, rule.id) || replacedButCovered(rt, id, rule, repoId, kind));
   return { id, rule, turn, stillAuthorized };
+}
+
+/** Reasons beginTurn closes a conversation for, none of which takes away authority the person allowed. */
+const CLOSED_FOR_NEW_TURN = new Set(["expired", "rule_changed", "replaced", "superseded"]);
+
+function canTurnFinish(db: V3Runtime["db"], conversationId: string, startedAt: number): boolean {
+  const exported = (conversations as { turnMayFinish?: (db: V3Runtime["db"], id: string, startedAt: number) => boolean }).turnMayFinish;
+  if (typeof exported === "function") return exported(db, conversationId, startedAt);
+  try {
+    if (typeof conversationId !== "string" || !Number.isSafeInteger(startedAt)) return false;
+    const row = db.prepare("SELECT state, close_reason, expires_at FROM v3_conversations WHERE id = ?").get(conversationId) as
+      { state: string; close_reason: string | null; expires_at: number } | undefined;
+    if (row === undefined || !Number.isSafeInteger(row.expires_at) || startedAt >= row.expires_at) return false;
+    return row.state === "open" || (row.state === "closed" && CLOSED_FOR_NEW_TURN.has(row.close_reason ?? ""));
+  } catch { return false; }
+}
+
+/**
+ * True when the turn's rule was replaced by a newer approval for the same repository that still covers this turn: the
+ * same destination and key, this coding app, this action. Another app's first approval replaces the rule while this
+ * app's answer may still be on its way, and the person took nothing away from this app.
+ */
+function replacedButCovered(rt: V3Runtime, id: AskIdentity, rule: RuleRecord, repoId: string, kind: FirstAsk["action"]): boolean {
+  try {
+    const row = rt.db.prepare("SELECT revoke_reason FROM v3_rules WHERE id = ?").get(rule.id) as { revoke_reason: string | null } | undefined;
+    if (row?.revoke_reason !== "replaced") return false;
+    const was = boundBy(rule);
+    const now = coveringRule(rt, id, repoId, kind);
+    const bound = now ? boundBy(now) : null;
+    return was !== null && now !== null && bound !== null && ruleStillValid(rt.db, now.id) &&
+      canonicalJson(was.destination) === canonicalJson(bound.destination) && was.key === bound.key;
+  } catch { return false; }
 }
 
 /** An "Allow once" approval covers one request. Its conversation ends with it. */
@@ -262,7 +347,8 @@ async function raiseLimit(rt: V3Runtime, rule: RuleRecord, bodyBytes: number): P
       kind: "raise_limit", statement, scope: { what: limitScope({ day, micros: next }), item: null },
     });
     if (typeof decided === "string") return false;
-    return raiseDailyLimit(db, day, next, rule.id, decided.signed);
+    // Another request may have raised the limit as far while this window was open. The person approved, so that counts.
+    return raiseDailyLimit(db, day, next, rule.id, decided.signed) || dailyLimitMicros(db, cfg, day) >= next;
   });
 }
 
@@ -333,13 +419,33 @@ export function repoPaths(repoRoot: string, cwd: string, paths: readonly string[
   let base = cwd;
   try { base = fs.realpathSync(cwd); } catch { /* the snapshot reports a missing directory */ }
   const out = new Set<string>();
+  const outside = (rel: string): boolean => rel === ".." || rel.startsWith("../") || path.isAbsolute(rel);
+  const fromTop = (file: string): string => path.relative(repoRoot, file).split(path.sep).join("/");
   for (const given of paths) {
-    const rel = path.relative(repoRoot, path.resolve(base, given)).split(path.sep).join("/");
+    const resolved = path.resolve(base, given);
+    let rel = fromTop(resolved);
+    // The top of the repository is its real path. An absolute path may reach it through a symbolic link, such as
+    // /tmp for /private/tmp, so where it really is decides.
+    if (outside(rel)) rel = fromTop(realPlace(resolved));
     if (rel === "") return null;
-    if (rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) continue;
+    if (outside(rel)) continue;
     out.add(rel);
   }
   return [...out];
+}
+
+/** Where a path really is: its deepest existing part with symbolic links resolved, and the rest as written. */
+function realPlace(file: string): string {
+  const rest: string[] = [];
+  let at = file;
+  for (let i = 0; i < 64; i++) {
+    try { return path.join(fs.realpathSync(at), ...rest); } catch { /* this part does not exist: try its parent */ }
+    const parent = path.dirname(at);
+    if (parent === at) break;
+    rest.unshift(path.basename(at));
+    at = parent;
+  }
+  return file;
 }
 
 /** True when `rel` is one of `paths` or under one of them. Null means everything is. */
@@ -399,6 +505,11 @@ export async function review(rt: V3Runtime, request: ReviewRequest): Promise<Rev
       input: [...history.map(e => e.role === "user" ? userText(e.text) : assistantText(e.text)), userText(ask)],
     });
     const sent = await sendStep(rt, ctx, 0, body, redactions);
+    // A reasoning model can spend its whole output allowance before it writes any text. That is not a provider error.
+    if (sent.response.text.length === 0 && sent.response.truncated === true) {
+      refuse("bad_response", "The model used its whole output allowance before it wrote an answer, so there is no review.",
+        "Ask again about fewer files or a narrower question.");
+    }
     const answer = returnToHarness(rt, ctx, 0, sent.response.text);
 
     // What is remembered is the question, not the files: the next turn sends the files as they are then.

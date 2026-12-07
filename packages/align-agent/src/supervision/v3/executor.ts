@@ -21,6 +21,8 @@ export function executorMain(): void {
   const MAX_RUN_OUTPUT = 64 * 1024;
   const MAX_MANIFEST = 50_000;
   const MAX_HASH_BYTES = 8 * 1024 * 1024;
+  /** How long output may keep arriving after the shell has ended before the answer goes without it. */
+  const DRAIN_MS = 1000;
 
   type Json = Record<string, unknown>;
 
@@ -82,6 +84,16 @@ export function executorMain(): void {
       bytes += Buffer.byteLength(line) + 1;
       if (bytes > MAX_READ_BYTES) break;
       picked.push(line);
+    }
+    if (picked.length === 0 && next <= lines.length) {
+      // The first line asked for is itself over the limit. Its start is returned, cut between characters, and the
+      // next read begins at the line after it, so reading always moves forward.
+      const line = Buffer.from(lines[next - 1] as string, "utf8");
+      let end = MAX_READ_BYTES;
+      while (end > 0 && (line[end]! & 0xc0) === 0x80) end--;
+      const text = `${line.subarray(0, end).toString("utf8")}\n[line ${next} is longer than 64 KB and was cut here; the run tool can read the rest]`;
+      next++;
+      return { text, start_line: start, total_lines: lines.length, truncated: next <= lines.length, next_line: next <= lines.length ? next : null };
     }
     return { text: picked.join("\n"), start_line: start, total_lines: lines.length, truncated: next <= lines.length, next_line: next <= lines.length ? next : null };
   }
@@ -149,13 +161,26 @@ export function executorMain(): void {
     child.stderr.on("data", take);
     let timedOut = false;
     const kill = () => { try { process.kill(-(child.pid as number), "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch { /* gone */ } } };
-    const timer = setTimeout(() => { timedOut = true; kill(); }, timeoutMs);
+    let drain: ReturnType<typeof setTimeout> | null = null;
+    // The answer is due when the shell ends, not when every holder of its output pipes lets go. Whatever the shell left
+    // running in its group is killed then. A process that left the group can keep the pipes open, so the output still
+    // in flight gets DRAIN_MS, and then the answer goes without it.
+    const ended = (code: number | null, signal: string | null) => {
+      clearTimeout(timer);
+      kill();
+      if (!drain) drain = setTimeout(() => finish(code, signal), DRAIN_MS);
+    };
+    // timed_out is set only when the timer is what ended the shell.
+    const timer = setTimeout(() => { timedOut = true; kill(); ended(null, "SIGKILL"); }, timeoutMs);
     let finished = false;
     const finish = (code: number | null, signal: string | null, error?: string) => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
+      if (drain) clearTimeout(drain);
       kill();
+      child.stdout.destroy();
+      child.stderr.destroy();
       const truncated = total > head.length + tail.length;
       const output = truncated
         ? head.toString("utf8") + `\n[... ${total - head.length - tail.length} bytes left out ...]\n` + tail.toString("utf8")
@@ -163,6 +188,7 @@ export function executorMain(): void {
       done({ exit_code: code, signal, timed_out: timedOut, output: error ? `${output}${error}` : output, truncated });
     };
     child.on("error", err => finish(null, null, String(err.message)));
+    child.on("exit", (code, signal) => ended(code, signal));
     child.on("close", (code, signal) => finish(code, signal));
   }
 

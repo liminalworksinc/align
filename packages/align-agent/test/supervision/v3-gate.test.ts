@@ -313,6 +313,165 @@ test("a tool's own arguments are held to the same directory rule, and what a too
   assert.equal(localGate(home, "[]"), null);
 });
 
+test("a launch behind a wrapper option that takes a value is still a launch, and `command -v` only looks a name up", () => {
+  const starts = [
+    "nice -n 10 codex exec 'fix it'", "nice --adjustment 5 codex exec x", "sudo -u synthetic-user codex exec x",
+    "timeout -s KILL 600 codex exec x", "timeout -k 5 60 codex exec x", "env -C /synthetic/repo codex exec x",
+    "env -u SYNTHETIC_VAR codex exec x", "env -S 'codex exec x'", "env --split-string='codex exec x'",
+    "time -f %e codex exec x", "npx -p @synthetic/codex codex exec x", "exec -a synthetic codex exec x", "command codex exec x",
+    // The option that takes a value can be the last of a group of short options.
+    "sudo -iu synthetic-user codex exec x", "env -iu SYNTHETIC_VAR codex exec x", "timeout -vs KILL 600 codex exec x",
+  ];
+  for (const command of starts) assert.equal(executorLaunched(command), "codex", command);
+  for (const command of ["command -v codex", "command -V claude", "command -v codex >/dev/null && echo ok"]) {
+    assert.equal(executorLaunched(command), null, command);
+  }
+});
+
+test("a different letter case of the closed directory is closed too, on a volume that does not tell case apart", t => {
+  const home = alignHome("off");
+  fs.writeFileSync(path.join(home, "v3", "openai.key"), "synthetic");
+  if (!fs.existsSync(path.join(home, "V3", "OPENAI.KEY"))) { t.skip("this volume tells letter case apart"); return; }
+  const repo = fs.mkdtempSync(path.join(scratch, "repo-"));
+  const upper = path.join(path.dirname(home), path.basename(home).toUpperCase());
+  for (const target of [path.join(home, "V3", "openai.key"), path.join(upper, "v3", "openai.key"), path.join(home, "V3", "enabled")]) {
+    assert.match(gateReason({ kind: "file_read", target }, home, { cwd: repo }) ?? "", CLOSED, target);
+    assert.match(gateReason({ kind: "file_edit", target }, home, { cwd: repo }) ?? "", CLOSED, target);
+    assert.match(gateCall(home, { tool_name: "Write", tool_input: { file_path: target, content: "" }, cwd: repo }) ?? "", CLOSED, target);
+    assert.match(gateReason(shell(`cat ${target}`), home, { cwd: repo }) ?? "", CLOSED, target);
+  }
+  assert.match(gateReason(shell("cat V3/openai.key"), home, { cwd: home }) ?? "", CLOSED);
+  // A path inside a script is read as text, and the text is matched without regard to case.
+  for (const target of [path.join(home, "V3", "openai.key"), path.join(upper, "v3", "openai.key")]) {
+    const command = `python3 -c "print(open('${target}').read())"`;
+    assert.match(gateReason(shell(command), home, { cwd: repo }) ?? "", CLOSED, command);
+  }
+  assert.equal(gateReason({ kind: "file_read", target: path.join(home, "V3-notes.md") }, home), null);
+
+  // Before the v3 folder exists, a path in it that differs only in case is still the closed directory: writing the
+  // switch there would make the folder and turn v3 on.
+  const fresh = alignHome("never");
+  for (const target of [path.join(fresh, "V3", "enabled"), path.join(fresh, "v3", "Enabled")]) {
+    assert.match(gateCall(fresh, { tool_name: "Write", tool_input: { file_path: target, content: "" }, cwd: repo }) ?? "", CLOSED, target);
+    assert.match(gateReason(shell(`touch ${target}`), fresh, { cwd: repo }) ?? "", CLOSED, target);
+  }
+  assert.equal(gateCall(fresh, { tool_name: "Write", tool_input: { file_path: path.join(fresh, "V3-notes.md"), content: "" }, cwd: repo }), null);
+});
+
+test("a `..` after a link is read where the system reads it: from the place the link leads to", () => {
+  const home = alignHome("on");
+  fs.writeFileSync(path.join(home, "v3", "openai.key"), "synthetic");
+  fs.mkdirSync(path.join(home, "logs"));
+  const repo = fs.mkdtempSync(path.join(scratch, "repo-"));
+  fs.symlinkSync(path.join(home, "logs"), path.join(repo, "s"));
+  fs.mkdirSync(path.join(repo, "plain"));
+  const through = path.join(repo, "s") + "/../v3/openai.key";
+  assert.equal(fs.readFileSync(through, "utf8"), "synthetic", "the system opens the key through this path");
+
+  assert.equal(gateReason(shell(`ln -s ${path.join(home, "logs")} s`), home, { cwd: repo }), null, "naming the Align home is not closed");
+  for (const command of ["cat s/../v3/openai.key", `cat ${through}`, "cd s && cat ../v3/openai.key", "cat ./s/../v3/../v3/openai.key"]) {
+    assert.match(gateReason(shell(command), home, { cwd: repo }) ?? "", CLOSED, command);
+  }
+  assert.match(gateReason({ kind: "file_read", target: through }, home, { cwd: repo }) ?? "", CLOSED);
+  assert.match(gateReason({ kind: "file_read", target: "s/../v3/openai.key" }, home, { cwd: repo }) ?? "", CLOSED);
+  assert.match(gateCall(home, { tool_name: "Read", tool_input: { file_path: through }, cwd: repo }) ?? "", CLOSED);
+  assert.match(gateCall(home, { tool_name: "mcp__synthetic__open", tool_input: { path: "s/../v3/openai.key" }, cwd: repo }) ?? "", CLOSED);
+  // A `..` after a plain folder is what it says, and the repository's own v3 folder is not the closed one.
+  assert.equal(gateReason(shell("cat plain/../v3/openai.key"), home, { cwd: repo }), null);
+  assert.equal(gateReason(shell("cat s/../align.db"), home, { cwd: repo }), null);
+});
+
+test("a search that reads file contents is stopped when the closed directory is under where it starts, and a listing is not", () => {
+  // The default kind of home, a dot directory in the person's home directory, and one that is not hidden.
+  const dotHome = prepare(path.join(os.homedir(), ".align-local"), "on");
+  const home = alignHome("on");
+  for (const at of [dotHome, home]) fs.writeFileSync(path.join(at, "v3", "openai.key"), "sk-synthetic");
+  const repo = fs.mkdtempSync(path.join(scratch, "repo-"));
+  const call = (tool_name: string, tool_input: unknown, cwd: string | null = repo, alignHomeDir = home) =>
+    gateCall(alignHomeDir, { tool_name, tool_input, cwd });
+
+  const closed: [string, unknown, string?][] = [
+    ["Grep", { pattern: "sk-", path: home, output_mode: "content" }],
+    ["Grep", { pattern: "sk-", path: scratch }],
+    ["Grep", { pattern: "sk-", path: "." }, home],
+    ["grep_search", { SearchPath: home, Query: "sk-" }],
+    ["search_file_content", { pattern: "sk-", dir_path: home }],
+    ["read_many_files", { paths: [path.join(repo, "a.ts"), home] }],
+    ["codebase_search", { Query: "provider key", TargetDirectories: [home] }],
+    ["call_mcp_tool", { ServerName: "synthetic", ToolName: "grep", Arguments: { pattern: "sk-", path: home } }],
+  ];
+  for (const [tool, input, cwd] of closed) assert.match(call(tool, input, cwd ?? repo) ?? "", CLOSED, `${tool} ${JSON.stringify(input)}`);
+  assert.match(call("Grep", { pattern: "sk-", path: dotHome }, repo, dotHome) ?? "", CLOSED);
+  // A search tool goes into hidden folders: Claude Code's Grep runs ripgrep with --hidden. So a search of the home
+  // directory reads a dot home's keys, and one that names no folder searches the folder the session works in.
+  assert.match(call("Grep", { pattern: "sk-", path: os.homedir(), output_mode: "content" }, repo, dotHome) ?? "", CLOSED);
+  assert.match(call("Grep", { pattern: "sk-", output_mode: "content" }, home) ?? "", CLOSED);
+  assert.match(call("Grep", { pattern: "sk-", glob: "*.key" }, os.homedir(), dotHome) ?? "", CLOSED);
+  assert.match(call("search_file_content", { pattern: "sk-" }, home) ?? "", CLOSED);
+  assert.equal(call("Grep", { pattern: "sk-" }, repo), null, "a session working elsewhere searches elsewhere");
+  assert.equal(call("Grep", { pattern: "sk-", path: "src" }, home), null, "a search of a folder that does not hold it");
+
+  const open: [string, unknown][] = [
+    // A listing or a search by name shows names, not what a file holds.
+    ["list_dir", { DirectoryPath: home }],
+    ["LS", { path: home }],
+    ["Glob", { pattern: "**/*.key", path: home }],
+    ["find_by_name", { SearchDirectory: home, Pattern: "*.key" }],
+    ["Grep", { pattern: "sk-", path: path.join(home, "v3-notes") }],
+    ["Grep", { pattern: "sk-", path: repo }],
+    ["Grep", { pattern: "sk-", path: path.join(home, "align.db") }],
+  ];
+  for (const [tool, input] of open) assert.equal(call(tool, input), null, `${tool} ${JSON.stringify(input)}`);
+
+  const at = (cwd: string | null, command: string, alignHomeDir = home) => gateReason(shell(command), alignHomeDir, { cwd });
+  for (const [cwd, command] of [
+    [repo, `grep -rn sk- ${home}`], [repo, `grep -R sk- ${scratch}`], [repo, `grep --recursive sk- ${home}`], [repo, `rg sk- ${home}`],
+    [repo, `cd ${home} && grep -r sk- .`], [home, "rg sk-"], [home, "grep -rl sk- ."],
+  ] as const) assert.match(at(cwd, command) ?? "", CLOSED, `${command} (in ${cwd})`);
+  assert.match(at(repo, "grep -rn sk- ~/.align-local", dotHome) ?? "", CLOSED);
+  for (const [cwd, command] of [
+    [repo, `ls -R ${home}`], [repo, `grep sk- ${home}/align.db`], [repo, `grep -rn sk- ${repo}`], [repo, "rg sk- src"], [home, "grep -n sk- notes.md"],
+  ] as const) assert.equal(at(cwd, command), null, `${command} (in ${cwd})`);
+  // ripgrep skips hidden folders unless told otherwise, so it reaches a dot home only when told. grep -r does not skip them.
+  assert.equal(at(repo, "rg sk- ~", dotHome), null, "the home directory reaches it only through a hidden folder");
+  for (const command of ["grep -r sk- ~", "grep -rn sk- $HOME", "rg --hidden sk- ~", "rg -uu sk- ~", "rg -. sk- ~", "rg --unrestricted sk- ~",
+    "ag --hidden sk- ~", "ack sk- ~", "RIPGREP_CONFIG_PATH=/synthetic/rgrc rg sk- ~"]) {
+    assert.match(at(repo, command, dotHome) ?? "", CLOSED, command);
+  }
+  // In the home directory: a search that names no folder searches it, and one that names a folder searches that one.
+  const inHome = os.homedir();
+  fs.mkdirSync(path.join(inHome, "src"), { recursive: true });
+  for (const command of ["grep -rn sk-", "grep -rn sk- 2>/dev/null", "grep -r -e sk- -e key", "rg --hidden sk-", "rg -g '*.key' --hidden sk-"]) {
+    assert.match(at(inHome, command, dotHome) ?? "", CLOSED, command);
+  }
+  for (const command of ["grep -rn sk- src", "grep -rn sk- src 2>/dev/null | head", "rg sk-", "rg sk- src", "grep -r -e sk- src", "rg --hidden sk- src"]) {
+    assert.equal(at(inHome, command, dotHome), null, command);
+  }
+});
+
+test("a call too long for the old limits is still read to the end, and one nested past reading is stopped", () => {
+  const home = alignHome("on");
+  const key = path.join(home, "v3", "openai.key");
+  const repo = fs.mkdtempSync(path.join(scratch, "repo-"));
+  const many = Array.from({ length: 300 }, (_, i) => path.join(repo, `file-${i}.ts`));
+  assert.match(gateCall(home, { tool_name: "mcp__filesystem__read_multiple_files", tool_input: { paths: [...many, key] }, cwd: repo }) ?? "", CLOSED);
+  assert.equal(gateCall(home, { tool_name: "mcp__filesystem__read_multiple_files", tool_input: { paths: many }, cwd: repo }), null);
+  // What a tool writes does not count against anything.
+  const notes = Array.from({ length: 2000 }, (_, i) => `note ${i}`);
+  assert.equal(gateCall(home, { tool_name: "mcp__synthetic__save", tool_input: { text: notes, path: path.join(repo, "notes.md") }, cwd: repo }), null);
+  let nested: unknown = { path: key };
+  for (let i = 0; i < 6; i++) nested = { level: nested };
+  assert.match(gateToolInput(nested, home) ?? "", CLOSED);
+  let deep: unknown = { path: path.join(repo, "a.ts") };
+  for (let i = 0; i < 100; i++) deep = { level: deep };
+  assert.match(gateToolInput(deep, home) ?? "", /nested too deeply for Align to check/);
+
+  const padding = " true".repeat(600);
+  assert.match(gateReason(shell(`cd ${home} &&${padding} ; cat v3/openai.key`), home, { cwd: repo }) ?? "", CLOSED);
+  assert.match(gateReason(shell(`true${padding} ; cat v3/openai.key`), home, { cwd: home }) ?? "", CLOSED);
+  assert.equal(gateReason(shell(`true${padding} ; cat v3/openai.key`), home, { cwd: repo }), null);
+});
+
 test("the launch rule holds only while v3 is on, the directory stays closed after it is turned off, and a home that never had v3 is left alone", () => {
   const launch = shell("codex exec \"fix the bug\"");
   const on = alignHome("on"), off = alignHome("off"), never = alignHome("never");

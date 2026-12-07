@@ -1,6 +1,7 @@
 // Every connection in this file stays on numeric loopback. The key is a fake and the certificate is made at test time.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import dns from "node:dns";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -300,6 +301,63 @@ describe("httpsTransport against a local TLS server", { skip }, () => {
     assert.equal(held.length, 1, "the connection was made and then abandoned");
     assert.deepEqual(await send(local({ port: await closedPort() }), gate.check, 2_000), NO_SEND);
     assert.equal(gate.calls, 0);
+  });
+
+  test("connecting has its own short deadline, and the answer may take the rest of the wait", async t => {
+    const held: net.Socket[] = [];
+    const silent = net.createServer(socket => { held.push(socket); socket.on("error", () => { /* Client gave up. */ }); });
+    await new Promise<void>(resolve => { silent.listen(0, LOOPBACK, () => resolve()); });
+    t.after(() => new Promise<void>(resolve => { for (const socket of held) socket.destroy(); silent.close(() => resolve()); }));
+    const silentPort = (silent.address() as net.AddressInfo).port;
+    const gate = countingGate();
+    const started = Date.now();
+    assert.deepEqual(await send(local({ port: silentPort }, { connectTimeoutMs: 300 }), gate.check, 10_000), NO_SEND);
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= 250 && elapsed < 3_000, `gave up connecting after ${elapsed} ms`);
+    assert.equal(gate.calls, 0);
+
+    // A slow answer is still an answer: the connect deadline ends once the body is written.
+    const server = await startServer(t, (_req, res) => { setTimeout(() => json(res, 200, replyBody), 900); });
+    const result = await send(local(server, { connectTimeoutMs: 300 }), allow, 5_000);
+    assert.equal(result.send, "sent");
+    assert.ok(result.body?.equals(replyBody));
+  });
+
+  test("a connection that is slow to open is waited for, not dropped for the next address", async t => {
+    // One name with two addresses: the local server, then one where nothing listens. Node gives each address a short
+    // time and drops the attempt it was waiting on. Here that time is 10 ms, and the process is busy for 80 ms just
+    // after the first attempt starts, as on a loaded machine or a slow network. A transport that relied on Node's time
+    // would drop the good address, fail on the other and send nothing.
+    const server = await startServer(t, replyOk);
+    const lookup = dns.lookup;
+    const attemptMs = net.getDefaultAutoSelectFamilyAttemptTimeout();
+    const trying = net.getDefaultAutoSelectFamily();
+    t.after(() => {
+      dns.lookup = lookup;
+      net.setDefaultAutoSelectFamilyAttemptTimeout(attemptMs);
+      net.setDefaultAutoSelectFamily(trying);
+    });
+    // Trying each address in turn is Node's default. It is set here so a machine that turned it off runs the same test.
+    net.setDefaultAutoSelectFamily(true);
+    net.setDefaultAutoSelectFamilyAttemptTimeout(10);
+    let lookups = 0;
+    type Answer = (err: Error | null, addresses: { address: string; family: number }[]) => void;
+    dns.lookup = ((_name: string, _options: unknown, callback: Answer) => {
+      lookups++;
+      process.nextTick(() => {
+        callback(null, [{ address: LOOPBACK, family: 4 }, { address: "::1", family: 6 }]);
+        const until = Date.now() + 80;
+        while (Date.now() < until) { /* Busy. */ }
+      });
+    }) as unknown as typeof dns.lookup;
+    const testEndpoint = { host: "align-test.invalid", port: server.port, ca: serverCert!.cert, servername: SERVERNAME };
+    const gate = countingGate();
+    const result = await send(local(server, { testEndpoint }), gate.check);
+    assert.equal(lookups, 1, "the name was looked up through the replaced lookup");
+    assert.equal(result.send, "sent");
+    assert.ok(result.body?.equals(replyBody));
+    assert.equal(gate.calls, 1);
+    assert.equal(server.connections, 1);
   });
 
   test("an untrusted certificate gives no_send before the gate runs", async t => {

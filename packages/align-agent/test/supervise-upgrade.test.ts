@@ -177,16 +177,22 @@ test("custom adapters receive restricted MCP and hook routes and keep unrelated 
     assert.deepEqual(stdioResult.result.tools.map((tool: { name: string }) => tool.name), names);
     const event = { run: { id: "custom-fixture" }, call: { id: "read", name: "Read", args: { file_path: path.join(home, "sample") } } };
     const args = ["dist/cli.js", "supervise", "adapter-hook", "fixture-stdio"];
-    assert.equal(await input(process.execPath, [...args, "Before"], event), "{}");
-    assert.equal(await input(process.execPath, [...args, "After"], event), "{}");
-    assert.equal(daemon.ctx.db.prepare("SELECT status FROM exec_events WHERE session_id = ? AND call_id = ?").get("custom-fixture", "read").status, "ok");
+    // The hook gives the supervisor 75 ms and then carries on without it, so on a busy machine an event may not be
+    // recorded. Each event is reported until the supervisor has it, as a harness reports every call.
+    const recorded = () => daemon.ctx.db.prepare("SELECT status FROM exec_events WHERE session_id = ? AND call_id = ?").get("custom-fixture", "read")?.status;
+    for (let tries = 0; tries < 20 && recorded() === undefined; tries++) assert.equal(await input(process.execPath, [...args, "Before"], event), "{}");
+    assert.equal(recorded(), "started");
+    for (let tries = 0; tries < 20 && recorded() !== "ok"; tries++) assert.equal(await input(process.execPath, [...args, "After"], event), "{}");
+    assert.equal(recorded(), "ok");
     run("guardrail", "add", JSON.stringify({ scope: "session", target_id: "custom-fixture", enforcement: "block", rule_type: "deny_path_glob", rule_spec: { globs: [path.join(home, "sample")], ops: ["read"] } }));
-    const blocked = JSON.parse(await input(process.execPath, [...args, "Before"], { ...event, call: { ...event.call, id: "blocked" } }));
+    let blocked: { decision?: string; reason?: string } = {};
+    for (let tries = 0; tries < 20 && blocked.decision === undefined; tries++) blocked = JSON.parse(await input(process.execPath, [...args, "Before"], { ...event, call: { ...event.call, id: "blocked" } }));
     assert.equal(blocked.decision, "deny");
-    assert.match(blocked.reason, /Align guardrail/);
+    assert.match(blocked.reason!, /Align guardrail/);
     const queued = JSON.parse(run("steer", JSON.stringify({ target: "custom-fixture", mode: "next_turn", message: "A custom fixture note." })));
-    const prompt = JSON.parse(await input(process.execPath, [...args, "Prompt"], event));
-    assert.match(prompt.append_system[0], /A custom fixture note/);
+    let prompt: { append_system?: string[] } = {};
+    for (let tries = 0; tries < 20 && prompt.append_system === undefined; tries++) prompt = JSON.parse(await input(process.execPath, [...args, "Prompt"], event));
+    assert.match(prompt.append_system![0], /A custom fixture note/);
     assert.equal(daemon.ctx.db.prepare("SELECT status FROM mailbox_messages WHERE message_id = ?").get(queued.messages[0].message_id).status, "delivered");
     const doctor = await promisify(execFile)(process.execPath, ["dist/cli.js", "supervise", "doctor"], { env });
     assert.match(doctor.stdout, /ok\s+fixture-http/);

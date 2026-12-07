@@ -19,7 +19,7 @@ export function gateCall(alignHomeDir: string, call: GatedCall): string | null {
     // A Codex code-mode script is one tool call that names many commands and files: each of them is checked.
     const items = [...normalizeTool(call.tool_name, call.tool_input, call.cwd).items,
       ...(isCodeModeScript(call.tool_name, call.tool_input) ? normalizeTool(call.tool_name, call.tool_input, call.cwd, { expandCodeMode: true }).items : [])];
-    return gateToolCall({ items, input: call.tool_input }, alignHomeDir, { cwd: call.cwd, on: v3SwitchedOn(alignHomeDir) });
+    return gateToolCall({ items, input: call.tool_input, tool: call.tool_name }, alignHomeDir, { cwd: call.cwd, on: v3SwitchedOn(alignHomeDir) });
   } catch {
     return null;
   }

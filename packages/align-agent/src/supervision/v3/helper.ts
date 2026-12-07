@@ -2,6 +2,7 @@
 // Nothing here decides anything on its own. A decision counts only after rules.ts has checked it against its
 // challenge and consumed that challenge.
 import { execFile } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { createHash, createPublicKey, verify } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 import fs from "node:fs";
@@ -140,19 +141,62 @@ function parseLine(stdout: unknown): Readonly<Record<string, unknown>> | null {
   }
 }
 
-/** Run the helper with an argument vector (no shell), a reduced environment, a time limit and an output limit. */
-function runHelper(binary: string, args: readonly string[], timeoutMs: number): Promise<HelperRun> {
+/**
+ * Each helper whose window is open, with the folder of its challenge. When this process exits, the windows close and
+ * the folders go with it: an answer given after that would reach no one, and the folder holds the request's text.
+ */
+const openWindows = new Map<ChildProcess, string>();
+let closesOnExit = false;
+
+function closeOnExit(): void {
+  if (closesOnExit) return;
+  closesOnExit = true;
+  process.on("exit", () => {
+    for (const [child, dir] of openWindows) {
+      try { child.kill("SIGKILL"); } catch { /* It has already gone. */ }
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* Removed later by sweepStale. */ }
+    }
+  });
+}
+
+/**
+ * Remove the challenge folders a process left when it ended without its exit handler, for example when it was killed.
+ * Only folders older than the longest a window can stay open: one that is newer may belong to another process that
+ * is still showing it. Best effort.
+ */
+function sweepStale(tmpDir: string): void {
+  let names: string[];
+  try { names = fs.readdirSync(tmpDir); } catch { return; }
+  const now = Date.now();
+  for (const name of names) {
+    if (!name.startsWith("challenge-")) continue;
+    const dir = path.join(tmpDir, name);
+    try {
+      const stat = fs.lstatSync(dir);
+      if (stat.isDirectory() && now - stat.mtimeMs > MAX_WINDOW_MS + EXIT_GRACE_MS) fs.rmSync(dir, { recursive: true, force: true });
+    } catch { /* Best effort. */ }
+  }
+}
+
+/**
+ * Run the helper with an argument vector (no shell), a reduced environment, a time limit and an output limit. `dir`
+ * is the folder of its challenge, removed with the helper if this process exits first.
+ */
+function runHelper(binary: string, args: readonly string[], timeoutMs: number, dir: string): Promise<HelperRun> {
   return new Promise(resolve => {
     try {
       const child = execFile(binary, [...args], {
         timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: MAX_STDOUT_BYTES, env: helperEnv(), encoding: "utf8",
         shell: false, windowsHide: true,
       }, (error, stdout) => {
+        openWindows.delete(child);
         if (!error) return resolve({ code: 0, line: parseLine(stdout) });
         const failure = error as { code?: unknown; killed?: boolean; signal?: unknown };
         const exited = typeof failure.code === "number" && !failure.killed && !failure.signal;
         resolve({ code: exited ? failure.code as number : null, line: exited ? parseLine(stdout) : null });
       });
+      closeOnExit();
+      openWindows.set(child, dir);
       // The helper reads nothing from stdin. Close it, and ignore a write error if the helper has already gone.
       child.stdin?.on("error", () => {});
       child.stdin?.end();
@@ -245,6 +289,7 @@ function enrollOutcome(run: HelperRun): EnrollOutcome {
  */
 export function swiftHelper(options: SwiftHelperOptions): HelperPort {
   const { binary, keyPath, tmpDir } = options;
+  sweepStale(tmpDir);
 
   /** Write the challenge where only this user can read it, show its window, and remove the file afterwards. */
   async function showWindow<T>(challenge: Challenge, argsFor: (file: string) => string[], read: (run: HelperRun) => T,
@@ -257,12 +302,13 @@ export function swiftHelper(options: SwiftHelperOptions): HelperPort {
       if (remaining <= 0) return timeout;
       const body = encodeChallenge(challenge);
       fs.mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
+      sweepStale(tmpDir);
       dir = fs.mkdtempSync(path.join(tmpDir, "challenge-"));
       fs.chmodSync(dir, 0o700);
       const file = path.join(dir, "challenge.json");
       fs.writeFileSync(file, body, { mode: 0o600, flag: "wx" });
       fs.chmodSync(file, 0o600);
-      return read(await runHelper(binary, argsFor(file), Math.min(remaining, MAX_WINDOW_MS) + EXIT_GRACE_MS));
+      return read(await runHelper(binary, argsFor(file), Math.min(remaining, MAX_WINDOW_MS) + EXIT_GRACE_MS, dir));
     } catch {
       return unavailable;
     } finally {
