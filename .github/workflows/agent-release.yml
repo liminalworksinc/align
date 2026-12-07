@@ -17,7 +17,7 @@ jobs:
       attestations: write
     defaults:
       run:
-        working-directory: components/legacy-project-wrapper/implementation/packages/align-agent
+        working-directory: packages/align-agent
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

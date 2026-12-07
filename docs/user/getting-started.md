@@ -10,26 +10,25 @@ The local `align` CLI pairs your computer, delivers launched goal updates and st
 
 ## Installation
 
-Align's implementation lives in `components/legacy-project-wrapper/implementation/` and requires Node.js 24 or later. See `components/legacy-project-wrapper/implementation/README.md` for full local mode and hosted mode configuration details. Standalone packaging and service distribution are tracked in [active work](../roadmap/active-work.md).
+Align runs from the repository root and requires Node.js 24 or later. See the [root README](../../README.md) for full local mode and hosted mode configuration details. Standalone packaging and service distribution are tracked in [active work](../roadmap/active-work.md).
 
 ### Run the web app in local mode
 
 Local mode binds `127.0.0.1:3100` (loopback only), stores state in a single SQLite file at `data/v2/align.sqlite` (or `$ALIGN_DATA_DIR/v2/align.sqlite`), and creates a local owner account (`owner@align.localhost`, or `ALIGN_LOCAL_OWNER_EMAIL`):
 
 ```sh
-cd components/legacy-project-wrapper/implementation
 npm ci
 npm run dev        # or: npm run build && npm start
 ```
 
 On startup, the server prints a one-time sign-in link (also written to `data/v2/sign-in.txt`). Open the link in a browser, enter the 6-digit code, and create a workspace or the built-in Northstar sample workspace on `/app`. Verify readiness with `curl -sf http://127.0.0.1:3100/app/sign-in >/dev/null`. To generate a fresh code while the server is running, run `npm run sign-in-link`. Delete `data/` to reset local state.
 
-For hosted mode deployments (`HOSTED=1`), set `ALIGN_HOSTS`, `ALIGN_PUBLIC_ORIGIN`, `ALIGN_SECRET`, `BETTER_AUTH_SECRET`, `ALIGN_DATA_DIR` (outside the app directory), and a sign-in provider (email API or Google/GitHub OAuth). See `components/legacy-project-wrapper/implementation/docs/HOSTING.md` for container image, volume, and rollback instructions.
+For hosted mode deployments (`HOSTED=1`), set `ALIGN_HOSTS`, `ALIGN_PUBLIC_ORIGIN`, `ALIGN_SECRET`, `BETTER_AUTH_SECRET`, `ALIGN_DATA_DIR` (outside the app directory), and a sign-in provider (email API or Google/GitHub OAuth). See [HOSTING.md](../HOSTING.md) for container image, volume, and rollback instructions.
 
 ### Build and pair the `align` CLI
 
 ```sh
-cd components/legacy-project-wrapper/implementation/packages/align-agent
+cd packages/align-agent
 npm ci && npm run build
 node dist/cli.js login --server http://127.0.0.1:3100   # approve the code at /app/device
 node dist/cli.js install                                # install Claude Code and Codex hooks
@@ -68,32 +67,13 @@ The older `align v3 <subcommand>` prefix remains available as a compatibility al
 
 ## Development workflow
 
-This project uses [Literate AI](https://github.com/jordanhubbard/literate-ai) to keep specifications in `specs/align/` as durable authority alongside the implementation in `components/legacy-project-wrapper/implementation/`. The commands below are for contributors, not end users.
+Behavioral specifications live in `specs/align/` alongside the Next.js app (`app/`, `lib/`), the local `align` CLI (`packages/align-agent/`), and the stdio MCP bridge (`packages/align-connect/`). See [AGENTS.md](../../AGENTS.md) for contributor invariants.
 
-Validate project authority, locks, and the Align specification corpus using the pinned CLI wrapper (writes nothing and calls no model):
+Run the verification suite from a git worktree at the repository root:
 
-```console
-./scripts/litai.sh verify --gate authority --gate locks --gate source-intelligence --gate html-observability
-./scripts/litai.sh spec validate specs/align --id-prefix align
-```
-
-Run the implementation test suite from `components/legacy-project-wrapper/implementation/`:
-
-```console
+```sh
 npm run lint
 npx next typegen && npx tsc --noEmit
+node scripts/check-docs.mjs
 npm test
 ```
-
-```mermaid
-flowchart LR
-    Spec[Specification] --> Recipe((Exact recipe))
-    Flavor[Selected Flavors] --> Recipe
-    Skill[Pinned skills] --> Recipe
-    Workflow[Workflow] --> Recipe
-    Route[Routing] --> Recipe
-    Recipe --> Source[Disposable source + tests + SBOM]
-    Source --> Build[Authorized build and verification]
-```
-
-`+flavor` selects a variation and `-flavor` removes one. Explicit Component and Flavor requirements outrank defaults, so `-bazel` removes the scaffold's Bazel preference before prompt assembly. Read the [framework flow](framework-flow.md) before adding a lifecycle driver that compiles or runs generated source, and use the [project map](project-layout.md) to change the owning artifact.

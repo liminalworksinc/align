@@ -5,8 +5,19 @@ Align keeps your team and your coding apps aligned with the approved plan. Team 
 Start with [getting started](user/getting-started.md) for local mode and hosted mode setup, CLI pairing, isolated reviews, and daily usage.
 See [active work](roadmap/active-work.md) for current development status and [archived 2026 Q4 completed work](history/roadmap/2026-q4-completed.md) for closed milestones.
 
-## Design and roadmap references
+## Operations, protocols, and trust
 
+- [Hosting guide](HOSTING.md): Docker image, Fly.io deployment, volumes, and rollback
+- [MCP setup](MCP.md): connecting AI apps via `/api/mcp` and `packages/align-connect`
+- [Retention schedule](RETENTION.md): automated data purge and rollup rules
+- [Allocation experiment](ALLOCATION_EXPERIMENT.md): agent-time target shares and steering
+- [Wire contract (v2)](v2/WIRE.md): HTTP API contract used by the `align` CLI
+- [Security and trust pack](trust/security-overview.md): security overview, [privacy policy](trust/privacy-policy.md), [subprocessors](trust/subprocessors.md), [DPA](trust/dpa.md), and [questionnaire](trust/questionnaire.md)
+- [Archived v1 docs](archive/README.md): notes from the retired first prototype
+
+## Specifications and design references
+
+- Behavioral specifications: [`specs/align/`](../specs/align/spec.md)
 - [Native rewrite program](roadmap/native-rewrite-program.md)
 - [Local coordination contract](roadmap/local-mvp-v3-contract.md)
 - [Pinned pre-build decision packet](roadmap/v3-pinned-review-packet.md)
@@ -14,38 +25,7 @@ See [active work](roadmap/active-work.md) for current development status and [ar
 - Coordination design pack: [coding-app UX](design/v3-harness-native-ux.md), [conversation walkthroughs](design/v3-magic-ux-flows.md), [UX-to-contract map](design/v3-ux-to-contract-map.md), and [ecosystem architecture](design/v3-ecosystem-architecture.md)
 - Archived review packets: [Sean pre-build review](history/v3-review/v3-sean-prebuild-review.md), [release review packet](history/v3-review/v3-release-review-packet.md), [coding-app critique](history/v3-review/v3-harness-native-critique.md), and [historical HTML critique](history/v3-review/v3-design-critique.md)
 
-## Development
-
-This project is built with [Literate AI](https://github.com/jordanhubbard/literate-ai). Specifications live in `specs/align/`.
-The [framework flow](user/framework-flow.md) explains the specification-led lifecycle,
-and the [project map](user/project-layout.md) identifies the authority for a change.
-
-```mermaid
-flowchart LR
-    Spec[Component specification] --> Plan[Resolved plan]
-    Flavor[Selected Flavors] --> Plan
-    Parent[Exact repository ancestor DAG] --> Plan
-    Default[Removable +make preference] -.-> Plan
-    Skill[Exact skills] --> Plan
-    Plan --> Generate[Disposable source]
-    Generate --> Verify[Validate, build, and test]
-```
-
-See [readable specifications](user/specifications.md),
-[models and generation](user/models-and-generation.md),
-[private test matrices](user/test-matrix.md),
-[security](user/security.md), [skill boundaries](architecture/skills.md), the
-[authority learning loop](architecture/authority-learning-loop.md), the
-[mission-specification map](architecture/mission-specification-composition.md), and the
-[traceability rule](architecture/design-traceability.md) when those concerns apply.
-
-Initialize from an organization or product repository with
-`litai init PATH --from URL[#REVISION]`. Literate AI resolves every ancestor without
-executing repository code, then records exact commits and inherited catalog provenance.
-Use `litai update` to re-resolve that chain and `litai reparent URL|none` to review an
-explicit parent change.
-
-## Adoption decisions
+## Decisions
 
 - [Legacy project lift-and-shift decision](decisions/0001-legacy-project-lift-and-shift.md)
 - [Native Literate AI rewrite decision](decisions/0002-native-literate-ai-rewrite.md)

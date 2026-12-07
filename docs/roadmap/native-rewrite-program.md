@@ -4,7 +4,7 @@
 - **Owning queue item:** [ADOPT-002](active-work.md#adopt-002-native-literate-ai-rewrite)
 - **Completion / archival evidence:** pending while ADOPT-002 remains open
 
-The retained implementation at `components/legacy-project-wrapper/implementation` remains source-authority
+The implementation at the repository root (formerly `components/legacy-project-wrapper/implementation`) remains source-authority
 until each boundary earns transfer under ADR 0002.
 
 ## Ordered work
