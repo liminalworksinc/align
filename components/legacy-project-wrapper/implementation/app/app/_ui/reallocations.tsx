@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { api, ApiError, Btn, Err, Field, Input, Loading, Note, Pill, sentence, TextArea, useAction, useApi, when } from "./kit";
 import { Panel, StatusPill, type StatusKind } from "./ds";
-import { NoticeBox, useNotice, type Notice } from "./crparts";
+import { NoticeBox, useNotice, type Notice } from "./notice";
 import type { Me } from "./server";
 import { COUNTER_SAME_AS_PROPOSAL } from "@/lib/v2/change-words.mts";
 import type { Goal, Reallocation, WsDetail } from "./types";

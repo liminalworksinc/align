@@ -1,4 +1,4 @@
-import { HttpError } from "../errors";
+import { HttpError } from "../v2/errors";
 
 // Per-client limits for the unauthenticated OAuth endpoints (in memory): registrations 20 an
 // hour, token calls 120 a minute, consent page views 30 a minute (each can fetch an app's client document). `client` is clientOf(req): Fly-Client-IP when hosted, "local" in Mode L.

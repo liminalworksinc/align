@@ -1,7 +1,7 @@
 "use client";
 import Link from "next/link";
 import { useMemo, useState, type ReactNode } from "react";
-import { useGoalTitles } from "../changes";
+import { useGoalTitles } from "../goal-titles";
 import type { ChangeRequest } from "../types";
 import { Compare } from "./compare";
 import { DECISION_LINK, DecisionLinks } from "./decision-links";

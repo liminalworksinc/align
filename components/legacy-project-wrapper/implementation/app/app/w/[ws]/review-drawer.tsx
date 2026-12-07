@@ -3,7 +3,7 @@ import type { ExpectationView } from "@/lib/v2/expectations";
 import { useLiveReload } from "../../_ui/live";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { useGoalTitles } from "../../_ui/changes";
+import { useGoalTitles } from "../../_ui/goal-titles";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { Drawer, ReviewActions, ReviewBody, type ReviewChoice } from "../../_ui/ds";
 import { crStatus } from "../../_ui/home/cr-status";

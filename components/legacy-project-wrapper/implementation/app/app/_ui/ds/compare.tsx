@@ -103,7 +103,7 @@ function Side({ field, v, other, side, titleOf, hidden }: { field: Field; v: unk
             {titleOf(id)}
           </Item>
         ))}
-        {hidden > 0 && <Item m={null}>{withHidden([], hidden)}</Item>}
+        {hidden > 0 && <Item m={null}>{list.length ? `and ${hidden === 1 ? "1 other goal" : `${hidden} other goals`} you can't see` : withHidden([], hidden)}</Item>}
       </ul>
     );
   }
@@ -155,11 +155,11 @@ export function Compare({ before, after, beforeLabel = "Before", afterLabel = "A
               <div className="px-3 pt-2.5 sm:py-2.5">
                 <p className="text-[14px] font-medium text-(--text-1)">{FIELD_LABEL[f]}</p>
               </div>
-              <div className="px-3 py-1.5 sm:border-l sm:border-(--line) sm:py-2">
+              <div data-side="approved" className="px-3 py-1.5 sm:border-l sm:border-(--line) sm:py-2">
                 <p className="px-2 text-[12.5px] text-(--text-3) sm:hidden">{beforeLabel}</p>
                 <Side field={f} v={b[f]} other={a[f]} side="before" titleOf={titleOf} hidden={hidden?.before ?? 0} />
               </div>
-              <div className="px-3 py-1.5 sm:border-l sm:border-(--line) sm:py-2">
+              <div data-side="proposed" className="px-3 py-1.5 sm:border-l sm:border-(--line) sm:py-2">
                 <p className="px-2 text-[12.5px] text-(--text-3) sm:hidden">{afterLabel}</p>
                 <Side field={f} v={a[f]} other={b[f]} side="after" titleOf={titleOf} hidden={hidden?.after ?? 0} />
               </div>

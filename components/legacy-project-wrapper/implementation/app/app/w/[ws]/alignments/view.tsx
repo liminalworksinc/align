@@ -4,7 +4,7 @@ import { PAGE_H1 } from "@/app/app/_ui/page-title";
 import { useState } from "react";
 import { api, ApiError, Btn, Err, Field, Loading, Pill, sentence, Shell, TextArea, useAction, useApi, when } from "../../../_ui/kit";
 import { Panel, StatusPill, type StatusKind } from "../../../_ui/ds";
-import { NoticeBox, useNotice } from "../../../_ui/crparts";
+import { NoticeBox, useNotice } from "../../../_ui/notice";
 import { ProposalsCard } from "../../../_ui/reallocations";
 import type { Me } from "../../../_ui/server";
 import type { Alignment, WsDetail } from "../../../_ui/types";

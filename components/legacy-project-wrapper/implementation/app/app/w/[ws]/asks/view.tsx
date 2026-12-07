@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { api, ApiError, Btn, Err, Field, Input, Loading, Note, Pill, Select, sentence, Shell, TextArea, useAction, useApi } from "../../../_ui/kit";
 import { Panel } from "../../../_ui/ds";
-import { NoticeBox, useNotice } from "../../../_ui/crparts";
+import { NoticeBox, useNotice } from "../../../_ui/notice";
 import type { Me } from "../../../_ui/server";
 import type { Goal, WsDetail } from "../../../_ui/types";
 import { isBlankText } from "@/lib/v2/text-core.mts";

@@ -5,7 +5,9 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ApiError, api, sentence } from "../kit";
 import { RequestPrecedents } from "../precedents";
+import { CounterInput } from "../propose-change";
 import type { ChangeFields, ChangeRequest, Goal } from "../types";
+import { hiddenGoals, withHidden } from "@/lib/v2/change-words.mts";
 import { changeWaits, launchWaits } from "@/lib/v2/home-core.mts";
 import { Compare } from "./compare";
 import { DECISION_LINK, DecisionLinks } from "./decision-links";
@@ -16,8 +18,8 @@ import { FORESIGHT_CHOICES, ForesightPanel, type ForesightChoice } from "./fores
 import { StatusPill, type StatusKind } from "./status-pill";
 import { when } from "@/lib/v2/when.mts";
 
-// A compact review of one change request (LIM-2472 workstream S), for both concepts in place of main's long decision
-// card (_ui/decide.tsx, _ui/changes.tsx, which stay the concepts'). Same rules and words as those files:
+// Canonical review UI for one change request, shared across the review drawer, decision record, decision page,
+// and goal detail page:
 //  - ReviewBody: who asked and when, the reason once, the diff (Compare), evidence with its class, what Align recorded
 //    about the goal when the revision was written (bound sessions only), and what it waits for and on whom
 //    (changeWaits / launchWaits, lib/v2/home-core.mts).
@@ -111,14 +113,48 @@ function Returned({ ws, cr, me }: { ws: string; cr: ChangeRequest; me: string })
 /** The request itself: everything a reviewer needs before choosing, nothing they don't. */
 /** `onDone`: called after an evidence link is added (or refused), to re-read the request; without it the Add evidence
  *  control isn't offered. */
-export function ReviewBody({ ws, cr, me, titleOf = (id) => id, onDone }: { ws: string; cr: ChangeRequest; me: string; titleOf?: (id: string) => string; onDone?: (report?: NonNullable<ExpectationView["outcome"]>) => void }) {
-  // Add evidence's result lives here, outside the can.add_evidence gate: a refusal re-reads the request, and the new
+export function ReviewBody({
+  ws,
+  cr,
+  me,
+  titleOf = (id) => id,
+  onDone,
+  embedded = false,
+}: {
+  ws: string;
+  cr: ChangeRequest;
+  me: string;
+  titleOf?: (id: string) => string;
+  onDone?: (report?: NonNullable<ExpectationView["outcome"]>) => void;
+  embedded?: boolean;
+}) {
+  // Add/remove evidence's result lives here, outside the can.add_evidence gate: a refusal re-reads the request, and the new
   // read may no longer allow adding (declined meanwhile), which unmounts the form but must not take its statement along.
   const [evNotice, setEvNotice] = useOneNotice(cr.id, "body");
+  const [removing, setRemoving] = useState<string | null>(null);
   const evRef = useRef<HTMLParagraphElement | null>(null);
   useEffect(() => {
     if (evNotice) evRef.current?.focus();
   }, [evNotice]);
+  const removeLink = async (id: string) => {
+    if (!onDone || removing) return;
+    setRemoving(id);
+    setEvNotice(null);
+    try {
+      await api(`${crPath(ws, cr)}/evidence/${id}`, { method: "DELETE" });
+      onDone();
+    } catch (e) {
+      const status = e instanceof ApiError ? e.status : 0;
+      if (status === 403 || status === 404 || status === 409) {
+        setEvNotice({ kind: "refused", text: `Not recorded. ${sentence((e as Error).message)}` });
+        onDone();
+      } else {
+        setEvNotice({ kind: "retry", text: `Not recorded yet. ${sentence((e as Error).message)} Nothing changed; try again.` });
+      }
+    } finally {
+      setRemoving(null);
+    }
+  };
   const s = statusOf(cr);
   const current = cr.revisions.find((r) => r.revision === cr.revision) ?? cr.revisions[cr.revisions.length - 1];
   const evidence = cr.revisions.flatMap((r) => r.evidence);
@@ -126,7 +162,8 @@ export function ReviewBody({ ws, cr, me, titleOf = (id) => id, onDone }: { ws: s
   const launch = launchWaits(cr);
   const n = cr.base_version;
   // Read once: the state line's delivery statement and the evidence summary both use it.
-  const delivery = useDelivery(ws, cr);
+  // On the goal page (embedded), non-approvers do not fetch /value (LIM-2472 defect 4).
+  const delivery = useDelivery(ws, embedded && cr.approved_by?.id !== me ? undefined : cr);
   // The columns are named by the request's state: what it asks while undecided, what was decided once it is.
   const undecided = cr.state === "pending" || cr.state === "countered";
   const currentLabel = undecided ? `Current (v${n})` : `Version ${n}`;
@@ -144,8 +181,10 @@ export function ReviewBody({ ws, cr, me, titleOf = (id) => id, onDone }: { ws: s
             : cr.state === "superseded"
               ? "Superseded"
               : "Proposed";
+  const conditionText = cr.condition?.text ?? current?.condition ?? null;
+  const conditionClosed = cr.state === "rejected" ? "declined" : cr.state === "withdrawn" ? "withdrawn" : cr.state === "superseded" ? "superseded" : undefined;
   return (
-    <div className="flex min-w-0 flex-col gap-4" data-cr={cr.id} data-cr-view="review">
+    <div className="flex min-w-0 flex-col gap-4" {...(embedded ? {} : { "data-cr": cr.id, "data-cr-view": "review" })}>
       <Returned ws={ws} cr={cr} me={me} />
       <header className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <StatusPill kind={s.kind} label={s.label} size="s" />
@@ -162,10 +201,21 @@ export function ReviewBody({ ws, cr, me, titleOf = (id) => id, onDone }: { ws: s
           {cr.reason}
         </blockquote>
       )}
-      {current?.condition && (
-        <p className="text-[14px] text-(--text-1)">
-          <span className="font-medium">Accept if:</span> {current.condition}
-          {cr.condition?.acknowledged_by ? <span className="text-(--text-2)"> · acknowledged by {who(cr.condition.acknowledged_by, me)}, {at(cr.condition.acknowledged_at)}</span> : <span className="text-(--text-2)"> · not acknowledged yet</span>}
+      {cr.state === "countered" && current && current.author.id !== cr.requester.id && current.note && cr.requester.id !== me && (
+        <p className="text-[14px] text-(--text-2) [overflow-wrap:anywhere]">
+          {current.author.id === me ? `Your note on revision ${current.revision}, as written` : `${current.author.name}'s note on revision ${current.revision}, as written`}: “{current.note}”
+        </p>
+      )}
+      {conditionText && (
+        <p className="text-[14px] text-(--text-1)" data-condition={cr.condition?.acknowledged_by ? "acknowledged" : "open"}>
+          <span className="font-medium">Accept if:</span> {conditionText}
+          {cr.condition?.acknowledged_by ? (
+            <span className="text-(--text-2)"> · Acknowledged by {who(cr.condition.acknowledged_by, me)}, {at(cr.condition.acknowledged_at)}</span>
+          ) : conditionClosed ? (
+            <span className="text-(--text-2)"> · Never confirmed: the request was {conditionClosed}</span>
+          ) : (
+            <span className="text-(--text-2)"> · Not confirmed yet</span>
+          )}
         </p>
       )}
 
@@ -173,6 +223,16 @@ export function ReviewBody({ ws, cr, me, titleOf = (id) => id, onDone }: { ws: s
       <Compare before={cr.diff.before} after={cr.diff.after} hidden={cr.diff.hidden_depends_on ?? null} beforeLabel={currentLabel} afterLabel={proposedLabel} titleOf={titleOf} />
       <RequestPrecedents ws={ws} cr={cr} />
       {cr.behind && <p className="text-[14px] text-(--st-pending)">The goal moved on to version {cr.goal.version} since this was asked against version {n}.</p>}
+      {cr.dependency_loop && (
+        <p className="text-[14px] text-(--text-1)" data-dependency-loop>
+          Nobody can {cr.state === "approved" ? "launch" : "approve"} this as it stands. {cr.dependency_loop}
+        </p>
+      )}
+      {cr.dependency_not_visible && (
+        <p className="text-[14px] text-(--text-1)" data-dependency-not-visible>
+          You can&apos;t {cr.state === "approved" ? "launch" : "approve"} this. {cr.dependency_not_visible}
+        </p>
+      )}
 
       <section aria-label="Evidence" className="flex flex-col gap-2">
         <p className="text-[13px] font-medium text-(--text-2)">Evidence</p>
@@ -196,13 +256,25 @@ export function ReviewBody({ ws, cr, me, titleOf = (id) => id, onDone }: { ws: s
           <ul className="flex flex-col gap-1.5">
             {evidence.map((e) => (
               <li key={e.id} className="flex flex-wrap items-center gap-2 text-[14px]">
-                {e.reported_as === "agent-reported" ? <EvidenceLabel kind="reported" size="s" detail="connected app" /> : <EvidenceLabel kind="self" size="s" />}
+                <span data-reported-as={e.reported_as} className="inline-flex">
+                  {e.reported_as === "agent-reported" ? <EvidenceLabel kind="reported" size="s" detail="connected app" /> : <EvidenceLabel kind="self" size="s" />}
+                </span>
                 <a href={e.url} target="_blank" rel="noopener noreferrer" className="max-sm:inline-flex max-sm:min-h-[44px] max-sm:items-center text-(--text-1) underline decoration-(--line-strong) underline-offset-2 hover:decoration-(--text-1) [overflow-wrap:anywhere]">
                   {e.label || e.url}
                 </a>
                 <span className="text-[13px] text-(--text-3)">
                   {who(e.added_by, me)}, revision {e.revision}
                 </span>
+                {e.can_remove && onDone && (
+                  <button
+                    type="button"
+                    className="text-[13px] text-(--st-declined) underline disabled:opacity-50"
+                    disabled={removing === e.id}
+                    onClick={() => void removeLink(e.id)}
+                  >
+                    Remove
+                  </button>
+                )}
               </li>
             ))}
           </ul>
@@ -222,10 +294,32 @@ export function ReviewBody({ ws, cr, me, titleOf = (id) => id, onDone }: { ws: s
         {waits?.next === "resolve_loop" && `Waits on ${people(waits.waiting_on, me)}: nobody can approve it as it stands. ${cr.dependency_loop ?? ""}`}
         {waits?.next === "decide" && `Waits on ${people(waits.waiting_on, me)} to decide.`}
         {waits?.next === "accept_counter" && `Waits on ${people(waits.waiting_on, me)} to accept the suggested change.`}
-        {!waits && launch && `Approval is not launch: version ${cr.version ?? cr.goal.version + 1} becomes the launched version only when ${people(launch.launchers, me)} launch${launch.launchers.length === 1 && launch.launchers[0].id !== me ? "es" : ""} it.`}
-        {!waits && !launch && cr.state === "approved" && cr.launch === "launched" && `Launched by ${who(cr.launch_decided_by, me)}, ${at(cr.launch_decided_at)}: version ${cr.version} is now the launched version.${delivery.value !== undefined ? ` ${deliveryStatement(cr.version!, delivery.value)}` : ""}`}
+        {!waits && launch && (
+          <>
+            {cr.launch === "not_yet" && cr.launch_decided_by && (
+              <>
+                Not launched yet: {who(cr.launch_decided_by, me)} decided not yet{cr.launch_decided_at ? `, ${at(cr.launch_decided_at)}` : ""}.{" "}
+              </>
+            )}
+            Approval is not launch: version {cr.version ?? cr.goal.version + 1} becomes the launched version only when {people(launch.launchers, me)} launch
+            {launch.launchers.length === 1 && launch.launchers[0].id !== me ? "es" : ""} it.
+          </>
+        )}
+        {!waits && !launch && cr.state === "approved" && cr.launch === "launched" && (
+          <>
+            {cr.approved_by ? `Approved by ${who(cr.approved_by, me)}. ` : ""}
+            Launched by {who(cr.launch_decided_by, me)}, {at(cr.launch_decided_at)}: version {cr.version} is now the launched version.
+            {delivery.value !== undefined ? ` ${deliveryStatement(cr.version!, delivery.value)}` : ""}
+          </>
+        )}
         {!waits && !launch && cr.state !== "approved" && cr.state_note}
       </p>
+      {cr.state === "rejected" && (
+        <p data-declined-line className="text-[14px] text-(--text-2)">
+          Declined by {who(cr.rejected_by, me)}
+          {cr.decided_at ? `, ${at(cr.decided_at)}` : ""}.
+        </p>
+      )}
       {/* The reason given shows to the decider and the request's approvers only (founder rulings, PR 68 pass 1 item 17 and
           LIM-2472 60253f95): never to a viewer or someone outside the team. The requester's Returned block quotes it.
           Display only: the server sends it to every reader of the request. */}
@@ -309,7 +403,7 @@ function AddEvidence({ ws, cr, onDone, setNotice }: { ws: string; cr: ChangeRequ
             (e: Error) => {
               const status = e instanceof ApiError ? e.status : 0;
               if (status === 403 || status === 404 || status === 409) {
-                setNotice({ kind: "refused", text: `Not recorded. ${sentence(e.message)}${status === 409 ? " Here it is as it stands now." : " Nothing changed."}` });
+                setNotice({ kind: "refused", text: `Not recorded. ${sentence(e.message)}` });
                 setOpen(false);
                 onDone();
               } else setNotice({ kind: "retry", text: `Not recorded yet. ${sentence(e.message)} Nothing changed; try again.` });
@@ -491,7 +585,10 @@ export async function sendChoice(ws: string, cr: ChangeRequest, choice: Choice, 
   const path = crPath(ws, cr);
   try {
     const now = await api<ChangeRequest>(path);
-    if (now.revision !== cr.revision || now.state !== cr.state || now.launch !== cr.launch || now.goal.version !== cr.goal.version) {
+    // When another launcher already chose "not_yet", let the server's 409 refusal explain who decided not yet
+    // rather than substituting the generic "approved" state_note.
+    const launchChanged = now.launch !== cr.launch && !(choice === "not_yet" && now.state === cr.state && now.launch === "not_yet");
+    if (now.revision !== cr.revision || now.state !== cr.state || launchChanged || now.goal.version !== cr.goal.version) {
       const what =
         now.state !== cr.state || now.launch !== cr.launch
           ? now.state_note
@@ -530,6 +627,8 @@ export function ReviewActions({
   initialChoice,
   onChoice,
   after,
+  fullCounter = false,
+  titles,
 }: {
   ws: string;
   cr: ChangeRequest;
@@ -540,6 +639,10 @@ export function ReviewActions({
   onChoice?: (c: ReviewChoice | null) => void;
   /** Shown under a recorded decision's notice only (never under a refusal or a retry): the host's "Next" (NextAfterDecision). */
   after?: ReactNode;
+  /** When true, "Suggest a change" loads the full field editor (including limits, status, dependencies, and optional condition). */
+  fullCounter?: boolean;
+  /** Optional goal title map for displaying dependency names on counter confirmation. */
+  titles?: Map<string, string>;
 }) {
   const next = cr.version ?? cr.goal.version + 1;
   const n = cr.goal.version;
@@ -600,14 +703,23 @@ export function ReviewActions({
   const [condition, setCondition] = useState("");
   const [reason, setReason] = useState("");
   const [counter, setCounter] = useState<ChangeFields>(() => structuredClone(cr.changes));
+  const [counterHidden, setCounterHidden] = useState(0);
   const [err, setErr] = useState<string | null>(null);
   const [notice, setNotice] = useOneNotice(cr.id, "actions");
   const [sending, setSending] = useState(false);
+  const inputBoxRef = useRef<HTMLDivElement | null>(null);
+  const errRef = useRef<HTMLParagraphElement | null>(null);
   const confirmRef = useRef<HTMLHeadingElement | null>(null);
   const noticeRef = useRef<HTMLParagraphElement | null>(null);
   useEffect(() => {
     if (shown === "confirm") confirmRef.current?.focus();
-  }, [shown]);
+    else if (choice && !(choice === "counter" && fullCounter)) {
+      inputBoxRef.current?.querySelector<HTMLElement>("textarea, input, button")?.focus();
+    }
+  }, [choice, shown, fullCounter]);
+  useEffect(() => {
+    if (err) errRef.current?.focus();
+  }, [err]);
   useEffect(() => {
     if (notice) noticeRef.current?.focus();
   }, [notice]);
@@ -627,7 +739,7 @@ export function ReviewActions({
       if (blank(note)) return `Write a note to ${cr.requester.name}: why you accept only on this condition.`;
     }
     if (choice === "counter") {
-      if (JSON.stringify(counter) === JSON.stringify(cr.changes)) return "Change at least one value, or choose Approve instead.";
+      if (!fullCounter && JSON.stringify(counter) === JSON.stringify(cr.changes)) return "Change at least one value, or choose Approve instead.";
       if (blank(note)) return `Write a note to ${cr.requester.name}: what you changed and why.`;
     }
     if (choice === "reject" && blank(reason)) return `Write why you're declining. ${cr.requester.name} sees it.`;
@@ -644,7 +756,7 @@ export function ReviewActions({
       case "accept_if":
         return { revision: cr.revision, changes: cr.changes, note: note.trim(), condition: condition.trim() };
       case "counter":
-        return { revision: cr.revision, changes: counter, note: note.trim() };
+        return { revision: cr.revision, changes: counter, note: note.trim(), ...(condition.trim() ? { condition: condition.trim() } : {}) };
       case "reject":
         return { revision: cr.revision, reason: reason.trim() };
       case null:
@@ -749,51 +861,70 @@ export function ReviewActions({
       )}
 
       {choice && shown === "input" && (
-        <div data-decision-input={choice} className="flex flex-col gap-3 rounded-(--radius-m) border border-(--line) bg-(--bg-raised) p-3">
-          <p className="text-[14px] text-(--text-2)">{SAYS[choice]}</p>
-          {(choice === "approve" || choice === "approve_and_launch") && (
-            <Labelled label="Note (optional)">
-              <textarea className={FIELD} rows={2} maxLength={2000} value={note} onChange={(e) => setNote(e.target.value)} />
-            </Labelled>
-          )}
-          {choice === "approve_and_launch" && <ExpectationFields measures={cr.launch_measures} value={expectation} onChange={setExpectation} />}
-          {choice === "accept_if" && (
+        <div ref={inputBoxRef} data-decision-input={choice} className="flex flex-col gap-3 rounded-(--radius-m) border border-(--line) bg-(--bg-raised) p-3">
+          {choice === "counter" && fullCounter ? (
+            <CounterInput
+              ws={ws}
+              cr={cr}
+              focus
+              onCancel={() => setChoice(null)}
+              onReview={(changes, counterNote, counterCond, hidden) => {
+                setCounter(changes);
+                setNote(counterNote);
+                setCondition(counterCond);
+                setCounterHidden(hidden);
+                setErr(null);
+                setStep("confirm");
+              }}
+            />
+          ) : (
             <>
-              <Labelled label={`Accept if (${cr.requester.name} acknowledges this)`}>
-                <textarea className={FIELD} rows={2} maxLength={2000} value={condition} onChange={(e) => setCondition(e.target.value)} />
-              </Labelled>
-              <Labelled label={`Note to ${cr.requester.name}`}>
-                <textarea className={FIELD} rows={2} maxLength={2000} value={note} onChange={(e) => setNote(e.target.value)} />
-              </Labelled>
+              <p className="text-[14px] text-(--text-2)">{SAYS[choice]}</p>
+              {(choice === "approve" || choice === "approve_and_launch") && (
+                <Labelled label="Note (optional)">
+                  <textarea className={FIELD} rows={2} maxLength={2000} value={note} onChange={(e) => setNote(e.target.value)} />
+                </Labelled>
+              )}
+              {choice === "approve_and_launch" && <ExpectationFields measures={cr.launch_measures} value={expectation} onChange={setExpectation} />}
+              {choice === "accept_if" && (
+                <>
+                  <Labelled label={`Accept if (${cr.requester.name} acknowledges this)`}>
+                    <textarea className={FIELD} rows={2} maxLength={2000} value={condition} onChange={(e) => setCondition(e.target.value)} />
+                  </Labelled>
+                  <Labelled label={`Note to ${cr.requester.name}`}>
+                    <textarea className={FIELD} rows={2} maxLength={2000} value={note} onChange={(e) => setNote(e.target.value)} />
+                  </Labelled>
+                </>
+              )}
+              {choice === "counter" && <CounterFields value={counter} onChange={setCounter} note={note} setNote={setNote} requester={cr.requester.name} />}
+              {choice === "reject" && (
+                <Labelled label={`Why you're declining (${cr.requester.name} sees it)`}>
+                  <textarea className={FIELD} rows={2} maxLength={2000} value={reason} onChange={(e) => setReason(e.target.value)} />
+                </Labelled>
+              )}
+              {err && (
+                <p ref={errRef} tabIndex={-1} role="alert" className="text-[14px] text-(--st-declined) outline-none">
+                  {err}
+                </p>
+              )}
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  className={PRIMARY}
+                  onClick={() => {
+                    const v = invalid();
+                    setErr(v);
+                    if (!v) setStep("confirm");
+                  }}
+                >
+                  Review this decision
+                </button>
+                <button type="button" className={SECONDARY} onClick={() => setChoice(null)}>
+                  Cancel
+                </button>
+              </div>
             </>
           )}
-          {choice === "counter" && <CounterFields value={counter} onChange={setCounter} note={note} setNote={setNote} requester={cr.requester.name} />}
-          {choice === "reject" && (
-            <Labelled label={`Why you're declining (${cr.requester.name} sees it)`}>
-              <textarea className={FIELD} rows={2} maxLength={2000} value={reason} onChange={(e) => setReason(e.target.value)} />
-            </Labelled>
-          )}
-          {err && (
-            <p role="alert" className="text-[14px] text-(--st-declined)">
-              {err}
-            </p>
-          )}
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              className={PRIMARY}
-              onClick={() => {
-                const v = invalid();
-                setErr(v);
-                if (!v) setStep("confirm");
-              }}
-            >
-              Review this decision
-            </button>
-            <button type="button" className={SECONDARY} onClick={() => setChoice(null)}>
-              Cancel
-            </button>
-          </div>
         </div>
       )}
 
@@ -829,7 +960,22 @@ export function ReviewActions({
           )}
           {err && <p role="alert" className="text-[14px] text-(--st-declined)">{err}</p>}
           {choice === "reject" && <p className="text-[14px] text-(--text-1)">Your reason: {reason.trim()}</p>}
-          {choice === "accept_if" && <p className="text-[14px] text-(--text-1)">Accept if: {condition.trim()}</p>}
+          {(choice === "accept_if" || (choice === "counter" && condition.trim())) && <p className="text-[14px] text-(--text-1)">Accept if: {condition.trim()}</p>}
+          {choice === "counter" && counter.depends_on && counterHidden > 0 && (
+            <dl className="flex flex-col gap-1 text-[14px] text-(--text-1)">
+              <div>
+                <dt className="font-medium text-(--text-2)">Depends on would be</dt>
+                <dd>{withHidden(counter.depends_on.map((id) => titles?.get(id) ?? "a goal"), counterHidden)}</dd>
+              </div>
+              <div>
+                <dt className="font-medium text-(--text-2)">Kept</dt>
+                <dd>
+                  {hiddenGoals(counterHidden).replace(/^[a-z]/, (c) => c.toUpperCase())}{" "}
+                  {counterHidden === 1 ? "stays a dependency: your suggestion keeps it, and only someone who can see it can remove it." : "stay dependencies: your suggestion keeps them, and only someone who can see them can remove them."}
+                </dd>
+              </div>
+            </dl>
+          )}
           {FORESIGHT_CHOICES.includes(choice) && <ForesightPanel path={crPath(ws, cr)} choice={choice as ForesightChoice} body={foresightBody(cr, choice, reason)} />}
           {!oneRow && <p className="text-[13px] text-(--text-3)">Align reads the request again before sending. If it changed meanwhile, nothing is sent.</p>}
           <div className={`flex gap-2 ${oneRow ? "flex-nowrap [&>button]:min-w-0 [&>button:first-child]:flex-1" : "flex-wrap"}`}>
@@ -858,7 +1004,7 @@ function NoticeLine({ n, r }: { n: Notice; r: React.RefObject<HTMLParagraphEleme
 function Labelled({ label, children }: { label: string; children: ReactNode }) {
   return (
     <label className="flex flex-col gap-1.5 text-[13px] font-medium text-(--text-2)">
-      {label}
+      <span>{label}</span>
       {children}
     </label>
   );

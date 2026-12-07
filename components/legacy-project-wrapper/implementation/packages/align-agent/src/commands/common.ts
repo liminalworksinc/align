@@ -1,0 +1,410 @@
+// Shared CLI helpers, argument parsing, session/workspace lookup, and help text.
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline/promises";
+import { fileURLToPath } from "node:url";
+import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
+import { bindDevice, loadCredentials, signedIn } from "../api.ts";
+import type { Ctx } from "../context.ts";
+import { loadFeed, loadMe, refreshFeed, refreshMe, resolveGoal, resolveWorkspace } from "../goals.ts";
+import { agentMayRead } from "../hooks/siblings.ts";
+import { hookEvents, pluginHooksFile, POST_FLAG, sha256File, type InstallRecord } from "../install.ts";
+import { willUpload, type PendingRow } from "../ledger.ts";
+import { gitInfo } from "../shared/anchors.ts";
+import { clean } from "../shared/envelope.ts";
+import { feedHold } from "../shared/feedhold.ts";
+import { readJson } from "../shared/fsx.ts";
+import { layout } from "../shared/layout.ts";
+import type { Goal } from "../shared/types.ts";
+import { flushOutbox, ingestSpool, uploadUsage } from "../sync.ts";
+import { tailAll } from "../tailer.ts";
+import { VERSION } from "../version.ts";
+
+export const out = (s = ""): void => {
+  process.stdout.write(s + "\n");
+};
+
+export const err = (s: string): void => {
+  process.stderr.write(s + "\n");
+};
+
+export class UsageError extends Error {}
+
+/** Whether a person, not an agent, is at the keyboard: both ends are a terminal and no agent shell is detected. */
+export function personPresent(): boolean {
+  return !agentMayRead(!!process.stdout.isTTY && !!process.stdin.isTTY);
+}
+
+/** Turning a consent on needs a person (spec #117, "A person turns consent on"). An agent's request is refused before
+ *  any state changes or request is made. Turning something off is always allowed. */
+export function needPerson(what: string): void {
+  if (!personPresent()) {
+    throw new UsageError(`${what} can only be turned on by a person. Run this command yourself in a terminal; an agent can't turn it on.`);
+  }
+}
+
+export const HELP = `align ${VERSION}: Align local agent
+
+  align login [--server <url> | --dev] [--name <device name>]
+  align logout
+  align status
+  align sessions [--all] [--json]
+  align goals [--workspace <name|id>] [--refresh] [--json]
+  align share --dir [<folder>] --workspace <name|id> --goal <ref|none> [--signals] [--yes]   share every new session started in a folder
+  align share --dir <folder> --past <days> --workspace <name|id> --goal <ref|none> [--signals] [--yes]
+                               also share that folder's sessions of the last 1 to 14 days, each from its start
+  align share <session|--latest> [--cwd [dir]] --workspace <name|id> --goal <ref|none> [--alias <name>] [--from start|now] [--yes]
+  align unshare --dir [<folder>]
+  align rules
+  align team [--cwd <dir>]      work in flight toward this folder's goal and related ones (alias: align pod)
+  align measure device                               show this paired machine's ID
+  align measure allow <workspace-id> <goal-id> <measure-id> -- <executable> [args...]
+  align measure run <workspace-id> <goal-id> <measure-id>
+  align measure revoke <workspace-id> <goal-id> <measure-id>
+  align asks [--workspace <name|id>] [--all] [--json]   what other teams asked of your teams, and your own asks (offline)
+  align config [drift on|off]  local settings; drift: a user-only note when a reply may conflict with a goal's limit
+  align data-sharing           show what this machine can share and how to change it
+  align data-sharing signals <session> [on|off]
+  align data-sharing results on|off
+  align data-sharing session-question on|off
+  align data-sharing decision-model on [typesafe|openai|google|workspace] [--workspace <name>]
+  align data-sharing decision-model off [--workspace <name>]
+  align analysis show <session> [--json]
+  align analysis delete <session>
+  align data-sharing model preview|off [--workspace <name>]
+  align data-sharing model on <preview code> [--workspace <name>]
+  align data-sharing excerpts on|off
+  align excerpt readers <session>
+  align excerpt preview|share <session> --turn <id> --file <path> --reader <id> --purpose <text> --hours <n>
+    For share, include --confirm <preview code>. Repeat --reader to add a reader.
+  align stop-sharing <session>
+  align delete-history <session> [--yes]
+  align bind <session> --goal <ref|none>
+  align requests [--all] [--json] [--session <session>]   requests from people who can approve your sessions' goals
+  align requests accept|decline <id> [--session <session>]
+  align latch status           stop latches and goal holds
+  align allocation [--workspace <name|id>] [--week YYYY-MM-DD] [--refresh] [--json]   agent time per goal against its target
+  align steering status [--workspace <name|id>]
+  align budget [--team <name>] [--workspace <name|id>]   this folder's monthly team budget and estimates
+  align budget request --amount <USD> --reason <text> [--team <name>] [--goal <ref>] [--session <ref> ...] [--workspace <name|id>]
+  align install [--claude] [--codex] [--dry-run]
+  align uninstall [--purge]
+  align sync                   (hooks also run this in the background, one pass each)
+  align doctor
+  align on [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]
+                               turn Align on so your coding app can have Codex review or change code
+  align off [--forget-keys]    turn Align off, end saved permissions and stop containers
+  align pause                  stop new requests, running work and containers at once
+  align resume                 allow new requests again (asks you in a window on this Mac)
+  align limit <dollars>        set the daily spending limit
+  align sent [--since <hours>h|<days>d] [--conversation <id>] [--json]
+                               list what was sent off this machine (alias: align receipt)
+  align sent --show <sha256>   print the exact bytes of one transfer
+  align undo [--cwd <dir>]     reverse the most recent change Align applied in a repository
+  align permissions [--json]   list saved permissions for repositories and people
+  align permissions remove <folder|person> | --person <name or email> | --all
+                               end a saved permission (alias: align revoke)
+  align inbox [--json]         requests from teammates, requests you sent, and saved teammate permissions
+  align approve <request id>   open the approval window for a request waiting for you
+  align decline <request id>   decline a request you received
+  align withdraw <request id>  take back a request you sent
+  align drafts <name or email> on|off
+                               draft change requests from a teammate on a new branch without touching your working files
+  align supervise --help       local session briefs, spend and execution logs
+
+<session> is a local id, a native session id prefix, or "latest".`;
+
+/** The help lines of one command (its usage lines and their continuations), or the whole help for an unknown one. */
+export function commandHelp(cmd: string): string {
+  const lines = HELP.split("\n");
+  const linesOut: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].startsWith(`  align ${cmd} `) && lines[i] !== `  align ${cmd}`) continue;
+    linesOut.push(lines[i]);
+    while (i + 1 < lines.length && /^ {10,}\S/.test(lines[i + 1])) linesOut.push(lines[++i]);
+  }
+  if (!linesOut.length) return HELP;
+  return [...linesOut, ...(linesOut.some((l) => l.includes("<session")) ? ["", lines[lines.length - 1]] : [])].join("\n");
+}
+
+/**
+ * The node binary hooks should call. process.execPath is fully resolved (for Homebrew, a versioned Cellar path that
+ * disappears on `brew upgrade`), so prefer the first `node` on PATH that resolves to the same binary.
+ */
+export function stableNodePath(env: NodeJS.ProcessEnv): string {
+  let real = process.execPath;
+  try {
+    real = fs.realpathSync(process.execPath);
+  } catch {
+    /* keep execPath */
+  }
+  for (const dir of (env.PATH || "").split(path.delimiter)) {
+    if (!dir) continue;
+    const cand = path.join(dir, "node");
+    try {
+      if (fs.realpathSync(cand) === real) return cand;
+    } catch {
+      /* not here */
+    }
+  }
+  return process.execPath;
+}
+
+export function prepare(ctx: Ctx): void {
+  ingestSpool(ctx);
+  tailAll(ctx, Number(ctx.env.ALIGN_CLI_TAIL_BUDGET_MS || 20_000));
+}
+
+export interface SessionListRow {
+  local_id: string;
+  harness: string;
+  native_id: string;
+  cwd: string | null;
+  started_at: string | null;
+  last_active: string | null;
+}
+
+/** A session whose local or native id starts with `:ref`, compared exactly: LIKE would ignore case, which base64url
+ *  ids need, and read their `_` as any character. */
+const PREFIX_MATCH = "substr(local_id, 1, length(:ref)) = :ref OR substr(native_id, 1, length(:ref)) = :ref";
+
+export function resolveSession(ctx: Ctx, ref: string | undefined, opts: { latest?: boolean; cwd?: string | null } = {}): SessionListRow {
+  if (opts.latest || ref === "latest") {
+    let rows = ctx.db.prepare("SELECT * FROM sessions ORDER BY last_active DESC LIMIT 200").all() as unknown as SessionListRow[];
+    if (opts.cwd) {
+      const want = realpath(opts.cwd);
+      rows = rows.filter((r) => r.cwd && (realpath(r.cwd) === want || realpath(r.cwd).startsWith(want + path.sep)));
+    }
+    if (!rows.length) throw new UsageError("no local sessions found yet");
+    return rows[0];
+  }
+  if (!ref) throw new UsageError("missing <session>; use a session id, a prefix, or --latest");
+  const rows = ctx.db
+    .prepare(`SELECT * FROM sessions WHERE ${PREFIX_MATCH} ORDER BY last_active DESC`)
+    .all({ ref }) as unknown as SessionListRow[];
+  const exact = rows.filter((r) => r.local_id === ref || r.native_id === ref);
+  if (exact.length === 1) return exact[0];
+  if (rows.length === 1) return rows[0];
+  if (!rows.length) throw new UsageError(`no session matches "${ref}"`);
+  throw new UsageError(`"${ref}" matches ${rows.length} sessions; use more characters`);
+}
+
+/** Is `arg` an id or id prefix of a session this machine metered (one the hooks only spooled so far included)? */
+export function isSessionRef(ctx: Ctx, arg: string): boolean {
+  const known = () => !!ctx.db.prepare(`SELECT 1 FROM sessions WHERE ${PREFIX_MATCH} LIMIT 1`).get({ ref: arg });
+  if (known()) return true;
+  ingestSpool(ctx);
+  return known();
+}
+
+/**
+ * parseArgs for a command that takes a session. Local ids are base64url, so one session in 64 has an id, and so the
+ * 8-character prefix every hint prints (`align stop-sharing <id>`), that starts with "-": an argument that is not one
+ * of the command's options but names a session here is that session, not an unknown option, and so is the value of a
+ * string option (`--session -AbC1234`). Anything else that starts with "-" is still refused as an unknown option.
+ */
+export function parseSessionArgs<T extends ParseArgsOptionsConfig>(ctx: Ctx, cmd: string, argv: string[], options: T) {
+  const optionName = (a: string): string | null => {
+    if (a.startsWith("--")) {
+      const name = a.slice(2).split("=")[0];
+      return Object.hasOwn(options, name) ? name : null;
+    }
+    return Object.keys(options).find((k) => options[k].short && a === `-${options[k].short}`) ?? null;
+  };
+  const opts: string[] = [];
+  const positionals: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    const name = a.length > 1 && a.startsWith("-") ? optionName(a) : null;
+    // A value-taking option with nothing after it, or another option right after it: said in words, not as Node's
+    // "argument is ambiguous" (cycle 11, section 5).
+    // An option-parsing error, as Node's would be (exit 1), in words (`--cwd=` is the current folder).
+    if (name && options[name].type === "string" && !a.includes("=") && (i + 1 >= argv.length || optionName(argv[i + 1]))) throw new Error(`--${name} needs a value (\`align ${cmd} ... --${name} <value>\`)`);
+    if (name && options[name].type === "string" && !a.includes("=") && i + 1 < argv.length && !optionName(argv[i + 1])) opts.push(`--${name}=${argv[++i]}`);
+    else if (name) opts.push(a);
+    else if (a.length > 1 && a.startsWith("-") && !isSessionRef(ctx, a)) {
+      // Most likely a mistyped session prefix (ids are base64url, so one in 64 starts with "-"): say that no session
+      // matches, and how to pass one that starts with "-", rather than Node's bare "Unknown option".
+      throw new UsageError(`no session matches "${a}", and it is not an option of \`align ${cmd}\`. A session id that starts with "-" can also follow \`--\`, as in \`align ${cmd} -- ${a}\`.`);
+    } else positionals.push(a);
+  }
+  return parseArgs({ args: [...opts, "--", ...positionals], options, allowPositionals: true });
+}
+
+export function realpath(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+export async function confirm(question: string, yes: boolean): Promise<boolean> {
+  if (yes) return true;
+  if (!process.stdin.isTTY) return false;
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const a = await rl.question(`${question} [y/N] `);
+    return /^y(es)?$/i.test(a.trim());
+  } finally {
+    rl.close();
+  }
+}
+
+export function fmtTokens(n: number): string {
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
+  return String(n);
+}
+
+export function fmtUsd(micros: number): string {
+  return `$${(micros / 1e6).toFixed(2)}`;
+}
+
+export function shortTime(iso: string | null): string {
+  if (!iso) return "-";
+  const d = new Date(iso);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+export function repoLabel(ctx: Ctx, s: SessionListRow, wsId: string | null): string {
+  if (!s.cwd) return "-";
+  if (wsId) {
+    const alias = ctx.db.prepare("SELECT alias FROM repo_aliases WHERE workspace_id=? ORDER BY rowid DESC").all(wsId) as { alias: string }[];
+    const info = gitInfo(s.cwd);
+    const root = info ? realpath(info.toplevel) : realpath(s.cwd);
+    const hit = ctx.db.prepare("SELECT alias FROM repo_aliases WHERE workspace_id=? AND repo_root=?").get(wsId, root) as { alias: string } | undefined;
+    if (hit) return hit.alias;
+    void alias;
+  }
+  const info = gitInfo(s.cwd);
+  return info ? info.name : path.basename(s.cwd);
+}
+
+export function pad(s: string, n: number): string {
+  return s.length >= n ? s.slice(0, n) : s + " ".repeat(n - s.length);
+}
+
+export async function needLogin(ctx: Ctx): Promise<void> {
+  if (!signedIn(ctx.home)) throw new UsageError("not signed in; run `align login` (local metering keeps working without it)");
+}
+
+export async function tryFlush(ctx: Ctx): Promise<void> {
+  // One device's flush, like a sync pass: a login committing meanwhile stops it rather than sending as the new device.
+  const unbind = bindDevice(ctx);
+  try {
+    await flushOutbox(ctx);
+    await uploadUsage(ctx);
+    await flushOutbox(ctx);
+  } catch (e) {
+    ctx.log(`flush failed: ${(e as Error).message}`);
+  } finally {
+    unbind();
+  }
+}
+
+export function distDir(): string {
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+}
+
+/** No workspace in this device's reach (its person was removed from the only one, say): not an error (N6). */
+export const NO_WORKSPACES = "No workspaces on this device: this device can't reach any Align workspace (you may have been removed from it). Local metering continues. When you accept an invite to a workspace, tick this device there to give it that workspace; `align login` pairs this machine again with the workspaces you choose.";
+
+/**
+ * The workspace `--workspace` names, from the cached `/me`, read again when it is not there and this machine is signed
+ * in. One this device can't reach is explained: when its person is a member but the device was never given it
+ * (`other_workspaces`), say so and where to give it, the Devices page (cycle 6); otherwise "unknown workspace".
+ */
+export async function workspaceOrExplain(ctx: Ctx, ref: string): Promise<{ id: string; name: string }> {
+  let ws = resolveWorkspace(ctx.home, ref);
+  if (!ws && signedIn(ctx.home)) {
+    await refreshMe(ctx).catch(() => undefined);
+    ws = resolveWorkspace(ctx.home, ref);
+  }
+  if (ws) return ws;
+  throw unknownWorkspace(ctx, ref);
+}
+
+export function unknownWorkspace(ctx: Ctx, ref: string): UsageError {
+  const q = ref.toLowerCase();
+  const other = (loadMe(ctx.home)?.other_workspaces || []).find((w) => w.id === ref || w.name.toLowerCase() === q);
+  if (!other) return new UsageError(`unknown workspace "${ref}"`);
+  const server = (loadCredentials(ctx.home)?.server_url || ctx.config.server_url).replace(/\/$/, "");
+  return new UsageError(
+    `this device has not been given the workspace ${clean(other.name, 80)}: you are a member, but this device was not ticked when you joined it. Give it this workspace on your Devices page (${server}/app/devices, "Give this device the workspace"), then run \`align goals --refresh\`.`,
+  );
+}
+
+/** Sessions of the last week held only by the cached feed (`allocation.held`, a hold not delivered yet), which their
+ *  PreToolUse hook denies as held (`shared/feedhold.ts`, cycle 6). */
+export function feedHolds(ctx: Ctx): { local_id: string; harness: string; goal_title: string }[] {
+  const since = new Date(Date.now() - 7 * 86_400_000).toISOString();
+  const rows = ctx.db
+    .prepare("SELECT local_id, harness, cwd FROM sessions WHERE COALESCE(last_active, created_at) >= ? AND local_id NOT IN (SELECT local_id FROM holds WHERE held=1)")
+    .all(since) as { local_id: string; harness: string; cwd: string | null }[];
+  return rows.flatMap((r) => {
+    const f = feedHold(ctx.home, r.local_id, r.cwd);
+    return f ? [{ local_id: r.local_id, harness: r.harness, goal_title: f.goal_title }] : [];
+  });
+}
+
+export async function goalFor(ctx: Ctx, wsId: string, ref: string): Promise<Goal | null> {
+  if (ref === "none") return null;
+  try {
+    await refreshFeed(ctx, wsId);
+  } catch {
+    /* use the cache */
+  }
+  const goal = resolveGoal(loadFeed(ctx.home, wsId), ref);
+  // Bindable means the person's own goal or their team's. An approved alignment moves the sessions it lists by itself
+  // (binding_changed); it never makes the goal one this person binds.
+  if (!goal.bindable) throw new UsageError(`goal "${goal.title}" isn't one you can bind: only your own goals and your team's goals. An approved alignment moves the sessions it lists by itself`);
+  return goal;
+}
+
+/** Finalized usage rows of shared sessions (or ones whose share waits for the server, cycle 7) that will upload and have
+ *  not yet: never one made while the session was not shared, which stays on this machine (C5-1). */
+export function unuploadedRows(ctx: Ctx): number {
+  const rows = ctx.db
+    .prepare(
+      `SELECT r.local_id, r.root_turn, r.ts, r.created_at, r.epoch_id, r.uploaded FROM requests r JOIN shares s ON s.local_id=r.local_id
+       WHERE s.state IN ('shared','pending') AND r.uploaded=0 AND r.finalized=1`,
+    )
+    .all() as unknown as PendingRow[];
+  return rows.filter((r) => willUpload(ctx.db, r)).length;
+}
+
+export function installState(ctx: Ctx): { claude: string; codex: string; hash: string } {
+  const rec = readJson<InstallRecord>(layout.install(ctx.home));
+  const marker = path.join(ctx.home, "bin", "current", "hook.js");
+  const count = (file: string, harness: "claude" | "codex", key: (j: any) => any) => {
+    try {
+      const j = JSON.parse(fs.readFileSync(file, "utf8"));
+      const hooks = key(j) || {};
+      return hookEvents(harness).filter((e) => JSON.stringify(hooks[e] || []).includes(marker)).length;
+    } catch {
+      return 0;
+    }
+  };
+  const c = count(pluginHooksFile(ctx.paths), "claude", (j) => j.hooks);
+  // A plugin an older Align wrote: no PostToolUse (5 events), or one whose PreToolUse does not say it has it. Its
+  // sessions' edits are then confirmed from the files' content instead of by Claude Code (E2E acycle2 A2-local-1).
+  let older = false;
+  try {
+    older = c > 0 && !JSON.stringify(JSON.parse(fs.readFileSync(pluginHooksFile(ctx.paths), "utf8")).hooks?.PreToolUse || []).includes(POST_FLAG);
+  } catch {
+    /* counted as not installed above */
+  }
+  const olderWords = "edits in its sessions are confirmed from the files' content, not by Claude Code; run `align install`";
+  const x = count(path.join(ctx.paths.codexHome, "hooks.json"), "codex", (j) => j.hooks);
+  const installed = sha256File(marker);
+  const hash = !rec ? "not installed" : !installed ? "missing" : installed === rec.hook_sha256 ? "ok" : "modified since install";
+  const n = hookEvents("claude").length;
+  const m = hookEvents("codex").length;
+  return { claude: c === n && !older ? "installed" : c === n ? `installed by an older Align (${olderWords})` : c ? `partial (${c}/${n}; ${olderWords})` : "not installed", codex: x === m ? "installed (trust them in Codex /hooks)" : x ? `partial (${x}/${m})` : "not installed", hash };
+}

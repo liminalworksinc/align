@@ -6,9 +6,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, Btn, Card, Err, Field, Input, Loading, Note, Pill, scrollToLinkedSection, Select, Shell, TextArea, useAction, useApi, when } from "../../../../_ui/kit";
 import { AnchorsEditor, LimitEditor, MeasuresEditor, TargetShareField, VISIBILITY_LABEL, anchorsDraft, anchorsOut, hasUnlabelledSource, limitsDraft, limitsOut, measuresDraft, measuresOut, takenBy, targetOut, type LimitDraft } from "../../../../_ui/goalform";
 import type { Me } from "../../../../_ui/server";
-import { ChangeRequestCard, ProposeChange, useGoalTitles } from "../../../../_ui/changes";
-import { hiddenGoals } from "../../../../_ui/crparts";
-import { dependsOnFull } from "@/lib/v2/change-words.mts";
+import { ReviewActions, ReviewBody } from "../../../../_ui/ds";
+import { useGoalTitles } from "../../../../_ui/goal-titles";
+import { ProposeChange } from "../../../../_ui/propose-change";
+import { ValueCard } from "../../../../_ui/value";
+import { dependsOnFull, hiddenGoals } from "@/lib/v2/change-words.mts";
 import { GoalLimits, useStashedLimits } from "../../../../_ui/limits";
 import { GoalActivityCard } from "../../../../_ui/activity";
 import { AgentsOnGoalCard, HoldBanner, type HoldState } from "../../../../_ui/requests";
@@ -436,9 +438,18 @@ function ChangeRequests({
         {list.loading && <Loading />}
         <Err>{list.error}</Err>
         {list.data?.change_requests.length === 0 && <Note>No change requests yet.</Note>}
-        {list.data?.change_requests.map((cr) => (
-          <ChangeRequestCard key={`${cr.id}:${cr.revision}:${cr.state}:${cr.goal.version}`} ws={ws} cr={cr} me={me.id} titles={titles} onDone={decided} />
-        ))}
+        {list.data?.change_requests.map((cr) => {
+          const open = cr.state === "pending" || cr.state === "countered";
+          return (
+            <div key={cr.id} data-cr={cr.id} data-cr-view={open ? "open" : "record"} className="mb-4 flex min-w-0 flex-col gap-4 rounded-(--radius-m) border border-(--line) bg-(--bg-panel) p-4">
+              <ReviewBody ws={ws} cr={cr} me={me.id} titleOf={(id) => titles.get(id) ?? "a goal"} onDone={decided} embedded />
+              {cr.state === "approved" && <ValueCard ws={ws} cr={cr} me={me.id} titles={titles} />}
+              <div className="border-t border-(--line) pt-3">
+                <ReviewActions ws={ws} cr={cr} me={me.id} onDone={decided} fullCounter titles={titles} />
+              </div>
+            </div>
+          );
+        })}
       </Card>
     </section>
   );

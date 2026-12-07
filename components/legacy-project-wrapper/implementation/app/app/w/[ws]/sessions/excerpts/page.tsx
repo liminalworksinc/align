@@ -1,7 +1,7 @@
 import { Suspense } from "react";
 import { inWorkspace, requireUser } from "../../../../_ui/server";
 import { NotInWorkspace } from "../../../../_ui/missing";
-import { Loading } from "../parts";
+import { Loading } from "../../../../_ui/kit";
 import Excerpts from "./view";
 
 export default function Page({ params }: PageProps<"/app/w/[ws]/sessions/excerpts">) {
