@@ -7,6 +7,18 @@ import { newLimitId, type Limit } from "./goal-limits";
 import type { PodRole, PolicyPrincipal } from "./policy";
 import type { WebPrincipal } from "./http";
 import { createWorkspace } from "./workspaces";
+import {
+  NORTHSTAR_COMPANY_GOAL,
+  NORTHSTAR_PRODUCT_GOAL,
+  NORTHSTAR_PROPOSED_MEASURE,
+  NORTHSTAR_SECURITY_GOAL,
+  SAMPLE_LIMIT_SOURCE,
+  SAMPLE_LIMIT_TEXT,
+  SAMPLE_NAME,
+  SAMPLE_REASON,
+} from "./sample-data";
+
+export { SAMPLE_LIMIT_TEXT, SAMPLE_NAME, SAMPLE_REASON };
 
 // The Northstar sample: an ordinary workspace, owned by the person who asks for it, filled in the transaction that
 // creates it so every flow can be tried at once. The caller leads both teams and owns every goal, so they can act on
@@ -20,17 +32,10 @@ import { createWorkspace } from "./workspaces";
 //   one pending change request on the security goal. The caller owns that goal, and an owner can't propose a change
 //   to their own goal through the API, so it is seeded directly; its reason says why it is there.
 
-export const SAMPLE_NAME = "Northstar (sample)";
-
-export const SAMPLE_REASON =
-  "This is a sample change request. Onboarding can't launch to regulated customers until a pen test is booked, so this asks the security goal to measure that too. In a real workspace a teammate proposes changes to a goal they don't own and the goal's owner or team lead decides. Here you own the goal, so you can approve it (then launch it, which is when agents get the new version), suggest a change, reject it, withdraw it or update it to try each step.";
-
 const measure = (text: string, target: string | null): Measure => ({ id: newId("m"), text, target });
 const NO_ANCHORS = { repos: [], branch_patterns: [], issues: [] };
 
-/** The sample's one limit, on "Pass the security review". */
-export const SAMPLE_LIMIT_TEXT = "Push the pen-test window past May";
-const sampleLimit = (date: string): Limit => ({ id: newLimitId(), type: "must_not", text: SAMPLE_LIMIT_TEXT, source: { kind: "meeting", title: "Security review kickoff", date } });
+const sampleLimit = (date: string): Limit => ({ id: newLimitId(), type: "must_not", text: SAMPLE_LIMIT_TEXT, source: { kind: "meeting", title: SAMPLE_LIMIT_SOURCE, date } });
 
 /** The sample for the signed-in caller: an ordinary creation, so hosted it passes the same gate (`code` included). */
 export async function createSampleWorkspace(req: Request, p: WebPrincipal, code: string | null) {
@@ -49,21 +54,29 @@ export async function createSampleWorkspace(req: Request, p: WebPrincipal, code:
       pods.set(id, "lead");
       return id;
     };
-    const product = team("Product");
-    const security = team("Security");
+    const product = team(NORTHSTAR_PRODUCT_GOAL.team);
+    const security = team(NORTHSTAR_SECURITY_GOAL.team);
     const company = insertGoal(
       pp,
-      { title: "Expand to regulated customers", level: "company", podId: null, visibility: "workspace", measures: [measure("Regulated customers live", "3 this year")], anchors: NO_ANCHORS, dependsOn: [] },
+      {
+        title: NORTHSTAR_COMPANY_GOAL.title,
+        level: "company",
+        podId: null,
+        visibility: "workspace",
+        measures: NORTHSTAR_COMPANY_GOAL.measures.map((m) => measure(m.text, m.target)),
+        anchors: NO_ANCHORS,
+        dependsOn: [],
+      },
       tick(0),
     );
     const review = insertGoal(
       pp,
       {
-        title: "Pass the security review",
+        title: NORTHSTAR_SECURITY_GOAL.title,
         level: "team",
         podId: security,
         visibility: "workspace",
-        measures: [measure("Open high-severity findings", "0"), measure("Review signed off", "end of quarter")],
+        measures: NORTHSTAR_SECURITY_GOAL.measures.map((m) => measure(m.text, m.target)),
         anchors: NO_ANCHORS,
         dependsOn: [],
         limits: [sampleLimit(at.slice(0, 10))],
@@ -72,13 +85,21 @@ export async function createSampleWorkspace(req: Request, p: WebPrincipal, code:
     );
     const onboarding = insertGoal(
       pp,
-      { title: "Ship self-serve onboarding", level: "team", podId: product, visibility: "workspace", measures: [measure("New teams set up without help", "80%")], anchors: NO_ANCHORS, dependsOn: [review] },
+      {
+        title: NORTHSTAR_PRODUCT_GOAL.title,
+        level: "team",
+        podId: product,
+        visibility: "workspace",
+        measures: NORTHSTAR_PRODUCT_GOAL.measures.map((m) => measure(m.text, m.target)),
+        anchors: NO_ANCHORS,
+        dependsOn: [review],
+      },
       tick(1),
     );
     const target = goalRow(wsId, company)!;
     for (const source of [onboarding, review]) insertAlignment(pp, target, goalRow(wsId, source)!, "contribution", [], null, at);
     const reviewGoal = goalRow(wsId, review)!;
-    const measures = [...(JSON.parse(reviewGoal.measures_json) as Measure[]), measure("Pen test window booked", "before launch")];
+    const measures = [...(JSON.parse(reviewGoal.measures_json) as Measure[]), measure(NORTHSTAR_PROPOSED_MEASURE.text, NORTHSTAR_PROPOSED_MEASURE.target)];
     insertChangeRequest(pp, reviewGoal, { measures }, SAMPLE_REASON, at);
   });
 }

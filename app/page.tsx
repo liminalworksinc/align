@@ -1,6 +1,61 @@
-import { redirect } from "next/navigation";
+import type { Metadata } from "next";
+import { Suspense } from "react";
+import {
+  LandingDemoFooter,
+  LandingDemoFooterFallback,
+  LandingHeader,
+  LandingHeaderFallback,
+  LandingHeroActions,
+  LandingHeroActionsFallback,
+} from "./_landing/header";
+import { NorthstarDemo } from "./_landing/northstar-demo";
+import { LandingFooter, LandingPillars } from "./_landing/pillars";
 
-// `/` is not a page: the web app lives under /app. proxy.ts answers this redirect first; this is the fallback.
+export const metadata: Metadata = {
+  title: "Align · Keep every coding agent on the approved plan",
+  description:
+    "Versioned goals, offline fail-closed hooks, macOS Touch ID sandboxes, and Teammate Inbox for Claude Code and Codex.",
+};
+
 export default function Page() {
-  redirect("/app");
+  return (
+    <div className="min-h-screen bg-(--bg-page) text-(--text-1) [overflow-wrap:anywhere]">
+      <Suspense fallback={<LandingHeaderFallback />}>
+        <LandingHeader />
+      </Suspense>
+
+      <main className="mx-auto max-w-[1140px] px-6 pt-12 pb-6 max-sm:px-4 max-sm:pt-8">
+        {/* Hero */}
+        <section className="mb-10 max-w-[780px]">
+          <p className="inline-flex max-w-full flex-wrap items-center gap-2 rounded-full border border-(--line-strong) bg-(--bg-panel) px-3 py-1 font-mono text-[12px] text-(--text-2)">
+            <span className="inline-block h-2 w-2 rounded-full bg-(--accent-text)" />
+            <span>Versioned goals, Touch ID sandboxes, and Teammate Inbox for Claude Code &amp; Codex</span>
+          </p>
+          <h1 className="mt-4 font-display text-[48px] leading-[1.03] tracking-[-0.015em] text-(--text-1) max-sm:text-[36px]">
+            Keep every coding agent on the approved plan.
+          </h1>
+          <p className="mt-4 max-w-[64ch] text-[17px] leading-[1.55] text-(--text-2) max-sm:text-[16px]">
+            People approve and launch goal versions with an auditable record. Local fail-closed hooks keep running agents in sync without proxying your prompts or model traffic.
+          </p>
+          <Suspense fallback={<LandingHeroActionsFallback />}>
+            <LandingHeroActions />
+          </Suspense>
+        </section>
+
+        {/* Interactive <15s Northstar Preview */}
+        <NorthstarDemo
+          footer={
+            <Suspense fallback={<LandingDemoFooterFallback />}>
+              <LandingDemoFooter />
+            </Suspense>
+          }
+        />
+
+        {/* Core guarantees */}
+        <LandingPillars />
+      </main>
+
+      <LandingFooter />
+    </div>
+  );
 }

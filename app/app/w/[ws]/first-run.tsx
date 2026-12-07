@@ -6,6 +6,7 @@ import type { CreationOptions } from "../../_ui/server";
 import { useTurnstile } from "../../_ui/turnstile";
 import { READ_TOOLS } from "@/lib/mcp/read-tools";
 import { claudeCodeLine } from "@/lib/paste-lines";
+import { SAMPLE_NAME } from "@/lib/v2/sample-data";
 
 // The Home's first-run card (main #47, on v2): shown while Align has seen no AI app this person can see in this
 // workspace make a request (a workspace owner sees everyone's apps, anyone else their own, as on the Apps tab). Two
@@ -22,8 +23,6 @@ import { claudeCodeLine } from "@/lib/paste-lines";
 // person can read a goal the Home puts this panel ABOVE its list, compact (two lines and the two actions). Viewers get
 // no connect path (they can't connect one), and no panel at all once a goal exists. On the theme tokens throughout.
 
-/** The name lib/v2/sample.ts gives the sample workspace. */
-const SAMPLE_NAME = "Northstar (sample)";
 const POLL_MS = 5000;
 
 export interface FirstRunApp {
@@ -283,6 +282,9 @@ export default function FirstRun({
               {open ? "Hide the steps" : "Connect one agent"}
             </button>
           )}
+          <Link href={`/app/inbox?workspace_id=${ws}`} prefetch={false} className={pathBtn}>
+            Open Teammate inbox
+          </Link>
         </div>
         {makeSample.asked && !sampleHere && (
           <div className="mt-3 flex min-w-0 flex-col gap-1 text-[14px] text-(--text-2)">
