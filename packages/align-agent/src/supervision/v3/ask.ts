@@ -4,8 +4,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { canonicalJson } from "./canonical.ts";
-import * as conversations from "./conversations.ts";
-import { appendHistory, beginTurn, closeConversation, readHistory } from "./conversations.ts";
+import { appendHistory, beginTurn, closeConversation, readHistory, turnMayFinish } from "./conversations.ts";
 import type { HistoryEntry, TurnTicket } from "./conversations.ts";
 import { consumeGrant, issueGrant } from "./grants.ts";
 import { git, gitEnv } from "./land.ts";
@@ -269,23 +268,8 @@ export function openTurn(rt: V3Runtime, id: AskIdentity, rule: RuleRecord, repoI
   // or because a later turn from the same session closed the conversation for that reason. A conversation ended on
   // purpose, a pause, a revoked rule or a policy change still ends it at once.
   const stillAuthorized = (): boolean => !rt.paused() && policyRev(db) === rev &&
-    canTurnFinish(db, turn.conversationId, startedAt) && (ruleStillValid(db, rule.id) || replacedButCovered(rt, id, rule, repoId, kind));
+    turnMayFinish(db, turn.conversationId, startedAt) && (ruleStillValid(db, rule.id) || replacedButCovered(rt, id, rule, repoId, kind));
   return { id, rule, turn, stillAuthorized };
-}
-
-/** Reasons beginTurn closes a conversation for, none of which takes away authority the person allowed. */
-const CLOSED_FOR_NEW_TURN = new Set(["expired", "rule_changed", "replaced", "superseded"]);
-
-function canTurnFinish(db: V3Runtime["db"], conversationId: string, startedAt: number): boolean {
-  const exported = (conversations as { turnMayFinish?: (db: V3Runtime["db"], id: string, startedAt: number) => boolean }).turnMayFinish;
-  if (typeof exported === "function") return exported(db, conversationId, startedAt);
-  try {
-    if (typeof conversationId !== "string" || !Number.isSafeInteger(startedAt)) return false;
-    const row = db.prepare("SELECT state, close_reason, expires_at FROM v3_conversations WHERE id = ?").get(conversationId) as
-      { state: string; close_reason: string | null; expires_at: number } | undefined;
-    if (row === undefined || !Number.isSafeInteger(row.expires_at) || startedAt >= row.expires_at) return false;
-    return row.state === "open" || (row.state === "closed" && CLOSED_FOR_NEW_TURN.has(row.close_reason ?? ""));
-  } catch { return false; }
 }
 
 /**

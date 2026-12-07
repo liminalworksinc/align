@@ -611,9 +611,7 @@ async function status(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, i
     const runner = new Runner(runnerConfig);
     // A stop that could not be confirmed earlier is checked again here, which is how it gets cleared. Only the
     // containers it names are removed: a change may be running in another one.
-    const recheck = (runner as Runner & { recheckUnconfirmed?: () => boolean }).recheckUnconfirmed;
-    if (typeof recheck === "function") recheck.call(runner);
-    else if (runner.blocked()) runner.stopAll();
+    runner.recheckUnconfirmed();
     container = { runtime: true, image: runner.imagePresent(), stop_unconfirmed: runner.blocked() };
   }
   const health = await (deps.health ?? (() => daemonHealth(alignHomeDir)))();

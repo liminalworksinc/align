@@ -17,7 +17,7 @@ import { inbox, outbox, pendingForSession, readRequest, relayStatus, send, waiti
 import type { Relay, RequestBody, WaitingNotice } from "./relay.ts";
 import { currentEnrollment, listRules } from "./rules.ts";
 import { createRuntime, sweepRetention } from "./runtime.ts";
-import type { RuntimeOptions, V3Runtime } from "./runtime.ts";
+import type { V3Runtime } from "./runtime.ts";
 import type { Runner } from "./runner.ts";
 import { repoIdentity } from "./snapshot.ts";
 import { V3Refusal } from "./types.ts";
@@ -69,8 +69,7 @@ export function v3Runtime(alignHomeDir: string | null = null): V3Runtime {
     if (hosted) { relays.delete(old); void hosted.stop().catch(() => undefined); }
   }
   if (!runtime) {
-    const options: RuntimeOptions & { readonly db?: V3Runtime["db"] } = { env, recover, runner, db };
-    runtimes.set(key, runtime = createRuntime(options));
+    runtimes.set(key, runtime = createRuntime({ env, recover, runner, db }));
     // A process that ends without closing its daemon still removes its containers. One hook per home, for whichever
     // runtime is current then: a replaced runtime shares its runner with the one that took its place.
     if (first) {
