@@ -13,6 +13,7 @@ import { deleteMemberSessions, onMemberRemoved } from "./lifecycle";
 import { cancelDeparture, noteDeparture, personName, RESTORE_DAYS } from "./retention";
 import { workspaceSteering, writeSteering } from "./steering";
 import { oneLine, type Body } from "./validate";
+import { closeLiveHandoffsFor } from "./v3-relay-retention.mts";
 
 // Workspaces, members, invites and teams. Teams are stored as pods (v2_pods, pod_ ids); every response, message and
 // audit action says "team". The /pods routes remain as aliases of /teams.
@@ -208,6 +209,9 @@ export async function setMemberRole(pp: PolicyPrincipal, userId: string, role: W
     if (current === role) return;
     if (current === "owner" && ownerCount(pp.wsId) <= 1) throw conflict("last_owner", LAST_OWNER);
     run("UPDATE v2_members SET role = ? WHERE ws_id = ? AND user_id = ?", role, pp.wsId, userId);
+    if (role === "viewer") {
+      closeLiveHandoffsFor(sql, pp.wsId, userId, pp.userId, Date.now());
+    }
     audit(pp.wsId, pp.userId, "member.role_changed", userId, at);
   });
   return { user_id: userId, role };

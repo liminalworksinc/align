@@ -1,13 +1,128 @@
 # @liminal/align-agent
 
 The local half of goal sessions: the `align` CLI, Claude Code and Codex hooks, and local metering from transcripts.
-There is no daemon and no telemetry setup. Hooks answer from local files and, at most every 10 to 30 seconds, start a
-short `align sync` in the background that makes one pass and exits.
+Workspace sync has no background daemon and no telemetry setup: hooks answer from local files and, at most every 10 to 30 seconds, start a
+short `align sync` in the background that makes one pass and exits. Optional local supervision (below) can run in the foreground or as an opt-in background user service.
 
 Provider traffic never passes through Align. Sessions are private until you share one, and only shared sessions ever
 reach the server. Wire contract: `docs/v2/WIRE.md`. Harness facts and sources: `HARNESS_FACTS.md`.
 
 Zero runtime dependencies (Node 24+: `node:sqlite`, `node:crypto`, `fetch`).
+
+## Local supervision
+
+The same `align` build can keep a local execution ledger and show session
+briefs. Run `align install` for the shared Claude Code and Codex hooks, then
+`align supervise install` for the local runtime and MCP registration. Start with
+`align supervise up` in the foreground, or pass `--start` during installation
+to activate the background user service. In another terminal, run
+`align supervise brief` or `align supervise doctor`.
+
+Supervision stores its ledger in `~/.align-local` by default. Set
+`ALIGN_SUPERVISION_HOME` to use another directory, including when launching the
+agent harness. The supervision CLI and the optional stdio MCP command
+`align supervise mcp-stdio` connect through the user's private Unix socket.
+The installer registers local MCP as `align-supervise` in detected Claude Code,
+Codex and Antigravity installs, alongside any existing hosted `align` MCP.
+Use `--no-mcp` to skip registration.
+
+The workspace hooks decide stop and hold first, then forward a passive
+observation when supervision is running. The supervision installer also registers
+passive hooks for detected Antigravity and OpenCode installs. Supervision can read
+supported local transcripts and capture prompts, tool arguments and results. This
+data belongs to the local ledger. Workspace sync uses its existing sharing rules.
+
+This port starts from the standalone supervision repository's v0.3.2 source at
+`4b6553284f02b7dca04ede09c3cf01d48c3b7f9d`. Observation mode includes briefs,
+execution history, spend, steering provenance and retention.
+
+Use `align supervise up --guardrails` to enforce local guardrails in Claude
+Code, Codex, Antigravity and OpenCode. Pass `--guardrails` to
+`align supervise install` to include that option in the user service definition.
+Workspace stops and goal holds take precedence. Guardrail checks use the running
+supervisor. Local rules can flag or deny
+matching calls. Manage them with `align supervise guardrail list|add|remove|check`
+from the terminal. For example, to block pushes for one session, run
+`align supervise guardrail add '{"scope":"session","target_id":"SESSION_ID","enforcement":"block","rule_type":"deny_git_push"}'`.
+
+Use `align supervise up --steering` to deliver queued local messages through
+Claude Code, Codex, Antigravity and OpenCode. The installer accepts the same flag
+for the user service. From a terminal, queue a message with
+`align supervise steer '{"target":"SESSION_ID","mode":"next_turn","message":"Confirm the result before continuing."}'`.
+The other modes are `mid_turn_advisory`, `mid_turn_interrupt` and
+`stop_gate`. An interrupt can deny a tool call. Antigravity and OpenCode
+can also deliver an interrupt in the next turn's context. Workspace stops
+and holds take precedence. A stop gate can continue the session once.
+OpenCode uses its local plugin client's asynchronous prompt for that mode
+and acknowledges it after the client accepts the request.
+
+Steering receipts record the hook output or client acceptance. If a hook
+times out or a receipt is lost, a later eligible hook can receive the message.
+
+Pause a known local session from the terminal with
+`align supervise control '{"session_id":"SESSION_ID","action":"pause","reason":"Review the result"}'`.
+Use `resume` to lift that pause or `cancel_pending_steer` to cancel that session's
+queued steering. A local pause blocks tools even while the supervisor is offline.
+Claude Code and Codex also block prompt submission. Antigravity and OpenCode
+show the pause in prompt context. Workspace stops and holds retain precedence.
+A managed installation adopts the previous supervisor's private pause records.
+
+Use `align supervise up --wake` to enable terminal wake requests. The installer
+accepts the same flag. After queuing steering, pass the returned message ID to
+`align supervise wake <message-id>`. A wake delivers through the target harness
+when it can safely continue, and otherwise returns a receipt explaining why
+the message remains queued. It checks workspace stops, goal holds, and local
+pauses before attempting delivery. Live Claude relay also needs the target
+harness to accept incoming session messages. OpenCode wake uses its recorded
+loopback server. Antigravity receives its queued messages at its hooks.
+
+Custom adapter manifests live in `~/.align-local/adapters/*.json`. The
+supervision installer registers detected adapters under `align-supervise`.
+Use `{{node}}` and `{{mcp_stdio}}` in stdio entries, or use `{{mcp_url}}` as a
+complete URL in an HTTP entry. HTTP-only adapters use a token-protected
+loopback port, 4199 by default or the `ALIGN_PORT` set at installation.
+The installer keeps the bridge credentials in private files. The bridge refuses
+requests when a registered HTTP config is no longer private.
+
+Route custom hook commands through `align supervise adapter-hook <id> <event>`
+and pass native hook JSON on stdin. The adapter's manifest maps event and
+field names. The helper returns the existing custom adapter response format
+for guardrails, pauses and steering. For a nondefault supervision directory,
+set `ALIGN_SUPERVISION_HOME` or append `--home <supervision-directory>`.
+
+Use `align supervise up --proxy --otlp` to enable provider passthrough and
+OTLP trace collection. Enable either flag independently. The installer
+accepts both flags for the user service. The loopback listener defaults to
+port 4200. Set `ALIGN_INGRESS_PORT` to choose another port. The endpoint
+credential is saved to `~/.align-local/ingress.json`, or to `ingress.json` in
+the selected supervision directory. Use the URLs from
+`align supervise ingress-url <target>` to connect clients, and keep them private.
+
+For a provider client, get the base URL with `ingress-url anthropic`,
+`ingress-url openai`, or `ingress-url google`. Keep the client's normal API
+credential. Configure the provider API path as the client expects. Upstream
+bases default to the providers' APIs. An explicit `ALIGN_UPSTREAM_ANTHROPIC`,
+`ALIGN_UPSTREAM_OPENAI`, or `ALIGN_UPSTREAM_GOOGLE` overrides its provider
+base. The managed service reads installed overrides from private
+`ingress-overrides.json`. The proxy streams responses and records local usage, system context and
+tool names. Provider authentication headers are forwarded and excluded from
+the ledger.
+
+For a trace exporter, set `OTEL_EXPORTER_OTLP_PROTOCOL=http/json` and set
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to the full URL from
+`align supervise ingress-url otlp`. The receiver accepts plain JSON or gzip.
+
+For a v0.3.2 upgrade, first run `align supervise install --dry-run` and back up
+the supervision home. Stop and unload the old user service, then run
+`align supervise install --retire-legacy`. The command checks recorded
+ownership and saves the old registration bytes. It keeps the SQLite ledger
+in place. Install the workspace hooks and new supervision as above.
+
+For rollback, stop the new supervisor and use `align supervise uninstall`.
+If the workspace hooks were installed as part of the cutover, remove that
+installation with `align uninstall` before `align supervise rollback-legacy`.
+The workspace uninstall keeps the pairing key. Rollback refuses registrations
+that have changed since cutover. Review any reported files before continuing.
 
 ## Session analysis
 

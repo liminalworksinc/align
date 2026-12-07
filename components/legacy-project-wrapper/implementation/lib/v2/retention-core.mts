@@ -1,5 +1,6 @@
 import { eventActor, purgeWorkspace, RESTORE_DAYS, sessionMaxDays, testIdpEnabled, type Sql } from "./core.mts";
 import { deleteExpiredExcerpts } from "./excerpt-retention.mts";
+import { deleteOldLiveRelayRows, expireLiveHandoffs } from "./v3-relay-retention.mts";
 
 // The retention schedule (docs/RETENTION.md): one idempotent job, runRetention(db, tx, now), run by the server at every
 // start and every 24 hours (lib/v2/retention.ts, instrumentation.ts), and by the operator with
@@ -23,6 +24,9 @@ import { deleteExpiredExcerpts } from "./excerpt-retention.mts";
 //  10. Requests to agents (REQ-001) are deleted 13 months after they were sent, with their per-session states and the
 //      directives that carried them (this step runs right after step 1). A goal hold has no expiry: it ends when it is
 //      released.
+//  11. Requests between people (the live relay, migration 38): a request past its deadline (at most 72 hours) expires
+//      and its bytes are deleted; the record of a finished request is deleted 30 days after its deadline, a used
+//      approval after 7 days, and an approval-key request after 1 day.
 // Asks, their mentions and value reports go with their workspace when it is purged (they cascade from v2_workspaces).
 // Like lib/v2/core.mts, Node runs this file directly (type stripping): it imports only core.mts and takes its database
 // as an argument. Account deletion (lib/v2/account.ts) uses pseudonymise() at once instead of after 30 days.
@@ -251,6 +255,8 @@ export interface RetentionCounts {
   value_reports_deleted: number;
   requests_deleted: number;
   deleted_session_markers_deleted: number;
+  handoffs_expired: number;
+  handoffs_deleted: number;
 }
 
 interface StepOptions {
@@ -351,6 +357,14 @@ const STEPS: ((db: Sql, now: Date, c: RetentionCounts, o: StepOptions) => void)[
   (db, now, c) => {
     if (tableExists(db, "v2_deleted_sessions")) c.deleted_session_markers_deleted += db.run("DELETE FROM v2_deleted_sessions WHERE deleted_at < ?", monthsBefore(now, DELETED_SESSION_MONTHS));
   },
+  // 11. Requests between people (the live relay): past its deadline a request expires and its bytes are deleted;
+  //     the record of a finished request keeps 30 days. Runs whether or not the relay is switched on.
+  (db, now, c) => {
+    if (!tableExists(db, "v3_handoffs")) return;
+    const at = now.getTime();
+    c.handoffs_expired += expireLiveHandoffs(db, at);
+    c.handoffs_deleted += deleteOldLiveRelayRows(db, at);
+  },
 ];
 
 const ROLLBACK = Symbol("dry run");
@@ -359,7 +373,7 @@ const ROLLBACK = Symbol("dry run");
 export type Tx = <T>(fn: () => T) => T | Promise<T>;
 
 /** Apply the schedule as of `now`. Each step is one transaction; a dry run does every step in one transaction and
- *  rolls it back, so its counts are exactly what a real run would do. Running it again changes nothing. `env` gives
+ *  rolls it back, so its counts are exactly what a real run would do. Bounded steps may need repeated runs. `env` gives
  *  ALIGN_SESSION_MAX_DAYS, read as the server reads it; `secret` is ALIGN_SECRET, which keys the product events'
  *  actor hash (cleared for a person who becomes a former member). */
 export async function runRetention(
@@ -386,6 +400,8 @@ export async function runRetention(
     value_reports_deleted: 0,
     requests_deleted: 0,
     deleted_session_markers_deleted: 0,
+    handoffs_expired: 0,
+    handoffs_deleted: 0,
   };
   if (dryRun) {
     try {

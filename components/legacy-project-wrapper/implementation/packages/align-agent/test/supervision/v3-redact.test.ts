@@ -1,0 +1,537 @@
+// Release gate for the egress redactor. Every credential-shaped value in this file is SYNTHETIC and built at run
+// time by test/supervision/v3-corpus/planted.ts from a seeded generator.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { mostlyRedacted, redactForEgress, REDACTED } from "../../src/supervision/v3/redact.ts";
+import type { RedactionReport } from "../../src/supervision/v3/types.ts";
+import { ALNUM, BASE64, CARRIERS, HEX, mixed, pick, plantedCorpus, seeded } from "./v3-corpus/planted.ts";
+import type { PlantedCase } from "./v3-corpus/planted.ts";
+
+const ENGINE_DIR = path.join(import.meta.dirname, "..", "..", "src", "supervision", "engine");
+const INPUT_LIMIT = 512 * 1024;
+const corpus = plantedCorpus();
+const byId = (id: string): PlantedCase => {
+  const found = corpus.find((entry) => entry.id === id);
+  assert.ok(found, `corpus case ${id}`);
+  return found;
+};
+
+/** The secret, or the first 8-character piece of it, that is still readable in `text`. Null when none is. */
+function survivor(secret: string, text: string): string | null {
+  if (text.includes(secret)) return secret;
+  for (let i = 0; i + 8 <= secret.length; i++) {
+    const piece = secret.slice(i, i + 8);
+    if (text.includes(piece)) return piece;
+  }
+  return null;
+}
+
+function occurrences(text: string, needle: string): number {
+  let count = 0;
+  for (let at = text.indexOf(needle); at !== -1; at = text.indexOf(needle, at + needle.length)) count++;
+  return count;
+}
+
+/** What must hold for every report, whatever the input. Returns the first broken rule, or null. */
+function unsound(input: string, report: RedactionReport): string | null {
+  if (report.totalChars !== input.length) return "totalChars is not the input length";
+  if (report.redactedChars < 0 || report.redactedChars > report.totalChars) return "redactedChars is out of range";
+  let sum = 0;
+  for (const value of Object.values(report.kinds)) sum += value;
+  if (sum !== report.count) return "kinds do not add up to count";
+  if (report.count === 0 && (report.text !== input || report.redactedChars !== 0)) return "text changed with no redaction";
+  if (report.text.length !== report.totalChars - report.redactedChars + report.count * REDACTED.length) return "character counts do not add up";
+  if (occurrences(report.text, REDACTED) < report.count) return "fewer markers than redactions";
+  if (!Object.isFrozen(report) || !Object.isFrozen(report.kinds)) return "report is not frozen";
+  const again = redactForEgress(report.text);
+  if (again.count !== 0 || again.redactedChars !== 0 || again.text !== report.text) return "a second pass changed the text";
+  return null;
+}
+
+function sourceFiles(dir: string, out: string[] = []): string[] {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) sourceFiles(full, out);
+    else if (entry.isFile() && entry.name.endsWith(".ts")) out.push(full);
+  }
+  return out.sort();
+}
+
+test("the planted corpus covers every detector class with at least 200 cases", (t) => {
+  assert.ok(corpus.length >= 200, `only ${corpus.length} cases`);
+  assert.equal(new Set(corpus.map((entry) => entry.id)).size, corpus.length, "case ids are unique");
+  const groups = new Map<string, number>();
+  for (const entry of corpus) groups.set(entry.group, (groups.get(entry.group) ?? 0) + 1);
+  for (const group of ["provider", "private_key", "jwt", "assignment", "url_credentials", "connection_string", "authorization",
+    "email", "high_entropy"]) {
+    assert.ok((groups.get(group) ?? 0) >= 6, `group ${group} has ${groups.get(group) ?? 0} cases`);
+  }
+  // The same seed gives the same corpus, so a failure names a case that can be rebuilt.
+  assert.deepEqual(plantedCorpus().map((entry) => entry.fragment), corpus.map((entry) => entry.fragment));
+  t.diagnostic(`planted cases: ${corpus.length} (${[...groups].map(([group, count]) => `${group} ${count}`).join(", ")})`);
+});
+
+test("each planted secret is named by its own detector", () => {
+  const seen = new Set<string>();
+  const wrong: string[] = [];
+  for (const entry of corpus) {
+    const report = redactForEgress(entry.fragment);
+    for (const kind of Object.keys(report.kinds)) seen.add(kind);
+    if (!entry.kinds.some((kind) => (report.kinds[kind] ?? 0) >= 1)) {
+      wrong.push(`${entry.id}: reported ${JSON.stringify(report.kinds)}, expected ${entry.kinds.join(" or ")}`);
+    }
+  }
+  assert.deepEqual(wrong, []);
+  const expected = [
+    "private_key", "anthropic_key", "openai_key", "github_token", "gitlab_token", "aws_access_key", "aws_secret_key",
+    "google_api_key", "gcp_service_account_key", "azure_key", "slack_token", "slack_webhook", "stripe_key", "npm_token",
+    "pypi_token", "huggingface_token", "twilio_key", "twilio_auth_token", "sendgrid_key", "jwt", "connection_string",
+    "url_credentials", "bearer_token", "basic_auth", "assignment", "email", "high_entropy",
+  ];
+  assert.deepEqual(expected.filter((kind) => !seen.has(kind)), [], "detector kinds the corpus never triggered");
+});
+
+for (const carrier of CARRIERS) {
+  test(`planted secrets do not survive inside a ${carrier.name} carrier`, (t) => {
+    const failures: string[] = [];
+    let redactions = 0;
+    for (const entry of corpus) {
+      const input = carrier.wrap(entry.fragment);
+      const report = redactForEgress(input);
+      redactions += report.count;
+      const problems: string[] = [];
+      if (report.count < 1) problems.push("nothing was redacted");
+      for (const secret of entry.secrets) {
+        assert.ok(input.includes(secret) || input.includes(secret.split("\n")[0]), `${entry.id}: the carrier holds the secret`);
+        const left = survivor(secret, report.text);
+        if (left !== null) problems.push(left === secret ? "the secret is still there" : `part of the secret is still there (${left.length} characters)`);
+      }
+      // The text around the secret stays. A key block with no END marker may take what follows it.
+      const fragmentAt = input.indexOf(entry.fragment.split("\n")[0]);
+      for (const keep of carrier.keeps) {
+        if (entry.greedy && input.indexOf(keep) > fragmentAt) continue;
+        if (!report.text.includes(keep)) problems.push(`lost the surrounding text "${keep}"`);
+      }
+      const broken = unsound(input, report);
+      if (broken !== null) problems.push(broken);
+      if (problems.length > 0) failures.push(`${entry.id}: ${problems.join("; ")}`);
+    }
+    assert.deepEqual(failures, []);
+    t.diagnostic(`${carrier.name}: ${corpus.length} cases, ${redactions} redactions`);
+  });
+}
+
+test("ordinary source code is left almost untouched", (t) => {
+  const files = sourceFiles(ENGINE_DIR);
+  assert.ok(files.length >= 5, `expected the engine sources under ${ENGINE_DIR}`);
+  let total = 0;
+  let redacted = 0;
+  let count = 0;
+  for (const file of files) {
+    const report = redactForEgress(fs.readFileSync(file, "utf8"));
+    total += report.totalChars;
+    redacted += report.redactedChars;
+    count += report.count;
+  }
+  assert.ok(total > 50_000, `the clean corpus is only ${total} characters`);
+  const ratio = redacted / total;
+  t.diagnostic(`clean corpus: ${files.length} files, ${total} characters, ${count} redactions, ${redacted} redacted characters, ` +
+    `ratio ${ratio.toFixed(6)}`);
+  assert.ok(ratio < 0.02, `redacted ${redacted} of ${total} characters (${ratio.toFixed(4)})`);
+});
+
+test("references, placeholders, digests, ids, names, paths and plain URLs are kept", () => {
+  const rng = seeded(0x00c0ffee);
+  const hex = (length: number): string => pick(rng, HEX, length);
+  const uuid = `${hex(8)}-${hex(4)}-4${hex(3)}-a${hex(3)}-${hex(12)}`;
+  const keep: string[] = [
+    // Lookups: the value names where the secret lives.
+    "const apiKey = process.env.API_KEY;",
+    "const secret = import.meta.env.VITE_CLIENT_SECRET;",
+    'api_key = os.environ["API_KEY"]',
+    'token = os.getenv("SERVICE_TOKEN")',
+    'password = ENV["DB_PASSWORD"]',
+    'SECRET_KEY = env("SECRET_KEY")',
+    "apiKey: config.apiKey,",
+    "const token = await readToken(home);",
+    "PASSWORD=${DB_PASSWORD}",
+    "DB_PASSWORD=$DB_PASSWORD",
+    'password: "${DB_PASSWORD}"',
+    "token: ${{ secrets.DEPLOY_TOKEN }}",
+    "auth_token = %(auth_token)s",
+    "this.token = token;",
+    "const { password, token } = credentials;",
+    // Nothing there.
+    "PASSWORD=",
+    'API_KEY=""',
+    "password: null",
+    "token: undefined,",
+    "secret = None",
+    "auth: true",
+    "credentials: false,",
+    'credentials: "same-origin",',
+    // Placeholders.
+    "API_KEY=<your-key>",
+    'api_key: "<YOUR_API_KEY>"',
+    "password: xxx",
+    "TOKEN=xxxxxxxxxxxxxxxx",
+    'token = "changeme"',
+    "SECRET=REDACTED",
+    "secret: [REDACTED]",
+    'apiKey: "YOUR_API_KEY"',
+    "PASSWORD=your-password-here",
+    'client_secret: "********"',
+    'access_token: "..."',
+    // Type annotations and code that talks about secrets without holding one.
+    "password: string;",
+    "token?: string | null;",
+    "function login(user: string, password: string, token: Buffer): Promise<void> {",
+    "private readonly secret: Uint8Array;",
+    "apiKey: z.string().min(1),",
+    "const TOKEN_TTL_MS = 60_000;",
+    "max_tokens: 4096,",
+    "input_tokens: usage.input_tokens, output_tokens: usage.output_tokens,",
+    "passwordMinLength: 12,",
+    'const TOKEN_REFUSED = "The access token is invalid, expired or revoked. Connect the app again.";',
+    'const header = "Authorization: Bearer " + token;',
+    'log("token: ", token);',
+    "return { access_token: access, expires_in: ttl };",
+    'autoComplete={mode === "up" ? "new-password" : "current-password"}',
+    "PWD=/home/build/project",
+    // Content hashes and ids.
+    `commit ${hex(40)}`,
+    `sha256 ${hex(64)}`,
+    `"resolved": "https://registry.example.test/pkg/-/pkg-1.2.3.tgz#${hex(40)}"`,
+    `const requestId = "${uuid}";`,
+    `id: ${uuid.toUpperCase()}`,
+    `"integrity": "sha512-${pick(rng, BASE64, 86)}=="`,
+    // Long names made of words.
+    "const calculateMonthlyRevenueForecastFromHistoricalInvoices = 1;",
+    "maximum_allowed_concurrent_background_workers = 8",
+    "MAX_RETRY_ATTEMPTS_BEFORE_CIRCUIT_BREAKER_OPENS",
+    "AbstractSingletonProxyFactoryBeanConfiguration",
+    "handleIncomingWebhookDeliveryNotificationRequest(request)",
+    "feature/supervision-engine-normalize-conversation-records",
+    // Paths.
+    "src/supervision/engine/normalize.ts",
+    "/usr/local/lib/node_modules/typescript/lib/typescript.js",
+    "import { openStore } from \"../../src/supervision/v3/store.ts\";",
+    "packages/align-agent/test/supervision/v3-redact.test.ts",
+    "C:\\Users\\builder\\AppData\\Local\\Programs\\tool\\bin",
+    // URLs with no credentials.
+    "https://example.com/docs/getting-started?page=2#install",
+    "http://localhost:3000/api/v2/workspaces/current/members",
+    "postgres://db.internal.example:5432/app",
+    "https://deploy@git.example.test/org/repo.git",
+    "git@code.example.test:org/repository.git",
+    "redis://cache.example.test:6379/0",
+  ];
+  const changed: string[] = [];
+  for (const input of keep) {
+    const report = redactForEgress(input);
+    if (report.count !== 0 || report.text !== input) changed.push(`${input} -> ${report.text}`);
+  }
+  assert.deepEqual(changed, []);
+  // The same lines together, as one file.
+  const whole = keep.join("\n");
+  const report = redactForEgress(whole);
+  assert.equal(report.text, whole);
+  assert.equal(report.count, 0);
+});
+
+test("only the secret is taken, and the words around it stay", () => {
+  const rng = seeded(0x0b5e55ed);
+  const password = mixed(rng, 18);
+  const cases: [string, string][] = [
+    [`DB_PASSWORD=${password}`, `DB_PASSWORD=${REDACTED}`],
+    [`export API_KEY="${password}"`, `export API_KEY="${REDACTED}"`],
+    [`  password: ${password}`, `  password: ${REDACTED}`],
+    [`{"client_secret": "${password}", "scope": "read"}`, `{"client_secret": "${REDACTED}", "scope": "read"}`],
+    [`const token = '${password}';`, `const token = '${REDACTED}';`],
+    [`https://deploy:${password}@git.example.test/org/repo.git`, `https://deploy:${REDACTED}@git.example.test/org/repo.git`],
+    [`postgres://app:${password}@db.example.test:5432/app?sslmode=require`, `postgres://app:${REDACTED}@db.example.test:5432/app?sslmode=require`],
+    [`Authorization: Bearer ${password}${password}`, `Authorization: Bearer ${REDACTED}`],
+    [`curl -u admin --password ${password} https://example.test/`, `curl -u admin --password ${REDACTED} https://example.test/`],
+    [`login failed user=svc password=${password} attempt=3`, `login failed user=svc password=${REDACTED} attempt=3`],
+  ];
+  for (const [input, expected] of cases) {
+    const report = redactForEgress(input);
+    assert.equal(report.text, expected);
+    assert.equal(report.count, 1);
+    assert.equal(unsound(input, report), null);
+  }
+});
+
+test("overlapping matches are one redaction, named by the longest match", () => {
+  const rng = seeded(0x0ddba11);
+  const jwt = byId("jwt-hs256").fragment;
+  const provider = byId("anthropic-0").fragment;
+  const password = mixed(rng, 16);
+
+  const bearer = redactForEgress(`Authorization: Bearer ${jwt}`);
+  assert.equal(bearer.text, `Authorization: Bearer ${REDACTED}`);
+  assert.equal(bearer.count, 1);
+
+  const assigned = redactForEgress(`ANTHROPIC_API_KEY=${provider}`);
+  assert.equal(assigned.text, `ANTHROPIC_API_KEY=${REDACTED}`);
+  assert.deepEqual({ ...assigned.kinds }, { anthropic_key: 1 });
+
+  const url = `postgres://app:${password}@db.example.test:5432/app`;
+  const database = redactForEgress(`DATABASE_URL=${url}`);
+  assert.equal(database.text, `DATABASE_URL=postgres://app:${REDACTED}@db.example.test:5432/app`);
+  assert.deepEqual({ ...database.kinds }, { connection_string: 1 });
+
+  // An address and a password in one value: the whole value goes, with no piece left beside the marker.
+  const mailbox = ["ops", "example.org"].join("@");
+  const combined = redactForEgress(`SMTP_AUTH=${mailbox}:${password}`);
+  assert.equal(combined.text, `SMTP_AUTH=${REDACTED}`);
+  assert.equal(combined.count, 1);
+  assert.equal(combined.redactedChars, mailbox.length + 1 + password.length);
+
+  // A key block is one redaction even though every line of it looks random.
+  const block = byId("pem-openssh-private-key").fragment;
+  const pem = redactForEgress(`key:\n${block}\ndone`);
+  assert.equal(pem.text, `key:\n${REDACTED}\ndone`);
+  assert.deepEqual({ ...pem.kinds }, { private_key: 1 });
+  assert.equal(pem.redactedChars, block.length);
+
+  // Two secrets side by side are two redactions.
+  const pair = redactForEgress(`${provider} ${jwt}`);
+  assert.equal(pair.text, `${REDACTED} ${REDACTED}`);
+  assert.equal(pair.count, 2);
+  assert.equal(pair.redactedChars, provider.length + jwt.length);
+
+  // A marker that is already in the text is not counted, and a match that touches one swallows it whole.
+  const marked = redactForEgress(`first ${REDACTED} then password="${password} ${REDACTED} tail"`);
+  assert.equal(marked.text, `first ${REDACTED} then password="${REDACTED}"`);
+  assert.equal(marked.count, 1);
+  assert.equal(unsound(`first ${REDACTED} then password="${password} ${REDACTED} tail"`, marked), null);
+});
+
+test("mostlyRedacted is true only above one half", () => {
+  const made = (redactedChars: number, totalChars: number): RedactionReport =>
+    ({ text: "", count: redactedChars > 0 ? 1 : 0, redactedChars, totalChars, kinds: {} });
+  assert.equal(mostlyRedacted(made(0, 0)), false);
+  assert.equal(mostlyRedacted(made(0, 10)), false);
+  assert.equal(mostlyRedacted(made(5, 10)), false);
+  assert.equal(mostlyRedacted(made(6, 10)), true);
+  assert.equal(mostlyRedacted(made(50, 101)), false);
+  assert.equal(mostlyRedacted(made(51, 101)), true);
+  assert.equal(mostlyRedacted(made(10, 10)), true);
+
+  // The same boundary through the redactor: a 40-character token beside 40 and then 39 plain characters.
+  const token = ["gh", "p_", mixed(seeded(0x5ca1ab1e), 36)].join("");
+  const filler = " is the planted value in this fixture ok";
+  assert.equal(token.length, 40);
+  assert.equal(filler.length, 40);
+  const half = redactForEgress(token + filler);
+  assert.equal(half.text, REDACTED + filler);
+  assert.equal(half.redactedChars, 40);
+  assert.equal(half.totalChars, 80);
+  assert.equal(mostlyRedacted(half), false);
+  const over = redactForEgress(token + filler.slice(0, -1));
+  assert.equal(over.redactedChars, 40);
+  assert.equal(over.totalChars, 79);
+  assert.equal(mostlyRedacted(over), true);
+  assert.equal(mostlyRedacted(redactForEgress("nothing to see here")), false);
+  assert.equal(mostlyRedacted(redactForEgress("")), false);
+});
+
+test("a second pass finds nothing, for planted cases and for random mixtures", () => {
+  // Every planted case in every carrier is covered by the carrier tests. This is the mixture: fragments, carriers,
+  // markers and punctuation glued together with a seeded generator, where secrets land in odd surroundings.
+  const rng = seeded(0x1de0907e);
+  const noise = [
+    REDACTED, "[redact", "ed]", "password=", "token: ", "\"", "'", "`", "://", "@", "\n", " ", "=", ":", "/", "-----", ".",
+    "Bearer ", "Basic ", "secret", "?", "#", "&", ";", ",", "(", ")", "{", "}", "\\n", "\\\"", "sk-", "eyJ", "-----BEGIN ",
+    "PRIVATE KEY-----", "-----END ", "\t", "\r\n", "AKIA", "user:", "https", "KEY", "_", "+", "\u00e9", "\ud83d\ude00",
+  ];
+  const failures: string[] = [];
+  for (let round = 0; round < 400; round++) {
+    const pieces: string[] = [];
+    const length = 2 + Math.floor(rng() * 10);
+    for (let k = 0; k < length; k++) {
+      const roll = rng();
+      if (roll < 0.35) pieces.push(corpus[Math.floor(rng() * corpus.length)].fragment);
+      else if (roll < 0.45) pieces.push(CARRIERS[Math.floor(rng() * CARRIERS.length)].wrap(corpus[Math.floor(rng() * corpus.length)].fragment));
+      else if (roll < 0.55) pieces.push(pick(rng, ALNUM + "+/=_-", 1 + Math.floor(rng() * 60)));
+      else pieces.push(noise[Math.floor(rng() * noise.length)]);
+    }
+    const input = pieces.join("");
+    const report = redactForEgress(input);
+    const broken = unsound(input, report);
+    if (broken !== null) failures.push(`round ${round}: ${broken}`);
+    assert.deepEqual(redactForEgress(input), report, "the same input gives the same report");
+  }
+  assert.deepEqual(failures, []);
+});
+
+test("odd input never throws", () => {
+  const rng = seeded(0x0bad1dea);
+  const token = ["gl", "pat", "-", mixed(rng, 20)].join("");
+  const password = mixed(rng, 20);
+  const inputs: string[] = [
+    "",
+    " ",
+    "\n\n\n",
+    "\u0000\u0001\u0002",
+    "\ud800",
+    "\udfff\ud800",
+    `\ud800password=\udfff${password}\ud800`,
+    `${"\ud83d".repeat(1000)}${token}`,
+    `token\u0000=\u0000${password}`,
+    "=".repeat(5000),
+    "password=".repeat(2000),
+    `${"x".repeat(300_000)} ${token}`,
+    `${" ".repeat(5000)}password = "${password}"`,
+    `${"a=b;".repeat(40_000)}password=${password}`,
+    "-----BEGIN PRIVATE KEY-----",
+    "-----BEGIN PRIVATE KEY-----\n-----BEGIN PRIVATE KEY-----\n",
+    "-----END PRIVATE KEY-----",
+    "://@://@://@",
+    "@@@@.@@@@",
+    "eyJ.eyJ.",
+    "Bearer ",
+    "password:",
+    "password=\"",
+    "password='''",
+    "a".repeat(100_000),
+    "\r".repeat(1000),
+  ];
+  for (const input of inputs) {
+    const report = redactForEgress(input);
+    assert.equal(unsound(input, report), null, JSON.stringify(input.slice(0, 40)));
+  }
+  // Secrets at the far end of long lines are still found.
+  assert.ok(!redactForEgress(`${"x".repeat(300_000)} ${token}`).text.includes(token));
+  assert.ok(!redactForEgress(`${" ".repeat(5000)}password = "${password}"`).text.includes(password));
+  assert.ok(!redactForEgress(`${"a=b;".repeat(40_000)}password=${password}`).text.includes(password));
+  assert.ok(!redactForEgress(`\ud800password=\udfff${password}\ud800`).text.includes(password.slice(1)));
+
+  // A caller that passes something else still gets a report.
+  for (const value of [undefined, null, 42, {}, []]) {
+    const report = redactForEgress(value as unknown as string);
+    assert.equal(typeof report.text, "string");
+    assert.equal(report.totalChars, report.text.length - report.count * REDACTED.length + report.redactedChars);
+  }
+});
+
+test("512 KB is scanned well inside the time limit, hostile shapes included", (t) => {
+  const code = sourceFiles(ENGINE_DIR).map((file) => fs.readFileSync(file, "utf8")).join("\n");
+  let realistic = "";
+  for (let k = 0; realistic.length < INPUT_LIMIT; k++) {
+    const from = (k * 4096) % Math.max(1, code.length - 4096);
+    realistic += `${code.slice(from, from + 4096)}\n${CARRIERS[k % CARRIERS.length].wrap(corpus[k % corpus.length].fragment)}`;
+  }
+  realistic = realistic.slice(0, INPUT_LIMIT);
+  const fill = (unit: string): string => unit.repeat(Math.ceil(INPUT_LIMIT / unit.length)).slice(0, INPUT_LIMIT);
+  // Each of these repeats the prefix some detector looks for, so a detector that rescans would go quadratic.
+  const shapes: [string, string][] = [
+    ["source with planted secrets", realistic],
+    ["one unbroken base64 line", fill("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0123456789+/")],
+    ["one unbroken letter", fill("a")],
+    ["key and separator", fill("password=")],
+    ["key and open quote", fill("password: \"")],
+    ["key characters only", fill("token.token_token-")],
+    ["at signs", fill("a@a.")],
+    ["scheme separators", fill("http://a:")],
+    ["key block headers", fill("-----BEGIN PRIVATE KEY-----")],
+    ["key block with no end", `-----BEGIN PRIVATE KEY-----\n${fill("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo\n")}`],
+    ["token prefixes", fill("eyJhbGci.eyJ sk- xoxb- AKIA SG. Bearer ")],
+    ["markers", fill(`${REDACTED}password=${REDACTED}x `)],
+    ["slashes", fill("ab/")],
+    ["lone surrogates", fill("\ud800")],
+  ];
+  redactForEgress(realistic.slice(0, 64 * 1024)); // Warm the code paths so the first measurement is not compile time.
+  for (const [name, input] of shapes) {
+    assert.ok(input.length >= INPUT_LIMIT);
+    const started = performance.now();
+    const report = redactForEgress(input);
+    const elapsed = performance.now() - started;
+    t.diagnostic(`${name}: ${elapsed.toFixed(1)} ms for ${input.length} characters, ${report.count} redactions`);
+    assert.ok(elapsed < 1500, `${name} took ${elapsed.toFixed(0)} ms`);
+    assert.ok(report.kinds.fallback === undefined, `${name} fell back to redacting everything`);
+    assert.equal(report.totalChars, input.length);
+  }
+});
+
+test("YAML block scalars and next-line indented scalars redact sensitive values without eating nested mappings", () => {
+  const rng = seeded(0x7a310001);
+  const s1 = mixed(rng, 16);
+  const s2 = mixed(rng, 16);
+  const s3 = mixed(rng, 16);
+  const s4 = mixed(rng, 16);
+  const yaml = [
+    "service:",
+    "  api_key: |-",
+    `    ${s1}`,
+    `    ${s2}`,
+    "  db_password: >",
+    `    ${s3}`,
+    "  client_secret:",
+    `    ${s4}`,
+    "  auth:",
+    "    username: alice",
+    "    items:",
+    "      - one",
+    "  public_name: demo",
+    "",
+  ].join("\n");
+  const rep = redactForEgress(yaml);
+  for (const secret of [s1, s2, s3, s4]) assert.equal(survivor(secret, rep.text), null, `secret leaked: ${secret}`);
+  assert.ok(rep.text.includes("username: alice"), "nested mapping preserved");
+  assert.ok(rep.text.includes("- one"), "YAML sequence item preserved");
+  assert.ok(rep.text.includes("public_name: demo"), "sibling key preserved");
+  assert.equal(unsound(yaml, rep), null);
+
+  // Quoted next-line indented value.
+  const qYaml = `token:\n  "${s1}"\nnext: ok\n`;
+  const qRep = redactForEgress(qYaml);
+  assert.equal(qRep.text, `token:\n  "${REDACTED}"\nnext: ok\n`);
+  assert.equal(unsound(qYaml, qRep), null);
+});
+
+test("URL-encoded base64 signatures, sig/signature keys, new KEY_QUALIFIERS, uppercase BEARER/BASIC, and slash-prefixed secrets are redacted", () => {
+  const rng = seeded(0x7a310002);
+  const urlSig = `${mixed(rng, 10)}%2F${mixed(rng, 10)}%2B${mixed(rng, 10)}%3D%3D`;
+  const urlWithSigKey = `https://storage.example.test/blob?sv=2024-01-01&sig=${urlSig}&se=2026-01-01`;
+  const sigRep = redactForEgress(urlWithSigKey);
+  assert.equal(sigRep.text, `https://storage.example.test/blob?sv=2024-01-01&sig=${REDACTED}&se=2026-01-01`);
+  assert.equal(unsound(urlWithSigKey, sigRep), null);
+
+  // Standalone URL-encoded high-entropy signature without a sensitive key name.
+  const bareUrlSig = `https://cdn.example.test/file?x=${urlSig}&v=1`;
+  const bareSigRep = redactForEgress(bareUrlSig);
+  assert.equal(bareSigRep.text, `https://cdn.example.test/file?x=${REDACTED}&v=1`);
+  assert.equal(unsound(bareUrlSig, bareSigRep), null);
+
+  // X-Amz-Signature and webhook_signature.
+  const sigVal = mixed(rng, 18);
+  assert.equal(redactForEgress(`X-Amz-Signature=${sigVal}`).text, `X-Amz-Signature=${REDACTED}`);
+  assert.equal(redactForEgress(`webhook_signature: "${sigVal}"`).text, `webhook_signature: "${REDACTED}"`);
+
+  // New KEY_QUALIFIERS.
+  for (const q of ["session", "jwt", "hmac", "cookie", "webhook", "client", "admin", "license", "openai", "stripe"]) {
+    const val = mixed(rng, 16);
+    const input = `${q}_key=${val}`;
+    const rep = redactForEgress(input);
+    assert.equal(rep.text, `${q}_key=${REDACTED}`, `${q}_key must be redacted`);
+    assert.equal(unsound(input, rep), null);
+  }
+
+  // Uppercase BEARER and BASIC hints and case-insensitive matching.
+  const bTok = mixed(rng, 24);
+  assert.equal(redactForEgress(`Authorization: BEARER ${bTok}`).text, `Authorization: BEARER ${REDACTED}`);
+  const basicCred = Buffer.from(`user:${mixed(rng, 14)}`).toString("base64");
+  assert.equal(redactForEgress(`Authorization: BASIC ${basicCred}`).text, `Authorization: BASIC ${REDACTED}`);
+
+  // Tightened PATH_VALUE: secrets starting with '/' are redacted while real filesystem paths stay intact.
+  const slashLong = `/${mixed(rng, 28)}`;
+  const slashShort = `/${mixed(rng, 12)}`;
+  assert.equal(redactForEgress(`API_SECRET=${slashLong}`).text, `API_SECRET=${REDACTED}`);
+  assert.equal(redactForEgress(`DB_PASSWORD=${slashShort}`).text, `DB_PASSWORD=${REDACTED}`);
+  assert.equal(redactForEgress("SSL_KEY=/etc/ssl/certs/ca.pem").text, "SSL_KEY=/etc/ssl/certs/ca.pem");
+  assert.equal(redactForEgress("AUTH_KEY=/usr/local/share/app/config.json").text, "AUTH_KEY=/usr/local/share/app/config.json");
+});

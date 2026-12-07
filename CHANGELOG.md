@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The opt-in relay rehearsal cancels undelivered fixture requests when either participant becomes a Viewer. Claim, acknowledgement, and handback require the exact target session and epoch. The relay remains off by default and unavailable when hosted.
+
+- Connected-app discovery and token checks use the same validated MCP origin. MCP tools receive verified identity and scopes, not bearer credentials.
+
 - Buffered activity keeps the goal it belonged to when it was recorded. Turning off work signals still lets
   eligible file hashes through. Derived results respect a new consent period after an offline opt-out, and queued
   deletions keep their original cutoff. Earlier clients leave the new sharing queue intact.

@@ -5,19 +5,19 @@ const nextConfig: NextConfig = {
   partialPrefetching: true,
   devIndicators: false,
   allowedDevOrigins: ["127.0.0.1"],
-  // The OAuth consent page approves access to a workspace: it is never framed (clickjacking), cached or leaked in a
-  // Referer to the app it sends the person back to.
+  // Sensitive consent and approval pages (OAuth consent, approval-key confirmation, and live relay inbox): never
+  // framed (clickjacking), cached, or leaked in a Referer header.
   async headers() {
+    const sensitiveHeaders = [
+      { key: "X-Frame-Options", value: "DENY" },
+      { key: "Content-Security-Policy", value: "frame-ancestors 'none'" },
+      { key: "Referrer-Policy", value: "no-referrer" },
+      { key: "Cache-Control", value: "no-store" },
+    ];
     return [
-      {
-        source: "/oauth/authorize",
-        headers: [
-          { key: "X-Frame-Options", value: "DENY" },
-          { key: "Content-Security-Policy", value: "frame-ancestors 'none'" },
-          { key: "Referrer-Policy", value: "no-referrer" },
-          { key: "Cache-Control", value: "no-store" },
-        ],
-      },
+      { source: "/oauth/authorize", headers: sensitiveHeaders },
+      { source: "/app/approval-key", headers: sensitiveHeaders },
+      { source: "/app/relay", headers: sensitiveHeaders },
     ];
   },
   turbopack: {

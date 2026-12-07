@@ -2,7 +2,7 @@
 
 - Status: Accepted 2026-11-30. Founder sign-off ("sign it off"), after the ChatGPT review on PR #123 and her Nov 30 rulings.
 - Packet: LIM-2527. Rewritten under LIM-2529.
-- Builds on [ADR 0006](0006-session-data-boundary.md) and the PR #117 grant model.
+- Builds on [ADR 0006](0006-session-data-boundary.md) and the grant model in `specs/align/transfer-authorization.md` (originally introduced on PR #117).
 
 ## The ordering (decided 2026-11-25)
 

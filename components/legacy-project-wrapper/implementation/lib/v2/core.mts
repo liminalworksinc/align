@@ -19,7 +19,10 @@ export interface Sql {
 
 /** The PRAGMA user_version of a fully migrated database (lib/v2/db.ts MIGRATIONS.length; db.ts checks they agree).
  *  The operator script refuses any other, so it never writes to a schema it doesn't know. */
-export const SCHEMA_VERSION = 35;
+export const SCHEMA_VERSION = 38;
+/** The newest schema ordinary (hosted) startup migrates to. The operator script accepts this version through
+ *  SCHEMA_VERSION, so it keeps working on a hosted database that has not taken the newer migrations. */
+export const STABLE_SCHEMA_VERSION = 36;
 
 // ---- settings shared with the operator script (lib/v2/config.ts re-exports these) ----
 
@@ -393,6 +396,32 @@ const auditRow = (db: Sql, ws: string | null, actor: string | null, action: stri
 export function softDeleteWorkspace(db: Sql, wsId: string, actor: string | null, at: string): boolean {
   if (db.run("UPDATE v2_workspaces SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL", at, wsId) !== 1) return false;
   db.run("DELETE FROM v2_oauth_grants WHERE ws_id = ?", wsId);
+  const version = db.get<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0;
+  if (version >= 38) {
+    const parsed = Date.parse(at);
+    const now = Number.isFinite(parsed) ? parsed : Date.now();
+    const open = db.all<{ id: string; state: string }>(
+      `SELECT id, state FROM v3_handoffs WHERE ws_id = ? AND state IN ('pending_consent','accepted','deliverable') ORDER BY seq`,
+      wsId,
+    );
+    let clearedPayload = false;
+    for (const h of open) {
+      db.run("UPDATE v3_delivery_grants SET voided_at = ? WHERE handoff_id = ? AND voided_at IS NULL", now, h.id);
+      db.run("UPDATE v3_relay_seq SET n = n + 1 WHERE id = 1");
+      const changed = db.run(
+        `UPDATE v3_handoffs SET state = 'withdrawn', payload = NULL, decided_at = ?, decided_by = ?, seq = (SELECT n FROM v3_relay_seq WHERE id = 1)
+         WHERE id = ? AND state IN ('pending_consent','accepted','deliverable')`,
+        now,
+        actor,
+        h.id,
+      );
+      if (changed > 0 && h.state === "deliverable") clearedPayload = true;
+    }
+    if (clearedPayload && db.get("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'v2_excerpt_storage_cleanup'")) {
+      db.run(`INSERT INTO v2_excerpt_storage_cleanup(id, generation) VALUES (1, randomblob(16))
+        ON CONFLICT(id) DO UPDATE SET generation = excluded.generation`);
+    }
+  }
   auditRow(db, wsId, actor, "workspace.deleted", wsId, at);
   return true;
 }

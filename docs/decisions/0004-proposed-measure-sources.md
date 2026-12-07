@@ -1,6 +1,6 @@
 # Proposed measure source and disclosure rules
 
-- Status: Proposed, pending ratification
+- Status: Shipped (migrations 30-31; originally proposed under LIM-2524)
 - Packet: LIM-2524
 - Design: Outcomes, attribution and local analysis, decisions 8 and 9
 

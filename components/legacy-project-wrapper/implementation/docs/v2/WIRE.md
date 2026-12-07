@@ -1,6 +1,6 @@
 # Goal sessions wire contract (local agent ⇄ hosted server)
 
-Status: v2.3, 2026-10-31 (allocation: target shares, steering, reallocations; main #29 on v2). v2.2, 2026-10-22 (goal tree fields; in-flight activity). v2.1: directive SSE stream removed; cursor polling only. Source of truth for both halves. Plan: `~/.claude/plans/no-we-need-a-logical-lark.md` (rev 2).
+Status: v2.3, 2026-10-31 (allocation: target shares, steering, reallocations; main #29 on v2). v2.2, 2026-10-22 (goal tree fields; in-flight activity). v2.1: directive SSE stream removed; cursor polling only. Source of truth for both halves.
 Always on (no flag): every `/app*` and `/api/v2/*` path is served in Mode L and when hosted.
 
 ## Conventions

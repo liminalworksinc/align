@@ -1,8 +1,11 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { signPayload } from "../secret";
 import { config } from "../config";
+import { accessAudienceMatches, mcpAuthority, resourceIndicatorsMatch, SCOPE, supportedScopes } from "./mcp-authority.mts";
 import { ClientUnreachable, redirectAllowed, resolveClient, type OAuthClient } from "./clients";
 import { createGrant, grantScope, liveGrant, newGrantId, parseRefresh, removeGrant, rotateGrant } from "./grants";
+
+export { authServerMetadata, protectedResourceMetadata, MCP_PATH, PRM_PATH, SCOPE, EVIDENCE_SCOPE } from "./mcp-authority.mts";
 
 // The OAuth 2.1 authorization server for Align's MCP endpoint (MCP authorization spec 2026-07-28): authorization code
 // with PKCE S256 only, public clients (CIMD or DCR, lib/oauth/clients.ts), refresh token rotation, RFC 8707 resource
@@ -14,67 +17,22 @@ import { createGrant, grantScope, liveGrant, newGrantId, parseRefresh, removeGra
 // checked against the grant and the membership on every call so that "Disconnect", leaving and removal work at once. Codes live in memory for 60 s: a
 // restart drops them and the app simply asks again.
 
-export const MCP_PATH = "/api/mcp";
-export const PRM_PATH = "/.well-known/oauth-protected-resource/api/mcp";
-export const SCOPE = "goals:read";
-/** Opt-in: add evidence links to change requests through MCP (align_add_change_request_evidence). */
-export const EVIDENCE_SCOPE = "changes:evidence";
-export const SCOPES: readonly string[] = [SCOPE, EVIDENCE_SCOPE];
-
 /** The scopes an authorization request asks for, as Align grants them: goals:read always, changes:evidence only when
  *  named. Unknown scopes are ignored (RFC 6749 section 3.3 lets a server grant less than asked). */
 export function grantedScopes(asked: string | null | undefined): string[] {
   const names = (asked ?? "").split(" ").filter(Boolean);
-  return SCOPES.filter((s) => s === SCOPE || names.includes(s));
+  return supportedScopes().filter((s) => s === SCOPE || names.includes(s));
 }
 const ACCESS_TTL_S = 60 * 60;
 const CODE_TTL_MS = 60 * 1000;
 
-// A Host header as an origin may carry it: a DNS name or a bracketed IPv6 address, then an optional numeric port.
-// Hosted, proxy.ts already refuses anything else (hostAllowed); in Mode L it checks only the name before ":", so
-// "127.0.0.1:3100;touch${IFS}x" reaches the routes. It is refused here in both modes: this origin becomes the MCP URL
-// the Apps tab shows and people paste into a terminal (lib/paste-lines.ts quotes it as well), and the token audience.
-const HOST_HEADER = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|\[[0-9a-f:.]{2,45}\])(?::\d{1,5})?$/;
-/** RFC 6761: never resolves, and matches no token audience. */
-const NO_ORIGIN = "invalid.invalid";
-
-/** This server's public origin from the Host the request used (proxy.ts has already checked its name): https when
- *  hosted. A Host that is more than a plain name or bracketed IPv6 address and a numeric port gives
- *  http(s)://invalid.invalid, which matches nothing. */
-export function originFromHost(host: string | null): string {
-  const h = (host ?? "").toLowerCase();
-  return `${config().hosted ? "https" : "http"}://${HOST_HEADER.test(h) ? h : NO_ORIGIN}`;
+/** Request authority uses the existing Host allowlist; never use forwarded or request-URL hostnames. */
+export function authorityFromHost(host: string | null) {
+  const { hosted, allowedHosts } = config();
+  return mcpAuthority(host, hosted, allowedHosts);
 }
-export const originOf = (req: Request) => originFromHost(req.headers.get("host"));
-export const resourceFor = (origin: string) => `${origin}${MCP_PATH}`;
-/** RFC 8707 resource as a client sent it: the MCP URL, with or without a trailing slash. */
-const isResource = (asked: string, origin: string) => asked.replace(/\/$/, "") === resourceFor(origin);
-
-export function authServerMetadata(origin: string) {
-  return {
-    issuer: origin,
-    authorization_endpoint: `${origin}/oauth/authorize`,
-    token_endpoint: `${origin}/oauth/token`,
-    registration_endpoint: `${origin}/oauth/register`,
-    response_types_supported: ["code"],
-    grant_types_supported: ["authorization_code", "refresh_token"],
-    code_challenge_methods_supported: ["S256"],
-    token_endpoint_auth_methods_supported: ["none"],
-    scopes_supported: [...SCOPES],
-    client_id_metadata_document_supported: true,
-    authorization_response_iss_parameter_supported: true,
-  };
-}
-
-export function protectedResourceMetadata(origin: string) {
-  return {
-    resource: resourceFor(origin),
-    authorization_servers: [origin],
-    scopes_supported: [...SCOPES],
-    bearer_methods_supported: ["header"],
-    resource_name: "Align",
-  };
-}
+export const authorityOf = (req: Request) => authorityFromHost(req.headers.get("host"));
+export const originOf = (req: Request) => authorityOf(req).origin;
 
 // ---- access tokens ----
 
@@ -99,7 +57,8 @@ function mintAccess(ws: string, uid: string, grant: string, clientId: string, au
 
 /** The grant behind an `alm.` access token for this resource, or null (bad MAC, expired, other audience, revoked,
  *  or its person is no longer a member of the workspace). Needs the v2 database open (lib/v2/init.ts ready()). */
-export function readMcpToken(token: string | undefined, aud: string): McpGrant | null {
+export function readMcpToken(token: string | undefined, authority: ReturnType<typeof authorityOf>): McpGrant | null {
+  if (!authority.valid) return null;
   if (!token?.startsWith("alm.")) return null;
   const [, payload, mac, extra] = token.split(".");
   if (!payload || !mac || extra !== undefined) return null;
@@ -111,8 +70,9 @@ export function readMcpToken(token: string | undefined, aud: string): McpGrant |
   } catch {
     return null;
   }
-  if (p.kind !== "mcp" || typeof p.ws !== "string" || !WS_ID.test(p.ws) || typeof p.uid !== "string" || typeof p.gid !== "string") return null;
-  if (p.aud !== aud || typeof p.exp !== "number" || p.exp <= Date.now() / 1000) return null;
+  if (!p || p.kind !== "mcp" || typeof p.ws !== "string" || !WS_ID.test(p.ws) || typeof p.uid !== "string" || typeof p.gid !== "string") return null;
+  // The signed resource contains the effective issuer. No separate issuer claim exists on these credentials.
+  if (!accessAudienceMatches(p.aud, authority) || typeof p.exp !== "number" || !Number.isFinite(p.exp) || p.exp <= Date.now() / 1000) return null;
   const grant = liveGrant(p.gid);
   if (!grant || grant.client_id !== p.cid || grant.user_id !== p.uid || grant.ws_id !== p.ws) return null;
   // The grant is the authority: a token can only narrow it.
@@ -147,7 +107,9 @@ export function redirectWith(uri: string, params: Record<string, string | null>,
 
 const CHALLENGE = /^[A-Za-z0-9._~-]{43,128}$/;
 
-export async function checkAuthorize(q: Record<string, string | undefined>, origin: string): Promise<AuthorizeCheck> {
+export async function checkAuthorize(q: Record<string, string | undefined>, authority: ReturnType<typeof authorityOf>): Promise<AuthorizeCheck> {
+  if (!authority.valid) return { ok: false, fatal: "Use the server’s public address to connect Align." };
+  const { origin, resource } = authority;
   let client: OAuthClient | null;
   try {
     client = await resolveClient(q.client_id);
@@ -162,8 +124,7 @@ export async function checkAuthorize(q: Record<string, string | undefined>, orig
   const fail = (error: string, description: string): AuthorizeCheck => ({ ok: false, redirect: redirectWith(redirect, { error, error_description: description, state }, origin) });
   if (q.response_type !== "code") return fail("unsupported_response_type", "Only response_type=code is supported");
   if (!q.code_challenge || !CHALLENGE.test(q.code_challenge) || q.code_challenge_method !== "S256") return fail("invalid_request", "PKCE with S256 is required");
-  const resource = resourceFor(origin);
-  if (q.resource && !isResource(q.resource, origin)) return fail("invalid_target", `The only resource here is ${resource}`);
+  if (!resourceIndicatorsMatch(q.resource === undefined ? [] : [q.resource], resource)) return fail("invalid_target", `The only resource here is ${resource}`);
   return { ok: true, request: { client, redirect_uri: redirect, state, code_challenge: q.code_challenge, resource, scopes: grantedScopes(q.scope) } };
 }
 
@@ -225,16 +186,19 @@ export interface TokenResponse {
 
 const s256 = (verifier: string) => createHash("sha256").update(verifier).digest("base64url");
 
-export async function exchange(form: URLSearchParams, origin: string): Promise<TokenResponse> {
+export async function exchange(form: URLSearchParams, authority: ReturnType<typeof authorityOf>): Promise<TokenResponse> {
+  if (!authority.valid) throw new TokenError("invalid_target", "Use the server’s public address to connect Align.");
   const type = form.get("grant_type");
   const clientId = form.get("client_id") ?? "";
-  const resource = resourceFor(origin);
-  const asked = form.get("resource");
-  if (asked && !isResource(asked, origin)) throw new TokenError("invalid_target", `The only resource here is ${resource}`);
+  const { resource } = authority;
+  if (!resourceIndicatorsMatch(form.getAll("resource"), resource)) {
+    throw new TokenError("invalid_target", `The only resource here is ${resource}`);
+  }
   if (type === "authorization_code") {
     const code = form.get("code") ?? "";
     const entry = codes.get(code);
     if (!entry) throw new TokenError("invalid_grant", "Unknown or expired code");
+    if (entry.resource !== resource) throw new TokenError("invalid_target", "The code was issued for another resource");
     if (entry.used) {
       // A code presented twice was intercepted or replayed: revoke what the first use got (OAuth 2.1 section 4.1.3).
       codes.delete(code);
@@ -246,7 +210,6 @@ export async function exchange(form: URLSearchParams, origin: string): Promise<T
     if (entry.redirect_uri !== form.get("redirect_uri")) throw new TokenError("invalid_grant", "redirect_uri doesn't match the authorization request");
     const verifier = form.get("code_verifier") ?? "";
     if (!CHALLENGE.test(verifier) || s256(verifier) !== entry.challenge) throw new TokenError("invalid_grant", "PKCE verification failed");
-    if (entry.resource !== resource) throw new TokenError("invalid_target", "The code was issued for another resource");
     // The grant id is fixed before the await, so a replay that arrives while the grant is being written still
     // revokes it (removeGrant's transaction queues behind createGrant's).
     entry.used = { grant: newGrantId() };

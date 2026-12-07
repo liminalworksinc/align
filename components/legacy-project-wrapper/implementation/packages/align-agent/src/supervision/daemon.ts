@@ -1,0 +1,563 @@
+// Owns the supervision ledger, transcript tailer, watcher and retention workers.
+// The unified CLI starts the private socket and exposes its local observation routes.
+import { timingSafeEqual } from "node:crypto";
+import http from "node:http";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import net from "node:net";
+import { loadManifests, type Manifest } from "./adapters/manifest.ts";
+import { listenAdapterBridge, readAdapterBridge } from "./adapters/mcp-bridge.ts";
+import { handleHook, parseHookInput, denyOutput } from "./hooks/handler.ts";
+import { SteeringDelivery } from "./hooks/steering-delivery.ts";
+import { localPauseReason } from "./pause.ts";
+import { latchFor, type MessageRow } from "./engine/mailbox.ts";
+import { latchDenyUncounted } from "../hooks/handlers.ts";
+import { handleMcp, hasLoadedV3 } from "./mcp/server.ts";
+import { handleOtlp } from "./otlp.ts";
+import { handleProxy } from "./proxy.ts";
+import { listenIngress, type IngressOptions } from "./ingress.ts";
+import { readBody, sendJson } from "./http-io.ts";
+import { Tailer } from "./workers/tailer.ts";
+import { loadPriceOverrides, type OverrideState } from "./spend/overrides.ts";
+import { classifierConfig, classifyPass } from "./engine/projects.ts";
+import { findOnPath, probeQuietSessions, pushMessage, realWakeDeps, type WakeDeps, type WakeTarget } from "./engine/wake.ts";
+import { watchOnce } from "./workers/watcher.ts";
+import { openDb, journalMode, type Db } from "./db/open.ts";
+import { sweep } from "./engine/compactor.ts";
+import { foldBackfillSlice, KEEP_FREE_PAGES, vacuumSlice } from "./engine/maintenance.ts";
+import { loadPolicy, newRetentionState, retentionSlice, type RetentionPolicy, type RetentionState } from "./engine/retention.ts";
+import { ensureHome, layout, lockFile, type Layout } from "./paths.ts";
+import { DEFAULT_PORT, VERSION } from "./version.ts";
+import { v3EnabledAt } from "./v3/config.ts";
+
+export type Handler = (req: http.IncomingMessage, res: http.ServerResponse, url: URL, ctx: DaemonContext) => Promise<void> | void;
+
+export interface DaemonContext {
+  db: Db;
+  layout: Layout;
+  startedAt: number;
+  manifests: Map<string, Manifest>;
+  manifestErrors: { file: string; error: string }[];
+  tailer: Tailer | null;
+  prices: OverrideState;
+  /** Active push transports (ALIGN_WAKE=1, set by the installed service); null queues for the next hook only. */
+  wake: WakeDeps | null;
+  /** Background storage maintenance progress (reported in /health). */
+  maintenance: {
+    fold_started: { done: boolean; folded: number; cursor: number; end: number; max_slice_ms: number } | null;
+    retention: (RetentionPolicy & { error: string | null; expired: number; max_slice_ms: number; last_run_at: string | null; backlog: boolean }) | null;
+    vacuum: { incremental: boolean; free_mb: number; returned_mb: number; max_slice_ms: number } | null;
+  };
+}
+
+export interface DaemonOptions {
+  home?: string;
+  port?: number;
+  /** Serve only on a Unix socket under the selected supervision home. */
+  privateSocket?: boolean;
+  /** Enforce configured guardrails on built-in hooks that request a decision. */
+  guardrails?: boolean;
+  steering?: boolean;
+  /** Allow the terminal to request delivery of a specific queued message. */
+  enableWake?: boolean;
+  workspaceHome?: string;
+  ingress?: IngressOptions;
+  routes?: Map<string, Handler>;
+  sweepMs?: number;
+  /** Run the transcript tailer and workspace watcher (default true; ALIGN_WORKERS=0 disables). */
+  workers?: boolean;
+  tailMs?: number;
+  /** Push transports for idle targets; default from ALIGN_WAKE=1. Tests pass mocks or null. */
+  wake?: WakeDeps | null;
+  /** Delay before the first retention slice (default 5 s). */
+  retentionDelayMs?: number;
+  /** How often to run a fold-backfill slice (default 250 ms). */
+  foldMs?: number;
+  /** How often align-d asks `claude agents` about quiet live sessions (default 2 minutes; needs active push). */
+  probeMs?: number;
+  /** How often to check <ALIGN_HOME>/prices.json for changes (default 30 s). */
+  pricesMs?: number;
+  /** Where harness transcripts live (defaults from CLAUDE_CONFIG_DIR, CODEX_HOME, HOME). */
+  roots?: { claudeDir?: string; codexHome?: string; geminiDir?: string };
+  /** Optional shared token required on TCP loopback /mcp requests when not using privateSocket. */
+  mcpToken?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface Daemon {
+  ctx: DaemonContext;
+  server: http.Server;
+  port: number;
+  socketPath?: string;
+  ingressPort?: number;
+  close(): Promise<void>;
+}
+
+export { readBody, sendJson, MAX_BODY } from "./http-io.ts";
+
+/** Reject anything that is not a loopback request with a loopback Host header (DNS-rebinding guard). */
+export function isLoopback(req: http.IncomingMessage): boolean {
+  const addr = req.socket.remoteAddress ?? "";
+  const okAddr = addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+  const host = (req.headers.host ?? "").replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
+  return okAddr && (host === "127.0.0.1" || host === "localhost" || host === "::1");
+}
+
+function wakeBlock(ctx: DaemonContext, workspaceHome: string, target: WakeTarget): string | null {
+  const { session_id, harness, status, cwd } = target;
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(session_id)) return "session id cannot be used for wake";
+  if (status === "paused" || localPauseReason(ctx.layout.home, session_id)) return "session is paused";
+  if (status === "waiting_for_input") return "session is waiting for input";
+  if (harness === "claude-code" || harness === "codex") {
+    try {
+      if (latchDenyUncounted(workspaceHome, harness, { session_id, cwd: cwd ?? undefined }, { record: false })) {
+        return "workspace stopped the session or held its goal";
+      }
+    } catch {
+      return "workspace stop and hold status could not be checked";
+    }
+  }
+  return null;
+}
+
+function tokenMatches(req: http.IncomingMessage, expected: string): boolean {
+  const raw = typeof req.headers["x-align-token"] === "string"
+    ? req.headers["x-align-token"]
+    : typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ")
+      ? req.headers.authorization.slice("Bearer ".length)
+      : "";
+  const a = Buffer.from(raw);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function routeTable(observeOnly: boolean, guardrails: boolean, steering: boolean, wakeHome: string | null, mcpToken: string | null = null): Map<string, Handler> {
+  const r = new Map<string, Handler>();
+  const delivery = steering || wakeHome ? new SteeringDelivery() : null;
+  if (steering && delivery) r.set("/steering/ack", (req, res, url, ctx) => {
+    if (req.method !== "POST") return sendJson(res, 405, { error: "POST only" });
+    const token = /^\/steering\/ack\/([a-f0-9-]{36})$/.exec(url.pathname)?.[1];
+    if (!token || !delivery.acknowledge(ctx.db, token, Date.now())) return sendJson(res, 404, { error: "offer unavailable" });
+    sendJson(res, 200, { delivered: true });
+  });
+  if (wakeHome && delivery) r.set("/wake", async (req, res, url, ctx) => {
+    if (req.method !== "POST") return sendJson(res, 405, { error: "POST only" });
+    const id = /^\/wake\/(m_[a-f0-9]{16})$/.exec(url.pathname)?.[1];
+    if (!id || !ctx.wake) return sendJson(res, 404, { error: "Wake request unavailable." });
+    const now = Date.now();
+    const msg = ctx.db.prepare("SELECT * FROM mailbox_messages WHERE message_id = ?").get(id) as MessageRow | undefined;
+    if (!msg) return sendJson(res, 404, { error: "Unknown steering message." });
+    if (msg.status !== "pending" || (msg.expires_at !== null && msg.expires_at <= now)) {
+      return sendJson(res, 409, { error: "The steering message is no longer pending." });
+    }
+    if (!delivery.beginWake(msg, now)) return sendJson(res, 409, { error: "A delivery is already in progress." });
+    try {
+      const receipt = await pushMessage(ctx.db, msg, ctx.wake, now, (target) => wakeBlock(ctx, wakeHome, target));
+      return sendJson(res, 200, receipt);
+    } finally {
+      delivery.endWake(id);
+    }
+  });
+  r.set("/hook", async (req, res, url, ctx) => {
+    if (req.method !== "POST") return sendJson(res, 405, { error: "POST only" });
+    const m = /^\/hook\/([^/]+)\/([^/]+)$/.exec(url.pathname);
+    if (!m) return sendJson(res, 404, { error: "use /hook/:harness/:event" });
+    const raw = await readBody(req);
+    let body: Record<string, unknown> = {};
+    try {
+      const v = raw.length ? JSON.parse(raw.toString("utf8")) : {};
+      if (v && typeof v === "object" && !Array.isArray(v)) body = v;
+    } catch {
+      return sendJson(res, 200, { stdout: "", stderr: "", exit_code: 0 }); // unparseable input: fail open
+    }
+    const input = parseHookInput(decodeURIComponent(m[1]), decodeURIComponent(m[2]), body, ctx.manifests);
+    if (!input) return sendJson(res, 404, { error: `unknown harness or event: ${m[1]}/${m[2]}` });
+    if (url.searchParams.get("legacy") === "1") input.legacy = true;
+    try {
+      const workspaceDenied = observeOnly && req.headers["x-align-workspace-denied"] === "1";
+      const localPaused = observeOnly && (req.headers["x-align-local-paused"] === "1"
+        || (input.flavor !== "manifest" && localPauseReason(ctx.layout.home, input.session_id)));
+      // The hook client applies the v3 gate itself, in every mode, and says so here: the call is recorded as denied.
+      const gateDenied = req.headers["x-align-v3-gate"] === "1";
+      const deniedReason = workspaceDenied ? "workspace hook denied the tool call" : localPaused ? "local supervisor paused the session" : gateDenied ? "v3 gate" : null;
+      // A client that sends this header reads a denial from the reply. One that does not only reports what happened.
+      const readsDenial = req.headers["x-align-guardrails"] === "1";
+      const enforceGuardrails = guardrails && readsDenial;
+      const enforceGate = !observeOnly || readsDenial;
+      const now = Date.now();
+      const result = handleHook(ctx.db, ctx.layout.home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate);
+      const adapterDenied = input.event === "pre_tool" && (enforceGuardrails || enforceGate) && result.stdout && JSON.parse(result.stdout).decision === "deny";
+      const offer = steering && !deniedReason && !result.stderr && !adapterDenied && req.headers["x-align-steering"] === "1"
+        ? delivery?.offer(ctx.db, input, now) : undefined;
+      return sendJson(res, 200, offer ? { ...result, offer } : result);
+    } catch (err) {
+      // Logging failed. A paused session still fails closed; anything else fails open.
+      if (!observeOnly && input.event === "pre_tool" && input.session_id && latchFor(ctx.db, input.session_id).paused) return sendJson(res, 200, denyOutput(input.flavor, "Align: this session is paused by the supervisor."));
+      process.stderr.write(`align-d: hook ${input.harness}/${input.native_event} failed open: ${(err as Error).message}\n`);
+      return sendJson(res, 200, { stdout: input.flavor === "antigravity" || input.flavor === "opencode" ? "{}" : "", stderr: "", exit_code: 0 });
+    }
+  });
+  r.set("/proxy", (req, res, url, ctx) => handleProxy(ctx.db, req, res, url));
+  r.set("/v1/traces", (req, res, _url, ctx) => handleOtlp(ctx.db, req, res));
+  r.set("/mcp", (req, res, url, ctx) => {
+    if (mcpToken && !tokenMatches(req, mcpToken)) {
+      return sendJson(res, 401, { error: "unauthorized" });
+    }
+    return handleMcp(ctx.db, ctx.layout.home, req, res, url, ctx.wake, observeOnly);
+  });
+  return r;
+}
+
+export function defaultRoots(env: NodeJS.ProcessEnv = process.env) {
+  const home = env.HOME || os.homedir();
+  return {
+    claudeDir: env.CLAUDE_CONFIG_DIR || path.join(home, ".claude"),
+    codexHome: env.CODEX_HOME || path.join(home, ".codex"),
+    geminiDir: path.join(home, ".gemini"),
+  };
+}
+
+async function listenPrivate(server: http.Server, socketPath: string): Promise<void> {
+  try {
+    const existing = fs.lstatSync(socketPath);
+    if (!existing.isSocket() || (process.getuid && existing.uid !== process.getuid())) {
+      throw new Error(`Refusing to replace non-supervision socket path ${socketPath}`);
+    }
+    // Recover after an unclean shutdown only if nothing is listening and the
+    // exact stale filesystem entry is still there after the probe.
+    await new Promise<void>((resolve, reject) => {
+      const probe = net.createConnection(socketPath);
+      probe.once("connect", () => {
+        probe.destroy();
+        reject(new Error(`Supervision is already running at ${socketPath}`));
+      });
+      probe.once("error", (error: NodeJS.ErrnoException) => {
+        if (error.code === "ECONNREFUSED" || error.code === "ENOENT") resolve();
+        else reject(error);
+      });
+      probe.setTimeout(500, () => {
+        probe.destroy();
+        reject(new Error(`Could not check the existing socket at ${socketPath}`));
+      });
+    });
+    const current = fs.lstatSync(socketPath, { throwIfNoEntry: false });
+    if (current) {
+      if (!current.isSocket() || current.ino !== existing.ino || current.ctimeMs !== existing.ctimeMs) {
+        throw new Error(`Supervision socket changed while checking ${socketPath}`);
+      }
+      fs.unlinkSync(socketPath);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socketPath, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  fs.chmodSync(socketPath, 0o600);
+}
+
+export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
+  process.umask(0o077);
+  const env = opts.env ?? process.env;
+  const lay = layout(opts.home);
+  ensureHome(lay.home);
+  if (opts.privateSocket && !fs.existsSync(lay.socket)) {
+    try {
+      const previous = Number(fs.readFileSync(lay.pidFile, "utf8").trim());
+      if (Number.isSafeInteger(previous) && previous > 0) {
+        process.kill(previous, 0);
+        throw new Error("A supervision daemon is already running for this ledger. Stop it before upgrading.");
+      }
+    } catch (error) {
+      if (!["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    }
+  }
+  const bridge = opts.privateSocket ? readAdapterBridge(lay.home) : null;
+  const db = openDb(lay.db);
+  const loaded = loadManifests(lay.adapters, env.HOME || os.homedir());
+  const workspaceHome = opts.workspaceHome ?? path.join(env.HOME || os.homedir(), ".align");
+  const wakeEnv = { ...env, ALIGN_HOME: workspaceHome, ALIGN_SUPERVISION_HOME: lay.home };
+  const wakeEnabled = opts.privateSocket ? opts.enableWake === true : opts.wake !== undefined || env.ALIGN_WAKE === "1";
+  const wake = !wakeEnabled ? null : opts.wake === undefined ? realWakeDeps(opts.privateSocket ? wakeEnv : env) : opts.wake;
+  const ctx: DaemonContext = { db, layout: lay, startedAt: Date.now(), manifests: loaded.manifests, manifestErrors: loaded.errors, tailer: null, prices: loadPriceOverrides(db, lay.prices), wake, maintenance: { fold_started: null, retention: null, vacuum: null } };
+  const guardrails = !!opts.privateSocket && !!opts.guardrails;
+  const steering = !!opts.privateSocket && !!opts.steering;
+  const mcpToken = opts.privateSocket ? null : (opts.mcpToken ?? env.ALIGN_MCP_TOKEN?.trim() ?? null) || null;
+  const routes = new Map([...routeTable(!!opts.privateSocket, guardrails, steering, opts.privateSocket && wake ? workspaceHome : null, mcpToken), ...(opts.routes ?? new Map())]);
+  if (opts.privateSocket) {
+    routes.delete("/proxy");
+    routes.delete("/v1/traces");
+  }
+
+  let ingress: Awaited<ReturnType<typeof listenIngress>> | null = null;
+  const server = http.createServer(async (req, res) => {
+    try {
+      if (stopped) return sendJson(res, 503, { error: "Supervisor is stopping." });
+      if (opts.privateSocket) {
+        if (req.headers.origin !== undefined) return sendJson(res, 403, { error: "browser origin not allowed" });
+      } else if (!isLoopback(req)) return sendJson(res, 403, { error: "loopback only" });
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/health") {
+        return sendJson(res, 200, {
+          ok: true, version: VERSION, pid: process.pid, journal_mode: journalMode(db), uptime_s: Math.round((Date.now() - ctx.startedAt) / 1000),
+          ...(opts.privateSocket ? { guardrails, steering } : {}),
+          ...(ingress ? { ingress: { ...opts.ingress, port: ingress.port } } : {}),
+          adapters: [...ctx.manifests.keys()], adapter_errors: ctx.manifestErrors, tailer: ctx.tailer ? ctx.tailer.stats : null,
+          prices: { file: ctx.prices.file, loaded: ctx.prices.loaded, version: ctx.prices.version, models: ctx.prices.models, errors: ctx.prices.errors, repriced: ctx.prices.repriced },
+          // Which wake CLIs align-d itself can run, from its own PATH (null when active push is off).
+          wake: ctx.wake ? { claude: findOnPath("claude", ctx.wake.env.PATH), codex: findOnPath("codex", ctx.wake.env.PATH) } : null,
+          maintenance: ctx.maintenance,
+        });
+      }
+      for (const [prefix, handler] of routes) {
+        if (url.pathname === prefix || url.pathname.startsWith(prefix + "/")) {
+          const result = handler(req, res, url, ctx);
+          if (prefix === "/wake") return await track(Promise.resolve(result));
+          return await result;
+        }
+      }
+      sendJson(res, 404, { error: "not found" });
+    } catch (err) {
+      const status = (err as { status?: number }).status ?? 500;
+      if (!res.headersSent) sendJson(res, status, { error: status === 500 ? "internal error" : (err as Error).message });
+      else res.end();
+    }
+  });
+
+  const port = opts.port ?? (Number(env.ALIGN_PORT) || DEFAULT_PORT);
+  let adapterServer: http.Server | null = null;
+  try {
+    if (opts.privateSocket) await listenPrivate(server, lay.socket);
+    else {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(port, "127.0.0.1", () => {
+          server.off("error", reject);
+          resolve();
+        });
+      });
+    }
+    if (bridge) adapterServer = await listenAdapterBridge(db, lay.home, bridge);
+    if (opts.privateSocket && opts.ingress && (opts.ingress.proxy || opts.ingress.otlp)) ingress = await listenIngress(db, lay.home, opts.ingress, env);
+  } catch (error) {
+    if (adapterServer) {
+      adapterServer.closeAllConnections();
+      await new Promise<void>((resolve) => adapterServer!.close(() => resolve()));
+    }
+    if (server.listening) {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    db.close();
+    throw error;
+  }
+  const bound = opts.privateSocket ? 0 : (server.address() as net.AddressInfo).port;
+  fs.writeFileSync(lay.pidFile, `${process.pid}\n`, { mode: 0o600 });
+  lockFile(lay.pidFile);
+  const timers: NodeJS.Timeout[] = [];
+  // Live v3, when `align v3 on` turned it on for this home: recover interrupted work, keep one sealed container
+  // ready and poll for requests from other people. With v3 off this loads nothing: it only looks for the switch file
+  // every 30 seconds, so `align v3 on` takes effect without restarting the daemon.
+  let v3Started = false;
+  if (opts.privateSocket) {
+    const startV3 = (): boolean => {
+      if (!v3EnabledAt(lay.home)) return false;
+      v3Started = true;
+      void import("./v3/tools.ts").then((m) => m.startV3Runtime(lay.home)).catch(() => {});
+      return true;
+    };
+    if (!startV3()) {
+      const watch = setInterval(() => { if (startV3()) clearInterval(watch); }, 30_000);
+      watch.unref?.();
+      timers.push(watch);
+    }
+  }
+
+  const closers: (() => void)[] = [];
+  // Background async work in flight; close() waits for it so nothing touches the database after it is closed.
+  let stopped = false;
+  const inflight = new Set<Promise<unknown>>();
+  const track = <T>(p: Promise<T>): Promise<T> => {
+    inflight.add(p);
+    p.finally(() => inflight.delete(p)).catch(() => {});
+    return p;
+  };
+  const slow = (name: string, started: number) => {
+    const ms = performance.now() - started;
+    if (ms > 500) process.stderr.write(`align-d: ${new Date().toISOString()} slow ${name}: ${Math.round(ms)} ms\n`);
+  };
+  const every = (ms: number, fn: () => void, name = "task") => {
+    const t = setInterval(() => {
+      const t0 = performance.now();
+      try {
+        fn();
+      } catch (err) {
+        process.stderr.write(`align-d: background task failed: ${(err as Error).message}\n`);
+      }
+      slow(name, t0);
+    }, ms);
+    t.unref();
+    timers.push(t);
+  };
+  every(opts.sweepMs ?? 30_000, () => sweep(db), "sweep");
+  // Fold call pairs stored by earlier versions: one 15 ms slice every 250 ms until done (a few percent of one core).
+  const fold = { done: false, folded: 0, cursor: 0, end: 0, max_slice_ms: 0 };
+  const foldTimer = setInterval(() => {
+    if (stopped) return;
+    try {
+      const r = foldBackfillSlice(db, 15);
+      Object.assign(fold, { done: r.done, cursor: r.cursor, end: r.end, folded: fold.folded + r.folded, max_slice_ms: Math.max(fold.max_slice_ms, Math.round(r.ms)) });
+      if (r.end) ctx.maintenance.fold_started = fold;
+      if (r.ms > 500) process.stderr.write(`align-d: ${new Date().toISOString()} slow fold slice: ${Math.round(r.ms)} ms\n`);
+      if (r.done) {
+        clearInterval(foldTimer);
+        if (r.end) process.stderr.write(`align-d: ${new Date().toISOString()} folded ${fold.folded} started rows into their terminal rows\n`);
+      }
+    } catch (err) {
+      process.stderr.write(`align-d: fold backfill failed: ${(err as Error).message}\n`);
+      clearInterval(foldTimer);
+    }
+  }, opts.foldMs ?? 250);
+  foldTimer.unref();
+  timers.push(foldTimer);
+  // Raw-event retention (<ALIGN_HOME>/retention.json): 15 ms slices, every 250 ms while there is a backlog, else once a
+  // minute. The policy file is re-read each minute. Once retention is caught up, the same tick returns freed pages to
+  // the file system (incremental vacuum) in 15 ms slices.
+  const retentionFile = path.join(lay.home, "retention.json");
+  let policy = loadPolicy(retentionFile);
+  let policyAt = Date.now();
+  const rst: RetentionState = newRetentionState();
+  const vac = { incremental: false, free_mb: 0, returned_mb: 0, max_slice_ms: 0 };
+  const retentionTick = () => {
+    if (stopped) return;
+    let backlog = false;
+    let vacuuming = false;
+    // The one-time fold runs first, so retention never deletes a started row the fold still needs.
+    const folding = ctx.maintenance.fold_started != null && !fold.done;
+    try {
+      if (Date.now() - policyAt > 60_000) (policy = loadPolicy(retentionFile)), (policyAt = Date.now());
+      const r = folding ? { more: true, ms: 0 } : retentionSlice(db, policy.policy, rst, Date.now(), 15);
+      backlog = r.more;
+      if (r.ms > 500) process.stderr.write(`align-d: ${new Date().toISOString()} slow retention slice: ${Math.round(r.ms)} ms\n`);
+      if (!folding && !backlog) {
+        const v = vacuumSlice(db, 15);
+        const mb = (pages: number) => Math.round((pages * v.page_size) / 1e5) / 10;
+        Object.assign(vac, { incremental: v.incremental, free_mb: mb(v.free_pages), returned_mb: Math.round((vac.returned_mb + mb(v.freed_pages)) * 10) / 10, max_slice_ms: Math.max(vac.max_slice_ms, Math.round(v.ms)) });
+        ctx.maintenance.vacuum = vac;
+        vacuuming = v.freed_pages > 0 && v.free_pages > KEEP_FREE_PAGES;
+        if (v.ms > 500) process.stderr.write(`align-d: ${new Date().toISOString()} slow vacuum slice: ${Math.round(v.ms)} ms\n`);
+      }
+    } catch (err) {
+      process.stderr.write(`align-d: storage maintenance failed: ${(err as Error).message}\n`);
+    }
+    ctx.maintenance.retention = { ...policy.policy, error: policy.error, expired: rst.expired, max_slice_ms: rst.max_slice_ms, last_run_at: rst.last_run_at ? new Date(rst.last_run_at).toISOString() : null, backlog };
+    const t = setTimeout(retentionTick, folding ? 5_000 : backlog || vacuuming ? 250 : 60_000);
+    t.unref();
+    retentionTimer.t = t;
+  };
+  const retentionTimer: { t: NodeJS.Timeout | null } = { t: setTimeout(retentionTick, opts.retentionDelayMs ?? 5_000) };
+  retentionTimer.t!.unref();
+  closers.push(() => retentionTimer.t && clearTimeout(retentionTimer.t));
+  every(10 * 60_000, () => db.exec("PRAGMA optimize;"), "optimize");
+  // Live Claude sessions silent for 15 minutes: ask `claude agents` whether they are still mid-turn (a wedged turn
+  // has no open call to stall on). Only with active push on, and only when such a session exists.
+  if (ctx.wake) {
+    let probing = false;
+    every(opts.probeMs ?? 120_000, () => {
+      if (probing || stopped || !ctx.wake) return;
+      probing = true;
+      track(probeQuietSessions(db, ctx.wake, Date.now()))
+        .catch((err) => process.stderr.write(`align-d: busy probe failed: ${(err as Error).message}\n`))
+        .finally(() => (probing = false));
+    }, "busy probe");
+  }
+  every(opts.pricesMs ?? 30_000, () => (ctx.prices = loadPriceOverrides(db, lay.prices, ctx.prices)), "prices");
+  const workers = opts.workers ?? env.ALIGN_WORKERS !== "0";
+  if (workers) {
+    const roots = { ...defaultRoots(env), ...(opts.roots ?? {}) };
+    ctx.tailer = new Tailer(db, { ...roots, manifests: ctx.manifests });
+    // Time-budgeted tailing: at most ~150 ms of work per tick so hooks are answered promptly during a catch-up; while
+    // data remains the next tick follows 25 ms later, otherwise after tailMs.
+    let linesAtOptimize = 0;
+    const tick = async () => {
+      if (stopped) return;
+      let more = false;
+      try {
+        const r = await track(ctx.tailer!.pollAsync(Date.now(), 150));
+        if (stopped) return;
+        more = r.more;
+        // Only a long synchronous slice could have delayed a hook; time spent yielding does not count.
+        if (r.maxSliceMs > 500) process.stderr.write(`align-d: ${new Date().toISOString()} slow tailer slice: ${Math.round(r.maxSliceMs)} ms\n`);
+        if (ctx.tailer!.stats.lines - linesAtOptimize > 50_000 || (!more && ctx.tailer!.stats.lines - linesAtOptimize > 5_000)) {
+          const t1 = performance.now();
+          db.exec("PRAGMA optimize;");
+          slow("optimize after catch-up", t1);
+          linesAtOptimize = ctx.tailer!.stats.lines;
+        }
+      } catch (err) {
+        process.stderr.write(`align-d: tailer pass failed: ${(err as Error).message}\n`);
+      }
+      // Unread data, or a cycle over the known files still unfinished: continue shortly. Otherwise idle until tailMs.
+      const t = setTimeout(tick, more || ctx.tailer!.midCycle ? 25 : (opts.tailMs ?? 3000));
+      t.unref();
+      tailTimer.t = t;
+    };
+    const tailTimer: { t: NodeJS.Timeout | null } = { t: setTimeout(tick, 50) };
+    tailTimer.t!.unref();
+    closers.push(() => tailTimer.t && clearTimeout(tailTimer.t));
+    const extraRules = () => [...ctx.manifests.values()].flatMap((m) => m.steering_files);
+    every(15_000, () => watchOnce(db, extraRules()), "watcher");
+    // Project classification: deterministic every pass; at most one external call per pass, inside the envelope.
+    const ccfg = classifierConfig(env);
+    let classifying = false;
+    every(60_000, () => {
+      if (classifying) return;
+      classifying = true;
+      track(classifyPass(db, ccfg, Date.now(), !opts.privateSocket))
+        .catch((err) => process.stderr.write(`align-d: classifier pass failed: ${(err as Error).message}\n`))
+        .finally(() => (classifying = false));
+    }, "classifier");
+    every(60_000, () => {
+      const r = loadManifests(lay.adapters, env.HOME || os.homedir());
+      ctx.manifests.clear();
+      for (const [k, v] of r.manifests) ctx.manifests.set(k, v);
+      ctx.manifestErrors = r.errors;
+    });
+  }
+
+  return {
+    ctx,
+    server,
+    port: bound,
+    ...(opts.privateSocket ? { socketPath: lay.socket } : {}),
+    ...(ingress ? { ingressPort: ingress.port } : {}),
+    async close() {
+      stopped = true;
+      for (const t of timers) clearInterval(t);
+      for (const c of closers) c();
+      // Sealed containers and the request poll of the live v3 path end with the daemon. If v3 was never loaded or on
+      // while this daemon ran, this imports nothing.
+      if (v3Started || v3EnabledAt(lay.home) || hasLoadedV3()) {
+        try { (await import("./v3/tools.ts")).stopV3Runtime(); } catch { /* reported at the next start */ }
+      }
+      await Promise.allSettled([...inflight]);
+      server.closeAllConnections?.();
+      adapterServer?.closeAllConnections?.();
+      if (adapterServer) await new Promise<void>((r) => adapterServer!.close(() => r()));
+      ingress?.server.closeAllConnections();
+      if (ingress) await new Promise<void>((r) => ingress!.server.close(() => r()));
+      await new Promise<void>((r) => server.close(() => r()));
+      db.close();
+      try {
+        if (fs.readFileSync(lay.pidFile, "utf8").trim() === String(process.pid)) fs.unlinkSync(lay.pidFile);
+      } catch {
+        // already gone
+      }
+    },
+  };
+}

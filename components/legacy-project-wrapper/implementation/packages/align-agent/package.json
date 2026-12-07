@@ -9,18 +9,27 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "native/align-confirm-helper/Package.swift",
+    "native/align-confirm-helper/Sources",
+    "native/align-confirm-helper/vectors.json",
+    "native/align-confirm-helper/README.md"
   ],
   "engines": {
     "node": ">=24"
   },
   "scripts": {
     "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json && node scripts/postbuild.mjs",
+    "build:confirm-helper": "swift build -c release --package-path native/align-confirm-helper",
+    "test:confirm-helper": "npm run build:confirm-helper && native/align-confirm-helper/.build/release/align-confirm-helper --self-test --vectors native/align-confirm-helper/vectors.json",
     "prepack": "npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && { npm run test:concurrent; s=$?; npm run test:serial && exit $s; }",
-    "test:concurrent": "node --test --test-concurrency=4 test/*.test.ts",
-    "test:serial": "node --test --test-concurrency=1 test/serial/*.test.ts"
+    "test": "npm run build && { npm run test:concurrent; s=$?; npm run test:serial && npm run test:supervision && exit $s; }",
+    "test:concurrent": "node --import ./test/hermetic.ts --test --test-concurrency=4 test/*.test.ts",
+    "test:serial": "node --import ./test/hermetic.ts --test --test-concurrency=1 test/serial/*.test.ts",
+    "test:supervision": "node --import ./test/hermetic.ts --test --test-concurrency=4 test/supervision/*.test.ts",
+    "test:supervision:perf": "node --import ./test/hermetic.ts --expose-gc --test --test-concurrency=1 test/supervision/perf/*.test.ts",
+    "test:complete": "bash scripts/test-complete.sh"
   },
   "devDependencies": {
     "@types/node": "26.6.4",

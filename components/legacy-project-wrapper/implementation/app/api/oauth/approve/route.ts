@@ -1,7 +1,7 @@
 import { HttpError } from "@/lib/errors";
 import { cappedJson, handle, requireJson } from "@/lib/http";
 import { takeOAuthCall } from "@/lib/oauth/limits";
-import { checkAuthorize, issueCode, originOf, redirectWith } from "@/lib/oauth/server";
+import { checkAuthorize, issueCode, authorityOf, redirectWith } from "@/lib/oauth/server";
 import { clientOf } from "@/lib/ratelimit";
 import { audit, get, LIVE_WS, tx } from "@/lib/v2/db";
 import { V2Error } from "@/lib/v2/errors";
@@ -29,8 +29,9 @@ export async function POST(req: Request) {
     takeOAuthCall(clientOf(req), "approve");
     const b = await cappedJson<Body>(req, 16 * 1024);
     const params = b.params && typeof b.params === "object" ? Object.fromEntries(Object.entries(b.params).map(([k, v]) => [k, String(v)])) : {};
-    const origin = originOf(req);
-    const check = await checkAuthorize(params, origin);
+    const authority = authorityOf(req);
+    const { origin } = authority;
+    const check = await checkAuthorize(params, authority);
     if (!check.ok) {
       if ("fatal" in check) throw new HttpError(400, check.fatal);
       return { redirect: check.redirect };

@@ -27,9 +27,10 @@ RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=build /app/.next ./.next
 COPY --from=build /app/public ./public
 COPY next.config.ts ./
-# The operator script and its three imports (Node runs the .mts directly): fly ssh console -C "node scripts/align-admin.mjs …"
+# The operator script and everything it imports, directly or through those modules (Node runs the .mts directly):
+# fly ssh console -C "node scripts/align-admin.mjs …". scripts/test-admin.mjs checks this list against the import graph.
 COPY scripts/align-admin.mjs ./scripts/align-admin.mjs
-COPY lib/v2/core.mts lib/v2/retention-core.mts lib/v2/metrics-core.mts ./lib/v2/
+COPY lib/v2/core.mts lib/v2/retention-core.mts lib/v2/metrics-core.mts lib/v2/excerpt-retention.mts lib/v2/v3-relay-retention.mts ./lib/v2/
 RUN mkdir -p /data && chown -R node:node /data /app/.next
 EXPOSE 8080
 # Fly mounts the volume over /data owned by root, so the container starts as root only to hand /data to the node

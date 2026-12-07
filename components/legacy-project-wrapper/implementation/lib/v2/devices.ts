@@ -7,6 +7,7 @@ import { event } from "./events";
 import { newId, nowIso, secretToken, sha256hex } from "./ids";
 import { retryAfterMs, take, takeAll } from "./limits";
 import { endSessions } from "./sessions";
+import { cleanupLiveRelayOnDeviceRevoke } from "./v3-live-relay";
 
 // Device pairing (RFC 8628 style, key-bound) and device credentials. docs/v2/WIRE.md "Device pairing".
 // Access tokens (alnd_) last 1 h; refresh tokens (alnr_) rotate on every use and last 30 days. Only SHA-256 hashes
@@ -317,6 +318,7 @@ function revokeInTx(deviceId: string, reason: string, actor: string | null) {
   run("UPDATE v2_devices SET revoked_at = COALESCE(revoked_at, ?), revoked_reason = COALESCE(revoked_reason, ?) WHERE id = ?", at, reason, deviceId);
   run("DELETE FROM v2_device_tokens WHERE device_id = ?", deviceId);
   endDeviceSessions(deviceId, at);
+  cleanupLiveRelayOnDeviceRevoke(deviceId, actor);
   audit(null, actor, "device.revoked", deviceId, at);
 }
 

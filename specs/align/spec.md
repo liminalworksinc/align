@@ -59,4 +59,5 @@ agent hooks and screens), not the framework, hosting, or language choices.
 - `budgets`: monthly team budgets, estimated team spend and recorded requests for more
 - `metrics`: content-free product events, operator-recorded LOIs and the operator's metrics report
 - `local-agent`: the `align` CLI, its Claude Code and Codex hooks, the one-pass sync and local metering
+- `transfer-authorization`: server-issued single-use grants bound to exact redacted digests, browser and native consent boundaries, standing rules, author outbox, owner ceiling presets and weekly receipts
 - `interface`: the web app under `/app` and the OAuth consent page

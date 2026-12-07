@@ -8,7 +8,7 @@
 
 **Authority and sources.**
 - Founder ruling [LIM-2454 comment e3a14f87](https://linear.app/liminal-space-io/issue/LIM-2454#comment-e3a14f87): target v2, not v1; **both** work-first and decision-first entry experiences retained. Preserve separate leadership launch and structured “Accept if…” conditions as required v2 additions.
-- [Source-linked v1→v2 comparison](./ALIGN_V1_V2_SCREEN_COMPARISON.md) pins current legacy v1 to `e044f11` (Fly v17 source) and proposed v2 to PR #37 `237268f058ca`. Its preference scores are *design inferences*, not tester observations.
+- [Source-linked v1→v2 comparison](./archive/ALIGN_V1_V2_SCREEN_COMPARISON.md) pins current legacy v1 to `e044f11` (Fly v17 source) and proposed v2 to PR #37 `237268f058ca`. Its preference scores are *design inferences*, not tester observations.
 - V2 source contracts at that SHA: `specs/align/interface.md`, `goals-and-proposals.md`, `directives.md`, `metrics.md`; code under `components/legacy-project-wrapper/implementation`. [Draft v2 implementation acceptance checklist](https://github.com/liminalworksinc/align/pull/39) is the D3 owner of detailed API/QA tests; this document only defines the **person-facing experience**.
 - No private D0 screenshot archive was available in the source comparison. This is a **wireflow and information hierarchy**, not a completed side-by-side visual or usability test. No production code change.
 

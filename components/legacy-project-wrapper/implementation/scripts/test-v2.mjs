@@ -1104,8 +1104,10 @@ try {
     "v2_excerpt_share_ids", "v2_excerpt_storage_cleanup", "v2_model_send_windows", "v2_model_check_blocks",
     "ba_user", "ba_passkey",
   ];
-  check(`storage: WAL, migrated (user_version ${SCHEMA_VERSION} = 35, lib/v2/core.mts SCHEMA_VERSION), v2 tables and Better Auth tables, limits on goals and goal versions`,
-    SCHEMA_VERSION === 35 && pragmas.jm === "wal" && pragmas.uv === SCHEMA_VERSION &&
+  // Default startup stops at the stable schema (36). Schema 38 (lib/v2/core.mts SCHEMA_VERSION) needs
+  // ALIGN_SCHEMA_MAX=38, which scripts/test-v3-live-relay.mjs and scripts/test-migration-upgrade.mjs exercise.
+  check(`storage: WAL, migrated to the stable ceiling (user_version ${pragmas.uv} = 36; lib/v2/core.mts SCHEMA_VERSION ${SCHEMA_VERSION} = 38), v2 tables and Better Auth tables, limits on goals and goal versions`,
+    SCHEMA_VERSION === 38 && pragmas.jm === "wal" && pragmas.uv === 36 &&
     requiredTables.every((table) => pragmas.tables.includes(table)) && limitCols.every(Boolean), `${JSON.stringify(pragmas)} ${limitCols}`);
   const launchCols = withDb((d) => [["v2_change_requests", ["launch", "approved_json", "launch_by", "launch_at"]], ["v2_change_request_revisions", ["condition", "acknowledged_by", "acknowledged_at"]]].every(([t, cols]) => cols.every((c) => d.prepare(`PRAGMA table_info(${t})`).all().some((x) => x.name === c))));
   const budgetIndexes = withDb((d) => [
@@ -12854,7 +12856,8 @@ try {
     const walk = (dir) => {
       for (const e of readdirSync(path.join(ROOT, dir), { withFileTypes: true }))
         if (e.isDirectory()) {
-          if (e.name === "[action]" && existsSync(path.join(ROOT, dir, e.name, "route.ts"))) actionRoutes.push(path.basename(path.dirname(dir)));
+          // The resource is the nearest folder that is not a path parameter: alignments/[id]/[action].
+          if (e.name === "[action]" && existsSync(path.join(ROOT, dir, e.name, "route.ts"))) actionRoutes.push(dir.split(path.sep).filter((part) => !part.startsWith("[")).at(-1));
           walk(path.join(dir, e.name));
         }
     };
@@ -15205,7 +15208,13 @@ try {
           new URL(page.url()).hash === "#change-requests" && await fits());
         await openReview();
         await click(`[data-goal-review-question="${idle.id}"] a`, "Drop this goal");
-        await click("#drop-goal button", "Drop this goal");
+        // The button shows while the page is still loading and scrolling to it, and a click in that moment can miss.
+        // So the click is repeated until the confirmation is there. Only the button that opens it is ever clicked.
+        const confirming = () => page.$eval("#drop-goal", (e) => e.innerText.includes("Confirm: drop the goal")).catch(() => false);
+        for (let tries = 0; tries < 10 && !(await confirming()); tries++) {
+          await click("#drop-goal button", "Drop this goal").catch(() => null);
+          await page.waitForFunction(() => document.querySelector("#drop-goal")?.innerText.includes("Confirm: drop the goal"), { timeout: 1500 }).catch(() => null);
+        }
         check("LIM-2525 (390px): the existing drop confirmation opens without a goal write",
           (await text("#drop-goal")).includes("Confirm: drop the goal") && await fits());
         await page.goto(`${app}/goals?review=1#goal-list-review`, { waitUntil: "domcontentloaded" });

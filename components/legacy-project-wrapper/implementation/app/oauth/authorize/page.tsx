@@ -4,7 +4,7 @@ import { connection } from "next/server";
 import { Suspense } from "react";
 import { takeOAuthCall } from "@/lib/oauth/limits";
 import { knownProvider } from "@/lib/oauth/clients";
-import { checkAuthorize, EVIDENCE_SCOPE, originFromHost } from "@/lib/oauth/server";
+import { checkAuthorize, EVIDENCE_SCOPE, authorityFromHost } from "@/lib/oauth/server";
 import { clientOf } from "@/lib/ratelimit";
 import { getAuth } from "@/lib/v2/auth";
 import { all } from "@/lib/v2/db";
@@ -72,7 +72,8 @@ async function Authorize({ searchParams }: { searchParams: PageProps<"/oauth/aut
   }
   const raw = await searchParams;
   const params = Object.fromEntries(Object.entries(raw).flatMap(([k, v]) => (typeof v === "string" ? [[k, v]] : [])));
-  const check = await checkAuthorize(params, originFromHost(h.get("host")));
+  // A repeated resource is ambiguous; do not silently treat it as omitted.
+  const check = await checkAuthorize({ ...params, ...(Array.isArray(raw.resource) ? { resource: "" } : {}) }, authorityFromHost(h.get("host")));
   if (!check.ok && "fatal" in check) {
     return (
       <Refused>
