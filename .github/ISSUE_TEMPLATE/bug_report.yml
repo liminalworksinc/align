@@ -1,0 +1,97 @@
+name: Bug report
+description: Report a bug in Align (web app, local align CLI, sandbox, Touch ID, inbox, MCP, or docs).
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue.
+        If this is a security vulnerability, please do NOT open a public issue. Report it privately using [GitHub Security Advisories](https://github.com/liminalworksinc/align/security/advisories/new) or the instructions in `SECURITY.md`.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of Align is affected?
+      options:
+        - "Web App / Goals / Proposals"
+        - "Local align CLI & Hooks"
+        - "Codex Review / Sandbox / Touch ID"
+        - "Teammate Inbox"
+        - "MCP / OAuth"
+        - "Self-Hosting / Docker"
+        - "Docs / Translation"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands, UI steps, or hook actions that trigger the issue.
+      placeholder: |
+        1. Start local Align server with ...
+        2. Run `align ...`
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs. actual behavior
+      description: What did you expect to happen, and what happened instead?
+      placeholder: |
+        Expected:
+        Actual:
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Operating System
+      description: OS name and version (for example, macOS 15.3 arm64, Ubuntu 24.04).
+      placeholder: macOS 15.3 (Apple Silicon)
+    validations:
+      required: true
+
+  - type: input
+    id: node_version
+    attributes:
+      label: Node.js version
+      description: Output of `node --version` (Align requires Node.js 24+).
+      placeholder: v24.x.x
+    validations:
+      required: true
+
+  - type: dropdown
+    id: coding_app
+    attributes:
+      label: Coding app
+      description: Which coding app were you using with Align (if applicable)?
+      options:
+        - "Claude Code"
+        - "Codex"
+        - "Antigravity"
+        - "Other"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, screenshots, or commit SHA
+      description: Relevant terminal output, browser console errors, or git commit SHA. Please redact tokens, keys, or personal paths before posting.
+      render: shell
+    validations:
+      required: false

@@ -1,0 +1,57 @@
+name: Feature request
+description: Suggest an improvement, workflow enhancement, or new capability for Align.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Help us understand the workflow friction you hit and how Align can solve it cleanly.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Area
+      description: Which area of Align does this relate to?
+      options:
+        - "Web App / Goals / Proposals"
+        - "Local align CLI & Hooks"
+        - "Codex Review / Sandbox / Touch ID"
+        - "Teammate Inbox"
+        - "MCP / OAuth"
+        - "Self-Hosting / Docker"
+        - "Docs / Translation"
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or workflow friction
+      description: What problem are you trying to solve, or where does your team hit friction with coding agents today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed_behavior
+    attributes:
+      label: Proposed behavior
+      description: Describe how you would like Align to behave, including any CLI commands, UI flows, or API/MCP expectations.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Have you tried any workarounds or considered other designs?
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Screenshots, specs, links, or example scenarios.
+    validations:
+      required: false

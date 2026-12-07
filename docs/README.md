@@ -1,5 +1,7 @@
 # Project guide
 
+[Align README](../README.md) · [README translations](i18n/) · [Getting started](user/getting-started.md) · [`align` CLI guide](../packages/align-agent/README.md)
+
 Align keeps your team and your coding apps aligned with the approved plan. Team and company goals carry immutable versions, explicit approval sets, and decision records on **Goal proposals** (`/w/<ws>/requests`), while the local `align` CLI delivers launched goal changes into running Claude Code and Codex sessions, meters spend locally, and supports isolated Codex code reviews, undoable sandbox edits with macOS Touch ID approval, and a **Teammate inbox** (`/app/inbox`). Connected AI apps read goals and decision records through a read-only OAuth MCP server (`/api/mcp`).
 
 Start with [getting started](user/getting-started.md) for local mode and hosted mode setup, CLI pairing, isolated reviews, and daily usage.
@@ -7,6 +9,8 @@ See [active work](roadmap/active-work.md) for current development status and [ar
 
 ## Operations, protocols, and trust
 
+- [Operations and configuration](OPERATIONS.md): local mode settings, hosted mode (`HOSTED=1`), operator script, team budgets, and test suites
+- [README translations](i18n/): internationalized Align READMEs in 14 languages
 - [Hosting guide](HOSTING.md): Docker image, Fly.io deployment, volumes, and rollback
 - [MCP setup](MCP.md): connecting AI apps via `/api/mcp` and `packages/align-connect`
 - [Retention schedule](RETENTION.md): automated data purge and rollup rules

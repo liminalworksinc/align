@@ -1,0 +1,56 @@
+name: Translation
+description: Contribute a new README translation or improve an existing translation in docs/i18n/.
+title: "[Translation]: "
+labels: ["documentation", "i18n"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping make Align accessible to developers worldwide.
+        See [CONTRIBUTING.md](https://github.com/liminalworksinc/align/blob/main/CONTRIBUTING.md#contributing-readme-translations) for file naming and language switcher guidelines.
+
+  - type: dropdown
+    id: action_type
+    attributes:
+      label: Request type
+      options:
+        - "Add a new language translation"
+        - "Update an existing translation to match README.md"
+        - "Fix a translation error or broken link"
+    validations:
+      required: true
+
+  - type: input
+    id: language
+    attributes:
+      label: Language and locale tag
+      description: Language name and BCP 47 / ISO locale tag (for example, Japanese `ja`, Simplified Chinese `zh-CN`, Portuguese `pt-BR`).
+      placeholder: "Spanish (es)"
+    validations:
+      required: true
+
+  - type: input
+    id: target_file
+    attributes:
+      label: Target file path
+      description: Expected file path under `docs/i18n/`.
+      placeholder: "docs/i18n/README.es.md"
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: Describe the sections to translate, outdated parts, or specific phrasing/link fixes needed.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Translation checklist (if opening a PR)
+      options:
+        - label: "Keep the language switcher bar synchronized across `README.md` and `docs/i18n/README.*.md`"
+        - label: "Keep CLI commands, paths, URLs, and code blocks exact"
+        - label: "Run `node scripts/check-docs.mjs` and confirm zero broken links or path leaks"
