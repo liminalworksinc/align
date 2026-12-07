@@ -108,31 +108,23 @@ export default function ApprovalKey({ code, me = null }: { code: string; me?: Me
         <Panel eyebrow="Confirm computer" title={pending.device_name}>
           <div className="space-y-4">
             <p className="text-[14px] text-(--text-2)">
-              Check that this is the Mac where you ran <code className="rounded bg-(--bg-inset) px-1.5 py-0.5 font-mono text-[13px] text-(--text-1)">align on</code>.
+              Check that this key ID matches the one printed in your terminal when you ran <code className="rounded bg-(--bg-inset) px-1.5 py-0.5 font-mono text-[13px] text-(--text-1)">align on</code>.
               {pending.replaces ? " Always-allowed rules approved on the earlier key for this Mac will stop now." : ""}
             </p>
-            <details className="group/details text-[13px] text-(--text-2)">
-              <summary className="inline-flex min-h-[32px] cursor-pointer list-none items-center gap-1.5 font-medium text-(--text-3) underline underline-offset-4 hover:text-(--text-1) [&::-webkit-details-marker]:hidden">
-                <span aria-hidden="true" className="inline-block transition-transform group-open/details:rotate-90">
-                  ▸
-                </span>
-                Technical details
-              </summary>
-              <dl className="mt-2 grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 rounded-(--radius-s) border border-(--line) bg-(--bg-inset) p-2.5 font-mono text-[12px]">
-                <dt className="text-(--text-3)">Key ID</dt>
-                <dd className="break-all text-(--text-2)">
-                  <code>{grouped(pending.key_id)}</code>
-                </dd>
-                {pending.replaces && (
-                  <>
-                    <dt className="text-(--text-3)">Replaces</dt>
-                    <dd className="break-all text-(--text-2)">
-                      <code>{grouped(pending.replaces)}</code>
-                    </dd>
-                  </>
-                )}
-              </dl>
-            </details>
+            <dl className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 rounded-(--radius-s) border border-(--line) bg-(--bg-inset) p-3 font-mono text-[13px]">
+              <dt className="text-(--text-3)">Key ID</dt>
+              <dd className="break-all font-medium text-(--text-1)">
+                <code>{grouped(pending.key_id)}</code>
+              </dd>
+              {pending.replaces && (
+                <>
+                  <dt className="text-(--text-3)">Replaces</dt>
+                  <dd className="break-all text-(--text-2)">
+                    <code>{grouped(pending.replaces)}</code>
+                  </dd>
+                </>
+              )}
+            </dl>
             <div>
               <button type="button" className={BTN_PRIMARY} disabled={busy} onClick={() => void verify()}>
                 Verify this Mac
