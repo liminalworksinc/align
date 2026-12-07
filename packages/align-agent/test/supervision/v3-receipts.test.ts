@@ -34,10 +34,16 @@ function setup(t: TestContext) {
     try { db.close(); } catch { /* A test may have closed it. */ }
     fs.rmSync(home, { recursive: true, force: true });
   });
-  const record = (over: Partial<TransferInput>, text: string, now = start) =>
-    recordTransfer(db, home, { ...base, ...over }, Buffer.from(text, "utf8"), now);
   const blob = (sha256: string) => path.join(home, "blobs", sha256);
-  return { home, db, record, blob };
+  /** Set a stored blob's file time, as if it was written at `at` on the test's clock. */
+  const age = (sha256: string, at: number) => { fs.utimesSync(blob(sha256), new Date(at), new Date(at)); };
+  // The bytes are stored when the transfer is recorded, at the same time on the test's clock.
+  const record = (over: Partial<TransferInput>, text: string, now = start) => {
+    const id = recordTransfer(db, home, { ...base, ...over }, Buffer.from(text, "utf8"), now);
+    if (text.length > 0) age(digest(Buffer.from(text, "utf8")), now);
+    return id;
+  };
+  return { home, db, record, blob, age };
 }
 
 test("a transfer is recorded with its exact bytes and read back unchanged", t => {
@@ -213,7 +219,7 @@ test("pruning removes only old blobs that no newer transfer references, and keep
 });
 
 test("pruning leaves content that an open conversation or an applied change still needs", t => {
-  const { home, db, record } = setup(t);
+  const { home, db, record, age } = setup(t);
   const sha = (text: string) => digest(Buffer.from(text, "utf8"));
   const clock = { now: start };
   const cfg: V3Config = {
@@ -228,6 +234,7 @@ test("pruning leaves content that an open conversation or an applied change stil
   // The answer returned to the harness is both a transfer and a history entry: one blob, two references.
   record({ direction: "to_harness", conversationId: ticket.conversationId }, "the answer", start);
   assert.equal(appendHistory(db, home, ticket.conversationId, { role: "assistant", text: "the answer" }), true);
+  age(sha("the answer"), start);
   record({}, "only a transfer", start);
 
   assert.equal(pruneTransferBlobs(db, home, 1_000, start + 5_000), 1);
@@ -294,21 +301,25 @@ test("a transfer that cannot be recorded throws and leaves no row", t => {
 });
 
 test("pruning covers a request between people that was drafted and never sent, and one that arrived", t => {
-  const { home, db, record, blob } = setup(t);
+  const { home, db, record, blob, age } = setup(t);
   const sha = (text: string) => digest(Buffer.from(text, "utf8"));
   const week = 7 * dayMs;
   const now = start + 10 * dayMs;
-  const keep = (text: string): string => { assert.ok(storeExactBlob(home, sha(text), Buffer.from(text, "utf8"))); return sha(text); };
+  const keep = (text: string, at: number): string => {
+    assert.ok(storeExactBlob(home, sha(text), Buffer.from(text, "utf8")));
+    age(sha(text), at);
+    return sha(text);
+  };
   const out = db.prepare(`INSERT INTO v3_outbox (id, workspace, recipient, action, summary, sha256, byte_length, state, created_at, updated_at)
     VALUES (?, 'ws', 'u_bo', 'message', '', ?, ?, ?, ?, ?)`);
   const inn = db.prepare(`INSERT INTO v3_inbox (id, workspace, sender, action, summary, sha256, byte_length, received_at, state)
     VALUES (?, 'ws', 'u_ann', 'message', '', ?, ?, ?, 'received')`);
   // Declined long ago: its text never left, so no transfer names it.
-  out.run("o_old", keep("drafted, declined, never sent"), 29, "denied", start, start);
+  out.run("o_old", keep("drafted, declined, never sent", start), 29, "denied", start, start);
   // Still waiting for the other person: created long ago in this synthetic clock, touched recently.
-  out.run("o_live", keep("still waiting"), 13, "pending_consent", start, now - 1_000);
-  inn.run("i_old", keep("arrived long ago"), 16, start);
-  inn.run("i_new", keep("arrived today"), 13, now - 1_000);
+  out.run("o_live", keep("still waiting", start), 13, "pending_consent", start, now - 1_000);
+  inn.run("i_old", keep("arrived long ago", start), 16, start);
+  inn.run("i_new", keep("arrived today", now - 1_000), 13, now - 1_000);
   // The same text as an old transfer, drafted again today: the draft keeps it.
   record({}, "sent long ago, drafted again", start);
   out.run("o_again", sha("sent long ago, drafted again"), 28, "pending_consent", now - 500, now - 500);
@@ -433,4 +444,95 @@ test("pruneSnapshotCache validates now and recurses into nested pack/fanout subd
   fs.utimesSync(repoDir, old, old);
   assert.equal(pruneSnapshotCache(cache, TRANSFER_KEEP_MS, now), 1, "once nested file ages out, cache is pruned");
   assert.equal(fs.existsSync(repoDir), false);
+});
+
+test("the history of a closed conversation is removed once its last turn is past the cutoff", t => {
+  const { home, db, blob, age } = setup(t);
+  const sha = (text: string) => digest(Buffer.from(text, "utf8"));
+  const clock = { now: start };
+  const cfg: V3Config = {
+    home,
+    destination: {
+      provider: "openai", host: "api.openai.com", path: "/v1/responses", account: "test", model: "test-model", retention: "none",
+    },
+    limits: { ...DEFAULT_LIMITS }, prices: { inputPicoPerToken: 1, outputPicoPerToken: 1, assumed: false }, now: () => clock.now,
+  };
+  const key = { ruleId: "r_rule-1", repoId: "repo-1", harness: "antigravity", session: "s-1", kind: "review" } as const;
+  const ticket = beginTurn(db, cfg, key) as TurnTicket;
+  // The question as remembered is the prompt and a note. No transfer carries exactly these bytes.
+  const question = "Please review my private plan.\n\n[1 files came with this message.]";
+  assert.equal(appendHistory(db, home, ticket.conversationId, { role: "user", text: question }), true);
+  age(sha(question), start);
+  const week = 7 * dayMs;
+
+  // Open: kept, however old.
+  assert.equal(pruneTransferBlobs(db, home, week, start + 10 * dayMs), 0);
+  assert.equal(fs.existsSync(blob(sha(question))), true);
+  // Closed, but its last turn is newer than the cutoff: kept.
+  assert.equal(closeConversation(db, ticket.conversationId, "restart"), true);
+  assert.equal(pruneTransferBlobs(db, home, week, start + week), 0);
+  assert.equal(fs.existsSync(blob(sha(question))), true);
+  // Closed and older than the cutoff: removed, and the row stays.
+  assert.equal(pruneTransferBlobs(db, home, week, start + week + 1), 1);
+  assert.equal(fs.existsSync(blob(sha(question))), false);
+  assert.equal((db.prepare("SELECT COUNT(*) AS n FROM v3_conversations").get() as { n: number }).n, 1);
+
+  // The same text still in use by an open conversation stays.
+  const later = { ...key, session: "s-2" };
+  clock.now = start + 20 * dayMs;
+  const open = beginTurn(db, cfg, later) as TurnTicket;
+  assert.equal(appendHistory(db, home, open.conversationId, { role: "user", text: question }), true);
+  assert.equal(pruneTransferBlobs(db, home, week, start + 40 * dayMs), 0);
+  assert.equal(fs.existsSync(blob(sha(question))), true);
+});
+
+test("stored bytes that no record names are removed once they are older than the cutoff", t => {
+  const { home, db, record, blob, age: ageAt } = setup(t);
+  const sha = (text: string) => digest(Buffer.from(text, "utf8"));
+  const week = 7 * dayMs;
+  const now = Date.now();
+  const age = (text: string, ms: number) => { ageAt(sha(text), now - ms); };
+
+  // A write that failed after its bytes were stored: the row rolled back and the bytes stayed.
+  db.exec("CREATE TEMP TRIGGER fail_insert BEFORE INSERT ON v3_transfers BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+  assert.throws(() => record({ outcome: "unknown" }, "the row was never written", now), /could not be recorded/);
+  db.exec("DROP TRIGGER fail_insert");
+  assert.deepEqual(listTransfers(db), []);
+  assert.equal(fs.existsSync(blob(sha("the row was never written"))), true);
+  assert.ok(storeExactBlob(home, sha("written moments ago"), Buffer.from("written moments ago", "utf8")));
+  record({}, "named by a recent transfer", now - 1_000);
+
+  // Fresh bytes nobody names yet may be about to be named: kept.
+  assert.equal(pruneTransferBlobs(db, home, week, now), 0);
+  age("the row was never written", week + 60_000);
+  age("named by a recent transfer", week + 60_000);
+  assert.equal(pruneTransferBlobs(db, home, week, now), 1);
+  assert.equal(fs.existsSync(blob(sha("the row was never written"))), false);
+  assert.equal(transferBytes(home, sha("written moments ago"))?.toString(), "written moments ago");
+  assert.equal(transferBytes(home, sha("named by a recent transfer"))?.toString(), "named by a recent transfer");
+
+  // Storing the same bytes again counts as new, so bytes about to be named again are not taken away.
+  age("written moments ago", week + 60_000);
+  assert.ok(storeExactBlob(home, sha("written moments ago"), Buffer.from("written moments ago", "utf8")));
+  assert.equal(pruneTransferBlobs(db, home, week, now), 0);
+  assert.equal(transferBytes(home, sha("written moments ago"))?.toString(), "written moments ago");
+});
+
+test("bytes stored again after the cutoff stay, though only an old record names them", t => {
+  const { home, db, record, blob } = setup(t);
+  const sha = (text: string) => digest(Buffer.from(text, "utf8"));
+  const week = 7 * dayMs;
+  const now = Date.now();
+  const text = "the same request, written again";
+  record({}, text, now - week - 60_000);
+  // A new request with the same bytes stores them first and writes its row later, outside the write lock.
+  assert.ok(storeExactBlob(home, sha(text), Buffer.from(text, "utf8")));
+  assert.equal(pruneTransferBlobs(db, home, week, now), 0);
+  assert.equal(transferBytes(home, sha(text))?.toString(), text);
+
+  // Not stored again: removed, and the row stays.
+  fs.utimesSync(blob(sha(text)), new Date(now - week - 60_000), new Date(now - week - 60_000));
+  assert.equal(pruneTransferBlobs(db, home, week, now), 1);
+  assert.equal(fs.existsSync(blob(sha(text))), false);
+  assert.equal(listTransfers(db).length, 1);
 });

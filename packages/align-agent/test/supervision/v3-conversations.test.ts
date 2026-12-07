@@ -8,7 +8,7 @@ import test from "node:test";
 import type { TestContext } from "node:test";
 import { DEFAULT_LIMITS } from "../../src/supervision/v3/config.ts";
 import { appendHistory, beginTurn, closeAllOpen, closeConversation, closeForRule, isOpen,
-  readHistory } from "../../src/supervision/v3/conversations.ts";
+  readHistory, turnMayFinish } from "../../src/supervision/v3/conversations.ts";
 import type { ConversationKey, TurnTicket } from "../../src/supervision/v3/conversations.ts";
 import { consumeGrant, issueGrant, loadOrCreateIssuerKey } from "../../src/supervision/v3/grants.ts";
 import { openV3Store, policyRev } from "../../src/supervision/v3/store.ts";
@@ -310,4 +310,32 @@ test("malformed input, a broken clock and a failing database all refuse", t => {
   assert.equal(closeForRule(db, key.ruleId, "x"), -1);
   assert.equal(closeAllOpen(db, "x"), -1);
   assert.deepEqual(readHistory(db, home, ticket.conversationId), []);
+});
+
+test("a turn under way may finish when a later turn closed its conversation, and not when it was ended on purpose", t => {
+  const { db, cfg, clock, begin } = setup(t);
+  const first = begin();
+  const startedAt = clock.now;
+  assert.equal(turnMayFinish(db, first.conversationId, startedAt), true);
+  // Past the expiry the turn that started before it may still finish. A turn that starts after it may not.
+  clock.now = start + cfg.limits.conversationMs;
+  assert.equal(turnMayFinish(db, first.conversationId, startedAt), true);
+  assert.equal(turnMayFinish(db, first.conversationId, clock.now), false);
+  // Another turn from the same session closes the expired conversation. The turn under way may still finish.
+  const second = begin();
+  assert.notEqual(second.conversationId, first.conversationId);
+  assert.equal(row(db, first.conversationId).close_reason, "expired");
+  assert.equal(turnMayFinish(db, first.conversationId, startedAt), true);
+  // A new rule for the session closes the open one too, and a turn under way under the old rule may finish.
+  const third = begin({ ruleId: "r_rule-2" });
+  assert.equal(row(db, second.conversationId).close_reason, "rule_changed");
+  assert.equal(turnMayFinish(db, second.conversationId, clock.now), true);
+  // Ended on purpose: the turn ends.
+  assert.equal(closeConversation(db, third.conversationId, "once"), true);
+  assert.equal(turnMayFinish(db, third.conversationId, clock.now), false);
+  const fourth = begin({ session: "session-2" });
+  assert.equal(closeAllOpen(db, "restart"), 1);
+  assert.equal(turnMayFinish(db, fourth.conversationId, clock.now), false);
+  assert.equal(turnMayFinish(db, "c_missing", clock.now), false);
+  assert.equal(turnMayFinish(db, first.conversationId, Number.NaN), false);
 });

@@ -1,9 +1,12 @@
 // Relay pause synchronization and long-polling loop.
 import { currentEnrollment } from "../rules.ts";
 import { relayMeta, setRelayMeta } from "../store.ts";
-import { claim, noteReceived, noteSent, upload } from "./handoffs.ts";
-import { settleRules, switchOn } from "./rules.ts";
-import { IN_SQL, MAX_UPLOAD_ATTEMPTS, isAuthStopped, type InRow, type PollReport, type Poller, type Relay } from "./wire.ts";
+import { askedLately, claim, firstWindow, noteReceived, noteSent, upload } from "./handoffs.ts";
+import { settleDenials, settleRules, switchOn } from "./rules.ts";
+import {
+  IN_SQL, MAX_UPLOAD_ATTEMPTS, allMarked, inRow, isAuthStopped, mark, outRow, setOut,
+  type InRow, type PollReport, type Poller, type Relay,
+} from "./wire.ts";
 
 const cursorKey = (relay: Relay): string => `relay_cursor:${relay.options.server}`;
 const holdKey = (relay: Relay, workspace: string): string => `relay_hold:${relay.options.server}:${workspace}`;
@@ -47,6 +50,7 @@ async function onePass(relay: Relay, waitSeconds: number, background: boolean): 
   if (report.paused || !currentEnrollment(db)) return report;
   await switchOn(relay);
   await settleRules(relay);
+  await settleDenials(relay);
 
   // Uploads that were accepted earlier and have not gone through. They are made after the server has said what
   // changed, further down: an upload that arrived with its answer lost is known as delivered by then, and is not made
@@ -86,10 +90,48 @@ async function onePass(relay: Relay, waitSeconds: number, background: boolean): 
     if (answer.value.requests.length < 50) {
       // Up to date with the server. One try a pass for each upload still owed.
       for (const { id } of owed()) if (!tried.has(id) && await upload(relay, id) === "sent") report.uploaded++;
+      await withdrawLost(relay);
+      report.asked += await askOwed(relay, background);
       break;
     }
   }
   return report;
+}
+
+/** Withdraw each proposal whose answers were lost and that reached the server after all: the person was told it was not sent. */
+async function withdrawLost(relay: Relay): Promise<void> {
+  for (const { id, value: workspace } of allMarked(relay, "propose")) {
+    const row = outRow(relay, id);
+    if (!row || row.state !== "failed" || row.expires_at <= relay.rt.cfg.now()) { mark(relay, "propose", id, null); continue; }
+    // Not seen on the server yet. If it is there, the server lists it with this computer's id for it.
+    if (!row.remote_id) continue;
+    const answer = await relay.client.decide(workspace, row.remote_id, "withdraw");
+    if (answer.ok && answer.value.state === "withdrawn") {
+      mark(relay, "propose", id, null);
+      setOut(relay, id, "failed", { note: "It reached the Align server after all and was withdrawn there, so it was not delivered." });
+    } else if (answer.ok || answer.code === "relay_conflict") {
+      // It had already moved on, perhaps delivered by the other process on this computer. The server's next answer
+      // about it says where it stands, and noteSent records that once it is no longer marked.
+      mark(relay, "propose", id, null);
+    }
+  }
+}
+
+/** Show the first window for each request that was owed one when the server could not be read. Returns how many. */
+async function askOwed(relay: Relay, background: boolean): Promise<number> {
+  let asked = 0;
+  for (const { id } of allMarked(relay, "ask")) {
+    const row = inRow(relay, id);
+    if (!row || row.state !== "waiting" || row.asked_at !== null) { mark(relay, "ask", id, null); continue; }
+    if (row.held || askedLately(relay, row) || relay.rt.paused()) continue;
+    // Cleared first, so a pass that starts while this window is still being prepared does not ask a second time. A
+    // try that fails again marks it again.
+    mark(relay, "ask", id, null);
+    const done = { asked: false };
+    await firstWindow(relay, row, done, background);
+    if (done.asked) asked++;
+  }
+  return asked;
 }
 
 /**
