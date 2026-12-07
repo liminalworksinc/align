@@ -21,7 +21,7 @@ after(() => { fs.rmSync(scratch, { recursive: true, force: true }); });
 const sha256Hex = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
 const columns = (db: DatabaseSync, table: string): string[] => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(c => c.name);
 
-test("a schema 1 store opens as schema 2, keeps its record, and asks again for what was approved before", async () => {
+test("a schema 1 store upgrades cleanly to schema 3, keeps its record, defaults assurance columns, and asks again for what was approved before", async () => {
   const alignHome = fs.mkdtempSync(path.join(scratch, "home-"));
   const now = Date.now();
   const cfg = loadV3Config({ ALIGN_HOME: alignHome }, () => now);
@@ -29,11 +29,20 @@ test("a schema 1 store opens as schema 2, keeps its record, and asks again for w
   const subject = "repo:synthetic", binding = '{"synthetic":true}', statement = "A synthetic rule.";
   const today = dayKey(now);
 
-  // Build the store as schema 1 left it: no `item` on a rule, no decision kept with a one-day raise, and a rule whose
-  // signed challenge id is a random value that commits to nothing.
+  // Build the store as schema 1 left it: no `item` on a rule, no decision kept with a one-day raise, no schema 3
+  // assurance/execution_tier columns, and a rule whose signed challenge id is a random value that commits to nothing.
   let db = openV3Store(cfg.home);
   await mustEnroll(db, cfg, helper);
-  for (const [table, column] of [["v3_rules", "item"], ["v3_day_limits", "decision_payload"], ["v3_day_limits", "decision_signature"]]) {
+  for (const [table, column] of [
+    ["v3_rules", "item"],
+    ["v3_day_limits", "decision_payload"],
+    ["v3_day_limits", "decision_signature"],
+    ["v3_enrollment", "key_alg"],
+    ["v3_enrollment", "assurance"],
+    ["v3_rules", "assurance"],
+    ["v3_transfers", "execution_tier"],
+    ["v3_transfers", "approval_assurance"],
+  ]) {
     db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
   }
   db.exec("UPDATE v3_meta SET value = '1' WHERE key = 'schema'");
@@ -53,15 +62,26 @@ test("a schema 1 store opens as schema 2, keeps its record, and asks again for w
     VALUES (?, 'g_old', 'r_old', 'c_old', 1, 0, 'to_provider', 'api.openai.com/v1/responses', 12, ?, 'sent')`).run(now, "a".repeat(64));
   db.close();
 
-  // Opening it upgrades it in place.
+  // Opening it upgrades it in place through 1 -> 2 -> 3.
   db = openV3Store(cfg.home);
   try {
-    assert.equal(V3_SCHEMA_VERSION, 2);
-    assert.equal((db.prepare("SELECT value FROM v3_meta WHERE key = 'schema'").get() as { value: string }).value, "2");
+    assert.equal(V3_SCHEMA_VERSION, 3);
+    assert.equal((db.prepare("SELECT value FROM v3_meta WHERE key = 'schema'").get() as { value: string }).value, "3");
     assert.ok(columns(db, "v3_rules").includes("item"));
+    assert.ok(columns(db, "v3_rules").includes("assurance"));
+    assert.ok(columns(db, "v3_enrollment").includes("key_alg") && columns(db, "v3_enrollment").includes("assurance"));
+    assert.ok(columns(db, "v3_transfers").includes("execution_tier") && columns(db, "v3_transfers").includes("approval_assurance"));
     assert.ok(columns(db, "v3_day_limits").includes("decision_payload") && columns(db, "v3_day_limits").includes("decision_signature"));
+    // Existing enrollment and rule rows default to ecdsa-p256 / touch-id; transfers get null metadata.
+    const enrolledRow = db.prepare("SELECT key_alg, assurance FROM v3_enrollment WHERE device_id = ?").get(helper.deviceId) as
+      { key_alg: string; assurance: string };
+    assert.deepEqual({ ...enrolledRow }, { key_alg: "ecdsa-p256", assurance: "touch-id" });
+    const ruleRow = db.prepare("SELECT assurance FROM v3_rules WHERE id = 'r_old'").get() as { assurance: string };
+    assert.equal(ruleRow.assurance, "touch-id");
     // The record of what left the machine is kept as it was, and so is the approval key.
-    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM v3_transfers WHERE grant_id = 'g_old'").get() as { n: number }).n, 1);
+    const xfer = db.prepare("SELECT execution_tier, approval_assurance FROM v3_transfers WHERE grant_id = 'g_old'").get() as
+      { execution_tier: string | null; approval_assurance: string | null };
+    assert.deepEqual({ ...xfer }, { execution_tier: null, approval_assurance: null });
     assert.equal(currentEnrollment(db)?.deviceId, helper.deviceId);
     assert.equal((db.prepare("SELECT COUNT(*) AS n FROM v3_rules WHERE id = 'r_old' AND revoked_at IS NULL").get() as { n: number }).n, 1);
 
@@ -87,7 +107,54 @@ test("a schema 1 store opens as schema 2, keeps its record, and asks again for w
   // A second open changes nothing, and a schema this build does not know is refused.
   db = openV3Store(cfg.home);
   assert.equal(listRules(db).length, 1);
-  db.exec("UPDATE v3_meta SET value = '3' WHERE key = 'schema'");
+  db.exec("UPDATE v3_meta SET value = '4' WHERE key = 'schema'");
   db.close();
-  assert.throws(() => openV3Store(cfg.home), /Unsupported v3 state schema 3/);
+  assert.throws(() => openV3Store(cfg.home), /Unsupported v3 state schema 4/);
+});
+
+test("a schema 2 store upgrades cleanly to schema 3 preserving existing rules and enforcing CHECK constraints", async () => {
+  const alignHome = fs.mkdtempSync(path.join(scratch, "home-v2-"));
+  const now = Date.now();
+  const cfg = loadV3Config({ ALIGN_HOME: alignHome }, () => now);
+  const helper = softwareHelper(() => now);
+  const subject = "repo:v2-live", binding = '{"v2":true}', statement = "A valid v2 rule.";
+
+  let db = openV3Store(cfg.home);
+  await mustEnroll(db, cfg, helper);
+  const made = await requestRule(db, cfg, helper, { kind: "repo", subject, binding, statement });
+  assert.equal(typeof made, "object");
+  // Downgrade to exact schema 2 layout
+  for (const [table, column] of [
+    ["v3_enrollment", "key_alg"],
+    ["v3_enrollment", "assurance"],
+    ["v3_rules", "assurance"],
+    ["v3_transfers", "execution_tier"],
+    ["v3_transfers", "approval_assurance"],
+  ]) {
+    db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
+  }
+  db.exec("UPDATE v3_meta SET value = '2' WHERE key = 'schema'");
+  db.close();
+
+  // Reopen: upgrades 2 -> 3 cleanly and existing valid rule still verifies!
+  db = openV3Store(cfg.home);
+  try {
+    assert.equal((db.prepare("SELECT value FROM v3_meta WHERE key = 'schema'").get() as { value: string }).value, "3");
+    assert.equal(findRule(db, "repo", subject, binding)?.id, typeof made === "object" ? made.id : "");
+    const enr = db.prepare("SELECT key_alg, assurance FROM v3_enrollment WHERE device_id = ?").get(helper.deviceId) as
+      { key_alg: string; assurance: string };
+    assert.deepEqual({ ...enr }, { key_alg: "ecdsa-p256", assurance: "touch-id" });
+    const ruleAssurance = db.prepare("SELECT assurance FROM v3_rules WHERE id = ?").get(typeof made === "object" ? made.id : "") as
+      { assurance: string };
+    assert.equal(ruleAssurance.assurance, "touch-id");
+    // CHECK constraints reject bogus algorithms or assurances
+    assert.throws(() => {
+      db.prepare("INSERT INTO v3_enrollment(device_id, public_key, enrolled_at, key_alg, assurance) VALUES ('d_bad', 'pk', ?, 'rsa', 'touch-id')").run(now);
+    });
+    assert.throws(() => {
+      db.prepare("INSERT INTO v3_enrollment(device_id, public_key, enrolled_at, key_alg, assurance) VALUES ('d_bad2', 'pk', ?, 'ed25519', 'biometric-fake')").run(now);
+    });
+  } finally {
+    db.close();
+  }
 });

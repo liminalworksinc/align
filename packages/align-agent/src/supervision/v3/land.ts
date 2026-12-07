@@ -412,7 +412,11 @@ export function expireUndo(db: V3Db, home: string, now: number): number {
 
 // ---- Branch landing -------------------------------------------------------------------------------------------------
 
-const STRIP_ENV = new Set(["ALIGN_OPENAI_API_KEY", "OPENAI_API_KEY"]);
+const STRIP_ENV = new Set([
+  "ALIGN_OPENAI_API_KEY", "OPENAI_API_KEY",
+  "ALIGN_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY",
+  "ALIGN_PROVIDER_API_KEY", "OPENROUTER_API_KEY",
+]);
 const SAFE_GIT_FLAGS = Object.freeze([
   "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
 ]);

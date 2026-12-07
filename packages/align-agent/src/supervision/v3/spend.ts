@@ -5,7 +5,7 @@ import { isV3Id, safeInt, v3Atomic } from "./grants.ts";
 import { decisionCovers } from "./rules.ts";
 import { limitScope } from "./statement.ts";
 import type { V3Db } from "./store.ts";
-import type { SignedDecision, V3Config } from "./types.ts";
+import type { SignedDecision, TokenUsage, V3Config, V3PriceCard, V3Prices } from "./types.ts";
 
 const picoPerMicro = 1_000_000n;
 /**
@@ -17,15 +17,126 @@ const isDay = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d{2
 const isPrice = (v: unknown): v is number =>
   typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= Number.MAX_SAFE_INTEGER;
 
-function costMicros(cfg: V3Config, inputUnits: number, outputUnits: number): number {
+function selectCard(prices: V3Prices, promptTokens: bigint): V3PriceCard | null {
+  if (!prices || typeof prices !== "object") return null;
+  if (prices.over !== undefined) {
+    if (!prices.over || typeof prices.over !== "object" || !safeInt(prices.over.inputTokens, 1) ||
+        !prices.over.rates || typeof prices.over.rates !== "object") {
+      return null;
+    }
+    if (promptTokens > BigInt(prices.over.inputTokens)) return prices.over.rates;
+  }
+  return prices;
+}
+
+function optionalTokenCount(value: unknown): number | null {
+  if (value === undefined) return 0;
+  return safeInt(value) ? value : null;
+}
+
+/**
+ * Worst-case upper bound in whole micro-USD (rounded up) for a given price card: 2 bytes per token input bound
+ * plus full output allowance. When `cacheSystemPrefix` is true, prices input at max(input, cache_write_5m) so
+ * prompt-cache creation can never exceed the reservation. Returns Infinity if uncomputable.
+ */
+export function worstCaseMicrosForPrices(
+  prices: V3Prices,
+  inputBytes: number,
+  maxOutputTokens: number,
+  options?: { readonly cacheSystemPrefix?: boolean },
+): number {
   try {
-    const { inputPicoPerToken, outputPicoPerToken } = cfg.prices;
-    if (!safeInt(inputUnits) || !safeInt(outputUnits) || !isPrice(inputPicoPerToken) || !isPrice(outputPicoPerToken)) {
+    if (!prices || typeof prices !== "object" || !safeInt(inputBytes) || !safeInt(maxOutputTokens)) {
       return unknownMicros;
     }
+    if (prices.localFree === true) return 0;
+    const inputUnits = Math.ceil(inputBytes / 2);
+    if (!safeInt(inputUnits)) return unknownMicros;
+    const card = selectCard(prices, BigInt(inputUnits));
+    if (!card) return unknownMicros;
+    let inputRate = card.inputPicoPerToken;
+    if (!isPrice(inputRate) || !isPrice(card.outputPicoPerToken)) return unknownMicros;
+    if (options?.cacheSystemPrefix) {
+      const writeRate = card.cacheWrite5mPicoPerToken ?? card.cacheWritePicoPerToken;
+      if (writeRate !== undefined) {
+        if (!isPrice(writeRate)) return unknownMicros;
+        inputRate = Math.max(inputRate, writeRate);
+      }
+    }
     // A fractional price counts as the next whole picodollar, so the result is never below the true cost.
-    const pico = BigInt(inputUnits) * BigInt(Math.ceil(inputPicoPerToken)) +
-      BigInt(outputUnits) * BigInt(Math.ceil(outputPicoPerToken));
+    const pico = BigInt(inputUnits) * BigInt(Math.ceil(inputRate)) +
+      BigInt(maxOutputTokens) * BigInt(Math.ceil(card.outputPicoPerToken));
+    const whole = (pico + picoPerMicro - 1n) / picoPerMicro;
+    return whole > BigInt(Number.MAX_SAFE_INTEGER) ? unknownMicros : Number(whole);
+  } catch { return unknownMicros; }
+}
+
+/**
+ * Exact BigInt picodollar cost rounded up to whole micro-USD across fresh input, output, cache reads, typed
+ * 5m/1h cache writes, and `over` long-context thresholds. Unsplit cache writes fail closed at max(5m, 1h).
+ * Returns Infinity if uncomputable.
+ */
+export function actualMicrosForUsage(prices: V3Prices, usage: TokenUsage): number {
+  try {
+    if (!prices || typeof prices !== "object" || !usage || typeof usage !== "object") return unknownMicros;
+    const cacheRead = optionalTokenCount(usage.cacheReadTokens);
+    const cacheWrite5m = optionalTokenCount(usage.cacheWrite5mTokens);
+    const cacheWrite1h = optionalTokenCount(usage.cacheWrite1hTokens);
+    const cacheWriteUnsplit = optionalTokenCount(usage.cacheWriteUnsplitTokens);
+    if (cacheRead === null || cacheWrite5m === null || cacheWrite1h === null || cacheWriteUnsplit === null) {
+      return unknownMicros;
+    }
+    if (prices.localFree === true) {
+      if ((usage.inputTokens !== null && !safeInt(usage.inputTokens)) ||
+          (usage.outputTokens !== null && !safeInt(usage.outputTokens))) {
+        return unknownMicros;
+      }
+      return 0;
+    }
+    if (usage.inputTokens === null || usage.outputTokens === null ||
+        !safeInt(usage.inputTokens) || !safeInt(usage.outputTokens)) {
+      return unknownMicros;
+    }
+    const totalPrompt = BigInt(usage.inputTokens) + BigInt(cacheRead) + BigInt(cacheWrite5m) +
+      BigInt(cacheWrite1h) + BigInt(cacheWriteUnsplit);
+    const card = selectCard(prices, totalPrompt);
+    if (!card || !isPrice(card.inputPicoPerToken) || !isPrice(card.outputPicoPerToken)) return unknownMicros;
+
+    let pico = BigInt(usage.inputTokens) * BigInt(Math.ceil(card.inputPicoPerToken)) +
+      BigInt(usage.outputTokens) * BigInt(Math.ceil(card.outputPicoPerToken));
+
+    if (cacheRead > 0) {
+      const rate = card.cacheReadPicoPerToken ?? card.inputPicoPerToken;
+      if (!isPrice(rate)) return unknownMicros;
+      pico += BigInt(cacheRead) * BigInt(Math.ceil(rate));
+    }
+    if (cacheWrite5m > 0) {
+      const rate = card.cacheWrite5mPicoPerToken ?? card.cacheWritePicoPerToken ?? card.inputPicoPerToken;
+      if (!isPrice(rate)) return unknownMicros;
+      pico += BigInt(cacheWrite5m) * BigInt(Math.ceil(rate));
+    }
+    if (cacheWrite1h > 0) {
+      const rate = card.cacheWrite1hPicoPerToken ?? card.cacheWritePicoPerToken ?? card.inputPicoPerToken;
+      if (!isPrice(rate)) return unknownMicros;
+      pico += BigInt(cacheWrite1h) * BigInt(Math.ceil(rate));
+    }
+    if (cacheWriteUnsplit > 0) {
+      // Fail closed on unsplit cache writes by pricing at max(cache_write_5m, cache_write_1h).
+      let rate: number;
+      if (card.cacheWrite5mPicoPerToken !== undefined || card.cacheWrite1hPicoPerToken !== undefined) {
+        if ((card.cacheWrite5mPicoPerToken !== undefined && !isPrice(card.cacheWrite5mPicoPerToken)) ||
+            (card.cacheWrite1hPicoPerToken !== undefined && !isPrice(card.cacheWrite1hPicoPerToken))) {
+          return unknownMicros;
+        }
+        rate = Math.max(card.cacheWrite5mPicoPerToken ?? 0, card.cacheWrite1hPicoPerToken ?? 0, card.inputPicoPerToken);
+      } else if (card.cacheWritePicoPerToken !== undefined) {
+        if (!isPrice(card.cacheWritePicoPerToken)) return unknownMicros;
+        rate = Math.max(card.cacheWritePicoPerToken, card.inputPicoPerToken);
+      } else {
+        rate = card.inputPicoPerToken;
+      }
+      pico += BigInt(cacheWriteUnsplit) * BigInt(Math.ceil(rate));
+    }
     const whole = (pico + picoPerMicro - 1n) / picoPerMicro;
     return whole > BigInt(Number.MAX_SAFE_INTEGER) ? unknownMicros : Number(whole);
   } catch { return unknownMicros; }
@@ -35,14 +146,23 @@ function costMicros(cfg: V3Config, inputUnits: number, outputUnits: number): num
  * Upper bound before sending: a conservative 2 bytes per token input bound, plus the full output allowance. Rounded up.
  * Infinity when it cannot be computed.
  */
-export function worstCaseMicros(cfg: V3Config, inputBytes: number, maxOutputTokens: number): number {
-  if (!safeInt(inputBytes)) return unknownMicros;
-  return costMicros(cfg, Math.ceil(inputBytes / 2), maxOutputTokens);
+export function worstCaseMicros(
+  cfg: V3Config,
+  inputBytes: number,
+  maxOutputTokens: number,
+  options?: { readonly cacheSystemPrefix?: boolean },
+): number {
+  return worstCaseMicrosForPrices(cfg?.prices, inputBytes, maxOutputTokens, options);
 }
 
 /** Cost of the reported usage, rounded up to the next micro-USD. Infinity when it cannot be computed. */
-export function actualMicros(cfg: V3Config, inputTokens: number, outputTokens: number): number {
-  return costMicros(cfg, inputTokens, outputTokens);
+export function actualMicros(cfg: V3Config, inputTokens: number, outputTokens: number, usage?: TokenUsage): number {
+  return actualMicrosForUsage(cfg?.prices, usage ?? { inputTokens, outputTokens });
+}
+
+/** Cost of a structured TokenUsage object, rounded up to the next micro-USD. Infinity when it cannot be computed. */
+export function actualUsageMicros(cfg: V3Config, usage: TokenUsage): number {
+  return actualMicrosForUsage(cfg?.prices, usage);
 }
 
 /** Local calendar day, YYYY-MM-DD. Empty when `now` is not a usable time, and no day matches an empty key. */
