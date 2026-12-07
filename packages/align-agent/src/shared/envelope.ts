@@ -306,7 +306,7 @@ export const CARD_MAX = 300;
 export const CARD_MAX_BOTH = 450;
 
 export interface SiblingSummary {
-  harness: "claude-code" | "codex";
+  harness: "claude-code" | "codex" | "antigravity" | "cursor" | "gemini-cli" | "opencode";
   id: string;
   minutes_ago: number;
   files: string[];
@@ -351,7 +351,15 @@ export function remotePath(p: unknown): string {
   return /^[A-Za-z0-9._@+\-][A-Za-z0-9._@+\-/]{0,79}$/.test(s) && !s.includes("..") ? s : "a file with an unusual name";
 }
 
-const harnessLabel = (h: SiblingSummary["harness"]) => (h === "codex" ? "Codex" : "Claude Code");
+const HARNESS_LABELS: Record<SiblingSummary["harness"], string> = {
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  cursor: "Cursor",
+  "gemini-cli": "Gemini CLI",
+  opencode: "OpenCode",
+};
+const harnessLabel = (h: SiblingSummary["harness"]) => HARNESS_LABELS[h] ?? h;
 
 /**
  * The short id a session goes by in cards, holds, notes and `align team`: the first 8 characters of a Claude Code

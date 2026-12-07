@@ -6,6 +6,7 @@ import { requestCondition } from "../../v2/changes";
 import { all, get } from "../../v2/db";
 import { V2Error } from "../../v2/errors";
 import { readableDueExpectations } from "../../v2/expectations";
+import { CANONICAL_HARNESSES } from "../../v2/core.mts";
 import { ACTIVITY_WINDOW_DAYS, goalActivity, goalsActivity, type GoalActivity } from "../../v2/goal-activity";
 import { goalObj, goalRow, serializeGoal, toWireVisibility, visibleGoals, type GoalRow, type Measure } from "../../v2/goals";
 import { launchWords } from "../../v2/launch-words";
@@ -105,7 +106,7 @@ const ActivityGoalOut = z.object({
     .object({
       files: z.array(UT),
       files_hidden: z.number(),
-      mine: z.array(z.object({ session_key: z.string(), harness: z.enum(["claude-code", "codex"]), state: z.string(), last_activity_at: z.string().nullable() })),
+      mine: z.array(z.object({ session_key: z.string(), harness: z.enum(CANONICAL_HARNESSES), state: z.string(), last_activity_at: z.string().nullable() })),
     })
     .nullable(),
 });

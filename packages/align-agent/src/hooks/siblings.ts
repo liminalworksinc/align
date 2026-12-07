@@ -6,6 +6,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { HOT_ADAPTERS } from "../adapters/hot.ts";
 import { gitInfo } from "../shared/anchors.ts";
 import { asksSection } from "../shared/asks.ts";
 import { readJson, writeFileAtomic } from "../shared/fsx.ts";
@@ -119,23 +120,10 @@ export function relTo(toplevel: string, file: string): string | null {
   return rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? rel.split(path.sep).join("/") : null;
 }
 
-const EDIT_TOOLS: Record<Harness, Set<string>> = {
-  "claude-code": new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]),
-  codex: new Set(["apply_patch"]),
-};
-
 /** Files a tool call is about to change, as absolute paths. */
 export function editedPaths(harness: Harness, tool: string | undefined, input: Record<string, unknown> | undefined, cwd: string | null): string[] {
-  if (!tool || !input || !EDIT_TOOLS[harness].has(tool)) return [];
-  const base = cwd || "/";
-  const raw: string[] = [];
-  if (harness === "claude-code") {
-    const p = input.file_path ?? input.notebook_path;
-    if (typeof p === "string") raw.push(p);
-  } else if (typeof input.command === "string") {
-    for (const m of input.command.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$/gm)) raw.push((m[1] || m[2]).trim());
-  }
-  return [...new Set(raw.filter(Boolean).map((p) => path.resolve(base, p)))];
+  const adapter = HOT_ADAPTERS[harness];
+  return adapter ? adapter.parseEditPaths(tool, input, cwd) : [];
 }
 
 const PATHLIKE = /^[\w.@+~/-]+$/;
@@ -190,12 +178,21 @@ const isDir = (p: string) => {
  * never taken for redirections (A3-local-11). `git add` stages a file and changes nothing in it, so it is no edit
  * (A1-local-1).
  */
+const SHELL_TOOLS = new Set(["Bash", "Shell", "run_command", "run_shell_command", "run_terminal_cmd", "bash", "shell", "exec_command"]);
+
+function shellCommandString(tool: string | undefined, input: Record<string, unknown> | undefined): string | null {
+  if (!tool || !SHELL_TOOLS.has(tool) || !input) return null;
+  const cmd = input.command ?? input.CommandLine ?? input.cmd;
+  return typeof cmd === "string" && cmd ? cmd : null;
+}
+
 export function shellWrites(tool: string | undefined, input: Record<string, unknown> | undefined, cwd: string | null): string[] {
-  if (tool !== "Bash" || typeof input?.command !== "string") return [];
+  const command = shellCommandString(tool, input);
+  if (!command) return [];
   const out = new Set<string>();
   const add = pathAdder(out, cwd);
   const abs = (p: string) => path.resolve(cwd || "/", p);
-  for (const c of parseShell(input.command)) {
+  for (const c of parseShell(command)) {
     for (const r of c.redirs) if (WRITE_REDIRS.has(r.op) && r.target !== null && !(r.op === ">&" && /^(\d+|-)$/.test(r.target))) add(r.target);
     const [name, ...args] = commandWords(c.words);
     if (name === "tee") positional(args, new Set()).pos.forEach(add);
@@ -228,11 +225,13 @@ const SHELL_READERS = new Set(["cat", "head", "tail", "less", "more", "nl", "bat
  * (A1-local-4). The same path-like rule as for shell writes; a redirection's target is never a read.
  */
 export function readPaths(harness: Harness, tool: string | undefined, input: Record<string, unknown> | undefined, cwd: string | null): string[] {
-  if (harness === "claude-code" && tool === "Read" && typeof input?.file_path === "string") return [path.resolve(cwd || "/", input.file_path)];
-  if (tool !== "Bash" || typeof input?.command !== "string") return [];
+  const direct = HOT_ADAPTERS[harness]?.parseReadPaths(tool, input, cwd) ?? [];
+  if (direct.length) return direct;
+  const command = shellCommandString(tool, input);
+  if (!command) return [];
   const out = new Set<string>();
   const add = pathAdder(out, cwd);
-  for (const c of parseShell(input.command)) {
+  for (const c of parseShell(command)) {
     const [name, ...words] = commandWords(c.words);
     const args = words.filter((x) => !x.startsWith("-"));
     if (SHELL_READERS.has(name)) args.forEach(add);
@@ -245,13 +244,14 @@ export function readPaths(harness: Harness, tool: string | undefined, input: Rec
 /** Subject of a `git commit -m "..."` in a shell command, if any: only when the command line runs `git commit` (not when
  *  the words are inside a heredoc or a quoted string). */
 export function commitSubject(tool: string | undefined, input: Record<string, unknown> | undefined): string | null {
-  if (tool !== "Bash" || typeof input?.command !== "string") return null;
-  const runs = parseShell(input.command).some((c) => {
+  const command = shellCommandString(tool, input);
+  if (!command) return null;
+  const runs = parseShell(command).some((c) => {
     const [name, ...args] = commandWords(c.words);
     return name === "git" && args.filter((a, k) => !a.startsWith("-") && !(k > 0 && /^-[Cc]$/.test(args[k - 1])))[0] === "commit";
   });
   if (!runs) return null;
-  const m = input.command.match(/\bgit\b[^\n;&|]*\bcommit\b[^\n;&|]*?\s-[a-zA-Z]*m\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/);
+  const m = command.match(/\bgit\b[^\n;&|]*\bcommit\b[^\n;&|]*?\s-[a-zA-Z]*m\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/);
   let body = m ? (m[1] ?? m[2] ?? "") : "";
   const heredoc = body.match(/^\$\(cat <<-?\s*'?\w+'?\s*\n([^\n]*)/); // -m "$(cat <<'EOF' ... EOF)"
   if (heredoc) body = heredoc[1];
@@ -760,7 +760,7 @@ export function crossOverlap(
     const c = sib.acts.filter((a) => a.t === "claim" && a.p && files.includes(a.p) && now - ms(a.at) < CLAIM_MS).pop();
     if (!c || noted.has(`claim:${sib.lid}@${c.at}`)) continue;
     return {
-      who: `${sib.hot.harness === "codex" ? "Codex" : "Claude Code"} session ${shortId(sib.hot.harness, sib.hot.native_session_id)}`,
+      who: `${HOT_ADAPTERS[sib.hot.harness]?.displayName ?? sib.hot.harness} session ${shortId(sib.hot.harness, sib.hot.native_session_id)}`,
       file: display(c.p as string, cwd),
       minutes: minutes(c.at, now),
       goal: null,

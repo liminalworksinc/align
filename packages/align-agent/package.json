@@ -27,7 +27,7 @@
     "prepack": "npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && { npm run test:concurrent; s=$?; npm run test:serial && npm run test:supervision && exit $s; }",
-    "test:concurrent": "node --import ./test/hermetic.ts --test --test-concurrency=4 test/*.test.ts",
+    "test:concurrent": "node --import ./test/hermetic.ts --test --test-concurrency=4 test/*.test.ts test/adapters/*.test.ts",
     "test:serial": "node --import ./test/hermetic.ts --test --test-concurrency=1 test/serial/*.test.ts",
     "test:supervision": "node --import ./test/hermetic.ts --test --test-concurrency=4 test/supervision/*.test.ts",
     "test:supervision:perf": "node --import ./test/hermetic.ts --expose-gc --test --test-concurrency=1 test/supervision/perf/*.test.ts",

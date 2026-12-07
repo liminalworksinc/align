@@ -35,6 +35,7 @@ import { kvGet, kvSet } from "../db.ts";
 import { pullEndedSessions } from "../directives.ts";
 import { loadFeed, loadMe, refreshFeed, refreshMe, takeWorkspacesAdded } from "../goals.ts";
 import { DEVICE_SIGNED_OUT, endedState, getShare, releaseOf, renderEndedShares } from "../hot.ts";
+import { ADAPTERS, resolveHarnessPaths } from "../adapters/registry.ts";
 import { install, uninstall, type InstallRecord } from "../install.ts";
 import { newDeviceKey } from "../keys.ts";
 import { inspectLocalTopology, type LocalTopology } from "../local-topology.ts";
@@ -538,19 +539,44 @@ export async function cmdStatus(ctx: Ctx, argv: string[] = []): Promise<void> {
 }
 
 export function installLines(paths: Paths, env: NodeJS.ProcessEnv, argv: string[]): void {
-  const { values } = parseArgs({ args: argv, options: { claude: { type: "boolean" }, codex: { type: "boolean" }, "dry-run": { type: "boolean" } } });
-  const any = values.claude || values.codex;
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      all: { type: "boolean" },
+      claude: { type: "boolean" },
+      codex: { type: "boolean" },
+      antigravity: { type: "boolean" },
+      cursor: { type: "boolean" },
+      gemini: { type: "boolean" },
+      opencode: { type: "boolean" },
+      "no-mcp": { type: "boolean" },
+      "dry-run": { type: "boolean" },
+    },
+  });
+  const anyExplicit = !!(values.claude || values.codex || values.antigravity || values.cursor || values.gemini || values.opencode);
   const res = install(paths, {
-    claude: !!values.claude || !any,
-    codex: !!values.codex || !any,
+    all: !!values.all,
+    claude: !!values.claude || (!anyExplicit && !values.all),
+    codex: !!values.codex || (!anyExplicit && !values.all),
+    antigravity: !!values.antigravity,
+    cursor: !!values.cursor,
+    gemini: !!values.gemini,
+    opencode: !!values.opencode,
+    noMcp: !!values["no-mcp"],
     dryRun: !!values["dry-run"],
     distDir: distDir(),
     version: VERSION,
     nodePath: stableNodePath(env),
+    env,
   });
   res.lines.forEach((l) => out(l));
   out("No background process: hooks start a short `align sync` (at most every 10 to 30 seconds) that exits when done.");
-  out("Restart running Claude Code and Codex sessions to pick up the hooks.");
+  const onlyClaudeCodex = !values.all && !values.antigravity && !values.cursor && !values.gemini && !values.opencode;
+  out(
+    onlyClaudeCodex
+      ? "Restart running Claude Code and Codex sessions to pick up the hooks."
+      : "Restart running coding app sessions to pick up the hooks.",
+  );
 }
 
 export async function cmdInstall(ctx: Ctx, argv: string[]): Promise<void> {
@@ -793,6 +819,25 @@ export async function cmdDoctor(env: NodeJS.ProcessEnv = process.env, argv: stri
     addStep("Run `align install` so hooks point to your current Node binary.");
   }
   const hookJs = fs.existsSync(path.join(home, "bin", "current", "hook.js")) ? path.join(home, "bin", "current", "hook.js") : path.join(distDir(), "hook.js");
+  if (rec?.harnesses?.length) {
+    const hPaths = resolveHarnessPaths(paths, env);
+    for (const id of rec.harnesses) {
+      if (id === "claude-code" || id === "codex") continue;
+      const adapter = ADAPTERS[id];
+      if (!adapter) continue;
+      const extraChecks = await adapter.doctor({
+        paths: hPaths,
+        env,
+        alignHome: home,
+        nodePath: process.execPath,
+        hookJs,
+        runSyntheticProbes: true,
+      });
+      for (const chk of extraChecks) {
+        add(chk.name, chk.level === "ok" ? "OK" : chk.level === "fail" ? "FAIL" : "WARN", chk.detail);
+      }
+    }
+  }
   const times: number[] = [];
   for (let i = 0; i < 10; i++) {
     const t0 = process.hrtime.bigint();

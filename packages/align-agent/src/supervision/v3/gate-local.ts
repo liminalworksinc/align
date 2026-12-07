@@ -2,6 +2,7 @@
 // asks the daemon anything, so the fixed rules hold in every hook mode and while the daemon is not running. The
 // daemon's hook handler calls the same function, so the two never disagree about a call.
 // Kept light, because a hook process loads it: Node built-ins, the tool normalizer and the gate.
+import { firstNonEmptyString, pickField, safeObj, safeString, unwrapDoubleEncodedArgs } from "../../adapters/shared/hook-wire.ts";
 import { isCodeModeScript, normalizeTool } from "../engine/normalize.ts";
 import { gateToolCall, v3SwitchedOn } from "./gate.ts";
 
@@ -25,41 +26,36 @@ export function gateCall(alignHomeDir: string, call: GatedCall): string | null {
   }
 }
 
-const camel = (name: string): string => name.replace(/_([a-z])/g, (_match, letter: string) => letter.toUpperCase());
-
-function field(body: Record<string, unknown>, ...names: string[]): unknown {
-  for (const name of names) {
-    for (const key of [name, camel(name)]) {
-      const value = body[key];
-      if (value !== undefined && value !== null && value !== "") return value;
-    }
-  }
-  return undefined;
-}
-const text = (value: unknown): string | null => typeof value === "string" && value ? value : null;
-const obj = (value: unknown): Record<string, unknown> | null =>
-  typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
-const firstString = (value: unknown): string | null =>
-  Array.isArray(value) ? text(value.find((item) => typeof item === "string" && item.length > 0)) : null;
-
 /**
- * The same for a hook payload as the coding app wrote it, read with the field names the daemon's hook handler reads
- * (parseHookInput). `cwd` is used when the payload names no directory. Null for anything that is not a tool call.
+ * The same for a hook payload as the coding app wrote it, normalized across Claude Code, Codex, Antigravity
+ * (nested `toolCall: { id, name, args }`), Cursor (`beforeShellExecution` `{ command, cwd }`), and Gemini CLI.
+ * `cwd` is used when the payload names no directory. Null for anything that is not a tool call.
  */
 export function localGate(alignHomeDir: string, payload: string | Record<string, unknown>, cwd: string | null = null): string | null {
   try {
     const body: unknown = typeof payload === "string" ? JSON.parse(payload) : payload;
-    const fields = obj(body);
+    const fields = safeObj(body);
     if (!fields) return null;
     // Antigravity PreToolUse wraps tool fields inside `toolCall: { id, name, args }`.
-    const nested = obj(field(fields, "tool_call"));
-    const toolName = text(field(fields, "tool_name", "tool")) ?? (nested ? text(field(nested, "name", "tool_name", "tool")) : null);
-    const toolInput = field(fields, "tool_input", "args", "input", "tool_args", "arguments")
-      ?? (nested ? field(nested, "args", "tool_input", "input", "tool_args", "arguments") : undefined)
-      ?? null;
-    const resolvedCwd = text(field(fields, "cwd", "workspace_root", "directory", "workspace"))
-      ?? firstString(field(fields, "workspace_paths"))
+    const nested = safeObj(pickField(fields, "tool_call"));
+    let toolName = safeString(pickField(fields, "tool_name", "tool"))
+      ?? (nested ? safeString(pickField(nested, "name", "tool_name", "tool")) : null);
+    let rawInput = pickField(fields, "tool_input", "args", "input", "tool_args", "arguments")
+      ?? (nested ? pickField(nested, "args", "tool_input", "input", "tool_args", "arguments") : undefined);
+    const resolvedCwd = safeString(pickField(fields, "cwd", "workspace_root", "directory", "workspace"))
+      ?? firstNonEmptyString(pickField(fields, "workspace_paths", "workspace_roots"))
       ?? cwd;
+
+    // Cursor `beforeShellExecution` sends top-level `{ command, cwd }` without `tool_name`.
+    if (!toolName && rawInput === undefined) {
+      const shellCmd = safeString(pickField(fields, "command", "cmd"));
+      if (shellCmd) {
+        toolName = "Shell";
+        rawInput = resolvedCwd ? { command: shellCmd, cwd: resolvedCwd } : { command: shellCmd };
+      }
+    }
+
+    const toolInput = nested ? unwrapDoubleEncodedArgs(rawInput) : (rawInput ?? null);
     return gateCall(alignHomeDir, {
       tool_name: toolName,
       tool_input: toolInput,
