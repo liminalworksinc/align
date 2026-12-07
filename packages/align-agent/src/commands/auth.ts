@@ -3,6 +3,7 @@ import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import { settleActivity, uploadActivity, waitingActivity } from "../activity.ts";
 import {
@@ -28,16 +29,17 @@ import {
   type RevokeOutcome,
 } from "../api.ts";
 import { fetchAsks } from "../asks.ts";
-import { buildOf, hooksBuildDiffers, hooksBuildWords, selfBuild, supersededWords } from "../build.ts";
-import { DEV_SERVER, saveConfig, type Config, type Ctx } from "../context.ts";
+import { buildOf, hooksBuildDiffers, hooksBuildWords, NEWEST_BUILD, selfBuild, supersededWords, type BuildMark } from "../build.ts";
+import { DEV_SERVER, loadConfig, saveConfig, type Config, type Ctx } from "../context.ts";
 import { kvGet, kvSet } from "../db.ts";
 import { pullEndedSessions } from "../directives.ts";
 import { loadFeed, loadMe, refreshFeed, refreshMe, takeWorkspacesAdded } from "../goals.ts";
 import { DEVICE_SIGNED_OUT, endedState, getShare, releaseOf, renderEndedShares } from "../hot.ts";
 import { install, uninstall, type InstallRecord } from "../install.ts";
 import { newDeviceKey } from "../keys.ts";
+import { inspectLocalTopology, type LocalTopology } from "../local-topology.ts";
 import { MIN_NODE } from "../node-version.ts";
-import type { Paths } from "../paths.ts";
+import { resolvePaths, type Paths } from "../paths.ts";
 import { ENDED_UNREAD, endSharesIfSignedOut, endSharesSignedOut, stoppedByPerson } from "../share.ts";
 import { contextAddedLine, readContextCost } from "../shared/context-cost.ts";
 import { clean } from "../shared/envelope.ts";
@@ -45,6 +47,7 @@ import { readJson } from "../shared/fsx.ts";
 import { layout } from "../shared/layout.ts";
 import { realDir } from "../shared/rules.ts";
 import type { MeFile } from "../shared/types.ts";
+import { recordSupervisionHome } from "../supervision/v3/armed.ts";
 import { ingestSpool, outboxDepth, syncOnce, type LastSync } from "../sync.ts";
 import { VERSION } from "../version.ts";
 import {
@@ -374,16 +377,73 @@ export async function cmdLogout(ctx: Ctx): Promise<void> {
   }
 }
 
-export async function cmdStatus(ctx: Ctx): Promise<void> {
+function formatUsdMicros(micros: number): string {
+  return `$${(micros / 1_000_000).toFixed(2)}`;
+}
+
+export async function cmdStatus(ctx: Ctx, argv: string[] = []): Promise<void> {
+  const { values } = parseArgs({ args: argv, options: { json: { type: "boolean" } }, allowPositionals: false });
   ingestSpool(ctx);
   endSharesIfSignedOut(ctx);
   const c = loadCredentials(ctx.home);
   const st = installState(ctx);
   const last = readJson<LastSync>(layout.lastSync(ctx.home));
-  out(`Align ${VERSION}  home ${ctx.home}`);
   const who = loadMe(ctx.home)?.user || c?.user;
   const meNow = loadMe(ctx.home);
   const devName = meNow?.device?.id === c?.device_id ? meNow?.device?.name : null;
+  const shares = ctx.db.prepare("SELECT state, COUNT(*) AS n FROM shares GROUP BY state").all() as { state: string; n: number }[];
+  const unpriced = ctx.db.prepare("SELECT unpriced, COUNT(*) AS n FROM requests WHERE unpriced IS NOT NULL GROUP BY unpriced").all() as { unpriced: string; n: number }[];
+  const latched = (ctx.db.prepare("SELECT COUNT(*) AS n FROM latches WHERE stopped=1").get() as { n: number }).n;
+  const holds = ctx.db.prepare("SELECT local_id, goal_id, json FROM holds WHERE held=1").all() as { local_id: string; goal_id: string; json: string }[];
+  const fromFeed = feedHolds(ctx);
+  const pending = (ctx.db.prepare("SELECT COUNT(*) AS n FROM goal_requests WHERE state='pending'").get() as { n: number }).n;
+  const folder = realDir(process.cwd());
+  const folders = new Map<string, string>([[process.cwd(), folder], [folder, folder]]);
+  const resolved = (cwd: string) => {
+    if (!folders.has(cwd)) folders.set(cwd, realDir(cwd));
+    return folders.get(cwd)!;
+  };
+  const here = (ctx.db.prepare("SELECT local_id, cwd FROM sessions ORDER BY COALESCE(last_active, created_at) DESC").all() as { local_id: string; cwd: string | null }[])
+    .find((s) => s.cwd && resolved(s.cwd) === folder);
+  const contextAdded = here ? readContextCost(ctx.home, here.local_id).context_added : null;
+  const topology = await inspectLocalTopology(ctx.env, { distDir: distDir() });
+
+  if (values.json) {
+    out(
+      JSON.stringify(
+        {
+          version: VERSION,
+          paths: topology.paths,
+          workspace: {
+            home: ctx.home,
+            signedIn: !!(c && !c.signed_out),
+            signedOutReason: c?.signed_out ? c.signed_out_reason ?? null : null,
+            serverUrl: c?.server_url ?? ctx.config.server_url,
+            identity: c && !c.signed_out ? { name: who?.name ?? null, email: who?.email ?? null, deviceId: c.device_id, deviceName: devName } : null,
+            pendingRevokes: loadPendingRevokes(ctx.home).length,
+            lastSync: last,
+            hooks: st,
+            outboxPending: outboxDepth(ctx),
+            shares: Object.fromEntries(shares.map((s) => [s.state, s.n])),
+            unpriced: Object.fromEntries(unpriced.map((u) => [u.unpriced, u.n])),
+            latchedSessions: latched,
+            heldSessions: new Set([...holds.map((h) => h.local_id), ...fromFeed.map((f) => f.local_id)]).size,
+            pendingRequests: pending,
+            contextAdded,
+          },
+          coordination: topology.v3,
+          service: topology.service,
+          links: topology.links,
+          warnings: topology.warnings,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  out(`Align ${VERSION}  home ${ctx.home}`);
   if (c && !c.signed_out) out(`  Identity:   ${who?.name || "?"} <${who?.email || "?"}> device ${devName ? `${clean(devName, 60)} (${c.device_id})` : c.device_id} on ${c.server_url}`);
   else out(`  Identity:   signed out${c?.signed_out_reason ? ` (${signedOutWords(c.signed_out_reason)})` : ""}; local metering only`);
   const note = takePairingNote(ctx);
@@ -399,11 +459,8 @@ export async function cmdStatus(ctx: Ctx): Promise<void> {
   if (last?.error) out(`  Server:     unreachable since ${shortTime(last.error_since || last.at)}: ${last.error}; ${unuploadedRows(ctx)} usage rows wait to upload`);
   out(`  Hooks:      Claude Code ${st.claude}; Codex ${st.codex}; hook file ${st.hash}`);
   out(`  Outbox:     ${outboxDepth(ctx)} pending`);
-  const shares = ctx.db.prepare("SELECT state, COUNT(*) AS n FROM shares GROUP BY state").all() as { state: string; n: number }[];
   out(`  Shares:     ${shares.length ? shares.map((s) => `${s.n} ${s.state}`).join(", ") : "none (all sessions private)"}`);
-  const unpriced = ctx.db.prepare("SELECT unpriced, COUNT(*) AS n FROM requests WHERE unpriced IS NOT NULL GROUP BY unpriced").all() as { unpriced: string; n: number }[];
   out(`  Unpriced:   ${unpriced.length ? unpriced.map((u) => `${u.n} ${u.unpriced}`).join(", ") : "0"}`);
-  const latched = (ctx.db.prepare("SELECT COUNT(*) AS n FROM latches WHERE stopped=1").get() as { n: number }).n;
   const unread = signedIn(ctx.home) && !!kvGet(ctx.db, ENDED_UNREAD);
   const stuck = (e: { stuck: number; again: number; release: number; login: number; stop: boolean }) =>
     (e.again ? `; ${e.again} can be shared again (${unread ? "run `align sync` first, then " : ""}\`::align share\` in the session), after which the web can lift it` : "") +
@@ -424,8 +481,6 @@ export async function cmdStatus(ctx: Ctx): Promise<void> {
     return { stuck: lids.length - again - release - login, again, release, login, stop: table === "latches" };
   };
   if (latched) out(`  Stop latch: ${latched} session(s) stopped${stuck(endedOf("latches", "stopped"))}; see \`align latch status\``);
-  const holds = ctx.db.prepare("SELECT local_id, goal_id, json FROM holds WHERE held=1").all() as { local_id: string; goal_id: string; json: string }[];
-  const fromFeed = feedHolds(ctx);
   if (holds.length || fromFeed.length) {
     const goals = [...new Set([...holds.map((h) => (JSON.parse(h.json) as { goal_title: string }).goal_title), ...fromFeed.map((f) => f.goal_title)].map((t) => `"${clean(t, 80)}"`))];
     const early = fromFeed.length ? ` (${fromFeed.length} from the cached goals, before the hold reaches them)` : "";
@@ -444,17 +499,42 @@ export async function cmdStatus(ctx: Ctx): Promise<void> {
     const released = missed ? `; ${missed} of them on a goal whose hold was released on the web since, a release that can't reach them` : "";
     out(`  Goal hold:  ${sessions} session(s) paused on ${goals.join(", ")}${early}${stuck(endedOf("holds", "held"))}${released}; see \`align latch status\``);
   }
-  const pending = (ctx.db.prepare("SELECT COUNT(*) AS n FROM goal_requests WHERE state='pending'").get() as { n: number }).n;
   if (pending) out(`  Requests:   ${pending} waiting for your answer; see \`align requests\``);
-  const folder = realDir(process.cwd());
-  const folders = new Map<string, string>([[process.cwd(), folder], [folder, folder]]);
-  const resolved = (cwd: string) => {
-    if (!folders.has(cwd)) folders.set(cwd, realDir(cwd));
-    return folders.get(cwd)!;
-  };
-  const here = (ctx.db.prepare("SELECT local_id, cwd FROM sessions ORDER BY COALESCE(last_active, created_at) DESC").all() as { local_id: string; cwd: string | null }[])
-    .find((s) => s.cwd && resolved(s.cwd) === folder);
-  if (here) out(contextAddedLine(readContextCost(ctx.home, here.local_id).context_added));
+  if (contextAdded) out(contextAddedLine(contextAdded));
+
+  // Read-only Local coordination (v3) / Inbox / Service summary.
+  const { v3, service, warnings } = topology;
+  if (!v3.armed && !v3.setUp) {
+    out("  Reviews:    off (run `align on` for Touch ID reviews, sandbox edits, and Teammate Inbox)");
+    if (service.running) out(`  Service:    running (pid ${service.pid ?? "?"})`);
+  } else {
+    const stateLabel = v3.paused ? "paused" : v3.armed ? "on" : "off (set up)";
+    const parts = [v3.model];
+    if (v3.dailySpendMicros !== null && v3.dailyLimitMicros !== null) {
+      parts.push(`${formatUsdMicros(v3.dailySpendMicros)} / ${formatUsdMicros(v3.dailyLimitMicros)} today`);
+    }
+    parts.push(`${v3.savedPermissions} saved permission${v3.savedPermissions === 1 ? "" : "s"}`);
+    parts.push("`align v3 status` for details");
+    out(`  Reviews:    ${stateLabel} (${parts.join("; ")})`);
+    if (v3.inbox.linked) {
+      out(`  Inbox:      linked (${v3.inbox.unread} unread, ${v3.inbox.waitingForYou} waiting for you; \`align inbox\`)`);
+    } else {
+      out("  Inbox:      not linked (pair with `align login` and run `align on`)");
+    }
+    if (service.running) {
+      out(`  Service:    running (pid ${service.pid ?? "?"})`);
+    } else if (service.staleSocket) {
+      out("  Service:    stopped (stale socket; run `align doctor --fix` or `align supervise up`)");
+    } else {
+      out("  Service:    stopped (start with `align supervise up`)");
+    }
+  }
+  const topologyAlerts = warnings.filter((w) =>
+    ["supervision_overlaps_workspace", "supervision_contains_credentials", "supervision_home_mismatch", "relay_link_mismatch"].includes(w.code),
+  );
+  if (topologyAlerts.length) {
+    out(`  Topology:   ${topologyAlerts.length} warning${topologyAlerts.length === 1 ? "" : "s"}; run \`align doctor\``);
+  }
 }
 
 export function installLines(paths: Paths, env: NodeJS.ProcessEnv, argv: string[]): void {
@@ -548,36 +628,177 @@ export async function cmdSync(ctx: Ctx, argv: string[] = []): Promise<void> {
   }
 }
 
-export async function cmdDoctor(ctx: Ctx): Promise<void> {
+/** Apply only safe, non-destructive repairs to existing local state stores. Never creates missing stores or deletes data. */
+function applySafeDoctorFixes(topology: LocalTopology): string[] {
+  const fixed: string[] = [];
+  const tightenDir = (dir: string, exists: boolean, isSymlink: boolean, mode: number | null) => {
+    if (!exists || isSymlink || mode === null || (mode & 0o077) === 0) return;
+    try {
+      fs.chmodSync(dir, 0o700);
+      fixed.push(`chmod 700 ${dir}`);
+    } catch {
+      /* reported by checks below */
+    }
+  };
+  const tightenFile = (file: string) => {
+    try {
+      const st = fs.lstatSync(file);
+      if (st.isSymbolicLink() || !st.isFile()) return;
+      if ((st.mode & 0o777) === 0o600) return;
+      fs.chmodSync(file, 0o600);
+      fixed.push(`chmod 600 ${file}`);
+    } catch {
+      /* absent or inaccessible */
+    }
+  };
+
+  tightenDir(topology.stores.workspace.path, topology.stores.workspace.exists, topology.stores.workspace.isSymlink, topology.stores.workspace.mode);
+  for (const sf of topology.stores.workspace.secretFiles) {
+    if (!sf.modeOk) tightenFile(sf.path);
+  }
+  if (!topology.stores.supervision.overlapsWorkspace) {
+    tightenDir(topology.stores.supervision.path, topology.stores.supervision.exists, topology.stores.supervision.isSymlink, topology.stores.supervision.mode);
+    for (const suffix of ["", "-wal", "-shm"]) tightenFile(path.join(topology.stores.supervision.path, `align.db${suffix}`));
+    tightenDir(topology.stores.v3.path, topology.stores.v3.exists, topology.stores.v3.isSymlink, topology.stores.v3.mode);
+    tightenFile(path.join(topology.stores.v3.path, "openai.key"));
+    for (const suffix of ["", "-wal", "-shm"]) tightenFile(path.join(topology.stores.v3.path, `state.db${suffix}`));
+  }
+
+  // Prune a confirmed stale dead socket file (never touches a live socket or regular file).
+  if (topology.service.socketExists && topology.service.staleSocket && !topology.service.running) {
+    try {
+      const st = fs.lstatSync(topology.service.socketPath);
+      if (st.isSocket()) {
+        fs.unlinkSync(topology.service.socketPath);
+        fixed.push(`removed stale socket ${topology.service.socketPath}`);
+      }
+    } catch {
+      /* already gone */
+    }
+  }
+
+  // Refresh workspace supervision-home note if v3 is armed and pointers disagree.
+  if (
+    topology.stores.v3.armed &&
+    !topology.stores.supervision.overlapsWorkspace &&
+    !topology.links.supervisionHomeNoteMatches &&
+    topology.stores.workspace.exists
+  ) {
+    recordSupervisionHome(topology.paths.workspaceHome, topology.paths.supervisionHome);
+    fixed.push(`updated supervision-home pointer to ${topology.paths.supervisionHome}`);
+  }
+
+  return fixed;
+}
+
+function readWorkspaceDbSummary(home: string): { outboxCount: number; superseded: BuildMark | null } {
+  const dbPath = layout.db(home);
+  if (!fs.existsSync(dbPath)) return { outboxCount: 0, superseded: null };
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 250 });
+    let outboxCount = 0;
+    try {
+      const row = db.prepare("SELECT COUNT(*) AS n FROM outbox").get() as { n: number } | undefined;
+      outboxCount = Number(row?.n) || 0;
+    } catch {
+      /* table may not exist in empty/older db */
+    }
+    let superseded: BuildMark | null = null;
+    try {
+      const row = db.prepare("SELECT value FROM kv WHERE key=?").get(NEWEST_BUILD) as { value: string } | undefined;
+      if (row?.value) {
+        const parsed = JSON.parse(row.value) as BuildMark;
+        if (parsed && typeof parsed.gen === "number" && parsed.gen > selfBuild().gen) superseded = parsed;
+      }
+    } catch {
+      /* ignore */
+    }
+    return { outboxCount, superseded };
+  } catch {
+    return { outboxCount: 0, superseded: null };
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* closed */
+    }
+  }
+}
+
+export async function cmdDoctor(env: NodeJS.ProcessEnv = process.env, argv: string[] = []): Promise<void> {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      online: { type: "boolean" },
+      fix: { type: "boolean" },
+      json: { type: "boolean" },
+    },
+    allowPositionals: false,
+  });
+
+  const paths = resolvePaths(env);
+  const home = paths.alignHome;
+  const config = loadConfig(home, env);
+
+  let topology = await inspectLocalTopology(env, { distDir: distDir() });
+  const fixes = values.fix ? applySafeDoctorFixes(topology) : [];
+  if (values.fix && fixes.length) {
+    topology = await inspectLocalTopology(env, { distDir: distDir() });
+  }
+
+  const { outboxCount, superseded } = readWorkspaceDbSummary(home);
   const checks: [string, "OK" | "WARN" | "FAIL", string][] = [];
+  const nextSteps: string[] = [];
   const add = (name: string, level: "OK" | "WARN" | "FAIL", detail: string) => checks.push([name, level, detail]);
+  const addStep = (step: string) => {
+    if (!nextSteps.includes(step)) nextSteps.push(step);
+  };
+
   const major = Number(process.versions.node.split(".")[0]);
   add("node", major >= MIN_NODE ? "OK" : "FAIL", `${process.version} at ${process.execPath}`);
-  const st = fs.statSync(ctx.home);
-  add("align home", (st.mode & 0o077) === 0 ? "OK" : "FAIL", `${ctx.home} mode ${(st.mode & 0o777).toString(8)}`);
-  for (const f of [layout.deviceSecret(ctx.home), credentialsFile(ctx.home), layout.deviceKey(ctx.home)]) {
+  if (major < MIN_NODE) addStep(`Install Node.js ${MIN_NODE} or later, then rerun \`align install\`.`);
+  if (topology.stores.workspace.exists && topology.stores.workspace.mode !== null) {
+    const mode = topology.stores.workspace.mode;
+    add("align home", (mode & 0o077) === 0 && !topology.stores.workspace.isSymlink ? "OK" : "FAIL", `${home} mode ${mode.toString(8)}`);
+    if ((mode & 0o077) !== 0) addStep("Run `align doctor --fix` to tighten state directory permissions.");
+  } else {
+    add("align home", "WARN", `${home} does not exist yet (created on \`align login\` or \`align install\`)`);
+  }
+  for (const f of [layout.deviceSecret(home), credentialsFile(home), layout.deviceKey(home)]) {
     if (!fs.existsSync(f)) continue;
     const m = fs.statSync(f).mode & 0o777;
     add(path.basename(f), m === 0o600 ? "OK" : "FAIL", `mode ${m.toString(8)}`);
+    if (m !== 0o600) addStep("Run `align doctor --fix` to tighten credential file permissions.");
   }
-  const s = installState(ctx);
+  const s = topology.hooks;
   add("claude hooks", s.claude === "installed" ? "OK" : "WARN", s.claude);
   add("codex hooks", s.codex.startsWith("installed") ? "OK" : "WARN", s.codex);
   add("hook file", s.hash === "ok" ? "OK" : "WARN", s.hash);
-  const differs = hooksBuildDiffers(ctx.home, distDir());
+  if (s.claude !== "installed" || !s.codex.startsWith("installed") || s.hash !== "ok") {
+    addStep("Run `align install` to install or refresh Claude Code and Codex hooks.");
+  }
+  const differs = hooksBuildDiffers(home, distDir());
   const mine = buildOf(distDir());
-  if (differs) add("hooks build", "WARN", hooksBuildWords(differs, mine));
-  else if (s.hash !== "not installed" && mine) add("hooks build", "OK", `${mine.version} build ${mine.build}, as this \`align\``);
-  if (ctx.superseded) add("newest build", "WARN", supersededWords(ctx.superseded, selfBuild()));
-  const rec = readJson<InstallRecord>(layout.install(ctx.home));
-  if (rec && !fs.existsSync(rec.node)) add("hook node path", "FAIL", `${rec.node} no longer exists; rerun align install`);
-  const hookJs = fs.existsSync(path.join(ctx.home, "bin", "current", "hook.js")) ? path.join(ctx.home, "bin", "current", "hook.js") : path.join(distDir(), "hook.js");
+  if (differs) {
+    add("hooks build", "WARN", hooksBuildWords(differs, mine));
+    addStep("Run `align install` to update hooks to this build.");
+  } else if (s.hash !== "not installed" && mine) {
+    add("hooks build", "OK", `${mine.version} build ${mine.build}, as this \`align\``);
+  }
+  if (superseded) add("newest build", "WARN", supersededWords(superseded, selfBuild()));
+  const rec = readJson<InstallRecord>(layout.install(home));
+  if (rec && !fs.existsSync(rec.node)) {
+    add("hook node path", "FAIL", `${rec.node} no longer exists; rerun align install`);
+    addStep("Run `align install` so hooks point to your current Node binary.");
+  }
+  const hookJs = fs.existsSync(path.join(home, "bin", "current", "hook.js")) ? path.join(home, "bin", "current", "hook.js") : path.join(distDir(), "hook.js");
   const times: number[] = [];
   for (let i = 0; i < 10; i++) {
     const t0 = process.hrtime.bigint();
     spawnSync(process.execPath, [hookJs, "claude", "PreToolUse"], {
       input: JSON.stringify({ session_id: "align-doctor-probe", hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: {} }),
-      env: { ...process.env, ALIGN_HOME: ctx.home, ALIGN_NO_AUTOSTART: "1" },
+      env: { ...env, ALIGN_HOME: home, ALIGN_NO_AUTOSTART: "1" },
       timeout: 5000,
     });
     times.push(Number(process.hrtime.bigint() - t0) / 1e6);
@@ -585,10 +806,226 @@ export async function cmdDoctor(ctx: Ctx): Promise<void> {
   times.sort((a, b) => a - b);
   const p95 = times[Math.ceil(times.length * 0.95) - 1];
   add("hook latency", p95 < 150 ? "OK" : "WARN", `p50 ${times[Math.floor(times.length / 2)].toFixed(0)} ms, p95 ${p95.toFixed(0)} ms (internal deadline 300 ms)`);
-  add("outbox", outboxDepth(ctx) < 100 ? "OK" : "WARN", `${outboxDepth(ctx)} queued`);
-  const c = loadCredentials(ctx.home);
+  add("outbox", outboxCount < 100 ? "OK" : "WARN", `${outboxCount} queued`);
+  const c = topology.stores.workspace.exists ? loadCredentials(home) : null;
   const expires = c?.access_expires_at ? serverIso(c.access_expires_at, Number(c.clock_offset_ms) || 0) : null;
   add("sign-in", c && !c.signed_out ? "OK" : "WARN", c && !c.signed_out ? `access token expires ${expires}${c.clock_offset_ms ? " (on the server's clock)" : ""}` : "signed out (local metering only)");
+  if (!c || c.signed_out) addStep("Run `align login` (or `align login --dev` for a local server) to pair this machine.");
+
+  // Unified checks across all 3 local state stores (~/.align, ~/.align-local, ~/.align-local/v3).
+  const { stores, links, v3, service } = topology;
+  if (stores.supervision.overlapsWorkspace) {
+    add("state dirs", "FAIL", `supervision dir (${stores.supervision.path}) overlaps workspace home (${stores.workspace.path}); set ALIGN_SUPERVISION_HOME`);
+    addStep("Set ALIGN_SUPERVISION_HOME to a directory outside ALIGN_HOME.");
+  } else if (stores.supervision.hasWorkspaceCredentials) {
+    add("state dirs", "FAIL", `supervision dir (${stores.supervision.path}) contains workspace credentials; set ALIGN_SUPERVISION_HOME`);
+    addStep("Set ALIGN_SUPERVISION_HOME to a separate directory without workspace credentials.");
+  } else {
+    const badPerms: string[] = [];
+    if (stores.workspace.exists && !stores.workspace.modeOk) {
+      badPerms.push(`workspace ${stores.workspace.isSymlink ? "is a symlink" : `mode ${(stores.workspace.mode ?? 0).toString(8)}`}`);
+    }
+    if (stores.supervision.exists && !stores.supervision.modeOk) {
+      badPerms.push(`supervision ${stores.supervision.isSymlink ? "is a symlink" : `mode ${(stores.supervision.mode ?? 0).toString(8)}`}`);
+    }
+    if (stores.supervision.dbExists && stores.supervision.dbMode !== null && (stores.supervision.dbMode & 0o077) !== 0) {
+      badPerms.push(`supervision align.db mode ${stores.supervision.dbMode.toString(8)}`);
+    }
+    if (stores.v3.exists && !stores.v3.modeOk) {
+      badPerms.push(`v3 ${stores.v3.isSymlink ? "is a symlink" : `mode ${(stores.v3.mode ?? 0).toString(8)}`}`);
+    }
+    if (stores.v3.stateDbExists && stores.v3.stateDbMode !== null && (stores.v3.stateDbMode & 0o077) !== 0) {
+      badPerms.push(`v3 state.db mode ${stores.v3.stateDbMode.toString(8)}`);
+    }
+    if (stores.v3.keyFileExists && stores.v3.keyFileMode !== null && (stores.v3.keyFileMode & 0o077) !== 0) {
+      badPerms.push(`v3 openai.key mode ${stores.v3.keyFileMode.toString(8)}`);
+    }
+    if (badPerms.length) {
+      add("state dirs", "FAIL", `${badPerms.join("; ")}; run \`align doctor --fix\``);
+      addStep("Run `align doctor --fix` to tighten permissions on existing state directories and files.");
+    } else {
+      const present: string[] = [];
+      if (stores.workspace.exists && stores.workspace.mode !== null) present.push(`workspace ${stores.workspace.mode.toString(8)}`);
+      if (stores.supervision.exists && stores.supervision.mode !== null) present.push(`supervision ${stores.supervision.mode.toString(8)}`);
+      if (stores.v3.exists && stores.v3.mode !== null) present.push(`v3 ${stores.v3.mode.toString(8)}`);
+      const note = !stores.supervision.exists && !stores.v3.exists ? " (supervision/v3 not set up yet)" : "";
+      add("state dirs", "OK", present.length ? `${present.join("; ")}${note}` : "no state directories created yet");
+    }
+  }
+
+  if (!links.supervisionHomeNoteMatches && links.supervisionHomeNoteRaw) {
+    add("state link", "WARN", `supervision-home points to ${links.supervisionHomeNoteRaw}, active supervision home is ${topology.paths.supervisionHome}; run \`align doctor --fix\``);
+    addStep("Run `align doctor --fix` to update the supervision-home pointer.");
+  } else if (!links.relayLinkMatches && links.relayLinkWorkspaceHome) {
+    add("state link", "WARN", `v3/relay.json points to ${links.relayLinkWorkspaceHome}, active workspace home is ${topology.paths.workspaceHome}; rerun \`align on\``);
+    addStep("Run `align on` to relink Teammate Inbox to this workspace home.");
+  } else {
+    add("state link", "OK", links.relayLinkWorkspaceHome ? `consistent (${topology.paths.workspaceHome} <-> ${topology.paths.v3Home})` : "consistent");
+  }
+
+  if (!v3.armed && !v3.setUp) {
+    add("reviews (v3)", "OK", "off (run `align on` to enable)");
+  } else if (v3.unreadableError) {
+    add("reviews (v3)", "FAIL", `state.db unreadable: ${v3.unreadableError}`);
+    addStep("Check permissions and integrity of v3/state.db, then rerun `align on`.");
+  } else {
+    const missing: string[] = [];
+    if (v3.armed && !v3.setUp) missing.push("state.db missing");
+    if (v3.armed && v3.setUp && !v3.enrolled) missing.push("approval key not enrolled");
+    if (v3.armed && v3.helperPlatform === "darwin" && !v3.helperReady) missing.push("Touch ID helper missing");
+    if (v3.armed && !v3.hasProviderKey) missing.push("provider key missing");
+    if (missing.length) {
+      add("reviews (v3)", "WARN", `${missing.join(", ")}; run \`align on\``);
+      addStep("Run `align on` to finish setting up local reviews and approval keys.");
+    } else if (v3.armed && !v3.sandbox.runtime) {
+      add("reviews (v3)", "WARN", `${v3.paused ? "paused" : "on"} (${v3.model}; enrolled; key ok; no container runtime detected for sandbox edits)`);
+      addStep("Install Colima, OrbStack, or Docker if you want sealed container sandbox edits.");
+    } else {
+      const modeLabel = v3.paused ? "paused" : v3.armed ? "on" : "off (set up)";
+      add("reviews (v3)", "OK", `${modeLabel} (${v3.model}; ${v3.enrolled ? "enrolled" : "not enrolled"}; ${v3.hasProviderKey ? "key ok" : "no key"}; ${v3.sandbox.runtime ? "sandbox ready" : "no container runtime"})`);
+    }
+  }
+
+  if (service.running) {
+    add("service", "OK", `running (pid ${service.pid ?? "?"}, version ${service.version ?? "?"})`);
+  } else if (service.staleSocket) {
+    add("service", "WARN", `stale socket at ${service.socketPath}; run \`align doctor --fix\` then \`align supervise up\``);
+    addStep("Run `align doctor --fix` to remove the stale socket, then start the service with `align supervise up`.");
+  } else if (v3.armed || stores.supervision.installRecordExists) {
+    add("service", "WARN", "not running; run `align supervise up` or `align supervise install --start`");
+    addStep("Start the local background service with `align supervise up` (or `align supervise install --start`).");
+  } else {
+    add("service", "OK", "not installed (optional)");
+  }
+
+  if (values.online) {
+    const serverUrl = (c?.server_url || config.server_url || "").replace(/\/$/, "");
+    if (!serverUrl) {
+      add("server", "WARN", "no server URL configured");
+    } else {
+      try {
+        const health = await rawRequest(serverUrl, "GET", "/api/v2/health", { timeoutMs: 5_000 });
+        if (health.status === 200) add("server", "OK", `reachable at ${serverUrl}`);
+        else {
+          add("server", "WARN", `${serverUrl} returned HTTP ${health.status}`);
+          addStep(`Verify the Align server at ${serverUrl} is healthy.`);
+        }
+      } catch (e) {
+        add("server", "WARN", `unreachable at ${serverUrl} (${(e as Error).message})`);
+        addStep(`Start your Align server (e.g. \`align start\`) or check network connectivity to ${serverUrl}.`);
+      }
+      if (c && !c.signed_out && (v3.inbox.linked || v3.armed)) {
+        try {
+          const fakeCtx = { home, log: () => undefined, boundDevice: c.device_id } as unknown as Ctx;
+          const relay = await api(fakeCtx, "GET", "/api/v2/v3/relay/directory", { timeoutMs: 5_000 });
+          if (relay.status === 200) add("teammate inbox", "OK", `relay reachable on ${serverUrl}`);
+          else if (relay.status === 404) add("teammate inbox", "WARN", "relay disabled on server (set ALIGN_V3_RELAY=1 on hosted servers)");
+          else if (relay.status === 503) add("teammate inbox", "WARN", "server database below schema 38 (set ALIGN_SCHEMA_MAX=38)");
+          else add("teammate inbox", "WARN", `relay returned HTTP ${relay.status}`);
+        } catch (e) {
+          add("teammate inbox", "WARN", `relay check failed (${(e as Error).message})`);
+        }
+      }
+    }
+  } else if (v3.inbox.linked) {
+    add("teammate inbox", "OK", `linked to ${v3.inbox.relayWorkspaceHome} (pass --online to probe server)`);
+  }
+
+  const failed = checks.some((ch) => ch[1] === "FAIL");
+  if (values.json) {
+    out(
+      JSON.stringify(
+        {
+          ok: !failed,
+          checks: checks.map(([name, level, detail]) => ({ name, level, detail })),
+          fixes,
+          nextSteps,
+          topology,
+        },
+        null,
+        2,
+      ),
+    );
+    if (failed) process.exitCode = 1;
+    return;
+  }
+
+  if (fixes.length) {
+    for (const f of fixes) out(`FIXED ${f}`);
+  }
   for (const [n, l, dtl] of checks) out(`${pad(l, 5)} ${pad(n, 16)} ${dtl}`);
-  if (checks.some((c) => c[1] === "FAIL")) process.exitCode = 1;
+  if (values.fix && nextSteps.length) {
+    out("");
+    out("Next steps:");
+    for (const step of nextSteps) out(`  - ${step}`);
+  }
+  if (failed) process.exitCode = 1;
+}
+
+function isAlignAppCheckout(dir: string): boolean {
+  const pkg = readJson<{ name?: unknown; scripts?: Record<string, unknown> }>(path.join(dir, "package.json"));
+  if (!pkg || pkg.name !== "align") return false;
+  return (
+    fs.existsSync(path.join(dir, "scripts", "quickstart.mjs")) ||
+    typeof pkg.scripts?.quickstart === "string" ||
+    typeof pkg.scripts?.dev === "string"
+  );
+}
+
+/**
+ * Locate the local Align web app checkout without creating or mutating any files.
+ * Checks ALIGN_APP_DIR, then walks up from cwd, then checks ~/.align-app.
+ */
+export function findAlignAppDir(env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): string | null {
+  if (env.ALIGN_APP_DIR) {
+    const explicit = path.resolve(env.ALIGN_APP_DIR);
+    return isAlignAppCheckout(explicit) ? explicit : null;
+  }
+  let dir = path.resolve(cwd);
+  for (;;) {
+    if (isAlignAppCheckout(dir)) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  const home = env.HOME || os.homedir();
+  const defaultCheckout = path.join(home, ".align-app");
+  return isAlignAppCheckout(defaultCheckout) ? defaultCheckout : null;
+}
+
+export async function cmdStart(argv: string[], env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): Promise<void> {
+  const appDir = findAlignAppDir(env, cwd);
+  if (!appDir) {
+    const explicitNote = env.ALIGN_APP_DIR ? `ALIGN_APP_DIR (${env.ALIGN_APP_DIR}) is not an Align web app checkout.\n\n` : "";
+    out(
+      `${explicitNote}No local Align web app checkout was found (checked ALIGN_APP_DIR, current directory, and ~/.align-app).\n\n` +
+        "To connect this CLI to an existing or hosted Align server:\n" +
+        "  align login\n\n" +
+        "To install and start the local Align web app:\n" +
+        "  git clone https://github.com/liminalworksinc/align.git ~/.align-app\n" +
+        "  cd ~/.align-app && npm run quickstart\n\n" +
+        "If your checkout lives elsewhere, set ALIGN_APP_DIR=/path/to/align and rerun `align start`.",
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  const quickstartScript = path.join(appDir, "scripts", "quickstart.mjs");
+  const pkg = readJson<{ scripts?: Record<string, unknown> }>(path.join(appDir, "package.json"));
+  let res;
+  if (fs.existsSync(quickstartScript)) {
+    res = spawnSync(process.execPath, [quickstartScript, ...argv], { cwd: appDir, env, stdio: "inherit" });
+  } else if (typeof pkg?.scripts?.quickstart === "string") {
+    const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
+    res = spawnSync(npmBin, ["run", "quickstart", ...(argv.length ? ["--", ...argv] : [])], { cwd: appDir, env, stdio: "inherit" });
+  } else {
+    const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
+    res = spawnSync(npmBin, ["run", "dev", ...(argv.length ? ["--", ...argv] : [])], { cwd: appDir, env, stdio: "inherit" });
+  }
+  if (res.error) {
+    err(`align: failed to start Align in ${appDir}: ${res.error.message}`);
+    process.exitCode = 1;
+    return;
+  }
+  if (res.status) process.exitCode = res.status;
 }
