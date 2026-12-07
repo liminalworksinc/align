@@ -54,9 +54,11 @@ export async function createPersonRule(
     if (old) {
       for (const h of all<{ id: string; action: RelayAction; draft_branch: number }>(`SELECT id, action, draft_branch FROM v3_handoffs WHERE ws_id = ? AND sender_id = ?
         AND recipient_id = ? AND ${column} = ? AND state IN (${OPEN}) ORDER BY seq`, ws, sender, recipient, old.id)) {
+        // A kept request keeps a draft branch only if the recipient's new rule still allows one. A send rule never
+        // allows one, and the draft branch is not the sender's to take away.
         if (covers(rule, h.action)) {
           if (direction === "receive") {
-            const nextDraft = +(draftBranch && h.action === "change");
+            const nextDraft = +(!!h.draft_branch && draftBranch && h.action === "change");
             if (nextDraft !== h.draft_branch) {
               run("UPDATE v3_handoffs SET recipient_rule_id = ?, draft_branch = ?, seq = ? WHERE id = ?", id, nextDraft, nextSeq(), h.id);
             } else {

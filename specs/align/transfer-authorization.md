@@ -835,6 +835,70 @@ verify and restore drill runs in the suite.
 - **WHEN** the server starts on a database whose schema is higher than its cap
 - **THEN** it refuses to start and leaves the database unchanged
 
+### Requirement: Edge cases settled by the December 6 review
+
+A review of the build on December 6 settled these cases. Each SHALL hold.
+
+Relay, on the computer:
+- A window about one request (send, accept, release) shows, outside the signed statement, which request it covers: its
+  kind, its size in bytes and its id. The sender's summary is not shown there.
+- A proposal whose answers were all lost is reported as possibly sent. If the server turns out to hold it open, the
+  sender's computer withdraws it, because the person was told it was not sent.
+- When a claim gets no answer and the server then reports the request as taken, the recipient's computer shows it as
+  possibly lost on the way and asks for it to be sent again. It is not shown as damaged.
+- A send from a computer whose approval key is not registered is refused with a pointer to `align v3 on`. It does not
+  ask for a new key code itself.
+- Forgetting a person declines what they sent on the server too, and a request that ended on this computer is never
+  reopened by an older answer from the server.
+- Only one process at a time uploads or claims a given request, also when the CLI runs beside the daemon.
+
+Relay, on the server:
+- Ending one person rule closes only the requests that leaned on it and voids only their grants.
+- Registering a new approval key for a computer ends the rules the old key signed and every request still open on a
+  one-time answer the old key signed. Answers given in a browser stand.
+- Deleting a workspace ends every request in flight there, ends every person rule there and turns requests off for
+  everyone. A restore revives none of it.
+- Stored bytes are deleted at the request's deadline by a server timer; the retention job is the backstop, and it
+  clears every overdue request and every finished record past 30 days in each run.
+- When a departed person becomes a former member, the live relay rows about them in that workspace are deleted.
+
+Snapshot, redaction and change:
+- `.env*` means any file whose own name starts with `.env`, except `.env.example` and `.env.sample`.
+- Connection strings include `;`-separated `Name=value` fields, also a last field that ends with `;`. XML element text,
+  value attributes and value children whose element, key or name says secret are redacted.
+- Hook, submodule and `.git` paths are matched after Unicode case and compatibility folding. Git hooks include the
+  settings files hook managers read to decide what runs, and the hook keys in package.json.
+- A file is left out when the change adds the `[redacted]` placeholder to it. A deletion whose matching addition will
+  not be written is left out too.
+- A touched file still matches the snapshot when it is exactly what git would check out from it. A filter that drops
+  content when git stores a file does not hide an edit: the work lands as a branch.
+- If a failed apply cannot put back a file it already wrote, the result names the file and says it still holds the
+  change, and `align v3 undo` restores it later.
+- Clearing an unconfirmed container stop removes only the containers it names, never one running a change.
+
+Asking:
+- A turn already running finishes within its own limits, even when a newer turn starts a fresh conversation.
+- Connecting to the provider may take up to 30 seconds. After the request is written, Align waits the request timeout
+  plus enough time for the model to write its full output allowance.
+- Each of the provider's addresses gets five seconds to connect before the next one is tried. A slow network or a busy
+  computer does not turn into "the request could not be sent" while a connection was about to open.
+- A cost is a number to the millionth of a dollar in the review and change results and in the JSON form of the
+  receipt and the status. Text for a person shows two decimals, and the full amount when two decimals would print
+  something spent as $0.00. A request that cost something is never reported as free.
+- A search that reads every file under a directory is refused when the closed directory is under it. A call nested too
+  deeply to read is refused.
+
+Decisions still open: whether one-time answers signed by a replaced key should stand; whether a failed or system
+cancelled Touch ID prompt, or a closed window, should leave an incoming request waiting rather than decline it;
+whether the person's own clean filters (git-lfs, git-crypt) may run during a snapshot or such files are left out;
+whether a dropped background rule should keep an open approval window valid; and whether a crash between the spend
+reservation and the send should release the reservation on restart.
+
+#### Scenario: A rule ends while another request is in flight
+
+- **WHEN** a person ends one rule while a request under a different rule is accepted and not yet uploaded
+- **THEN** that other request keeps its grant and is delivered
+
 ### Verification status
 
 Verified in the automated suite: the friction counts, the timing budget, redaction of planted secrets, deny-listed

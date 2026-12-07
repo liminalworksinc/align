@@ -5,6 +5,16 @@ export const RELAY_RETENTION_BATCH = 128;
 // ---- the live relay (migration 38) ----
 
 const liveOpen = "'pending_consent','accepted','deliverable'";
+const hasLiveRelay = (db: Sql) => db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table'
+    AND name IN ('v3_handoffs','v3_delivery_grants','v3_relay_seq','v3_person_rules','v3_relay_accounts')`)?.n === 5;
+
+/** Ends one open request: its grant is void, its bytes are deleted, and both sides hear of it at their next poll. */
+function endHandoff(db: Sql, id: string, state: "denied" | "withdrawn", actor: string | null, now: number): number {
+  db.run("UPDATE v3_delivery_grants SET voided_at=? WHERE handoff_id=? AND voided_at IS NULL", now, id);
+  db.run("UPDATE v3_relay_seq SET n=n+1 WHERE id=1");
+  return db.run(`UPDATE v3_handoffs SET state=?, payload=NULL, decided_at=?, decided_by=?, seq=(SELECT n FROM v3_relay_seq WHERE id=1)
+    WHERE id=? AND state IN (${liveOpen})`, state, now, actor, id);
+}
 
 /**
  * Called inside the transaction that makes someone a Viewer or removes them from a workspace, whether or not the live
@@ -12,19 +22,36 @@ const liveOpen = "'pending_consent','accepted','deliverable'";
  * them. Older databases have no live relay tables and need nothing.
  */
 export function closeLiveHandoffsFor(db: Sql, workspace: string, participant: string, actor: string, now: number) {
-  if (db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table'
-    AND name IN ('v3_handoffs','v3_delivery_grants','v3_relay_seq','v3_person_rules','v3_relay_accounts')`)?.n !== 5) return;
-  const open = db.all<{ id: string; sender_id: string }>(`SELECT id, sender_id FROM v3_handoffs
+  if (!hasLiveRelay(db)) return;
+  const open = db.all<{ id: string; sender_id: string; state: string }>(`SELECT id, sender_id, state FROM v3_handoffs
     WHERE ws_id=? AND (sender_id=? OR recipient_id=?) AND state IN (${liveOpen}) ORDER BY seq`, workspace, participant, participant);
+  let clearedPayload = false;
   for (const h of open) {
-    db.run("UPDATE v3_delivery_grants SET voided_at=? WHERE handoff_id=? AND voided_at IS NULL", now, h.id);
-    db.run("UPDATE v3_relay_seq SET n=n+1 WHERE id=1");
-    db.run(`UPDATE v3_handoffs SET state=?, payload=NULL, decided_at=?, decided_by=?, seq=(SELECT n FROM v3_relay_seq WHERE id=1)
-      WHERE id=? AND state IN (${liveOpen})`, h.sender_id === participant ? "withdrawn" : "denied", now, actor, h.id);
+    if (endHandoff(db, h.id, h.sender_id === participant ? "withdrawn" : "denied", actor, now) > 0 && h.state === "deliverable") {
+      clearedPayload = true;
+    }
   }
+  if (clearedPayload) markRelayPayloadCleanup(db);
   db.run(`UPDATE v3_person_rules SET revoked_at=?, revoked_by=? WHERE ws_id=? AND (owner_id=? OR peer_id=?) AND revoked_at IS NULL`,
     now, actor, workspace, participant, participant);
   db.run("UPDATE v3_relay_accounts SET opted_in=0, revision=revision+1, updated_at=? WHERE ws_id=? AND user_id=?", now, workspace, participant);
+}
+
+/**
+ * Called inside the transaction that deletes a workspace (soft: its owners can restore it). The same as removing
+ * everyone: every request in flight there ends and its bytes are deleted, every standing rule ends, and everyone's
+ * requests are turned off. A restore revives none of it. `actor` is null for the operator.
+ */
+export function closeLiveWorkspace(db: Sql, workspace: string, actor: string | null, now: number) {
+  if (!hasLiveRelay(db)) return;
+  const open = db.all<{ id: string; state: string }>(`SELECT id, state FROM v3_handoffs WHERE ws_id=? AND state IN (${liveOpen}) ORDER BY seq`, workspace);
+  let clearedPayload = false;
+  for (const h of open) {
+    if (endHandoff(db, h.id, "withdrawn", actor, now) > 0 && h.state === "deliverable") clearedPayload = true;
+  }
+  if (clearedPayload) markRelayPayloadCleanup(db);
+  db.run("UPDATE v3_person_rules SET revoked_at=?, revoked_by=? WHERE ws_id=? AND revoked_at IS NULL", now, actor, workspace);
+  db.run("UPDATE v3_relay_accounts SET opted_in=0, revision=revision+1, updated_at=? WHERE ws_id=?", now, workspace);
 }
 
 /** A request can wait for at most this long, so no unclaimed bytes outlive it. */
