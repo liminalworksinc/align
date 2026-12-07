@@ -11,7 +11,7 @@ import { config as alignConfig, hostAllowed, hostName, LOOPBACK, startupProblems
 // trusted only in this mode) and the request must come through that proxy (Fly-Client-IP). Only the allowlisted paths
 // below are served: everything else is 404, so a route added later is closed when hosted until it is listed here.
 // The root landing page `/` and the two public trust pages, /privacy and /trust, are exact paths: nothing under them is served.
-const HOSTED_ROUTES = /^\/$|^\/(?:app|api\/v2|api\/mcp|oauth|\.well-known|api\/oauth)(?:\/|$)|^\/(?:privacy|trust)$/;
+const HOSTED_ROUTES = /^\/$|^\/app\/h\/[^/]+$|^\/(?:app|api\/v2|api\/mcp|oauth|\.well-known|api\/oauth)(?:\/|$)|^\/(?:privacy|trust)$/;
 
 const text = (status: number, body: string) => new NextResponse(body, { status, headers: { "content-type": "text/plain; charset=utf-8" } });
 
@@ -28,13 +28,14 @@ function liveRelayPageRefused(request: NextRequest) {
   const p = request.nextUrl.pathname, q = request.nextUrl.searchParams;
   if (p === "/app/relay" || p.startsWith("/app/relay/")) return !isV3LiveRelayOn() || !CONSENT_WS.test(q.get("workspace_id") ?? "");
   if (p === "/app/approval-key" || p.startsWith("/app/approval-key/")) return !isV3LiveRelayOn() || !/^[A-Za-z -]{8,12}$/.test(q.get("code") ?? "");
+  if (p === "/app/h" || p.startsWith("/app/h/")) return !isV3LiveRelayOn();
   return false;
 }
 function secured(res: NextResponse, pathname: string, hosted: boolean): NextResponse {
   if (!SENSITIVE_PAGES.has(pathname)) {
     res.headers.set("X-Frame-Options", "DENY");
     res.headers.set("Content-Security-Policy", "frame-ancestors 'none'");
-    if (pathname.startsWith("/app/approval-key/") || pathname.startsWith("/app/relay/")) {
+    if (pathname.startsWith("/app/approval-key/") || pathname.startsWith("/app/relay/") || pathname.startsWith("/app/h/")) {
       res.headers.set("Referrer-Policy", "no-referrer");
       res.headers.set("Cache-Control", "no-store");
     }
