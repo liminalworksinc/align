@@ -114,20 +114,20 @@ curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/
 
 ```sh
 # 1. 啟動本機 Web 應用程式（監聽 127.0.0.1:3100，單一 SQLite 檔案位於 data/）
-npm ci
-npm run dev        # 或執行：npm run build && npm start
+cd ~/.align-app
+npm run quickstart    # 自動安裝相依套件、啟動 Align 並開啟預填登入連結
+# 或手動執行：npm ci && npm run dev
 ```
 
 首次啟動時，Align 會建立一個 **Local owner** 帳號（`owner@align.localhost`），並在終端機印出一次性登入連結（同時寫入 `data/v2/sign-in.txt`）。開啟該連結即可建立新工作區，或直接探索內建的 **Northstar** 範例工作區。
 
 ```sh
-# 2. 建置 align CLI 並與本機伺服器配對
-cd packages/align-agent && npm ci && npm run build
-node dist/cli.js login --server http://127.0.0.1:3100   # 前往 /app/device 核准裝置驗證碼
-node dist/cli.js install                                # 安裝 Claude Code 與 Codex hooks
+# 2. 將 align CLI 與本機伺服器配對
+align login --server http://127.0.0.1:3100   # 前往 /app/device 核准裝置驗證碼
+align install                                # 安裝 Claude Code 與 Codex hooks
 
 # 3. 選用（macOS）：啟用 Touch ID 核准、隔離沙盒與 Teammate Inbox
-node dist/cli.js on
+align on
 ```
 
 如需完整的操作導覽（通行金鑰、邀請成員、MCP 設定與日常工作流程），請參閱 [docs/user/getting-started.md](../user/getting-started.md)。如需環境變數、資料保留排程、團隊預算、測試套件與自架部署（`HOSTED=1`），請參閱 [docs/OPERATIONS.md](../OPERATIONS.md)。
@@ -187,16 +187,6 @@ node dist/cli.js on
 ## 社群與貢獻
 
 如果 Align 讓你的程式開發 Agent 運作更有條理，歡迎替本專案加上 Star、透過 [Issue](https://github.com/liminalworksinc/align/issues) 回報錯誤或流程問題，或直接提交 [Pull Request](https://github.com/liminalworksinc/align/pulls)。我們歡迎程式碼、文件以及 `docs/i18n/` 多語系 README 翻譯的貢獻；開始前請參閱 [CONTRIBUTING.md](../../CONTRIBUTING.md)，資安漏洞負責任揭露流程請參閱 [SECURITY.md](../../SECURITY.md)。
-
-<p align="center">
-  <a href="https://star-history.com/#liminalworksinc/align&Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date&theme=dark">
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date">
-      <img alt="Align Star 成長歷史趨勢圖" src="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date" width="600">
-    </picture>
-  </a>
-</p>
 
 <p align="center">
   依據 <a href="../../LICENSE">MIT 授權條款</a> 開源釋出。<br>

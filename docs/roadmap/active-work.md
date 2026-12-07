@@ -221,3 +221,17 @@ release-visible outcome to `CHANGELOG.md`; Git preserves prior queue states.
   - [ ] Run the full acceptance checks twice from a clean clone.
   - [ ] Complete live interactive Mac verification: approval window answered in a coding app session, end-to-end latency against the 500 ms target on large repos, Antigravity shell-launch hook denial behavior, per-app tool call timeouts/working directories, and rendered browser relay pages.
   - [ ] Resolve whether `align v3` opens the approval window before sizing large uncommitted diffs to hold under 500 ms on any repo size, and review the three `test/share-yes-metadata.test.ts` TODO items.
+
+### [ ] ONBOARD-001: Wave 1 quickstart, README parity, and product screenshot automation
+
+- **Priority:** P0
+- **Owner:** Onboarding scripts, README / i18n docs, and docs hygiene gate
+- **Direction:** Eliminate first-60-seconds local setup friction and keep all 14 READMEs (`README.md` + 13 `docs/i18n/README.*.md` files) accurate and CI-checked.
+- **Conclusion:** Ship a zero-dependency `npm run quickstart` launcher (`scripts/quickstart.mjs`), automated dark/light PNG capture (`scripts/capture-readme-assets.mjs`), synced Quick Start instructions (`cd ~/.align-app`, `npm run quickstart`, and installed `align` CLI commands) across all 14 READMEs, and drift guards in `scripts/check-docs.mjs`.
+- **Depends on:** none
+- **Completion prerequisites:** none
+- **Implementation:**
+  - [x] Added `npm run quickstart` (`scripts/quickstart.mjs`) to verify Node 24+, ensure dependencies and `packages/align-agent/dist/cli.js` are built, boot local mode, extract the prefilled sign-in URL (`next=/app?sample=1`), and open the browser when interactive.
+  - [x] Added `scripts/capture-readme-assets.mjs` (`puppeteer-core`) to capture 2x dark and light PNG previews of `/`, Northstar proposals, and Teammate Inbox against a running local server.
+  - [x] Fixed missing `cd ~/.align-app`, synced the 7 drifted `docs/i18n/` locales off raw `node dist/cli.js` onto `align login` / `align install` / `align on`, removed the premature `api.star-history.com` chart block from all 14 READMEs, and enforced all guards in `scripts/check-docs.mjs`.
+  - [ ] Capture and commit `docs/assets/preview-*.png` assets after the public `/` landing preview merges, and consider re-enabling a Star History chart once the repository passes 200 GitHub stars.

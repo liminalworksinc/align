@@ -114,20 +114,20 @@ curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/
 
 ```sh
 # 1. Khởi chạy ứng dụng web cục bộ (gắn cổng 127.0.0.1:3100, một tệp SQLite duy nhất trong data/)
-npm ci
-npm run dev        # hoặc: npm run build && npm start
+cd ~/.align-app
+npm run quickstart    # cài đặt gói phụ thuộc, khởi chạy Align và mở liên kết đăng nhập điền sẵn
+# hoặc thủ công: npm ci && npm run dev
 ```
 
 Trong lần khởi chạy đầu tiên, Align tạo một tài khoản **Local owner** (`owner@align.localhost`) và in liên kết đăng nhập dùng một lần ra terminal (đồng thời lưu tại `data/v2/sign-in.txt`). Mở liên kết này để tạo workspace hoặc khám phá workspace mẫu **Northstar** có sẵn.
 
 ```sh
-# 2. Biên dịch và ghép nối align CLI với máy chủ cục bộ của bạn
-cd packages/align-agent && npm ci && npm run build
-node dist/cli.js login --server http://127.0.0.1:3100   # phê duyệt mã tại /app/device
-node dist/cli.js install                                # cài đặt hook cho Claude Code và Codex
+# 2. Ghép nối align CLI với máy chủ cục bộ của bạn
+align login --server http://127.0.0.1:3100   # phê duyệt mã tại /app/device
+align install                                # cài đặt hook cho Claude Code và Codex
 
 # 3. Tùy chọn (macOS): bật xác nhận Touch ID, sandbox cô lập và Teammate Inbox
-node dist/cli.js on
+align on
 ```
 
 Để xem hướng dẫn đầy đủ (passkey, mời đồng đội, thiết lập MCP và sử dụng hằng ngày), hãy đọc [docs/user/getting-started.md](../user/getting-started.md). Về biến môi trường, chính sách lưu giữ, ngân sách nhóm, kiểm thử và tự lưu trữ (`HOSTED=1`), hãy xem [docs/OPERATIONS.md](../OPERATIONS.md).
@@ -187,16 +187,6 @@ Xem [packages/align-agent/README.md](../../packages/align-agent/README.md) để
 ## Cộng đồng & Đóng góp
 
 Nếu Align giúp giữ các coding agent của bạn đi đúng hướng, hãy gắn sao cho repo, mở [issue](https://github.com/liminalworksinc/align/issues) để báo lỗi hoặc điểm bất tiện trong quy trình, hoặc gửi [pull request](https://github.com/liminalworksinc/align/pulls). Mọi đóng góp về mã nguồn, tài liệu và bản dịch README trong `docs/i18n/` đều được hoan nghênh; xem [CONTRIBUTING.md](../../CONTRIBUTING.md) để bắt đầu và [SECURITY.md](../../SECURITY.md) cho quy trình báo cáo bảo mật có trách nhiệm.
-
-<p align="center">
-  <a href="https://star-history.com/#liminalworksinc/align&Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date&theme=dark">
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date">
-      <img alt="Biểu đồ lịch sử sao Align" src="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date" width="600">
-    </picture>
-  </a>
-</p>
 
 <p align="center">
   Phát hành theo <a href="../../LICENSE">Giấy phép MIT</a>.<br>

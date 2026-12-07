@@ -114,8 +114,9 @@ curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/
 
 ```sh
 # 1. Lokale Web-App starten (bindet an 127.0.0.1:3100, einzelne SQLite-Datei in data/)
-npm ci
-npm run dev        # oder: npm run build && npm start
+cd ~/.align-app
+npm run quickstart    # installiert Pakete, startet Align und öffnet den vorausgefüllten Anmelde-Link
+# oder manuell: npm ci && npm run dev
 ```
 
 Beim ersten Start legt Align ein **Local owner**-Konto (`owner@align.localhost`) an und gibt einen einmaligen Anmelde-Link im Terminal aus (zusätzlich gespeichert in `data/v2/sign-in.txt`). Öffne ihn, um einen Workspace anzulegen oder den integrierten Beispiel-Workspace **Northstar** zu erkunden.
@@ -186,16 +187,6 @@ Siehe [packages/align-agent/README.md](../../packages/align-agent/README.md) fü
 ## Community & Mitwirken
 
 Wenn Align dir hilft, deine Coding-Agenten auf Kurs zu halten, gib dem Repository einen Stern, erstelle ein [Issue](https://github.com/liminalworksinc/align/issues) bei Bugs oder Reibungspunkten im Workflow oder reiche einen [Pull Request](https://github.com/liminalworksinc/align/pulls) ein. Beiträge zu Code, Dokumentation und README-Übersetzungen unter `docs/i18n/` sind willkommen; starte mit [CONTRIBUTING.md](../../CONTRIBUTING.md) und beachte [SECURITY.md](../../SECURITY.md) für verantwortungsvolle Meldungen.
-
-<p align="center">
-  <a href="https://star-history.com/#liminalworksinc/align&Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date&theme=dark">
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date">
-      <img alt="Align GitHub-Sterne-Verlauf" src="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date" width="600">
-    </picture>
-  </a>
-</p>
 
 <p align="center">
   Veröffentlicht unter der <a href="../../LICENSE">MIT-Lizenz</a>.<br>

@@ -111,8 +111,9 @@ curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/
 
 ```sh
 # 1. Start the local web app (binds 127.0.0.1:3100, single SQLite file in data/)
-npm ci
-npm run dev        # or: npm run build && npm start
+cd ~/.align-app
+npm run quickstart    # installs deps, starts Align, and opens the prefilled sign-in link
+# or manually: npm ci && npm run dev
 ```
 
 On first start, Align creates a **Local owner** account (`owner@align.localhost`) and prints a one-time sign-in link in your terminal (also saved to `data/v2/sign-in.txt`). Open it to create a workspace or explore the built-in **Northstar** sample workspace.
@@ -183,16 +184,6 @@ See [packages/align-agent/README.md](packages/align-agent/README.md) for the com
 ## Community & Contributing
 
 If Align helps keep your coding agents on track, star the repo, open an [issue](https://github.com/liminalworksinc/align/issues) with bugs or workflow friction, or send a [pull request](https://github.com/liminalworksinc/align/pulls). Contributions to code, docs, and README translations in `docs/i18n/` are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) to get started and [SECURITY.md](SECURITY.md) for responsible disclosure.
-
-<p align="center">
-  <a href="https://star-history.com/#liminalworksinc/align&Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date&theme=dark">
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date">
-      <img alt="Align Star History Chart" src="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date" width="600">
-    </picture>
-  </a>
-</p>
 
 <p align="center">
   Released under the <a href="LICENSE">MIT License</a>.<br>

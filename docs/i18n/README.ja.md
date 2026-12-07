@@ -114,20 +114,20 @@ curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/
 
 ```sh
 # 1. ローカル Web アプリを起動（127.0.0.1:3100 にバインド、data/ 内の単一 SQLite ファイルを使用）
-npm ci
-npm run dev        # または: npm run build && npm start
+cd ~/.align-app
+npm run quickstart    # 依存関係をインストールして Align を起動し、入力済みサインインリンクを開きます
+# 手動で起動する場合: npm ci && npm run dev
 ```
 
 初回起動時、Align は **Local owner** アカウント（`owner@align.localhost`）を作成し、ワンタイムサインイン用リンクをターミナルに出力します（`data/v2/sign-in.txt` にも保存されます）。リンクを開くとワークスペースを作成できるほか、組み込みの **Northstar** サンプルワークスペースも試せます。
 
 ```sh
-# 2. align CLI をビルドしてローカルサーバーとペアリング
-cd packages/align-agent && npm ci && npm run build
-node dist/cli.js login --server http://127.0.0.1:3100   # /app/device でコードを承認
-node dist/cli.js install                                # Claude Code と Codex のフックを導入
+# 2. align CLI をローカルサーバーとペアリング
+align login --server http://127.0.0.1:3100   # /app/device でコードを承認
+align install                                # Claude Code と Codex のフックを導入
 
 # 3. オプション（macOS）: Touch ID 承認、隔離サンドボックス、Teammate Inbox を有効化
-node dist/cli.js on
+align on
 ```
 
 詳細な手順（パスキー、チームメンバーの招待、MCP 設定、日々の使い方）は [docs/user/getting-started.md](../user/getting-started.md) をご覧ください。環境変数、データ保持ポリシー、チーム予算、テスト、セルフホスト（`HOSTED=1`）については [docs/OPERATIONS.md](../OPERATIONS.md) を参照してください。
@@ -187,16 +187,6 @@ node dist/cli.js on
 ## コミュニティとコントリビューション
 
 Align がコーディングエージェントの軌道修正に役立ったら、ぜひリポジトリに Star を付け、バグやワークフロー上の課題は [Issue](https://github.com/liminalworksinc/align/issues) へ、改善提案は [Pull Request](https://github.com/liminalworksinc/align/pulls) をお送りください。コード、ドキュメント、`docs/i18n/` 配下の README 翻訳へのコントリビューションを歓迎します。開始手順は [CONTRIBUTING.md](../../CONTRIBUTING.md)、セキュリティ脆弱性の責任ある開示については [SECURITY.md](../../SECURITY.md) をご覧ください。
-
-<p align="center">
-  <a href="https://star-history.com/#liminalworksinc/align&Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date&theme=dark">
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date">
-      <img alt="Align Star 推移チャート" src="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date" width="600">
-    </picture>
-  </a>
-</p>
 
 <p align="center">
   <a href="../../LICENSE">MIT ライセンス</a>のもとで公開されています。<br>

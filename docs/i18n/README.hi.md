@@ -114,20 +114,20 @@ curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/
 
 ```sh
 # 1. लोकल वेब ऐप शुरू करें (127.0.0.1:3100 पर बाइंड होता है, data/ में एकल SQLite फ़ाइल)
-npm ci
-npm run dev        # या: npm run build && npm start
+cd ~/.align-app
+npm run quickstart    # निर्भरताएँ इंस्टॉल करता है, Align शुरू करता है और साइन-इन लिंक खोलता है
+# या मैन्युअल रूप से: npm ci && npm run dev
 ```
 
 पहली बार शुरू होने पर, Align एक **Local owner** खाता (`owner@align.localhost`) बनाता है और आपके टर्मिनल में एक वन-टाइम साइन-इन लिंक प्रिंट करता है (यह `data/v2/sign-in.txt` में भी सेव होता है)। नया workspace बनाने या इन-बिल्ट **Northstar** सैंपल workspace देखने के लिए इसे खोलें।
 
 ```sh
-# 2. align CLI बिल्ड करें और अपने लोकल सर्वर से पेयर करें
-cd packages/align-agent && npm ci && npm run build
-node dist/cli.js login --server http://127.0.0.1:3100   # /app/device पर कोड स्वीकृत करें
-node dist/cli.js install                                # Claude Code और Codex hooks इंस्टॉल करें
+# 2. align CLI को अपने लोकल सर्वर से पेयर करें
+align login --server http://127.0.0.1:3100   # /app/device पर कोड स्वीकृत करें
+align install                                # Claude Code और Codex hooks इंस्टॉल करें
 
 # 3. वैकल्पिक (macOS): Touch ID स्वीकृति, isolated sandbox और Teammate Inbox चालू करें
-node dist/cli.js on
+align on
 ```
 
 पूर्ण गाइड (passkeys, teammates को आमंत्रित करना, MCP सेटअप और दैनिक उपयोग) के लिए [docs/user/getting-started.md](../user/getting-started.md) देखें। Environment variables, रिटेंशन, टीम बजट, टेस्ट और self-hosting (`HOSTED=1`) के लिए [docs/OPERATIONS.md](../OPERATIONS.md) देखें।
@@ -187,16 +187,6 @@ node dist/cli.js on
 ## समुदाय और योगदान
 
 यदि Align आपके coding agents को सही दिशा में रखने में मदद करता है, तो इस रिपॉजिटरी को स्टार करें, बग या वर्कफ़्लो की दिक्कतों के लिए [issue](https://github.com/liminalworksinc/align/issues) खोलें, या [pull request](https://github.com/liminalworksinc/align/pulls) भेजें। कोड, दस्तावेज़ और `docs/i18n/` में README अनुवादों में योगदान का स्वागत है; शुरुआत करने के लिए [CONTRIBUTING.md](../../CONTRIBUTING.md) और जिम्मेदार प्रकटीकरण के लिए [SECURITY.md](../../SECURITY.md) देखें।
-
-<p align="center">
-  <a href="https://star-history.com/#liminalworksinc/align&Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date&theme=dark">
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date">
-      <img alt="Align Star History चार्ट" src="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date" width="600">
-    </picture>
-  </a>
-</p>
 
 <p align="center">
   <a href="../../LICENSE">MIT लाइसेंस</a> के तहत जारी।<br>

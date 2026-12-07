@@ -114,20 +114,20 @@ curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/
 
 ```sh
 # 1. 로컬 웹 앱 시작 (127.0.0.1:3100 바인딩, data/ 폴더의 단일 SQLite 파일 사용)
-npm ci
-npm run dev        # 또는: npm run build && npm start
+cd ~/.align-app
+npm run quickstart    # 의존성 설치, Align 실행, 로그인 링크 자동 열기
+# 수동 실행 시: npm ci && npm run dev
 ```
 
 최초 실행 시 Align은 **Local owner** 계정(`owner@align.localhost`)을 생성하고 터미널에 일회성 로그인 링크를 출력합니다(`data/v2/sign-in.txt`에도 저장됨). 링크를 열어 새 워크스페이스를 만들거나 기본 내장된 **Northstar** 샘플 워크스페이스를 둘러볼 수 있습니다.
 
 ```sh
-# 2. align CLI 빌드 및 로컬 서버와 페어링
-cd packages/align-agent && npm ci && npm run build
-node dist/cli.js login --server http://127.0.0.1:3100   # /app/device에서 코드 승인
-node dist/cli.js install                                # Claude Code 및 Codex 훅 설치
+# 2. align CLI를 로컬 서버와 페어링
+align login --server http://127.0.0.1:3100   # /app/device에서 코드 승인
+align install                                # Claude Code 및 Codex 훅 설치
 
 # 3. 선택 사항(macOS): Touch ID 승인, 격리 샌드박스, Teammate Inbox 활성화
-node dist/cli.js on
+align on
 ```
 
 전체 워크스루(패스키, 팀원 초대, MCP 설정, 일상적인 사용법)는 [docs/user/getting-started.md](../user/getting-started.md)를 참고하세요. 환경 변수, 데이터 보관 정책, 팀 예산, 테스트 및 셀프 호스팅(`HOSTED=1`)은 [docs/OPERATIONS.md](../OPERATIONS.md)에서 확인할 수 있습니다.
@@ -187,16 +187,6 @@ node dist/cli.js on
 ## 커뮤니티 및 기여
 
 Align이 코딩 에이전트를 궤도 위에 유지하는 데 도움이 되었다면 저장소에 Star를 눌러 주시고, 버그나 워크플로우 불편 사항은 [이슈](https://github.com/liminalworksinc/align/issues)로 제보하거나 [Pull Request](https://github.com/liminalworksinc/align/pulls)를 보내 주세요. 코드, 문서, `docs/i18n/`의 README 번역 기여를 모두 환영합니다. 시작 방법은 [CONTRIBUTING.md](../../CONTRIBUTING.md)를, 책임 있는 보안 취약점 공개 절차는 [SECURITY.md](../../SECURITY.md)를 참고해 주세요.
-
-<p align="center">
-  <a href="https://star-history.com/#liminalworksinc/align&Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date&theme=dark">
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date">
-      <img alt="Align Star 히스토리 차트" src="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date" width="600">
-    </picture>
-  </a>
-</p>
 
 <p align="center">
   <a href="../../LICENSE">MIT 라이선스</a>로 배포됩니다.<br>

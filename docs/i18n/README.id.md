@@ -114,20 +114,20 @@ curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/
 
 ```sh
 # 1. Jalankan aplikasi web lokal (terikat ke 127.0.0.1:3100, satu berkas SQLite di data/)
-npm ci
-npm run dev        # atau: npm run build && npm start
+cd ~/.align-app
+npm run quickstart    # memasang dependensi, menjalankan Align, dan membuka tautan masuk
+# atau secara manual: npm ci && npm run dev
 ```
 
 Saat pertama kali dijalankan, Align membuat akun **Local owner** (`owner@align.localhost`) dan mencetak tautan masuk sekali pakai di terminal Anda (juga disimpan ke `data/v2/sign-in.txt`). Buka tautan tersebut untuk membuat workspace atau menjelajahi workspace contoh bawaan **Northstar**.
 
 ```sh
-# 2. Bangun dan pasangkan align CLI dengan server lokal Anda
-cd packages/align-agent && npm ci && npm run build
-node dist/cli.js login --server http://127.0.0.1:3100   # setujui kode di /app/device
-node dist/cli.js install                                # pasang hook Claude Code dan Codex
+# 2. Pasangkan align CLI dengan server lokal Anda
+align login --server http://127.0.0.1:3100   # setujui kode di /app/device
+align install                                # pasang hook Claude Code dan Codex
 
 # 3. Opsional (macOS): aktifkan persetujuan Touch ID, sandbox terisolasi, dan Teammate Inbox
-node dist/cli.js on
+align on
 ```
 
 Untuk panduan lengkap (passkey, mengundang rekan tim, pengaturan MCP, dan penggunaan harian), lihat [docs/user/getting-started.md](../user/getting-started.md). Untuk variabel lingkungan, retensi, anggaran tim, pengujian, dan self-hosting (`HOSTED=1`), lihat [docs/OPERATIONS.md](../OPERATIONS.md).
@@ -187,16 +187,6 @@ Lihat [packages/align-agent/README.md](../../packages/align-agent/README.md) unt
 ## Komunitas & Kontribusi
 
 Jika Align membantu menjaga coding agent Anda tetap pada jalurnya, beri bintang pada repositori ini, buka [issue](https://github.com/liminalworksinc/align/issues) untuk melaporkan bug atau hambatan alur kerja, atau kirim [pull request](https://github.com/liminalworksinc/align/pulls). Kontribusi kode, dokumentasi, dan terjemahan README di `docs/i18n/` sangat diterima; lihat [CONTRIBUTING.md](../../CONTRIBUTING.md) untuk memulai dan [SECURITY.md](../../SECURITY.md) untuk pengungkapan kerentanan secara bertanggung jawab.
-
-<p align="center">
-  <a href="https://star-history.com/#liminalworksinc/align&Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date&theme=dark">
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date">
-      <img alt="Grafik Riwayat Bintang Align" src="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date" width="600">
-    </picture>
-  </a>
-</p>
 
 <p align="center">
   Dirilis di bawah <a href="../../LICENSE">Lisensi MIT</a>.<br>
