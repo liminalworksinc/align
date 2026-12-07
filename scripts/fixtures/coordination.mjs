@@ -32,11 +32,15 @@ export async function createCoordinationFixture({ production = false } = {}) {
   };
   let server, exit, logs, rpcId = 0;
   // `extra` adds or overrides environment for one start, for example ALIGN_SCHEMA_MAX.
+  // `relay: false` explicitly sets ALIGN_V3_RELAY="0" (since local mode defaults on); `relay: "default"` leaves it unset.
   async function start(...args) {
     const { relay = false, env: extra = {} } = (typeof args[0] === "object" && args[0] !== null ? args[0] : args[1]) ?? {};
+    const relayEnv = relay === "default" ? {} : { ALIGN_V3_RELAY: relay ? "1" : "0" };
+    const spawnEnv = { ...env, ...relayEnv, ...extra };
+    for (const [k, v] of Object.entries(spawnEnv)) if (v === undefined) delete spawnEnv[k];
     logs = "";
     server = spawn(process.execPath, ["node_modules/next/dist/bin/next", mode, "-H", "127.0.0.1", "-p", String(port)], {
-      detached: true, env: { ...env, ALIGN_V3_RELAY: relay ? "1" : "", ...extra }, stdio: ["ignore", "pipe", "pipe"],
+      detached: true, env: spawnEnv, stdio: ["ignore", "pipe", "pipe"],
     });
     exit = once(server, "exit");
     for (const s of [server.stdout, server.stderr]) s.on("data", (c) => { logs = (logs + c).slice(-12000); });

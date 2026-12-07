@@ -22,8 +22,8 @@ const hook = registerHooks({
     return nextResolve(specifier, context);
   },
 });
-const { dbFile, migrate, openDb } = await import("../lib/v2/db.ts");
-const { SCHEMA_VERSION, softDeleteWorkspace } = await import("../lib/v2/core.mts");
+const { dbFile, defaultSchemaMax, migrate, openDb } = await import("../lib/v2/db.ts");
+const { SCHEMA_VERSION, STABLE_SCHEMA_VERSION, softDeleteWorkspace } = await import("../lib/v2/core.mts");
 const { pseudonymise, runRetention, workspacesNaming } = await import("../lib/v2/retention-core.mts");
 const { flushExcerptStorage } = await import("../lib/v2/excerpt-retention.mts");
 const { expireOptionalSessionData } = await import("../lib/v2/retention.ts");
@@ -116,15 +116,28 @@ const consume = (id) => exec("UPDATE v3_delivery_grants SET consumed_at=? WHERE 
 const deliver = (id) => exec("UPDATE v3_handoffs SET state='deliverable', payload='hello' WHERE id=?", id);
 const state = (id) => row("SELECT state, payload FROM v3_handoffs WHERE id=?", id);
 
-test("the relay is switched by its flag alone, and needs schema 38", () => {
+test("relay and schema ceiling defaults are mode-aware, explicit flags win, and typos fail closed", () => {
   assert.equal(SCHEMA_VERSION, 38);
+  assert.equal(STABLE_SCHEMA_VERSION, 36);
   assert.equal(policy.LIVE_RELAY_SCHEMA, 38);
   assert.equal(row("PRAGMA user_version").user_version, 38);
-  // No test identity provider and no allowlist: the flag is the whole switch.
+  // Local mode (HOSTED !== "1"): relay on by default, ALIGN_V3_RELAY=0 disables, typos fail closed.
+  assert.equal(policy.isV3LiveRelayOn({}), true);
+  assert.equal(policy.isV3LiveRelayOn({ ALIGN_V3_RELAY: "" }), true);
   assert.equal(policy.isV3LiveRelayOn({ ALIGN_V3_RELAY: "1" }), true);
-  assert.equal(policy.isV3LiveRelayOn({ ALIGN_V3_RELAY: "1", HOSTED: "1" }), true);
-  assert.equal(policy.isV3LiveRelayOn({}), false);
+  assert.equal(policy.isV3LiveRelayOn({ ALIGN_V3_RELAY: "0" }), false);
+  assert.equal(policy.isV3LiveRelayOn({ ALIGN_V3_RELAY: "true" }), false);
   assert.equal(policy.isV3LiveRelayOn({ ALIGN_V3_RELAY: "true", ALIGN_TEST_IDP: "1" }), false);
+  // Hosted mode (HOSTED === "1"): strictly opt-in ("1" only), typos fail closed.
+  assert.equal(policy.isV3LiveRelayOn({ HOSTED: "1" }), false);
+  assert.equal(policy.isV3LiveRelayOn({ HOSTED: "1", ALIGN_V3_RELAY: "" }), false);
+  assert.equal(policy.isV3LiveRelayOn({ HOSTED: "1", ALIGN_V3_RELAY: "0" }), false);
+  assert.equal(policy.isV3LiveRelayOn({ HOSTED: "1", ALIGN_V3_RELAY: "1" }), true);
+  assert.equal(policy.isV3LiveRelayOn({ HOSTED: "1", ALIGN_V3_RELAY: "true" }), false);
+  // Schema ceiling defaults: SCHEMA_VERSION (38) in local mode, STABLE_SCHEMA_VERSION (36) when hosted.
+  assert.equal(defaultSchemaMax({}), SCHEMA_VERSION);
+  assert.equal(defaultSchemaMax({ HOSTED: "" }), SCHEMA_VERSION);
+  assert.equal(defaultSchemaMax({ HOSTED: "1" }), STABLE_SCHEMA_VERSION);
 });
 
 test("a handoff starts waiting, with no bytes", () => {

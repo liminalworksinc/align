@@ -9,9 +9,10 @@ import { emailOTP, genericOAuth } from "better-auth/plugins";
 import { config, hostAllowed } from "../config";
 import { clientNet } from "../ratelimit";
 import { captchaPlugin } from "./captcha";
-import { emailSignInEnabled, githubConfigured, googleConfigured, localCodesPerHour, localOwnerEmail, publicOrigin, RECENT_SIGN_IN_MS, sessionMaxDays, testIdpEnabled, testOAuthUrl } from "./config";
+import { creationMode, emailSignInEnabled, githubConfigured, googleConfigured, localCodesPerHour, localOwnerEmail, publicOrigin, RECENT_SIGN_IN_MS, sessionMaxDays, testIdpEnabled, testOAuthUrl } from "./config";
 import { liveCodeFor } from "./core.mts";
 import { audit, authDb, dbDir, get, LIVE_WS, run, sql, tx } from "./db";
+import { isDisposable } from "./disposable";
 import { nowIso, rand32 } from "./ids";
 import { durableCount, durableRetryAfterMs, durableRoom, otpEmailKey, retryAfterMs, takeAll } from "./limits";
 import { sendSignInCode } from "./mail";
@@ -29,8 +30,9 @@ import { sendSignInCode } from "./mail";
 //     refusal says it is the whole machine's (C2 F1). A refusal is an answer, not a server error: Better Auth logs
 //     only 5xx (onAPIError below, C2 N4). The send answer never says whether an
 //     account exists. A code signs in the account with that verified email; a new account is made only for a pending
-//     invite, in Mode L, or (hosted) for an address with a usable creation code bound to it (lib/v2/creation.ts) or
-//     for ALIGN_FIRST_OWNER_EMAIL while the server has no account. When Turnstile is on (lib/v2/captcha.ts), sending
+//     invite, in Mode L, or (hosted) when ALIGN_CREATION=open for a non-disposable address, for an address with a
+//     usable creation code bound to it (lib/v2/creation.ts), or for ALIGN_FIRST_OWNER_EMAIL while the server has no
+//     account. When Turnstile is on (lib/v2/captcha.ts), sending
 //     and signing in with a code both need its token;
 //   - a passkey (@better-auth/passkey), added from /app/account by a person already signed in. The relying party is
 //     the public origin's host when hosted; in Mode L it is localhost, so passkeys work at http://localhost:<port>
@@ -95,10 +97,11 @@ const DISABLED_PATHS = [
 ];
 
 /** May an email code create an account for this (normalized) address? */
-function mayCreateByEmailCode(email: string): boolean {
+export function mayCreateByEmailCode(email: string): boolean {
   if (!config().hosted) return true;
   const now = new Date().toISOString();
   if (get(`SELECT 1 AS x FROM v2_invites WHERE email = ? AND accepted_at IS NULL AND expires_at > ? AND ${LIVE_WS("ws_id")}`, email, now)) return true;
+  if (creationMode() === "open" && !isDisposable(email)) return true;
   if (liveCodeFor(sql, email)) return true; // an approved access request (lib/v2/core.mts)
   const first = (process.env.ALIGN_FIRST_OWNER_EMAIL || "").trim().toLowerCase();
   return !!first && first === email && !get("SELECT 1 AS x FROM ba_user LIMIT 1");
@@ -360,7 +363,8 @@ export function authOptions(): BetterAuthOptions {
       },
       user: {
         create: {
-          // An email code makes an account only for a pending invite, in Mode L, or for the hosted first owner.
+          // An email code makes an account only for a pending invite, in Mode L, in hosted open mode (non-disposable
+          // address), with a live creation code, or for the hosted first owner.
           // Other creations (Google, GitHub, the test IdP, the Mode L local owner) are not limited here.
           async before(user, ctx) {
             if (ctx?.path !== OTP_SIGN_IN) return;

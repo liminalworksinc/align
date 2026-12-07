@@ -29,8 +29,8 @@ const hook = registerHooks({
     return nextResolve(specifier, context);
   },
 });
-const { dbFile, migrate, openDb } = await import("../lib/v2/db.ts");
-const { SCHEMA_VERSION } = await import("../lib/v2/core.mts");
+const { dbFile, defaultSchemaMax, migrate, openDb } = await import("../lib/v2/db.ts");
+const { SCHEMA_VERSION, STABLE_SCHEMA_VERSION } = await import("../lib/v2/core.mts");
 const { isV3LiveRelayOn } = await import("../lib/v2/v3-relay-policy.mts");
 hook.deregister();
 
@@ -125,11 +125,22 @@ test("populated v36 upgrades to 37 and then 38: additive, repeatable, and recove
   const backup36 = join(dir, "schema36-backup.sqlite");
   const backup37 = join(dir, "schema37-backup.sqlite");
   process.env.ALIGN_DATA_DIR = join(dir, "original");
-  process.env.HOSTED = "";
+  process.env.HOSTED = "1";
   process.env.ALIGN_V3_RELAY = "";
   delete process.env.ALIGN_TEST_IDP;
   delete process.env.ALIGN_SCHEMA_MAX;
   try {
+    // Truth table across hosted and local defaults, explicit overrides, and fail-closed typos.
+    assert.equal(STABLE_SCHEMA_VERSION, SOURCE);
+    assert.equal(defaultSchemaMax({ HOSTED: "1" }), SOURCE);
+    assert.equal(defaultSchemaMax({}), TARGET);
+    assert.equal(defaultSchemaMax({ HOSTED: "" }), TARGET);
+    assert.equal(isV3LiveRelayOn({ HOSTED: "1" }), false);
+    assert.equal(isV3LiveRelayOn({ HOSTED: "1", ALIGN_V3_RELAY: "1" }), true);
+    assert.equal(isV3LiveRelayOn({ HOSTED: "1", ALIGN_V3_RELAY: "true" }), false);
+    assert.equal(isV3LiveRelayOn({}), true);
+    assert.equal(isV3LiveRelayOn({ ALIGN_V3_RELAY: "0" }), false);
+    assert.equal(isV3LiveRelayOn({ ALIGN_V3_RELAY: "true" }), false);
     assert.equal(isV3LiveRelayOn(), false);
     const original = dbFile();
     mkdirSync(dirname(original), { recursive: true, mode: 0o700 });
@@ -166,15 +177,18 @@ test("populated v36 upgrades to 37 and then 38: additive, repeatable, and recove
       return db;
     }
 
-    // Ordinary startup stays on the stable schema.
+    // Hosted default startup stays on the stable schema (36) with relay off.
     verifyUpgrade(undefined, SOURCE);
     closeAppDb();
-    // 36 → 37.
+    // Stepping 36 -> 37 -> 38 under explicit ALIGN_SCHEMA_MAX keeps relay off when ALIGN_V3_RELAY is unset (hosted) or "0" (local).
     const at37 = verifyUpgrade(MID);
     await backup(at37, backup37);
     closeAppDb();
     verifyUpgrade(MID); // startup with schema 37 is a no-op and preserves all rows after reopen
     closeAppDb();
+    // Local mode with explicit ALIGN_V3_RELAY=0 also keeps relay off while stepping to 38.
+    process.env.HOSTED = "";
+    process.env.ALIGN_V3_RELAY = "0";
     // 37 → 38.
     verifyUpgrade(TARGET);
     closeAppDb();
@@ -201,7 +215,7 @@ test("populated v36 upgrades to 37 and then 38: additive, repeatable, and recove
     verifyUpgrade(TARGET);
     closeAppDb();
 
-    // Restore the backup taken before 37: schema 36 again, and one start can take both steps.
+    // Restore the backup taken before 37: schema 36 again; local mode default (ALIGN_SCHEMA_MAX and ALIGN_V3_RELAY unset) upgrades 36 -> 38 directly.
     const restored36 = await restore(backup36, join(dir, "restored36"), SOURCE);
     const cold36 = new DatabaseSync(restored36, { readOnly: true });
     try {
@@ -210,7 +224,17 @@ test("populated v36 upgrades to 37 and then 38: additive, repeatable, and recove
       assert.deepEqual(legacySchema(cold36), schema);
       assert.deepEqual(snapshot(cold36), before);
     } finally { cold36.close(); }
-    verifyUpgrade(TARGET);
+    process.env.HOSTED = "";
+    delete process.env.ALIGN_V3_RELAY;
+    delete process.env.ALIGN_SCHEMA_MAX;
+    assert.equal(isV3LiveRelayOn(), true);
+    migrate();
+    const localDefaultDb = openDb().domain;
+    verifyDb(localDefaultDb, TARGET);
+    assert.deepEqual(legacySchema(localDefaultDb), schema);
+    assert.deepEqual(snapshot(localDefaultDb), before);
+    assert.deepEqual(relayTables(localDefaultDb), [...RELAY_TABLES, ...LIVE_TABLES].sort());
+    assert.deepEqual(schemaOf(localDefaultDb, RELAY_TABLES), relaySchema);
   } finally {
     closeAppDb();
     for (const [key, value] of Object.entries(env)) {
