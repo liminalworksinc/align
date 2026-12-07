@@ -7,7 +7,8 @@
 // its files before its first window is asked for, and why that work is kept short (snapshot.ts).
 import { createHash } from "node:crypto";
 import { canonicalJson } from "./canonical.ts";
-import type { RepoRuleBinding } from "./types.ts";
+import { destinationAudience, providerDisplayName } from "./provider.ts";
+import type { ExecutionTier, RepoRuleBinding } from "./types.ts";
 
 // Characters the approval window refuses in a statement, because they can make the text on screen differ from the
 // text that is signed: control characters other than a line feed, the Unicode line and paragraph separators, and the
@@ -59,9 +60,16 @@ function harnessName(id: string): string {
   return Object.hasOwn(HARNESS_NAMES, id) ? HARNESS_NAMES[id] : plain(id);
 }
 
+export function executionTierLabel(tier: ExecutionTier): string {
+  return tier === "patch_worktree"
+    ? "Patch-only mode (no commands run on your machine; drafted on a branch first)"
+    : "Sealed container mode (no network; may run build/test commands inside container)";
+}
+
 export function repoRuleStatement(input: {
   repoName: string; repoRoot: string; binding: RepoRuleBinding; dailyLimitUsd: string;
   firstAsk: { action: "review" | "change"; files: number; bytes: number; secretsRemoved: number; leftOut: number };
+  executionTier?: ExecutionTier;
 }): { statement: string; binding: string } {
   const { destination, actions, returnTo } = input.binding;
   const review = actions.includes("review");
@@ -70,16 +78,18 @@ export function repoRuleStatement(input: {
   if (input.firstAsk.action !== "review" && input.firstAsk.action !== "change") throw new TypeError("statement: unknown action");
   if (!Number.isSafeInteger(input.firstAsk.bytes) || input.firstAsk.bytes < 0) throw new TypeError("statement: expected a size");
 
-  const may = review && change ? "Codex may review and edit this repository."
-    : review ? "Codex may review this repository. It may not edit it."
-    : "Codex may edit this repository.";
-  const provider = destination.provider === "openai" ? "OpenAI" : plain(destination.provider);
+  const actor = destination.provider === "openai" ? "Codex" : plain(providerDisplayName(destination));
+  const may = review && change ? `${actor} may review and edit this repository.`
+    : review ? `${actor} may review this repository. It may not edit it.`
+    : `${actor} may edit this repository.`;
+  const provider = plain(providerDisplayName(destination));
+  const endpoint = plain(destinationAudience(destination));
   const apps = returnTo.map(harnessName);
   const first = input.firstAsk;
   const lines = [
     `Repository: ${plain(input.repoName)} (${plain(input.repoRoot)})`,
     may,
-    `Content goes to ${provider} at ${plain(destination.host)}${plain(destination.path)}. Account: ${phrase(destination.account)}. ` +
+    `Content goes to ${provider} at ${endpoint}. Account: ${phrase(destination.account)}. ` +
       `Model: ${phrase(destination.model)}. Retention: ${phrase(destination.retention)}.`,
     "Secrets are removed on this Mac before anything is sent.",
     apps.length > 0 ? `Results come back to ${list(apps)}.` : "Results are not returned to any app.",
@@ -87,6 +97,7 @@ export function repoRuleStatement(input: {
     `The first request is a ${first.action === "review" ? "review" : "change"}: ${count(first.files, "file", "files")}, ` +
       `${Math.ceil(first.bytes / 1024)} KB, ${count(first.secretsRemoved, "secret", "secrets")} removed, ` +
       `${count(first.leftOut, "file", "files")} left out.`,
+    ...(input.executionTier ? [`Execution mode: ${executionTierLabel(input.executionTier)}.`] : []),
     "Every change can be undone. Everything sent is listed by \"align sent\".",
   ];
   return { statement: lines.join("\n"), binding: canonicalJson(input.binding) };
@@ -122,12 +133,30 @@ export function raiseLimitStatement(input: { day: string; spentUsd: string; curr
   ].join("\n");
 }
 
-export function scopeStatement(input: { repoName: string; files: readonly string[] }): string {
+export function scopeStatement(input: { repoName: string; files: readonly string[]; actor?: string }): string {
   if (input.files.length === 0) throw new TypeError("statement: there are no files to list");
+  const actor = input.actor ? plain(input.actor) : "Codex";
   return [
     `Repository: ${plain(input.repoName)}`,
-    `Codex wants to change ${count(input.files.length, "file", "files")} outside the usual files:`,
+    `${actor} wants to change ${count(input.files.length, "file", "files")} outside the usual files:`,
     ...input.files.map(plain),
+  ].join("\n");
+}
+
+/** Confirmation statement shown before applying a verified Tier 1 draft branch to the working tree. */
+export function landChangeStatement(input: {
+  repoName: string; branch: string; commit: string; files: readonly string[]; executionTier: ExecutionTier;
+}): string {
+  if (input.files.length === 0) throw new TypeError("statement: there are no files to apply");
+  const shown = input.files.slice(0, 20).map(plain);
+  const extra = input.files.length - shown.length;
+  return [
+    `Repository: ${plain(input.repoName)}`,
+    `Apply ${count(input.files.length, "changed file", "changed files")} from draft branch ${plain(input.branch)} (${plain(input.commit.slice(0, 12))}) to your working tree.`,
+    `Execution mode: ${executionTierLabel(input.executionTier)}.`,
+    ...shown,
+    ...(extra > 0 ? [`... and ${count(extra, "more file", "more files")}.`] : []),
+    "Nothing is staged or committed. Cancel keeps the draft branch without touching your working tree. \"align undo\" reverses an apply.",
   ].join("\n");
 }
 
@@ -152,10 +181,19 @@ export function enrollStatement(): string {
 }
 
 /** The window for `align on` when Align was off and this Mac already has its approval key. */
-export function turnOnStatement(): string {
+export function turnOnStatement(options?: { readonly providerName?: string; readonly executionTier?: ExecutionTier }): string {
+  if (!options?.providerName && !options?.executionTier) {
+    return [
+      "Turn Align on for this Mac.",
+      "Your coding apps can then ask Codex to review or change code.",
+      "Each repository and each person still needs your approval first.",
+    ].join("\n");
+  }
+  const actor = options.providerName ? plain(options.providerName) : "your configured model";
   return [
     "Turn Align on for this Mac.",
-    "Your coding apps can then ask Codex to review or change code.",
+    `Your coding apps can then ask ${actor} to review or change code.`,
+    ...(options.executionTier ? [`Execution mode: ${executionTierLabel(options.executionTier)}.`] : []),
     "Each repository and each person still needs your approval first.",
   ].join("\n");
 }
@@ -245,4 +283,18 @@ export function resumeScope(input: { since: string }): string {
 /** The files of one change that fall outside what was asked for. */
 export function changeScope(input: { repoId: string; files: readonly string[] }): string {
   return canonicalJson({ files: [...input.files], kind: "scope", repo: input.repoId });
+}
+
+/** Commitment binding a Tier 1 draft-branch apply confirmation to the exact repo, branch, commit, files and diff digest. */
+export function landChangeScope(input: {
+  repoId: string; branch: string; commit: string; files: readonly string[]; diffSha256: string;
+}): string {
+  return canonicalJson({
+    branch: input.branch,
+    commit: input.commit,
+    diffSha256: input.diffSha256,
+    files: [...input.files],
+    kind: "land_change",
+    repo: input.repoId,
+  });
 }
