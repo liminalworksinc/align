@@ -11,14 +11,22 @@ set -euo pipefail
 
 MIN_NODE_MAJOR=24
 DEFAULT_INSTALL_DIR="${ALIGN_INSTALL_DIR:-$HOME/.align-app}"
+DEFAULT_CLI_DIR="${ALIGN_CLI_DIR:-$HOME/.local/lib/align-agent}"
 DEFAULT_BIN_DIR="${ALIGN_BIN_DIR:-$HOME/.local/bin}"
 DEFAULT_REPO_URL="${ALIGN_REPO_URL:-https://github.com/liminalworksinc/align.git}"
 DEFAULT_BRANCH="${ALIGN_BRANCH:-main}"
+PINNED_RELEASE_VERSION="0.2.0"
+PINNED_TARBALL_URL="https://github.com/liminalworksinc/align/releases/download/agent-v${PINNED_RELEASE_VERSION}/liminal-align-agent-${PINNED_RELEASE_VERSION}.tgz"
+PINNED_TARBALL_SHA256="b36a1f0b358e13f9a406699310fa4407cddae79a33a60de3aabdeada2c4d4a74"
 
 INSTALL_DIR="$DEFAULT_INSTALL_DIR"
+DIR_EXPLICIT=0
 BIN_DIR="$DEFAULT_BIN_DIR"
 REPO_URL="$DEFAULT_REPO_URL"
 BRANCH="$DEFAULT_BRANCH"
+CLI_ONLY=0
+TARBALL_URL="${ALIGN_TARBALL_URL:-}"
+TARBALL_SHA256="${ALIGN_TARBALL_SHA256:-}"
 SKIP_HELPER=0
 DRY_RUN=0
 
@@ -53,6 +61,11 @@ Usage:
   install.sh [options]
 
 Options:
+  --cli-only        Fast path: install the prebuilt verified CLI tarball only (no git clone or web app; default dir: ${DEFAULT_CLI_DIR})
+  --tarball-url <u|p>
+                    Tarball URL or local path for --cli-only (requires --tarball-sha256)
+  --tarball-sha256 <hex>
+                    Expected lowercase 64-char SHA-256 checksum for --tarball-url
   --dir <path>      Install directory (default: ${DEFAULT_INSTALL_DIR})
   --bin-dir <path>  Directory for the \`align\` executable wrapper (default: ${DEFAULT_BIN_DIR})
   --repo <url>      Git repository URL or local path (default: ${DEFAULT_REPO_URL})
@@ -62,7 +75,8 @@ Options:
   -h, --help        Show this help message and exit
 
 Environment overrides:
-  ALIGN_INSTALL_DIR, ALIGN_BIN_DIR, ALIGN_REPO_URL, ALIGN_BRANCH
+  ALIGN_INSTALL_DIR, ALIGN_CLI_DIR, ALIGN_BIN_DIR, ALIGN_REPO_URL, ALIGN_BRANCH,
+  ALIGN_TARBALL_URL, ALIGN_TARBALL_SHA256
 EOF
 }
 
@@ -101,10 +115,12 @@ print_node_install_hints() {
 check_prerequisites() {
   step "Checking prerequisites"
 
-  if ! command -v git >/dev/null 2>&1; then
-    die "git is not installed. Install git first (macOS: xcode-select --install, Debian/Ubuntu: sudo apt install git)."
+  if [ "$CLI_ONLY" -eq 0 ]; then
+    if ! command -v git >/dev/null 2>&1; then
+      die "git is not installed. Install git first (macOS: xcode-select --install, Debian/Ubuntu: sudo apt install git)."
+    fi
+    ok "git found ($(git --version))"
   fi
-  ok "git found ($(git --version))"
 
   if ! command -v node >/dev/null 2>&1; then
     printf '%s[error]%s Node.js is not installed.\n' "$C_RED" "$C_RESET" >&2
@@ -125,6 +141,24 @@ check_prerequisites() {
   fi
   ok "Node.js found (${node_ver})"
 
+  if [ "$CLI_ONLY" -eq 1 ]; then
+    if ! command -v tar >/dev/null 2>&1; then
+      die "tar is not installed or not on PATH."
+    fi
+    if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+      die "Neither sha256sum nor shasum is installed; cannot verify tarball SHA-256."
+    fi
+    case "$TARBALL_URL" in
+      http://*|https://*)
+        if ! command -v curl >/dev/null 2>&1; then
+          die "curl is not installed; required to download the verified CLI tarball."
+        fi
+        ;;
+    esac
+    ok "CLI-only fast-path tools found (tar, sha256 verifier)"
+    return 0
+  fi
+
   if ! command -v npm >/dev/null 2>&1; then
     die "npm is not installed or not on PATH. Reinstall Node.js ${MIN_NODE_MAJOR}+ from https://nodejs.org/."
   fi
@@ -142,13 +176,37 @@ in_path() {
 parse_args() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
+      --cli-only)
+        CLI_ONLY=1
+        shift
+        ;;
+      --tarball-url)
+        [ "$#" -ge 2 ] || die "Missing value for --tarball-url"
+        TARBALL_URL="$2"
+        shift 2
+        ;;
+      --tarball-url=*)
+        TARBALL_URL="${1#--tarball-url=}"
+        shift
+        ;;
+      --tarball-sha256)
+        [ "$#" -ge 2 ] || die "Missing value for --tarball-sha256"
+        TARBALL_SHA256="$2"
+        shift 2
+        ;;
+      --tarball-sha256=*)
+        TARBALL_SHA256="${1#--tarball-sha256=}"
+        shift
+        ;;
       --dir)
         [ "$#" -ge 2 ] || die "Missing value for --dir"
         INSTALL_DIR="$2"
+        DIR_EXPLICIT=1
         shift 2
         ;;
       --dir=*)
         INSTALL_DIR="${1#--dir=}"
+        DIR_EXPLICIT=1
         shift
         ;;
       --bin-dir)
@@ -196,6 +254,23 @@ parse_args() {
     esac
   done
 
+  if [ "$CLI_ONLY" -eq 1 ]; then
+    if [ "$DIR_EXPLICIT" -eq 0 ] && [ -z "${ALIGN_INSTALL_DIR:-}" ]; then
+      INSTALL_DIR="$DEFAULT_CLI_DIR"
+    fi
+    if [ -z "$TARBALL_URL" ] && [ -z "$TARBALL_SHA256" ]; then
+      TARBALL_URL="$PINNED_TARBALL_URL"
+      TARBALL_SHA256="$PINNED_TARBALL_SHA256"
+    elif [ -n "$TARBALL_URL" ] && [ -z "$TARBALL_SHA256" ]; then
+      die "--tarball-sha256 is required when --tarball-url is set (refusing unverified tarball)."
+    elif [ -z "$TARBALL_URL" ] && [ -n "$TARBALL_SHA256" ]; then
+      die "--tarball-url is required when --tarball-sha256 is set."
+    fi
+    if ! [[ "$TARBALL_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+      die "--tarball-sha256 must be a 64-character lowercase hex SHA-256 digest."
+    fi
+  fi
+
   [ -n "$INSTALL_DIR" ] || die "--dir must not be empty"
   [ -n "$BIN_DIR" ] || die "--bin-dir must not be empty"
   [ -n "$REPO_URL" ] || die "--repo must not be empty"
@@ -203,6 +278,101 @@ parse_args() {
 
   INSTALL_DIR="$(resolve_abs_path "$INSTALL_DIR")"
   BIN_DIR="$(resolve_abs_path "$BIN_DIR")"
+}
+
+compute_sha256() {
+  local file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{print tolower($1)}'
+  else
+    shasum -a 256 "$file" | awk '{print tolower($1)}'
+  fi
+}
+
+install_cli_only() {
+  step "Installing prebuilt Align CLI (--cli-only fast path)"
+  info "Tarball:   ${TARBALL_URL}"
+  info "SHA-256:   ${TARBALL_SHA256}"
+  info "Directory: ${INSTALL_DIR}"
+
+  if [ -e "$INSTALL_DIR" ]; then
+    if [ ! -d "$INSTALL_DIR" ]; then
+      die "${INSTALL_DIR} exists and is not a directory. Choose another location with --dir <path>."
+    fi
+    if [ -n "$(ls -A "$INSTALL_DIR")" ] && [ ! -f "${INSTALL_DIR}/dist/cli.js" ]; then
+      die "${INSTALL_DIR} already exists and does not look like an Align CLI install. Refusing to overwrite existing files; pass --dir <path>."
+    fi
+  fi
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    info "[dry-run] fetch verified tarball from \"${TARBALL_URL}\""
+    info "[dry-run] verify SHA-256 matches ${TARBALL_SHA256}"
+    info "[dry-run] extract tarball into \"${INSTALL_DIR}\" (zero git clone, zero npm ci, zero tsc)"
+    return 0
+  fi
+
+  local tmp_work tmp_tgz stage_dir actual_sha backup_dir
+  tmp_work="$(mktemp -d "${TMPDIR:-/tmp}/align-cli-install.XXXXXX")"
+  tmp_tgz="${tmp_work}/align-agent.tgz"
+  stage_dir="${tmp_work}/stage"
+  mkdir -p "$stage_dir"
+
+  case "$TARBALL_URL" in
+    http://*|https://*)
+      if ! curl -fsSL "$TARBALL_URL" -o "$tmp_tgz"; then
+        rm -rf "$tmp_work"
+        die "Failed to download ${TARBALL_URL}."
+      fi
+      ;;
+    file://*)
+      local local_src="${TARBALL_URL#file://}"
+      if [ ! -f "$local_src" ]; then
+        rm -rf "$tmp_work"
+        die "Tarball file not found: ${local_src}"
+      fi
+      cp "$local_src" "$tmp_tgz"
+      ;;
+    *)
+      if [ ! -f "$TARBALL_URL" ]; then
+        rm -rf "$tmp_work"
+        die "Tarball file not found: ${TARBALL_URL}"
+      fi
+      cp "$TARBALL_URL" "$tmp_tgz"
+      ;;
+  esac
+
+  actual_sha="$(compute_sha256 "$tmp_tgz")"
+  if [ "$actual_sha" != "$TARBALL_SHA256" ]; then
+    rm -rf "$tmp_work"
+    die "SHA-256 checksum mismatch for tarball: expected ${TARBALL_SHA256}, got ${actual_sha}."
+  fi
+  ok "Verified tarball SHA-256 (${actual_sha})"
+
+  if ! tar -xzf "$tmp_tgz" --strip-components=1 -C "$stage_dir"; then
+    rm -rf "$tmp_work"
+    die "Failed to extract ${TARBALL_URL}."
+  fi
+  if [ ! -f "${stage_dir}/dist/cli.js" ]; then
+    rm -rf "$tmp_work"
+    die "Extracted tarball does not contain dist/cli.js."
+  fi
+
+  mkdir -p "$(dirname "$INSTALL_DIR")"
+  backup_dir=""
+  if [ -e "$INSTALL_DIR" ]; then
+    backup_dir="${INSTALL_DIR}.prev.$$"
+    mv "$INSTALL_DIR" "$backup_dir"
+  fi
+  if mv "$stage_dir" "$INSTALL_DIR"; then
+    [ -n "$backup_dir" ] && rm -rf "$backup_dir"
+  else
+    [ -n "$backup_dir" ] && mv "$backup_dir" "$INSTALL_DIR"
+    rm -rf "$tmp_work"
+    die "Failed to move extracted CLI into ${INSTALL_DIR}."
+  fi
+  rm -rf "$tmp_work"
+  INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
+  ok "Installed verified Align CLI into ${INSTALL_DIR}"
 }
 
 sync_repo() {
@@ -324,7 +494,12 @@ build_agent() {
 }
 
 install_wrapper() {
-  local cli_entry="${INSTALL_DIR}/packages/align-agent/dist/cli.js"
+  local cli_entry
+  if [ "$CLI_ONLY" -eq 1 ]; then
+    cli_entry="${INSTALL_DIR}/dist/cli.js"
+  else
+    cli_entry="${INSTALL_DIR}/packages/align-agent/dist/cli.js"
+  fi
   local wrapper_path="${BIN_DIR}/align"
   local escaped_entry
   escaped_entry="$(escape_sh_double_quoted "$cli_entry")"
@@ -362,6 +537,28 @@ print_summary() {
     return 0
   fi
 
+  if [ "$CLI_ONLY" -eq 1 ]; then
+    printf '%sAlign CLI installed (--cli-only fast path).%s\n' "$C_GREEN$C_BOLD" "$C_RESET"
+    printf '  Install dir: %s\n' "$INSTALL_DIR"
+    printf '  CLI binary:  %s\n' "$wrapper_path"
+
+    if ! in_path "$BIN_DIR"; then
+      printf '\n%sPATH notice:%s %s is not in your current PATH.\n' "$C_YELLOW$C_BOLD" "$C_RESET" "$BIN_DIR"
+      printf 'Add this line to ~/.zshrc or ~/.bashrc (this installer does not edit shell profiles automatically):\n'
+      # shellcheck disable=SC2016
+      printf '  export PATH="%s:$PATH"\n' "$BIN_DIR"
+    fi
+
+    printf '\n%sNext steps:%s\n' "$C_BOLD" "$C_RESET"
+    printf '  1. Pair the CLI with your Align server:\n'
+    printf '     align login --dev && align install\n'
+    printf '  2. Enable approvals, sandbox, and Teammate Inbox:\n'
+    printf '     align on\n'
+    printf '\nNote: Installed CLI-only without cloning the local web app.\n'
+    printf 'Re-run without --cli-only to clone the local web app, or use `npx -y @liminal/align-agent` / `brew install liminalworksinc/tap/align`.\n'
+    return 0
+  fi
+
   printf '%sAlign CLI installed.%s\n' "$C_GREEN$C_BOLD" "$C_RESET"
   printf '  Install dir: %s\n' "$INSTALL_DIR"
   printf '  CLI binary:  %s\n' "$wrapper_path"
@@ -375,7 +572,7 @@ print_summary() {
 
   printf '\n%sNext steps:%s\n' "$C_BOLD" "$C_RESET"
   printf '  1. Start the local Align web app:\n'
-  printf '     cd "%s" && npm ci && npm run dev\n' "$INSTALL_DIR"
+  printf '     cd "%s" && npm run quickstart\n' "$INSTALL_DIR"
   printf '  2. Pair the CLI with your local server:\n'
   printf '     align login --server http://127.0.0.1:3100 && align install\n'
   printf '  3. Enable macOS Touch ID, sandbox, and Teammate Inbox:\n'
@@ -385,8 +582,12 @@ print_summary() {
 main() {
   parse_args "$@"
   check_prerequisites
-  sync_repo
-  build_agent
+  if [ "$CLI_ONLY" -eq 1 ]; then
+    install_cli_only
+  else
+    sync_repo
+    build_agent
+  fi
   install_wrapper
   print_summary
 }

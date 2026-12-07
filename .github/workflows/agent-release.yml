@@ -1,20 +1,25 @@
-# Builds the align CLI release tarball (LIM-2504) and attests its provenance. It never creates a release or tag and
-# never publishes a package: the founder downloads the artifact, verifies it (`gh attestation verify`), and makes the
-# release by hand (packages/align-agent/README.md, "Publishing a release"). Run from the Actions tab.
+# Builds the attested align CLI release bundle (tarball + universal macOS Touch ID helper + SHA-256 manifest)
+# and attests provenance for every release artifact. It never creates a release or tag and never publishes a package:
+# the founder downloads the bundle, verifies attestations (`gh attestation verify`), creates the immutable GitHub
+# Release by hand, and publishes to npm / Homebrew tap. Run from the Actions tab on refs/heads/main.
 name: agent-release
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  build:
-    # Attested from main only: the documented `gh attestation verify --source-ref refs/heads/main` rejects anything else.
+  build-tarball:
+    # Attested from main only: `gh attestation verify --source-ref refs/heads/main` rejects anything else.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
       attestations: write
+    outputs:
+      version: ${{ steps.pack.outputs.version }}
+      file: ${{ steps.pack.outputs.file }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
     defaults:
       run:
         working-directory: packages/align-agent
@@ -27,9 +32,21 @@ jobs:
           node-version: 24
       - name: Install (lockfile only, no scripts)
         run: npm ci --ignore-scripts
-      - name: Typecheck and test
-        run: npm run typecheck && npm run build && npm run test:concurrent
-      - name: Pack (prepack builds dist/ again; npm names a scoped package liminal-align-agent-<version>.tgz)
+      - name: Typecheck, build, and run full align-agent test suite
+        run: npm run typecheck && npm test
+      - name: Verify package.json version matches dist/version.js
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import { VERSION } from "./dist/version.js";
+            const pkg = JSON.parse(fs.readFileSync("./package.json", "utf8"));
+            if (pkg.version !== VERSION) {
+              console.error(`Version mismatch: package.json=${pkg.version} dist/version.js=${VERSION}`);
+              process.exit(1);
+            }
+            console.log(`Version verified: ${VERSION}`);
+          '
+      - name: Pack tarball and compute SHA-256
         id: pack
         run: |
           version=$(node -p 'require("./package.json").version')
@@ -38,20 +55,134 @@ jobs:
           npm pack --pack-destination "$RUNNER_TEMP/out"
           test -f "$RUNNER_TEMP/out/$file"
           (cd "$RUNNER_TEMP/out" && sha256sum "$file" > "$file.sha256")
+          sha=$(awk '{print $1}' "$RUNNER_TEMP/out/$file.sha256")
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "path=$RUNNER_TEMP/out/$file" >> "$GITHUB_OUTPUT"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/out/${{ steps.pack.outputs.file }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: align-agent-tarball-${{ steps.pack.outputs.version }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+
+  build-macos-helper:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      file: ${{ steps.package.outputs.file }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+    defaults:
+      run:
+        working-directory: packages/align-agent
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Build universal macOS confirm helper (arm64 + x86_64)
+        run: |
+          swift build -c release --arch arm64 --arch x86_64 --package-path native/align-confirm-helper
+          BIN="native/align-confirm-helper/.build/apple/Products/Release/align-confirm-helper"
+          test -x "$BIN"
+          lipo -info "$BIN"
+          codesign --force --sign - "$BIN"
+          "$BIN" --self-test --vectors native/align-confirm-helper/vectors.json
+      - name: Package universal macOS helper archive and compute SHA-256
+        id: package
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          file="align-confirm-helper-${version}-darwin-universal.tar.gz"
+          BIN="native/align-confirm-helper/.build/apple/Products/Release/align-confirm-helper"
+          mkdir -p "$RUNNER_TEMP/out" "$RUNNER_TEMP/stage"
+          cp "$BIN" "$RUNNER_TEMP/stage/align-confirm-helper"
+          chmod 0755 "$RUNNER_TEMP/stage/align-confirm-helper"
+          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/out/$file" -C "$RUNNER_TEMP/stage" align-confirm-helper
+          (cd "$RUNNER_TEMP/out" && shasum -a 256 "$file" > "$file.sha256")
+          sha=$(awk '{print $1}' "$RUNNER_TEMP/out/$file.sha256")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/out/${{ steps.package.outputs.file }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: align-confirm-helper-${{ steps.package.outputs.version }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+
+  release-bundle:
+    if: github.ref == 'refs/heads/main'
+    needs: [build-tarball, build-macos-helper]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: align-agent-tarball-${{ needs.build-tarball.outputs.version }}
+          path: ${{ runner.temp }}/bundle
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: align-confirm-helper-${{ needs.build-macos-helper.outputs.version }}
+          path: ${{ runner.temp }}/bundle
+      - name: Verify checksums, build SHA-256 manifest, and render Homebrew formula
+        env:
+          VERSION: ${{ needs.build-tarball.outputs.version }}
+          TARBALL_FILE: ${{ needs.build-tarball.outputs.file }}
+          TARBALL_SHA: ${{ needs.build-tarball.outputs.sha256 }}
+          HELPER_FILE: ${{ needs.build-macos-helper.outputs.file }}
+          HELPER_SHA: ${{ needs.build-macos-helper.outputs.sha256 }}
+        run: |
+          cd "$RUNNER_TEMP/bundle"
+          sha256sum -c "$TARBALL_FILE.sha256"
+          sha256sum -c "$HELPER_FILE.sha256"
+          cat "$TARBALL_FILE.sha256" "$HELPER_FILE.sha256" > checksums.txt
+          sha256sum -c checksums.txt
+          sed \
+            -e "s|0\.3\.0|${VERSION}|g" \
+            -e "s|REPLACE_WITH_TARBALL_SHA256|${TARBALL_SHA}|g" \
+            -e "s|REPLACE_WITH_HELPER_SHA256|${HELPER_SHA}|g" \
+            "$GITHUB_WORKSPACE/packaging/homebrew/align.rb" > "$RUNNER_TEMP/bundle/align.rb"
           {
-            echo "### align CLI ${version}"
-            echo "Release tag: \`agent-v${version}\` · asset: \`${file}\`"
+            echo "### align CLI ${VERSION} release bundle"
+            echo "Release tag: \`agent-v${VERSION}\`"
+            echo ""
+            echo "#### SHA-256 checksums (\`checksums.txt\`)"
             echo '```'
-            cat "$RUNNER_TEMP/out/$file.sha256"
+            cat checksums.txt
+            echo '```'
+            echo ""
+            echo "#### Next steps (founder verification)"
+            echo "1. Verify attestations: \`gh attestation verify ${TARBALL_FILE} --repo liminalworksinc/align --source-ref refs/heads/main\`"
+            echo "2. Verify helper attestation: \`gh attestation verify ${HELPER_FILE} --repo liminalworksinc/align --source-ref refs/heads/main\`"
+            echo "3. Upload \`${TARBALL_FILE}\`, \`${HELPER_FILE}\`, and \`checksums.txt\` to immutable GitHub Release \`agent-v${VERSION}\`."
+            echo "4. Update \`AGENT_RELEASE\` in \`lib/paste-lines.ts\` and commit rendered \`align.rb\` to \`liminalworksinc/homebrew-tap\`."
+            echo ""
+            echo '```ts'
+            echo "export const AGENT_RELEASE = { version: \"${VERSION}\", sha256: \"${TARBALL_SHA}\" } as const;"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: ${{ steps.pack.outputs.path }}
+          subject-path: ${{ runner.temp }}/bundle/checksums.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: liminal-align-agent-${{ steps.pack.outputs.version }}
-          path: ${{ runner.temp }}/out/
+          name: align-agent-release-bundle-${{ needs.build-tarball.outputs.version }}
+          path: ${{ runner.temp }}/bundle/
           if-no-files-found: error

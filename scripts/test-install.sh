@@ -76,6 +76,7 @@ if [ "$help_rc" -eq 0 ]; then
 else
   fail "--help exits 0" "exit code=${help_rc}"
 fi
+assert_contains "$help_out" "--cli-only" "--help lists --cli-only"
 assert_contains "$help_out" "--dir" "--help lists --dir"
 assert_contains "$help_out" "--bin-dir" "--help lists --bin-dir"
 assert_contains "$help_out" "--repo" "--help lists --repo"
@@ -309,6 +310,103 @@ else
   fail "local unpushed commits in --dir are refused safely" "rc=${local_rc} out=${local_out}"
 fi
 assert_contains "$local_out" "local commits" "local commit refusal explains why"
+
+# 11. --cli-only fast-path dry-run, fail-closed checksum checks, and real isolated tarball install
+CLI_DRY_DIR="${TMP_ROOT}/cli-only-dry"
+CLI_DRY_BIN="${TMP_ROOT}/cli-only-dry-bin"
+set +e
+cli_dry_out="$(bash "$INSTALLER" \
+  --cli-only \
+  --dir "$CLI_DRY_DIR" \
+  --bin-dir "$CLI_DRY_BIN" \
+  --dry-run 2>&1)"
+cli_dry_rc=$?
+set -e
+if [ "$cli_dry_rc" -eq 0 ]; then
+  pass "--cli-only --dry-run exits 0"
+else
+  fail "--cli-only --dry-run exits 0" "exit code=${cli_dry_rc} out=${cli_dry_out}"
+fi
+assert_contains "$cli_dry_out" "zero git clone, zero npm ci, zero tsc" "--cli-only --dry-run uses fast path"
+if printf '%s' "$cli_dry_out" | grep -Fq -- "git clone --depth 1"; then
+  fail "--cli-only --dry-run skips git clone" "unexpected git clone in output"
+else
+  pass "--cli-only --dry-run skips git clone"
+fi
+if [ ! -e "$CLI_DRY_DIR" ] && [ ! -e "$CLI_DRY_BIN" ]; then
+  pass "--cli-only --dry-run modifies nothing on disk"
+else
+  fail "--cli-only --dry-run modifies nothing on disk" "found created path on disk"
+fi
+
+# --tarball-url without --tarball-sha256 fails closed
+set +e
+no_sha_out="$(bash "$INSTALLER" --cli-only --tarball-url "/tmp/fake.tgz" --dir "$CLI_DRY_DIR" --bin-dir "$CLI_DRY_BIN" 2>&1)"
+no_sha_rc=$?
+set -e
+if [ "$no_sha_rc" -ne 0 ]; then
+  pass "--cli-only refuses --tarball-url without --tarball-sha256"
+else
+  fail "--cli-only refuses --tarball-url without --tarball-sha256" "got exit code 0"
+fi
+assert_contains "$no_sha_out" "--tarball-sha256 is required" "--cli-only explains missing checksum"
+
+# Build a real local tarball from the already-built align-agent inside INSTALL_DIR (zero network)
+PACK_OUT="${TMP_ROOT}/packed"
+mkdir -p "$PACK_OUT"
+(cd "${INSTALL_DIR}/packages/align-agent" && npm pack --quiet --pack-destination "$PACK_OUT" >/dev/null)
+PACK_TGZ="$(ls "$PACK_OUT"/liminal-align-agent-*.tgz | head -n 1)"
+if command -v sha256sum >/dev/null 2>&1; then
+  PACK_SHA="$(sha256sum "$PACK_TGZ" | awk '{print tolower($1)}')"
+else
+  PACK_SHA="$(shasum -a 256 "$PACK_TGZ" | awk '{print tolower($1)}')"
+fi
+
+# Wrong SHA-256 fails closed and does not create wrapper
+CLI_BAD_DIR="${TMP_ROOT}/cli-bad-sha"
+CLI_BAD_BIN="${TMP_ROOT}/cli-bad-sha-bin"
+set +e
+bad_sha_out="$(bash "$INSTALLER" \
+  --cli-only \
+  --tarball-url "file://${PACK_TGZ}" \
+  --tarball-sha256 "0000000000000000000000000000000000000000000000000000000000000000" \
+  --dir "$CLI_BAD_DIR" \
+  --bin-dir "$CLI_BAD_BIN" 2>&1)"
+bad_sha_rc=$?
+set -e
+if [ "$bad_sha_rc" -ne 0 ] && [ ! -e "${CLI_BAD_BIN}/align" ]; then
+  pass "--cli-only rejects bad SHA-256 and skips wrapper install"
+else
+  fail "--cli-only rejects bad SHA-256 and skips wrapper install" "rc=${bad_sha_rc} out=${bad_sha_out}"
+fi
+assert_contains "$bad_sha_out" "SHA-256 checksum mismatch" "--cli-only reports checksum mismatch"
+
+# Valid SHA-256 installs cleanly and executes align --version and align --help
+CLI_REAL_DIR="${TMP_ROOT}/cli-only-real"
+CLI_REAL_BIN="${TMP_ROOT}/cli-only-real-bin"
+set +e
+cli_real_out="$(bash "$INSTALLER" \
+  --cli-only \
+  --tarball-url "file://${PACK_TGZ}" \
+  --tarball-sha256 "$PACK_SHA" \
+  --dir "$CLI_REAL_DIR" \
+  --bin-dir "$CLI_REAL_BIN" 2>&1)"
+cli_real_rc=$?
+set -e
+if [ "$cli_real_rc" -eq 0 ] && [ -x "${CLI_REAL_BIN}/align" ]; then
+  pass "--cli-only verified tarball install succeeds"
+else
+  fail "--cli-only verified tarball install succeeds" "rc=${cli_real_rc} out=${cli_real_out}"
+fi
+assert_contains "$cli_real_out" "Align CLI installed (--cli-only fast path)." "--cli-only prints fast-path summary"
+PACK_VER="$(node -p 'require(process.argv[1]).version' "${INSTALL_DIR}/packages/align-agent/package.json")"
+cli_ver="$("${CLI_REAL_BIN}/align" --version 2>&1)"
+assert_contains "$cli_ver" "$PACK_VER" "--cli-only installed binary reports packed version (${PACK_VER})"
+if "${CLI_REAL_BIN}/align" --help >/dev/null 2>&1; then
+  pass "--cli-only installed align --help exits 0"
+else
+  fail "--cli-only installed align --help exits 0"
+fi
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 if [ "$FAIL_COUNT" -ne 0 ]; then

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Gate runner. Usage: scripts/test-all.sh <port>   (run from a worktree; test-v2 also uses <port>+1)
 # Runs in fixed order: lint, typecheck, syntax (node --check on every script), paste-lines, test-admin, invite-races, budgets, the live relay's
-# schema test and the migration drill (no server), test-v2, test-oauth, the live relay end to end (twice: scripted clients, then the agent's own client) and test-agent-live (each starts its own production servers on <port>; the last three reuse the build test-v2
+# schema test and the migration drill (no server), test-v2, test-oauth, the live relay end to end (twice: scripted clients, then the agent's own client),
+# shareable handoff invites (/app/h/<token>), and test-agent-live (each starts its own production servers on <port>; the later steps reuse the build test-v2
 # made), then the align-agent package tests.
 # One summary line per step; exits non-zero if any step fails.
 set -u
@@ -29,7 +30,7 @@ step() { # step <name> <command...>: run, keep output in the log dir, one summar
 # ---- static checks ----
 step lint npm run lint
 step typecheck bash -c 'npx next typegen && npx tsc --noEmit && echo "tsc clean"'
-step syntax bash -c 'for f in scripts/*.mjs packages/align-connect/*.mjs; do node --check "$f" || exit 1; done; bash -n scripts/test-all.sh scripts/test-image.sh || exit 1; echo "node --check and bash -n clean"'
+step syntax bash -c 'for f in scripts/*.mjs packages/align-connect/*.mjs; do node --check "$f" || exit 1; done; bash -n scripts/test-all.sh scripts/test-image.sh scripts/install.sh || exit 1; echo "node --check and bash -n clean"'
 
 # The Apps tab's terminal lines in sh, bash and zsh (no server).
 step paste-lines node scripts/test-paste-lines.mjs
@@ -52,6 +53,8 @@ step live-relay node --test --test-reporter=tap scripts/test-v3-live-relay.mjs
 # The same relay with nothing stubbed between the two computers: each person signs in with the real `align login` and
 # each computer runs the agent's own relay client over HTTP (reuses the build; picks its own port).
 step live-relay-agents node --test --test-reporter=tap scripts/test-v3-live-relay-agents.mjs
+# Zero-bytes-at-rest shareable handoff invites (/app/h/<token>) at schema 39 (reuses the build; picks its own port).
+step handoff-invites node --test --test-reporter=tap scripts/test-v3-handoff-invites.mjs
 # The real align CLI and hooks (packages/align-agent) against a real Mode L server: limits, accepted asks, the asks feed,
 # the drift notice, share --past, requests and goal holds (reuses the build test-v2 made; builds the agent's dist/).
 step test-agent-live node scripts/test-agent-live.mjs "$PORT" --no-build
@@ -78,7 +81,7 @@ count "$LOGDIR/test-admin.log" '^test-admin: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/budgets.log" '^test-budgets: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/invite-races.log" '^test-invite-races: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/test-agent-live.log" '^([0-9]+) passed, ([0-9]+) failed$'
-for s in mcp-authority live-relay-schema migration-drill live-relay live-relay-agents; do # node:test steps report "# pass N" and "# fail N"
+for s in mcp-authority live-relay-schema migration-drill live-relay live-relay-agents handoff-invites; do # node:test steps report "# pass N" and "# fail N"
   TAP_PASS="$(sed -nE 's/^# pass ([0-9]+)$/\1/p' "$LOGDIR/$s.log" 2>/dev/null)"
   TAP_FAIL="$(sed -nE 's/^# fail ([0-9]+)$/\1/p' "$LOGDIR/$s.log" 2>/dev/null)"
   if [[ -n "$TAP_PASS" && -n "$TAP_FAIL" ]]; then

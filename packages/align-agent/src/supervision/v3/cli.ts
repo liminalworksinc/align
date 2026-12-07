@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentMayRead } from "../../hooks/siblings.ts";
@@ -46,6 +47,7 @@ import { currentEnrollment, enroll, listRules, requestDecision, revokeRules } fr
 import { Runner, hostIsLocal, loadRunnerConfig } from "./runner.ts";
 import { createRuntime, helperBinaryPath, pause, pauseMarker, pausedSince, resume } from "./runtime.ts";
 import type { V3Runtime } from "./runtime.ts";
+import { buildShareCardFromDb } from "./share-card.ts";
 import { repoIdentity } from "./snapshot.ts";
 import { actualUsageMicros, dailyLimitMicros, dayKey, setDailyLimit, spentMicros, standingLimitMicros } from "./spend.ts";
 import { lastWindow } from "./window-time.ts";
@@ -74,6 +76,8 @@ export const V3_USAGE = `usage: align <command>   (legacy alias: align v3 <comma
                      what was sent off this machine (alias: receipt)
   sent --show <sha256>
                      print the exact bytes of one transfer
+  sent --share-card [sha256] [--branch [name]]
+                     print a copy-ready, zero-code Markdown PR safety receipt
   undo [--cwd <dir>] reverse the most recent change Align applied in a repository
   permissions [--json]
                      list saved permissions for repositories and people
@@ -139,6 +143,24 @@ function flag(args: string[], name: string): boolean {
   if (at < 0) return false;
   args.splice(at, 1);
   return true;
+}
+function optionalFlagValue(args: string[], name: string): { present: boolean; value?: string } {
+  const eqPrefix = `${name}=`;
+  const eqAt = args.findIndex(a => a.startsWith(eqPrefix));
+  if (eqAt >= 0) {
+    const value = args[eqAt]!.slice(eqPrefix.length);
+    args.splice(eqAt, 1);
+    return { present: true, value };
+  }
+  const at = args.indexOf(name);
+  if (at < 0) return { present: false };
+  const next = args[at + 1];
+  if (next !== undefined && !next.startsWith("-")) {
+    args.splice(at, 2);
+    return { present: true, value: next };
+  }
+  args.splice(at, 1);
+  return { present: true };
 }
 function noMore(args: string[]): void {
   if (args.length) throw new Stop(`Unexpected argument: ${args[0]}`, "Run `align help`.", 2);
@@ -243,14 +265,27 @@ function needRelay(rt: V3Runtime, deps: V3CliDeps): Relay {
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const HELPER_PACKAGE = path.join(PACKAGE_ROOT, "native", "align-confirm-helper");
 
+function resolveOptionalHelperPackage(): string | null {
+  try {
+    const req = createRequire(import.meta.url);
+    return req.resolve("@liminal/align-confirm-helper-darwin/bin/align-confirm-helper");
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Put the approval helper where the daemon looks for it. The copy comes from this package only: the built helper, or
- * a build from its source when there is none. Nothing a caller passes and nothing in the environment chooses it.
+ * Put the approval helper where the daemon looks for it. The copy comes from this package only: the built helper,
+ * the bundled or optional platform package helper, or a build from its source when there is none. Nothing a caller
+ * passes and nothing in the environment chooses it.
  */
 function installHelper(cfg: V3Config, io: Io): void {
   const target = helperBinaryPath(cfg);
   const built = path.join(HELPER_PACKAGE, ".build", "release", "align-confirm-helper");
-  let source = [built, path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "native", "align-confirm-helper")].find(file => fs.existsSync(file));
+  const bundled = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "native", "align-confirm-helper");
+  const optionalPkg = resolveOptionalHelperPackage();
+  const candidates = [built, bundled, ...(optionalPkg ? [optionalPkg] : [])];
+  let source = candidates.find(file => fs.existsSync(file));
   if (!source && fs.existsSync(target)) return;
   if (!source && fs.existsSync(path.join(HELPER_PACKAGE, "Package.swift"))) {
     io.err("Building the approval window. This takes about a minute, once.");
@@ -954,10 +989,45 @@ async function status(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, i
 
 function receipt(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): number {
   const show = flagValue(args, "--show");
+  const shareCard = optionalFlagValue(args, "--share-card");
+  const branchOpt = optionalFlagValue(args, "--branch");
   const since = flagValue(args, "--since");
   const conversation = flagValue(args, "--conversation");
   const json = flag(args, "--json");
   noMore(args);
+  if (branchOpt.present && !shareCard.present) {
+    throw new Stop("--branch can only be used with --share-card.", "Run `align sent --share-card --branch`.", 2);
+  }
+  if (shareCard.present) {
+    if (show !== undefined) {
+      throw new Stop("Pass either --show or --share-card, not both.", "Run `align help`.", 2);
+    }
+    if (shareCard.value !== undefined) {
+      if (!/^[a-f0-9]{4,64}$/i.test(shareCard.value)) {
+        throw new Stop(
+          "--share-card takes a 4 to 64 character hex sha256 prefix, or no value for the latest transfer.",
+          "Copy a sha256 prefix from `align sent`.",
+          2,
+        );
+      }
+      if (branchOpt.present) {
+        throw new Stop("Pass either a sha256 prefix or --branch with --share-card, not both.", "Run `align help`.", 2);
+      }
+    }
+    const rt = existing(env, deps);
+    const card = buildShareCardFromDb(rt.db, {
+      ...(shareCard.value !== undefined ? { sha256Prefix: shareCard.value } : {}),
+      ...(branchOpt.present ? { branch: true, ...(branchOpt.value ? { branchName: branchOpt.value } : {}) } : {}),
+    });
+    if (!card) {
+      if (shareCard.value !== undefined) {
+        throw new Stop(`No transfer matches sha256 prefix "${shareCard.value}".`, "Run `align sent` to list recorded transfers.");
+      }
+      throw new Stop("No transfers have been recorded yet.", "Run a review or change first, then run `align sent --share-card`.");
+    }
+    io.out(json ? JSON.stringify({ markdown: card }) : card);
+    return 0;
+  }
   const rt = existing(env, deps);
   if (show !== undefined) {
     if (!/^[a-f0-9]{64}$/.test(show)) throw new Stop("--show takes the 64-character sha256 of one transfer.", "Copy it from `align sent`.", 2);

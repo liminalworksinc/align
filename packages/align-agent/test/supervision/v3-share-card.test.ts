@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { cmdAsk, parseAskArgs, prepareLocalHandoffBundle } from "../../src/commands/ask.ts";
 import type { Ctx } from "../../src/context.ts";
+import { v3Command } from "../../src/supervision/v3/cli.ts";
 import { readExactBlob, recordTransfer } from "../../src/supervision/v3/receipts.ts";
 import {
   buildShareCardFromDb,
@@ -15,6 +18,7 @@ import {
   inferProviderLabel,
 } from "../../src/supervision/v3/share-card.ts";
 import { openV3Store } from "../../src/supervision/v3/store.ts";
+import { VERSION } from "../../src/version.ts";
 
 const DIGEST_A = createHash("sha256").update("clean-payload-a").digest("hex");
 const DIGEST_B = createHash("sha256").update("clean-payload-b").digest("hex");
@@ -368,6 +372,162 @@ test("cmdAsk redacts files locally, stores blob locally, and sends metadata only
     assert.match(rendered, /0 bytes uploaded yet/);
     assert.match(rendered, /https:\/\/app\.align\.dev\/app\/h\/T{43}/);
     assert.equal(rendered.includes("\u2014"), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("CLI `align sent --share-card [sha256]` and `--branch` emit zero-code PR safety cards", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "align-cli-share-card-"));
+  try {
+    const supHome = path.join(tmp, "sup");
+    const v3Dir = path.join(supHome, "v3");
+    const db = openV3Store(v3Dir);
+    let shaA = "";
+    let shaB = "";
+    try {
+      const secretPayloadA = Buffer.from("const secretA = 'sk-proj-NEVERLEAK111111111';\n", "utf8");
+      const secretPayloadB = Buffer.from("const secretB = 'ghp_NEVERLEAK222222222222222222222222';\n", "utf8");
+      shaA = createHash("sha256").update(secretPayloadA).digest("hex");
+      shaB = createHash("sha256").update(secretPayloadB).digest("hex");
+
+      db.prepare("INSERT INTO v3_enrollment(device_id, public_key, enrolled_at) VALUES (?, ?, ?)").run(
+        KEY_FP,
+        "A".repeat(88),
+        Date.UTC(2026, 11, 1),
+      );
+      recordTransfer(
+        db,
+        v3Dir,
+        {
+          grantId: "g1",
+          ruleId: "r1",
+          conversationId: "c1",
+          turn: 1,
+          step: 1,
+          direction: "to_provider",
+          destination: "https://api.anthropic.com/v1/messages",
+          model: "claude-sonnet-4-5",
+          redactions: 2,
+          outcome: "sent",
+          inputTokens: 800,
+          outputTokens: 200,
+          costMicros: 15_000,
+        },
+        secretPayloadA,
+        Date.UTC(2026, 11, 7, 14, 0, 0),
+      );
+      recordTransfer(
+        db,
+        v3Dir,
+        {
+          grantId: "g2",
+          ruleId: "r1",
+          conversationId: "c2",
+          turn: 1,
+          step: 1,
+          direction: "to_provider",
+          destination: "https://api.openai.com/v1/responses",
+          model: "gpt-5.4",
+          redactions: 1,
+          outcome: "sent",
+          inputTokens: 600,
+          outputTokens: 150,
+          costMicros: 10_000,
+        },
+        secretPayloadB,
+        Date.UTC(2026, 11, 7, 14, 10, 0),
+      );
+    } finally {
+      db.close();
+    }
+
+    const env = { ...process.env, ALIGN_HOME: supHome };
+    const runV3 = async (...args: string[]) => {
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const code = await v3Command(args, env, {
+        out: (t) => stdout.push(t),
+        err: (t) => stderr.push(t),
+      });
+      return { code, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
+    };
+
+    // Latest transfer card (no sha256 prefix).
+    const latest = await runV3("sent", "--share-card");
+    assert.equal(latest.code, 0, latest.stderr);
+    assert.match(latest.stdout, /^<!-- align-receipt:v1 -->/);
+    assert.match(latest.stdout, new RegExp(shaB));
+    assert.equal(latest.stdout.includes("NEVERLEAK"), false);
+    assert.equal(latest.stdout.includes("\u2014"), false);
+
+    // Specific transfer by sha256 prefix.
+    const byPrefix = await runV3("sent", "--share-card", shaA.slice(0, 8));
+    assert.equal(byPrefix.code, 0, byPrefix.stderr);
+    assert.match(byPrefix.stdout, new RegExp(shaA));
+    assert.match(byPrefix.stdout, /2 secrets redacted locally/);
+    assert.match(byPrefix.stdout, /Anthropic \/ `claude-sonnet-4-5`/);
+
+    // Branch summary card.
+    const branch = await runV3("sent", "--share-card", "--branch", "feat/rate-limit");
+    assert.equal(branch.code, 0, branch.stderr);
+    assert.match(branch.stdout, /Branch `feat\/rate-limit`/);
+    assert.match(branch.stdout, /2 transfers/);
+    assert.match(branch.stdout, /3 secrets redacted locally/);
+
+    // JSON wrapper output.
+    const asJson = await runV3("sent", "--share-card", shaA.slice(0, 8), "--json");
+    assert.equal(asJson.code, 0, asJson.stderr);
+    const parsedJson = JSON.parse(asJson.stdout) as { markdown: string };
+    assert.match(parsedJson.markdown, /^<!-- align-receipt:v1 -->/);
+
+    // Non-matching prefix exits 1.
+    const missing = await runV3("sent", "--share-card", "deadbeef");
+    assert.equal(missing.code, 1);
+    assert.match(missing.stderr, /No transfer matches sha256 prefix/);
+
+    // Mutually exclusive --show and --share-card exits 2.
+    const conflict = await runV3("sent", "--share-card", "--show", shaA);
+    assert.equal(conflict.code, 2);
+    assert.match(conflict.stderr, /either --show or --share-card/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("top-level CLI wires `align ask`, lists `ask` and `--share-card` in help, and reports synced version", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "align-cli-top-"));
+  try {
+    const cli = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "src", "cli.ts");
+    const env = {
+      ...process.env,
+      HOME: tmp,
+      ALIGN_HOME: path.join(tmp, ".align"),
+      ALIGN_SUPERVISION_HOME: path.join(tmp, ".align-local"),
+    };
+    const run = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { env, encoding: "utf8", timeout: 15_000 });
+
+    const ver = run("--version");
+    assert.equal(ver.status, 0, ver.stderr);
+    assert.equal(ver.stdout.trim(), VERSION);
+    assert.equal(VERSION, "0.3.0");
+
+    const help = run("--help");
+    assert.equal(help.status, 0, help.stderr);
+    assert.match(help.stdout, /align ask <email>/);
+    assert.match(help.stdout, /align sent --share-card/);
+    assert.equal(help.stdout.includes("\u2014"), false);
+
+    const askHelp = run("ask", "--help");
+    assert.equal(askHelp.status, 0, askHelp.stderr);
+    assert.match(askHelp.stdout, /align ask <email>/);
+    assert.match(askHelp.stdout, /\/app\/h\/<token>/);
+
+    // Top-level `align ask` with invalid args hits cmdAsk usage error (exit 2), not "unknown command".
+    const badAsk = run("ask", "not-an-email");
+    assert.equal(badAsk.status, 2);
+    assert.match(badAsk.stderr, /Usage: align ask <email>/);
+    assert.doesNotMatch(badAsk.stderr, /unknown command/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
