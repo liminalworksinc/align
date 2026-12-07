@@ -221,20 +221,25 @@ sync_repo() {
       die "${INSTALL_DIR} has uncommitted changes. Refusing to overwrite local edits. Commit or stash your changes, or install elsewhere with --dir <path>."
     fi
 
+    local prev_head prev_origin
+    prev_head="$(git -C "$INSTALL_DIR" rev-parse HEAD 2>/dev/null || true)"
+    prev_origin="$(git -C "$INSTALL_DIR" rev-parse --verify "refs/remotes/origin/${BRANCH}" 2>/dev/null || true)"
+    if [ -n "$prev_origin" ] && [ -n "$prev_head" ] && [ "$prev_head" != "$prev_origin" ]; then
+      if [ "$DRY_RUN" -eq 1 ]; then
+        warn "[dry-run] ${INSTALL_DIR} has local commits not matching origin/${BRANCH}; a real install would stop here."
+        return 0
+      fi
+      die "${INSTALL_DIR} has local commits on ${BRANCH} (HEAD does not match origin/${BRANCH}). Refusing to overwrite local history; push/branch your commits or use --dir <path>."
+    fi
+
     if [ "$DRY_RUN" -eq 1 ]; then
       info "[dry-run] git -C \"${INSTALL_DIR}\" fetch --depth 1 origin \"${BRANCH}\""
-      info "[dry-run] git -C \"${INSTALL_DIR}\" checkout \"${BRANCH}\""
-      info "[dry-run] git -C \"${INSTALL_DIR}\" merge --ff-only \"origin/${BRANCH}\""
+      info "[dry-run] git -C \"${INSTALL_DIR}\" checkout -B \"${BRANCH}\" \"origin/${BRANCH}\""
       return 0
     fi
 
     git -C "$INSTALL_DIR" fetch --depth 1 origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
-    if git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/heads/${BRANCH}"; then
-      git -C "$INSTALL_DIR" checkout "$BRANCH"
-      git -C "$INSTALL_DIR" merge --ff-only "origin/${BRANCH}"
-    else
-      git -C "$INSTALL_DIR" checkout -b "$BRANCH" "origin/${BRANCH}"
-    fi
+    git -C "$INSTALL_DIR" checkout -B "$BRANCH" "origin/${BRANCH}"
     INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
     ok "Updated existing checkout in ${INSTALL_DIR}"
     return 0

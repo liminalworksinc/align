@@ -299,6 +299,16 @@ Copies `dist/` to `ALIGN_HOME/bin/<version>/` (with `"type": "module"`) and poin
 
 ---
 
+## Opt-in off-machine flows (model checks, excerpts, decision models)
+
+Nothing below runs unless you explicitly opt in (and, where noted, your workspace allows it):
+
+- **Model limit checks (`align data-sharing model`):** When opted in and permitted by the workspace, the CLI checks completed turns after sync using the workspace owner's decision service address (HTTPS, or loopback HTTP in local mode, authenticated with `ALIGN_DECISION_WORKSPACE_KEY`). Run `align data-sharing model preview` and confirm with the printed command to allow that recipient for the workspace; re-run preview if the address changes. The recipient receives the last assistant reply up to 2,000 UTF-8 bytes, selected limit wording and types, and fixed questions. Inspect evidence with `align analysis show <session>`, mark false positives with `::align drift wrong`, and stop requests anytime with `align data-sharing model off`. Sharing a finding with Align also requires `align data-sharing results on`, a local Align server, and workspace permission.
+- **Deliberate excerpts (`align data-sharing excerpts`):** Turn on with `align data-sharing excerpts on`, list eligible recipients with `align excerpt readers <session>`, locate a completed turn's `root` via `align analysis show <session> --json`, and save the exact selected prompt or reply text (matching line breaks) to a file. Preview with `align excerpt preview <session> --turn <root> --file <path> --reader <id> --purpose "<purpose>" --hours <n>` (up to 5 named readers, 1 to 168 whole hours), then confirm within 10 minutes by re-running with `share` and `--confirm <code>`. The sharer and named readers can view the excerpt on the workspace's Sessions page, and the sharer can revoke it there. `align data-sharing excerpts off` stops new uploads.
+- **Goal-suggestion decision model (`align data-sharing decision-model`):** `align data-sharing decision-model on [typesafe|openai|google]` sends your first prompt, branch when known, saved repository alias, and eligible goal IDs and titles to the named provider using your own key (`ALIGN_DECISION_TYPESAFE_KEY`, `ALIGN_DECISION_OPENAI_KEY`, or `ALIGN_DECISION_GOOGLE_KEY`). `align data-sharing decision-model on workspace` opts in to the address set by a workspace owner in People.
+
+---
+
 ## Privacy rules in code
 
 - Hooks read only local state, never the network or credentials, and exit within 300 ms. The sole transcript read in hooks is the Stop hook's local drift check, which stores no text. Stop latches and goal holds deny tools fail-closed even if sync never ran.

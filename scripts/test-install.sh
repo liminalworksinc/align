@@ -239,6 +239,77 @@ else
   fail "align --help works after update re-run"
 fi
 
+# 9. True shallow-clone update (via file://) succeeds even when upstream advances by multiple commits
+UPSTREAM_REPO="${TMP_ROOT}/upstream-origin"
+ADVANCE_DIR="${TMP_ROOT}/align-advance"
+ADVANCE_BIN="${TMP_ROOT}/advance-bin"
+git clone --quiet --branch "$CURRENT_BRANCH" "$TEST_REPO" "$UPSTREAM_REPO"
+UPSTREAM_URL="file://${UPSTREAM_REPO}"
+
+set +e
+init_shallow_out="$(bash "$INSTALLER" \
+  --dir "$ADVANCE_DIR" \
+  --bin-dir "$ADVANCE_BIN" \
+  --repo "$UPSTREAM_URL" \
+  --branch "$CURRENT_BRANCH" \
+  --skip-helper 2>&1)"
+init_shallow_rc=$?
+set -e
+if [ "$init_shallow_rc" -eq 0 ] && [ "$(git -C "$ADVANCE_DIR" rev-parse --is-shallow-repository)" = "true" ]; then
+  pass "file:// install creates a true shallow clone"
+else
+  fail "file:// install creates a true shallow clone" "rc=${init_shallow_rc} shallow=$(git -C "$ADVANCE_DIR" rev-parse --is-shallow-repository 2>/dev/null || echo err) out=${init_shallow_out}"
+fi
+
+git -C "$UPSTREAM_REPO" config user.email "test@example.com"
+git -C "$UPSTREAM_REPO" config user.name "Test"
+printf 'upstream-1\n' >"${UPSTREAM_REPO}/upstream-advance.txt"
+git -C "$UPSTREAM_REPO" add upstream-advance.txt
+git -C "$UPSTREAM_REPO" commit -q -m "Upstream commit 1"
+printf 'upstream-2\n' >>"${UPSTREAM_REPO}/upstream-advance.txt"
+git -C "$UPSTREAM_REPO" add upstream-advance.txt
+git -C "$UPSTREAM_REPO" commit -q -m "Upstream commit 2"
+NEW_UPSTREAM_SHA="$(git -C "$UPSTREAM_REPO" rev-parse HEAD)"
+
+set +e
+advance_out="$(bash "$INSTALLER" \
+  --dir "$ADVANCE_DIR" \
+  --bin-dir "$ADVANCE_BIN" \
+  --repo "$UPSTREAM_URL" \
+  --branch "$CURRENT_BRANCH" \
+  --skip-helper 2>&1)"
+advance_rc=$?
+set -e
+if [ "$advance_rc" -eq 0 ] && [ "$(git -C "$ADVANCE_DIR" rev-parse HEAD)" = "$NEW_UPSTREAM_SHA" ]; then
+  pass "shallow-clone update advances cleanly across new upstream commits"
+else
+  fail "shallow-clone update advances cleanly across new upstream commits" "rc=${advance_rc} head=$(git -C "$ADVANCE_DIR" rev-parse HEAD) want=${NEW_UPSTREAM_SHA} out=${advance_out}"
+fi
+
+# 10. Local unpushed commits in --dir are refused safely
+git -C "$ADVANCE_DIR" config user.email "test@example.com"
+git -C "$ADVANCE_DIR" config user.name "Test"
+printf 'local-commit\n' >"${ADVANCE_DIR}/local-only.txt"
+git -C "$ADVANCE_DIR" add local-only.txt
+git -C "$ADVANCE_DIR" commit -q -m "Local commit"
+LOCAL_SHA="$(git -C "$ADVANCE_DIR" rev-parse HEAD)"
+
+set +e
+local_out="$(bash "$INSTALLER" \
+  --dir "$ADVANCE_DIR" \
+  --bin-dir "$ADVANCE_BIN" \
+  --repo "$UPSTREAM_URL" \
+  --branch "$CURRENT_BRANCH" \
+  --skip-helper 2>&1)"
+local_rc=$?
+set -e
+if [ "$local_rc" -ne 0 ] && [ "$(git -C "$ADVANCE_DIR" rev-parse HEAD)" = "$LOCAL_SHA" ]; then
+  pass "local unpushed commits in --dir are refused safely"
+else
+  fail "local unpushed commits in --dir are refused safely" "rc=${local_rc} out=${local_out}"
+fi
+assert_contains "$local_out" "local commits" "local commit refusal explains why"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 if [ "$FAIL_COUNT" -ne 0 ]; then
   exit 1
