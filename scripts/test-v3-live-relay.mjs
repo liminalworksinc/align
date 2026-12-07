@@ -140,9 +140,9 @@ test("v3 live relay", { timeout: 420_000 }, async (t) => {
     assert.deepEqual(read("SELECT name FROM sqlite_master WHERE name IN ('v3_handoffs','v3_person_rules','v3_approval_keys')"), []);
     await stop();
 
-    // Local mode without ALIGN_SCHEMA_MAX migrates to 38 by default; explicit ALIGN_V3_RELAY=0 turns the relay off.
+    // Local mode without ALIGN_SCHEMA_MAX migrates to 39 by default; explicit ALIGN_V3_RELAY=0 turns the relay off.
     await start(false, { relay: false });
-    assert.equal(read("PRAGMA user_version")[0].user_version, 38);
+    assert.equal(read("PRAGMA user_version")[0].user_version, 39);
     for (const r of [get(`/directory?workspace_id=${ws}`, A), propose(A, bo, "hello"), get(`/requests?workspace_id=${ws}`, ann), get("/poll?cursor=0", A),
       send("/approval-key", { public_key: approver().publicKey }, A), rule(ann, bo, "send"), decide(ann, "ho_none", "accept"), account(A, { opted_in: true }),
       send("/rules", { nonsense: true }, ann), request("GET", `/app/relay?workspace_id=${ws}`, undefined, ann),
@@ -157,7 +157,7 @@ test("v3 live relay", { timeout: 420_000 }, async (t) => {
 
     // Local mode defaults: neither ALIGN_V3_RELAY nor ALIGN_SCHEMA_MAX set, and no test identity provider.
     await start(false, { relay: "default", env: { ALIGN_TEST_IDP: "" } });
-    assert.equal(read("PRAGMA user_version")[0].user_version, 38);
+    assert.equal(read("PRAGMA user_version")[0].user_version, 39);
     const directory = await ok(get(`/directory?workspace_id=${ws}`, A));
     assert.deepEqual(directory.account, { opted_in: false, held: false });
     assert.deepEqual(directory.approval_key, { registered: false, key_id: null });

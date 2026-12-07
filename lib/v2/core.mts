@@ -20,7 +20,7 @@ export interface Sql {
 
 /** The PRAGMA user_version of a fully migrated database (lib/v2/db.ts MIGRATIONS.length; db.ts checks they agree).
  *  The operator script refuses any other, so it never writes to a schema it doesn't know. */
-export const SCHEMA_VERSION = 38;
+export const SCHEMA_VERSION = 39;
 /** The newest schema ordinary (hosted) startup migrates to. The operator script accepts this version through
  *  SCHEMA_VERSION, so it keeps working on a hosted database that has not taken the newer migrations. */
 export const STABLE_SCHEMA_VERSION = 36;
@@ -86,7 +86,38 @@ export const hmac = (secret: string, payload: string) => createHmac("sha256", se
 // code or token. The table is append-only (a trigger refuses changing name, at or props); the retention job deletes
 // rows after 13 months, account deletion clears that person's actor, and purging a workspace replaces its id in them.
 
-const HARNESSES = ["claude-code", "codex"] as const;
+export const CANONICAL_HARNESSES = ["claude-code", "codex", "antigravity", "cursor", "gemini-cli", "opencode"] as const;
+export type CanonicalHarness = (typeof CANONICAL_HARNESSES)[number];
+/** Backward-compatible alias for the canonical harness list. */
+export const HARNESSES = CANONICAL_HARNESSES;
+export const HARNESS_ALIASES: Readonly<Record<string, CanonicalHarness>> = {
+  claude: "claude-code",
+  "claude-code": "claude-code",
+  codex: "codex",
+  agy: "antigravity",
+  antigravity: "antigravity",
+  "antigravity-client": "antigravity",
+  cursor: "cursor",
+  gemini: "gemini-cli",
+  "gemini-cli": "gemini-cli",
+  opencode: "opencode",
+};
+/** Normalize a canonical harness slug or legacy alias to its canonical id, or null if unknown. */
+export function normalizeHarness(value: string): CanonicalHarness | null {
+  return HARNESS_ALIASES[value.trim().toLowerCase()] ?? null;
+}
+
+export const ENFORCEMENT_TIERS = ["hard_fail_closed", "advisory_hooks", "mcp_read_only"] as const;
+export type EnforcementTier = (typeof ENFORCEMENT_TIERS)[number];
+
+export const METERING_FIDELITIES = ["exact_tokens", "plugin_reported", "partial_unmetered", "none"] as const;
+export type MeteringFidelity = (typeof METERING_FIDELITIES)[number];
+
+export const APPROVAL_KEY_ALGS = ["ecdsa-p256", "ed25519"] as const;
+export type ApprovalKeyAlg = (typeof APPROVAL_KEY_ALGS)[number];
+
+export const APPROVAL_ASSURANCES = ["touch-id", "passkey", "software-key"] as const;
+export type ApprovalAssurance = (typeof APPROVAL_ASSURANCES)[number];
 /** An operator's own reference for an LOI (a file or CRM id): letters, digits and . _ : -, up to 64; no @ or /, so it
  *  can't be an email address or a URL. */
 export const NOTE_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;

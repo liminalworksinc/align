@@ -1111,10 +1111,10 @@ try {
     "v2_excerpt_share_ids", "v2_excerpt_storage_cleanup", "v2_model_send_windows", "v2_model_check_blocks",
     "ba_user", "ba_passkey",
   ];
-  // Default startup stops at the stable schema (36). Schema 38 (lib/v2/core.mts SCHEMA_VERSION) needs
-  // ALIGN_SCHEMA_MAX=38, which scripts/test-v3-live-relay.mjs and scripts/test-migration-upgrade.mjs exercise.
-  check(`storage: WAL, migrated to the stable ceiling (user_version ${pragmas.uv} = 36; lib/v2/core.mts SCHEMA_VERSION ${SCHEMA_VERSION} = 38), v2 tables and Better Auth tables, limits on goals and goal versions`,
-    SCHEMA_VERSION === 38 && pragmas.jm === "wal" && pragmas.uv === 36 &&
+  // Default startup stops at the stable schema (36). Schema 39 (lib/v2/core.mts SCHEMA_VERSION) needs
+  // ALIGN_SCHEMA_MAX=39, which scripts/test-v3-live-relay.mjs and scripts/test-migration-upgrade.mjs exercise.
+  check(`storage: WAL, migrated to the stable ceiling (user_version ${pragmas.uv} = 36; lib/v2/core.mts SCHEMA_VERSION ${SCHEMA_VERSION} = 39), v2 tables and Better Auth tables, limits on goals and goal versions`,
+    SCHEMA_VERSION === 39 && pragmas.jm === "wal" && pragmas.uv === 36 &&
     requiredTables.every((table) => pragmas.tables.includes(table)) && limitCols.every(Boolean), `${JSON.stringify(pragmas)} ${limitCols}`);
   const launchCols = withDb((d) => [["v2_change_requests", ["launch", "approved_json", "launch_by", "launch_at"]], ["v2_change_request_revisions", ["condition", "acknowledged_by", "acknowledged_at"]]].every(([t, cols]) => cols.every((c) => d.prepare(`PRAGMA table_info(${t})`).all().some((x) => x.name === c))));
   const budgetIndexes = withDb((d) => [
