@@ -795,3 +795,184 @@ test("bytes nobody takes are deleted at their deadline, without waiting for a po
     mock.timers.reset();
   }
 });
+
+// ---- multi-algorithm verification and strict non-conflation (Pillar C / Wave 3 Lane 3B) ----
+
+function makeEd25519Key() {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const jwk = publicKey.export({ format: "jwk" });
+  const raw = Buffer.from(jwk.x, "base64url");
+  const encoded = `ed25519:${raw.toString("base64")}`;
+  return { encoded, privateKey, raw };
+}
+
+test("multi-algorithm approval keys: server and local agent agree on P-256 and Ed25519 and reject ed25519 claiming touch-id", () => {
+  const ed = makeEd25519Key();
+  assert.equal(ed.encoded.length, 52);
+  const edKeyId = server.approvalKeyId(ed.encoded);
+  assert.match(edKeyId, /^[a-f0-9]{32}$/);
+  assert.equal(edKeyId, agentHelper.deviceIdFor(ed.encoded));
+  assert.equal(server.approvalKeyAlg(ed.encoded), "ed25519");
+  assert.equal(agentHelper.keyAlgFor(ed.encoded), "ed25519");
+  assert.equal(server.isAssuranceCompatible("ed25519", "software-key"), true);
+  assert.equal(server.isAssuranceCompatible("ed25519", "passkey"), true);
+  assert.equal(server.isAssuranceCompatible("ed25519", "touch-id"), false);
+  assert.equal(agentHelper.isAssuranceCompatible("ed25519", "touch-id"), false);
+  assert.equal(server.isAssuranceCompatible("ecdsa-p256", "touch-id"), true);
+
+  // Malformed ed25519 keys are rejected identically on both sides.
+  for (const bad of ["ed25519:", `ed25519:${Buffer.alloc(31).toString("base64")}`, `ed25519:${Buffer.alloc(33).toString("base64")}`,
+    `ed25519:${ed.raw.toString("base64url")}`, `${ed.encoded} `]) {
+    assert.equal(server.approvalKeyId(bad), null, bad);
+    assert.throws(() => agentHelper.deviceIdFor(bad), TypeError, bad);
+  }
+
+  const { statement, binding } = server.personRuleStatement({
+    person: "Ann (ann@example.test)", workspace: "One [ws_one]", direction: "receive",
+    actions: ["change", "message", "review"], draftBranch: false,
+  });
+  const subject = server.personSubject("ws_one", "ann", "receive");
+  const challengeId = agentStatement.scopeChallengeId("n_ed", { what: agentStatement.ruleScope("person", subject, binding), item: null });
+
+  const signEd = (fields = {}) => {
+    const payload = agentCanonical.canonicalJson({
+      v: 2, assurance: "software-key", kind: "person_rule", challenge_id: challengeId, nonce: "n_ed",
+      statement_sha256: server.sha256Hex(statement), decision: "always", device_id: edKeyId, policy_rev: 1,
+      decided_at: NOW, helper_version: "tty-software-1.0.0", ...fields,
+    });
+    return { payload, signature: sign(null, Buffer.from(payload, "utf8"), ed.privateKey).toString("base64") };
+  };
+
+  // Valid v2 software-key decision verifies identically on server and local agent.
+  const goodSoftware = signEd();
+  const serverParsed = server.verifyDecision(ed.encoded, goodSoftware, { expectedKeyAlg: "ed25519", expectedAssurance: "software-key" });
+  const localParsed = agentHelper.verifyDecision(ed.encoded, goodSoftware, { expectedKeyAlg: "ed25519", expectedAssurance: "software-key" });
+  assert.ok(serverParsed);
+  assert.deepEqual(serverParsed, localParsed);
+  assert.equal(serverParsed.v, 2);
+  assert.equal(serverParsed.assurance, "software-key");
+  assert.ok(server.checkPersonDecision({
+    publicKey: ed.encoded, keyId: edKeyId, keyAlg: "ed25519", assurance: "software-key",
+    decision: goodSoftware, statement, subject, binding, itemSha256: null, choice: "always", now: NOW + 1000,
+  }));
+
+  // Valid v2 passkey decision with Ed25519 verifies only when passkey is expected.
+  const goodPasskey = signEd({ assurance: "passkey", helper_version: "passkey-webauthn-1.0.0" });
+  assert.ok(server.verifyDecision(ed.encoded, goodPasskey, { expectedKeyAlg: "ed25519", expectedAssurance: "passkey" }));
+  assert.deepEqual(
+    server.verifyDecision(ed.encoded, goodPasskey, { expectedKeyAlg: "ed25519", expectedAssurance: "passkey" }),
+    agentHelper.verifyDecision(ed.encoded, goodPasskey, { expectedKeyAlg: "ed25519", expectedAssurance: "passkey" }),
+  );
+  assert.equal(server.verifyDecision(ed.encoded, goodPasskey, { expectedAssurance: "software-key" }), null);
+
+  // Strict non-conflation: an Ed25519 key claiming touch-id MUST be rejected both locally and on the server.
+  const forgedTouchId = signEd({ assurance: "touch-id" });
+  assert.equal(server.verifyDecision(ed.encoded, forgedTouchId), null, "server rejects ed25519 claiming touch-id");
+  assert.equal(agentHelper.verifyDecision(ed.encoded, forgedTouchId), null, "agent rejects ed25519 claiming touch-id");
+  assert.equal(server.verifyDecision(ed.encoded, goodSoftware, { expectedAssurance: "touch-id" }), null);
+  assert.equal(agentHelper.verifyDecision(ed.encoded, goodSoftware, { expectedAssurance: "touch-id" }), null);
+
+  // Ed25519 signing a legacy v1 payload is rejected on both sides.
+  const v1Payload = agentCanonical.canonicalJson({
+    v: 1, kind: "person_rule", challenge_id: challengeId, nonce: "n_ed",
+    statement_sha256: server.sha256Hex(statement), decision: "always", device_id: edKeyId, policy_rev: 1,
+    decided_at: NOW, helper_version: "tty-software-1.0.0",
+  });
+  const v1Ed = { payload: v1Payload, signature: sign(null, Buffer.from(v1Payload, "utf8"), ed.privateKey).toString("base64") };
+  assert.equal(server.verifyDecision(ed.encoded, v1Ed), null, "server rejects v1 payload signed by ed25519");
+  assert.equal(agentHelper.verifyDecision(ed.encoded, v1Ed), null, "agent rejects v1 payload signed by ed25519");
+
+  // P-256 v2 passkey verifies when passkey is expected, and rejects legacy v1 when passkey is expected.
+  const p256 = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const p256Jwk = p256.publicKey.export({ format: "jwk" });
+  const x963 = Buffer.concat([Buffer.from([4]), Buffer.from(p256Jwk.x, "base64url"), Buffer.from(p256Jwk.y, "base64url")]).toString("base64");
+  const p256Id = server.approvalKeyId(x963);
+  const p256V2Payload = agentCanonical.canonicalJson({
+    v: 2, assurance: "passkey", kind: "person_rule", challenge_id: challengeId, nonce: "n_ed",
+    statement_sha256: server.sha256Hex(statement), decision: "always", device_id: p256Id, policy_rev: 1,
+    decided_at: NOW, helper_version: "passkey-webauthn-1.0.0",
+  });
+  const p256V2Sig = { payload: p256V2Payload, signature: sign("sha256", Buffer.from(p256V2Payload, "utf8"), { key: p256.privateKey, dsaEncoding: "der" }).toString("base64") };
+  assert.deepEqual(
+    server.verifyDecision(x963, p256V2Sig, { expectedKeyAlg: "ecdsa-p256", expectedAssurance: "passkey" }),
+    agentHelper.verifyDecision(x963, p256V2Sig, { expectedKeyAlg: "ecdsa-p256", expectedAssurance: "passkey" }),
+  );
+  assert.equal(server.verifyDecision(x963, p256V2Sig, { expectedAssurance: "touch-id" }), null);
+
+  const p256V1Payload = agentCanonical.canonicalJson({
+    v: 1, kind: "person_rule", challenge_id: challengeId, nonce: "n_ed",
+    statement_sha256: server.sha256Hex(statement), decision: "always", device_id: p256Id, policy_rev: 1,
+    decided_at: NOW, helper_version: "1.1.0",
+  });
+  const p256V1Sig = { payload: p256V1Payload, signature: sign("sha256", Buffer.from(p256V1Payload, "utf8"), { key: p256.privateKey, dsaEncoding: "der" }).toString("base64") };
+  assert.ok(server.verifyDecision(x963, p256V1Sig, { expectedAssurance: "touch-id" }));
+  assert.equal(server.verifyDecision(x963, p256V1Sig, { expectedAssurance: "passkey" }), null);
+});
+
+test("relay registration persists key_alg and assurance, rejects ed25519 claiming touch-id, and records approval_assurance on decisions", async () => {
+  const R = await relay();
+  const t = team(["ann", "bo"]);
+  const ed = makeEd25519Key();
+  const edKeyId = server.approvalKeyId(ed.encoded);
+
+  // Registration rejects ed25519 claiming touch-id or mismatched key_alg.
+  await assert.rejects(() => R.requestApprovalKey(t.bo.device, ed.encoded, { assurance: "touch-id" }), { code: "bad_request" });
+  await assert.rejects(() => R.requestApprovalKey(t.bo.device, ed.encoded, { keyAlg: "ecdsa-p256" }), { code: "bad_request" });
+
+  // Registering an Ed25519 software key persists key_alg='ed25519' and assurance='software-key'.
+  const asked = await R.requestApprovalKey(t.bo.device, ed.encoded, { keyAlg: "ed25519", assurance: "software-key" });
+  assert.equal(asked.registered, false);
+  assert.equal(asked.key_id, edKeyId);
+  assert.equal(asked.key_alg, "ed25519");
+  assert.equal(asked.assurance, "software-key");
+  const lookup = R.lookupApprovalKeyRequest(t.bo.id, asked.code);
+  assert.equal(lookup.key_alg, "ed25519");
+  assert.equal(lookup.assurance, "software-key");
+  const confirmed = await R.confirmApprovalKey(t.bo.id, asked.code);
+  assert.equal(confirmed.registered, true);
+  assert.equal(confirmed.key_alg, "ed25519");
+  assert.equal(confirmed.assurance, "software-key");
+  const keyRow = row("SELECT key_alg, assurance FROM v3_approval_keys WHERE device_id = ?", t.bo.device.deviceId);
+  assert.deepEqual({ ...keyRow }, { key_alg: "ed25519", assurance: "software-key" });
+
+  // Re-requesting the same already-registered Ed25519 key reports registered with key_alg and assurance.
+  const already = await R.requestApprovalKey(t.bo.device, ed.encoded, { keyAlg: "ed25519", assurance: "software-key" });
+  assert.deepEqual(already, { registered: true, key_id: edKeyId, key_alg: "ed25519", assurance: "software-key" });
+
+  // Bo accepts a handoff from Ann using his registered Ed25519 software key.
+  await R.createPersonRule(t.ann.browser, t.ws, t.bo.id, "send", ALL, false);
+  const h = await propose(R, t, "ann", "bo", "message");
+  assert.equal(h.state, "pending_consent");
+  const annUser = row("SELECT name, email FROM ba_user WHERE id = ?", t.ann.id);
+  const wsRow = row("SELECT id, name FROM v2_workspaces WHERE id = ?", t.ws);
+  const { statement, binding } = server.personRuleStatement({
+    person: server.personLabel(annUser), workspace: server.workspaceLabel(wsRow),
+    direction: "receive", actions: ["message"], draftBranch: false,
+  });
+  const item = server.relayItem({ purpose: "accept", id: h.id, action: "message", digest: TEXT_SHA, bytes: TEXT_BYTES });
+  const signOnce = (assurance, nonce) => {
+    const payload = agentCanonical.canonicalJson({
+      v: 2, assurance, kind: "person_rule", nonce, statement_sha256: server.sha256Hex(statement), decision: "once",
+      challenge_id: server.challengeIdFor(nonce, server.sha256Hex(server.ruleScope("person", server.personSubject(t.ws, t.ann.id, "receive"), binding)),
+        server.sha256Hex(item)),
+      device_id: edKeyId, policy_rev: 1, decided_at: Date.now(), helper_version: "tty-software-1.0.0",
+    });
+    return { payload, signature: sign(null, Buffer.from(payload, "utf8"), ed.privateKey).toString("base64") };
+  };
+
+  // Forged touch-id or passkey claim by the registered software-key device is rejected.
+  await assert.rejects(
+    () => R.decideHandoff({ via: "device", device: t.bo.device, signed: signOnce("touch-id", "n_forge_1") }, t.ws, h.id, "accept"),
+    { code: "decision_invalid" },
+  );
+  await assert.rejects(
+    () => R.decideHandoff({ via: "device", device: t.bo.device, signed: signOnce("passkey", "n_forge_2") }, t.ws, h.id, "accept"),
+    { code: "decision_invalid" },
+  );
+
+  // Honest software-key decision succeeds and records approval_assurance = 'software-key' on v3_relay_decisions.
+  const accepted = await R.decideHandoff({ via: "device", device: t.bo.device, signed: signOnce("software-key", "n_ok_1") }, t.ws, h.id, "accept");
+  assert.equal(accepted.state, "accepted");
+  const decRow = row("SELECT approval_assurance FROM v3_relay_decisions WHERE key_id = ? AND used_for = ?", edKeyId, `accept:${h.id}`);
+  assert.equal(decRow.approval_assurance, "software-key");
+});

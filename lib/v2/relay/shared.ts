@@ -4,8 +4,8 @@ import type { DevicePrincipal, UserRef } from "../devices";
 import { conflict, forbidden, notFound, V2Error } from "../errors";
 import { memberPrincipal } from "../workspaces";
 import {
-  checkPersonDecision, personLabel, personRuleStatement, relayItem, RELAY_ACTIONS, sha256Hex, workspaceLabel,
-  type RelayAction, type RelayDirection,
+  checkPersonDecision, isAssuranceCompatible, personLabel, personRuleStatement, relayItem, RELAY_ACTIONS, sha256Hex, workspaceLabel,
+  type ApprovalAssurance, type ApprovalKeyAlg, type RelayAction, type RelayDirection,
 } from "../v3-approval.mts";
 import { isV3LiveRelayOn, LIVE_RELAY_SCHEMA } from "../v3-relay-policy.mts";
 import { markRelayPayloadCleanup } from "../v3-relay-retention.mts";
@@ -41,10 +41,13 @@ export type Grant = {
 };
 export type Rule = {
   id: string; ws_id: string; owner_id: string; peer_id: string; direction: RelayDirection; actions: string;
-  draft_branch: number; source: "browser" | "device"; created_at: number;
+  draft_branch: number; source: "browser" | "device"; approval_assurance?: ApprovalAssurance | null; created_at: number;
 };
 export type Account = { opted_in: number; held: number; revision: number };
-export type Key = { device_id: string; user_id: string; key_id: string; public_key: string; registered_at: number };
+export type Key = {
+  device_id: string; user_id: string; key_id: string; public_key: string; key_alg: ApprovalKeyAlg;
+  assurance: ApprovalAssurance; registered_at: number;
+};
 /** Who is deciding: a browser signed in recently, or a device presenting what its owner signed. */
 export type Decider = { via: "browser"; user: string } | { via: "device"; device: DevicePrincipal; signed?: unknown };
 /** What the window on a person's computer may have shown: the statement, and the rule it describes. */
@@ -58,7 +61,7 @@ export const ref = (prefix: string) => `${prefix}_${randomUUID()}`;
 export const heldRefusal = () => conflict("relay_held", "Requests are paused for one of the two people.");
 export const notApproved = () => forbidden("relay_send_not_approved", "Approve sending to this person on your computer or in the browser first.");
 export const needsPerson = () => forbidden("relay_needs_person", "Only the person can do this: in a browser signed in recently, or in the approval window on their computer.");
-export const keyRequired = () => forbidden("approval_key_required", "Verify Touch ID on this Mac in your browser first.");
+export const keyRequired = () => forbidden("approval_key_required", "Verify an approval key for this computer in your browser first.");
 export const badDecision = () => forbidden("decision_invalid", "That approval could not be verified.");
 export const usedDecision = () => conflict("decision_used", "That approval was already used.");
 export const grantVoid = () => conflict("grant_void", "This request can no longer be delivered.");
@@ -148,19 +151,21 @@ export function closeOpen(ws: string, user: string, actor: string | null, now: n
 }
 
 export const liveRule = (ws: string, owner: string, peer: string, direction: RelayDirection) =>
-  get<Rule>(`SELECT id, ws_id, owner_id, peer_id, direction, actions, draft_branch, source, created_at FROM v3_person_rules
+  get<Rule>(`SELECT id, ws_id, owner_id, peer_id, direction, actions, draft_branch, source, approval_assurance, created_at FROM v3_person_rules
     WHERE ws_id = ? AND owner_id = ? AND peer_id = ? AND direction = ? AND revoked_at IS NULL`, ws, owner, peer, direction);
 export const covers = (rule: Rule | undefined, action: RelayAction) => !!rule && (JSON.parse(rule.actions) as string[]).includes(action);
 export const ruleView = (r: Rule) => ({
   id: r.id, workspace_id: r.ws_id, person_id: r.peer_id, direction: r.direction,
-  actions: JSON.parse(r.actions) as RelayAction[], draft_branch: !!r.draft_branch, source: r.source, created_at: r.created_at,
+  actions: JSON.parse(r.actions) as RelayAction[], draft_branch: !!r.draft_branch, source: r.source,
+  ...(r.approval_assurance !== undefined ? { approval_assurance: r.approval_assurance } : {}),
+  created_at: r.created_at,
 });
 
 /** Caller holds the transaction. A revoked rule takes the requests that leaned on it with it, and only those: closing
  *  them voids their grants. It does not move the owner's revision, which would void the grants of every other request
  *  they have in flight, under other rules or a one-time answer. */
 export function revokeRuleRow(id: string, actor: string | null, now: number) {
-  const r = get<Rule>("SELECT id, ws_id, owner_id, peer_id, direction, actions, draft_branch, source, created_at FROM v3_person_rules WHERE id = ? AND revoked_at IS NULL", id);
+  const r = get<Rule>("SELECT id, ws_id, owner_id, peer_id, direction, actions, draft_branch, source, approval_assurance, created_at FROM v3_person_rules WHERE id = ? AND revoked_at IS NULL", id);
   if (!r) return false;
   run("UPDATE v3_person_rules SET revoked_at = ?, revoked_by = ? WHERE id = ?", now, actor, id);
   const [sender, recipient] = r.direction === "send" ? [r.owner_id, r.peer_id] : [r.peer_id, r.owner_id];
@@ -185,16 +190,22 @@ export function consumeSigned(
 ) {
   const key = approvalKey(p.deviceId, p.user.id);
   if (!key) throw keyRequired();
+  const keyAlg: ApprovalKeyAlg = key.key_alg ?? "ecdsa-p256";
+  const assurance: ApprovalAssurance = key.assurance ?? "touch-id";
+  if (!isAssuranceCompatible(keyAlg, assurance)) throw badDecision();
   let decision: ReturnType<typeof checkPersonDecision> = null;
   for (const { statement, binding } of shown) {
-    decision = checkPersonDecision({ publicKey: key.public_key, keyId: key.key_id, decision: signed, statement, subject, binding, itemSha256, choice, now });
+    decision = checkPersonDecision({
+      publicKey: key.public_key, keyId: key.key_id, keyAlg, assurance, decision: signed,
+      statement, subject, binding, itemSha256, choice, now,
+    });
     if (decision) break;
   }
   if (!decision) throw badDecision();
   if (get("SELECT 1 AS x FROM v3_relay_decisions WHERE key_id = ? AND challenge_id = ?", key.key_id, decision.challenge_id)) throw usedDecision();
-  run("INSERT INTO v3_relay_decisions(key_id, challenge_id, user_id, used_for, used_at) VALUES(?,?,?,?,?)",
-    key.key_id, decision.challenge_id, p.user.id, usedFor, now);
-  return { key, decision, payload: (signed as { payload: string }).payload, signature: (signed as { signature: string }).signature };
+  run("INSERT INTO v3_relay_decisions(key_id, challenge_id, user_id, used_for, used_at, approval_assurance) VALUES(?,?,?,?,?,?)",
+    key.key_id, decision.challenge_id, p.user.id, usedFor, now, assurance);
+  return { key, decision, payload: (signed as { payload: string }).payload, signature: (signed as { signature: string }).signature, approvalAssurance: assurance };
 }
 
 /**

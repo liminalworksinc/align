@@ -2,18 +2,31 @@
 // create. Every function that answers "is this allowed" returns the refusing answer when anything is missing,
 // malformed, expired, replayed or unverifiable.
 import { createHash, randomBytes } from "node:crypto";
-import { deviceIdFor, verifyDecision } from "./helper.ts";
+import {
+  decisionAssurance, deviceIdFor, isApprovalAssurance, isApprovalKeyAlg, isAssuranceCompatible, keyAlgFor, verifyDecision,
+} from "./helper.ts";
+import type { VerifiedDecisionPayload } from "./helper.ts";
 import { enrollScope, enrollStatement, isSafeStatement, ruleScope, scopeChallengeId } from "./statement.ts";
 import type { DecisionScope } from "./statement.ts";
 import { bumpPolicyRev, policyRev, v3Tx } from "./store.ts";
 import type { V3Db } from "./store.ts";
 import { noteWindow } from "./window-time.ts";
 import type {
-  Challenge, DecisionChoice, DecisionKind, DecisionPayload, EnrollOutcome, HelperOutcome, HelperPort, RefusalCode, RuleKind, RuleRecord,
-  SignedDecision, V3Config,
+  ApprovalAssurance, ApprovalKeyAlg, Challenge, DecisionChoice, DecisionKind, EnrollOutcome, HelperOutcome, HelperPort, RefusalCode,
+  RuleKind, RuleRecord, SignedDecision, V3Config,
 } from "./types.ts";
 
-export interface Enrollment { readonly deviceId: string; readonly publicKeyX963: string; readonly enrolledAt: number }
+export interface Enrollment {
+  readonly deviceId: string;
+  readonly publicKeyX963: string;
+  readonly enrolledAt: number;
+  readonly keyAlg?: ApprovalKeyAlg;
+  readonly assurance?: ApprovalAssurance;
+}
+
+export interface RuleRecordWithAssurance extends RuleRecord {
+  readonly assurance?: ApprovalAssurance;
+}
 
 const DECISION_KINDS: readonly DecisionKind[] = ["enroll", "repo_rule", "person_rule", "raise_limit", "scope", "resume"];
 const DECISION_CHOICES: readonly DecisionChoice[] = ["always", "once"];
@@ -28,7 +41,22 @@ interface ChallengeRow {
 interface RuleRow {
   id: string; kind: RuleKind; subject: string; binding: string; item: string | null; scope: DecisionChoice; statement_sha256: string;
   decision_payload: string; decision_signature: string; device_id: string; policy_rev: number; created_at: number;
-  used_at: number | null; revoked_at: number | null; revoke_reason: string | null;
+  used_at: number | null; revoked_at: number | null; revoke_reason: string | null; assurance: ApprovalAssurance;
+}
+
+function formatEnrollment(deviceId: string, publicKeyX963: string, enrolledAt: number, keyAlg: ApprovalKeyAlg, assurance: ApprovalAssurance): Enrollment {
+  if (keyAlg === "ecdsa-p256" && assurance === "touch-id") {
+    return Object.freeze({ deviceId, publicKeyX963, enrolledAt });
+  }
+  return Object.freeze({ deviceId, publicKeyX963, enrolledAt, keyAlg, assurance });
+}
+
+/** Resolve the exact key algorithm and assurance of an Enrollment record (defaults to ecdsa-p256 / touch-id for legacy records). */
+export function enrollmentAssurance(enrollment: Enrollment): { readonly keyAlg: ApprovalKeyAlg; readonly assurance: ApprovalAssurance } {
+  return Object.freeze({
+    keyAlg: enrollment.keyAlg ?? "ecdsa-p256",
+    assurance: enrollment.assurance ?? "touch-id",
+  });
 }
 
 function sha256Hex(text: string): string {
@@ -41,15 +69,18 @@ function isTime(value: unknown): value is number {
 
 // ---- Enrollment ------------------------------------------------------------------------------------------------
 
-/** The one approval key that is not revoked, or null. Two live keys, or a key whose id does not match it, is null. */
+/** The one approval key that is not revoked, or null. Two live keys, an inconsistent algorithm/assurance pair, or a key whose id does not match it, is null. */
 export function currentEnrollment(db: V3Db): Enrollment | null {
   try {
-    const rows = db.prepare("SELECT device_id, public_key, enrolled_at FROM v3_enrollment WHERE revoked_at IS NULL").all() as
-      { device_id: string; public_key: string; enrolled_at: number }[];
+    const rows = db.prepare("SELECT device_id, public_key, enrolled_at, key_alg, assurance FROM v3_enrollment WHERE revoked_at IS NULL").all() as
+      { device_id: string; public_key: string; enrolled_at: number; key_alg: string; assurance: string }[];
     if (rows.length !== 1) return null;
     const row = rows[0];
+    const alg = keyAlgFor(row.public_key);
+    if (!alg || !isApprovalKeyAlg(row.key_alg) || row.key_alg !== alg) return null;
+    if (!isApprovalAssurance(row.assurance) || !isAssuranceCompatible(alg, row.assurance)) return null;
     if (deviceIdFor(row.public_key) !== row.device_id) return null;
-    return Object.freeze({ deviceId: row.device_id, publicKeyX963: row.public_key, enrolledAt: row.enrolled_at });
+    return formatEnrollment(row.device_id, row.public_key, row.enrolled_at, alg, row.assurance);
   } catch {
     return null;
   }
@@ -57,10 +88,10 @@ export function currentEnrollment(db: V3Db): Enrollment | null {
 
 /**
  * Create or replace the approval key. One call, one window: the helper shows the enrollment window, and the key it
- * creates signs that window's challenge once the person has confirmed with Touch ID or their password. The key is
- * stored here only when that signature verifies against the key itself and answers the challenge issued for this
- * call. Replacing a key revokes every rule and bumps the policy revision. Returns the refusal code when no key was
- * enrolled, and then nothing was changed.
+ * creates signs that window's challenge once the person has confirmed. The key is stored here only when that signature
+ * verifies against the key itself, matches its algorithm and assurance, and answers the challenge issued for this call.
+ * Replacing a key revokes every rule and bumps the policy revision. Returns the refusal code when no key was enrolled,
+ * and then nothing was changed.
  */
 export async function enroll(db: V3Db, cfg: V3Config, helper: HelperPort): Promise<Enrollment | RefusalCode> {
   let challenge: Challenge;
@@ -81,15 +112,30 @@ export async function enroll(db: V3Db, cfg: V3Config, helper: HelperPort): Promi
     return outcome?.status === "cancelled" ? "decision_cancelled" : outcome?.status === "timeout" ? "decision_expired" : "not_enrolled";
   }
   const { deviceId, publicKeyX963, decision } = outcome;
+  const keyAlg = keyAlgFor(publicKeyX963);
+  if (!keyAlg) {
+    voidRefused(db, challenge, now);
+    return "decision_invalid";
+  }
   try {
     if (deviceIdFor(publicKeyX963) !== deviceId) throw new TypeError("the id does not belong to the key");
   } catch {
     voidRefused(db, challenge, now);
     return "decision_invalid";
   }
+  const helperAssurance = (helper as { readonly assurance?: unknown }).assurance;
+  const expectedAssurance = isApprovalAssurance(helperAssurance) ? helperAssurance : undefined;
+  if (expectedAssurance && !isAssuranceCompatible(keyAlg, expectedAssurance)) {
+    voidRefused(db, challenge, now);
+    return "decision_invalid";
+  }
   // The decision is checked against the key it enrolls: nobody else holds that key, and it signs only with the
   // person present. The key row is written in the same transaction that consumes the challenge.
-  const accepted = acceptWith(db, { deviceId, publicKeyX963 }, challenge, decision, now, (): Enrollment => {
+  const accepted = acceptWith(db, { deviceId, publicKeyX963, keyAlg, assurance: expectedAssurance }, challenge, decision, now, (payload): Enrollment => {
+    const assurance = decisionAssurance(payload);
+    if (!isAssuranceCompatible(keyAlg, assurance)) {
+      throw new TypeError("incompatible key algorithm and approval assurance");
+    }
     const live = db.prepare("SELECT COUNT(*) AS n FROM v3_enrollment WHERE revoked_at IS NULL").get() as { n: number };
     if (live.n > 0) {
       db.prepare("UPDATE v3_enrollment SET revoked_at = ? WHERE revoked_at IS NULL").run(now);
@@ -97,10 +143,11 @@ export async function enroll(db: V3Db, cfg: V3Config, helper: HelperPort): Promi
       bumpPolicyRev(db);
     }
     // The same key can be enrolled again after it was replaced, so the row is written with an upsert.
-    db.prepare(`INSERT INTO v3_enrollment(device_id, public_key, enrolled_at, revoked_at) VALUES (?, ?, ?, NULL)
-      ON CONFLICT(device_id) DO UPDATE SET public_key = excluded.public_key, enrolled_at = excluded.enrolled_at, revoked_at = NULL`)
-      .run(deviceId, publicKeyX963, now);
-    return Object.freeze({ deviceId, publicKeyX963, enrolledAt: now });
+    db.prepare(`INSERT INTO v3_enrollment(device_id, public_key, enrolled_at, revoked_at, key_alg, assurance) VALUES (?, ?, ?, NULL, ?, ?)
+      ON CONFLICT(device_id) DO UPDATE SET public_key = excluded.public_key, enrolled_at = excluded.enrolled_at,
+        revoked_at = NULL, key_alg = excluded.key_alg, assurance = excluded.assurance`)
+      .run(deviceId, publicKeyX963, now, keyAlg, assurance);
+    return formatEnrollment(deviceId, publicKeyX963, now, keyAlg, assurance);
   });
   if (typeof accepted !== "string") return accepted.value;
   voidRefused(db, challenge, now);
@@ -165,8 +212,8 @@ function challengeIsConsistent(challenge: Challenge): boolean {
  * `onAccept` runs inside that transaction and must not begin one of its own.
  */
 export function acceptDecision<T>(
-  db: V3Db, challenge: Challenge, decision: SignedDecision, now: number, onAccept: (payload: DecisionPayload) => T,
-): { payload: DecisionPayload; value: T } | RefusalCode {
+  db: V3Db, challenge: Challenge, decision: SignedDecision, now: number, onAccept: (payload: VerifiedDecisionPayload) => T,
+): { payload: VerifiedDecisionPayload; value: T } | RefusalCode {
   // An enrollment is signed by the key it creates and is accepted only by `enroll`. The current key never signs one.
   if (challenge?.kind === "enroll") return "decision_invalid";
   return acceptWith(db, null, challenge, decision, now, onAccept);
@@ -176,21 +223,33 @@ export function acceptDecision<T>(
  * `signer` is the key the decision must be signed by: null for the current approval key, or the key being enrolled.
  */
 function acceptWith<T>(
-  db: V3Db, signer: { readonly deviceId: string; readonly publicKeyX963: string } | null, challenge: Challenge,
-  decision: SignedDecision, now: number, onAccept: (payload: DecisionPayload) => T,
-): { payload: DecisionPayload; value: T } | RefusalCode {
-  type Accepted = { payload: DecisionPayload; value: T } | RefusalCode;
+  db: V3Db,
+  signer: { readonly deviceId: string; readonly publicKeyX963: string; readonly keyAlg: ApprovalKeyAlg; readonly assurance?: ApprovalAssurance } | null,
+  challenge: Challenge,
+  decision: SignedDecision,
+  now: number,
+  onAccept: (payload: VerifiedDecisionPayload) => T,
+): { payload: VerifiedDecisionPayload; value: T } | RefusalCode {
+  type Accepted = { payload: VerifiedDecisionPayload; value: T } | RefusalCode;
   try {
     if (!isTime(now)) return "decision_invalid";
     return v3Tx<Accepted>(db, (): Accepted => {
-      const enrollment = signer ?? currentEnrollment(db);
-      if (!enrollment) return "not_enrolled";
-      const payload = verifyDecision(enrollment.publicKeyX963, decision);
+      const enrolled = signer ? null : currentEnrollment(db);
+      if (!signer && !enrolled) return "not_enrolled";
+      const target = signer ?? {
+        deviceId: enrolled!.deviceId,
+        publicKeyX963: enrolled!.publicKeyX963,
+        ...enrollmentAssurance(enrolled!),
+      };
+      const payload = verifyDecision(target.publicKeyX963, decision, {
+        expectedKeyAlg: target.keyAlg,
+        ...(target.assurance ? { expectedAssurance: target.assurance } : {}),
+      });
       if (!payload || !challengeIsConsistent(challenge)) return "decision_invalid";
       if ((signer !== null) !== (challenge.kind === "enroll")) return "decision_invalid";
       if (payload.kind !== challenge.kind || payload.challenge_id !== challenge.id || payload.nonce !== challenge.nonce ||
           payload.statement_sha256 !== challenge.statementSha256 || payload.policy_rev !== challenge.policyRev ||
-          payload.device_id !== enrollment.deviceId || !challenge.choices.includes(payload.decision)) {
+          payload.device_id !== target.deviceId || !challenge.choices.includes(payload.decision)) {
         return "decision_invalid";
       }
       // The stored row is the challenge that was issued. The object passed in must still be that challenge.
@@ -248,9 +307,15 @@ async function ask(db: V3Db, cfg: V3Config, helper: HelperPort, input: {
 
 // ---- Rules -----------------------------------------------------------------------------------------------------
 
-function toRecord(row: RuleRow): RuleRecord {
+function toRecord(row: RuleRow): RuleRecordWithAssurance {
+  if (row.assurance === "touch-id") {
+    return Object.freeze({
+      id: row.id, kind: row.kind, subject: row.subject, binding: row.binding, item: row.item, scope: row.scope, createdAt: row.created_at,
+    });
+  }
   return Object.freeze({
     id: row.id, kind: row.kind, subject: row.subject, binding: row.binding, item: row.item, scope: row.scope, createdAt: row.created_at,
+    assurance: row.assurance,
   });
 }
 
@@ -260,19 +325,40 @@ function scopeOfRule(kind: RuleKind, subject: string, binding: string, item: str
 }
 
 /**
- * The stored decision still verifies against the current approval key and still says what the row says. The signed
- * challenge id is rebuilt from the row's own kind, subject, binding and item, so a row whose columns were edited, or
- * a decision copied into a row for another repository, destination or person, does not verify.
+ * The stored decision still verifies against the current approval key and still says what the row says, including
+ * its recorded assurance level. The signed challenge id is rebuilt from the row's own kind, subject, binding and item,
+ * so a row whose columns or assurance were edited, or a decision copied into a row for another repository, destination
+ * or person, does not verify.
  */
 function rowVerifies(row: RuleRow, enrollment: Enrollment | null): boolean {
   if (!enrollment || row.device_id !== enrollment.deviceId) return false;
-  const payload = verifyDecision(enrollment.publicKeyX963, { payload: row.decision_payload, signature: row.decision_signature });
+  const meta = enrollmentAssurance(enrollment);
+  if (!isApprovalAssurance(row.assurance) || row.assurance !== meta.assurance || !isAssuranceCompatible(meta.keyAlg, row.assurance)) {
+    return false;
+  }
+  const payload = verifyDecision(
+    enrollment.publicKeyX963,
+    { payload: row.decision_payload, signature: row.decision_signature },
+    { expectedKeyAlg: meta.keyAlg, expectedAssurance: row.assurance },
+  );
   if (payload === null || payload.kind !== RULE_DECISION_KIND[row.kind] || payload.decision !== row.scope ||
       payload.statement_sha256 !== row.statement_sha256 || payload.device_id !== row.device_id || payload.policy_rev !== row.policy_rev) return false;
+  if (decisionAssurance(payload) !== row.assurance) return false;
   try {
     return payload.challenge_id === scopeChallengeId(payload.nonce, scopeOfRule(row.kind, row.subject, row.binding, row.item));
   } catch {
     return false;
+  }
+}
+
+/** Return the verified assurance level recorded on a live rule, or null when missing or invalid. */
+export function ruleAssurance(db: V3Db, ruleId: string): ApprovalAssurance | null {
+  try {
+    const row = db.prepare("SELECT * FROM v3_rules WHERE id = ?").get(ruleId) as unknown as RuleRow | undefined;
+    if (!row || row.revoked_at !== null || !rowVerifies(row, currentEnrollment(db))) return null;
+    return row.assurance;
+  } catch {
+    return null;
   }
 }
 
@@ -283,7 +369,7 @@ function rowVerifies(row: RuleRow, enrollment: Enrollment | null): boolean {
 export async function requestRule(db: V3Db, cfg: V3Config, helper: HelperPort, input: {
   kind: RuleKind; subject: string; binding: string; statement: string; detail?: string; choices?: readonly DecisionChoice[];
   item?: string | null;
-}): Promise<RuleRecord | RefusalCode> {
+}): Promise<RuleRecordWithAssurance | RefusalCode> {
   const decisionKind = Object.hasOwn(RULE_DECISION_KIND, input.kind) ? RULE_DECISION_KIND[input.kind] : undefined;
   const item = input.item ?? null;
   if (!decisionKind || typeof input.subject !== "string" || input.subject.length === 0 || typeof input.binding !== "string" ||
@@ -296,7 +382,8 @@ export async function requestRule(db: V3Db, cfg: V3Config, helper: HelperPort, i
   });
   if (typeof asked === "string") return asked;
   const now = cfg.now();
-  const accepted = acceptDecision(db, asked.challenge, asked.decision, now, (payload): RuleRecord => {
+  const accepted = acceptDecision(db, asked.challenge, asked.decision, now, (payload): RuleRecordWithAssurance => {
+    const assurance = decisionAssurance(payload);
     if (payload.decision === "always") {
       // The new standing rule takes the place of whatever was live for this subject. The policy revision stays as it
       // is: the person just approved this subject again, so nothing that was allowed becomes less allowed.
@@ -305,10 +392,13 @@ export async function requestRule(db: V3Db, cfg: V3Config, helper: HelperPort, i
     }
     const id = `r_${randomBytes(16).toString("hex")}`;
     db.prepare(`INSERT INTO v3_rules(id, kind, subject, binding, item, scope, statement_sha256, decision_payload, decision_signature,
-      device_id, policy_rev, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      device_id, policy_rev, created_at, assurance) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(id, input.kind, input.subject, input.binding, item, payload.decision, payload.statement_sha256, asked.decision.payload,
-        asked.decision.signature, payload.device_id, payload.policy_rev, now);
-    return Object.freeze({ id, kind: input.kind, subject: input.subject, binding: input.binding, item, scope: payload.decision, createdAt: now });
+        asked.decision.signature, payload.device_id, payload.policy_rev, now, assurance);
+    if (assurance === "touch-id") {
+      return Object.freeze({ id, kind: input.kind, subject: input.subject, binding: input.binding, item, scope: payload.decision, createdAt: now });
+    }
+    return Object.freeze({ id, kind: input.kind, subject: input.subject, binding: input.binding, item, scope: payload.decision, createdAt: now, assurance });
   });
   if (typeof accepted !== "string") return accepted.value;
   voidRefused(db, asked.challenge, now);
@@ -320,7 +410,7 @@ export async function requestRule(db: V3Db, cfg: V3Config, helper: HelperPort, i
  * Null when there is none. A rule bound to anything else, for example an earlier destination, is not returned, so
  * the caller asks again. A `once` rule that has been used is not returned.
  */
-export function findRule(db: V3Db, kind: RuleKind, subject: string, binding: string): RuleRecord | null {
+export function findRule(db: V3Db, kind: RuleKind, subject: string, binding: string): RuleRecordWithAssurance | null {
   try {
     const rows = db.prepare(`SELECT * FROM v3_rules WHERE kind = ? AND subject = ? AND binding = ? AND revoked_at IS NULL
       AND (scope = 'always' OR used_at IS NULL) ORDER BY (scope = 'always') DESC, created_at DESC, rowid DESC`)
@@ -387,7 +477,7 @@ export function revokeRules(db: V3Db, filter: { kind?: RuleKind; subject?: strin
 }
 
 /** Every rule that could authorize something now: not revoked, not a used `once` rule, and its signature verifies. */
-export function listRules(db: V3Db): RuleRecord[] {
+export function listRules(db: V3Db): RuleRecordWithAssurance[] {
   try {
     const rows = db.prepare(`SELECT * FROM v3_rules WHERE revoked_at IS NULL AND (scope = 'always' OR used_at IS NULL)
       ORDER BY created_at, rowid`).all() as unknown as RuleRow[];
@@ -400,7 +490,7 @@ export function listRules(db: V3Db): RuleRecord[] {
 }
 
 /** A decision that was accepted, with the signature that proves it. */
-export interface AcceptedDecision { readonly payload: DecisionPayload; readonly signed: SignedDecision }
+export interface AcceptedDecision { readonly payload: VerifiedDecisionPayload; readonly signed: SignedDecision }
 
 /**
  * A signed decision of kind 'raise_limit', 'scope' or 'resume' that is not a standing rule. Shows the window and returns the
@@ -431,7 +521,12 @@ export function decisionCovers(db: V3Db, kind: DecisionKind, scope: DecisionScop
   try {
     const enrollment = currentEnrollment(db);
     if (!enrollment || typeof signed.payload !== "string" || typeof signed.signature !== "string") return false;
-    const payload = verifyDecision(enrollment.publicKeyX963, { payload: signed.payload, signature: signed.signature });
+    const meta = enrollmentAssurance(enrollment);
+    const payload = verifyDecision(
+      enrollment.publicKeyX963,
+      { payload: signed.payload, signature: signed.signature },
+      { expectedKeyAlg: meta.keyAlg, expectedAssurance: meta.assurance },
+    );
     return payload !== null && payload.kind === kind && payload.decision === "always" && payload.device_id === enrollment.deviceId &&
       payload.challenge_id === scopeChallengeId(payload.nonce, scope);
   } catch {
