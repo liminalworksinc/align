@@ -15,6 +15,7 @@
 <p align="center">
   <a href="https://github.com/liminalworksinc/align/actions/workflows/app-tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/liminalworksinc/align/app-tests.yml?branch=main&style=flat-square&label=CI" alt="CI status"></a>
   <a href="https://github.com/liminalworksinc/align/stargazers"><img src="https://img.shields.io/github/stars/liminalworksinc/align?style=flat-square&logo=github" alt="GitHub stars"></a>
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT"></a>
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
   <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-Claude%20Code%20%26%20Codex-111827?style=flat-square" alt="Works with Claude Code and Codex"></a>
   <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protocol: MCP + OAuth"></a>
@@ -107,6 +108,11 @@ flowchart LR
 系統需求為 **Node.js 24 或更新版本**。無須任何外部帳號，30 秒內即可在本機啟動 Align：
 
 ```sh
+# 一行指令快速安裝 align CLI（macOS / Linux，需要 Node.js 24+）
+curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
+```
+
+```sh
 # 1. 啟動本機 Web 應用程式（監聽 127.0.0.1:3100，單一 SQLite 檔案位於 data/）
 npm ci
 npm run dev        # 或執行：npm run build && npm start
@@ -193,5 +199,6 @@ node dist/cli.js on
 </p>
 
 <p align="center">
+  依據 <a href="../../LICENSE">MIT 授權條款</a> 開源釋出。<br>
   由 <strong>Sean Nejad</strong> 與 <strong>Shruti Rajagopal Nejad</strong> 於 Liminal 打造。
 </p>

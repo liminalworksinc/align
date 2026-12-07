@@ -15,6 +15,7 @@
 <p align="center">
   <a href="https://github.com/liminalworksinc/align/actions/workflows/app-tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/liminalworksinc/align/app-tests.yml?branch=main&style=flat-square&label=CI" alt="CI status"></a>
   <a href="https://github.com/liminalworksinc/align/stargazers"><img src="https://img.shields.io/github/stars/liminalworksinc/align?style=flat-square&logo=github" alt="GitHub stars"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT"></a>
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
   <a href="packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-Claude%20Code%20%26%20Codex-111827?style=flat-square" alt="Works with Claude Code and Codex"></a>
   <a href="docs/MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protocol: MCP + OAuth"></a>
@@ -101,7 +102,12 @@ flowchart LR
 
 ## Quick Start
 
-Requires **Node.js 24 or later**. Start Align locally in 30 seconds with zero external accounts:
+Requires **Node.js 24 or later**. Install the `align` CLI in one line, then start Align locally in 30 seconds with zero external accounts:
+
+```sh
+# One-line CLI install (macOS / Linux, Node.js 24+)
+curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
+```
 
 ```sh
 # 1. Start the local web app (binds 127.0.0.1:3100, single SQLite file in data/)
@@ -112,13 +118,12 @@ npm run dev        # or: npm run build && npm start
 On first start, Align creates a **Local owner** account (`owner@align.localhost`) and prints a one-time sign-in link in your terminal (also saved to `data/v2/sign-in.txt`). Open it to create a workspace or explore the built-in **Northstar** sample workspace.
 
 ```sh
-# 2. Build and pair the align CLI with your local server
-cd packages/align-agent && npm ci && npm run build
-node dist/cli.js login --server http://127.0.0.1:3100   # approve the code at /app/device
-node dist/cli.js install                                # install Claude Code and Codex hooks
+# 2. Pair the align CLI with your local server
+align login --server http://127.0.0.1:3100   # approve the code at /app/device
+align install                                # install Claude Code and Codex hooks
 
 # 3. Optional (macOS): turn on Touch ID approval, isolated sandbox, and Teammate Inbox
-node dist/cli.js on
+align on
 ```
 
 For the full walkthrough (passkeys, inviting teammates, MCP setup, and daily usage), see [docs/user/getting-started.md](docs/user/getting-started.md). For environment variables, retention, team budgets, tests, and self-hosting (`HOSTED=1`), see [docs/OPERATIONS.md](docs/OPERATIONS.md).
@@ -190,5 +195,6 @@ If Align helps keep your coding agents on track, star the repo, open an [issue](
 </p>
 
 <p align="center">
+  Released under the <a href="LICENSE">MIT License</a>.<br>
   Built by <strong>Sean Nejad</strong> and <strong>Shruti Rajagopal Nejad</strong> at Liminal.
 </p>

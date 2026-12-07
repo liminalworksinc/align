@@ -15,6 +15,7 @@
 <p align="center">
   <a href="https://github.com/liminalworksinc/align/actions/workflows/app-tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/liminalworksinc/align/app-tests.yml?branch=main&style=flat-square&label=CI" alt="CI status"></a>
   <a href="https://github.com/liminalworksinc/align/stargazers"><img src="https://img.shields.io/github/stars/liminalworksinc/align?style=flat-square&logo=github" alt="GitHub stars"></a>
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT"></a>
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
   <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-Claude%20Code%20%26%20Codex-111827?style=flat-square" alt="Claude Code और Codex के साथ काम करता है"></a>
   <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protocol: MCP + OAuth"></a>
@@ -107,6 +108,11 @@ flowchart LR
 इसके लिए **Node.js 24 या नया संस्करण** आवश्यक है। बिना किसी बाहरी खाते के 30 सेकंड में Align को लोकली शुरू करें:
 
 ```sh
+# एक-लाइन CLI इंस्टॉल (macOS / Linux, Node.js 24+)
+curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
+```
+
+```sh
 # 1. लोकल वेब ऐप शुरू करें (127.0.0.1:3100 पर बाइंड होता है, data/ में एकल SQLite फ़ाइल)
 npm ci
 npm run dev        # या: npm run build && npm start
@@ -193,5 +199,6 @@ node dist/cli.js on
 </p>
 
 <p align="center">
+  <a href="../../LICENSE">MIT लाइसेंस</a> के तहत जारी।<br>
   Liminal में <strong>Sean Nejad</strong> और <strong>Shruti Rajagopal Nejad</strong> द्वारा निर्मित।
 </p>

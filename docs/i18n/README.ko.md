@@ -15,6 +15,7 @@
 <p align="center">
   <a href="https://github.com/liminalworksinc/align/actions/workflows/app-tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/liminalworksinc/align/app-tests.yml?branch=main&style=flat-square&label=CI" alt="CI status"></a>
   <a href="https://github.com/liminalworksinc/align/stargazers"><img src="https://img.shields.io/github/stars/liminalworksinc/align?style=flat-square&logo=github" alt="GitHub stars"></a>
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT"></a>
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
   <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-Claude%20Code%20%26%20Codex-111827?style=flat-square" alt="Works with Claude Code and Codex"></a>
   <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protocol: MCP + OAuth"></a>
@@ -107,6 +108,11 @@ flowchart LR
 **Node.js 24 이상**이 필요합니다. 외부 계정 없이 30초 만에 로컬에서 Align을 실행해 보세요.
 
 ```sh
+# 한 줄로 align CLI 빠른 설치 (macOS / Linux, Node.js 24+)
+curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
+```
+
+```sh
 # 1. 로컬 웹 앱 시작 (127.0.0.1:3100 바인딩, data/ 폴더의 단일 SQLite 파일 사용)
 npm ci
 npm run dev        # 또는: npm run build && npm start
@@ -193,5 +199,6 @@ Align이 코딩 에이전트를 궤도 위에 유지하는 데 도움이 되었�
 </p>
 
 <p align="center">
+  <a href="../../LICENSE">MIT 라이선스</a>로 배포됩니다.<br>
   Liminal의 <strong>Sean Nejad</strong>와 <strong>Shruti Rajagopal Nejad</strong>가 만들었습니다.
 </p>

@@ -15,6 +15,7 @@
 <p align="center">
   <a href="https://github.com/liminalworksinc/align/actions/workflows/app-tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/liminalworksinc/align/app-tests.yml?branch=main&style=flat-square&label=CI" alt="Status CI"></a>
   <a href="https://github.com/liminalworksinc/align/stargazers"><img src="https://img.shields.io/github/stars/liminalworksinc/align?style=flat-square&logo=github" alt="Bintang GitHub"></a>
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT"></a>
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
   <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-Claude%20Code%20%26%20Codex-111827?style=flat-square" alt="Berjalan dengan Claude Code dan Codex"></a>
   <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protokol: MCP + OAuth"></a>
@@ -107,6 +108,11 @@ flowchart LR
 Memerlukan **Node.js 24 atau lebih baru**. Jalankan Align secara lokal dalam 30 detik tanpa akun eksternal:
 
 ```sh
+# Pemasangan cepat align CLI satu baris (macOS / Linux, Node.js 24+)
+curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
+```
+
+```sh
 # 1. Jalankan aplikasi web lokal (terikat ke 127.0.0.1:3100, satu berkas SQLite di data/)
 npm ci
 npm run dev        # atau: npm run build && npm start
@@ -193,5 +199,6 @@ Jika Align membantu menjaga coding agent Anda tetap pada jalurnya, beri bintang 
 </p>
 
 <p align="center">
+  Dirilis di bawah <a href="../../LICENSE">Lisensi MIT</a>.<br>
   Dibangun oleh <strong>Sean Nejad</strong> dan <strong>Shruti Rajagopal Nejad</strong> di Liminal.
 </p>

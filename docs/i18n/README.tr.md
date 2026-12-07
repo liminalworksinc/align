@@ -15,6 +15,7 @@
 <p align="center">
   <a href="https://github.com/liminalworksinc/align/actions/workflows/app-tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/liminalworksinc/align/app-tests.yml?branch=main&style=flat-square&label=CI" alt="CI durumu"></a>
   <a href="https://github.com/liminalworksinc/align/stargazers"><img src="https://img.shields.io/github/stars/liminalworksinc/align?style=flat-square&logo=github" alt="GitHub yıldızları"></a>
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT"></a>
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
   <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-Claude%20Code%20%26%20Codex-111827?style=flat-square" alt="Claude Code ve Codex ile uyumlu"></a>
   <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protokol: MCP + OAuth"></a>
@@ -104,7 +105,12 @@ flowchart LR
 <a id="quick-start"></a>
 ## Hızlı Başlangıç
 
-**Node.js 24 veya üzeri** gerektirir. Hiçbir harici hesap olmadan Align'ı 30 saniyede yerel olarak başlatın:
+**Node.js 24 veya üzeri** gerektirir. `align` CLI'yi tek satırda kurun, ardından hiçbir harici hesap olmadan Align'ı 30 saniyede yerel olarak başlatın:
+
+```sh
+# Tek satırda hızlı CLI kurulumu (macOS / Linux, Node.js 24+)
+curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
+```
 
 ```sh
 # 1. Yerel web uygulamasını başlatın (127.0.0.1:3100 adresine bağlanır, data/ altında tek SQLite dosyası)
@@ -115,13 +121,12 @@ npm run dev        # veya: npm run build && npm start
 İlk başlatmada Align bir **Local owner** hesabı (`owner@align.localhost`) oluşturur ve terminalinize tek kullanımlık bir giriş bağlantısı yazdırır (aynı zamanda `data/v2/sign-in.txt` dosyasına kaydedilir). Bir çalışma alanı oluşturmak veya yerleşik **Northstar** örnek çalışma alanını incelemek için bu bağlantıyı açın.
 
 ```sh
-# 2. align CLI'yi derleyin ve yerel sunucunuzla eşleştirin
-cd packages/align-agent && npm ci && npm run build
-node dist/cli.js login --server http://127.0.0.1:3100   # kodu /app/device adresinde onaylayın
-node dist/cli.js install                                # Claude Code ve Codex hook'larını kurun
+# 2. align CLI'yi yerel sunucunuzla eşleştirin
+align login --server http://127.0.0.1:3100   # kodu /app/device adresinde onaylayın
+align install                                # Claude Code ve Codex hook'larını kurun
 
 # 3. İsteğe bağlı (macOS): Touch ID onayını, izole sandbox'ı ve Teammate Inbox'ı açın
-node dist/cli.js on
+align on
 ```
 
 Tam adım adım kılavuz (passkey'ler, ekip arkadaşlarını davet etme, MCP kurulumu ve günlük kullanım) için [docs/user/getting-started.md](../user/getting-started.md) belgesine bakın. Ortam değişkenleri, veri saklama, ekip bütçeleri, testler ve self-hosting (`HOSTED=1`) için [docs/OPERATIONS.md](../OPERATIONS.md) belgesine bakın.
@@ -193,5 +198,6 @@ Align kodlama ajanlarınızı yolda tutmanıza yardımcı oluyorsa depoya yıld�
 </p>
 
 <p align="center">
+  <a href="../../LICENSE">MIT Lisansı</a> altında yayımlanmıştır.<br>
   Liminal ekibinden <strong>Sean Nejad</strong> ve <strong>Shruti Rajagopal Nejad</strong> tarafından geliştirildi.
 </p>

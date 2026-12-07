@@ -15,6 +15,7 @@
 <p align="center">
   <a href="https://github.com/liminalworksinc/align/actions/workflows/app-tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/liminalworksinc/align/app-tests.yml?branch=main&style=flat-square&label=CI" alt="Trạng thái CI"></a>
   <a href="https://github.com/liminalworksinc/align/stargazers"><img src="https://img.shields.io/github/stars/liminalworksinc/align?style=flat-square&logo=github" alt="Sao GitHub"></a>
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT"></a>
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
   <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-Claude%20Code%20%26%20Codex-111827?style=flat-square" alt="Hoạt động với Claude Code và Codex"></a>
   <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Giao thức: MCP + OAuth"></a>
@@ -107,6 +108,11 @@ flowchart LR
 Yêu cầu **Node.js 24 trở lên**. Khởi chạy Align cục bộ trong 30 giây mà không cần tài khoản bên ngoài:
 
 ```sh
+# Cài đặt nhanh align CLI bằng một dòng lệnh (macOS / Linux, Node.js 24+)
+curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
+```
+
+```sh
 # 1. Khởi chạy ứng dụng web cục bộ (gắn cổng 127.0.0.1:3100, một tệp SQLite duy nhất trong data/)
 npm ci
 npm run dev        # hoặc: npm run build && npm start
@@ -193,5 +199,6 @@ Nếu Align giúp giữ các coding agent của bạn đi đúng hướng, hãy 
 </p>
 
 <p align="center">
+  Phát hành theo <a href="../../LICENSE">Giấy phép MIT</a>.<br>
   Xây dựng bởi <strong>Sean Nejad</strong> và <strong>Shruti Rajagopal Nejad</strong> tại Liminal.
 </p>
