@@ -4,7 +4,6 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
-import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentMayRead } from "../../hooks/siblings.ts";
@@ -265,26 +264,16 @@ function needRelay(rt: V3Runtime, deps: V3CliDeps): Relay {
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const HELPER_PACKAGE = path.join(PACKAGE_ROOT, "native", "align-confirm-helper");
 
-function resolveOptionalHelperPackage(): string | null {
-  try {
-    const req = createRequire(import.meta.url);
-    return req.resolve("@liminal/align-confirm-helper-darwin/bin/align-confirm-helper");
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Put the approval helper where the daemon looks for it. The copy comes from this package only: the built helper,
- * the bundled or optional platform package helper, or a build from its source when there is none. Nothing a caller
- * passes and nothing in the environment chooses it.
+ * the bundled copy next to dist/, or a build from its source when there is none. Nothing a caller passes and nothing
+ * in the environment (including NODE_PATH or parent node_modules) chooses it.
  */
 function installHelper(cfg: V3Config, io: Io): void {
   const target = helperBinaryPath(cfg);
   const built = path.join(HELPER_PACKAGE, ".build", "release", "align-confirm-helper");
   const bundled = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "native", "align-confirm-helper");
-  const optionalPkg = resolveOptionalHelperPackage();
-  const candidates = [built, bundled, ...(optionalPkg ? [optionalPkg] : [])];
+  const candidates = [built, bundled];
   let source = candidates.find(file => fs.existsSync(file));
   if (!source && fs.existsSync(target)) return;
   if (!source && fs.existsSync(path.join(HELPER_PACKAGE, "Package.swift"))) {

@@ -37,6 +37,7 @@ export interface ParsedAskArgs {
 export interface LocalPreparedHandoff {
   readonly payloadBytes: Buffer;
   readonly payloadDigest: string;
+  readonly redactedSummary: string;
   readonly redactions: number;
   readonly fileCount: number;
 }
@@ -166,7 +167,7 @@ export function prepareLocalHandoffBundle(parsed: Pick<ParsedAskArgs, "action" |
   }
 
   const payloadDigest = createHash("sha256").update(payloadBytes).digest("hex");
-  return { payloadBytes, payloadDigest, redactions, fileCount };
+  return { payloadBytes, payloadDigest, redactedSummary: redactedSummary.text, redactions, fileCount };
 }
 
 function resolveTargetWorkspace(ctx: Ctx, ref: string | undefined): { id: string; name: string } {
@@ -207,7 +208,7 @@ export async function cmdAsk(ctx: Ctx, argv: string[], deps: AskCommandDeps = {}
     workspace_id: ws.id,
     recipient_email: parsed.recipientEmail,
     action: parsed.action,
-    summary: parsed.summary,
+    summary: bundle.redactedSummary,
     payload_digest: bundle.payloadDigest,
     payload_bytes: bundle.payloadBytes.byteLength,
     expires_at: expiresAt,

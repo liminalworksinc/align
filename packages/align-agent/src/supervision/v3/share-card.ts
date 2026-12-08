@@ -8,7 +8,7 @@ import { listTransfers, type TransferRow } from "./receipts.ts";
 import type { V3Db } from "./store.ts";
 
 export type ApprovalAssurance = "touch-id" | "passkey" | "software-key" | "unknown";
-export type SandboxTier = "sealed_container" | "patch_worktree" | "none";
+export type SandboxTier = "sealed_container" | "patch_worktree" | "none" | "unknown";
 export type ShareCardAction = "review" | "change" | "message" | "transfer";
 
 export interface ShareCardTransfer {
@@ -63,6 +63,7 @@ const SANDBOX_LABEL: Record<SandboxTier, string> = {
   sealed_container: "Sealed no-network container",
   patch_worktree: "Isolated git worktree (zero-Docker)",
   none: "No sandbox execution",
+  unknown: "Unspecified (not recorded)",
 };
 
 const ACTION_LABEL: Record<ShareCardAction, string> = {
@@ -320,7 +321,7 @@ function readLocalApproval(db: V3Db): { keyFingerprint: string | null; assurance
     const assurance: ApprovalAssurance =
       rawAssurance === "touch-id" || rawAssurance === "passkey" || rawAssurance === "software-key"
         ? rawAssurance
-        : "touch-id";
+        : "unknown";
     return { keyFingerprint: row.device_id, assurance };
   } catch {
     return { keyFingerprint: null, assurance: "unknown" };
@@ -359,9 +360,11 @@ function readTransferContext(db: V3Db, row: TransferRow): { action: ShareCardAct
         .get(row.id) as { execution_tier?: string | null } | undefined;
       if (tierRow?.execution_tier === "sealed_container" || tierRow?.execution_tier === "patch_worktree") {
         sandboxTier = tierRow.execution_tier;
+      } else if (action === "change") {
+        sandboxTier = "unknown";
       }
     } else if (action === "change") {
-      sandboxTier = "sealed_container";
+      sandboxTier = "unknown";
     }
   } catch {
     // Keep default sandbox tier.
