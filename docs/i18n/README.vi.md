@@ -9,7 +9,7 @@
 
 <p align="center">
   <strong>Giữ mọi coding agent bám sát kế hoạch đã duyệt.</strong><br>
-  Mục tiêu nhóm có quản lý phiên bản, review Codex cô lập, chỉnh sửa sandbox có thể hoàn tác với xác nhận macOS Touch ID, và hộp thư đồng đội nhiều người dùng cho Claude Code và Codex.
+  Mục tiêu nhóm có quản lý phiên bản, review BYOK đa nhà cung cấp, sandbox không cần Docker và container cô lập có thể hoàn tác với phê duyệt đa hệ điều hành, cùng Teammate Inbox nhiều người dùng cho Claude Code, Codex, Antigravity, Cursor và Gemini CLI.
 </p>
 
 <p align="center">
@@ -17,9 +17,9 @@
   <a href="https://github.com/liminalworksinc/align/stargazers"><img src="https://img.shields.io/github/stars/liminalworksinc/align?style=flat-square&logo=github" alt="Sao GitHub"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT"></a>
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
-  <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-Claude%20Code%20%26%20Codex-111827?style=flat-square" alt="Hoạt động với Claude Code và Codex"></a>
+  <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-5%20Coding%20Harnesses-111827?style=flat-square" alt="Hoạt động với Claude Code, Codex, Antigravity, Cursor và Gemini CLI"></a>
   <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Giao thức: MCP + OAuth"></a>
-  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20macOS%20Touch%20ID-0F766E?style=flat-square" alt="Ưu tiên cục bộ: SQLite + macOS Touch ID"></a>
+  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Passkey%20%2F%20TTY-0F766E?style=flat-square" alt="Ưu tiên cục bộ: SQLite + Touch ID, Passkey và TTY"></a>
 </p>
 
 <p align="center">
@@ -27,7 +27,30 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start">Bắt đầu nhanh</a> · <a href="#how-it-works">Cách hoạt động</a> · <a href="#why-align">Tại sao chọn Align</a> · <a href="../../packages/align-agent/README.md">CLI &amp; Lệnh</a> · <a href="../MCP.md">MCP</a> · <a href="../OPERATIONS.md">Vận hành &amp; Tự lưu trữ</a> · <a href="../../SECURITY.md">Bảo mật &amp; Tin cậy</a>
+  <a href="#see-it-in-action">Xem trực quan</a> · <a href="#quick-start">Bắt đầu nhanh</a> · <a href="#how-it-works">Cách hoạt động</a> · <a href="#why-align">Tại sao chọn Align</a> · <a href="../../packages/align-agent/README.md">CLI &amp; Lệnh</a> · <a href="../MCP.md">MCP</a> · <a href="../OPERATIONS.md">Vận hành &amp; Tự lưu trữ</a> · <a href="../../SECURITY.md">Bảo mật &amp; Tin cậy</a>
+</p>
+
+---
+
+<a id="see-it-in-action"></a>
+## Xem trực quan
+
+**Trang đích công khai và bản xem trước tương tác vòng điều khiển Northstar (`/`):**
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="../assets/preview-landing-light.png">
+    <img src="../assets/preview-landing-dark.png" alt="Trang đích công khai của Align và bản xem trước tương tác vòng điều khiển Northstar" width="100%">
+  </picture>
+</p>
+
+**Teammate Inbox nhiều người dùng (`/app/inbox`) với thanh điều hướng workspace 4 mục theo chu trình hằng ngày:**
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="../assets/preview-inbox-light.png">
+    <img src="../assets/preview-inbox-dark.png" alt="Align Teammate Inbox và thanh điều hướng workspace 4 mục theo chu trình hằng ngày" width="100%">
+  </picture>
 </p>
 
 ---
@@ -39,10 +62,10 @@ Coding agent chạy rất nhanh, nhưng kế hoạch thay đổi còn nhanh hơn
 
 | Vấn đề | Khi không có Align | Khi có Align |
 | --- | --- | --- |
-| **Agent lệch kế hoạch** | Thay đổi kế hoạch nằm trong Slack hoặc Notion trong khi các phiên đang chạy vẫn bám theo đặc tả cũ. | Mục tiêu bất biến có phiên bản, nhóm phê duyệt rõ ràng, biên nhận đã đọc ở mỗi lần truy cập, và chỉ thị lập kế hoạch lại, tạm giữ (hold) hoặc dừng trực tiếp tới phiên đang chạy. |
-| **Chỉnh sửa & review thiếu kiểm soát** | Các lệnh shell chạy một lần làm biến đổi working tree mà không có nhật ký kiểm toán hay cách hoàn tác. | Review Codex cô lập và chỉnh sửa trong sandbox container được xác nhận bằng macOS Touch ID, ghi nhật ký từng byte trong `align sent` và đảo ngược bằng `align undo`. |
-| **Chi phí ẩn** | Không biết mục tiêu nào đang đốt token hay khi nào nhóm vượt ngân sách tháng. | Đo lường transcript cục bộ theo giá niêm yết, tỷ trọng mục tiêu thời gian agent theo từng mục tiêu, và ngân sách nhóm hàng tháng kèm cảnh báo 80% / 100%. |
-| **Review sao chép dán trên Slack** | Đồng đội trao đổi bản vá qua chat và ghi đè lên tệp đang làm việc của nhau. | **Teammate inbox** nhiều người dùng (`/app/inbox`) để duyệt một lần, lưu quyền, hoặc đưa các chỉnh sửa gửi đến vào một nhánh nháp mới (`align drafts`). |
+| **Agent lệch kế hoạch** | Thay đổi kế hoạch nằm trong Slack hoặc Notion trong khi các phiên đang chạy vẫn bám theo đặc tả cũ. | Mục tiêu bất biến có phiên bản, nhóm phê duyệt rõ ràng, biên nhận đã đọc ở mỗi lần truy cập, và chỉ thị lập kế hoạch lại, tạm giữ (hold) hoặc dừng trực tiếp trên Claude Code, Codex, Antigravity, Cursor và Gemini CLI. |
+| **Chỉnh sửa & review thiếu kiểm soát** | Các lệnh shell chạy một lần làm biến đổi working tree mà không có nhật ký kiểm toán hay cách hoàn tác. | Review BYOK đa nhà cung cấp (Anthropic, OpenAI hoặc endpoint tương thích OpenAI cục bộ), chỉnh sửa sandbox `patch_worktree` không cần Docker hoặc container cô lập với phê duyệt đa hệ điều hành (Touch ID, passkey hoặc TTY), biên nhận từng byte (`align sent --share-card`) và hoàn tác tức thì qua `align undo`. |
+| **Chi phí ẩn** | Không biết mục tiêu nào đang đốt token hay khi nào nhóm vượt ngân sách tháng. | Đo lường transcript cục bộ theo giá niêm yết (kèm nhãn chưa đo minh bạch với harness đóng phía cloud), tỷ trọng mục tiêu thời gian agent theo từng mục tiêu, và ngân sách nhóm hàng tháng kèm cảnh báo 80% / 100%. |
+| **Review sao chép dán trên Slack** | Đồng đội trao đổi bản vá qua chat và ghi đè lên tệp đang làm việc của nhau. | **Teammate Inbox** nhiều người dùng (`/app/inbox`) cùng liên kết mời chuyển giao không lưu mã nguồn `/app/h/<token>` để duyệt một lần, lưu quyền, hoặc đưa các chỉnh sửa gửi đến vào một nhánh nháp mới (`align drafts`). |
 
 ---
 
@@ -51,19 +74,19 @@ Coding agent chạy rất nhanh, nhưng kế hoạch thay đổi còn nhanh hơn
 <table>
   <tr>
     <td><b>Mục tiêu có phiên bản &amp; đề xuất</b></td>
-    <td>Định nghĩa mục tiêu công ty và nhóm với người phụ trách, thước đo và giới hạn rõ ràng (<code>must</code>, <code>must not</code>, <code>out of scope</code>). Bất kỳ ai cũng có thể đề xuất thay đổi tại <b>Goal proposals</b> (<code>/w/&lt;ws&gt;/requests</code>), chỉ nhóm phê duyệt mới có quyền quyết định (HTTP 403 cho mọi người khác), và <b>phê duyệt không đồng nghĩa với phát hành</b>: các phiên đang kết nối giữ nguyên phiên bản hiện tại cho đến khi người phê duyệt phát hành bản cập nhật.</td>
+    <td>Định nghĩa mục tiêu công ty và nhóm với người phụ trách, thước đo và giới hạn rõ ràng (<code>must</code>, <code>must not</code>, <code>out of scope</code>). Bất kỳ ai cũng có thể đề xuất thay đổi tại <b>Goal proposals</b> (<code>/app/w/&lt;ws&gt;/requests</code>), chỉ nhóm phê duyệt mới có quyền quyết định (HTTP 403 cho mọi người khác), và <b>phê duyệt không đồng nghĩa với phát hành</b>: các phiên đang kết nối giữ nguyên phiên bản hiện tại cho đến khi người phê duyệt phát hành bản cập nhật.</td>
   </tr>
   <tr>
-    <td><b>Hook trực tiếp cho Claude Code &amp; Codex</b></td>
-    <td>Ghép nối máy tính bằng <code>align</code> CLI không phụ thuộc ngoài, chia sẻ các phiên được chọn gắn với mục tiêu, đo lượng token tiêu thụ tại máy, và chuyển các thay đổi mục tiêu đã phát hành, yêu cầu replan/checkpoint/switch-goal, lệnh dừng và trạng thái tạm giữ fail-closed ở lời nhắc hoặc lần gọi công cụ kế tiếp.</td>
+    <td><b>Hook trực tiếp trên 5 coding harness</b></td>
+    <td>Ghép nối máy tính bằng <code>align</code> CLI không phụ thuộc ngoài để kết nối <b>Claude Code</b>, <b>OpenAI Codex</b>, <b>Antigravity</b>, <b>Cursor</b> và <b>Gemini CLI</b> (cùng OpenCode). Các hook ngoại tuyến chạy dưới ngưỡng 300 ms để đo lượng token tiêu thụ tại máy, báo cáo trung thực khả năng và mức độ thực thi của từng harness, đồng thời chuyển các thay đổi mục tiêu đã phát hành, yêu cầu replan/checkpoint/switch-goal, lệnh dừng và trạng thái tạm giữ fail-closed ở lời nhắc hoặc lần gọi công cụ kế tiếp.</td>
   </tr>
   <tr>
-    <td><b>Review Codex cô lập &amp; chỉnh sửa qua Touch ID</b></td>
-    <td>Chạy <code>align on</code> trên macOS để bật review mã Codex cô lập và chỉnh sửa trong sandbox container ngay từ ứng dụng lập trình của bạn. Mọi lượt truyền dữ liệu đều yêu cầu macOS Touch ID (hoặc mật khẩu Mac) trừ khi đã có quyền lưu sẵn, được ghi lại trong <code>align sent</code>, giới hạn qua <code>align limit</code> và hoàn tác bằng <code>align undo</code>.</td>
+    <td><b>BYOK đa nhà cung cấp, sandbox không cần Docker &amp; phê duyệt đa hệ điều hành</b></td>
+    <td>Chạy <code>align on</code> với các endpoint BYOK từ <b>Anthropic</b>, <b>OpenAI</b> hoặc <b>cục bộ / tương thích OpenAI</b> qua TLS trực tiếp (prompt không bao giờ đi qua Align). Bắt đầu ngay ở chế độ Tier 1 <b>không cần Docker</b> (<code>patch_worktree</code>) hoặc nâng cấp lên container cô lập không mạng Tier 2 (<code>align sandbox setup</code>). Mọi lượt truyền nhạy cảm đều xác nhận qua <b>macOS Touch ID</b> (Secure Enclave P-256), <b>WebAuthn passkey</b> trên trình duyệt hoặc <b>xác nhận Ed25519 TTY</b> trên Linux/SSH, ghi từng byte trong <code>align sent</code>, xuất thẻ Markdown sẵn sàng dán vào PR qua <code>align sent --share-card</code>, giới hạn chi tiêu bằng <code>align limit</code> và hoàn tác gọn gàng bằng <code>align undo</code>.</td>
   </tr>
   <tr>
-    <td><b>Teammate Inbox nhiều người dùng</b></td>
-    <td>Gửi và nhận review mã cũng như yêu cầu chỉnh sửa giữa các đồng đội trong workspace tại <code>/app/inbox</code> hoặc qua <code>align inbox</code>. Phê duyệt một lần, lưu quyền theo repo/đồng đội, từ chối, hoặc lưu các chỉnh sửa nhận được vào một nhánh nháp mới mà không chạm tới working tree của bạn.</td>
+    <td><b>Teammate Inbox nhiều người dùng &amp; chuyển giao <code>/app/h/&lt;token&gt;</code></b></td>
+    <td>Gửi và nhận review mã cũng như yêu cầu chỉnh sửa giữa các đồng đội qua <code>align ask</code>, <code>/app/inbox</code> hoặc <code>align inbox</code>. Chia sẻ liên kết mời chuyển giao không lưu byte mã nguồn <code>/app/h/&lt;token&gt;</code> với đồng đội chưa vào workspace của bạn (không tải lên bất kỳ byte mã nguồn nào cho tới khi cả hai bên xác nhận), phê duyệt một lần, lưu quyền theo repo/đồng đội, từ chối, hoặc đưa các chỉnh sửa nhận được vào một nhánh nháp mới (<code>align drafts</code>) mà không chạm tới working tree của bạn.</td>
   </tr>
   <tr>
     <td><b>Phân bổ thời gian agent &amp; ngân sách nhóm</b></td>
@@ -75,7 +98,7 @@ Coding agent chạy rất nhanh, nhưng kế hoạch thay đổi còn nhanh hơn
   </tr>
   <tr>
     <td><b>Ưu tiên cục bộ &amp; trang tin cậy tích hợp sẵn</b></td>
-    <td>Chạy cục bộ tại <code>127.0.0.1:3100</code> chỉ với một tệp SQLite duy nhất và không cần dịch vụ bên ngoài, hoặc tự lưu trữ ở chế độ hosted (<code>HOSTED=1</code>) với passkey, Google/GitHub OAuth, mã email, lưu giữ dữ liệu tự động và các trang <code>/privacy</code>, <code>/trust</code> trực tiếp dựng từ <code>docs/trust/</code>.</td>
+    <td>Chạy cục bộ tại <code>127.0.0.1:3100</code> chỉ với một tệp SQLite duy nhất và không cần dịch vụ bên ngoài (Teammate Inbox bật sẵn ngay từ đầu), hoặc tự lưu trữ ở chế độ hosted (<code>HOSTED=1</code>) với Turnstile, passkey, Google/GitHub OAuth, mã email, lưu giữ dữ liệu tự động và các trang <code>/privacy</code>, <code>/trust</code> trực tiếp dựng từ <code>docs/trust/</code>.</td>
   </tr>
 </table>
 
@@ -87,25 +110,25 @@ Coding agent chạy rất nhanh, nhưng kế hoạch thay đổi còn nhanh hơn
 ```mermaid
 flowchart LR
     People["Nhóm và Người phê duyệt (/app)"] --> Proposals["Mục tiêu có phiên bản và Đề xuất"]
-    People --> Inbox["Teammate Inbox (/app/inbox)"]
+    People --> Inbox["Teammate Inbox (/app/inbox & /app/h/token)"]
     Proposals -- "Phát hành / tạm giữ / dừng" --> CLI["align CLI và Hooks (SQLite cục bộ)"]
     Proposals -- "OAuth chỉ đọc" --> MCP["/api/mcp (Máy chủ MCP)"]
     Inbox <--> CLI
-    CLI <--> Agents["Phiên Claude Code và Codex"]
-    CLI -- "macOS Touch ID" --> Sandbox["Review Codex cô lập và Sandbox hoàn tác"]
+    CLI <--> Agents["Claude Code, Codex, Antigravity, Cursor, Gemini CLI"]
+    CLI -- "Touch ID / Passkey / TTY" --> Sandbox["Review BYOK & Sandbox không Docker / Container"]
     MCP -. "Mục tiêu, giới hạn, tóm tắt" .-> Agents
 ```
 
 1. **Con người quyết định trên ứng dụng web.** Mục tiêu mang các phiên bản bất biến, thước đo, giới hạn và tỷ trọng mục tiêu. Người phê duyệt quyết định các đề xuất và chọn thời điểm phát hành tới các phiên đang chạy.
-2. **Hook cục bộ giữ các phiên luôn đồng bộ.** Hook chỉ đọc tệp cục bộ (không bao giờ gọi mạng), kết thúc trong vòng 300 ms và kích hoạt một lượt `align sync` ngắn ở chế độ nền. Chốt dừng và trạng thái tạm giữ mục tiêu có hiệu lực fail-closed ngay lập tức.
-3. **Các hành động cục bộ nhạy cảm luôn có cổng kiểm soát.** Review Codex cô lập, chỉnh sửa trong sandbox và yêu cầu từ đồng đội được xác nhận bằng macOS Touch ID, chạy trong container cô lập, lưu đầy đủ biên nhận cục bộ và hoàn tác gọn gàng.
+2. **Hook cục bộ giữ các phiên luôn đồng bộ.** Hook ngoại tuyến trên Claude Code, Codex, Antigravity, Cursor và Gemini CLI chỉ đọc tệp cục bộ (không bao giờ gọi mạng), kết thúc trong vòng 300 ms và kích hoạt một lượt `align sync` ngắn ở chế độ nền. Chốt dừng và trạng thái tạm giữ mục tiêu có hiệu lực fail-closed ngay lập tức.
+3. **Các hành động cục bộ nhạy cảm luôn có cổng kiểm soát.** Review BYOK trực tiếp (Anthropic, OpenAI hoặc endpoint cục bộ), chỉnh sửa sandbox không cần Docker hoặc trong container cô lập, cùng các lượt chuyển giao đồng đội `/app/h/<token>` đều yêu cầu con người phê duyệt (macOS Touch ID, passkey hoặc TTY), lưu đầy đủ biên nhận cục bộ (`align sent --share-card`) và hoàn tác gọn gàng.
 
 ---
 
 <a id="quick-start"></a>
 ## Bắt đầu nhanh
 
-Yêu cầu **Node.js 24 trở lên**. Khởi chạy Align cục bộ trong 30 giây mà không cần tài khoản bên ngoài:
+Yêu cầu **Node.js 24 trở lên**. Cài đặt `align` CLI bằng một dòng lệnh, sau đó khởi chạy Align cục bộ trong 30 giây mà không cần tài khoản bên ngoài:
 
 ```sh
 # Cài đặt nhanh align CLI bằng một dòng lệnh (macOS / Linux, Node.js 24+)
@@ -119,15 +142,15 @@ npm run quickstart    # cài đặt gói phụ thuộc, khởi chạy Align và 
 # hoặc thủ công: npm ci && npm run dev
 ```
 
-Trong lần khởi chạy đầu tiên, Align tạo một tài khoản **Local owner** (`owner@align.localhost`) và in liên kết đăng nhập dùng một lần ra terminal (đồng thời lưu tại `data/v2/sign-in.txt`). Mở liên kết này để tạo workspace hoặc khám phá workspace mẫu **Northstar** có sẵn.
+Trong lần khởi chạy đầu tiên, Align phục vụ bản xem trước công khai có tương tác tại `/` (không cần đăng nhập), tạo một tài khoản **Local owner** (`owner@align.localhost`) và in liên kết đăng nhập dùng một lần ra terminal (đồng thời lưu tại `data/v2/sign-in.txt`). Mở liên kết này để tạo workspace hoặc khám phá workspace mẫu **Northstar** có sẵn.
 
 ```sh
 # 2. Ghép nối align CLI với máy chủ cục bộ của bạn
 align login --server http://127.0.0.1:3100   # phê duyệt mã tại /app/device
-align install                                # cài đặt hook cho Claude Code và Codex
+align install                                # cài đặt hook cho các harness được phát hiện (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
 
-# 3. Tùy chọn (macOS): bật xác nhận Touch ID, sandbox cô lập và Teammate Inbox
-align on
+# 3. Bật review BYOK, sandbox không cần Docker, phê duyệt đa hệ điều hành và Teammate Inbox
+align on                                     # hỗ trợ Anthropic, OpenAI hoặc endpoint tương thích OpenAI cục bộ
 ```
 
 Để xem hướng dẫn đầy đủ (passkey, mời đồng đội, thiết lập MCP và sử dụng hằng ngày), hãy đọc [docs/user/getting-started.md](../user/getting-started.md). Về biến môi trường, chính sách lưu giữ, ngân sách nhóm, kiểm thử và tự lưu trữ (`HOSTED=1`), hãy xem [docs/OPERATIONS.md](../OPERATIONS.md).
@@ -136,15 +159,18 @@ align on
 
 ## Tổng quan CLI
 
-Các lệnh cấp cao nhất cho điều phối cục bộ, quyền riêng tư, ngân sách và quy trình làm việc với đồng đội (tiền tố `align v3 <subcommand>` vẫn được giữ làm bí danh tương thích):
+Các lệnh cấp cao nhất cho điều phối cục bộ, quyền riêng tư, ngân sách và quy trình làm việc với đồng đội (chạy `align advanced` để xem các lệnh cấp thấp hơn; tiền tố `align v3 <subcommand>` vẫn được giữ làm bí danh tương thích):
 
 | Lệnh | Chức năng |
 | --- | --- |
-| `align on` | Cấu hình phê duyệt macOS Touch ID (`/app/approval-key`), khóa nhà cung cấp, image sandbox cô lập và Teammate Inbox |
-| `align sent` | Liệt kê mọi payload đã gửi khỏi máy của bạn (`align sent --show <sha256>` in chính xác từng byte) |
+| `align status` | Tóm tắt chỉ đọc thống nhất trên các workspace đã ghép nối, hook đang hoạt động, lượt review, Teammate Inbox và dịch vụ cục bộ (hỗ trợ `--json`) |
+| `align doctor` | Kiểm tra kho trạng thái cục bộ, đầu dò hook của harness, trạng thái khóa phê duyệt và kết nối trực tuyến tùy chọn (`--fix`, `--online`) |
+| `align on` | Cấu hình phê duyệt đa hệ điều hành (Touch ID / passkey / TTY), nhà cung cấp BYOK (Anthropic / OpenAI / cục bộ), sandbox không cần Docker hoặc container cô lập và Teammate Inbox |
+| `align ask <person> "<msg>"` | Gửi yêu cầu review đã ẩn thông tin nhạy cảm hoặc yêu cầu `--change` tới đồng đội, hoặc tạo liên kết mời chuyển giao không lưu mã nguồn `/app/h/<token>` |
+| `align sent` | Liệt kê mọi payload đã gửi khỏi máy của bạn (`align sent --show <sha256>` in chính xác từng byte; `align sent --share-card` in biên nhận an toàn Markdown PR không chứa mã nguồn) |
 | `align undo` | Đảo ngược chỉnh sửa sandbox gần nhất đã áp dụng trong kho lưu trữ hiện tại |
 | `align inbox` | Xem các review mã và yêu cầu chỉnh sửa gửi đến và gửi đi của đồng đội (đồng bộ với `/app/inbox`) |
-| `align approve <id>` | Phê duyệt yêu cầu từ đồng đội (xem thêm `align decline`, `align withdraw`) |
+| `align approve <id>` | Phê duyệt yêu cầu từ đồng đội hoặc thử thách TTY không giao diện đang chờ (xem thêm `align decline`, `align withdraw`) |
 | `align drafts <person> on` | Đưa các yêu cầu chỉnh sửa gửi đến từ một đồng đội vào nhánh nháp mới mà không chạm vào tệp đang làm việc của bạn |
 | `align permissions` | Liệt kê hoặc thu hồi các quyền đã lưu cho một kho lưu trữ hoặc đồng đội |
 | `align limit <dollars>` | Đặt hạn mức chi tiêu hằng ngày theo USD |
@@ -162,10 +188,10 @@ Xem [packages/align-agent/README.md](../../packages/align-agent/README.md) để
 **Những điều Align chưa làm:**
 
 - **Không xác minh bằng chứng hoặc kết quả.** Các liên kết bằng chứng được gắn nhãn theo người thêm (`self-reported` hoặc `agent-reported`) và không được kiểm chứng. Align ghi nhận lượt đọc mục tiêu và biên nhận chuyển phát, chứ không kiểm tra xem công việc của agent có đạt mục tiêu hay không.
-- **Cập nhật mục tiêu và lệnh tạm giữ chỉ tới được các phiên kết nối qua `align` CLI.** Cập nhật, yêu cầu, lệnh dừng và tạm giữ chỉ áp dụng cho phiên Claude Code và Codex có chạy hook CLI. Một ứng dụng AI chỉ kết nối qua MCP có thể đọc mục tiêu nhưng Align không thể dừng nó.
+- **Cập nhật mục tiêu và lệnh tạm giữ chỉ tới được các phiên kết nối qua `align` CLI, cùng ranh giới minh bạch theo từng harness.** Cập nhật, yêu cầu, lệnh dừng và tạm giữ chỉ áp dụng cho phiên Claude Code, Codex, Antigravity, Cursor và Gemini CLI có chạy hook CLI (các giới hạn đã biết được công bố rõ trong giao diện, chẳng hạn `WebSearch` hosted của Codex bỏ qua `PreToolUse` và mức dùng token của Cursor được đánh dấu là chưa đo cục bộ). Một ứng dụng AI chỉ kết nối qua MCP có thể đọc mục tiêu nhưng Align không thể dừng nó.
 - **Không biết ứng dụng MCP đã hành động dựa trên phiên bản mục tiêu nào.** Trang Home và Apps cho biết lần cuối ứng dụng kết nối và lần cuối đọc mục tiêu, không cho biết ứng dụng sử dụng thông tin đó ra sao.
-- **Hồ sơ quyết định mục tiêu không được ký bằng mật mã.** Hồ sơ quyết định trong workspace nằm trong cơ sở dữ liệu của Align mà không có chữ ký bên ngoài (tách biệt với chữ ký xác nhận macOS Touch ID dùng cho truyền dữ liệu cục bộ và phê duyệt teammate inbox).
-- **Chưa có nhóm bên ngoài nào hoàn tất đánh giá độc lập.** Align là một nguyên mẫu đang phát triển tích cực và chưa được triển khai cho các nhóm bên ngoài.
+- **Hồ sơ quyết định mục tiêu không được ký bằng mật mã.** Hồ sơ quyết định trong workspace nằm trong cơ sở dữ liệu của Align mà không có chữ ký bên ngoài (tách biệt với chữ ký phê duyệt phần cứng/passkey/phần mềm cục bộ dùng cho truyền dữ liệu và phê duyệt Teammate Inbox, và không bao giờ bị đánh đồng trong giao diện hay biên nhận).
+- **Chưa có nhóm bên ngoài nào hoàn tất đánh giá độc lập.** Align đang chuẩn bị cho các nhóm thử nghiệm bên ngoài Giai đoạn A (xem [docs/HOSTING.md](../HOSTING.md) và [docs/roadmap/active-work.md](../roadmap/active-work.md)).
 
 ---
 

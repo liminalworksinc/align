@@ -9,7 +9,7 @@
 
 <p align="center">
   <strong>हर coding agent को स्वीकृत योजना पर बनाए रखें।</strong><br>
-  Versioned टीम लक्ष्य, isolated Codex समीक्षाएं, macOS Touch ID से कन्फर्म किए जाने वाले undoable sandbox edits, और Claude Code व Codex के लिए multiplayer teammate inbox।
+  Claude Code, Codex, Antigravity, Cursor और Gemini CLI के लिए versioned टीम लक्ष्य, multi-provider BYOK समीक्षाएं, cross-OS स्वीकृति के साथ zero-Docker व sealed-container undoable sandboxes, और multiplayer Teammate Inbox।
 </p>
 
 <p align="center">
@@ -17,9 +17,9 @@
   <a href="https://github.com/liminalworksinc/align/stargazers"><img src="https://img.shields.io/github/stars/liminalworksinc/align?style=flat-square&logo=github" alt="GitHub stars"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT"></a>
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
-  <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-Claude%20Code%20%26%20Codex-111827?style=flat-square" alt="Claude Code और Codex के साथ काम करता है"></a>
+  <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-5%20Coding%20Harnesses-111827?style=flat-square" alt="Claude Code, Codex, Antigravity, Cursor और Gemini CLI के साथ काम करता है"></a>
   <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protocol: MCP + OAuth"></a>
-  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20macOS%20Touch%20ID-0F766E?style=flat-square" alt="Local-First: SQLite + macOS Touch ID"></a>
+  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Passkey%20%2F%20TTY-0F766E?style=flat-square" alt="Local-First: SQLite + Touch ID, Passkey और TTY"></a>
 </p>
 
 <p align="center">
@@ -27,7 +27,30 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start">त्वरित शुरुआत</a> · <a href="#how-it-works">यह कैसे काम करता है</a> · <a href="#why-align">Align क्यों</a> · <a href="../../packages/align-agent/README.md">CLI और कमांड</a> · <a href="../MCP.md">MCP</a> · <a href="../OPERATIONS.md">संचालन और Self-Hosting</a> · <a href="../../SECURITY.md">सुरक्षा और भरोसा</a>
+  <a href="#see-it-in-action">लाइव झलक</a> · <a href="#quick-start">त्वरित शुरुआत</a> · <a href="#how-it-works">यह कैसे काम करता है</a> · <a href="#why-align">Align क्यों</a> · <a href="../../packages/align-agent/README.md">CLI और कमांड</a> · <a href="../MCP.md">MCP</a> · <a href="../OPERATIONS.md">संचालन और Self-Hosting</a> · <a href="../../SECURITY.md">सुरक्षा और भरोसा</a>
+</p>
+
+---
+
+<a id="see-it-in-action"></a>
+## लाइव झलक
+
+**पब्लिक लैंडिंग पेज और इंटरैक्टिव Northstar कंट्रोल-लूप प्रीव्यू (`/`):**
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="../assets/preview-landing-light.png">
+    <img src="../assets/preview-landing-dark.png" alt="Align पब्लिक लैंडिंग पेज और इंटरैक्टिव Northstar कंट्रोल-लूप प्रीव्यू" width="100%">
+  </picture>
+</p>
+
+**4-आइटम डेली-लूप वर्कस्पेस नेविगेशन के साथ मल्टीप्लेयर Teammate Inbox (`/app/inbox`):**
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="../assets/preview-inbox-light.png">
+    <img src="../assets/preview-inbox-dark.png" alt="Align Teammate Inbox और 4-आइटम डेली-लूप वर्कस्पेस नेविगेशन" width="100%">
+  </picture>
 </p>
 
 ---
@@ -39,10 +62,10 @@ Coding agents तेजी से काम करते हैं, और य�
 
 | समस्या | Align के बिना | Align के साथ |
 | --- | --- | --- |
-| **Agent का भटकना** | योजना में बदलाव Slack या Notion में पड़े रहते हैं जबकि चल रहे sessions पुराने spec पर काम करते रहते हैं। | Immutable versioned लक्ष्य, स्पष्ट approval sets, हर read पर delivery receipts, और चल रहे sessions में लाइव replan, hold या stop निर्देश। |
-| **बिना नियंत्रण edits और समीक्षाएं** | एक बार के shell runs बिना audit trail या rollback के आपके working tree को बदल देते हैं। | Isolated Codex समीक्षाएं और macOS Touch ID से कन्फर्म होने वाले container sandbox edits, जो `align sent` में बाइट-दर-बाइट लॉग होते हैं और `align undo` से वापस किए जा सकते हैं। |
-| **अदृश्य खर्च** | यह नहीं पता चलता कि कौन से लक्ष्य tokens खर्च कर रहे हैं या टीम कब अपना मासिक बजट पार कर लेती है। | List price पर लोकल transcript metering, लक्ष्य स्तर पर agent-time लक्ष्य हिस्सेदारी, और 80% / 100% सूचनाओं के साथ मासिक टीम बजट। |
-| **Slack कॉपी-पेस्ट समीक्षाएं** | Teammates चैट में पैच भेजते हैं और एक-दूसरे की वर्किंग फाइलों को ओवरराइट कर देते हैं। | Multiplayer **Teammate inbox** (`/app/inbox`), जिससे एक बार मंज़ूरी दें, अनुमतियां सेव करें, या आने वाले edits को नई draft branch (`align drafts`) पर उतारें। |
+| **Agent का भटकना** | योजना में बदलाव Slack या Notion में पड़े रहते हैं जबकि चल रहे sessions पुराने spec पर काम करते रहते हैं। | Immutable versioned लक्ष्य, स्पष्ट approval sets, हर read पर delivery receipts, और Claude Code, Codex, Antigravity, Cursor व Gemini CLI में लाइव replan, hold या stop निर्देश। |
+| **बिना नियंत्रण edits और समीक्षाएं** | एक बार के shell runs बिना audit trail या rollback के आपके working tree को बदल देते हैं। | Multi-provider BYOK समीक्षाएं (Anthropic, OpenAI, या लोकल OpenAI-compatible endpoints), cross-OS स्वीकृति (Touch ID, passkey या TTY) के साथ zero-Docker `patch_worktree` या sealed-container sandbox edits, बाइट-दर-बाइट रसीदें (`align sent --share-card`), और तुरंत `align undo`। |
+| **अदृश्य खर्च** | यह नहीं पता चलता कि कौन से लक्ष्य tokens खर्च कर रहे हैं या टीम कब अपना मासिक बजट पार कर लेती है। | List price पर लोकल transcript metering (जहां harness क्लाउड-ओपेक है वहां स्पष्ट unmetered लेबल के साथ), लक्ष्य स्तर पर agent-time लक्ष्य हिस्सेदारी, और 80% / 100% सूचनाओं के साथ मासिक टीम बजट। |
+| **Slack कॉपी-पेस्ट समीक्षाएं** | Teammates चैट में पैच भेजते हैं और एक-दूसरे की वर्किंग फाइलों को ओवरराइट कर देते हैं। | Multiplayer **Teammate Inbox** (`/app/inbox`) और zero-bytes-at-rest `/app/h/<token>` हैंडऑफ़ आमंत्रण लिंक, जिनसे एक बार मंज़ूरी दें, अनुमतियां सेव करें, या आने वाले edits को नई draft branch (`align drafts`) पर उतारें। |
 
 ---
 
@@ -51,19 +74,19 @@ Coding agents तेजी से काम करते हैं, और य�
 <table>
   <tr>
     <td><b>Versioned लक्ष्य और प्रस्ताव</b></td>
-    <td>स्पष्ट मालिकों, मापदंडों और सीमाओं (<code>must</code>, <code>must not</code>, <code>out of scope</code>) के साथ कंपनी और टीम के लक्ष्य परिभाषित करें। कोई भी <b>Goal proposals</b> (<code>/w/&lt;ws&gt;/requests</code>) पर बदलाव का प्रस्ताव दे सकता है, निर्णय केवल approval set लेता है (बाकी सभी के लिए HTTP 403), और <b>स्वीकृति का अर्थ लॉन्च नहीं है</b>: कनेक्टेड sessions मौजूदा संस्करण पर ही रहते हैं जब तक कोई अनुमोदक अपडेट लॉन्च न करे।</td>
+    <td>स्पष्ट मालिकों, मापदंडों और सीमाओं (<code>must</code>, <code>must not</code>, <code>out of scope</code>) के साथ कंपनी और टीम के लक्ष्य परिभाषित करें। कोई भी <b>Goal proposals</b> (<code>/app/w/&lt;ws&gt;/requests</code>) पर बदलाव का प्रस्ताव दे सकता है, निर्णय केवल approval set लेता है (बाकी सभी के लिए HTTP 403), और <b>स्वीकृति का अर्थ लॉन्च नहीं है</b>: कनेक्टेड sessions मौजूदा संस्करण पर ही रहते हैं जब तक कोई अनुमोदक अपडेट लॉन्च न करे।</td>
   </tr>
   <tr>
-    <td><b>लाइव Claude Code और Codex hooks</b></td>
-    <td>बिना बाहरी निर्भरता वाले <code>align</code> CLI से अपने कंप्यूटर को पेयर करें, चुने हुए sessions को किसी लक्ष्य के साथ साझा करें, लोकल स्तर पर token उपयोग मापें, और अगले प्रॉम्प्ट या टूल कॉल पर लॉन्च किए गए लक्ष्य अंतर (deltas), replan/checkpoint/switch-goal अनुरोध, stops और fail-closed goal holds पहुंचाएं।</td>
+    <td><b>5 कोडिंग हार्नेस में लाइव hooks</b></td>
+    <td>बिना बाहरी निर्भरता वाले <code>align</code> CLI से अपने कंप्यूटर को पेयर करें और <b>Claude Code</b>, <b>OpenAI Codex</b>, <b>Antigravity</b>, <b>Cursor</b> व <b>Gemini CLI</b> (साथ ही OpenCode) को जोड़ें। ऑफ़लाइन hooks 300 ms की समय-सीमा के भीतर चलकर लोकल token उपयोग मापते हैं, स्पष्ट क्षमता और प्रवर्तन स्थिति रिपोर्ट करते हैं, और अगले प्रॉम्प्ट या टूल कॉल पर लॉन्च किए गए लक्ष्य अंतर (deltas), replan/checkpoint/switch-goal अनुरोध, stops तथा fail-closed goal holds पहुंचाते हैं।</td>
   </tr>
   <tr>
-    <td><b>Isolated Codex समीक्षाएं और Touch ID edits</b></td>
-    <td>अपने कोडिंग ऐप से ही isolated Codex कोड समीक्षाएं और container sandbox edits सक्षम करने के लिए macOS पर <code>align on</code> चलाएं। जब तक सेव की गई अनुमति न हो, हर ट्रांसफर के लिए macOS Touch ID (या Mac पासवर्ड) जरूरी है; यह <code>align sent</code> में लॉग होता है, <code>align limit</code> से सीमित किया जाता है और <code>align undo</code> से वापस किया जा सकता है।</td>
+    <td><b>Multi-provider BYOK, zero-Docker sandbox और cross-OS स्वीकृति</b></td>
+    <td>डायरेक्ट TLS के ज़रिए <b>Anthropic</b>, <b>OpenAI</b> या <b>लोकल / OpenAI-compatible</b> BYOK endpoints के साथ <code>align on</code> चलाएं (प्रॉम्प्ट कभी Align से प्रॉक्सी नहीं होते)। तुरंत <b>zero-Docker</b> Tier 1 (<code>patch_worktree</code>) मोड में शुरू करें या बिना नेटवर्क वाले Tier 2 sealed container (<code>align sandbox setup</code>) पर अपग्रेड करें। हर संवेदनशील ट्रांसफर की पुष्टि <b>macOS Touch ID</b> (Secure Enclave P-256), ब्राउज़र <b>WebAuthn passkey</b> या Linux/SSH <b>Ed25519 TTY पुष्टि</b> से होती है, यह <code>align sent</code> में बाइट-दर-बाइट लॉग होता है, <code>align sent --share-card</code> से PR-रेडी Markdown कार्ड एक्सपोर्ट करता है, <code>align limit</code> से खर्च सीमित करता है और <code>align undo</code> से साफ तरीके से वापस हो जाता है।</td>
   </tr>
   <tr>
-    <td><b>Multiplayer Teammate Inbox</b></td>
-    <td><code>/app/inbox</code> पर या <code>align inbox</code> के जरिए workspace के teammates के बीच कोड समीक्षाएं और edit अनुरोध भेजें व प्राप्त करें। एक बार मंज़ूरी दें, किसी repo या teammate के लिए अनुमति सेव करें, अस्वीकार करें, या अपने working tree को छुए बिना आने वाले edits को नई draft branch पर सेव करें।</td>
+    <td><b>Multiplayer Teammate Inbox और <code>/app/h/&lt;token&gt;</code> हैंडऑफ़</b></td>
+    <td><code>align ask</code>, <code>/app/inbox</code> या <code>align inbox</code> के जरिए teammates के बीच कोड समीक्षाएं और edit अनुरोध भेजें व प्राप्त करें। जो teammates अभी आपके workspace में नहीं हैं, उनके साथ zero-bytes-at-rest <code>/app/h/&lt;token&gt;</code> हैंडऑफ़ आमंत्रण लिंक साझा करें (जब तक दोनों पक्ष पुष्टि न करें, शून्य सोर्स बाइट अपलोड होते हैं), एक बार मंज़ूरी दें, किसी repo/teammate के लिए अनुमति सेव करें, अस्वीकार करें, या अपने working tree को छुए बिना आने वाले edits को नई draft branch (<code>align drafts</code>) पर उतारें।</td>
   </tr>
   <tr>
     <td><b>Agent-time आवंटन और टीम बजट</b></td>
@@ -75,7 +98,7 @@ Coding agents तेजी से काम करते हैं, और य�
   </tr>
   <tr>
     <td><b>Local-first और इन-बिल्ट ट्रस्ट पेज</b></td>
-    <td>एक एकल SQLite फ़ाइल और शून्य बाहरी निर्भरताओं के साथ <code>127.0.0.1:3100</code> पर लोकली चलता है, या hosted मोड (<code>HOSTED=1</code>) में passkeys, Google/GitHub OAuth, ईमेल कोड, स्वचालित रिटेंशन, और <code>docs/trust/</code> से बने लाइव <code>/privacy</code> व <code>/trust</code> पेजों के साथ self-host किया जा सकता है।</td>
+    <td>एक एकल SQLite फ़ाइल और शून्य बाहरी निर्भरताओं के साथ <code>127.0.0.1:3100</code> पर लोकली चलता है (Teammate Inbox शुरू से ही सक्षम), या hosted मोड (<code>HOSTED=1</code>) में Turnstile, passkeys, Google/GitHub OAuth, ईमेल कोड, स्वचालित रिटेंशन, और <code>docs/trust/</code> से बने लाइव <code>/privacy</code> व <code>/trust</code> पेजों के साथ self-host किया जा सकता है।</td>
   </tr>
 </table>
 
@@ -87,25 +110,25 @@ Coding agents तेजी से काम करते हैं, और य�
 ```mermaid
 flowchart LR
     People["टीम और अनुमोदक (/app)"] --> Proposals["Versioned लक्ष्य और प्रस्ताव"]
-    People --> Inbox["Teammate Inbox (/app/inbox)"]
+    People --> Inbox["Teammate Inbox (/app/inbox & /app/h/token)"]
     Proposals -- "लॉन्च / hold / stop" --> CLI["align CLI और Hooks (Local SQLite)"]
     Proposals -- "Read-only OAuth" --> MCP["/api/mcp (MCP सर्वर)"]
     Inbox <--> CLI
-    CLI <--> Agents["Claude Code और Codex Sessions"]
-    CLI -- "macOS Touch ID" --> Sandbox["Isolated Codex समीक्षा और Undoable Sandbox"]
+    CLI <--> Agents["Claude Code, Codex, Antigravity, Cursor, Gemini CLI"]
+    CLI -- "Touch ID / Passkey / TTY" --> Sandbox["BYOK समीक्षा और Zero-Docker / Container Sandbox"]
     MCP -. "लक्ष्य, सीमाएं, briefs" .-> Agents
 ```
 
 1. **लोग वेब ऐप में निर्णय लेते हैं।** लक्ष्यों में immutable संस्करण, मापदंड, सीमाएं और लक्ष्य हिस्सेदारी होती है। अनुमोदक प्रस्तावों पर फैसला लेते हैं और तय करते हैं कि उन्हें चल रहे sessions में कब लॉन्च करना है।
-2. **लोकल hooks sessions को सिंक में रखते हैं।** Hooks केवल लोकल फाइलें पढ़ते हैं (कभी नेटवर्क नहीं), 300 ms के भीतर बाहर निकलते हैं, और बैकग्राउंड में एक छोटा वन-पास `align sync` चलाते हैं। Stop latches और goal holds तुरंत fail-closed लागू होते हैं।
-3. **संवेदनशील लोकल क्रियाएं सुरक्षित रहती हैं।** Isolated Codex समीक्षाएं, sandbox edits और teammate अनुरोध macOS Touch ID से कन्फर्म होते हैं, isolated containers में चलते हैं, पूर्ण लोकल रसीदें रखते हैं और साफ तरीके से undo हो जाते हैं।
+2. **लोकल hooks sessions को सिंक में रखते हैं।** Claude Code, Codex, Antigravity, Cursor और Gemini CLI में ऑफ़लाइन hooks केवल लोकल फाइलें पढ़ते हैं (कभी नेटवर्क नहीं), 300 ms के भीतर बाहर निकलते हैं, और बैकग्राउंड में एक छोटा वन-पास `align sync` चलाते हैं। Stop latches और goal holds तुरंत fail-closed लागू होते हैं।
+3. **संवेदनशील लोकल क्रियाएं सुरक्षित रहती हैं।** डायरेक्ट BYOK समीक्षाएं (Anthropic, OpenAI या लोकल endpoints), zero-Docker या sealed-container sandbox edits, और `/app/h/<token>` teammate हैंडऑफ़ के लिए मानव स्वीकृति (macOS Touch ID, passkey या TTY) जरूरी है, ये पूर्ण लोकल रसीदें (`align sent --share-card`) रिकॉर्ड करते हैं और साफ तरीके से undo हो जाते हैं।
 
 ---
 
 <a id="quick-start"></a>
 ## त्वरित शुरुआत
 
-इसके लिए **Node.js 24 या नया संस्करण** आवश्यक है। बिना किसी बाहरी खाते के 30 सेकंड में Align को लोकली शुरू करें:
+इसके लिए **Node.js 24 या नया संस्करण** आवश्यक है। एक लाइन में `align` CLI इंस्टॉल करें, फिर बिना किसी बाहरी खाते के 30 सेकंड में Align को लोकली शुरू करें:
 
 ```sh
 # एक-लाइन CLI इंस्टॉल (macOS / Linux, Node.js 24+)
@@ -115,19 +138,19 @@ curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/
 ```sh
 # 1. लोकल वेब ऐप शुरू करें (127.0.0.1:3100 पर बाइंड होता है, data/ में एकल SQLite फ़ाइल)
 cd ~/.align-app
-npm run quickstart    # निर्भरताएँ इंस्टॉल करता है, Align शुरू करता है और साइन-इन लिंक खोलता है
+npm run quickstart    # निर्भरताएँ इंस्टॉल करता है, Align शुरू करता है और प्री-फ़िल्ड साइन-इन लिंक खोलता है
 # या मैन्युअल रूप से: npm ci && npm run dev
 ```
 
-पहली बार शुरू होने पर, Align एक **Local owner** खाता (`owner@align.localhost`) बनाता है और आपके टर्मिनल में एक वन-टाइम साइन-इन लिंक प्रिंट करता है (यह `data/v2/sign-in.txt` में भी सेव होता है)। नया workspace बनाने या इन-बिल्ट **Northstar** सैंपल workspace देखने के लिए इसे खोलें।
+पहली बार शुरू होने पर, Align `/` पर इंटरैक्टिव पब्लिक प्रीव्यू दिखाता है (लॉगिन की आवश्यकता नहीं), एक **Local owner** खाता (`owner@align.localhost`) बनाता है, और आपके टर्मिनल में एक वन-टाइम साइन-इन लिंक प्रिंट करता है (यह `data/v2/sign-in.txt` में भी सेव होता है)। नया workspace बनाने या इन-बिल्ट **Northstar** सैंपल workspace देखने के लिए इसे खोलें।
 
 ```sh
 # 2. align CLI को अपने लोकल सर्वर से पेयर करें
 align login --server http://127.0.0.1:3100   # /app/device पर कोड स्वीकृत करें
-align install                                # Claude Code और Codex hooks इंस्टॉल करें
+align install                                # पहचाने गए हार्नेस के लिए hooks इंस्टॉल करें (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
 
-# 3. वैकल्पिक (macOS): Touch ID स्वीकृति, isolated sandbox और Teammate Inbox चालू करें
-align on
+# 3. BYOK समीक्षाएं, zero-Docker sandbox, cross-OS स्वीकृति और Teammate Inbox चालू करें
+align on                                     # Anthropic, OpenAI या लोकल OpenAI-compatible endpoints का समर्थन
 ```
 
 पूर्ण गाइड (passkeys, teammates को आमंत्रित करना, MCP सेटअप और दैनिक उपयोग) के लिए [docs/user/getting-started.md](../user/getting-started.md) देखें। Environment variables, रिटेंशन, टीम बजट, टेस्ट और self-hosting (`HOSTED=1`) के लिए [docs/OPERATIONS.md](../OPERATIONS.md) देखें।
@@ -136,15 +159,18 @@ align on
 
 ## एक नज़र में CLI
 
-लोकल समन्वय, गोपनीयता, बजट और teammate वर्कफ़्लो के लिए प्रमुख कमांड (संगतता के लिए `align v3 <subcommand>` प्रीफ़िक्स अभी भी उपलब्ध है):
+लोकल समन्वय, गोपनीयता, बजट और teammate वर्कफ़्लो के लिए प्रमुख कमांड (निम्न-स्तरीय कमांड के लिए `align advanced` चलाएं; संगतता के लिए `align v3 <subcommand>` प्रीफ़िक्स अभी भी उपलब्ध है):
 
 | कमांड | यह क्या करता है |
 | --- | --- |
-| `align on` | macOS Touch ID स्वीकृति (`/app/approval-key`), प्रोवाइडर कुंजी, isolated sandbox इमेज और Teammate Inbox कॉन्फ़िगर करें |
-| `align sent` | आपके कंप्यूटर से बाहर भेजे गए हर पेलोड की सूची देखें (`align sent --show <sha256>` सटीक बाइट्स दिखाता है) |
+| `align status` | पेयर किए गए workspaces, सक्रिय hooks, समीक्षाओं, Teammate Inbox और लोकल सेवा का एकीकृत रीड-ओनली सारांश (`--json` समर्थित) |
+| `align doctor` | लोकल स्टेट स्टोर्स, हार्नेस hook प्रोब्स, स्वीकृति कुंजी की स्थिति और वैकल्पिक ऑनलाइन कनेक्टिविटी की जांच करें (`--fix`, `--online`) |
+| `align on` | Cross-OS स्वीकृति (Touch ID / passkey / TTY), BYOK प्रोवाइडर (Anthropic / OpenAI / लोकल), zero-Docker या sealed-container sandbox और Teammate Inbox कॉन्फ़िगर करें |
+| `align ask <person> "<msg>"` | किसी teammate को redacted समीक्षा या `--change` अनुरोध भेजें या zero-bytes-at-rest `/app/h/<token>` हैंडऑफ़ आमंत्रण लिंक बनाएं |
+| `align sent` | आपके कंप्यूटर से बाहर भेजे गए हर पेलोड की सूची देखें (`align sent --show <sha256>` सटीक बाइट्स दिखाता है; `align sent --share-card` बिना कोड वाली Markdown PR सुरक्षा रसीद प्रिंट करता है) |
 | `align undo` | वर्तमान रिपॉजिटरी में लागू सबसे हालिया sandbox edit को वापस लें |
 | `align inbox` | आने और जाने वाली teammate कोड समीक्षाएं और edit अनुरोध देखें (`/app/inbox` के समान) |
-| `align approve <id>` | किसी teammate अनुरोध को स्वीकृत करें (`align decline`, `align withdraw` भी देखें) |
+| `align approve <id>` | किसी teammate अनुरोध या लंबित headless TTY चुनौती को स्वीकृत करें (`align decline`, `align withdraw` भी देखें) |
 | `align drafts <person> on` | अपनी वर्किंग फाइलों को छुए बिना किसी teammate के आने वाले edit अनुरोधों को नई draft branch पर उतारें |
 | `align permissions` | किसी रिपॉजिटरी या teammate के लिए सेव की गई अनुमतियां देखें या रद्द करें |
 | `align limit <dollars>` | USD में अपनी दैनिक खर्च सीमा सेट करें |
@@ -162,10 +188,10 @@ align on
 **Align अभी क्या नहीं करता:**
 
 - **यह साक्ष्य या परिणामों का सत्यापन नहीं करता।** साक्ष्य लिंक इस आधार पर लेबल किए जाते हैं कि उन्हें किसने जोड़ा (`self-reported` या `agent-reported`) और उनकी जांच नहीं की जाती। Align लक्ष्य के पठन और डिलीवरी रसीदें रिकॉर्ड करता है, यह नहीं कि agent का काम लक्ष्य पर खरा उतरा या नहीं।
-- **लक्ष्य अपडेट और holds केवल `align` CLI से जुड़े sessions तक पहुंचते हैं।** अपडेट, अनुरोध, stops और holds केवल CLI hooks चलाने वाले Claude Code और Codex sessions तक पहुंचते हैं। केवल MCP के माध्यम से जुड़ा कोई AI ऐप लक्ष्य पढ़ सकता है, लेकिन Align उसे रोक नहीं सकता।
+- **लक्ष्य अपडेट और holds केवल `align` CLI से जुड़े sessions तक पहुंचते हैं, और हर हार्नेस की सीमाएं स्पष्ट रूप से बताई जाती हैं।** अपडेट, अनुरोध, stops और holds केवल CLI hooks चलाने वाले Claude Code, Codex, Antigravity, Cursor और Gemini CLI sessions तक पहुंचते हैं (ज्ञात सीमाएं UI में स्पष्ट रूप से दिखाई जाती हैं, जैसे Codex hosted `WebSearch` का `PreToolUse` को बायपास करना और Cursor token उपयोग का लोकली unmetered चिह्नित होना)। केवल MCP के माध्यम से जुड़ा कोई AI ऐप लक्ष्य पढ़ सकता है, लेकिन Align उसे रोक नहीं सकता।
 - **इसे नहीं पता होता कि किसी MCP ऐप ने लक्ष्य के किस संस्करण पर काम किया।** Home और Apps दिखाते हैं कि कोई ऐप आखिरी बार कब कनेक्ट हुआ और उसने आखिरी बार लक्ष्य कब पढ़े, यह नहीं कि उसने उनका उपयोग कैसे किया।
-- **लक्ष्य निर्णय रिकॉर्ड क्रिप्टोग्राफ़िक रूप से हस्ताक्षरित नहीं हैं।** Workspace निर्णय रिकॉर्ड बिना बाहरी हस्ताक्षर के Align के डेटाबेस में रहते हैं (यह लोकल ट्रांसफर और teammate inbox स्वीकृतियों के लिए उपयोग होने वाले macOS Touch ID पुष्टिकरण हस्ताक्षरों से अलग है)।
-- **अभी तक किसी बाहरी टीम ने स्वतंत्र मूल्यांकन पूरा नहीं किया है।** Align एक सक्रिय प्रोटोटाइप है जिसे अभी बाहरी टीमों के लिए डिप्लॉय नहीं किया गया है।
+- **लक्ष्य निर्णय रिकॉर्ड क्रिप्टोग्राफ़िक रूप से हस्ताक्षरित नहीं हैं।** Workspace निर्णय रिकॉर्ड बिना बाहरी हस्ताक्षर के Align के डेटाबेस में रहते हैं (यह लोकल ट्रांसफर और Teammate Inbox स्वीकृतियों के लिए उपयोग होने वाले हार्डवेयर / passkey / सॉफ़्टवेयर स्वीकृति हस्ताक्षरों से अलग है, और UI या रसीदों में कभी भी दोनों को आपस में मिलाया नहीं जाता)।
+- **अभी तक किसी बाहरी टीम ने स्वतंत्र मूल्यांकन पूरा नहीं किया है।** Align Phase A बाहरी पायलट टीमों के लिए तैयारी कर रहा है ([docs/HOSTING.md](../HOSTING.md) और [docs/roadmap/active-work.md](../roadmap/active-work.md) देखें)।
 
 ---
 

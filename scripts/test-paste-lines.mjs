@@ -170,13 +170,14 @@ const NO_RELEASE_CLI = `For goal context inside Claude Code and Codex sessions, 
 // The no-administrator install (first-time tester report: `npm install -g` failed with EACCES): into ~/.local, then
 // align by its full path.
 const LOCAL = `npm install --global --prefix "$HOME/.local" ./liminal-align-agent-0.2.0.tgz && "$HOME/.local/bin/align" install && "$HOME/.local/bin/align" login`;
-// The published release (immutable, https://github.com/liminalworksinc/align/releases/tag/agent-v0.2.0): its asset's
+// The published release (https://github.com/liminalworksinc/align/releases/tag/agent-v0.3.0): its asset's
 // sha256 as checked against the downloaded asset and its build attestation.
-const PUBLISHED = { version: "0.2.0", sha256: "b36a1f0b358e13f9a406699310fa4407cddae79a33a60de3aabdeada2c4d4a74" };
+const PUBLISHED = { version: "0.3.0", sha256: "8e82c5c4b773fd19f8fc7f7a1869c35734d9b0a5451ff537fb54d9ea3ac33294" };
+const PUBLISHED_LOCAL = `npm install --global --prefix "$HOME/.local" ./liminal-align-agent-0.3.0.tgz && "$HOME/.local/bin/align" install && "$HOME/.local/bin/align" login`;
 check(
-  "the align CLI switch names the published release agent-v0.2.0: the Apps tab line pins its URL and checksum and installs into ~/.local (no administrator rights); the view says what the approval page asks and how to check it worked, points at the align CLI when there is no line, and shows step 5 only with one",
+  "the align CLI switch names the published release agent-v0.3.0: the Apps tab line pins its URL and checksum and installs into ~/.local (no administrator rights); the view says what the approval page asks and how to check it worked, points at the align CLI when there is no line, and shows step 5 only with one",
   JSON.stringify(AGENT_RELEASE) === JSON.stringify(PUBLISHED) &&
-    agentInstallLine(URL) === `curl -fsSLO ${AGENT_REPO}/releases/download/agent-v0.2.0/liminal-align-agent-0.2.0.tgz && echo '${PUBLISHED.sha256}  liminal-align-agent-0.2.0.tgz' | shasum -a 256 -c && ${LOCAL} --server 'http://127.0.0.1:3331'` &&
+    agentInstallLine(URL) === `curl -fsSLO ${AGENT_REPO}/releases/download/agent-v0.3.0/liminal-align-agent-0.3.0.tgz && echo '${PUBLISHED.sha256}  liminal-align-agent-0.3.0.tgz' | shasum -a 256 -c && ${PUBLISHED_LOCAL} --server 'http://127.0.0.1:3331'` &&
     agentInstallLine(`${HOSTED_ORIGIN}/api/mcp`)?.endsWith(`&& "$HOME/.local/bin/align" install && "$HOME/.local/bin/align" login`) === true &&
     !/ -g |sudo/.test(agentInstallLine(URL) ?? "sudo") &&
     agentInstallLine(URL, null) === null &&
