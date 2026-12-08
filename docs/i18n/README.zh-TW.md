@@ -9,7 +9,7 @@
 
 <p align="center">
   <strong>讓每個程式開發 Agent 始終依循核准的計畫推進。</strong><br>
-  專為 Claude Code 與 Codex 打造的版本化團隊目標、隔離式 Codex 程式碼審查、經 macOS Touch ID 確認且可復原的沙盒編輯，以及多人協作的團隊成員收件匣（Teammate Inbox）。
+  專為 Claude Code、Codex、Antigravity、Cursor 與 Gemini CLI 打造的版本化團隊目標、多供應商 BYOK 程式碼審查、支援跨系統核准的零 Docker 與封閉容器可復原沙盒，以及多人協作的團隊成員收件匣（Teammate Inbox）。
 </p>
 
 <p align="center">
@@ -17,9 +17,9 @@
   <a href="https://github.com/liminalworksinc/align/stargazers"><img src="https://img.shields.io/github/stars/liminalworksinc/align?style=flat-square&logo=github" alt="GitHub stars"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT"></a>
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
-  <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-Claude%20Code%20%26%20Codex-111827?style=flat-square" alt="Works with Claude Code and Codex"></a>
+  <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-5%20Coding%20Harnesses-111827?style=flat-square" alt="支援 Claude Code、Codex、Antigravity、Cursor 與 Gemini CLI"></a>
   <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protocol: MCP + OAuth"></a>
-  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20macOS%20Touch%20ID-0F766E?style=flat-square" alt="Local-First: SQLite + macOS Touch ID"></a>
+  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Passkey%20%2F%20TTY-0F766E?style=flat-square" alt="Local-First: SQLite + Touch ID、Passkey 與 TTY"></a>
 </p>
 
 <p align="center">
@@ -27,7 +27,30 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start">快速上手</a> · <a href="#how-it-works">運作方式</a> · <a href="#why-align">為什麼需要 Align</a> · <a href="../../packages/align-agent/README.md">CLI 與指令</a> · <a href="../MCP.md">MCP</a> · <a href="../OPERATIONS.md">維運與自架部署</a> · <a href="../../SECURITY.md">資安與信任</a>
+  <a href="#see-it-in-action">實機預覽</a> · <a href="#quick-start">快速上手</a> · <a href="#how-it-works">運作方式</a> · <a href="#why-align">為什麼需要 Align</a> · <a href="../../packages/align-agent/README.md">CLI 與指令</a> · <a href="../MCP.md">MCP</a> · <a href="../OPERATIONS.md">維運與自架部署</a> · <a href="../../SECURITY.md">資安與信任</a>
+</p>
+
+---
+
+<a id="see-it-in-action"></a>
+## 實機預覽
+
+**公開首頁與互動式 Northstar 控制迴圈預覽（`/`）：**
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="../assets/preview-landing-light.png">
+    <img src="../assets/preview-landing-dark.png" alt="Align 公開首頁與互動式 Northstar 控制迴圈預覽" width="100%">
+  </picture>
+</p>
+
+**多人協作團隊成員收件匣（`/app/inbox`）與 4 項日常工作循環導覽：**
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="../assets/preview-inbox-light.png">
+    <img src="../assets/preview-inbox-dark.png" alt="Align 團隊成員收件匣與 4 項日常工作循環導覽" width="100%">
+  </picture>
 </p>
 
 ---
@@ -35,14 +58,14 @@
 <a id="why-align"></a>
 ## 為什麼需要 Align？
 
-程式開發 Agent 推進得很快，但團隊的計畫變得更快。一旦缺少共用的控制層，執行中的工作階段就會偏離最新規格、程式碼變更未經審查直接落地、Token 花費要等到月底帳單寄來才曝光，而跨成員的 Agent 協作更會退化成在 Slack 上互貼 diff。
+程式開發 Agent 推進得很快，但團隊的計畫變得更快。一旦缺少共用的控制層，執行中的工作階段就會偏離昨天的舊規格、程式碼變更未經審查直接落地、Token 花費要等到月底帳單寄來才曝光，而跨成員的 Agent 協作更會退化成在 Slack 上互貼 diff。
 
 | 常見痛點 | 沒有 Align | 使用 Align |
 | --- | --- | --- |
-| **Agent 偏離計畫** | 計畫調整只寫在 Slack 或 Notion 裡，執行中的工作階段依然照昨天的舊規格開發。 | 不可變的版本化目標、明確的核准者名單、每次讀取皆保留送達回條，並可即時向執行中的工作階段送出重規劃（replan）、暫停（hold）或停止（stop）指令。 |
-| **毫無防護的修改與審查** | 單次 Shell 執行直接改動你的工作樹，既無稽核紀錄也無法復原。 | 隔離式 Codex 程式碼審查與容器沙盒編輯，需經 macOS Touch ID 確認，逐位元組記錄於 `align sent`，並可透過 `align undo` 立即復原。 |
-| **花費完全不透明** | 看不出哪些目標在燒 Token，也無法掌握團隊何時突破月預算。 | 依官方定價在本機計量對話紀錄消耗、目標層級的 Agent 時間配比，以及具備 80% / 100% 提醒的團隊月預算。 |
-| **靠聊天室複製貼上審查** | 同事透過即時通訊軟體來回傳 patch，很容易互相覆寫正在編輯的檔案。 | 多人協作的 **Teammate Inbox**（`/app/inbox`），可單次核准、儲存長期權限，或將收到的修改套用至新的草稿分支（`align drafts`）。 |
+| **Agent 偏離計畫** | 計畫調整只寫在 Slack 或 Notion 裡，執行中的工作階段依然照昨天的舊規格開發。 | 不可變的版本化目標、明確的核准者名單、每次讀取皆保留送達回條，並可跨 Claude Code、Codex、Antigravity、Cursor 與 Gemini CLI 即時送出重規劃（replan）、暫停（hold）或停止（stop）指令。 |
+| **毫無防護的修改與審查** | 單次 Shell 執行直接改動你的工作樹，既無稽核紀錄也無法復原。 | 多供應商 BYOK 程式碼審查（Anthropic、OpenAI 或本機 OpenAI 相容端點）、零 Docker 的 `patch_worktree` 或封閉容器沙盒編輯，搭配跨系統核准（Touch ID、Passkey 或 TTY）、逐位元組收據（`align sent --share-card`），並可透過 `align undo` 立即復原。 |
+| **花費完全不透明** | 看不出哪些目標在燒 Token，也無法掌握團隊何時突破月預算。 | 依官方定價在本機計量對話紀錄消耗（對雲端不透明的用戶端誠實標示未計量狀態）、目標層級的 Agent 時間配比，以及具備 80% / 100% 提醒的團隊月預算。 |
+| **靠聊天室複製貼上審查** | 同事透過即時通訊軟體來回傳 patch，很容易互相覆寫正在編輯的檔案。 | 多人協作的 **Teammate Inbox**（`/app/inbox`）與靜態零位元組留存的 `/app/h/<token>` 交接邀請連結，可單次核准、儲存長期權限，或將收到的修改套用至新的草稿分支（`align drafts`）。 |
 
 ---
 
@@ -51,19 +74,19 @@
 <table>
   <tr>
     <td><b>版本化目標與變更提案</b></td>
-    <td>為公司與團隊定義明確的目標，包含負責人、衡量指標與邊界限制（<code>must</code>、<code>must not</code>、<code>out of scope</code>）。任何成員皆可在<b>目標提案</b>（<code>/w/&lt;ws&gt;/requests</code>）發起變更，僅核准者名單內的成員有權拍板（其餘成員將收到 HTTP 403），且<b>核准不等於上線</b>：在核准者正式發佈更新前，已連線的工作階段都會維持在現行版本。</td>
+    <td>為公司與團隊定義明確的目標，包含負責人、衡量指標與邊界限制（<code>must</code>、<code>must not</code>、<code>out of scope</code>）。任何成員皆可在<b>目標提案</b>（<code>/app/w/&lt;ws&gt;/requests</code>）發起變更，僅核准者名單內的成員有權拍板（其餘成員將收到 HTTP 403），且<b>核准不等於上線</b>：在核准者正式發佈更新前，已連線的工作階段都會維持在現行版本。</td>
   </tr>
   <tr>
-    <td><b>即時 Claude Code 與 Codex Hooks</b></td>
-    <td>透過零相依的 <code>align</code> CLI 配對你的電腦，將指定工作階段分享至對應目標、在本機計量 Token 用量，並在下一次提示詞或工具呼叫時送達已發佈的目標差異、replan / checkpoint / switch-goal 請求、停止指令，以及預設阻斷（fail-closed）的目標暫停狀態。</td>
+    <td><b>橫跨 5 大開發工具的即時 Hooks</b></td>
+    <td>透過零相依的 <code>align</code> CLI 配對你的電腦，連接 <b>Claude Code</b>、<b>OpenAI Codex</b>、<b>Antigravity</b>、<b>Cursor</b> 與 <b>Gemini CLI</b>（另含 OpenCode）。離線 Hooks 在 300 ms 時限內執行完畢，於本機計量 Token 用量、誠實回報各工具能力與執行邊界狀態，並在下一次提示詞或工具呼叫時送達已發佈的目標差異、replan / checkpoint / switch-goal 請求、停止指令，以及預設阻斷（fail-closed）的目標暫停狀態。</td>
   </tr>
   <tr>
-    <td><b>隔離式 Codex 審查與 Touch ID 編輯確認</b></td>
-    <td>在 macOS 執行 <code>align on</code>，即可直接在開發工具中啟用隔離式 Codex 程式碼審查與容器沙盒編輯。除非符合已儲存的授權規則，否則每一次傳輸皆須透過 macOS Touch ID（或 Mac 密碼）確認；所有紀錄都會寫入 <code>align sent</code>，並可使用 <code>align limit</code> 設定上限與 <code>align undo</code> 復原變更。</td>
+    <td><b>多供應商 BYOK、零 Docker 沙盒與跨系統核准</b></td>
+    <td>執行 <code>align on</code> 即可透過直連 TLS 使用 <b>Anthropic</b>、<b>OpenAI</b> 或<b>本機 / OpenAI 相容</b> BYOK 端點（提示詞絕不經由 Align 代理）。立即以<b>零 Docker</b> Tier 1（<code>patch_worktree</code>）模式啟動，或升級為無網路的 Tier 2 封閉容器（<code>align sandbox setup</code>）。每次敏感傳輸皆經 <b>macOS Touch ID</b>（Secure Enclave P-256）、瀏覽器 <b>WebAuthn 通行金鑰</b>或 Linux/SSH <b>Ed25519 TTY 確認</b>核准，逐位元組記錄於 <code>align sent</code>，可透過 <code>align sent --share-card</code> 匯出 PR 就緒的 Markdown 卡片，以 <code>align limit</code> 設定花費上限，並以 <code>align undo</code> 乾淨復原。</td>
   </tr>
   <tr>
-    <td><b>多人協作 Teammate Inbox</b></td>
-    <td>透過 <code>/app/inbox</code> 或 <code>align inbox</code> 與工作區內的團隊成員互傳程式碼審查與編輯請求。支援單次核准、依儲存庫或成員儲存權限、婉拒，或將收到的修改存入全新草稿分支，完全不影響你目前的工作樹。</td>
+    <td><b>多人協作 Teammate Inbox 與 <code>/app/h/&lt;token&gt;</code> 交接</b></td>
+    <td>透過 <code>align ask</code>、<code>/app/inbox</code> 或 <code>align inbox</code> 與團隊成員互傳程式碼審查與編輯請求。將靜態零位元組留存的 <code>/app/h/&lt;token&gt;</code> 交接邀請連結分享給尚未加入工作區的同事（雙方確認前不會上傳任何原始碼位元組），支援單次核准、依儲存庫或成員儲存權限、婉拒，或將收到的修改套用至全新草稿分支（<code>align drafts</code>），完全不影響你目前的工作樹。</td>
   </tr>
   <tr>
     <td><b>Agent 時間配比與團隊預算</b></td>
@@ -75,7 +98,7 @@
   </tr>
   <tr>
     <td><b>本機優先與內建信任頁面</b></td>
-    <td>預設於本機 <code>127.0.0.1:3100</code> 執行，僅需單一 SQLite 檔案且無任何外部相依；亦可切換至託管模式（<code>HOSTED=1</code>）自架部署，整合通行金鑰（Passkeys）、Google/GitHub OAuth、電子郵件驗證碼、自動資料保留排程，以及直接由 <code>docs/trust/</code> 建置的即時 <code>/privacy</code> 與 <code>/trust</code> 頁面。</td>
+    <td>預設於本機 <code>127.0.0.1:3100</code> 執行，僅需單一 SQLite 檔案且無任何外部相依（開箱即啟用 Teammate Inbox）；亦可切換至託管模式（<code>HOSTED=1</code>）自架部署，整合 Turnstile、通行金鑰（Passkeys）、Google/GitHub OAuth、電子郵件驗證碼、自動資料保留排程，以及直接由 <code>docs/trust/</code> 建置的即時 <code>/privacy</code> 與 <code>/trust</code> 頁面。</td>
   </tr>
 </table>
 
@@ -87,25 +110,25 @@
 ```mermaid
 flowchart LR
     People["團隊與核准者 (/app)"] --> Proposals["版本化目標與提案"]
-    People --> Inbox["團隊收件匣 (/app/inbox)"]
+    People --> Inbox["團隊收件匣 (/app/inbox & /app/h/token)"]
     Proposals -- "發佈 / 暫停 / 停止" --> CLI["align CLI 與 Hooks (本機 SQLite)"]
     Proposals -- "唯讀 OAuth" --> MCP["/api/mcp (MCP 伺服器)"]
     Inbox <--> CLI
-    CLI <--> Agents["Claude Code 與 Codex 工作階段"]
-    CLI -- "macOS Touch ID" --> Sandbox["隔離 Codex 審查與可復原沙盒"]
+    CLI <--> Agents["Claude Code, Codex, Antigravity, Cursor, Gemini CLI"]
+    CLI -- "Touch ID / Passkey / TTY" --> Sandbox["BYOK 審查與零 Docker / 容器沙盒"]
     MCP -. "目標、限制、摘要" .-> Agents
 ```
 
 1. **由人在 Web 應用程式中做決策。** 目標帶有不可變版本號、衡量指標、限制邊界與時間配比。核准者審核提案，並自行決定何時向執行中的工作階段發佈變更。
-2. **本機 Hooks 維持工作階段同步。** Hooks 只讀取本機檔案（絕不發起網路請求），在 300 ms 內結束，並於背景觸發一次輕量的 `align sync`。停止鎖定（stop latches）與目標暫停（goal holds）會立即以預設阻斷生效。
-3. **敏感的本機操作全程受控。** 隔離式 Codex 審查、沙盒編輯與團隊成員請求皆須經 macOS Touch ID 確認，在隔離容器中執行，保留完整的本機收據，且能乾淨地復原。
+2. **本機 Hooks 維持工作階段同步。** 橫跨 Claude Code、Codex、Antigravity、Cursor 與 Gemini CLI 的離線 Hooks 只讀取本機檔案（絕不發起網路請求），在 300 ms 內結束，並於背景觸發一次輕量的單輪 `align sync`。停止鎖定（stop latches）與目標暫停（goal holds）會立即以預設阻斷生效。
+3. **敏感的本機操作全程受控。** 直連 BYOK 審查（Anthropic、OpenAI 或本機端點）、零 Docker 或封閉容器沙盒編輯，以及 `/app/h/<token>` 團隊交接皆須經人工核准（macOS Touch ID、Passkey 或 TTY），保留完整的本機收據（`align sent --share-card`），且能乾淨地復原。
 
 ---
 
 <a id="quick-start"></a>
 ## 快速上手
 
-系統需求為 **Node.js 24 或更新版本**。無須任何外部帳號，30 秒內即可在本機啟動 Align：
+系統需求為 **Node.js 24 或更新版本**。一行指令安裝 `align` CLI，無須任何外部帳號，30 秒內即可在本機啟動 Align：
 
 ```sh
 # 一行指令快速安裝 align CLI（macOS / Linux，需要 Node.js 24+）
@@ -119,15 +142,15 @@ npm run quickstart    # 自動安裝相依套件、啟動 Align 並開啟預填�
 # 或手動執行：npm ci && npm run dev
 ```
 
-首次啟動時，Align 會建立一個 **Local owner** 帳號（`owner@align.localhost`），並在終端機印出一次性登入連結（同時寫入 `data/v2/sign-in.txt`）。開啟該連結即可建立新工作區，或直接探索內建的 **Northstar** 範例工作區。
+首次啟動時，Align 會在 `/` 提供免登入互動式公開預覽，建立一個 **Local owner** 帳號（`owner@align.localhost`），並在終端機印出一次性登入連結（同時寫入 `data/v2/sign-in.txt`）。開啟該連結即可建立新工作區，或直接探索內建的 **Northstar** 範例工作區。
 
 ```sh
 # 2. 將 align CLI 與本機伺服器配對
 align login --server http://127.0.0.1:3100   # 前往 /app/device 核准裝置驗證碼
-align install                                # 安裝 Claude Code 與 Codex hooks
+align install                                # 為偵測到的開發工具安裝 hooks（Claude Code、Codex、Antigravity、Cursor、Gemini CLI）
 
-# 3. 選用（macOS）：啟用 Touch ID 核准、隔離沙盒與 Teammate Inbox
-align on
+# 3. 啟用 BYOK 審查、零 Docker 沙盒、跨系統核准與 Teammate Inbox
+align on                                     # 支援 Anthropic、OpenAI 或本機 OpenAI 相容端點
 ```
 
 如需完整的操作導覽（通行金鑰、邀請成員、MCP 設定與日常工作流程），請參閱 [docs/user/getting-started.md](../user/getting-started.md)。如需環境變數、資料保留排程、團隊預算、測試套件與自架部署（`HOSTED=1`），請參閱 [docs/OPERATIONS.md](../OPERATIONS.md)。
@@ -136,15 +159,18 @@ align on
 
 ## CLI 指令一覽
 
-用於本機協同、隱私控管、預算檢視與團隊流程的頂層指令（仍保留 `align v3 <subcommand>` 作為相容別名）：
+用於本機協同、隱私控管、預算檢視與團隊流程的頂層指令（執行 `align advanced` 查看底層指令；仍保留 `align v3 <subcommand>` 作為相容別名）：
 
 | 指令 | 用途 |
 | --- | --- |
-| `align on` | 設定 macOS Touch ID 核准（`/app/approval-key`）、供應商金鑰、隔離沙盒映像檔與 Teammate Inbox |
-| `align sent` | 列出所有送出本機的資料內容（`align sent --show <sha256>` 可逐位元組檢視原始內容） |
+| `align status` | 跨已配對工作區、啟用中 Hooks、審查、Teammate Inbox 與本機服務的統一唯讀摘要（支援 `--json`） |
+| `align doctor` | 驗證本機狀態儲存庫、工具 Hook 探測、核准金鑰狀態與選用的線上連線能力（`--fix`、`--online`） |
+| `align on` | 設定跨系統核准（Touch ID / Passkey / TTY）、BYOK 供應商（Anthropic / OpenAI / 本機端點）、零 Docker 或封閉容器沙盒與 Teammate Inbox |
+| `align ask <person> "<msg>"` | 向團隊成員傳送去識別化審查或 `--change` 修改請求，或產生靜態零位元組留存的 `/app/h/<token>` 交接邀請連結 |
+| `align sent` | 列出所有送出本機的資料內容（`align sent --show <sha256>` 可逐位元組檢視原始內容；`align sent --share-card` 可印出無原始碼的 Markdown PR 安全收據） |
 | `align undo` | 復原目前儲存庫中最近一次套用的沙盒編輯 |
 | `align inbox` | 檢視收到與發出的團隊成員程式碼審查及編輯請求（對應 `/app/inbox`） |
-| `align approve <id>` | 核准指定的團隊成員請求（另提供 `align decline`、`align withdraw`） |
+| `align approve <id>` | 核准指定的團隊成員請求或待處理的無介面 TTY 驗證請求（另提供 `align decline`、`align withdraw`） |
 | `align drafts <person> on` | 將指定成員送來的編輯請求套用至全新草稿分支，不更動你目前的工作樹檔案 |
 | `align permissions` | 檢視或撤銷針對特定儲存庫或成員儲存的權限 |
 | `align limit <dollars>` | 設定每日消費上限（單位：美元） |
@@ -162,10 +188,10 @@ align on
 **Align 目前尚未涵蓋的範圍：**
 
 - **不驗證佐證內容或交付成果。** 佐證連結僅依新增者身分標記（`self-reported` 或 `agent-reported`），系統不會自動查核真偽。Align 記錄的是目標讀取與送達回條，而非驗證 Agent 的產出是否達成目標。
-- **目標更新與暫停指令僅能觸及透過 `align` CLI 連線的工作階段。** 更新、請求、停止與暫停指令僅會送達已安裝 CLI hooks 的 Claude Code 與 Codex 工作階段。僅透過 MCP 連線的 AI 應用程式可以讀取目標，但無法由 Align 中止。
+- **目標更新與暫停指令僅能觸及透過 `align` CLI 連線的工作階段，並誠實揭露各工具邊界。** 更新、請求、停止與暫停指令僅會送達已安裝 CLI hooks 的 Claude Code、Codex、Antigravity、Cursor 與 Gemini CLI 工作階段（已知限制會於介面中清楚說明，例如 Codex 託管的 `WebSearch` 會繞過 `PreToolUse`，以及 Cursor 的 Token 用量在本機標記為未計量）。僅透過 MCP 連線的 AI 應用程式可以讀取目標，但無法由 Align 中止。
 - **無法得知 MCP 應用程式實際依據哪個目標版本行動。** Home 與 Apps 頁面僅顯示應用程式最後一次連線與最後一次讀取目標的時間，不會記錄它如何使用這些資訊。
-- **目標決策紀錄目前不含密碼學簽章。** 工作區決策紀錄儲存在 Align 資料庫中，未附加外部簽章（與用於本機傳輸及團隊收件匣核准的 macOS Touch ID 確認簽章分開處理）。
-- **尚未經過外部團隊獨立評估。** Align 目前仍是持續演進中的原型系統，尚未對外正式部署給外部團隊使用。
+- **目標決策紀錄目前不含密碼學簽章。** 工作區決策紀錄儲存在 Align 資料庫中，未附加外部簽章（與用於本機傳輸及團隊收件匣核准的硬體 / 通行金鑰 / 軟體核准簽章分開處理，且介面與收據絕不混為一談）。
+- **尚未經過外部團隊獨立評估。** Align 正準備迎接 Phase A 外部試點團隊（請參閱 [docs/HOSTING.md](../HOSTING.md) 與 [docs/roadmap/active-work.md](../roadmap/active-work.md)）。
 
 ---
 

@@ -34,6 +34,12 @@
 
 ## See it in action
 
+**33-second walkthrough (interactive Northstar control loop, Teammate Inbox, 5-harness setup, `align doctor`, and `align sent --share-card`):**
+
+<p align="center">
+  <img src="docs/assets/align-demo.gif" alt="Align v4 33-second live walkthrough" width="100%">
+</p>
+
 **Public landing and interactive Northstar control-loop preview (`/`):**
 
 <p align="center">
@@ -127,7 +133,10 @@ flowchart LR
 Requires **Node.js 24 or later**. Install the `align` CLI in one line, then start Align locally in 30 seconds with zero external accounts:
 
 ```sh
-# One-line CLI install (macOS / Linux, Node.js 24+)
+# Homebrew (macOS, includes universal Touch ID confirm helper)
+brew install liminalworksinc/tap/align
+
+# Or one-line installer (macOS / Linux, Node.js 24+)
 curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
 ```
 

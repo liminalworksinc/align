@@ -9,7 +9,7 @@
 
 <p align="center">
   <strong>Gardez chaque agent de code aligné sur le plan approuvé.</strong><br>
-  Objectifs d'équipe versionnés, revues Codex isolées, modifications réversibles en sandbox confirmées par macOS Touch ID et boîte de réception collaborative entre collègues pour Claude Code et Codex.
+  Objectifs d'équipe versionnés, revues BYOK multi-fournisseurs, sandboxes réversibles sans Docker ou en conteneur scellé avec approbation multi-OS et Teammate Inbox collaboratif pour Claude Code, Codex, Antigravity, Cursor et Gemini CLI.
 </p>
 
 <p align="center">
@@ -17,9 +17,9 @@
   <a href="https://github.com/liminalworksinc/align/stargazers"><img src="https://img.shields.io/github/stars/liminalworksinc/align?style=flat-square&logo=github" alt="Étoiles GitHub"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT"></a>
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
-  <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-Claude%20Code%20%26%20Codex-111827?style=flat-square" alt="Compatible avec Claude Code et Codex"></a>
+  <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-5%20Coding%20Harnesses-111827?style=flat-square" alt="Compatible avec Claude Code, Codex, Antigravity, Cursor et Gemini CLI"></a>
   <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protocole : MCP + OAuth"></a>
-  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20macOS%20Touch%20ID-0F766E?style=flat-square" alt="Local-First : SQLite + macOS Touch ID"></a>
+  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Passkey%20%2F%20TTY-0F766E?style=flat-square" alt="Local-First : SQLite + Touch ID, Passkey et TTY"></a>
 </p>
 
 <p align="center">
@@ -27,7 +27,30 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start">Démarrage rapide</a> · <a href="#how-it-works">Fonctionnement</a> · <a href="#why-align">Pourquoi Align</a> · <a href="../../packages/align-agent/README.md">CLI et commandes</a> · <a href="../MCP.md">MCP</a> · <a href="../OPERATIONS.md">Opérations et auto-hébergement</a> · <a href="../../SECURITY.md">Sécurité et confiance</a>
+  <a href="#see-it-in-action">Voir en action</a> · <a href="#quick-start">Démarrage rapide</a> · <a href="#how-it-works">Fonctionnement</a> · <a href="#why-align">Pourquoi Align</a> · <a href="../../packages/align-agent/README.md">CLI et commandes</a> · <a href="../MCP.md">MCP</a> · <a href="../OPERATIONS.md">Opérations et auto-hébergement</a> · <a href="../../SECURITY.md">Sécurité et confiance</a>
+</p>
+
+---
+
+<a id="see-it-in-action"></a>
+## Voir en action
+
+**Page publique et aperçu interactif de la boucle de contrôle Northstar (`/`):**
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="../assets/preview-landing-light.png">
+    <img src="../assets/preview-landing-dark.png" alt="Page publique Align et aperçu interactif de la boucle de contrôle Northstar" width="100%">
+  </picture>
+</p>
+
+**Teammate Inbox collaboratif (`/app/inbox`) avec la navigation quotidienne en 4 entrées du workspace :**
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="../assets/preview-inbox-light.png">
+    <img src="../assets/preview-inbox-dark.png" alt="Teammate Inbox Align et navigation quotidienne en 4 entrées du workspace" width="100%">
+  </picture>
 </p>
 
 ---
@@ -39,10 +62,10 @@ Les agents de code avancent vite, et les plans changent encore plus vite. Sans c
 
 | Point de friction | Sans Align | Avec Align |
 | --- | --- | --- |
-| **Dérive des agents** | Les changements de plan dorment dans Slack ou Notion pendant que les sessions actives continuent d'implémenter l'ancienne spec. | Objectifs versionnés et immuables, ensembles explicites d'approbateurs, accusés de réception à chaque lecture et directives en direct de replanification, mise en pause ou arrêt vers les sessions en cours. |
-| **Modifications et revues non maîtrisées** | Des commandes shell ponctuelles modifient votre répertoire de travail sans trace d'audit ni retour arrière. | Revues Codex isolées et éditions en sandbox conteneurisée confirmées par macOS Touch ID, journalisées octet par octet dans `align sent` et annulables avec `align undo`. |
-| **Dépenses invisibles** | Aucune visibilité sur les objectifs qui consomment des tokens ni sur le dépassement du budget mensuel de l'équipe. | Comptage local des transcriptions au tarif catalogue, parts cibles de temps d'agent par objectif et budgets mensuels d'équipe avec alertes à 80 % et 100 %. |
-| **Revues par copier-coller sur Slack** | Les collègues s'échangent des patchs par messagerie et écrasent mutuellement leurs fichiers de travail. | **Teammate inbox** collaboratif (`/app/inbox`) pour approuver une fois, enregistrer des permissions ou déposer les modifications entrantes sur une nouvelle branche brouillon (`align drafts`). |
+| **Dérive des agents** | Les changements de plan dorment dans Slack ou Notion pendant que les sessions actives continuent d'implémenter l'ancienne spec. | Objectifs versionnés et immuables, ensembles explicites d'approbateurs, accusés de réception à chaque lecture et directives en direct de replanification, mise en pause ou arrêt sur Claude Code, Codex, Antigravity, Cursor et Gemini CLI. |
+| **Modifications et revues non maîtrisées** | Des commandes shell ponctuelles modifient votre répertoire de travail sans trace d'audit ni retour arrière. | Revues BYOK multi-fournisseurs (Anthropic, OpenAI ou endpoints locaux compatibles OpenAI), éditions en sandbox `patch_worktree` sans Docker ou en conteneur scellé avec approbation multi-OS (Touch ID, passkey ou TTY), reçus octet par octet (`align sent --share-card`) et `align undo` instantané. |
+| **Dépenses invisibles** | Aucune visibilité sur les objectifs qui consomment des tokens ni sur le dépassement du budget mensuel de l'équipe. | Comptage local des transcriptions au tarif catalogue (avec libellés transparents « non mesuré » lorsqu'un harness est opaque côté cloud), parts cibles de temps d'agent par objectif et budgets mensuels d'équipe avec alertes à 80 % et 100 %. |
+| **Revues par copier-coller sur Slack** | Les collègues s'échangent des patchs par messagerie et écrasent mutuellement leurs fichiers de travail. | **Teammate Inbox** collaboratif (`/app/inbox`) et liens d'invitation de transfert `/app/h/<token>` à zéro octet au repos pour approuver une fois, enregistrer des permissions ou déposer les modifications entrantes sur une nouvelle branche brouillon (`align drafts`). |
 
 ---
 
@@ -51,19 +74,19 @@ Les agents de code avancent vite, et les plans changent encore plus vite. Sans c
 <table>
   <tr>
     <td><b>Objectifs et propositions versionnés</b></td>
-    <td>Définissez des objectifs d'entreprise et d'équipe avec responsables clairs, indicateurs et limites (<code>must</code>, <code>must not</code>, <code>out of scope</code>). Chacun peut proposer des évolutions dans <b>Goal proposals</b> (<code>/w/&lt;ws&gt;/requests</code>), seul le groupe d'approbateurs tranche (HTTP 403 pour tous les autres), et <b>approuver ne veut pas dire déployer</b> : les sessions connectées restent sur la version en cours jusqu'à ce qu'un approbateur lance la mise à jour.</td>
+    <td>Définissez des objectifs d'entreprise et d'équipe avec responsables clairs, indicateurs et limites (<code>must</code>, <code>must not</code>, <code>out of scope</code>). Chacun peut proposer des évolutions dans <b>Goal proposals</b> (<code>/app/w/&lt;ws&gt;/requests</code>), seul le groupe d'approbateurs tranche (HTTP 403 pour tous les autres), et <b>approuver ne veut pas dire déployer</b> : les sessions connectées restent sur la version en cours jusqu'à ce qu'un approbateur lance la mise à jour.</td>
   </tr>
   <tr>
-    <td><b>Hooks temps réel pour Claude Code et Codex</b></td>
-    <td>Appairez votre machine avec le CLI <code>align</code> sans dépendance externe, associez les sessions choisies à un objectif, mesurez l'usage de tokens localement et livrez les deltas d'objectifs lancés, les demandes de replanification, point d'étape ou changement d'objectif, les arrêts et les blocages fail-closed dès le prochain prompt ou appel d'outil.</td>
+    <td><b>Hooks en direct sur 5 harnesses de code</b></td>
+    <td>Appairez votre machine avec le CLI <code>align</code> sans dépendance externe pour connecter <b>Claude Code</b>, <b>OpenAI Codex</b>, <b>Antigravity</b>, <b>Cursor</b> et <b>Gemini CLI</b> (ainsi qu'OpenCode). Les hooks hors ligne s'exécutent sous un délai de 300 ms pour mesurer l'usage local de tokens, exposer de façon transparente les capacités et le niveau de contrôle, et livrer les deltas d'objectifs lancés, les demandes de replanification, point d'étape ou changement d'objectif, les arrêts et les blocages fail-closed dès le prochain prompt ou appel d'outil.</td>
   </tr>
   <tr>
-    <td><b>Revues Codex isolées et éditions Touch ID</b></td>
-    <td>Exécutez <code>align on</code> sur macOS pour activer les revues de code Codex isolées et les modifications en sandbox conteneurisée depuis votre outil de développement. Chaque transfert exige macOS Touch ID (ou le mot de passe Mac), sauf permission enregistrée, reste tracé dans <code>align sent</code>, plafonné via <code>align limit</code> et réversible avec <code>align undo</code>.</td>
+    <td><b>BYOK multi-fournisseurs, sandbox sans Docker et approbation multi-OS</b></td>
+    <td>Exécutez <code>align on</code> avec des endpoints BYOK <b>Anthropic</b>, <b>OpenAI</b> ou <b>locaux / compatibles OpenAI</b> en TLS direct (les prompts ne transitent jamais par Align). Démarrez immédiatement en mode Tier 1 <b>sans Docker</b> (<code>patch_worktree</code>) ou passez à un conteneur scellé Tier 2 sans accès réseau (<code>align sandbox setup</code>). Chaque transfert sensible est confirmé via <b>macOS Touch ID</b> (Secure Enclave P-256), <b>passkey WebAuthn</b> navigateur ou <b>confirmation TTY Ed25519</b> sous Linux/SSH, journalisé octet par octet dans <code>align sent</code>, exporté en carte Markdown prête pour PR via <code>align sent --share-card</code>, plafonné via <code>align limit</code> et annulé proprement avec <code>align undo</code>.</td>
   </tr>
   <tr>
-    <td><b>Teammate Inbox collaboratif</b></td>
-    <td>Envoyez et recevez des revues de code et des demandes de modification entre membres du workspace via <code>/app/inbox</code> ou <code>align inbox</code>. Approuvez une fois, enregistrez une permission par dépôt ou collègue, refusez ou déposez les modifications entrantes sur une nouvelle branche brouillon sans toucher à votre répertoire de travail.</td>
+    <td><b>Teammate Inbox collaboratif et transferts <code>/app/h/&lt;token&gt;</code></b></td>
+    <td>Envoyez et recevez des revues de code et des demandes de modification entre collègues avec <code>align ask</code>, <code>/app/inbox</code> ou <code>align inbox</code>. Partagez des liens d'invitation de transfert <code>/app/h/&lt;token&gt;</code> à zéro octet au repos avec des collègues qui ne sont pas encore dans votre workspace (aucun octet de code source n'est téléversé tant que les deux parties n'ont pas confirmé), approuvez une fois, enregistrez une permission par dépôt ou collègue, refusez ou déposez les modifications entrantes sur une nouvelle branche brouillon (<code>align drafts</code>) sans toucher à votre répertoire de travail.</td>
   </tr>
   <tr>
     <td><b>Allocation du temps d'agent et budgets d'équipe</b></td>
@@ -75,7 +98,7 @@ Les agents de code avancent vite, et les plans changent encore plus vite. Sans c
   </tr>
   <tr>
     <td><b>Local-first et pages de confiance intégrées</b></td>
-    <td>Tourne en local sur <code>127.0.0.1:3100</code> avec un unique fichier SQLite et zéro dépendance externe, ou en auto-hébergement (<code>HOSTED=1</code>) avec passkeys, OAuth Google/GitHub, codes par e-mail, rétention automatisée et pages <code>/privacy</code> et <code>/trust</code> générées en direct depuis <code>docs/trust/</code>.</td>
+    <td>Tourne en local sur <code>127.0.0.1:3100</code> avec un unique fichier SQLite et zéro dépendance externe (Teammate Inbox activé par défaut), ou en auto-hébergement (<code>HOSTED=1</code>) avec Turnstile, passkeys, OAuth Google/GitHub, codes par e-mail, rétention automatisée et pages <code>/privacy</code> et <code>/trust</code> générées en direct depuis <code>docs/trust/</code>.</td>
   </tr>
 </table>
 
@@ -87,18 +110,18 @@ Les agents de code avancent vite, et les plans changent encore plus vite. Sans c
 ```mermaid
 flowchart LR
     People["Équipe et approbateurs (/app)"] --> Proposals["Objectifs et propositions versionnés"]
-    People --> Inbox["Teammate Inbox (/app/inbox)"]
+    People --> Inbox["Teammate Inbox (/app/inbox & /app/h/token)"]
     Proposals -- "Lancer / suspendre / arrêter" --> CLI["CLI align et hooks (SQLite local)"]
     Proposals -- "OAuth lecture seule" --> MCP["/api/mcp (Serveur MCP)"]
     Inbox <--> CLI
-    CLI <--> Agents["Sessions Claude Code et Codex"]
-    CLI -- "macOS Touch ID" --> Sandbox["Revue Codex isolée et sandbox réversible"]
+    CLI <--> Agents["Claude Code, Codex, Antigravity, Cursor, Gemini CLI"]
+    CLI -- "Touch ID / Passkey / TTY" --> Sandbox["Revues BYOK et sandbox sans Docker / conteneur"]
     MCP -. "Objectifs, limites, briefs" .-> Agents
 ```
 
 1. **Les humains décident dans l'application web.** Les objectifs portent des versions immuables, des indicateurs, des limites et des parts cibles. Les approbateurs statuent sur les propositions et décident quand les diffuser aux sessions actives.
-2. **Les hooks locaux synchronisent les sessions.** Les hooks ne lisent que des fichiers locaux (jamais le réseau), se terminent en moins de 300 ms et lancent un court `align sync` en une passe en arrière-plan. Les verrous d'arrêt et les mises en pause d'objectif basculent immédiatement en mode fail-closed.
-3. **Les actions locales sensibles restent verrouillées.** Les revues Codex isolées, les éditions en sandbox et les demandes de collègues sont confirmées via macOS Touch ID, s'exécutent dans des conteneurs isolés, conservent des reçus locaux complets et s'annulent proprement.
+2. **Les hooks locaux synchronisent les sessions.** Les hooks hors ligne pour Claude Code, Codex, Antigravity, Cursor et Gemini CLI ne lisent que des fichiers locaux (jamais le réseau), se terminent en moins de 300 ms et lancent un court `align sync` en une passe en arrière-plan. Les verrous d'arrêt et les mises en pause d'objectif basculent immédiatement en mode fail-closed.
+3. **Les actions locales sensibles restent verrouillées.** Les revues BYOK directes (Anthropic, OpenAI ou endpoints locaux), les éditions en sandbox sans Docker ou en conteneur scellé et les transferts entre collègues `/app/h/<token>` exigent une approbation humaine (macOS Touch ID, passkey ou TTY), conservent des reçus locaux complets (`align sent --share-card`) et s'annulent proprement.
 
 ---
 
@@ -119,15 +142,15 @@ npm run quickstart    # installe les dépendances, démarre Align et ouvre le li
 # ou manuellement : npm ci && npm run dev
 ```
 
-Au premier lancement, Align crée un compte **Local owner** (`owner@align.localhost`) et affiche dans votre terminal un lien de connexion à usage unique (également enregistré dans `data/v2/sign-in.txt`). Ouvrez-le pour créer un workspace ou explorer le workspace d'exemple **Northstar** intégré.
+Au premier lancement, Align sert l'aperçu public interactif sur `/` (sans connexion requise), crée un compte **Local owner** (`owner@align.localhost`) et affiche dans votre terminal un lien de connexion à usage unique (également enregistré dans `data/v2/sign-in.txt`). Ouvrez-le pour créer un workspace ou explorer le workspace d'exemple **Northstar** intégré.
 
 ```sh
 # 2. Appairer le CLI align avec votre serveur local
 align login --server http://127.0.0.1:3100   # approuvez le code sur /app/device
-align install                                # installe les hooks Claude Code et Codex
+align install                                # installe les hooks pour les harnesses détectés (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
 
-# 3. Optionnel (macOS) : activer l'approbation Touch ID, la sandbox isolée et Teammate Inbox
-align on
+# 3. Activer revues BYOK, sandbox sans Docker, approbation multi-OS et Teammate Inbox
+align on                                     # prend en charge Anthropic, OpenAI ou les endpoints locaux compatibles OpenAI
 ```
 
 Pour le guide complet (passkeys, invitation de collègues, configuration MCP et usage quotidien), consultez [docs/user/getting-started.md](../user/getting-started.md). Pour les variables d'environnement, la rétention, les budgets d'équipe, les tests et l'auto-hébergement (`HOSTED=1`), consultez [docs/OPERATIONS.md](../OPERATIONS.md).
@@ -136,15 +159,18 @@ Pour le guide complet (passkeys, invitation de collègues, configuration MCP et 
 
 ## Aperçu du CLI
 
-Commandes principales pour la coordination locale, la confidentialité, les budgets et les workflows d'équipe (le préfixe `align v3 <subcommand>` reste disponible comme alias de compatibilité) :
+Commandes principales pour la coordination locale, la confidentialité, les budgets et les workflows d'équipe (exécutez `align advanced` pour les commandes bas niveau ; le préfixe `align v3 <subcommand>` reste disponible comme alias de compatibilité) :
 
 | Commande | Rôle |
 | --- | --- |
-| `align on` | Configure l'approbation macOS Touch ID (`/app/approval-key`), la clé fournisseur, l'image de sandbox isolée et Teammate Inbox |
-| `align sent` | Liste chaque payload envoyé hors de votre machine (`align sent --show <sha256>` affiche les octets exacts) |
+| `align status` | Synthèse unifiée en lecture seule des workspaces appairés, hooks actifs, revues, Teammate Inbox et service local (`--json` pris en charge) |
+| `align doctor` | Vérifie les bases d'état locales, les sondes de hooks des harnesses, l'état de la clé d'approbation et la connectivité en ligne optionnelle (`--fix`, `--online`) |
+| `align on` | Configure l'approbation multi-OS (Touch ID / passkey / TTY), le fournisseur BYOK (Anthropic / OpenAI / local), la sandbox sans Docker ou en conteneur scellé et Teammate Inbox |
+| `align ask <person> "<msg>"` | Envoie une revue anonymisée ou une demande `--change` à un collègue, ou génère un lien d'invitation de transfert `/app/h/<token>` à zéro octet au repos |
+| `align sent` | Liste chaque payload envoyé hors de votre machine (`align sent --show <sha256>` affiche les octets exacts ; `align sent --share-card` génère un reçu de sécurité Markdown sans code prêt pour PR) |
 | `align undo` | Annule la dernière édition en sandbox appliquée dans le dépôt courant |
 | `align inbox` | Affiche les revues de code et demandes d'édition entrantes et sortantes entre collègues (miroir de `/app/inbox`) |
-| `align approve <id>` | Approuve une demande de collègue (voir aussi `align decline`, `align withdraw`) |
+| `align approve <id>` | Approuve une demande de collègue ou un défi TTY en attente sur machine sans interface graphique (voir aussi `align decline`, `align withdraw`) |
 | `align drafts <person> on` | Applique les demandes de modification entrantes d'un collègue sur une nouvelle branche brouillon sans toucher à vos fichiers de travail |
 | `align permissions` | Liste ou révoque les permissions enregistrées pour un dépôt ou un collègue |
 | `align limit <dollars>` | Fixe votre plafond de dépense quotidien en USD |
@@ -162,10 +188,10 @@ Consultez [packages/align-agent/README.md](../../packages/align-agent/README.md)
 **Ce qu'Align ne fait pas encore :**
 
 - **Il ne vérifie ni les preuves ni les résultats.** Les liens de preuve portent l'étiquette de leur auteur (`self-reported` ou `agent-reported`) et ne sont jamais vérifiés. Align consigne les lectures d'objectifs et les accusés de livraison, pas le fait que le travail de l'agent atteigne réellement l'objectif.
-- **Les mises à jour et suspensions d'objectifs n'atteignent que les sessions connectées via le CLI `align`.** Mises à jour, demandes, arrêts et blocages s'appliquent aux sessions Claude Code et Codex équipées des hooks CLI. Une application IA connectée uniquement via MCP peut lire les objectifs, pas être arrêtée par Align.
+- **Les mises à jour et suspensions d'objectifs n'atteignent que les sessions connectées via le CLI `align`, avec des limites transparentes par harness.** Mises à jour, demandes, arrêts et blocages s'appliquent aux sessions Claude Code, Codex, Antigravity, Cursor et Gemini CLI équipées des hooks CLI (avec les limites connues affichées dans l'interface, comme `WebSearch` hébergé de Codex qui contourne `PreToolUse` et l'usage de tokens Cursor marqué localement comme non mesuré). Une application IA connectée uniquement via MCP peut lire les objectifs, pas être arrêtée par Align.
 - **Il ignore sur quelle version d'un objectif une application MCP a agi.** Home et Apps indiquent la dernière connexion et la dernière lecture d'objectifs d'une application, pas la manière dont elle les a exploités.
-- **Les journaux de décision d'objectifs ne sont pas signés cryptographiquement.** Les décisions du workspace sont stockées dans la base d'Align sans signature externe (à distinguer des signatures de confirmation macOS Touch ID utilisées pour les transferts locaux et les approbations du Teammate Inbox).
-- **Aucune équipe externe n'a encore mené d'évaluation indépendante.** Align est un prototype actif qui n'a pas encore été déployé auprès d'équipes externes.
+- **Les journaux de décision d'objectifs ne sont pas signés cryptographiquement.** Les décisions du workspace sont stockées dans la base d'Align sans signature externe (à distinguer des signatures locales d'approbation matérielles, passkey ou logicielles utilisées pour les transferts et les approbations du Teammate Inbox, jamais confondues dans l'interface ni dans les reçus).
+- **Aucune équipe externe n'a encore mené d'évaluation indépendante.** Align se prépare à accueillir les équipes pilotes externes de la phase A (voir [docs/HOSTING.md](../HOSTING.md) et [docs/roadmap/active-work.md](../roadmap/active-work.md)).
 
 ---
 
