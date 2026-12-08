@@ -35,6 +35,7 @@
   },
   "files": [
     "dist",
+    "LICENSE",
     "README.md",
     "native/align-confirm-helper/Package.swift",
     "native/align-confirm-helper/Info.plist",

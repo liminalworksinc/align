@@ -34,7 +34,7 @@ export type HookEvent =
 
 export interface HookInput {
   harness: string;
-  flavor: "claude" | "codex" | "antigravity" | "opencode" | "manifest";
+  flavor: "claude" | "codex" | "antigravity" | "cursor" | "gemini-cli" | "opencode" | "manifest";
   event: HookEvent;
   native_event: string;
   session_id: string;
@@ -73,17 +73,26 @@ const HARNESS: Record<string, { harness: string; flavor: HookInput["flavor"] }> 
   "claude-code": { harness: "claude-code", flavor: "claude" },
   codex: { harness: "codex", flavor: "codex" },
   antigravity: { harness: "antigravity", flavor: "antigravity" },
+  cursor: { harness: "cursor", flavor: "cursor" },
+  gemini: { harness: "gemini-cli", flavor: "gemini-cli" },
+  "gemini-cli": { harness: "gemini-cli", flavor: "gemini-cli" },
   opencode: { harness: "opencode", flavor: "opencode" },
 };
 
 const EVENTS: Record<string, HookEvent> = {
   sessionstart: "session_start",
   userpromptsubmit: "prompt",
+  beforesubmitprompt: "prompt",
+  beforeagent: "prompt",
   pretooluse: "pre_tool",
+  beforeshellexecution: "pre_tool",
+  beforetool: "pre_tool",
   posttooluse: "post_tool",
+  aftertool: "post_tool",
   posttoolusefailure: "post_tool_failure",
   preinvocation: "pre_invocation",
   stop: "stop",
+  afteragent: "stop",
   stopfailure: "stop_failure",
   notification: "notification",
   systemtransform: "system_transform",
@@ -96,7 +105,15 @@ const EVENTS: Record<string, HookEvent> = {
 };
 
 /** Claude Code caps additionalContext at 10,000 chars; Codex at ~2,500 tokens. */
-const CONTEXT_CAP: Record<HookInput["flavor"], number> = { claude: 9500, codex: 9000, antigravity: 9000, opencode: 16000, manifest: 9000 };
+const CONTEXT_CAP: Record<HookInput["flavor"], number> = {
+  claude: 9500,
+  codex: 9000,
+  antigravity: 9000,
+  cursor: 8000,
+  "gemini-cli": 9000,
+  opencode: 16000,
+  manifest: 9000,
+};
 
 const camel = (s: string) => s.replace(/_([a-z])/g, (_m, c: string) => c.toUpperCase());
 
@@ -125,28 +142,34 @@ export function parseHookInput(harnessParam: string, eventParam: string, body: R
   const nestedCall = typeof rawToolCall === "object" && rawToolCall !== null && !Array.isArray(rawToolCall)
     ? (rawToolCall as Record<string, unknown>)
     : null;
-  const rawWorkspacePaths = field(body, "workspace_paths");
+  const rawWorkspacePaths = field(body, "workspace_paths", "workspace_roots");
   const firstWorkspacePath = Array.isArray(rawWorkspacePaths)
     ? str(rawWorkspacePaths.find((item) => typeof item === "string" && item.length > 0))
     : null;
+  const resolvedCwd = str(get("cwd", "workspace_root", "directory", "workspace")) ?? firstWorkspacePath;
+  const isCursorShell = known?.flavor === "cursor" && eventParam.toLowerCase().replace(/[^a-z]/g, "") === "beforeshellexecution";
+  const shellCmd = isCursorShell ? str(field(body, "command", "cmd")) : null;
   return {
     harness: known?.harness ?? manifest!.id,
     flavor: known?.flavor ?? "manifest",
     event,
     native_event: eventParam,
     session_id: str(get("session_id", "conversation_id", "sessionID", "thread_id")) ?? "",
-    cwd: str(get("cwd", "workspace_root", "directory", "workspace")) ?? firstWorkspacePath,
+    cwd: resolvedCwd,
     transcript_path: str(get("transcript_path")),
-    tool_name: str(get("tool_name", "tool")) ?? (nestedCall ? str(field(nestedCall, "name", "tool_name", "tool")) : null),
+    tool_name: str(get("tool_name", "tool"))
+      ?? (nestedCall ? str(field(nestedCall, "name", "tool_name", "tool")) : null)
+      ?? (isCursorShell ? "Shell" : null),
     tool_input: get("tool_input", "args", "input", "tool_args", "arguments")
       ?? (nestedCall ? field(nestedCall, "args", "tool_input", "input", "tool_args", "arguments") : undefined)
+      ?? (isCursorShell && shellCmd !== null ? (resolvedCwd ? { command: shellCmd, cwd: resolvedCwd } : { command: shellCmd }) : undefined)
       ?? null,
     tool_response: get("tool_response", "tool_output", "output", "result") ?? null,
-    call_id: str(get("tool_use_id", "call_id", "callID", "tool_call_id", "toolCallId", "id"))
+    call_id: str(get("tool_use_id", "call_id", "callID", "tool_call_id", "toolCallId", "generation_id", "id"))
       ?? (nestedCall ? str(field(nestedCall, "id", "tool_call_id", "call_id")) : null),
     model: str(get("model", "model_id", "modelID")),
     agent_id: str(get("agent_id")),
-    continuation_active: !!get("continuation_active", "stop_hook_active"),
+    continuation_active: !!get("continuation_active", "stop_hook_active") || (typeof body.loop_count === "number" && body.loop_count > 0),
     error: str(get("error")),
     notification: event === "notification" ? { type: notifType, message: notifMsg } : null,
     system: Array.isArray(body.system) ? (body.system as unknown[]).map(String) : null,
@@ -175,19 +198,29 @@ export function denyOutput(flavor: HookInput["flavor"], reason: string): HookOut
       // Exit 1 fails open in Claude Code; a deny must be the JSON decision AND exit 2 (stderr is what the model sees).
       return { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } }), stderr: reason, exit_code: 2 };
     case "antigravity":
+    case "gemini-cli":
       return json({ decision: "deny", reason });
+    case "cursor":
+      return json({ permission: "deny", user_message: reason.split("\n")[0]?.slice(0, 160) || reason, agent_message: reason });
     default:
       return json({ decision: "deny", deny: true, reason });
   }
 }
 
 function contextOutput(input: HookInput, text: string): HookOutput {
-  if (!text) return input.flavor === "antigravity" || input.flavor === "opencode" || input.flavor === "manifest" ? json({}) : ok();
+  if (!text) {
+    if (input.flavor === "cursor") return input.event === "pre_tool" ? json({ permission: "allow" }) : json({});
+    return input.flavor === "antigravity" || input.flavor === "gemini-cli" || input.flavor === "opencode" || input.flavor === "manifest" ? json({}) : ok();
+  }
   const t = cap(text, input.flavor);
   switch (input.flavor) {
     case "claude":
     case "codex":
       return json({ hookSpecificOutput: { hookEventName: NATIVE_EVENT_NAME[input.event] ?? input.native_event, additionalContext: t } });
+    case "gemini-cli":
+      return json({ hookSpecificOutput: { hookEventName: input.native_event, additionalContext: t } });
+    case "cursor":
+      return json({ additional_context: t });
     case "antigravity":
       // Antigravity PostToolUse cannot inject; only PreInvocation can, via injectSteps.
       return input.event === "pre_invocation" ? json({ injectSteps: [{ systemMessage: { systemMessage: t } }] }) : json({});
@@ -204,6 +237,10 @@ function stopContinue(input: HookInput, text: string): HookOutput {
       return json({ decision: "block", reason: t });
     case "antigravity":
       return json({ decision: "continue", reason: t });
+    case "cursor":
+      return json({ followup_message: t });
+    case "gemini-cli":
+      return json({ decision: "deny", reason: t });
     default:
       return json({ decision: "continue", wake_prompt: t, reason: t });
   }

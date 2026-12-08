@@ -188,7 +188,7 @@ function retireAdapterMcp(edit: FileEdit, before: Buffer, record: InstallRecord,
 export function planLegacyRegistrations(home: string, env: NodeJS.ProcessEnv): UpgradeEdit[] {
   const record = expectedRecord(home);
   if (!record) return [];
-  if (record.version !== "0.3.2") throw new Error("This upgrade supports the v0.3.2 install record.");
+  if (record.version !== "0.3.2" && record.version !== "0.3.0") throw new Error("This upgrade supports the v0.3.0 / v0.3.2 install record.");
   const known = allowedPaths(home, env);
   const adapters = adapterManifests(home, env);
   const claudeMcp = path.resolve(harnessPaths(env).claudeJson);

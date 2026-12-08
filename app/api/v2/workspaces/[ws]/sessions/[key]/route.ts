@@ -5,7 +5,7 @@ import { enter } from "@/lib/v2/workspaces";
 
 // PUT (Bearer): share or update a session. DELETE (Bearer or cookie, owner): hard-delete its shared history.
 export const PUT = route<{ ws: string; key: string }>(async (req, params) => {
-  const dev = deviceAuth(req);
+  const dev = await deviceAuth(req);
   const pp = enter(dev, idParam(params.ws, ID_RE));
   return putSession(pp, dev, idParam(params.key, SESSION_KEY_RE), await readJson(req, 8192));
 });

@@ -132,11 +132,22 @@ function countFetches() {
   fetchCounted = true;
   const real = window.fetch.bind(window);
   window.fetch = (...args: Parameters<typeof fetch>) => {
+    if (apiActivity.inApiFetch > 0) return real(...args);
     apiActivity.inflight++;
-    return real(...args).finally(() => {
-      apiActivity.inflight--;
-      apiActivity.settledAt = Date.now();
-    });
+    let handedOff = false;
+    try {
+      const promise = real(...args);
+      handedOff = true;
+      return promise.finally(() => {
+        apiActivity.inflight = Math.max(0, apiActivity.inflight - 1);
+        apiActivity.settledAt = Date.now();
+      });
+    } finally {
+      if (!handedOff) {
+        apiActivity.inflight = Math.max(0, apiActivity.inflight - 1);
+        apiActivity.settledAt = Date.now();
+      }
+    }
   };
 }
 function acquire(h: Hub) {

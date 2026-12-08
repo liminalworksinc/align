@@ -19,7 +19,7 @@
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
   <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-5%20Coding%20Harnesses-111827?style=flat-square" alt="Hoạt động với Claude Code, Codex, Antigravity, Cursor và Gemini CLI"></a>
   <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Giao thức: MCP + OAuth"></a>
-  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Passkey%20%2F%20TTY-0F766E?style=flat-square" alt="Ưu tiên cục bộ: SQLite + Touch ID, Passkey và TTY"></a>
+  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Ed25519%20TTY-0F766E?style=flat-square" alt="Ưu tiên cục bộ: SQLite + macOS Touch ID và Linux/SSH Ed25519 TTY"></a>
 </p>
 
 <p align="center">
@@ -63,7 +63,7 @@ Coding agent chạy rất nhanh, nhưng kế hoạch thay đổi còn nhanh hơn
 | Vấn đề | Khi không có Align | Khi có Align |
 | --- | --- | --- |
 | **Agent lệch kế hoạch** | Thay đổi kế hoạch nằm trong Slack hoặc Notion trong khi các phiên đang chạy vẫn bám theo đặc tả cũ. | Mục tiêu bất biến có phiên bản, nhóm phê duyệt rõ ràng, biên nhận đã đọc ở mỗi lần truy cập, và chỉ thị lập kế hoạch lại, tạm giữ (hold) hoặc dừng trực tiếp trên Claude Code, Codex, Antigravity, Cursor và Gemini CLI. |
-| **Chỉnh sửa & review thiếu kiểm soát** | Các lệnh shell chạy một lần làm biến đổi working tree mà không có nhật ký kiểm toán hay cách hoàn tác. | Review BYOK đa nhà cung cấp (Anthropic, OpenAI hoặc endpoint tương thích OpenAI cục bộ), chỉnh sửa sandbox `patch_worktree` không cần Docker hoặc container cô lập với phê duyệt đa hệ điều hành (Touch ID, passkey hoặc TTY), biên nhận từng byte (`align sent --share-card`) và hoàn tác tức thì qua `align undo`. |
+| **Chỉnh sửa & review thiếu kiểm soát** | Các lệnh shell chạy một lần làm biến đổi working tree mà không có nhật ký kiểm toán hay cách hoàn tác. | Review BYOK đa nhà cung cấp (Anthropic, OpenAI hoặc endpoint tương thích OpenAI cục bộ), chỉnh sửa sandbox `patch_worktree` không cần Docker hoặc container cô lập với phê duyệt cục bộ đa hệ điều hành (macOS Touch ID hoặc Linux/SSH Ed25519 TTY; passkey WebAuthn cho đăng nhập trình duyệt), biên nhận từng byte (`align sent --share-card`) và hoàn tác tức thì qua `align undo`. |
 | **Chi phí ẩn** | Không biết mục tiêu nào đang đốt token hay khi nào nhóm vượt ngân sách tháng. | Đo lường transcript cục bộ theo giá niêm yết (kèm nhãn chưa đo minh bạch với harness đóng phía cloud), tỷ trọng mục tiêu thời gian agent theo từng mục tiêu, và ngân sách nhóm hàng tháng kèm cảnh báo 80% / 100%. |
 | **Review sao chép dán trên Slack** | Đồng đội trao đổi bản vá qua chat và ghi đè lên tệp đang làm việc của nhau. | **Teammate Inbox** nhiều người dùng (`/app/inbox`) cùng liên kết mời chuyển giao không lưu mã nguồn `/app/h/<token>` để duyệt một lần, lưu quyền, hoặc đưa các chỉnh sửa gửi đến vào một nhánh nháp mới (`align drafts`). |
 
@@ -82,7 +82,7 @@ Coding agent chạy rất nhanh, nhưng kế hoạch thay đổi còn nhanh hơn
   </tr>
   <tr>
     <td><b>BYOK đa nhà cung cấp, sandbox không cần Docker &amp; phê duyệt đa hệ điều hành</b></td>
-    <td>Chạy <code>align on</code> với các endpoint BYOK từ <b>Anthropic</b>, <b>OpenAI</b> hoặc <b>cục bộ / tương thích OpenAI</b> qua TLS trực tiếp (prompt không bao giờ đi qua Align). Bắt đầu ngay ở chế độ Tier 1 <b>không cần Docker</b> (<code>patch_worktree</code>) hoặc nâng cấp lên container cô lập không mạng Tier 2 (<code>align sandbox setup</code>). Mọi lượt truyền nhạy cảm đều xác nhận qua <b>macOS Touch ID</b> (Secure Enclave P-256), <b>WebAuthn passkey</b> trên trình duyệt hoặc <b>xác nhận Ed25519 TTY</b> trên Linux/SSH, ghi từng byte trong <code>align sent</code>, xuất thẻ Markdown sẵn sàng dán vào PR qua <code>align sent --share-card</code>, giới hạn chi tiêu bằng <code>align limit</code> và hoàn tác gọn gàng bằng <code>align undo</code>.</td>
+    <td>Chạy <code>align on</code> với các endpoint BYOK từ <b>Anthropic</b>, <b>OpenAI</b> hoặc <b>cục bộ / tương thích OpenAI</b> qua TLS trực tiếp (prompt không bao giờ đi qua Align). Bắt đầu ngay ở chế độ Tier 1 <b>không cần Docker</b> (<code>patch_worktree</code>) hoặc nâng cấp lên container cô lập không mạng Tier 2 (<code>align sandbox setup</code>). Mọi lượt truyền nhạy cảm đều xác nhận cục bộ qua <b>macOS Touch ID</b> (Secure Enclave P-256) hoặc <b>khóa phần mềm Ed25519 TTY</b> trên Linux/SSH (đăng nhập trình duyệt hỗ trợ <b>WebAuthn passkey</b>), ghi từng byte trong <code>align sent</code>, xuất thẻ Markdown sẵn sàng dán vào PR qua <code>align sent --share-card</code>, giới hạn chi tiêu bằng <code>align limit</code> và hoàn tác gọn gàng bằng <code>align undo</code>.</td>
   </tr>
   <tr>
     <td><b>Teammate Inbox nhiều người dùng &amp; chuyển giao <code>/app/h/&lt;token&gt;</code></b></td>
@@ -115,13 +115,13 @@ flowchart LR
     Proposals -- "OAuth chỉ đọc" --> MCP["/api/mcp (Máy chủ MCP)"]
     Inbox <--> CLI
     CLI <--> Agents["Claude Code, Codex, Antigravity, Cursor, Gemini CLI"]
-    CLI -- "Touch ID / Passkey / TTY" --> Sandbox["Review BYOK & Sandbox không Docker / Container"]
+    CLI -- "Touch ID / Ed25519 TTY" --> Sandbox["Review BYOK & Sandbox không Docker / Container"]
     MCP -. "Mục tiêu, giới hạn, tóm tắt" .-> Agents
 ```
 
 1. **Con người quyết định trên ứng dụng web.** Mục tiêu mang các phiên bản bất biến, thước đo, giới hạn và tỷ trọng mục tiêu. Người phê duyệt quyết định các đề xuất và chọn thời điểm phát hành tới các phiên đang chạy.
 2. **Hook cục bộ giữ các phiên luôn đồng bộ.** Hook ngoại tuyến trên Claude Code, Codex, Antigravity, Cursor và Gemini CLI chỉ đọc tệp cục bộ (không bao giờ gọi mạng), kết thúc trong vòng 300 ms và kích hoạt một lượt `align sync` ngắn ở chế độ nền. Chốt dừng và trạng thái tạm giữ mục tiêu có hiệu lực fail-closed ngay lập tức.
-3. **Các hành động cục bộ nhạy cảm luôn có cổng kiểm soát.** Review BYOK trực tiếp (Anthropic, OpenAI hoặc endpoint cục bộ), chỉnh sửa sandbox không cần Docker hoặc trong container cô lập, cùng các lượt chuyển giao đồng đội `/app/h/<token>` đều yêu cầu con người phê duyệt (macOS Touch ID, passkey hoặc TTY), lưu đầy đủ biên nhận cục bộ (`align sent --share-card`) và hoàn tác gọn gàng.
+3. **Các hành động cục bộ nhạy cảm luôn có cổng kiểm soát.** Review BYOK trực tiếp (Anthropic, OpenAI hoặc endpoint cục bộ), chỉnh sửa sandbox không cần Docker hoặc trong container cô lập, cùng các lượt chuyển giao đồng đội `/app/h/<token>` đều yêu cầu con người phê duyệt (macOS Touch ID hoặc Linux/SSH Ed25519 TTY; passkey WebAuthn dùng cho đăng nhập trình duyệt), lưu đầy đủ biên nhận cục bộ (`align sent --share-card`) và hoàn tác gọn gàng.
 
 ---
 
@@ -165,8 +165,8 @@ Các lệnh cấp cao nhất cho điều phối cục bộ, quyền riêng tư, 
 | --- | --- |
 | `align status` | Tóm tắt chỉ đọc thống nhất trên các workspace đã ghép nối, hook đang hoạt động, lượt review, Teammate Inbox và dịch vụ cục bộ (hỗ trợ `--json`) |
 | `align doctor` | Kiểm tra kho trạng thái cục bộ, đầu dò hook của harness, trạng thái khóa phê duyệt và kết nối trực tuyến tùy chọn (`--fix`, `--online`) |
-| `align on` | Cấu hình phê duyệt đa hệ điều hành (Touch ID / passkey / TTY), nhà cung cấp BYOK (Anthropic / OpenAI / cục bộ), sandbox không cần Docker hoặc container cô lập và Teammate Inbox |
-| `align ask <person> "<msg>"` | Gửi yêu cầu review đã ẩn thông tin nhạy cảm hoặc yêu cầu `--change` tới đồng đội, hoặc tạo liên kết mời chuyển giao không lưu mã nguồn `/app/h/<token>` |
+| `align on` | Cấu hình phê duyệt đa hệ điều hành (macOS Touch ID hoặc Linux/SSH Ed25519 TTY), nhà cung cấp BYOK (Anthropic / OpenAI / cục bộ), sandbox không cần Docker hoặc container cô lập và Teammate Inbox |
+| `align ask <email> <cwd> <prompt>` | Gửi yêu cầu review đã ẩn thông tin nhạy cảm hoặc yêu cầu `--change` tới đồng đội, hoặc tạo liên kết mời chuyển giao không lưu mã nguồn `/app/h/<token>` |
 | `align sent` | Liệt kê mọi payload đã gửi khỏi máy của bạn (`align sent --show <sha256>` in chính xác từng byte; `align sent --share-card` in biên nhận an toàn Markdown PR không chứa mã nguồn) |
 | `align undo` | Đảo ngược chỉnh sửa sandbox gần nhất đã áp dụng trong kho lưu trữ hiện tại |
 | `align inbox` | Xem các review mã và yêu cầu chỉnh sửa gửi đến và gửi đi của đồng đội (đồng bộ với `/app/inbox`) |
@@ -190,7 +190,7 @@ Xem [packages/align-agent/README.md](../../packages/align-agent/README.md) để
 - **Không xác minh bằng chứng hoặc kết quả.** Các liên kết bằng chứng được gắn nhãn theo người thêm (`self-reported` hoặc `agent-reported`) và không được kiểm chứng. Align ghi nhận lượt đọc mục tiêu và biên nhận chuyển phát, chứ không kiểm tra xem công việc của agent có đạt mục tiêu hay không.
 - **Cập nhật mục tiêu và lệnh tạm giữ chỉ tới được các phiên kết nối qua `align` CLI, cùng ranh giới minh bạch theo từng harness.** Cập nhật, yêu cầu, lệnh dừng và tạm giữ chỉ áp dụng cho phiên Claude Code, Codex, Antigravity, Cursor và Gemini CLI có chạy hook CLI (các giới hạn đã biết được công bố rõ trong giao diện, chẳng hạn `WebSearch` hosted của Codex bỏ qua `PreToolUse` và mức dùng token của Cursor được đánh dấu là chưa đo cục bộ). Một ứng dụng AI chỉ kết nối qua MCP có thể đọc mục tiêu nhưng Align không thể dừng nó.
 - **Không biết ứng dụng MCP đã hành động dựa trên phiên bản mục tiêu nào.** Trang Home và Apps cho biết lần cuối ứng dụng kết nối và lần cuối đọc mục tiêu, không cho biết ứng dụng sử dụng thông tin đó ra sao.
-- **Hồ sơ quyết định mục tiêu không được ký bằng mật mã.** Hồ sơ quyết định trong workspace nằm trong cơ sở dữ liệu của Align mà không có chữ ký bên ngoài (tách biệt với chữ ký phê duyệt phần cứng/passkey/phần mềm cục bộ dùng cho truyền dữ liệu và phê duyệt Teammate Inbox, và không bao giờ bị đánh đồng trong giao diện hay biên nhận).
+- **Hồ sơ quyết định mục tiêu không được ký bằng mật mã.** Hồ sơ quyết định trong workspace nằm trong cơ sở dữ liệu của Align mà không có chữ ký bên ngoài (tách biệt với chữ ký phê duyệt phần cứng macOS Touch ID và khóa phần mềm Linux/SSH Ed25519 cục bộ dùng cho truyền dữ liệu và phê duyệt Teammate Inbox, cùng passkey WebAuthn cho đăng nhập trình duyệt, không bao giờ bị đánh đồng trong giao diện hay biên nhận).
 - **Chưa có nhóm bên ngoài nào hoàn tất đánh giá độc lập.** Align đang chuẩn bị cho các nhóm thử nghiệm bên ngoài Giai đoạn A (xem [docs/HOSTING.md](../HOSTING.md) và [docs/roadmap/active-work.md](../roadmap/active-work.md)).
 
 ---

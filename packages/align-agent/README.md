@@ -2,7 +2,7 @@
 
 [Align README](../../README.md) · [README translations](../../docs/i18n/) · [Getting started](../../docs/user/getting-started.md) · [Operations](../../docs/OPERATIONS.md) · [Wire contract](../../docs/v2/WIRE.md) · [Harness facts](HARNESS_FACTS.md)
 
-The local CLI and coding-app integration for Align: the `align` CLI, Claude Code and Codex hooks, local transcript metering, isolated Codex code reviews and undoable sandbox edits with macOS Touch ID approval, Teammate inbox coordination, and the optional Align background service.
+The local CLI and coding-app integration for Align (`0.3.0`): the `align` CLI, offline hooks across Claude Code, Codex, Antigravity, Cursor, Gemini CLI, and OpenCode, local transcript metering, multi-provider BYOK reviews (Anthropic, OpenAI, or local OpenAI-compatible endpoints), zero-Docker (`patch_worktree`) and sealed-container undoable sandbox edits with macOS Touch ID or Linux/SSH Ed25519 TTY approval, Teammate inbox coordination (`/app/inbox` and `/app/h/<token>`), and the optional Align background service.
 
 - **Zero runtime dependencies** (Node.js 24+: `node:sqlite`, `node:crypto`, `fetch`).
 - **No daemon required for workspace sync:** hooks read only local files and, at most every 10 to 30 seconds, start a short `align sync` in the background that makes one pass and exits. The optional Align background service (`align supervise`) runs in the foreground or as an opt-in background user service.
@@ -63,24 +63,27 @@ curl -fsSLO https://github.com/liminalworksinc/align/releases/download/agent-v<v
 
 ## Isolated code reviews, sandbox edits, and Teammate inbox
 
-Turn on local coordination on macOS with `align on` to ask Codex for an isolated code review or an undoable sandbox edit from your coding app, and to exchange reviews and edit requests through **Teammate inbox** (`/app/inbox`):
+Turn on local coordination on macOS or Linux with `align on` to run multi-provider BYOK code reviews (Anthropic, OpenAI, or local OpenAI-compatible endpoints) or undoable sandbox edits (`patch_worktree` zero-Docker Tier 1 or sealed-container Tier 2) from your coding app, and to exchange reviews and edit requests through **Teammate inbox** (`/app/inbox` and zero-bytes-at-rest `/app/h/<token>` handoff invites):
 
 ```sh
-align on                  # set up Touch ID approval (/app/approval-key), provider key, isolated sandbox, and Teammate inbox
+align on                  # set up macOS Touch ID or Linux/SSH Ed25519 TTY approval (/app/approval-key), BYOK provider, zero-Docker or container sandbox, and Teammate inbox
 align status              # check identity, sync, hooks, limits, and saved permissions
+align doctor              # check local stores, harness hook probes, and approval key status
+align ask <email> <cwd> <prompt>  # send a redacted review or --change request or mint a /app/h/<token> handoff invite
 align sent                # list everything sent off your computer (alias: align receipt)
 align sent --show <sha>   # inspect the exact bytes of one transfer
-align undo                # reverse the most recent sandbox edit applied in this repository
+align sent --share-card <id>  # print a zero-code Markdown PR safety receipt
+align undo --cwd <dir>    # reverse the most recent sandbox edit applied in a repository
 align permissions         # list saved permissions (`align permissions remove` or `align revoke` to end one)
 align limit 25            # set the daily spending limit in USD
 align pause               # immediately stop new requests and running sandboxes
-align resume              # allow new requests again (confirmed with Touch ID / Mac password)
+align resume              # allow new requests again (confirmed with Touch ID / Ed25519 TTY)
 align inbox               # view teammate reviews and edit requests (`align approve`, `align decline`, `align withdraw`)
-align drafts <person> on  # save a teammate's edit requests on a new branch without touching your working files
+align drafts <person> on  # save a teammate's edit requests on a new `align/*` draft branch without touching your working files
 align off                 # end all saved permissions and stop every isolated sandbox
 ```
 
-Every transfer and action is confirmed with macOS Touch ID (or your Mac password) unless covered by a saved permission you created, runs inside an isolated sandbox, and is logged locally. The older `align v3 <subcommand>` prefix remains available as a compatibility alias for all of these commands.
+Every transfer and action is confirmed locally via macOS Touch ID (Secure Enclave P-256) or Linux/SSH Ed25519 TTY software key (WebAuthn passkeys are used for browser sign-in) unless covered by a saved permission you created, runs inside an isolated zero-Docker `patch_worktree` or sealed container sandbox, and is logged locally. The older `align v3 <subcommand>` prefix remains available as a compatibility alias for all of these commands.
 
 ---
 
@@ -90,17 +93,19 @@ Every transfer and action is confirmed with macOS Touch ID (or your Mac password
 
 | Command | Description |
 | --- | --- |
-| `align on [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]` | Turn on Touch ID approval, isolated sandbox, and Teammate inbox |
+| `align on [--provider <openai\|anthropic\|openai-compatible>] [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]` | Turn on macOS Touch ID or Linux/SSH Ed25519 TTY approval, BYOK provider, zero-Docker or sealed-container sandbox, and Teammate inbox |
 | `align off [--forget-keys]` | End every saved permission and stop running sandboxes |
 | `align pause` / `align resume` | Immediately pause or resume new requests and sandboxes |
+| `align ask <email> <cwd> <prompt> [--change]` | Send a redacted review or edit request to a teammate or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link |
 | `align sent [--since <hours>h\|<days>d] [--conversation <id>] [--json]` | List everything sent off your computer (alias: `align receipt`) |
 | `align sent --show <sha256>` | Print the exact bytes of one transfer |
+| `align sent --share-card <id>` | Print a zero-code Markdown PR safety receipt for a transfer |
 | `align undo [--cwd <dir>]` | Reverse the most recent sandbox edit applied in a repository |
 | `align permissions` | List saved permissions (`align permissions remove` or `align revoke` to end one) |
 | `align limit <dollars>` | Set the daily spending limit in USD |
 | `align inbox [--json]` | View teammate code reviews and edit requests (also on `/app/inbox`) |
-| `align approve <id>` / `align decline <id>` / `align withdraw <id>` | Respond to a teammate request or withdraw one you sent |
-| `align drafts <name or email> on\|off` | Save a teammate's edit requests on a new branch without touching working files |
+| `align approve <id>` / `align decline <id>` / `align withdraw <id>` | Respond to a teammate request or pending headless TTY challenge, or withdraw one you sent |
+| `align drafts <name or email> on\|off` | Save a teammate's edit requests on a new `align/*` draft branch without touching working files |
 | `align v3 <subcommand>` | Compatibility alias for the commands above |
 
 ### Pairing, sessions, and goal sharing
@@ -138,7 +143,7 @@ Every transfer and action is confirmed with macOS Touch ID (or your Mac password
 
 | Command | Description |
 | --- | --- |
-| `align install [--claude] [--codex] [--dry-run]` | Install hooks for Claude Code and/or Codex |
+| `align install [--claude] [--codex] [--antigravity] [--cursor] [--gemini] [--dry-run]` | Install hooks for detected coding harnesses (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, plus OpenCode adapter) |
 | `align uninstall [--purge]` | Remove hooks (`--purge` also revokes this computer and removes its key) |
 | `align sync` | One pass: spool, transcripts, outbox, directives, upload (exits 1 naming server if unreachable) |
 | `align config [drift on\|off]` | Local settings (drift notice on by default) |

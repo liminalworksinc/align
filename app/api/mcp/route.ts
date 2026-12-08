@@ -41,34 +41,65 @@ async function verifyToken(authority: ReturnType<typeof authorityOf>, bearerToke
     noteGrantUse(app.grant);
     return { token: "", clientId: app.client_id, scopes: app.scopes, expiresAt: app.exp, extra: { kind: "app", uid: app.uid, workspaces: [app.ws], grant: app.grant } };
   }
-  const dev = deviceFromAccessToken(bearerToken);
+  const dev = await deviceFromAccessToken(bearerToken);
   if (!dev) return undefined;
   // A device token on MCP reads only: pairing names no scopes, so it never holds changes:evidence. (The device can still
   // add an agent-reported link through the v2 route, POST .../change-requests/{id}/evidence.)
   return { token: "", clientId: `device:${dev.deviceId}`, scopes: [SCOPE], extra: { kind: "device", uid: dev.user.id, workspaces: [...dev.grants].sort() } };
 }
 
-/** Whether a POST body is a tools/call of the evidence tool (alone or in a batch). Anything unparsable is not. */
-async function callsEvidenceTool(req: Request): Promise<boolean> {
-  if (req.method !== "POST") return false;
+const MAX_MCP_BODY_BYTES = 256 * 1024;
+
+/** Bounded streaming body read so chunked requests cannot exhaust memory pre-auth. Returns null if over limit. */
+async function readBoundedMcpBody(req: Request, max: number): Promise<string | null> {
+  if (Number(req.headers.get("content-length") || 0) > max) return null;
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/** Whether a POST body is a tools/call of the evidence tool (alone or in a batch), or too large pre-auth. */
+async function inspectMcpBody(req: Request): Promise<"too_large" | "evidence" | "read"> {
+  if (req.method !== "POST") return "read";
+  let text: string | null;
+  try {
+    text = await readBoundedMcpBody(req.clone(), MAX_MCP_BODY_BYTES);
+  } catch {
+    return "read";
+  }
+  if (text === null) return "too_large";
   let body: unknown;
   try {
-    body = await req.clone().json();
+    body = JSON.parse(text);
   } catch {
-    return false;
+    return "read";
   }
   const isCall = (m: unknown) => !!m && typeof m === "object" && (m as { method?: unknown }).method === "tools/call" && (m as { params?: { name?: unknown } }).params?.name === EVIDENCE_TOOL;
-  return Array.isArray(body) ? body.some(isCall) : isCall(body);
+  return (Array.isArray(body) ? body.some(isCall) : isCall(body)) ? "evidence" : "read";
 }
 
 async function route(req: Request): Promise<Response> {
   // The MCP endpoint is for apps and CLIs, which send no Origin. A browser page always does, so any Origin is refused
   // in every mode (the MCP transport spec's DNS-rebinding rule; the same rule as lib/v2/http.ts device routes).
   if (!mcpOriginAllowed(req.headers)) return Response.json({ error: "Browsers can't call this endpoint" }, { status: 403 });
+  const kind = await inspectMcpBody(req);
+  if (kind === "too_large") return Response.json({ error: "Request body is too large" }, { status: 413 });
   // The 401 challenge names this server's own metadata URL (RFC 9728), from the Host the request used. A call to the
   // evidence tool needs both scopes, so a token without changes:evidence gets mcp-handler's 403 insufficient_scope
   // challenge naming them (the MCP authorization spec's step-up answer).
-  const scopes = (await callsEvidenceTool(req)) ? [SCOPE, EVIDENCE_SCOPE] : [SCOPE];
+  const scopes = kind === "evidence" ? [SCOPE, EVIDENCE_SCOPE] : [SCOPE];
   const authority = authorityOf(req);
   const auth = withMcpAuth(byScope, (_req, bearerToken) => verifyToken(authority, bearerToken), {
     required: true, requiredScopes: scopes, resourceMetadataPath: PRM_PATH, resourceUrl: authority.origin,

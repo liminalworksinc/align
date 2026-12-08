@@ -171,8 +171,8 @@ export function directTransport(provider: ReviewProvider, options: DirectTranspo
         if (!Buffer.isBuffer(body) || !Number.isFinite(timeoutMs) || timeoutMs <= 0 ||
             typeof sendOptions.beforeWrite !== "function") { finish(null); return; }
 
-        // Plain HTTP is strictly limited to verified loopback destinations.
-        if (scheme === "http" && !isLoopbackDestination && !bypassIpPolicyForLocalTest) { finish(null); return; }
+        // Plain HTTP is strictly limited to verified loopback or explicitly opted-in private LAN destinations.
+        if (scheme === "http" && !isLoopbackDestination && !allowLan && !bypassIpPolicyForLocalTest) { finish(null); return; }
 
         // Enforce literal IP SSRF/loopback policy before opening any socket (Node skips lookup for IP literals).
         if (net.isIP(host) !== 0 && !bypassIpPolicyForLocalTest && !isIpAllowedForTarget(host, ipPolicy)) {
@@ -283,7 +283,7 @@ export function directTransport(provider: ReviewProvider, options: DirectTranspo
               checked = true;
               try {
                 const remote = socket.remoteAddress;
-                if (socket.destroyed || typeof remote !== "string" || classifyIp(remote) !== "loopback") {
+                if (socket.destroyed || typeof remote !== "string" || (!bypassIpPolicyForLocalTest && !isIpAllowedForTarget(remote, ipPolicy))) {
                   finish(null);
                   return;
                 }

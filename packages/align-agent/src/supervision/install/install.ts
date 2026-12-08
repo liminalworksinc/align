@@ -25,8 +25,8 @@ import { installService, serviceFile, uninstallService } from "./service.ts";
 import { SUPERVISOR_TOOL_NAMES } from "../mcp/listed.ts";
 import { withWakePath } from "../engine/wake.ts";
 
-export type HarnessId = "antigravity" | "claude" | "codex" | "opencode";
-export const HARNESSES: HarnessId[] = ["antigravity", "claude", "codex", "opencode"];
+export type HarnessId = "antigravity" | "claude" | "codex" | "cursor" | "gemini-cli" | "opencode";
+export const HARNESSES: HarnessId[] = ["antigravity", "claude", "codex", "cursor", "gemini-cli", "opencode"];
 
 export interface HarnessPaths {
   home: string;
@@ -34,27 +34,46 @@ export interface HarnessPaths {
   claudeJson: string;
   codexHome: string;
   geminiConfig: string;
+  antigravityDir: string;
+  geminiSettings: string;
+  geminiTmpDir: string;
+  cursorDir: string;
   opencodeDir: string;
 }
 
 export function harnessPaths(env: NodeJS.ProcessEnv = process.env): HarnessPaths {
   const home = env.HOME || os.homedir();
   const claudeDir = env.CLAUDE_CONFIG_DIR || path.join(home, ".claude");
+  const geminiBase = env.GEMINI_CLI_HOME || home;
+  const geminiDir = path.join(geminiBase, ".gemini");
   return {
     home,
     claudeDir,
     claudeJson: env.CLAUDE_CONFIG_DIR ? path.join(env.CLAUDE_CONFIG_DIR, ".claude.json") : path.join(home, ".claude.json"),
     codexHome: env.CODEX_HOME || path.join(home, ".codex"),
     geminiConfig: path.join(home, ".gemini", "config"),
+    antigravityDir: path.join(home, ".gemini", "antigravity"),
+    geminiSettings: path.join(geminiDir, "settings.json"),
+    geminiTmpDir: env.GEMINI_DATA_DIR || path.join(geminiDir, "tmp"),
+    cursorDir: env.CURSOR_HOME || path.join(home, ".cursor"),
     opencodeDir: path.join(env.XDG_CONFIG_HOME || path.join(home, ".config"), "opencode"),
   };
 }
 
 export function detectHarnesses(p: HarnessPaths): Record<HarnessId, boolean> {
+  // Disambiguation guard: NEVER detect Antigravity from bare ~/.gemini/, because Gemini CLI
+  // also creates ~/.gemini/settings.json and ~/.gemini/tmp/.
+  const hasAntigravity =
+    fs.existsSync(p.antigravityDir) ||
+    fs.existsSync(path.join(p.geminiConfig, "hooks.json")) ||
+    fs.existsSync(path.join(p.geminiConfig, "mcp_config.json"));
+  const hasGeminiCli = fs.existsSync(p.geminiSettings) || fs.existsSync(p.geminiTmpDir);
   return {
     claude: fs.existsSync(p.claudeDir) || fs.existsSync(p.claudeJson),
     codex: fs.existsSync(p.codexHome),
-    antigravity: fs.existsSync(path.dirname(p.geminiConfig)),
+    antigravity: hasAntigravity,
+    cursor: fs.existsSync(p.cursorDir),
+    "gemini-cli": hasGeminiCli,
     opencode: fs.existsSync(p.opencodeDir),
   };
 }
@@ -112,19 +131,23 @@ function hookCommand(node: string, hookJs: string, harness: string, event: strin
   return `${q(node)} ${q(hookJs)} ${harness} ${event}`;
 }
 
-const TOOL_EVENTS = new Set(["PreToolUse", "PostToolUse", "PostToolUseFailure"]);
-export const HOOK_EVENTS: Record<"claude" | "codex" | "antigravity", string[]> = {
+const TOOL_EVENTS = new Set(["PreToolUse", "PostToolUse", "PostToolUseFailure", "BeforeTool", "AfterTool"]);
+export const HOOK_EVENTS: Record<"claude" | "codex" | "antigravity" | "cursor" | "gemini-cli", string[]> = {
   claude: ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "StopFailure", "Notification"],
   codex: ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"],
   antigravity: ["SessionStart", "PreToolUse", "PostToolUse", "PreInvocation", "Stop"],
+  cursor: ["sessionStart", "beforeSubmitPrompt", "preToolUse", "beforeShellExecution", "postToolUse", "stop"],
+  "gemini-cli": ["SessionStart", "BeforeAgent", "BeforeTool", "AfterTool", "AfterAgent"],
 };
 
-export function hooksObject(node: string, hookJs: string, harness: "claude" | "codex" | "antigravity", observationHome?: string) {
+export function hooksObject(node: string, hookJs: string, harness: "claude" | "codex" | "antigravity" | "cursor" | "gemini-cli", observationHome?: string) {
   const out: Record<string, { matcher?: string; hooks: { type: string; command: string; timeout: number }[] }[]> = {};
   for (const ev of HOOK_EVENTS[harness]) {
     const observation = observationHome ? " --observe " + q(observationHome) : "";
-    const handler = { type: "command", command: hookCommand(node, hookJs, harness, ev) + observation, timeout: 5 };
-    out[ev] = [TOOL_EVENTS.has(ev) ? { matcher: "*", hooks: [handler] } : { hooks: [handler] }];
+    const timeout = harness === "gemini-cli" ? 5000 : 5;
+    const handler = { type: "command", command: hookCommand(node, hookJs, harness, ev) + observation, timeout };
+    const matcher = harness === "gemini-cli" && TOOL_EVENTS.has(ev) ? ".*" : TOOL_EVENTS.has(ev) ? "*" : undefined;
+    out[ev] = [matcher ? { matcher, hooks: [handler] } : { hooks: [handler] }];
   }
   return out;
 }
@@ -357,6 +380,30 @@ export function install(o: InstallOptions): { lines: string[]; warnings: string[
         return { keys: [], strip_hooks: true };
       });
       if (mcp) ed.json(path.join(p.geminiConfig, "mcp_config.json"), h, (doc, created) => (claim(doc, ["mcpServers", "align"], { command: node, args: [mcpStdio] }, created, "mcp_config.json", ours), { keys: [["mcpServers", "align"]] }));
+    }
+    if (h === "cursor") {
+      const hooksFile = path.join(p.cursorDir, "hooks.json");
+      ed.json(hooksFile, h, (doc, created) => {
+        if (doc.version === undefined) doc.version = 1;
+        if (!doc.hooks || typeof doc.hooks !== "object") setPath(doc, ["hooks"], {}, created);
+        for (const ev of HOOK_EVENTS.cursor) {
+          const existing = Array.isArray(doc.hooks[ev]) ? doc.hooks[ev].filter((item: any) => typeof item?.command !== "string" || !item.command.includes(hookJs)) : [];
+          const failClosed = ev === "preToolUse" || ev === "beforeShellExecution";
+          existing.push({ command: hookCommand(node, hookJs, "cursor", ev), timeout: 5, ...(failClosed ? { failClosed: true } : {}) });
+          doc.hooks[ev] = existing;
+        }
+        return { keys: [], strip_hooks: true };
+      });
+      if (mcp) ed.json(path.join(p.cursorDir, "mcp.json"), h, (doc, created) => (claim(doc, ["mcpServers", "align"], { command: node, args: [mcpStdio] }, created, "mcp.json", ours), { keys: [["mcpServers", "align"]] }));
+    }
+    if (h === "gemini-cli") {
+      ed.json(p.geminiSettings, h, (doc, created) => {
+        if (!doc.hooks || typeof doc.hooks !== "object") setPath(doc, ["hooks"], {}, created);
+        stripHooks(doc.hooks, hookJs);
+        for (const [ev, groups] of Object.entries(hooksObject(node, hookJs, "gemini-cli"))) doc.hooks[ev] = [...(Array.isArray(doc.hooks[ev]) ? doc.hooks[ev] : []), ...groups];
+        if (mcp) claim(doc, ["mcpServers", "align"], { command: node, args: [mcpStdio] }, created, p.geminiSettings, ours);
+        return { keys: mcp ? [["mcpServers", "align"]] : [], strip_hooks: true };
+      });
     }
     if (h === "opencode") {
       ed.file(path.join(p.opencodeDir, "plugins", "align.ts"), h, `// ${PLUGIN_MARK}: re-exports the Align runtime so upgrades never edit this folder.\nexport { AlignPlugin } from ${JSON.stringify(path.join(lay.binCurrent, "opencode-plugin.js"))};\n`);

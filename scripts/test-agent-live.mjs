@@ -46,10 +46,19 @@ if (!Number.isInteger(PORT) || PORT === 3100) {
 }
 const BASE = `http://127.0.0.1:${PORT}`;
 const ROOT = process.cwd();
-if (path.resolve(ROOT) === path.join(os.homedir(), "liminal/align")) {
-  console.error(`test-agent-live: refusing the main checkout ${ROOT}; run from a worktree`);
-  process.exit(2);
+if (process.env.ALIGN_ALLOW_MAIN_CHECKOUT !== "1") {
+  const gDir = spawnSync("git", ["-C", ROOT, "rev-parse", "--git-dir"], { encoding: "utf8" });
+  const gCommon = spawnSync("git", ["-C", ROOT, "rev-parse", "--git-common-dir"], { encoding: "utf8" });
+  if (gDir.status === 0 && gCommon.status === 0) {
+    const absDir = realpathSync(path.resolve(ROOT, gDir.stdout.trim()));
+    const absCommon = realpathSync(path.resolve(ROOT, gCommon.stdout.trim()));
+    if (absDir === absCommon) {
+      console.error(`test-agent-live: refusing the main checkout ${ROOT}; run from a git worktree (or set ALIGN_ALLOW_MAIN_CHECKOUT=1)`);
+      process.exit(2);
+    }
+  }
 }
+const NEXT_BIN = path.join(ROOT, "node_modules/next/dist/bin/next");
 if (spawnSync("lsof", ["-nP", `-iTCP:${PORT}`, "-sTCP:LISTEN"]).status === 0) {
   console.error(`test-agent-live: port ${PORT} is already in use`);
   process.exit(2);
@@ -108,28 +117,52 @@ async function startServer(env) {
   rmSync(path.join(ROOT, "data/.secret"), { force: true });
   const clean = { ...process.env };
   for (const k of Object.keys(clean)) if (SETTING.test(k)) delete clean[k];
-  server = spawn("npx", ["next", "start", "-H", "127.0.0.1", "-p", String(PORT)], { env: { ...clean, ...env }, stdio: ["ignore", "pipe", "pipe"], detached: true });
+  server = spawn(process.execPath, [NEXT_BIN, "start", "-H", "127.0.0.1", "-p", String(PORT)], { env: { ...clean, ...env }, stdio: ["ignore", "pipe", "pipe"], detached: true });
   let exited = false;
   let stderr = "";
   server.stderr.on("data", (c) => (stderr += c));
   server.stdout.on("data", () => undefined);
   server.on("exit", () => (exited = true));
-  for (let i = 0; i < 90 && !exited; i++) {
+  for (let i = 0; i < 600 && !exited; i++) {
     try {
       if ((await fetch(`${BASE}/api/v2/auth/get-session`)).status === 200) return;
     } catch {}
-    await sleep(1000);
+    await sleep(150);
   }
   throw new Error(`server did not start: ${stderr.slice(-600)}`);
 }
 async function stopServer() {
-  if (!server) return;
-  try {
-    process.kill(-server.pid, "SIGTERM");
-  } catch {}
-  spawnSync("pkill", ["-f", `next start -H 127.0.0.1 -p ${PORT}`]);
+  const proc = server;
   server = null;
-  await sleep(2500);
+  if (!proc) return;
+  const done =
+    proc.exitCode !== null || proc.signalCode !== null
+      ? Promise.resolve()
+      : new Promise((resolve) => {
+          proc.once("close", resolve);
+          proc.once("exit", resolve);
+        });
+  try {
+    process.kill(-proc.pid, "SIGTERM");
+  } catch {}
+  const deadline = Date.now() + 2500;
+  const softWait = Math.min(2000, Math.max(0, deadline - Date.now()));
+  const state = await Promise.race([done.then(() => "exited"), sleep(softWait).then(() => "timeout")]);
+  if (state === "timeout") {
+    try {
+      process.kill(-proc.pid, "SIGKILL");
+    } catch {}
+    spawnSync("pkill", ["-f", `next.*start -H 127.0.0.1 -p ${PORT}`]);
+    await Promise.race([done, sleep(Math.max(0, deadline - Date.now()))]);
+  }
+  while (Date.now() < deadline) {
+    try {
+      process.kill(-proc.pid, 0);
+      await sleep(25);
+    } catch {
+      break;
+    }
+  }
   rmSync(path.join(ROOT, "data/.secret"), { force: true });
 }
 process.on("exit", () => {
@@ -232,7 +265,7 @@ const sessionKey = (ws, harness, native) => createHmac("sha256", readFileSync(pa
 
 // ---- build ----
 if (BUILD) {
-  const build = spawnSync("npx", ["next", "build"], { cwd: ROOT, encoding: "utf8", env: { ...process.env, HOSTED: "", ALIGN_DATA_DIR: "" } });
+  const build = spawnSync(process.execPath, [NEXT_BIN, "build"], { cwd: ROOT, encoding: "utf8", env: { ...process.env, HOSTED: "", ALIGN_DATA_DIR: "" } });
   if (build.status !== 0) {
     console.log(`FAIL  next build\n${(build.stdout + build.stderr).slice(-1500)}`);
     process.exit(1);

@@ -316,12 +316,7 @@ async function probeModel(
   localFree = false,
 ): Promise<Probe> {
   const { cfg, db } = rt;
-  const body = provider.buildRequestBody({
-    model,
-    instructions: "Reply with the single word ok.",
-    messages: [{ role: "user", text: "ok" }],
-    maxOutputTokens: 16,
-  });
+  const body = provider.buildProbeBody(model);
   let row: number | null = null;
   let unrecorded = false;
   const destination = destinationAudience(provider.destination);
@@ -345,13 +340,20 @@ async function probeModel(
   try { result = await transport.post(body, { timeoutMs: 30_000, beforeWrite }); } catch { return unrecorded ? "unrecorded" : "unreachable"; }
   if (result.send === "no_send") { became("refused"); return unrecorded ? "unrecorded" : "unreachable"; }
   if (result.send !== "sent" || result.status === null) return "unreachable";
-  const reply = result.status === 200 && result.body ? provider.parseResponse(result.body) : null;
-  if (reply && reply.inputTokens !== null && reply.outputTokens !== null) {
-    const usage = reply.usage ?? { inputTokens: reply.inputTokens, outputTokens: reply.outputTokens };
-    const cost = actualUsageMicros({ ...cfg, prices: pricesFor(model, { localFree }) }, usage);
-    became("sent", { inputTokens: reply.inputTokens, outputTokens: reply.outputTokens, ...(Number.isSafeInteger(cost) ? { costMicros: cost } : {}) });
-  } else became("sent");
-  if (result.status >= 200 && result.status < 300) return "ok";
+  if (result.status >= 200 && result.status < 300) {
+    const reply = result.body ? provider.parseResponse(result.body) : null;
+    if (!reply) {
+      became("sent");
+      return "unreachable";
+    }
+    if (reply.inputTokens !== null && reply.outputTokens !== null) {
+      const usage = reply.usage ?? { inputTokens: reply.inputTokens, outputTokens: reply.outputTokens };
+      const cost = actualUsageMicros({ ...cfg, prices: pricesFor(model, { localFree }) }, usage);
+      became("sent", { inputTokens: reply.inputTokens, outputTokens: reply.outputTokens, ...(Number.isSafeInteger(cost) ? { costMicros: cost } : {}) });
+    } else became("sent");
+    return "ok";
+  }
+  became("sent");
   if (result.status === 401 || result.status === 403) return "key_refused";
   if (result.status === 400 || result.status === 404) return "model_unavailable";
   if (result.status === 429 || result.status === 529) return "limited";
@@ -415,7 +417,9 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
   if (noDocker && wantDocker) {
     throw new Stop("Pass either --no-docker or --docker, not both.", "Run `align help`.", 2);
   }
-  if (!deps.helper && process.platform !== "darwin") throw new Stop("Align approvals need macOS, because approvals are made in a native window.", "Run this on a Mac.");
+  if (!deps.helper && process.platform === "win32") {
+    throw new Stop("Align approvals require macOS (Touch ID) or a POSIX terminal (Linux / WSL / SSH).", "Run this on macOS or Linux/WSL.");
+  }
 
   const home = v3Home(env);
   const saved = readRawSavedConfig(home);
@@ -549,7 +553,7 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
     ...(normalizedBaseUrl ? { ALIGN_PROVIDER_BASE_URL: normalizedBaseUrl } : {}),
     ...(allowLan ? { ALIGN_PROVIDER_ALLOW_LAN: "1" } : {}),
   };
-  if (!deps.helper) installHelper(loadV3Config(runtimeEnv), io);
+  if (!deps.helper && process.platform === "darwin") installHelper(loadV3Config(runtimeEnv), io);
   const rt = openRuntime(runtimeEnv, deps);
   const { cfg, db } = rt;
   const marker = enabledMarker(path.dirname(home));
@@ -558,7 +562,10 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
     const made = await enroll(db, cfg, rt.helper);
     if (made === "decision_cancelled" || made === "decision_expired") throw notApproved(made, "align on");
     if (typeof made === "string") {
-      throw new Stop("The approval key could not be created on this Mac.", "Check that this Mac has a Secure Enclave and that you are logged in at its screen, then run `align on` again.");
+      if (process.platform === "darwin") {
+        throw new Stop("The approval key could not be created on this Mac.", "Check that this Mac has a Secure Enclave and that you are logged in at its screen, then run `align on` again.");
+      }
+      throw new Stop("The local software approval key could not be created.", "Run `align on` from an interactive terminal (/dev/tty) outside an agent-controlled shell.");
     }
     enrolled = made;
   } else if (!fs.existsSync(marker)) {

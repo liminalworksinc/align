@@ -11,6 +11,7 @@ const nextConfig: NextConfig = {
     const sensitiveHeaders = [
       { key: "X-Frame-Options", value: "DENY" },
       { key: "Content-Security-Policy", value: "frame-ancestors 'none'" },
+      { key: "X-Content-Type-Options", value: "nosniff" },
       { key: "Referrer-Policy", value: "no-referrer" },
       { key: "Cache-Control", value: "no-store" },
     ];
@@ -18,6 +19,7 @@ const nextConfig: NextConfig = {
       { source: "/oauth/authorize", headers: sensitiveHeaders },
       { source: "/app/approval-key", headers: sensitiveHeaders },
       { source: "/app/relay", headers: sensitiveHeaders },
+      { source: "/app/inbox", headers: sensitiveHeaders },
     ];
   },
   turbopack: {

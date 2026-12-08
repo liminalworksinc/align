@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { isV3LiveRelayOn } from "@/lib/v2/v3-relay-policy.mts";
+import { trustedIpHeader } from "@/lib/v2/config";
 import { config as alignConfig, hostAllowed, hostName, LOOPBACK, startupProblems } from "@/lib/config";
 
 // Runs before every page and API route (static assets are matched out below).
@@ -19,7 +20,7 @@ const text = (status: number, body: string) => new NextResponse(body, { status, 
 // pages below set their own headers in next.config.ts, so they are left to that set here (while subpaths get them
 // directly here). HSTS only when hosted: in Mode L it would pin 127.0.0.1 to https in the browser.
 const HSTS = "max-age=31536000";
-const SENSITIVE_PAGES = new Set(["/oauth/authorize", "/app/approval-key", "/app/relay"]);
+const SENSITIVE_PAGES = new Set(["/oauth/authorize", "/app/approval-key", "/app/relay", "/app/inbox"]);
 const CONSENT_WS = /^ws_[A-Za-z0-9_-]{1,90}$/;
 
 // Refuse before a partially prerendered shell can commit a 200 status.
@@ -32,10 +33,16 @@ function liveRelayPageRefused(request: NextRequest) {
   return false;
 }
 function secured(res: NextResponse, pathname: string, hosted: boolean): NextResponse {
+  res.headers.set("X-Content-Type-Options", "nosniff");
   if (!SENSITIVE_PAGES.has(pathname)) {
     res.headers.set("X-Frame-Options", "DENY");
     res.headers.set("Content-Security-Policy", "frame-ancestors 'none'");
-    if (pathname.startsWith("/app/approval-key/") || pathname.startsWith("/app/relay/") || pathname.startsWith("/app/h/")) {
+    if (
+      pathname.startsWith("/app/approval-key/") ||
+      pathname.startsWith("/app/relay/") ||
+      pathname.startsWith("/app/inbox/") ||
+      pathname.startsWith("/app/h/")
+    ) {
       res.headers.set("Referrer-Policy", "no-referrer");
       res.headers.set("Cache-Control", "no-store");
     }
@@ -61,8 +68,8 @@ function route(request: NextRequest, cfg: ReturnType<typeof alignConfig>): NextR
   if (startupProblems().length) return text(503, "This server is not configured yet\n");
   if (!hostAllowed(request.headers.get("host"))) return text(421, "Misdirected request: this server answers to its own host name only\n");
   if (request.headers.get("x-forwarded-proto") !== "https") return NextResponse.json({ error: "Use https" }, { status: 403 });
-  // Fly's edge sets Fly-Client-IP; a request without it did not come through the public proxy.
-  if (!request.headers.get("fly-client-ip")) return NextResponse.json({ error: "Use the public address" }, { status: 403 });
+  // The trusted proxy sets the configured client IP header (default Fly-Client-IP); a request without it did not come through the public proxy.
+  if (!request.headers.get(trustedIpHeader())) return NextResponse.json({ error: "Use the public address" }, { status: 403 });
   // /new: a v1 invite link. It leads to sign-in and the creation-code field; v1 never carried the code in the URL (LIM-2473).
   if (p === "/new") return NextResponse.redirect(new URL("/app", `https://${name}`), 307);
   if (!HOSTED_ROUTES.test(p) || liveRelayPageRefused(request)) return NextResponse.json({ error: "Not found" }, { status: 404 });

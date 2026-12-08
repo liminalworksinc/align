@@ -2,9 +2,9 @@
 
 ## Repository layout
 
-- `app/`: Next.js 16 web application (`/app`, `/app/inbox`, `/w/<ws>/requests`, `/api/v2/*`, `/api/mcp`, `/oauth/*`, `/privacy`, `/trust`).
+- `app/`: Next.js 16 web application (`/`, `/app`, `/app/inbox`, `/app/h/<token>`, `/app/w/<ws>/requests`, `/api/v2/*`, `/api/mcp`, `/oauth/*`, `/privacy`, `/trust`).
 - `lib/`: Core server domain, SQLite storage and migrations (`lib/v2/`), OAuth (`lib/oauth/`), MCP (`lib/mcp/`), trust pages (`lib/trust/`), config, and startup checks.
-- `packages/align-agent/`: Local `align` CLI, Claude Code and Codex hooks, isolated sandbox runner, macOS Touch ID approval helper, and Align background service.
+- `packages/align-agent/`: Local `align` CLI, coding-harness hooks (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, OpenCode), zero-Docker and container sandbox runners, macOS Touch ID and Linux/SSH Ed25519 TTY approval helpers, and Align background service.
 - `packages/align-connect/`: Stdio MCP bridge for clients without OAuth support.
 - `specs/align/`: Behavioral contract specifications (goals, proposals, directives, budgets, MCP, local agent, transfer authorization, metrics, workspaces, interface).
 - `docs/`: User guide (`docs/user/getting-started.md`), operational guides (`HOSTING.md`, `MCP.md`, `RETENTION.md`, `ALLOCATION_EXPERIMENT.md`), wire contract (`docs/v2/WIRE.md`), trust/security pack (`docs/trust/`), ADRs (`docs/decisions/`), design docs (`docs/design/`), roadmap (`docs/roadmap/`), and archives.
@@ -26,7 +26,7 @@ node scripts/check-docs.mjs                               # verify markdown link
 
 ## Hard invariants
 
-- **Never mutate historical SQL migrations `1..38`** in `lib/v2/migrations/`. Always add a new numbered migration and update `SCHEMA_VERSION` in `lib/v2/core.mts`.
+- **Never mutate historical SQL migrations `1..39`** in `lib/v2/migrations/`. Always add a new numbered migration and update `SCHEMA_VERSION` in `lib/v2/core.mts`.
 - **Never commit secrets or local paths.** Keep `.env` files, keys, credentials, machine-local home directory paths, and local file-scheme URLs out of tracked files.
 - **No AI attribution or em dashes.** Do not include `Co-Authored-By`, AI tool names, or em dashes in commit messages, docs, or user-facing text.
 - **Next.js 16 conventions.** This repository uses Next.js 16 (`proxy.ts`, `cacheComponents`, Turbopack). Check `node_modules/next/dist/docs/` before relying on older Next.js patterns.

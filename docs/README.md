@@ -2,7 +2,7 @@
 
 [Align README](../README.md) · [README translations](i18n/) · [Getting started](user/getting-started.md) · [`align` CLI guide](../packages/align-agent/README.md)
 
-Align keeps your team and your coding apps aligned with the approved plan. Team and company goals carry immutable versions, explicit approval sets, and decision records on **Goal proposals** (`/w/<ws>/requests`), while the local `align` CLI delivers launched goal changes into running Claude Code and Codex sessions, meters spend locally, and supports isolated Codex code reviews, undoable sandbox edits with macOS Touch ID approval, and a **Teammate inbox** (`/app/inbox`). Connected AI apps read goals and decision records through a read-only OAuth MCP server (`/api/mcp`).
+Align keeps your team and your coding apps aligned with the approved plan. Team and company goals carry immutable versions, explicit approval sets, and decision records on **Goal proposals** (`/app/w/<ws>/requests`), while the local `align` CLI delivers launched goal changes into running Claude Code, Codex, Antigravity, Cursor, Gemini CLI, and OpenCode sessions, meters spend locally, and supports multi-provider BYOK reviews, zero-Docker and sealed-container undoable sandbox edits with macOS Touch ID or Linux/SSH Ed25519 TTY approval, and a **Teammate inbox** (`/app/inbox` and `/app/h/<token>`). Connected AI apps read goals and decision records through a read-only OAuth MCP server (`/api/mcp`).
 
 Start with [getting started](user/getting-started.md) for local mode and hosted mode setup, CLI pairing, isolated reviews, and daily usage.
 See [active work](roadmap/active-work.md) for current development status and [archived 2026 Q4 completed work](history/roadmap/2026-q4-completed.md) for closed milestones.

@@ -119,7 +119,7 @@ const state = (id) => row("SELECT state, payload FROM v3_handoffs WHERE id=?", i
 test("relay and schema ceiling defaults are mode-aware, explicit flags win, and typos fail closed", () => {
   assert.equal(SCHEMA_VERSION, 39);
   assert.equal(STABLE_SCHEMA_VERSION, 36);
-  assert.equal(policy.LIVE_RELAY_SCHEMA, 38);
+  assert.equal(policy.LIVE_RELAY_SCHEMA, 39);
   assert.equal(row("PRAGMA user_version").user_version, 39);
   // Local mode (HOSTED !== "1"): relay on by default, ALIGN_V3_RELAY=0 disables, typos fail closed.
   assert.equal(policy.isV3LiveRelayOn({}), true);

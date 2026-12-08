@@ -120,14 +120,12 @@ function selectTargetHarnesses(o: InstallOptions, hPaths: ReturnType<typeof reso
   if (o.opencode) explicit.push("opencode");
   if (explicit.length) return explicit;
 
-  if (o.all) {
-    const detected = detectAllHarnesses(hPaths, env);
-    const found = ALL_ADAPTERS.filter((a) => detected[a.id].installed).map((a) => a.id);
-    return found.length ? found : ["claude-code", "codex"];
-  }
-
-  // Default (no flags): preserve 100% backward compatibility with Claude Code + Codex.
-  return ["claude-code", "codex"];
+  const detected = detectAllHarnesses(hPaths, env);
+  const candidates = o.all
+    ? ALL_ADAPTERS
+    : ALL_ADAPTERS.filter((a) => a.id !== "opencode" || detected[a.id].installed);
+  const found = candidates.filter((a) => detected[a.id].installed).map((a) => a.id);
+  return found.length ? found : ["claude-code", "codex"];
 }
 
 export function install(paths: Paths, o: InstallOptions): { lines: string[]; record: InstallRecord } {
@@ -170,7 +168,7 @@ export function install(paths: Paths, o: InstallOptions): { lines: string[]; rec
 
   const editor = new ConfigEditor(home);
   const hookJs = path.join(home, "bin", "current", "hook.js");
-  const mcpStdioJs = path.join(home, "bin", "current", "supervision", "mcp", "stdio.js");
+  const mcpStdioJs = path.join(home, "bin", "current", "supervision", "mcp-stdio.js");
 
   const editsByPath = new Map<string, FileEditRecord>((record.files ?? []).map((e) => [e.path, e]));
   const warnings: string[] = [];

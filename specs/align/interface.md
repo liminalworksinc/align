@@ -6,9 +6,9 @@ kind: area
 
 # Interface
 
-Align's web interface is the web app under `/app`, plus the OAuth consent page that connected AI apps send people
+Align's web interface is the public landing page and interactive Northstar control-loop preview at `/`, the web app under `/app`, plus the OAuth consent page that connected AI apps send people
 to. Everyone signs in as a person (Google, GitHub, an email one-time code or a passkey); nothing is reached with a
-shared passcode. `/` redirects to `/app`. Every path under `/app` is served in Mode L and when hosted.
+shared passcode. `/` renders the public landing and interactive Northstar preview with zero cookies (200) and links to `/app/sign-in`, `/privacy`, and `/trust`. Every path under `/app` is served in Mode L and when hosted (Teammate Inbox relay routes `/app/h/<token>`, `/app/approval-key`, and `/app/relay` require `ALIGN_V3_RELAY=1`).
 
 Each page reads the `/api/v2` endpoints it needs when it loads and reloads them after each of its own actions; pages
 do not poll, except the Home: its first-run card checks the Apps endpoint while it is shown, and while the Home stays
@@ -24,10 +24,13 @@ pass: the goal page, Requests and the value card said "11/13/2026, 4:25:49 PM" w
 
 | Route | Screen | Who uses it | Purpose |
 | --- | --- | --- | --- |
-| `/` | (redirect) | Anyone | Redirects to `/app` |
+| `/` | Public landing & preview | Anyone, signed in or not | Renders the public Align landing page and interactive Northstar control-loop preview (zero cookies) with links to `/app/sign-in`, `/privacy`, and `/trust` |
 | `/app/sign-in` | Sign in | A signed-out person | Sign in with Google, GitHub, an email code or a passkey |
 | `/app/request-access` | Request access | Anyone, signed in or not | Ask the operator for a creation code (hosted) |
 | `/app` | Your workspaces | A signed-in person | List and create workspaces, restore a deleted one; first run offers the Northstar sample |
+| `/app/inbox` | Teammate Inbox | A signed-in person | View incoming and outgoing teammate code reviews and edit requests, approve once, save standing rules, or decline |
+| `/app/h/<token>` | Shareable handoff invite | Anyone with a link (`ALIGN_V3_RELAY=1`) | Zero-bytes-at-rest handoff invite preview and acceptance page (joins workspace and materializes handoff on consent) |
+| `/app/approval-key` | Approval-key confirmation | A signed-in person (recent sign-in, `ALIGN_V3_RELAY=1`) | Confirm a device's local approval public key (macOS Touch ID Secure Enclave P-256 or Linux/SSH Ed25519 software key) |
 | `/app/account` | Your account | A signed-in person | See the account, link Google or GitHub, manage passkeys, sign out everywhere, delete the account |
 | `/app/device` | Connect a device | A signed-in person (recent sign-in) | Approve the code that `align login` printed |
 | `/app/devices` | Your devices | A signed-in person | List and revoke paired devices, and give one a workspace |
@@ -54,12 +57,12 @@ pass: the goal page, Requests and the value card said "11/13/2026, 4:25:49 PM" w
 Navigation: every `/app` page except sign-in and the decision page (which has its own frame, below) has, at 1024 px and
 wider, a left rail with the **Align** mark (a link to `/app`) and, at narrower widths, a top bar with the mark, the
 workspace's name and a **Menu** button that opens the same navigation as a sheet (focus moves into it, Escape closes it
-and returns focus to **Menu**). The navigation holds, in order: **Propose a change** inside a workspace for anyone who
-is not a viewer (see "Propose a change from the goal page"); the workspace switcher and "You are an owner", "You are a
-member" or "You are a viewer", once the person has a workspace; inside a workspace, **Home**, then "Plan" (**Goals**,
-**Alignments**, **Requests**, **Asks**), "Agents" (**Sessions**, **Apps**, **Spend**) and "Team" (**People**, and
-**Record** for a workspace owner), the current page marked; and at its foot **Devices**, **Account**, **Sign out**,
-the person's name (email on hover) and the appearance setting. The Work, Dependencies and decision pages are opened
+and returns focus to **Menu**). Inside a workspace, the primary daily-loop navigation groups routes into 4 top-level items
+(**Inbox** for `/app/inbox` and incoming requests, **Live Agents** for **Sessions** and **Apps**, **Plan** for **Home**,
+**Goals**, **Alignments**, **Requests**, and **Asks**, and **Spend & Audit** for **Spend**, **People**, and **Record**
+for workspace owners), alongside **Propose a change** for anyone who is not a viewer, the workspace switcher with role
+label ("You are an owner", "You are a member" or "You are a viewer"), and at the foot **Devices**, **Account**,
+**Sign out**, the person's name (email on hover) and the appearance setting. The Work, Dependencies and decision pages are opened
 from a goal or a decision, not from this navigation. Above the page, a person with no passkey who has not dismissed the
 offer sees the add-a-passkey prompt. The decision page (`/app/w/<ws>/decisions/<goal>/<id>`) has a narrow rail (the
 **A** mark for all workspaces, "Decision desk" (the Home), "Goals", "Work" (the Sessions tab), "Alignments", "Asks", "Apps", "People", "Spend" and the
@@ -67,16 +70,17 @@ person's initials for **Account**), a breadcrumb with the workspace switcher, an
 **Account**, **All workspaces** and **Sign out**. Opening a workspace (from the list, the switcher, a new workspace, the
 sample or an invite) lands on its Home.
 
-### Requirement: Root path redirects to the web app
+### Requirement: Root path renders the public landing and Northstar preview
 
-The server SHALL answer `/` with a redirect to `/app`, and, when hosted, `/new` too, so a v1 invite link leads to sign-in
-and the creation-code field. It SHALL serve no other page outside `/app`, `/oauth/authorize` and the public trust pages
-`/privacy` and `/trust`.
+The server SHALL answer `/` with 200 and zero cookies, rendering the public Align landing page and interactive Northstar
+control-loop preview with links to `/app/sign-in`, `/privacy`, and `/trust`. When hosted, `/new` SHALL redirect to `/app`,
+so a v1 invite link leads to sign-in and the creation-code field. It SHALL serve no other page outside `/`, `/app`,
+`/oauth/authorize`, and the public trust pages `/privacy` and `/trust`.
 
 #### Scenario: Opening the root
 
 - **WHEN** anyone opens `/` in Mode L or hosted
-- **THEN** the response redirects to `/app`, which shows the person's workspaces or sends a signed-out visitor to sign-in
+- **THEN** the response is 200 with zero cookies and renders the public landing page and interactive Northstar preview with links to `/app/sign-in`, `/privacy`, and `/trust`
 
 #### Scenario: Retired pages
 

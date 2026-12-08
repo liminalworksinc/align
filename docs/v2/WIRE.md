@@ -1,7 +1,7 @@
 # Goal sessions wire contract (local agent ⇄ hosted server)
 
-Status: v2.3, 2026-10-31 (allocation: target shares, steering, reallocations; main #29 on v2). v2.2, 2026-10-22 (goal tree fields; in-flight activity). v2.1: directive SSE stream removed; cursor polling only. Source of truth for both halves.
-Always on (no flag): every `/app*` and `/api/v2/*` path is served in Mode L and when hosted.
+Status: v2.4, schema 39 (multi-harness support across 6 coding harnesses, multi-algorithm approval keys, zero-bytes-at-rest `/app/h/<token>` handoff invites). Previous milestones: v2.3, 2026-10-31 (allocation: target shares, steering, reallocations; main #29 on v2); v2.2, 2026-10-22 (goal tree fields; in-flight activity); v2.1: directive SSE stream removed; cursor polling only. Source of truth for both halves.
+Always on (no flag): `/` (public landing preview) and every `/app*` and `/api/v2/*` path are served in Mode L and when hosted (Teammate Inbox relay routes `/api/v2/v3/*` and `/app/h/<token>` require `ALIGN_V3_RELAY=1`, on by default in Mode L and opt-in when hosted).
 
 ## Conventions
 - JSON only (`content-type: application/json`), UTF-8. Errors: `{ "error": "<code>", "message": "<human text>" }`.
@@ -100,13 +100,13 @@ version's author.
 `session_key = base64url(HMAC-SHA256(device_secret, ws + "\0" + harness + "\0" + native_session_id))` (43 chars).
 `repo_key = base64url(HMAC-SHA256(device_secret, ws + "\0repo\0" + realpath(git toplevel or cwd)))`.
 
-`PUT /api/v2/workspaces/:ws/sessions/:session_key` (Bearer) — share or update
-→ req `{ "harness": "claude-code"|"codex", "repo_key", "repo_alias": string|null, "started_at", "title": string|null }`
+`PUT /api/v2/workspaces/:ws/sessions/:session_key` (Bearer): share or update
+→ req `{ "harness": "claude-code"|"codex"|"antigravity"|"cursor"|"gemini-cli"|"opencode", "repo_key", "repo_alias": string|null, "started_at", "title": string|null }` (legacy aliases `claude`, `agy`, `antigravity-client`, `gemini` normalize to canonical names; migration 39)
 → 200 `{ "session_key", "state": "shared"|"suspended", "current_epoch": Epoch|null }`
 Key owned by another user/device → 404. `started_at` more than 5 min ahead of the server's clock → 400
 `{ "error": "clock_skew", "message", "server_time" }` (as a refresh gets).
 
-`POST /api/v2/workspaces/:ws/sessions/:session_key/epochs` (Bearer) — open a binding epoch
+`POST /api/v2/workspaces/:ws/sessions/:session_key/epochs` (Bearer): open a binding epoch
 → req `{ "epoch_id": "ep_...", "goal_id": "g_..."|null, "starts_at": "<ISO>", "root_turn": string|null, "cause": "manual"|"directive:<dir_id>", "origin"?: Origin|null }`
 → 200 `Epoch = { "epoch_id", "goal_id", "goal_version_at_start", "starts_at", "ends_at", "origin" }`
    (closes the previous open epoch at `starts_at`). 403 `{ "error": "alignment_required" }` if the goal isn't bindable.
@@ -123,7 +123,7 @@ epoch, `mine[].last_epoch` gives `{origin}` from the most recent closed epoch if
 For workspace owners, `all[]` includes `origin` of the current or most recent closed epoch and `origin_scope` ("current",
 "last", or null when no epoch exists), without the binding's goal or directive.
 
-`POST /api/v2/workspaces/:ws/sessions/:session_key/usage` (Bearer) — idempotent batch, ≤500 rows, ≤256 KB
+`POST /api/v2/workspaces/:ws/sessions/:session_key/usage` (Bearer): idempotent batch, ≤500 rows, ≤256 KB
 → req `{ "rows": [ UsageRow ] }`
 `UsageRow = { "request_key" (b64url HMAC of provider request id), "ts", "epoch_id", "model", "query_source": "main"|"subagent"|"auxiliary"|"unknown", "input", "output", "cache_read", "cache_write_5m", "cache_write_1h", "cache_write_unsplit", "basis": "api_usd"|"subscription_included"|"workspace_credits"|"estimated_list_usd"|"unknown", "est_list_usd_micros": int|null, "price_table_version", "source": "otel"|"transcript"|"rollout" }`
 → 200 `{ "accepted": n, "duplicates": n, "conflicts": n, "refused": [request_key] }`. Same key with different values = conflict, never overwritten.
@@ -308,7 +308,7 @@ unchanged; same team and text on an open or accepted ask with another date → a
 
 ## Goal activity (PORT-003)
 `GET /api/v2/workspaces/:ws/goals/:goal/activity` (cookie; readers of the goal) → `{ "window_days": 14, "sessions",
-"active_now", "by_harness": { "claude-code", "codex" }, "last_activity_at": string|null, "evidence_class":
+"active_now", "by_harness": { "claude-code", "codex", "antigravity", "cursor", "gemini-cli", "opencode" }, "last_activity_at": string|null, "evidence_class":
 "agent_reported"|"not_observed", "detail": { "files":
 [repo-relative path] (top 4), "files_hidden", "mine": [ { "session_key", "harness", "state", "last_activity_at" } ] } |
 null }`. Counts come from bindings (epochs bound to or governed by the goal overlapping the last 14 days), usage times

@@ -16,7 +16,7 @@ export const ACTIVITY_WINDOW_DAYS = 14;
 const ACTIVE_MS = 90 * 60 * 1000;
 const DAY_MS = 24 * 3600 * 1000;
 
-export type HarnessCounts = { "claude-code": number; codex: number } & Record<string, number>;
+export type HarnessCounts = Record<CanonicalHarness, number>;
 
 export interface GoalActivity {
   /** Distinct sessions with an epoch bound to (or governed by) the goal that overlaps the window. */
@@ -84,7 +84,7 @@ function activityOf(pp: PolicyPrincipal, g: GoalRow, now = Date.now()): GoalActi
       )?.t,
       get<{ t: string | null }>("SELECT MAX(starts_at) AS t FROM v2_epochs WHERE ws_id = ? AND session_key = ? AND goal_id = ?", ws, key, g.id)?.t,
     );
-  const by_harness: HarnessCounts = { "claude-code": 0, codex: 0 };
+  const by_harness: HarnessCounts = { "claude-code": 0, codex: 0, antigravity: 0, cursor: 0, "gemini-cli": 0, opencode: 0 };
   let active_now = 0;
   const mine: NonNullable<GoalActivity["detail"]>["mine"] = [];
   const cutoff = new Date(now - ACTIVE_MS).toISOString();

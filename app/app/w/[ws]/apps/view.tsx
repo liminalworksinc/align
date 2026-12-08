@@ -4,7 +4,7 @@ import { useState } from "react";
 import { api, Btn, Err, Field, Input, Pill, Shell, SignInAgain, useAction, useApi, when } from "../../../_ui/kit";
 import { EmptyState, EvidenceLabel, Panel } from "../../../_ui/ds";
 import type { Me } from "../../../_ui/server";
-import { agentInstallLine, antigravityLine, claudeCodeLine, codexLine, cursorLine, geminiCliLine } from "@/lib/paste-lines";
+import { agentInstallLine, harnessSetupSnippets } from "@/lib/paste-lines";
 
 // The Apps tab (LIM-2472 workstream S, item 3): AI apps connected to this workspace through Align's OAuth server, as
 // self-contained panels: how to connect one, what Align can and can't tell about an app, and the connections. A
@@ -161,13 +161,11 @@ export default function AppsPage({ me, ws }: { me: Me; ws: string }) {
                 </Step>
                 <Step n={2} title="Or add it from a terminal">
                   <p className="text-[14px] text-(--text-2)">Paste into a sh, bash or zsh terminal:</p>
-                  <PasteLine label="Claude Code" line={claudeCodeLine(apps.data.url)} />
-                  <PasteLine label="Codex" line={codexLine(apps.data.url)} />
-                  <PasteLine label="Antigravity" line={antigravityLine(apps.data.url)} />
-                  <PasteLine label="Cursor" line={cursorLine(apps.data.url)} />
-                  <PasteLine label="Gemini CLI" line={geminiCliLine(apps.data.url)} />
+                  {harnessSetupSnippets(apps.data.url).map((snippet) => (
+                    <PasteLine key={snippet.id} label={snippet.label} line={snippet.line} />
+                  ))}
                   <p className="text-[13px] text-(--text-3)">
-                    In Gemini CLI, run <code className="font-mono text-[12.5px]">/mcp auth align</code> once after adding the server. Antigravity and Cursor use <code className="font-mono text-[12.5px]">align install</code> from step 5 to register both hooks and MCP.
+                    In Gemini CLI, run <code className="font-mono text-[12.5px]">/mcp auth align</code> once after adding the server. Antigravity, Cursor, and OpenCode use <code className="font-mono text-[12.5px]">align install</code> from step 5 to register local hooks/plugins and MCP.
                   </p>
                 </Step>
                 {/* What the approval page asks and what success looks like, said before it happens (first-time tester
@@ -191,7 +189,7 @@ export default function AppsPage({ me, ws }: { me: Me; ws: string }) {
                 {agentInstallLine(apps.data.url) !== null && (
                   <Step n={5} title="For goal context, stop controls, and local spend across your coding apps, install the align CLI">
                     <p className="text-[14px] text-(--text-2)" data-connect-cli>
-                      Needs Node 24 or later, and no administrator rights: it installs <code className="font-mono text-[13px]">align</code> into <code className="font-mono text-[13px]">~/.local</code> in your home folder, after checking the release&apos;s checksum. <code className="font-mono text-[13px]">align install</code> auto-detects Claude Code, Codex, Antigravity, Cursor, and Gemini CLI, then opens Align&apos;s device page with a code: press <strong>Look up</strong>, check the code matches your terminal, tick this workspace and press <strong>Approve</strong>. Keep the terminal open; it says &ldquo;Signed in as&rdquo; you when the device is connected. Run it later as <code className="font-mono text-[13px]">~/.local/bin/align</code>.
+                      Needs Node 24 or later, and no administrator rights: it installs <code className="font-mono text-[13px]">align</code> into <code className="font-mono text-[13px]">~/.local</code> in your home folder, after checking the release&apos;s checksum. <code className="font-mono text-[13px]">align install</code> auto-detects Claude Code, Codex, Antigravity, Cursor, Gemini CLI, and OpenCode, then opens Align&apos;s device page with a code: press <strong>Look up</strong>, check the code matches your terminal, tick this workspace and press <strong>Approve</strong>. Keep the terminal open; it says &ldquo;Signed in as&rdquo; you when the device is connected. Run it later as <code className="font-mono text-[13px]">~/.local/bin/align</code>.
                     </p>
                     <PasteLine label="align CLI" line={agentInstallLine(apps.data.url)} />
                   </Step>
@@ -244,7 +242,7 @@ export default function AppsPage({ me, ws }: { me: Me; ws: string }) {
               </dt>
               <dd className="space-y-1.5 text-(--text-2)">
                 <p>
-                  Paired through <code className="font-mono text-[13px]">align install</code> for Claude Code, Codex, Antigravity, Cursor, and Gemini CLI. Local fail-closed hooks deny tool calls on a Stop or Goal Hold and enforce local approval gates.
+                  Paired through <code className="font-mono text-[13px]">align install</code> for Claude Code, Codex, Antigravity, Cursor, Gemini CLI, and OpenCode. Local fail-closed hooks deny tool calls on a Stop or Goal Hold and enforce local approval gates.
                 </p>
                 <p className="text-[13px] text-(--text-3)">
                   Known harness limits: Codex hosted tools (<code className="font-mono text-[12.5px]">web_search</code>) run outside <code className="font-mono text-[12.5px]">PreToolUse</code> hooks. Cursor keeps token counts cloud-side, so Align shows &ldquo;Spend not metered locally&rdquo; rather than $0.00.

@@ -9,11 +9,12 @@ import { keyFingerprint, loadV3Config, readProviderKey } from "./config.ts";
 import { closeAllOpen } from "./conversations.ts";
 import { consumeGrant, loadOrCreateIssuerKey } from "./grants.ts";
 import type { IssuerKeys } from "./grants.ts";
-import { swiftHelper } from "./helper.ts";
+import { createApprovalHelper, detectDefaultApprovalMode } from "./helper.ts";
 import { expireUndo } from "./land.ts";
 import { createProvider, LOCAL_NO_KEY_ID } from "./provider.ts";
 import type { ReviewProvider } from "./provider.ts";
 import { pruneTransferBlobs, recordTransfer, TRANSFER_KEEP_MS, updateTransferOutcome } from "./receipts.ts";
+import { currentEnrollment } from "./rules.ts";
 import { loadRunnerConfig, Runner } from "./runner.ts";
 import type { StopReport } from "./runner.ts";
 import { actualMicros, actualUsageMicros, keepSpend, keepStaleReservations, releaseSpend, reserveSpend, settleSpend, worstCaseMicros } from "./spend.ts";
@@ -21,6 +22,7 @@ import { pruneSnapshotCache } from "./snapshot.ts";
 import { openV3Store } from "./store.ts";
 import type { V3Db } from "./store.ts";
 import { directTransport } from "./transport.ts";
+import { SOFTWARE_KEY_FILENAME } from "./tty-helper.ts";
 import { V3Refusal } from "./types.ts";
 import type { HelperPort, Transport, V3Config } from "./types.ts";
 import { pruneStaleWorktrees, WORKTREE_STALE_MS } from "./worktree-preview.ts";
@@ -77,6 +79,7 @@ export function helperBinaryPath(cfg: V3Config): string {
   return path.join(cfg.home, "bin", "align-confirm-helper");
 }
 export const helperKeyPath = (cfg: V3Config): string => path.join(cfg.home, "confirm", "key.blob");
+export const softwareKeyPath = (cfg: V3Config): string => path.join(cfg.home, "confirm", SOFTWARE_KEY_FILENAME);
 export const pauseMarker = (cfg: V3Config): string => path.join(cfg.home, "paused");
 
 /** One macOS notification, sent without a shell. The text is passed as an argument, never spliced into a script. */
@@ -123,9 +126,23 @@ export function createRuntime(options: RuntimeOptions = {}): V3Runtime {
   const provider = createProvider(cfg.destination, { allowLan: cfg.allowLan });
   const readKey = (): string | null => readProviderKey(cfg.home, cfg.destination.provider, env);
   const transport = options.transport ?? directTransport(provider, { readKey, allowLan: cfg.allowLan });
-  const helper = options.helper ?? swiftHelper({
-    binary: helperBinaryPath(cfg), keyPath: helperKeyPath(cfg), tmpDir: path.join(cfg.home, "tmp"),
-  });
+  const enrolled = currentEnrollment(db);
+  const swiftAvailable = process.platform === "darwin" && (
+    fs.existsSync(helperBinaryPath(cfg)) || enrolled?.assurance === "touch-id"
+  );
+  const approvalMode = enrolled?.assurance === "software-key"
+    ? "software-key"
+    : detectDefaultApprovalMode(process.platform, swiftAvailable);
+  const helper = options.helper ?? (approvalMode === "touch-id"
+    ? createApprovalHelper({
+        mode: "touch-id",
+        swift: { binary: helperBinaryPath(cfg), keyPath: helperKeyPath(cfg), tmpDir: path.join(cfg.home, "tmp") },
+      })
+    : createApprovalHelper({
+        mode: "software-key",
+        tty: { keyPath: softwareKeyPath(cfg), env },
+      }));
+  const cacheSystemPrefix = cfg.destination.provider === "anthropic";
   const ports: BrokerPorts = {
     consumeGrant: (grant, claim, bytes, now) => consumeGrant(db, keys.publicKey, grant, claim, bytes, now),
     reserveSpend: (conversationId, micros, now) => reserveSpend(db, cfg, conversationId, micros, now),
@@ -133,7 +150,7 @@ export function createRuntime(options: RuntimeOptions = {}): V3Runtime {
     settleSpend: (id, actual) => { if (!settleSpend(db, id, actual)) throw new Error("spend was not settled"); },
     keepSpend: (id) => { if (!keepSpend(db, id)) throw new Error("spend was not kept"); },
     releaseSpend: (id) => { if (!releaseSpend(db, id)) throw new Error("spend was not released"); },
-    worstCaseMicros: (inputBytes, maxOutputTokens) => worstCaseMicros(cfg, inputBytes, maxOutputTokens),
+    worstCaseMicros: (inputBytes, maxOutputTokens) => worstCaseMicros(cfg, inputBytes, maxOutputTokens, { cacheSystemPrefix }),
     actualMicros: (inputTokens, outputTokens, usage) => actualMicros(cfg, inputTokens, outputTokens, usage),
     actualUsageMicros: (usage) => actualUsageMicros(cfg, usage),
     recordTransfer: (row, bytes, now) => recordTransfer(db, cfg.home, row, bytes, now),

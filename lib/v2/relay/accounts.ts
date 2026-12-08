@@ -11,12 +11,13 @@ import {
   account, approvalKey, bump, close, closeOpen, CODE_ALPHABET, device, ensureAccount, KEY_REQUEST_MS,
   KEY_REQUESTS_PER_HOUR, member, needLiveRelay, nextSeq, OPEN, ref, revokeRuleRow,
 } from "./shared";
+import { notifyRelayChange } from "./wakeup";
 
 /** Turn requests on or off for yourself in a workspace, or pause and resume them. A device may do all four: opting
  *  in grants nothing without a rule, and resuming never releases what a pause held. */
 export async function setRelayAccount(by: { user: string; device?: DevicePrincipal }, ws: string, change: { opted_in?: boolean; held?: boolean }) {
   needLiveRelay();
-  return tx(() => {
+  const out = await tx(() => {
     if (by.device) device(by.device, ws); else member(ws, by.user);
     const now = Date.now();
     ensureAccount(ws, by.user, now);
@@ -44,6 +45,8 @@ export async function setRelayAccount(by: { user: string; device?: DevicePrincip
     const a = account(ws, by.user);
     return { workspace_id: ws, opted_in: !!a.opted_in, held: !!a.held };
   });
+  notifyRelayChange({ workspaceId: ws, userIds: [by.user] });
+  return out;
 }
 
 // ---- the approval key ----
@@ -148,7 +151,7 @@ export function lookupApprovalKeyRequest(user: string, input: unknown) {
  *  computer. Rules signed by the replaced key end with it. */
 export async function confirmApprovalKey(user: string, input: unknown) {
   needLiveRelay();
-  return tx(() => {
+  const out = await tx(() => {
     const now = Date.now();
     const { request } = pendingKeyRequest(user, input, now);
     const keyAlg: ApprovalKeyAlg = request.key_alg ?? "ecdsa-p256";
@@ -179,4 +182,6 @@ export async function confirmApprovalKey(user: string, input: unknown) {
     }
     return { device_id: request.device_id, key_id: request.key_id, key_alg: keyAlg, assurance, registered: true };
   });
+  notifyRelayChange({ userIds: [user] });
+  return out;
 }

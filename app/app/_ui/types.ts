@@ -34,7 +34,8 @@ export interface Goal {
 }
 
 export interface WsDetail {
-  workspace: { id: string; name: string; steering: "off" | "on" };
+  workspace: { id: string; name: string; steering: "off" | "on"; members_may_send_handoff_invites?: boolean };
+  members_may_send_handoff_invites?: boolean;
   role: "owner" | "member" | "viewer";
   me: string;
   can_review_goals: boolean;

@@ -420,7 +420,7 @@
               </div>
               <div>
                 <dt>Target draft branch</dt>
-                <dd class="mono">align/draft/pen-test-gate-check</dd>
+                <dd class="mono">align/pen-test-gate-check</dd>
               </div>
             </dl>
             <div class="files-strip">
@@ -439,12 +439,12 @@
               Decline
             </button>
             <button type="button" class="btn btn-secondary hidden" data-action="inbox-undo">
-              align undo 9f3a81e4
+              align undo --cwd ~/code/onboarding
             </button>
           </div>
 
           <div class="decision-strip">
-            Approval mode: <strong>macOS Touch ID (Secure Enclave P-256) / WebAuthn passkey / Linux Ed25519 TTY</strong>
+            Approval mode: <strong>macOS Touch ID (Secure Enclave P-256) / Linux &amp; SSH Ed25519 TTY software key</strong> (WebAuthn passkey for browser sign-in)
           </div>
         </div>
 
@@ -461,12 +461,12 @@
             <div class="term-box">
               <div><strong>Zero source bytes on server before consent.</strong></div>
               <div style="margin-top: 6px;">1. Maya Chen confirmed locally with Touch ID and shared metadata only via /app/h/9f3a81e4.</div>
-              <div style="margin-top: 4px;">2. Click <strong>Confirm with Touch ID &amp; land draft branch</strong> to verify a single-use SHA-256 grant and land onto <code>align/draft/pen-test-gate-check</code>.</div>
+              <div style="margin-top: 4px;">2. Click <strong>Confirm with Touch ID &amp; land draft branch</strong> to verify a single-use SHA-256 grant and land onto <code>align/pen-test-gate-check</code>.</div>
             </div>
           </div>
 
           <p class="term-foot">
-            Incoming edits land only onto isolated <code>align/draft/*</code> branches. Your active working tree is never modified without explicit merge or apply.
+            Incoming edits land only onto isolated <code>align/*</code> draft branches. Your active working tree is never modified without explicit merge or apply.
           </p>
         </div>
       </div>
@@ -664,7 +664,7 @@
             </div>
             <div class="compare-after">
               <span class="compare-tag">With Align</span>
-              <div>Multi-provider BYOK reviews, zero-Docker <code>patch_worktree</code> or sealed-container sandboxes, Touch ID / passkey / TTY approval, <code>align sent --share-card</code>, and instant <code>align undo</code>.</div>
+              <div>Multi-provider BYOK reviews, zero-Docker <code>patch_worktree</code> or sealed-container sandboxes, macOS Touch ID or Linux/SSH Ed25519 TTY approval (WebAuthn passkey for browser sign-in), <code>align sent --share-card</code>, and instant <code>align undo</code>.</div>
             </div>
           </div>
         </article>
@@ -692,7 +692,7 @@
             </div>
             <div class="compare-after">
               <span class="compare-tag">With Align</span>
-              <div>Multiplayer Teammate Inbox and zero-bytes-at-rest <code>/app/h/&lt;token&gt;</code> links with local redaction, double consent, and isolated <code>align/draft/*</code> branches.</div>
+              <div>Multiplayer Teammate Inbox and zero-bytes-at-rest <code>/app/h/&lt;token&gt;</code> links with local redaction, double consent, and isolated <code>align/*</code> draft branches.</div>
             </div>
           </div>
         </article>
@@ -717,7 +717,7 @@
           <h3>Fail-closed local gates</h3>
           <ul class="boundary-list">
             <li><strong>Goal holds &amp; stop latches:</strong> Local hooks block tool calls offline under 300 ms on connected CLI harnesses until an owner releases the hold.</li>
-            <li><strong>Transfer &amp; sandbox consent:</strong> Outbound BYOK reviews, sandbox edits, and Teammate Inbox deliveries require Touch ID, passkey, or TTY approval with SHA-256 receipts.</li>
+            <li><strong>Transfer &amp; sandbox consent:</strong> Outbound BYOK reviews, sandbox edits, and Teammate Inbox deliveries require macOS Touch ID or Linux/SSH Ed25519 TTY approval with SHA-256 receipts (WebAuthn passkeys are used for browser sign-in).</li>
             <li><strong>Zero prompt proxy:</strong> Model prompts and responses travel directly between your computer and your model provider.</li>
           </ul>
         </article>

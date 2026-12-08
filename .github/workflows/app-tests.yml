@@ -12,15 +12,14 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+env:
+  ALIGN_ALLOW_MAIN_CHECKOUT: "1"
+  NEXT_TELEMETRY_DISABLED: "1"
+
 jobs:
-  app-tests:
+  static-and-unit:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      ALIGN_TEST_PORT: 3600
-      NEXT_TELEMETRY_DISABLED: 1
-      # test-v2 defaults to a macOS path. Use the hosted Ubuntu image's Chrome so every browser check runs.
-      CHROME_PATH: /usr/bin/google-chrome
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,31 +31,229 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             packages/align-agent/package-lock.json
+      - name: Install shell prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zsh libdigest-sha-perl
+      - name: Install dependencies
+        run: |
+          npm ci
+          npm ci --prefix packages/align-agent
+      - name: Lint
+        run: npm run lint
+      - name: Typecheck
+        run: npx next typegen && npx tsc --noEmit
+      - name: Syntax checks
+        run: |
+          for f in scripts/*.mjs packages/align-connect/*.mjs; do
+            node --check "$f"
+          done
+          bash -n scripts/test-all.sh scripts/test-image.sh scripts/install.sh scripts/test-install.sh
       - name: Check docs links and path hygiene
         run: node scripts/check-docs.mjs
+      - name: Paste-lines shell matrix
+        run: node scripts/test-paste-lines.mjs
+      - name: MCP authority tests
+        run: node --test --test-reporter=tap scripts/test-mcp-authority.mjs
+      - name: Admin operator tests
+        run: node scripts/test-admin.mjs
+      - name: Invite race tests
+        run: node scripts/test-invite-races.mjs
+      - name: Budget tests
+        run: node scripts/test-budgets.mjs
+      - name: Live relay schema tests
+        run: node --test --test-reporter=tap scripts/test-v3-live-relay-schema.mjs
+      - name: Migration upgrade drill
+        run: node --test --test-reporter=tap scripts/test-migration-upgrade.mjs
+      - name: Installer tests
+        run: bash scripts/test-install.sh
+      - name: Stage static site check
+        run: node scripts/stage-pages.mjs --out /tmp/pages-check
+
+  align-agent:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: packages/align-agent/package-lock.json
+      - name: Install agent dependencies
+        run: npm ci --prefix packages/align-agent
+      - name: Run align-agent test suite
+        run: npm --prefix packages/align-agent test
+      - name: Run macOS Touch ID confirm helper tests
+        if: runner.os == 'macOS'
+        run: npm --prefix packages/align-agent run test:confirm-helper
+
+  build-app:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install app dependencies
+        run: npm ci
+      - name: Build Next.js app
+        env:
+          HOSTED: ""
+          ALIGN_DATA_DIR: ""
+        run: npm run build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: next-build
+          path: |
+            .next
+            !.next/cache
+          include-hidden-files: true
+          retention-days: 1
+          if-no-files-found: error
+
+  test-v2:
+    needs: build-app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CHROME_PATH: /usr/bin/google-chrome
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
       - name: Prepare test prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends lsof procps openssl zsh libdigest-sha-perl
-          mkdir -p "$RUNNER_TEMP/app-tests"
-          echo "TMPDIR=$RUNNER_TEMP/app-tests" >> "$GITHUB_ENV"
+          sudo apt-get install -y --no-install-recommends lsof procps openssl
           test -x "$CHROME_PATH"
           "$CHROME_PATH" --version
-          node --version
-          npm --version
       - name: Install app dependencies
         run: npm ci
-      - name: Install agent dependencies
-        run: npm ci --prefix packages/align-agent
-      - name: Run the full app test gate
-        # The gate builds the app and agent and starts isolated local servers. No Docker or external services are needed.
-        run: npm test
-      - name: Show test diagnostics on failure
-        if: failure()
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: next-build
+          path: .next
+      - name: Run test-v2
+        run: node scripts/test-v2.mjs 3600 --no-build
+
+  test-oauth-and-relay:
+    needs: build-app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            packages/align-agent/package-lock.json
+      - name: Prepare test prerequisites
         run: |
-          for log in "$TMPDIR"/align-test-all.*/*.log; do
-            [ -f "$log" ] || continue
-            echo "::group::$(basename "$log")"
-            tail -n 100 "$log"
-            echo "::endgroup::"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lsof procps openssl
+      - name: Install dependencies and build agent
+        run: |
+          npm ci
+          npm ci --prefix packages/align-agent
+          npm --prefix packages/align-agent run build
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: next-build
+          path: .next
+      - name: Run OAuth and MCP suite
+        run: node scripts/test-oauth.mjs 3600 --no-build
+      - name: Run v3 live relay tests
+        run: node --test --test-reporter=tap scripts/test-v3-live-relay.mjs
+      - name: Run v3 live relay agent tests
+        run: node --test --test-reporter=tap scripts/test-v3-live-relay-agents.mjs
+      - name: Run v3 handoff invite tests
+        run: node --test --test-reporter=tap scripts/test-v3-handoff-invites.mjs
+
+  test-agent-live:
+    needs: build-app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            packages/align-agent/package-lock.json
+      - name: Prepare test prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lsof procps
+      - name: Install dependencies
+        run: |
+          npm ci
+          npm ci --prefix packages/align-agent
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: next-build
+          path: .next
+      - name: Run live agent integration tests
+        run: node scripts/test-agent-live.mjs 3600 --no-build
+
+  test-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and verify hosted Docker image
+        run: bash scripts/test-image.sh 18080
+
+  app-tests:
+    needs: [static-and-unit, align-agent, test-v2, test-oauth-and-relay, test-agent-live, test-image]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check all upstream jobs succeeded
+        env:
+          RES_STATIC: ${{ needs.static-and-unit.result }}
+          RES_AGENT: ${{ needs.align-agent.result }}
+          RES_V2: ${{ needs.test-v2.result }}
+          RES_OAUTH_RELAY: ${{ needs.test-oauth-and-relay.result }}
+          RES_AGENT_LIVE: ${{ needs.test-agent-live.result }}
+          RES_IMAGE: ${{ needs.test-image.result }}
+        run: |
+          echo "static-and-unit:      $RES_STATIC"
+          echo "align-agent:          $RES_AGENT"
+          echo "test-v2:              $RES_V2"
+          echo "test-oauth-and-relay: $RES_OAUTH_RELAY"
+          echo "test-agent-live:      $RES_AGENT_LIVE"
+          echo "test-image:           $RES_IMAGE"
+          for r in "$RES_STATIC" "$RES_AGENT" "$RES_V2" "$RES_OAUTH_RELAY" "$RES_AGENT_LIVE" "$RES_IMAGE"; do
+            if [ "$r" != "success" ]; then
+              echo "::error::One or more required app-tests jobs did not succeed."
+              exit 1
+            fi
           done

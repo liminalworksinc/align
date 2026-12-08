@@ -29,7 +29,7 @@ let approvalWaitingFooter = "Waiting for your password or Touch ID."
 
 func approvalTitle(for kind: ApprovalKind) -> String {
     switch kind {
-    case .repoRule: return "Allow Codex in this repository?"
+    case .repoRule: return "Allow Align in this repository?"
     case .personRule: return "Allow requests with this person?"
     case .raiseLimit: return "Raise the spending limit?"
     case .scope: return "Allow changes outside the usual files?"
@@ -52,8 +52,8 @@ func alwaysButtonTitle(for kind: ApprovalKind) -> String {
 /// Completes the system sentence "Align is trying to ...". Names the action being confirmed.
 func approvalReason(kind: ApprovalKind, choice: ApprovalChoice) -> String {
     switch (kind, choice) {
-    case (.repoRule, .always): return "approve Codex for this repository"
-    case (.repoRule, .once): return "approve Codex for this repository once"
+    case (.repoRule, .always): return "approve Align for this repository"
+    case (.repoRule, .once): return "approve Align for this repository once"
     case (.personRule, .always): return "approve requests with this person"
     case (.personRule, .once): return "approve one request with this person"
     case (.raiseLimit, _): return "raise the spending limit"

@@ -10,9 +10,13 @@ import { parseArgs } from "node:util";
 import { api, loadCredentials } from "../api.ts";
 import type { Ctx } from "../context.ts";
 import { loadMe, resolveWorkspace } from "../goals.ts";
+import { supervisionEnv } from "../supervision/cli.ts";
 import { v3Home } from "../supervision/v3/config.ts";
 import { redactForEgress } from "../supervision/v3/redact.ts";
 import { storeExactBlob } from "../supervision/v3/receipts.ts";
+import { BROWSER_RULE } from "../supervision/v3/relay/wire.ts";
+import { isBinary, isDenyListed } from "../supervision/v3/snapshot.ts";
+import { ensureRelayTables, openV3Store, v3Tx } from "../supervision/v3/store.ts";
 import { needLogin, out, unknownWorkspace, UsageError } from "./common.ts";
 
 export type HandoffInviteAction = "review" | "change" | "message";
@@ -143,21 +147,49 @@ export function prepareLocalHandoffBundle(parsed: Pick<ParsedAskArgs, "action" |
   redactions += redactedSummary.count;
   sections.push(`# Align Handoff (${parsed.action})\n\n${redactedSummary.text}`);
 
+  const canonicalCwd = fs.realpathSync(parsed.cwd);
+
   for (const rel of parsed.files) {
     const resolved = path.resolve(parsed.cwd, rel);
     const relative = path.relative(parsed.cwd, resolved);
-    if (relative.startsWith("..") || path.isAbsolute(relative)) {
+    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
       throw new UsageError(`File must be inside the current folder: ${rel}`);
     }
-    const stat = fs.lstatSync(resolved);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(resolved);
+    } catch {
+      throw new UsageError(`File not found: ${rel}`);
+    }
     if (!stat.isFile() || stat.isSymbolicLink()) {
       throw new UsageError(`Only regular files can be attached: ${rel}`);
     }
-    const raw = fs.readFileSync(resolved, "utf8");
+    let canonicalFile: string;
+    try {
+      canonicalFile = fs.realpathSync(resolved);
+    } catch {
+      throw new UsageError(`File not found: ${rel}`);
+    }
+    const canonicalRelative = path.relative(canonicalCwd, canonicalFile);
+    if (!canonicalRelative || canonicalRelative.startsWith("..") || path.isAbsolute(canonicalRelative)) {
+      throw new UsageError(`File must be inside the current folder: ${rel}`);
+    }
+    const relPosix = canonicalRelative.split(path.sep).join("/");
+    if (isDenyListed(relPosix)) {
+      throw new UsageError(`File cannot be attached because it holds secrets by convention: ${rel}`);
+    }
+    if (stat.size > MAX_PAYLOAD_BYTES) {
+      throw new UsageError(`File exceeds maximum handoff size (${MAX_PAYLOAD_BYTES} bytes): ${rel}`);
+    }
+    const rawBytes = fs.readFileSync(canonicalFile);
+    if (isBinary(rawBytes)) {
+      throw new UsageError(`Binary files cannot be attached: ${rel}`);
+    }
+    const raw = rawBytes.toString("utf8");
     const clean = redactForEgress(raw);
     redactions += clean.count;
     fileCount += 1;
-    sections.push(`\n--- file: ${relative.split(path.sep).join("/")} ---\n${clean.text}`);
+    sections.push(`\n--- file: ${relPosix} ---\n${clean.text}`);
   }
 
   const bodyText = sections.join("\n");
@@ -196,8 +228,8 @@ export async function cmdAsk(ctx: Ctx, argv: string[], deps: AskCommandDeps = {}
   const ws = resolveTargetWorkspace(ctx, parsed.workspace);
   const bundle = prepareLocalHandoffBundle(parsed);
 
-  // Store exact redacted bytes strictly on this machine, keyed by SHA-256.
-  const localV3Home = deps.v3Dir ?? v3Home();
+  // Store exact redacted bytes strictly on this machine under supervision v3 home, keyed by SHA-256.
+  const localV3Home = deps.v3Dir ?? v3Home(supervisionEnv(process.env));
   if (!storeExactBlob(localV3Home, bundle.payloadDigest, bundle.payloadBytes)) {
     throw new Error("Could not store local redacted handoff bundle.");
   }
@@ -240,6 +272,56 @@ export async function cmdAsk(ctx: Ctx, argv: string[], deps: AskCommandDeps = {}
 
   const created = json as HandoffInviteCreated;
   const shareUrl = serverOrigin ? `${serverOrigin}${created.path}` : created.path;
+
+  // Record the pending handoff in the supervision v3 SQLite store keyed by correlation_id so the
+  // daemon poller (`relay/handoffs.ts` noteSent + upload) uploads the verified redacted blob
+  // automatically once the recipient accepts /app/h/<token>, and retention sweeps preserve the blob.
+  const db = openV3Store(localV3Home);
+  try {
+    ensureRelayTables(db);
+    const createdAt = Number.isSafeInteger(created.created_at) ? created.created_at : now;
+    const recorded = v3Tx(
+      db,
+      () => {
+        db.prepare(
+          `INSERT INTO v3_outbox(id, workspace, recipient, action, summary, sha256, byte_length, reply_to, remote_id, state, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'pending_consent', ?, ?)
+           ON CONFLICT(id) DO NOTHING`,
+        ).run(
+          created.correlation_id,
+          created.workspace_id,
+          `invite:${parsed.recipientEmail}`,
+          created.action,
+          created.summary,
+          created.payload_digest,
+          created.payload_bytes,
+          createdAt,
+          createdAt,
+        );
+        db.prepare(
+          `INSERT INTO v3_relay_out(id, rule_id, harness, session, recipient_label, workspace_label, redactions, expires_at, note)
+           VALUES (?, ?, 'cli', ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO NOTHING`,
+        ).run(
+          created.correlation_id,
+          BROWSER_RULE,
+          created.id,
+          parsed.recipientEmail,
+          `${ws.name} [${ws.id}]`,
+          bundle.redactions,
+          created.expires_at,
+          "Invite link created. Waiting for recipient to accept.",
+        );
+        return true;
+      },
+      false,
+    );
+    if (!recorded) {
+      throw new Error("Handoff invite was created on the server, but Align could not record it locally in the supervision store.");
+    }
+  } finally {
+    db.close();
+  }
 
   if (parsed.json) {
     write(

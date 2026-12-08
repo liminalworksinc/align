@@ -30,7 +30,7 @@ export function workspaceOf(req: Request): string {
 export type Caller = { user: string; device?: DevicePrincipal };
 
 /** A paired device. */
-export function relayDevice(req: Request): DevicePrincipal {
+export async function relayDevice(req: Request): Promise<DevicePrincipal> {
   needLiveRelay();
   return deviceAuth(req);
 }
@@ -39,7 +39,7 @@ export function relayDevice(req: Request): DevicePrincipal {
 export async function relayCaller(req: Request, writing: boolean): Promise<Caller> {
   needLiveRelay();
   if (req.headers.get("authorization") !== null) {
-    const device = deviceAuth(req);
+    const device = await deviceAuth(req);
     return { user: device.user.id, device };
   }
   const p = writing ? await webWrite(req) : await webAuth(req);
@@ -53,7 +53,7 @@ export async function relayCaller(req: Request, writing: boolean): Promise<Calle
  */
 export async function relayDecider(req: Request, what: string, signedDecision?: unknown): Promise<Decider> {
   needLiveRelay();
-  if (req.headers.get("authorization") !== null) return { via: "device", device: deviceAuth(req), signed: signedDecision };
+  if (req.headers.get("authorization") !== null) return { via: "device", device: await deviceAuth(req), signed: signedDecision };
   if (req.headers.get("origin") === null) throw forbidden("browser_required", "Use a signed-in browser.");
   const p = await webWrite(req);
   requireRecentSignIn(p, what);

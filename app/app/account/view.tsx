@@ -197,7 +197,13 @@ export default function Account({ me, options, linkError }: { me: Me; options: S
   const [error, setError] = useState<string | null>(linkError ? linkMessage(linkError) : null);
   const [busy, setBusy] = useState(false);
   const [reauth, setReauth] = useState<string | null>(null);
+  const [savedName, setSavedName] = useState(me.name);
+  const [displayName, setDisplayName] = useState(me.name);
+  const [nameSaved, setNameSaved] = useState(false);
+  const nameAct = useAction();
   const linked = new Set((list.data ?? []).map((a) => a.providerId));
+  const trimmedName = displayName.trim();
+  const canSaveName = !nameAct.busy && !isBlankText(displayName) && trimmedName.length <= 80 && trimmedName !== savedName.trim();
 
   const link = async (provider: Provider) => {
     setBusy(true);
@@ -224,7 +230,7 @@ export default function Account({ me, options, linkError }: { me: Me; options: S
   };
 
   return (
-    <Shell me={{ ...me, passkeyPrompt: false }}>
+    <Shell me={{ ...me, name: savedName, passkeyPrompt: false }}>
       <h1 className={H1}>Your account</h1>
       {reauth && (
         <SignInAgain me={me} next="/app/account">
@@ -232,9 +238,51 @@ export default function Account({ me, options, linkError }: { me: Me; options: S
         </SignInAgain>
       )}
       <div className="flex flex-col gap-4">
-      <Panel>
-        <p className="text-[18px] font-semibold text-(--text-1)">{me.name || me.email}</p>
-        <p className="text-[15px] text-(--text-2)">{me.email}</p>
+      <Panel title="Profile">
+        <p className="text-[18px] font-semibold text-(--text-1)">{savedName || me.email}</p>
+        <p className="mb-4 text-[15px] text-(--text-2)">{me.email}</p>
+        <form
+          className="flex flex-wrap items-end gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!canSaveName) return;
+            void nameAct.run(async () => {
+              const updated = await api<{ name?: string }>("/api/v2/me", { method: "PATCH", body: { name: trimmedName } });
+              const next = updated?.name ?? trimmedName;
+              setSavedName(next);
+              setDisplayName(next);
+              setNameSaved(true);
+            });
+          }}
+        >
+          <div className="min-w-[200px] flex-1">
+            <Field label="Display name" hint="Shown to teammates in workspaces, proposals, and Teammate Inbox (1 to 80 characters).">
+              <Input
+                name="name"
+                value={displayName}
+                onChange={(e) => {
+                  setDisplayName(e.target.value);
+                  setNameSaved(false);
+                  nameAct.setError(null);
+                }}
+                maxLength={80}
+                required
+                autoComplete="name"
+              />
+            </Field>
+          </div>
+          <div className="mb-3">
+            <Btn type="submit" kind="secondary" disabled={!canSaveName}>
+              Save name
+            </Btn>
+          </div>
+        </form>
+        {nameSaved && (
+          <p role="status" className="text-[14px] font-medium text-(--st-approved)">
+            Display name updated.
+          </p>
+        )}
+        <Err>{nameAct.error}</Err>
       </Panel>
       <Panel title="Appearance">
         <ThemeSetting hideLabel />

@@ -374,23 +374,33 @@ export function revokeDevicesOf(userId: string, reason: string, actor: string): 
 }
 
 /** The device behind a Bearer access token, or null (unknown, expired, revoked). */
-export function deviceFromAccessToken(tokenValue: string): DevicePrincipal | null {
+export async function deviceFromAccessToken(tokenValue: string): Promise<DevicePrincipal | null> {
   if (!/^alnd_[A-Za-z0-9_-]{20,100}$/.test(tokenValue)) return null;
+  const tokenHash = sha256hex(tokenValue);
   const row = get<{ device_id: string; expires_at: string; name: string; user_id: string; revoked_at: string | null; last_seen_at: string | null; used_at: string | null }>(
     `SELECT t.device_id, t.expires_at, d.name, d.user_id, d.revoked_at, d.last_seen_at, t.used_at FROM v2_device_tokens t JOIN v2_devices d ON d.id = t.device_id
      WHERE t.token_hash = ? AND t.kind = 'access'`,
-    sha256hex(tokenValue),
+    tokenHash,
   );
   if (!row || row.revoked_at || Date.parse(row.expires_at) <= Date.now()) return null;
   const user = userById(row.user_id);
   if (!user) return null;
   // Its first use, once: a pair whose access token was used is never replaced by a refresh retry (LIM-2441 H7a). Not
-  // best effort: a use that can't be recorded is refused, so a retry can never kill a token already in use.
-  if (!row.used_at) run("UPDATE v2_device_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL", nowIso(), sha256hex(tokenValue));
-  // "Last seen" for the devices page, at most every 5 minutes; best effort (a busy database just skips it).
-  if (!row.last_seen_at || Date.now() - Date.parse(row.last_seen_at) > 5 * 60 * 1000) {
+  // best effort: wrapped in tx() so SQLITE_BUSY retries cleanly instead of failing with 500, and a use that still
+  // cannot be recorded is refused so a retry can never kill a token already in use.
+  const needLastSeen = !row.last_seen_at || Date.now() - Date.parse(row.last_seen_at) > 5 * 60 * 1000;
+  if (!row.used_at) {
+    await tx(() => {
+      const at = nowIso();
+      run("UPDATE v2_device_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL", at, tokenHash);
+      if (needLastSeen) run("UPDATE v2_devices SET last_seen_at = ? WHERE id = ?", at, row.device_id);
+    });
+  } else if (needLastSeen) {
+    // "Last seen" for the devices page, at most every 5 minutes; best effort via tx().
     try {
-      run("UPDATE v2_devices SET last_seen_at = ? WHERE id = ?", nowIso(), row.device_id);
+      await tx(() => {
+        run("UPDATE v2_devices SET last_seen_at = ? WHERE id = ?", nowIso(), row.device_id);
+      });
     } catch {}
   }
   // A grant counts only while the user is still a member of that workspace and it is not deleted.

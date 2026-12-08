@@ -147,13 +147,10 @@ release-visible outcome to `CHANGELOG.md`; Git preserves prior queue states.
   - [x] Implement schemas 24-25, routes, Spend/Requests/Sessions/Home screens, `align budget` / `align budget request`, and 80/100 percent local hook notes.
   - [ ] Verify quiet-host serial hook latency and listener-dependent server/browser/live-agent checks.
 
-### [ ] ADOPT-002: Native Literate AI rewrite
+### [x] ADOPT-002: Native Literate AI rewrite (superseded / retired)
 
-- **Priority:** P1
-- **Owner:** project core
-- **Direction:** Execute the native Literate AI rewrite program once Phase 1.2 lift-and-shift parity is established.
-- **Conclusion:** Replace retained implementation surfaces one boundary at a time with qualified native Components, Flavors, skills, and assets under [ADR 0002](../decisions/0002-native-literate-ai-rewrite.md) and the [native rewrite program](native-rewrite-program.md).
-- **Completion prerequisites:** none
+- **Priority:** P1 (retired)
+- **Status:** Superseded. The Literate AI scaffolding directories (`components/`, `.literate/`, `flavors/`, `skills/`) were removed and Align continues directly on its native Next.js 16 + SQLite + `@liminal/align-agent` codebase with behavioral contracts in `specs/align/`. Kept here only as a historical breadcrumb for contributors.
 
 ### [ ] SPEND-001: AI spend tracking across sessions that need alignment
 
@@ -166,16 +163,10 @@ release-visible outcome to `CHANGELOG.md`; Git preserves prior queue states.
 - **Implementation:**
   - [ ] Add a spend tester and local-vs-server reconciliation script to the alignment E2E loop and fix any discrepancies with regression tests.
 
-### [ ] VERIFY-002: Investigate retained aggregate test-count reporting
+### [x] VERIFY-002: Investigate retained aggregate test-count reporting (superseded / retired)
 
-- **Priority:** P2
-- **Owner:** retained harness reporting (local test-all adapter / upstream Literate AI collector)
-- **Direction:** Investigate why the pinned collector records the v2 summary count (937) rather than the full test-all aggregate across all stages.
-- **Conclusion:** Determine ownership and file an upstream issue before changing parent authority; this count discrepancy does not bypass any failing gate.
-- **Depends on:** none
-- **Completion prerequisites:** none
-- **Implementation:**
-  - [ ] Compare collector summary precedence with the Node 26 aggregate footer and add a fixture proving full aggregate reporting while still rejecting any stage failure.
+- **Priority:** P2 (retired)
+- **Status:** Superseded. The upstream Literate AI collector is no longer used; `npm test` (`scripts/test-all.sh`) and GitHub Actions (`app-tests.yml`) report aggregate pass/fail counts directly.
 
 ### [ ] ALIGN-004: Consolidate local supervision into the Align CLI
 
@@ -217,7 +208,7 @@ release-visible outcome to `CHANGELOG.md`; Git preserves prior queue states.
   - Fresh shallow-clone 2-CPU Linux container (`node:24-bookworm-slim`, Node v24.23.0): all build, lint, syntax, server, relay, hosted-coordination, and `align-agent` suites passed.
 - **Open gates:**
   - [ ] SPEC-001: Decide hosted schema 37/38 rollout and rollback posture (hosted startup currently remains capped at schema 36; relay hard-off on hosted).
-  - [ ] SPEC-003: Record fresh `litai verify` and `litai spec validate` output for the PR candidate.
+  - [x] SPEC-003 (superseded / retired): `litai` scaffolding was removed; spec and doc validation now runs through `node scripts/check-docs.mjs` and `npm test`.
   - [ ] Run the full acceptance checks twice from a clean clone.
   - [ ] Complete live interactive Mac verification: approval window answered in a coding app session, end-to-end latency against the 500 ms target on large repos, Antigravity shell-launch hook denial behavior, per-app tool call timeouts/working directories, and rendered browser relay pages.
   - [ ] Resolve whether `align v3` opens the approval window before sizing large uncommitted diffs to hold under 500 ms on any repo size, and review the three `test/share-yes-metadata.test.ts` TODO items.
@@ -250,5 +241,6 @@ release-visible outcome to `CHANGELOG.md`; Git preserves prior queue states.
   - [x] **Wave 2 (local v3 schema 3):** Multi-provider `ReviewProvider` broker (OpenAI, Anthropic, and SSRF-hardened OpenAI-compatible/local endpoints over direct `node:https` preserving post-TLS `beforeWrite` receipts), Tier 1 zero-Docker `patch_worktree` sandbox + `align undo`, and non-blocking multi-provider `align on`.
   - [x] **Wave 3 (schema 39):** Atomic Migration 39 (`lib/v2/migrations/m39.mts`), 5-harness `HarnessAdapter` hot/cold control plane (Claude Code, Codex, Antigravity, Cursor, Gemini CLI + OpenCode), cross-OS approval helpers (`touch-id`, `passkey`, `software-key` TTY with strict non-conflation), zero-bytes-at-rest `/app/h/<token>` handoff invites + `align ask` + `align sent --share-card`, and honest enforcement/unmetered-spend UI badges.
   - [x] **Wave 4 Lane 4A (distribution):** Attested `agent-v0.3.0` release packaging (`@liminal/align-agent`, universal macOS Touch ID helper, Homebrew tap formula, and `--cli-only` installer fast path).
-  - [x] **Wave 4 Lane 4B (Phase A Cloud, screenshots, and docs):** Updated `fly.toml` (`ALIGN_V3_RELAY=1`, `ALIGN_SCHEMA_MAX=39`, `cpus=2`, `memory=4gb`, `soft_limit=700`, `hard_limit=1000`), added the Phase A Align Cloud runbook and Litestream WAL backup guidance to `docs/HOSTING.md`, captured 2x dark/light landing and Teammate Inbox screenshots in `docs/assets/`, and updated `README.md`.
+  - [x] **Wave 4 Lane 4B (Phase A Cloud docs & screenshots):** Updated `fly.toml` configuration (`ALIGN_V3_RELAY=1`, `ALIGN_SCHEMA_MAX=39`, `cpus=2`, `memory=4gb`, `soft_limit=700`, `hard_limit=1000`), added the Phase A Align Cloud runbook and Litestream WAL backup guidance to `docs/HOSTING.md`, captured 2x dark/light landing and Teammate Inbox screenshots in `docs/assets/`, and updated `README.md`.
+  - [ ] **Wave 4 Lane 4B live deploy (pending):** Execute the live Fly.io deployment (`fly deploy`) with the updated `fly.toml`, verify live HTTPS health checks, volume snapshots, and Phase A Align Cloud smoke tests in production.
   - [ ] **Phase B traction gate (>=20 active external teams):** Only after Phase A Align Cloud reaches at least 20 active external teams, start Phase B: async `lib/v2/store/` Postgres driver (`SAVEPOINT` foresight, `LISTEN/NOTIFY` SSE fan-out), Migration 40 (`v2_workspace_plans`, `v2_billing_events`, `v2_oauth_clients`), Stripe Free/Team/Enterprise billing, and the GitHub App PR Receipt Bot (updating `docs/trust/subprocessors.md` in the same PR as any new external host).

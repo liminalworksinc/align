@@ -62,8 +62,8 @@ wording.
 | Service | Hosted Align: goals with owners and approval, the coding-agent sessions people choose to share toward them, and connected AI apps that read them |
 | Subject matter | Customer Personal Data in the Customer's Align workspaces |
 | Categories of data subjects | The Customer's personnel and contractors who use its workspaces, and people they invite by email |
-| Categories of personal data | Names, email addresses and roles; goals, change requests and decisions and who made them; evidence links on change requests; for shared agent sessions, the agent used, a hashed repository key, an optional repository alias, times, the goal it works toward, and token usage and estimated cost; for 24 hours, hashes of files touched (and, only if a person turns it on, file paths and short task text); paired device names; connected app names; audit log entries |
-| Not processed | Prompt text, agent replies and tool output, code and file contents |
+| Categories of personal data | Names, email addresses and roles; goals, change requests and decisions and who made them; evidence links on change requests; for shared agent sessions, the agent used, a hashed repository key, an optional repository alias, times, the goal it works toward, and token usage and estimated cost; for 24 hours, hashes of files touched (and, only if a person turns it on, file paths and short task text); paired device names; connected app names; audit log entries; and when Teammate Inbox (`ALIGN_V3_RELAY=1`) is enabled, user-initiated handoff metadata (`v3_handoffs`, `v3_handoff_invites`), per-device approval public keys (`v3_approval_keys`), standing person rules (`v3_person_rules`), and transient redacted review/change payloads up to 256 KiB while in `deliverable` state (up to 72 hours, cleared on claim or expiry, and leaving Fly volume snapshots within 7 days) |
+| Not processed | Full transcripts, automated copies of prompt text, agent replies and tool output, or unshared code and file contents (except deliberate excerpts a user confirms and, when `ALIGN_V3_RELAY=1`, user-initiated Teammate Inbox redacted handoff payloads up to 256 KiB held transiently for up to 72 hours while `deliverable`) |
 | Special category data | No |
 | Frequency of transfer | Continuous, while the Customer uses the Service |
 | Nature of processing | Storing, organizing, showing to authorized people, sending to the Customer's paired devices and connected AI apps, rolling up into totals, and deleting |
@@ -86,7 +86,7 @@ A summary of the [security overview](security-overview.md):
 - **Credentials.** Device, AI app and invite tokens are stored as hashes; refresh tokens rotate and reuse revokes them; devices hold their own
   keys; connected AI apps are read-only and limited to one workspace, except for adding agent-reported evidence links
   with the separate `changes:evidence` scope.
-- **Data minimization.** Session text stays on the machine by default. The server stores only excerpts that a person confirms for named readers.
+- **Data minimization.** Session text stays on the machine by default. The server stores only excerpts that a person confirms for named readers, and when Teammate Inbox (`ALIGN_V3_RELAY=1`) is enabled, zero-bytes-at-rest handoff invites (`v3_handoff_invites`), approval public keys (`v3_approval_keys`), standing person rules (`v3_person_rules`), and transient redacted review/change payloads (`v3_handoffs`, up to 256 KiB for up to 72 hours while `deliverable`, cleared on delivery or expiry; closed/expired handoff metadata 30 days, expired invites and used decisions 7 days, closed key requests 1 day).
 - **Abuse prevention.** Rate limits, creation codes and caps, a disposable-domain block, and a bot check.
 - **Logging.** A per-workspace audit log kept 1 year; server logs hold no request bodies, addresses, emails or codes.
 - **Availability.** Daily volume snapshots kept 7 days and a health check every 30 seconds.

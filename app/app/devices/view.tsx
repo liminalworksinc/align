@@ -29,6 +29,7 @@ export default function Devices({ me }: { me: Me }) {
   const mine = useApi<{ workspaces: WsSummary[] }>("/api/v2/workspaces");
   const act = useAction();
   const [pick, setPick] = useState<Record<string, string>>({});
+  const [revoking, setRevoking] = useState<string | null>(null);
   /** Give a device a workspace. A device that is no longer the person's (signed out in another tab, say), a workspace
    *  they left or deleted (404, W1), or one the device was given in another tab (409 already_granted, W2) reads both
    *  lists again, so the row shows what is true now (revoked, or with the workspace and not offering it), as the invite
@@ -101,10 +102,41 @@ export default function Devices({ me }: { me: Me }) {
                     </div>
                   )}
                 </div>
-                {!d.revoked_at && (
-                  <Btn kind="danger" disabled={act.busy} onClick={() => void act.run(() => api(`/api/v2/devices/${d.id}`, { method: "DELETE" }), list.reload)}>
+                {!d.revoked_at && revoking !== d.id && (
+                  <Btn kind="danger" disabled={act.busy} onClick={() => setRevoking(d.id)}>
                     Revoke
                   </Btn>
+                )}
+                {!d.revoked_at && revoking === d.id && (
+                  <div
+                    role="group"
+                    aria-label={`Revoke ${d.name}`}
+                    className="mt-1 w-full rounded-(--radius-s) border border-(--st-declined)/40 bg-(--st-declined-soft) p-3"
+                  >
+                    <p className="mb-2 text-[14px] text-(--text-1)">
+                      Revoke {d.name}? This device will stop syncing workspaces and need <code className="font-mono text-[13px]">align login</code> to reconnect.
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <Btn
+                        kind="danger"
+                        disabled={act.busy}
+                        onClick={() =>
+                          void act.run(
+                            () => api(`/api/v2/devices/${d.id}`, { method: "DELETE" }),
+                            () => {
+                              setRevoking(null);
+                              list.reload();
+                            },
+                          )
+                        }
+                      >
+                        Confirm revoke
+                      </Btn>
+                      <Btn kind="secondary" disabled={act.busy} onClick={() => setRevoking(null)}>
+                        Cancel
+                      </Btn>
+                    </div>
+                  </div>
                 )}
               </li>
             );

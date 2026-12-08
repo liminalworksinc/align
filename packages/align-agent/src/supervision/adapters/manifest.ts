@@ -28,7 +28,7 @@ export interface Manifest {
 }
 
 const ID_RE = /^[a-z0-9][a-z0-9_-]{0,40}$/;
-const RESERVED = new Set(["claude", "claude-code", "codex", "antigravity", "opencode"]);
+const RESERVED = new Set(["claude", "claude-code", "codex", "antigravity", "cursor", "gemini", "gemini-cli", "opencode"]);
 const HOOK_EVENTS = new Set(["session_start", "prompt", "pre_tool", "post_tool", "post_tool_failure", "pre_invocation", "stop", "notification", "usage", "ignore"]);
 
 export function expandHome(p: string, home = os.homedir()): string {

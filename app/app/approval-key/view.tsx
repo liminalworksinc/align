@@ -12,8 +12,8 @@ type ApprovalKeyAlg = "ecdsa-p256" | "ed25519";
 type Pending = {
   device_name: string;
   key_id: string;
-  key_alg?: ApprovalKeyAlg;
-  assurance?: ApprovalAssurance;
+  key_alg?: ApprovalKeyAlg | string;
+  assurance?: ApprovalAssurance | string | null;
   replaces: string | null;
   expires_at: number;
 };
@@ -23,52 +23,68 @@ const BTN_BASE =
   "inline-flex min-h-[36px] max-sm:min-h-[44px] items-center justify-center rounded-(--radius-s) border px-3.5 py-1.5 text-[14px] font-medium transition-[color,background-color,border-color,opacity] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--focus) disabled:cursor-not-allowed disabled:opacity-50";
 const BTN_PRIMARY = `${BTN_BASE} border-(--accent) bg-(--accent) text-(--text-on-accent) hover:border-(--accent-hover) hover:bg-(--accent-hover)`;
 
-const ASSURANCE_META: Record<
-  ApprovalAssurance,
-  {
-    badgeKind: "approved" | "launched" | "pending";
-    badgeLabel: string;
-    heading: string;
-    subtitle: string;
-    button: string;
-    done: string;
-  }
-> = {
+type AssuranceCopy = {
+  badgeKind: "approved" | "launched" | "pending" | "draft";
+  badgeLabel: string;
+  heading: string;
+  subtitle: string;
+  button: string;
+  done: string;
+};
+
+const ASSURANCE_META: Record<ApprovalAssurance, AssuranceCopy> = {
   "touch-id": {
     badgeKind: "approved",
     badgeLabel: "Touch ID (Secure Enclave)",
-    heading: "Verify Touch ID on this Mac",
+    heading: "Confirm Mac Touch ID approval key code",
     subtitle:
-      "Confirm this Mac so you can approve teammate requests directly on your desktop with Touch ID or your Mac password. Align only accepts desktop approvals signed by this verified Mac.",
-    button: "Verify this Mac",
-    done: "Verified. You can close this page and return to your Mac.",
+      "Confirm this verification code from your terminal to trust this Mac's Secure Enclave approval key. Future desktop approvals on this Mac will be signed locally with Touch ID or your Mac password.",
+    button: "Confirm approval key code",
+    done: "Approval key confirmed. You can close this page and return to your Mac.",
   },
   passkey: {
     badgeKind: "launched",
     badgeLabel: "Passkey (WebAuthn UV)",
-    heading: "Verify passkey approval on this computer",
+    heading: "Confirm device approval key code",
     subtitle:
-      "Confirm this computer so you can approve teammate requests with a WebAuthn passkey (user verification required). Align only accepts approvals signed by this verified credential.",
-    button: "Verify passkey for this computer",
-    done: "Verified. You can close this page and return to your computer.",
+      "Confirm this verification code from your terminal to register this computer's approval key. Confirming this code does not run a browser WebAuthn ceremony; approvals will be signed by the key reported by your computer.",
+    button: "Confirm approval key code",
+    done: "Approval key confirmed. You can close this page and return to your computer.",
   },
   "software-key": {
     badgeKind: "pending",
-    badgeLabel: "Software key (TTY confirmation)",
-    heading: "Verify software approval key on this computer",
+    badgeLabel: "Software key (Ed25519 TTY)",
+    heading: "Confirm software approval key code",
     subtitle:
-      "Confirm this computer so you can approve teammate requests in an interactive terminal with a local Ed25519 software key.",
-    button: "Verify software key for this computer",
-    done: "Verified. You can close this page and return to your terminal.",
+      "Confirm this verification code from your terminal to register this computer's local Ed25519 software key. Approvals on this computer are confirmed in an interactive terminal rather than with Touch ID.",
+    button: "Confirm approval key code",
+    done: "Approval key confirmed. You can close this page and return to your terminal.",
   },
 };
+
+const DEFAULT_ASSURANCE_META: AssuranceCopy = {
+  badgeKind: "draft",
+  badgeLabel: "Unverified assurance",
+  heading: "Confirm approval key code",
+  subtitle:
+    "Confirm this verification code from your terminal to register this computer's approval key. Confirming this code only trusts the key printed by your terminal and does not run a browser WebAuthn ceremony.",
+  button: "Confirm approval key code",
+  done: "Approval key confirmed. You can close this page and return to your computer.",
+};
+
+function assuranceMeta(assurance: ApprovalAssurance | string | null | undefined): AssuranceCopy {
+  if (assurance === "touch-id" || assurance === "passkey" || assurance === "software-key") {
+    return ASSURANCE_META[assurance];
+  }
+  return DEFAULT_ASSURANCE_META;
+}
 
 const grouped = (id: string) => id.replace(/(.{4})(?=.)/g, "$1 ");
 
 function failure(status: number, code: unknown): Failure {
-  if (status === 401) return { message: "Sign in to verify this computer's approval key.", signIn: "required" };
+  if (status === 401) return { message: "Sign in to confirm this computer's approval key code.", signIn: "required" };
   if (status === 403 && code === "reauth_required") {
-    return { message: "Sign in again to finish verifying this computer. Nothing was saved.", signIn: "again" };
+    return { message: "Sign in again to finish confirming this approval key code. Nothing was saved.", signIn: "again" };
   }
   if (status === 503) return { message: "Requests between people are not available on this server yet." };
   if (status === 404) {
@@ -76,7 +92,7 @@ function failure(status: number, code: unknown): Failure {
       message: "That verification code expired or was already used. Codes last 10 minutes. Run align on in your terminal to get a new one.",
     };
   }
-  return { message: "Align couldn't verify this computer. Run align on in your terminal to try again." };
+  return { message: "Align couldn't confirm this approval key code. Run align on in your terminal to try again." };
 }
 
 export default function ApprovalKey({ code, me = null }: { code: string; me?: Me | null }) {
@@ -120,9 +136,9 @@ export default function ApprovalKey({ code, me = null }: { code: string; me?: Me
     }
   }
 
-  const assurance: ApprovalAssurance = pending?.assurance ?? "touch-id";
-  const keyAlg: ApprovalKeyAlg = pending?.key_alg ?? "ecdsa-p256";
-  const copy = ASSURANCE_META[assurance];
+  const assurance = pending?.assurance;
+  const keyAlg = pending?.key_alg ?? "unknown";
+  const copy = assuranceMeta(assurance);
   const signIn = new URLSearchParams({ next: `/app/approval-key?${new URLSearchParams({ code })}` });
   if (error?.signIn === "again") signIn.set("reauth", "1");
 
@@ -173,7 +189,7 @@ export default function ApprovalKey({ code, me = null }: { code: string; me?: Me
               </dd>
               <dt className="font-mono text-(--text-3)">Algorithm</dt>
               <dd className="font-mono text-(--text-2)">
-                <code>{keyAlg === "ed25519" ? "ed25519" : "ecdsa-p256"}</code>
+                <code>{keyAlg}</code>
               </dd>
               <dt className="font-mono text-(--text-3)">Key ID</dt>
               <dd className="break-all font-mono font-medium text-(--text-1)">

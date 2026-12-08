@@ -19,7 +19,7 @@
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
   <a href="packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-5%20Coding%20Harnesses-111827?style=flat-square" alt="Works with Claude Code, Codex, Antigravity, Cursor, and Gemini CLI"></a>
   <a href="docs/MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protocol: MCP + OAuth"></a>
-  <a href="docs/OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Passkey%20%2F%20TTY-0F766E?style=flat-square" alt="Local-First: SQLite + Touch ID, Passkey, and TTY"></a>
+  <a href="docs/OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Ed25519%20TTY-0F766E?style=flat-square" alt="Local-First: SQLite + macOS Touch ID and Linux/SSH Ed25519 TTY"></a>
 </p>
 
 <p align="center">
@@ -67,7 +67,7 @@ Coding agents move fast, and plans change faster. Without a shared control layer
 | Pain point | Without Align | With Align |
 | --- | --- | --- |
 | **Agent drift** | Plan changes sit in Slack or Notion while running sessions keep building the old spec. | Immutable versioned goals, explicit approval sets, delivery receipts on every read, and live replan, hold, or stop directives across Claude Code, Codex, Antigravity, Cursor, and Gemini CLI. |
-| **YOLO edits & reviews** | One-off shell runs mutate your working tree with no audit trail or rollback. | Multi-provider BYOK reviews (Anthropic, OpenAI, or local OpenAI-compatible endpoints), zero-Docker `patch_worktree` or sealed-container sandbox edits with cross-OS approval (Touch ID, passkey, or TTY), byte-for-byte receipts (`align sent --share-card`), and instant `align undo`. |
+| **YOLO edits & reviews** | One-off shell runs mutate your working tree with no audit trail or rollback. | Multi-provider BYOK reviews (Anthropic, OpenAI, or local OpenAI-compatible endpoints), zero-Docker `patch_worktree` or sealed-container sandbox edits with cross-OS local approval (macOS Touch ID or Linux/SSH Ed25519 TTY; WebAuthn passkeys for browser sign-in), byte-for-byte receipts (`align sent --share-card`), and instant `align undo`. |
 | **Invisible spend** | No visibility into which goals burn tokens or when a team crosses its monthly budget. | Local transcript metering at list price (with honest unmetered labels where a harness is cloud-opaque), goal-level agent-time target shares, and monthly team budgets with 80% / 100% notices. |
 | **Slack copy-paste reviews** | Teammates trade patches over chat and step on each other's working files. | Multiplayer **Teammate Inbox** (`/app/inbox`) and zero-bytes-at-rest `/app/h/<token>` handoff invite links to approve once, save permissions, or land incoming edits onto a new draft branch (`align drafts`). |
 
@@ -86,7 +86,7 @@ Coding agents move fast, and plans change faster. Without a shared control layer
   </tr>
   <tr>
     <td><b>Multi-provider BYOK, zero-Docker sandbox &amp; cross-OS approval</b></td>
-    <td>Run <code>align on</code> with <b>Anthropic</b>, <b>OpenAI</b>, or <b>local / OpenAI-compatible</b> BYOK endpoints over direct TLS (prompts never proxy through Align). Start immediately in <b>zero-Docker</b> Tier 1 (<code>patch_worktree</code>) mode or upgrade to a no-network Tier 2 sealed container (<code>align sandbox setup</code>). Every sensitive transfer confirms via <b>macOS Touch ID</b> (Secure Enclave P-256), browser <b>WebAuthn passkey</b>, or Linux/SSH <b>Ed25519 TTY confirmation</b>, logs byte-for-byte in <code>align sent</code>, exports PR-ready Markdown cards via <code>align sent --share-card</code>, caps spend with <code>align limit</code>, and reverses cleanly with <code>align undo</code>.</td>
+    <td>Run <code>align on</code> with <b>Anthropic</b>, <b>OpenAI</b>, or <b>local / OpenAI-compatible</b> BYOK endpoints over direct TLS (prompts never proxy through Align). Start immediately in <b>zero-Docker</b> Tier 1 (<code>patch_worktree</code>) mode or upgrade to a no-network Tier 2 sealed container (<code>align sandbox setup</code>). Every sensitive transfer confirms locally via <b>macOS Touch ID</b> (Secure Enclave P-256) or Linux/SSH <b>Ed25519 TTY software key</b> (with <b>WebAuthn passkeys</b> for browser sign-in), logs byte-for-byte in <code>align sent</code>, exports PR-ready Markdown cards via <code>align sent --share-card</code>, caps spend with <code>align limit</code>, and reverses cleanly with <code>align undo</code>.</td>
   </tr>
   <tr>
     <td><b>Multiplayer Teammate Inbox &amp; <code>/app/h/&lt;token&gt;</code> handoffs</b></td>
@@ -118,13 +118,13 @@ flowchart LR
     Proposals -- "Read-only OAuth" --> MCP["/api/mcp (MCP Server)"]
     Inbox <--> CLI
     CLI <--> Agents["Claude Code, Codex, Antigravity, Cursor, Gemini CLI"]
-    CLI -- "Touch ID / Passkey / TTY" --> Sandbox["BYOK Reviews & Zero-Docker / Container Sandbox"]
+    CLI -- "Touch ID / Ed25519 TTY" --> Sandbox["BYOK Reviews & Zero-Docker / Container Sandbox"]
     MCP -. "Goals, limits, briefs" .-> Agents
 ```
 
 1. **People decide in the web app.** Goals carry immutable versions, measures, limits, and target shares. Approvers decide proposals and choose when to launch them to running sessions.
 2. **Local hooks keep sessions in sync.** Offline hooks across Claude Code, Codex, Antigravity, Cursor, and Gemini CLI read only local files (never the network), exit within 300 ms, and trigger a short one-pass `align sync` in the background. Stop latches and goal holds fail closed immediately.
-3. **Sensitive local actions stay gated.** Direct BYOK reviews (Anthropic, OpenAI, or local endpoints), zero-Docker or sealed-container sandbox edits, and `/app/h/<token>` teammate handoffs require human approval (macOS Touch ID, passkey, or TTY), record full local receipts (`align sent --share-card`), and undo cleanly.
+3. **Sensitive local actions stay gated.** Direct BYOK reviews (Anthropic, OpenAI, or local endpoints), zero-Docker or sealed-container sandbox edits, and `/app/h/<token>` teammate handoffs require human approval (macOS Touch ID or Linux/SSH Ed25519 TTY; WebAuthn passkeys are used for browser sign-in), record full local receipts (`align sent --share-card`), and undo cleanly.
 
 ---
 
@@ -170,8 +170,8 @@ Top-level commands for local coordination, privacy, budgets, and teammate workfl
 | --- | --- |
 | `align status` | Unified read-only summary across paired workspaces, active hooks, reviews, Teammate Inbox, and local service (`--json` supported) |
 | `align doctor` | Verify local state stores, harness hook probes, approval key status, and optional online connectivity (`--fix`, `--online`) |
-| `align on` | Configure cross-OS approval (Touch ID / passkey / TTY), BYOK provider (Anthropic / OpenAI / local), zero-Docker or sealed-container sandbox, and Teammate Inbox |
-| `align ask <person> "<msg>"` | Send a redacted review or `--change` request to a teammate or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link |
+| `align on` | Configure cross-OS approval (macOS Touch ID or Linux/SSH Ed25519 TTY), BYOK provider (Anthropic / OpenAI / local), zero-Docker or sealed-container sandbox, and Teammate Inbox |
+| `align ask <email> <cwd> <prompt>` | Send a redacted review or `--change` request to a teammate or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link |
 | `align sent` | List every payload sent off your computer (`align sent --show <sha256>` prints exact bytes; `align sent --share-card` prints a zero-code Markdown PR safety receipt) |
 | `align undo` | Reverse the most recent sandbox edit applied in the current repository |
 | `align inbox` | View incoming and outgoing teammate code reviews and edit requests (mirrors `/app/inbox`) |
@@ -195,7 +195,7 @@ See [packages/align-agent/README.md](packages/align-agent/README.md) for the com
 - **It does not verify evidence or outcomes.** Evidence links are labelled by who added them (`self-reported` or `agent-reported`) and never checked. Align records goal reads and delivery receipts, not whether an agent's work met the goal.
 - **Goal updates and holds reach only sessions connected through the `align` CLI, with honest per-harness boundaries.** Updates, requests, stops, and holds reach Claude Code, Codex, Antigravity, Cursor, and Gemini CLI sessions running CLI hooks (with known caveats disclosed in the UI, such as Codex hosted `WebSearch` bypassing `PreToolUse` and Cursor token usage marked as unmetered locally). An AI app connected only through MCP can read goals, not be stopped by Align.
 - **It does not know which goal version an MCP app acted on.** Home and Apps show when an app last connected and when it last read goals, not how it used them.
-- **Goal decision records are not cryptographically signed.** Workspace decision records live in Align's database without external signatures (separate from local hardware/passkey/software approval signatures used for transfers and Teammate Inbox approvals, which are never conflated in the UI or receipts).
+- **Goal decision records are not cryptographically signed.** Workspace decision records live in Align's database without external signatures (separate from local macOS Touch ID hardware and Linux/SSH Ed25519 software-key approval signatures used for transfers and Teammate Inbox approvals, and WebAuthn passkeys used for browser sign-in, which are never conflated in the UI or receipts).
 - **No outside team has completed an independent evaluation yet.** Align is preparing for Phase A external pilot teams (see [docs/HOSTING.md](docs/HOSTING.md) and [docs/roadmap/active-work.md](docs/roadmap/active-work.md)).
 
 ---

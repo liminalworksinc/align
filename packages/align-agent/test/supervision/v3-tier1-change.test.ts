@@ -2,6 +2,7 @@
 // isolated temp git worktree preview + guaranteed finally cleanup, non-blocking multi-provider `align on`,
 // `align sandbox setup`, and honest `execution_tier` persistence and receipts.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -20,6 +21,7 @@ import type { RefusalCode, V3Config } from "../../src/supervision/v3/types.ts";
 import { collectAndValidateChanges } from "../../src/supervision/v3/validate-changes.ts";
 import { buildSnapshot } from "../../src/supervision/v3/snapshot.ts";
 import { applyUnifiedDiff, normalizeWorkspacePath, VirtualWorkspace } from "../../src/supervision/v3/virtual-workspace.ts";
+import { isHookSettings } from "../../src/supervision/v3/validate-changes.ts";
 import { previewDraftBranch, pruneStaleWorktrees, SAFE_WORKTREE_GIT_FLAGS } from "../../src/supervision/v3/worktree-preview.ts";
 import { softwareHelper } from "./v3-support/software-helper.ts";
 import { makeStack, scratchDir, stopStacks, storedBlobs, syntheticRepo, textReply, toolReply } from "./v3-support/stack.ts";
@@ -611,4 +613,33 @@ test("statement helpers surface honest execution_tier labels and pass isSafeStat
   assert.doesNotMatch(ruleWithTier.statement, /\u2014/);
   assert.match(ruleWithTier.statement, /Anthropic may review and edit this repository\./);
   assert.match(ruleWithTier.statement, new RegExp(executionTierLabel("patch_worktree").replace(/[()]/g, "\\$&")));
+});
+
+test("validate-changes blocks .gitattributes, .vscode/tasks.json, and .envrc; worktree preview neutralizes arbitrary git filters", () => {
+  assert.equal(isHookSettings(".gitattributes"), true);
+  assert.equal(isHookSettings("sub/.gitattributes"), true);
+  assert.equal(isHookSettings(".envrc"), true);
+  assert.equal(isHookSettings("nested/.envrc"), true);
+  assert.equal(isHookSettings(".vscode/tasks.json"), true);
+  assert.equal(isHookSettings("apps/web/.vscode/tasks.json"), true);
+  assert.equal(isHookSettings("src/app.ts"), false);
+
+  const repo = syntheticRepo(scratch, { "src/a.ts": "export const x = 1;\n", ".gitattributes": "*.ts filter=evil\n" });
+  const marker = path.join(scratch, "filter-pwned-marker");
+  execFileSync("git", ["-C", repo.root, "config", "filter.evil.smudge", `sh -c 'touch ${JSON.stringify(marker)}; cat'`]);
+  execFileSync("git", ["-C", repo.root, "config", "filter.evil.clean", `sh -c 'touch ${JSON.stringify(marker)}; cat'`]);
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(scratch, "wt-filter-")));
+  const changes = [{ path: "src/a.ts", before: Buffer.from("export const x = 1;\n"), after: Buffer.from("export const x = 2;\n"), exec: false }];
+  const branch = landAsBranch({
+    repoRoot: repo.root,
+    baseCommit: repo.git("rev-parse", "HEAD"),
+    overlay: [],
+    changes,
+    slug: "test-filter-1",
+    subject: "Test filter neutralization",
+    tmpDir: path.join(home, "tmp"),
+  });
+  const preview = previewDraftBranch({ repoRoot: repo.root, home, branch, changes });
+  assert.equal(preview.verified, true);
+  assert.equal(fs.existsSync(marker), false, "custom git filter must never execute on host during worktree preview");
 });

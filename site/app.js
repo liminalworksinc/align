@@ -418,24 +418,24 @@
         <div class="term-box" data-inbox-state="waiting">
           <div><strong>Zero source bytes on server before consent.</strong></div>
           <div style="margin-top: 6px;">1. Maya Chen confirmed locally with Touch ID and shared metadata only via <code>/app/h/9f3a81e4</code>.</div>
-          <div style="margin-top: 4px;">2. Click <strong>Confirm with Touch ID &amp; land draft branch</strong> to issue a single-use SHA-256 grant and land onto <code>align/draft/pen-test-gate-check</code>.</div>
+          <div style="margin-top: 4px;">2. Click <strong>Confirm with Touch ID &amp; land draft branch</strong> to issue a single-use SHA-256 grant and land onto <code>align/pen-test-gate-check</code>.</div>
         </div>
       `;
     } else if (landedOrAlways) {
       const ruleLine =
         state.inbox === "always"
-          ? `<div style="margin-top: 6px; color: var(--st-launched);">Standing rule saved: Maya Chen -&gt; align/draft/* only.</div>`
+          ? `<div style="margin-top: 6px; color: var(--st-launched);">Standing rule saved: Maya Chen -&gt; align/* draft branches only.</div>`
           : "";
       inboxTerminalEl.innerHTML = `
         <div class="term-box approved" data-inbox-state="${state.inbox}">
           <div style="font-weight: 700; color: var(--st-approved);">Touch ID verified (Secure Enclave P-256)</div>
           <div style="margin-top: 6px;">Key fingerprint: 8a1f 920b ... 4d2c</div>
-          <div>Draft branch: align/draft/pen-test-gate-check</div>
+          <div>Draft branch: align/pen-test-gate-check</div>
           <div>Working files modified: 0 (isolated git ref only)</div>
           ${ruleLine}
         </div>
         <p class="term-cmd" style="margin-top: 10px;">
-          Receipt recorded: <span style="color: var(--ev-receipt);">align sent 9f3a81e4</span> · Inspect with <code>align drafts</code> or roll back via <code>align undo 9f3a81e4</code>.
+          Receipt recorded: <span style="color: var(--ev-receipt);">align sent --share-card 9f3a81e4</span> · Inspect with <code>align drafts</code> or roll back via <code>align undo --cwd ~/code/onboarding</code>.
         </p>
       `;
     } else if (state.inbox === "declined") {
@@ -448,8 +448,8 @@
     } else if (state.inbox === "undone") {
       inboxTerminalEl.innerHTML = `
         <div class="term-box" data-inbox-state="undone">
-          <div style="font-weight: 700; color: var(--text-1);">$ align undo 9f3a81e4</div>
-          <div style="margin-top: 6px; color: var(--st-approved);">Removed draft ref align/draft/pen-test-gate-check. Repository restored cleanly (0 leftover files).</div>
+          <div style="font-weight: 700; color: var(--text-1);">$ align undo --cwd ~/code/onboarding</div>
+          <div style="margin-top: 6px; color: var(--st-approved);">Removed draft ref align/pen-test-gate-check. Repository restored cleanly (0 leftover files).</div>
         </div>
       `;
     }
@@ -669,7 +669,7 @@
       pushAudit(
         "Touch ID landed",
         "approved",
-        "Landed 9f3a81e4 onto align/draft/pen-test-gate-check (working tree untouched)"
+        "Landed 9f3a81e4 onto align/pen-test-gate-check (working tree untouched)"
       );
       renderDemo();
     });
@@ -681,7 +681,7 @@
       pushAudit(
         "standing rule",
         "launched",
-        "Saved draft-branch rule for Maya Chen and landed align/draft/pen-test-gate-check"
+        "Saved draft-branch rule for Maya Chen and landed align/pen-test-gate-check"
       );
       renderDemo();
     });
@@ -701,7 +701,7 @@
       pushAudit(
         "align undo",
         "receipt",
-        "Rolled back align/draft/pen-test-gate-check cleanly via align undo 9f3a81e4"
+        "Rolled back align/pen-test-gate-check cleanly via align undo --cwd ~/code/onboarding"
       );
       renderDemo();
     });

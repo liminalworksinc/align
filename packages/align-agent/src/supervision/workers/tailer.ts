@@ -13,6 +13,7 @@ import { rawCompleteSince } from "../engine/retention.ts";
 import { codeModeOutcomes, isCodeModeScript, normalizeTool } from "../engine/normalize.ts";
 import type { Manifest } from "../adapters/manifest.ts";
 import { pick } from "../adapters/manifest.ts";
+import { parseGeminiJsonlLine, type GeminiMeterState } from "../../adapters/gemini-cli.ts";
 import { initAntigravityState, parseAntigravityLine } from "../spend/antigravity.ts";
 import { initClaudeState, parseClaudeLine } from "../spend/claude.ts";
 import { initCodexState, parseCodexLine } from "../spend/codex.ts";
@@ -26,10 +27,41 @@ export interface TailerRoots {
   claudeDir: string;
   codexHome: string;
   geminiDir: string;
+  cursorDir?: string;
   manifests: Map<string, Manifest>;
 }
 
-type ParserId = "claude" | "codex" | "antigravity" | `manifest:${string}`;
+type ParserId = "claude" | "codex" | "antigravity" | "cursor" | "gemini-cli" | `manifest:${string}`;
+
+interface CursorTailState {
+  session_id: string;
+  cwd: string | null;
+  announced: boolean;
+}
+
+function parseCursorTranscriptLine(line: string, st: CursorTailState): ParsedEvent[] {
+  if (!line.trim()) return [];
+  let row: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(line);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
+    row = parsed as Record<string, unknown>;
+  } catch {
+    return [{ kind: "gap", reason: "malformed_line" }];
+  }
+  const str = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+  const sid = str(row.conversation_id) ?? str(row.session_id) ?? str(row.sessionId) ?? st.session_id;
+  st.session_id = sid;
+  const cwd = str(row.cwd) ?? str(row.workspace_root);
+  const rawTs = row.timestamp ?? row.ts ?? row.createdAt ?? row.created_at;
+  const ts = typeof rawTs === "string" || typeof rawTs === "number" ? new Date(rawTs).toISOString() : null;
+  if ((cwd && cwd !== st.cwd) || !st.announced) {
+    if (cwd) st.cwd = cwd;
+    st.announced = true;
+    return [{ kind: "session", harness: "cursor", native_session_id: sid, cwd: st.cwd, ts }];
+  }
+  return [];
+}
 
 interface FileState {
   parser: ParserId;
@@ -76,6 +108,7 @@ export class Tailer {
   /** Transcript globs and the parser for each. */
   private patterns(): [string, ParserId][] {
     const { claudeDir, codexHome, geminiDir } = this.roots;
+    const cursorDir = this.roots.cursorDir ?? path.join(path.dirname(geminiDir), ".cursor");
     const out: [string, ParserId][] = [
       [path.join(claudeDir, "projects", "*", "*.jsonl"), "claude"],
       [path.join(claudeDir, "projects", "*", "*", "subagents", "*.jsonl"), "claude"],
@@ -83,6 +116,8 @@ export class Tailer {
       // Antigravity keeps transcripts under a dot-directory, which "**" does not descend into: name it explicitly.
       [path.join(geminiDir, "antigravity", "brain", "*", ".system_generated", "logs", "transcript.jsonl"), "antigravity"],
       [path.join(geminiDir, "**", "transcript.jsonl"), "antigravity"],
+      [path.join(geminiDir, "tmp", "*", "chats", "*.jsonl"), "gemini-cli"],
+      [path.join(cursorDir, "projects", "*", "agent-transcripts", "*.jsonl"), "cursor"],
     ];
     for (const m of this.roots.manifests.values()) for (const g of m.transcript?.globs ?? []) out.push([g, `manifest:${m.id}`]);
     return out;
@@ -221,6 +256,24 @@ export class Tailer {
     if (parser === "claude") return { p: initClaudeState(file), pending: {} };
     if (parser === "codex") return { p: initCodexState(`codex:${file}`), pending: {} };
     if (parser === "antigravity") return { p: initAntigravityState(file), pending: {} };
+    if (parser === "gemini-cli") {
+      const p: GeminiMeterState = {
+        session_id: path.basename(file).replace(/\.jsonl$/i, "") || "gemini-session",
+        cwd: null,
+        model: null,
+        announced: false,
+        seen_ids: [],
+      };
+      return { p, pending: {} };
+    }
+    if (parser === "cursor") {
+      const p: CursorTailState = {
+        session_id: path.basename(file).replace(/\.jsonl$/i, "") || "cursor-session",
+        cwd: null,
+        announced: false,
+      };
+      return { p, pending: {} };
+    }
     return { p: {}, pending: {} };
   }
 
@@ -309,6 +362,8 @@ export class Tailer {
     if (parser === "claude") return parseClaudeLine(line, p);
     if (parser === "codex") return parseCodexLine(line, p);
     if (parser === "antigravity") return parseAntigravityLine(line, p);
+    if (parser === "gemini-cli") return parseGeminiJsonlLine(line, p);
+    if (parser === "cursor") return parseCursorTranscriptLine(line, p);
     const m = this.roots.manifests.get(parser.slice("manifest:".length));
     return m ? parseManifestLine(m, line) : [];
   }

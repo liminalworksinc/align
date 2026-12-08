@@ -23,7 +23,7 @@ the [subprocessor list](subprocessors.md), the [retention schedule](../RETENTION
 | # | Question | Answer | Detail |
 | --- | --- | --- | --- |
 | 7 | Do you have an inventory of the customer data you hold? | Yes | Privacy policy, "What we collect"; security overview, "What Align stores". |
-| 8 | Do you store customer source code, prompts or AI conversations? | Only selected excerpts | By default, transcript text stays on the machine. The server stores a passage when the sharer confirms it for named readers. <!-- docs/RETENTION.md; lib/v2/db.ts --> |
+| 8 | Do you store customer source code, prompts or AI conversations? | Only selected excerpts and opt-in Teammate Inbox handoffs | By default, transcript text and code stay on the machine. The server stores a passage only when the sharer confirms a deliberate excerpt for named readers, or (when `ALIGN_V3_RELAY=1`) holds a user-initiated redacted review or change payload (`v3_handoffs`, up to 256 KiB) transiently for up to 72 hours while `deliverable` before clearing it on claim, denial, withdrawal, or expiry (plus up to 7 days in Fly volume snapshots when hosted). Shareable handoff invites (`v3_handoff_invites`) store zero code bytes at rest. <!-- docs/RETENTION.md; lib/v2/db.ts --> |
 | 9 | Do you process special categories of personal data? | No | Not by design. Align holds account details, workspace structure and usage metadata. |
 | 10 | Is customer data used to train AI models? | No | Align's server calls no AI model provider and trains no model. Subprocessors, "Not subprocessors". |
 | 11 | Is there a published retention schedule? | Yes | [RETENTION.md](../RETENTION.md), applied by a daily job. |
@@ -49,7 +49,7 @@ the [subprocessor list](subprocessors.md), the [retention schedule](../RETENTION
 
 | # | Question | Answer | Detail |
 | --- | --- | --- | --- |
-| 24 | Is data encrypted in transit? | Yes | HTTPS at Fly's edge, with plain HTTP redirected; calls to the email API and Turnstile are HTTPS. No HSTS header yet. |
+| 24 | Is data encrypted in transit? | Yes | HTTPS at Fly's edge, with plain HTTP redirected; calls to the email API and Turnstile are HTTPS. When hosted, `proxy.ts` sets `Strict-Transport-Security: max-age=31536000`, `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, and `X-Content-Type-Options: nosniff` (a full `script-src`/`default-src` CSP is still planned). |
 | 25 | Is data encrypted at rest? | Yes | By Fly.io: volumes are encrypted at rest by default (Fly's control). In the application, Google and GitHub access and refresh tokens are also encrypted (XChaCha20-Poly1305); nothing else is encrypted at the application level. |
 | 26 | Are credentials and tokens stored hashed? | Partial | Email codes, device tokens, refresh tokens, invite links and creation codes are stored only as hashes. Google and GitHub access and refresh tokens from sign-in are stored encrypted, though Align does not use them. Browser session tokens are stored as issued (Better Auth's default), and so is a Google ID token. |
 | 27 | Are secrets kept out of source code? | Yes | Set with `fly secrets`; the image is built from an allowlisted context. |
@@ -62,7 +62,7 @@ the [subprocessor list](subprocessors.md), the [retention schedule](../RETENTION
 | 29 | Are requests protected against cross-site request forgery? | Yes | Cookie-authenticated writes must carry the server's exact `Origin`; cookies are `SameSite=Lax`. |
 | 30 | Is there rate limiting and abuse protection? | Yes | Durable limits on sign-in codes, limits on creation, invites and pairing, caps, a disposable-domain block, and Cloudflare Turnstile when enabled. |
 | 31 | Are dependencies locked and tracked? | Partial | `package-lock.json`, with the sign-in library pinned exactly; no automated dependency scanning yet. |
-| 32 | Is code tested before release? | Partial | Integration tests start real servers and cover sign-in, authorization, the hosted edge and connected apps; they are run by developers, not yet in CI. |
+| 32 | Is code tested before release? | Yes | Integration tests start real servers and cover sign-in, authorization, the hosted edge, connected apps, budgets, and Teammate Inbox; GitHub Actions (`app-tests.yml`) runs the full suite on every pull request and push to `main`. |
 | 33 | Is the access of connected AI apps limited? | Yes | Read one workspace, as the person who connected them, through nine read-only tools. With the separate `changes:evidence` scope an app may also add agent-reported evidence links. |
 | 34 | Are AI-agent prompt-injection risks addressed? | Partial | Text written by people is marked untrusted for AI apps; Align sends agents only facts and an enforced stop, and never wakes an idle agent. |
 

@@ -33,6 +33,18 @@ HELPER_URL="${ALIGN_HELPER_URL:-}"
 HELPER_SHA256="${ALIGN_HELPER_SHA256:-}"
 SKIP_HELPER=0
 DRY_RUN=0
+NODE_BIN=""
+CLI_TMP_WORK=""
+
+cleanup_cli_tmp() {
+  if [ -n "${CLI_TMP_WORK:-}" ] && [ -d "$CLI_TMP_WORK" ]; then
+    rm -rf "$CLI_TMP_WORK"
+  fi
+  CLI_TMP_WORK=""
+}
+trap cleanup_cli_tmp EXIT
+trap 'cleanup_cli_tmp; exit 130' INT
+trap 'cleanup_cli_tmp; exit 143' TERM
 
 # Colors only when stdout is an interactive terminal and NO_COLOR is unset.
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -147,7 +159,12 @@ check_prerequisites() {
     print_node_install_hints
     exit 1
   fi
-  ok "Node.js found (${node_ver})"
+  NODE_BIN="$(command -v node)"
+  case "$NODE_BIN" in
+    /*) ;;
+    *) NODE_BIN="$(resolve_abs_path "$NODE_BIN")" ;;
+  esac
+  ok "Node.js found (${node_ver} at ${NODE_BIN})"
 
   if [ "$CLI_ONLY" -eq 1 ]; then
     if ! command -v tar >/dev/null 2>&1; then
@@ -345,10 +362,14 @@ fetch_archive() {
   local dest="$2"
   local label="$3"
   case "$src" in
-    http://*|https://*)
-      if ! curl -fsSL "$src" -o "$dest"; then
+    https://*)
+      if ! curl -fsSL --proto '=https' --tlsv1.2 "$src" -o "$dest"; then
         return 1
       fi
+      ;;
+    http://*)
+      warn "${label} URL must use https:// (refusing plain http://): ${src}"
+      return 1
       ;;
     file://*)
       local local_src="${src#file://}"
@@ -399,57 +420,51 @@ install_cli_only() {
     return 0
   fi
 
-  local tmp_work tmp_tgz stage_dir actual_sha backup_dir
-  tmp_work="$(mktemp -d "${TMPDIR:-/tmp}/align-cli-install.XXXXXX")"
-  tmp_tgz="${tmp_work}/align-agent.tgz"
-  stage_dir="${tmp_work}/stage"
+  local parent_dir tmp_tgz stage_dir actual_sha backup_dir
+  parent_dir="$(dirname "$INSTALL_DIR")"
+  mkdir -p "$parent_dir"
+  CLI_TMP_WORK="$(mktemp -d "${parent_dir}/.align-cli-install.XXXXXX")"
+  tmp_tgz="${CLI_TMP_WORK}/align-agent.tgz"
+  stage_dir="${CLI_TMP_WORK}/stage"
   mkdir -p "$stage_dir"
 
   if ! fetch_archive "$TARBALL_URL" "$tmp_tgz" "Tarball"; then
-    rm -rf "$tmp_work"
     die "Failed to fetch ${TARBALL_URL}."
   fi
 
   actual_sha="$(compute_sha256 "$tmp_tgz")"
   if [ "$actual_sha" != "$TARBALL_SHA256" ]; then
-    rm -rf "$tmp_work"
     die "SHA-256 checksum mismatch for tarball: expected ${TARBALL_SHA256}, got ${actual_sha}."
   fi
   ok "Verified tarball SHA-256 (${actual_sha})"
 
   if ! tar -xzf "$tmp_tgz" --strip-components=1 -C "$stage_dir"; then
-    rm -rf "$tmp_work"
     die "Failed to extract ${TARBALL_URL}."
   fi
   if [ ! -f "${stage_dir}/dist/cli.js" ]; then
-    rm -rf "$tmp_work"
     die "Extracted tarball does not contain dist/cli.js."
   fi
 
   if [ -n "$HELPER_URL" ]; then
     local tmp_helper helper_stage actual_helper_sha
-    tmp_helper="${tmp_work}/align-confirm-helper.tar.gz"
-    helper_stage="${tmp_work}/helper-stage"
+    tmp_helper="${CLI_TMP_WORK}/align-confirm-helper.tar.gz"
+    helper_stage="${CLI_TMP_WORK}/helper-stage"
     mkdir -p "$helper_stage"
 
     if ! fetch_archive "$HELPER_URL" "$tmp_helper" "Helper archive"; then
-      rm -rf "$tmp_work"
       die "Failed to fetch ${HELPER_URL}."
     fi
 
     actual_helper_sha="$(compute_sha256 "$tmp_helper")"
     if [ "$actual_helper_sha" != "$HELPER_SHA256" ]; then
-      rm -rf "$tmp_work"
       die "SHA-256 checksum mismatch for helper archive: expected ${HELPER_SHA256}, got ${actual_helper_sha}."
     fi
     ok "Verified macOS Touch ID helper SHA-256 (${actual_helper_sha})"
 
     if ! tar -xzf "$tmp_helper" -C "$helper_stage"; then
-      rm -rf "$tmp_work"
       die "Failed to extract ${HELPER_URL}."
     fi
     if [ ! -f "${helper_stage}/align-confirm-helper" ]; then
-      rm -rf "$tmp_work"
       die "Extracted helper archive does not contain align-confirm-helper."
     fi
 
@@ -459,7 +474,6 @@ install_cli_only() {
     ok "Installed verified macOS Touch ID helper into dist/native/align-confirm-helper"
   fi
 
-  mkdir -p "$(dirname "$INSTALL_DIR")"
   backup_dir=""
   if [ -e "$INSTALL_DIR" ]; then
     backup_dir="${INSTALL_DIR}.prev.$$"
@@ -469,10 +483,9 @@ install_cli_only() {
     [ -n "$backup_dir" ] && rm -rf "$backup_dir"
   else
     [ -n "$backup_dir" ] && mv "$backup_dir" "$INSTALL_DIR"
-    rm -rf "$tmp_work"
     die "Failed to move extracted CLI into ${INSTALL_DIR}."
   fi
-  rm -rf "$tmp_work"
+  cleanup_cli_tmp
   INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
   ok "Installed verified Align CLI into ${INSTALL_DIR}"
 }
@@ -603,15 +616,16 @@ install_wrapper() {
     cli_entry="${INSTALL_DIR}/packages/align-agent/dist/cli.js"
   fi
   local wrapper_path="${BIN_DIR}/align"
-  local escaped_entry
+  local escaped_entry escaped_node
   escaped_entry="$(escape_sh_double_quoted "$cli_entry")"
+  escaped_node="$(escape_sh_double_quoted "${NODE_BIN:-node}")"
 
   step "Installing CLI wrapper at ${wrapper_path}"
 
   if [ "$DRY_RUN" -eq 1 ]; then
     info "[dry-run] mkdir -p \"${BIN_DIR}\""
     info "[dry-run] write POSIX wrapper to \"${wrapper_path}\" (chmod 755):"
-    info "[dry-run]   exec node \"${escaped_entry}\" \"\$@\""
+    info "[dry-run]   exec \"${escaped_node}\" \"${escaped_entry}\" \"\$@\" (with fallback to node on PATH)"
     return 0
   fi
 
@@ -623,7 +637,11 @@ install_wrapper() {
   cat >"$tmp_wrapper" <<EOF
 #!/bin/sh
 set -eu
-exec node "${escaped_entry}" "\$@"
+NODE_BIN="${escaped_node}"
+if [ ! -x "\$NODE_BIN" ]; then
+  NODE_BIN="node"
+fi
+exec "\$NODE_BIN" "${escaped_entry}" "\$@"
 EOF
   chmod 755 "$tmp_wrapper"
   mv -f "$tmp_wrapper" "$wrapper_path"
@@ -657,7 +675,7 @@ print_summary() {
     printf '  2. Enable approvals, sandbox, and Teammate Inbox:\n'
     printf '     align on\n'
     printf '\nNote: Installed CLI-only without cloning the local web app.\n'
-    printf 'Re-run without --cli-only to clone the local web app, or use `npx -y @liminal/align-agent` / `brew install liminalworksinc/tap/align`.\n'
+    printf 'Re-run without --cli-only to clone the local web app, or install via Homebrew (`brew install liminalworksinc/tap/align`).\n'
     return 0
   fi
 

@@ -325,7 +325,10 @@ export async function setDraftBranch(relay: Relay, input: { workspace: string; p
 export async function ensureApprovalKey(relay: Relay): Promise<ApprovalKeyState> {
   const enrolled = currentEnrollment(relay.rt.db);
   if (!enrolled) throw refusal("not_enrolled");
-  const answer = await relay.client.requestApprovalKey(enrolled.publicKeyX963);
+  const answer = await relay.client.requestApprovalKey(enrolled.publicKeyX963, {
+    keyAlg: enrolled.keyAlg,
+    assurance: enrolled.assurance,
+  });
   if (!answer.ok) throw fromServer(relay, answer);
   if (answer.value.registered) return { registered: true };
   return { registered: false, url: `${relay.options.server.replace(/\/+$/, "")}${answer.value.verify_path}`, code: answer.value.code ?? "",

@@ -20,9 +20,9 @@ trap cleanup EXIT
 forbidden() { # forbidden <ls -A /app listing> <find output>: exit 0 if anything forbidden is present
   printf '%s\n' "$1" | grep -qxE 'data|packages|test|docs|\.env(\..*)?' || printf '%s\n' "$2" | grep -qE '(^|/)\.env(\.[^/]*)?$'
 }
-# scripts/ and lib/ hold only the operator script and its three imports (lib/v2/core.mts, lib/v2/metrics-core.mts,
-# lib/v2/retention-core.mts).
-OPERATOR_FILES=$'/app/lib/v2/core.mts\n/app/lib/v2/metrics-core.mts\n/app/lib/v2/retention-core.mts\n/app/scripts/align-admin.mjs'
+# scripts/ and lib/ hold only the operator script and its five imports (lib/v2/core.mts, lib/v2/excerpt-retention.mts,
+# lib/v2/metrics-core.mts, lib/v2/retention-core.mts, lib/v2/v3-relay-retention.mts).
+OPERATOR_FILES=$'/app/lib/v2/core.mts\n/app/lib/v2/excerpt-retention.mts\n/app/lib/v2/metrics-core.mts\n/app/lib/v2/retention-core.mts\n/app/lib/v2/v3-relay-retention.mts\n/app/scripts/align-admin.mjs'
 # The matcher itself, without Docker: a nested .env must be caught, a clean image must not be.
 forbidden "package.json" "/app/lib/.env.local"; ok $? "matcher: a nested /app/lib/.env.local is caught"
 forbidden "package.json" "/srv/x/.env"; ok $? "matcher: a nested /srv/x/.env is caught"
@@ -39,8 +39,8 @@ forbidden "$listing" "$envs"; nobad=$?
 # The listing must be real (it names package.json), or "none of these names" would pass on an empty listing.
 printf '%s\n' "$listing" | grep -qx 'package.json' && [ "$nobad" -ne 0 ]; ok $? "the image has no data/, packages/, test/, docs/ or .env at any depth" "$(echo "$listing $envs" | tr '\n' ' ')"
 
-extra="$(docker run --rm --entrypoint sh "$TAG" -c 'find /app/scripts /app/lib -type f 2>/dev/null | sort')"
-[ "$extra" = "$OPERATOR_FILES" ]; ok $? "scripts/ and lib/ hold only the operator script, lib/v2/core.mts, lib/v2/metrics-core.mts and lib/v2/retention-core.mts" "$(echo "$extra" | tr '\n' ' ')"
+extra="$(docker run --rm --entrypoint sh "$TAG" -c 'find /app/scripts /app/lib -type f 2>/dev/null | LC_ALL=C sort')"
+[ "$extra" = "$OPERATOR_FILES" ]; ok $? "scripts/ and lib/ hold only the operator script and its five .mts imports" "$(echo "$extra" | tr '\n' ' ')"
 
 docker run --name "$NAME-bad" "$TAG" >/dev/null 2>&1
 code="$(docker inspect -f '{{.State.ExitCode}}' "$NAME-bad")"
@@ -52,23 +52,28 @@ docker run -d --name "$NAME" -p "127.0.0.1:$PORT:8080" -v "$VOL:/data" \
   -e ALIGN_HOSTS=align.test -e ALIGN_PUBLIC_ORIGIN=https://align.test \
   -e ALIGN_SECRET="$(openssl rand -hex 24)" -e BETTER_AUTH_SECRET="$(openssl rand -hex 24)" \
   -e GITHUB_CLIENT_ID=image-test-id -e GITHUB_CLIENT_SECRET=image-test-secret \
+  -e ALIGN_V3_RELAY=1 -e ALIGN_SCHEMA_MAX=39 \
   "$TAG" >/dev/null
 EDGE=(-H 'host: align.test' -H 'x-forwarded-proto: https' -H 'fly-client-ip: 192.0.2.1')
 B="http://127.0.0.1:$PORT"
-for _ in $(seq 1 30); do curl -s -o /dev/null "${EDGE[@]}" "$B/api/v2/auth/get-session" && break; sleep 1; done
 st() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+for _ in $(seq 1 60); do [ "$(st "${EDGE[@]}" "$B/api/v2/health")" = 200 ] && break; sleep 0.5; done
 
-[ "$(st "${EDGE[@]}" "$B/api/v2/auth/get-session")" = 200 ]; ok $? "configured: the server answers (Better Auth's session route)"
-[ "$(st -H 'host: evil.example' -H 'x-forwarded-proto: https' -H 'fly-client-ip: 192.0.2.1' "$B/api/v2/auth/get-session")" = 421 ]; ok $? "a wrong Host -> 421"
-[ "$(st -H 'host: align.test' -H 'x-forwarded-proto: http' -H 'fly-client-ip: 192.0.2.1' "$B/api/v2/auth/get-session")" = 403 ]; ok $? "plain http -> 403"
-[ "$(st -H 'host: align.test' -H 'x-forwarded-proto: https' "$B/api/v2/auth/get-session")" = 403 ]; ok $? "no Fly-Client-IP -> 403"
-loc="$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "${EDGE[@]}" "$B/")"
-[ "$loc" = "307 https://align.test/app" ]; ok $? "/ -> 307 to https://align.test/app" "$loc"
+[ "$(st "${EDGE[@]}" "$B/api/v2/health")" = 200 ]; ok $? "configured: the server answers (/api/v2/health)"
+[ "$(st -H 'host: evil.example' -H 'x-forwarded-proto: https' -H 'fly-client-ip: 192.0.2.1' "$B/api/v2/health")" = 421 ]; ok $? "a wrong Host -> 421"
+[ "$(st -H 'host: align.test' -H 'x-forwarded-proto: http' -H 'fly-client-ip: 192.0.2.1' "$B/api/v2/health")" = 403 ]; ok $? "plain http -> 403"
+[ "$(st -H 'host: align.test' -H 'x-forwarded-proto: https' "$B/api/v2/health")" = 403 ]; ok $? "no Fly-Client-IP -> 403"
+[ "$(st "${EDGE[@]}" "$B/")" = 200 ]; ok $? "GET / -> 200 (public landing page)"
+loc="$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "${EDGE[@]}" "$B/new")"
+[ "$loc" = "307 https://align.test/app" ]; ok $? "GET /new -> 307 to https://align.test/app" "$loc"
 [ "$(st "${EDGE[@]}" "$B/app/sign-in")" = 200 ]; ok $? "the sign-in page is served"
+[ "$(st "${EDGE[@]}" "$B/app/h/nonexistent-token")" = 200 ]; ok $? "ALIGN_V3_RELAY=1: /app/h/<token> handoff route is served (200)"
+schema_ver="$(docker exec -u node "$NAME" node -e 'const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync("/data/v2/align.sqlite", { readOnly: true }); console.log(db.prepare("PRAGMA user_version").get().user_version); db.close();' 2>&1)"
+[ "$schema_ver" = 39 ]; ok $? "ALIGN_V3_RELAY=1 + ALIGN_SCHEMA_MAX=39: database migrated to schema 39" "user_version=$schema_ver"
 # The trust pages are built from docs/trust in the build stage; the runtime image has no docs/ and still serves them.
 trust="$(st "${EDGE[@]}" "$B/privacy") $(st "${EDGE[@]}" "$B/trust") $(st "${EDGE[@]}" "$B/trust/security")"
 [ "$trust" = "200 200 404" ]; ok $? "/privacy and /trust are served from the build (nothing under /trust)" "$trust"
-closed="$(for p in /setup /new /w/x /api/state /api/session /api/sessions/events /api/workspaces/config /api/directives; do st "${EDGE[@]}" "$B$p"; echo; done | sort -u | tr '\n' ' ')"
+closed="$(for p in /setup /w/x /api/state /api/session /api/sessions/events /api/workspaces/config /api/directives; do st "${EDGE[@]}" "$B$p"; echo; done | sort -u | tr '\n' ' ')"
 [ "$closed" = "404 " ]; ok $? "paths outside the allowlist (the retired v1 routes among them) -> 404" "$closed"
 # Connected AI apps: the MCP endpoint asks for Align's OAuth sign-in, and the OAuth metadata names this host.
 mcp="$(curl -s -o /dev/null -D - "${EDGE[@]}" -X POST "$B/api/mcp" | tr -d '\r' | grep -i '^www-authenticate:')"

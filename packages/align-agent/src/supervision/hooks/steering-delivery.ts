@@ -18,6 +18,8 @@ const modesByHarness: Partial<Record<HookInput["flavor"], HookModes>> = {
   claude: workspaceModes,
   codex: workspaceModes,
   antigravity: { pre_tool: ["mid_turn_interrupt"], pre_invocation: adapterContextModes, stop: ["stop_gate"] },
+  cursor: { session_start: ["next_turn"], prompt: ["next_turn", "mid_turn_advisory"], pre_tool: ["mid_turn_interrupt"], stop: ["stop_gate"] },
+  "gemini-cli": { session_start: ["next_turn"], prompt: ["next_turn", "mid_turn_advisory"], pre_tool: ["mid_turn_interrupt"], stop: ["stop_gate"] },
   opencode: { pre_tool: ["mid_turn_interrupt"], system_transform: adapterContextModes, idle: ["stop_gate"] },
   manifest: { ...workspaceModes, pre_invocation: adapterContextModes },
 };

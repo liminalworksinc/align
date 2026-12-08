@@ -11,7 +11,7 @@ const body = z.strictObject({
 
 /** A computer asks for its approval key to be registered. The answer is a code: its owner confirms it in a browser. */
 export const POST = route(async (req) => {
-  const p = relayDevice(req);
+  const p = await relayDevice(req);
   const b = await input(req, body);
   return noStore(await requestApprovalKey(p, b.public_key, { keyAlg: b.key_alg, assurance: b.assurance }));
 });

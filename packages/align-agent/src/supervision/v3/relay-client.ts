@@ -5,7 +5,7 @@
 // status 0 with code "unreachable"; an answer that is not in the expected shape is code "bad_answer". Nothing throws.
 import { api, DeviceChanged, SignedOut } from "../../api.ts";
 import type { Ctx } from "../../context.ts";
-import type { RelayAction, RelayDirection, SignedDecision } from "./types.ts";
+import type { ApprovalAssurance, ApprovalKeyAlg, RelayAction, RelayDirection, SignedDecision } from "./types.ts";
 
 export type RelayState = "pending_consent" | "accepted" | "deliverable" | "claimed" | "denied" | "withdrawn" | "expired";
 export const RELAY_STATES: readonly RelayState[] = ["pending_consent", "accepted", "deliverable", "claimed", "denied", "withdrawn", "expired"];
@@ -217,8 +217,16 @@ export class RelayClient {
   }
 
   /** Ask for this computer's approval key to be registered. Unregistered, the answer carries the page its owner confirms on. */
-  requestApprovalKey(publicKeyX963: string): Promise<RelayAnswer<ApprovalKeyAnswer>> {
-    return this.#call("POST", "/approval-key", { public_key: publicKeyX963 }, (v): ApprovalKeyAnswer | null => {
+  requestApprovalKey(
+    publicKeyX963: string,
+    options?: { readonly keyAlg?: ApprovalKeyAlg; readonly assurance?: ApprovalAssurance },
+  ): Promise<RelayAnswer<ApprovalKeyAnswer>> {
+    const body: Record<string, unknown> = {
+      public_key: publicKeyX963,
+      ...(options?.keyAlg ? { key_alg: options.keyAlg } : {}),
+      ...(options?.assurance ? { assurance: options.assurance } : {}),
+    };
+    return this.#call("POST", "/approval-key", body, (v): ApprovalKeyAnswer | null => {
       if (!rec(v) || !bool(v.registered) || !str(v.key_id, 64)) return null;
       if (v.registered) return { registered: true, key_id: v.key_id };
       if (!str(v.code, 16) || !str(v.verify_path, 128) || !/^\/app\/approval-key\?code=[A-Za-z-]{1,16}$/.test(v.verify_path) || !int(v.expires_at)) return null;

@@ -147,7 +147,7 @@ export async function LandingDemoFooter() {
         <Link href="/app" className="font-medium text-(--accent-text) underline underline-offset-2">
           Open your workspaces
         </Link>{" "}
-        to run Align against live Claude Code and Codex sessions.
+        to run Align against live Claude Code, Codex, Antigravity, Cursor, and Gemini CLI sessions.
       </p>
     );
   }

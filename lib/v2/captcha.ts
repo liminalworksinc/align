@@ -1,7 +1,7 @@
 import { captcha } from "better-auth/plugins";
 import type { BetterAuthPlugin } from "better-auth";
 import { config } from "../config";
-import { turnstile } from "./config";
+import { trustedIpHeader, turnstile } from "./config";
 import { V2Error } from "./errors";
 
 // The bot check: Cloudflare Turnstile, hosted only and only when ALIGN_TURNSTILE_SITE_KEY and
@@ -45,7 +45,7 @@ export async function requireCaptcha(req: Request): Promise<void> {
     const res = await fetch(t.verifyUrl, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ secret: t.secretKey, response: token, remoteip: req.headers.get("fly-client-ip") ?? undefined }),
+      body: JSON.stringify({ secret: t.secretKey, response: token, remoteip: req.headers.get(trustedIpHeader()) ?? undefined }),
       signal: AbortSignal.timeout(TIMEOUT_MS),
       redirect: "error",
     });

@@ -13,7 +13,15 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 die() { echo "test-all: $*" >&2; exit 2; }
 [[ "$PORT" =~ ^[0-9]+$ ]] || die "usage: scripts/test-all.sh <port>"
 [ "$PORT" = 3100 ] && die "refusing port 3100 (the local server)"
-[ "$ROOT" = "$HOME/liminal/align" ] && die "refusing the main checkout $ROOT; run from a worktree"
+if [ "${ALIGN_ALLOW_MAIN_CHECKOUT:-0}" != "1" ] && git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  GIT_DIR="$(git -C "$ROOT" rev-parse --git-dir 2>/dev/null || true)"
+  GIT_COMMON_DIR="$(git -C "$ROOT" rev-parse --git-common-dir 2>/dev/null || true)"
+  if [ -n "$GIT_DIR" ] && [ -n "$GIT_COMMON_DIR" ]; then
+    ABS_GIT_DIR="$(cd "$ROOT" && cd "$GIT_DIR" && pwd -P)"
+    ABS_COMMON_DIR="$(cd "$ROOT" && cd "$GIT_COMMON_DIR" && pwd -P)"
+    [ "$ABS_GIT_DIR" = "$ABS_COMMON_DIR" ] && die "refusing the main checkout $ROOT; run from a git worktree (or set ALIGN_ALLOW_MAIN_CHECKOUT=1)"
+  fi
+fi
 lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1 && die "port $PORT is already in use"
 cd "$ROOT"
 
@@ -30,7 +38,7 @@ step() { # step <name> <command...>: run, keep output in the log dir, one summar
 # ---- static checks ----
 step lint npm run lint
 step typecheck bash -c 'npx next typegen && npx tsc --noEmit && echo "tsc clean"'
-step syntax bash -c 'for f in scripts/*.mjs packages/align-connect/*.mjs; do node --check "$f" || exit 1; done; bash -n scripts/test-all.sh scripts/test-image.sh scripts/install.sh || exit 1; echo "node --check and bash -n clean"'
+step syntax bash -c 'for f in scripts/*.mjs packages/align-connect/*.mjs; do node --check "$f" || exit 1; done; bash -n scripts/test-all.sh scripts/test-image.sh scripts/install.sh scripts/test-install.sh || exit 1; echo "node --check and bash -n clean"'
 
 # The Apps tab's terminal lines in sh, bash and zsh (no server).
 step paste-lines node scripts/test-paste-lines.mjs

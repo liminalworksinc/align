@@ -42,7 +42,7 @@ const spend = await import("../lib/v2/budgets.ts");
 const { spendMonth } = await import("../lib/v2/spend-month.ts");
 const { homeTeamId, chooseSpendHomeTeam, spendHomeTeam } = await import("../lib/v2/spend-home.ts");
 const { memberPrincipal } = await import("../lib/v2/workspaces.ts");
-const { openBindingEpoch, listSessions, currentSessionBudget } = await import("../lib/v2/sessions.ts");
+const { ingestUsage, openBindingEpoch, listSessions, currentSessionBudget } = await import("../lib/v2/sessions.ts");
 const { pseudonymise, runRetention } = await import("../lib/v2/retention-core.mts");
 const { purgeWorkspace } = await import("../lib/v2/core.mts");
 const RealDate = Date;
@@ -1206,6 +1206,37 @@ await test("directive budget stamps use indexed revisions and expiry lookups wit
     assert.match(plan, /SEARCH s USING/); assert.match(plan, /SEARCH r USING COVERING INDEX v2_budget_requests_expiry/);
     console.log(`PLAN  budgets: ${plan}`);
   }
+});
+
+await test("ingestUsage proactively records budget threshold crossings without requiring a budgetBurn read", async () => {
+  await budget({ amount_usd: 100 });
+  goal("g_proactive");
+  const key = session("p".repeat(43));
+  const dev = { kind: "device", deviceId: "dv_spend", deviceName: "Test device", user: { id: "member", name: "member", email: "member@example.test" }, grants: new Set([W]) };
+  const epochId = `ep_${"p".repeat(22)}`;
+  await openBindingEpoch(pp("member"), dev, key, { epoch_id: epochId, goal_id: "g_proactive", starts_at: "2030-01-01T00:00:00.000Z", cause: "manual" });
+  const res = await ingestUsage(pp("member"), dev, key, {
+    rows: [{
+      request_key: "q".repeat(43),
+      epoch_id: epochId,
+      ts: "2030-01-10T00:00:00.000Z",
+      model: "test-model",
+      query_source: "main",
+      input: 100,
+      output: 100,
+      cache_read: 0,
+      cache_write_5m: 0,
+      cache_write_1h: 0,
+      cache_write_unsplit: 0,
+      basis: "estimated_list_usd",
+      est_list_usd_micros: 85_000_000,
+      price_table_version: "test",
+      source: "otel",
+    }],
+  });
+  assert.equal(res.accepted, 1);
+  const crossings = spend.homeBudgetCrossings(pp("owner"));
+  assert.deepEqual(crossings.map((c) => c.threshold), [80]);
 });
 
 console.log(`test-budgets: ${passed} passed, ${failed} failed`);

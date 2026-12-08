@@ -59,7 +59,15 @@ export function geminiCliLine(url: string): string | null {
   return u ? `gemini mcp add --transport http align ${shq(u)}` : null;
 }
 
-export type HarnessSnippetId = "claude-code" | "codex" | "antigravity" | "cursor" | "gemini-cli";
+/** OpenCode: install local plugin + MCP via align CLI and pair with this server. */
+export function opencodeLine(url: string): string | null {
+  const u = safeMcpUrl(url);
+  if (!u) return null;
+  const origin = u.slice(0, -"/api/mcp".length);
+  return `align install --opencode && align login --server ${shq(origin)}`;
+}
+
+export type HarnessSnippetId = "claude-code" | "codex" | "antigravity" | "cursor" | "gemini-cli" | "opencode";
 
 export interface HarnessSetupSnippet {
   id: HarnessSnippetId;
@@ -67,7 +75,7 @@ export interface HarnessSetupSnippet {
   line: string | null;
 }
 
-/** All 5 first-class coding harnesses in Apps-tab display order (Claude Code and Codex stay first). */
+/** All 6 first-class coding harnesses in Apps-tab display order (Claude Code and Codex stay first). */
 export function harnessSetupSnippets(url: string): HarnessSetupSnippet[] {
   return [
     { id: "claude-code", label: "Claude Code", line: claudeCodeLine(url) },
@@ -75,6 +83,7 @@ export function harnessSetupSnippets(url: string): HarnessSetupSnippet[] {
     { id: "antigravity", label: "Antigravity", line: antigravityLine(url) },
     { id: "cursor", label: "Cursor", line: cursorLine(url) },
     { id: "gemini-cli", label: "Gemini CLI", line: geminiCliLine(url) },
+    { id: "opencode", label: "OpenCode", line: opencodeLine(url) },
   ];
 }
 
@@ -280,5 +289,6 @@ export function agentInstallLine(url: string, release: AgentRelease | null = AGE
   if (!u || !t || !release) return null;
   const origin = u.slice(0, -"/api/mcp".length);
   const login = `${ALIGN_BIN} install && ${ALIGN_BIN} login${origin === HOSTED_ORIGIN ? "" : ` --server ${shq(origin)}`}`;
-  return `curl -fsSLO ${t.url} && echo '${release.sha256}  ${t.file}' | shasum -a 256 -c && npm install --global --prefix ${AGENT_PREFIX} ./${t.file} && ${login}`;
+  const verify = `echo '${release.sha256}  ${t.file}' | { if command -v sha256sum >/dev/null 2>&1; then sha256sum -c -; else shasum -a 256 -c -; fi; }`;
+  return `curl -fsSLO ${t.url} && ${verify} && npm install --global --prefix ${AGENT_PREFIX} ./${t.file} && ${login}`;
 }

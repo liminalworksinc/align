@@ -19,7 +19,7 @@
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
   <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-5%20Coding%20Harnesses-111827?style=flat-square" alt="Claude Code、Codex、Antigravity、Cursor、Gemini CLI に対応"></a>
   <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protocol: MCP + OAuth"></a>
-  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Passkey%20%2F%20TTY-0F766E?style=flat-square" alt="Local-First: SQLite + Touch ID、Passkey、TTY"></a>
+  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Ed25519%20TTY-0F766E?style=flat-square" alt="Local-First: SQLite + macOS Touch ID / Linux・SSH Ed25519 TTY"></a>
 </p>
 
 <p align="center">
@@ -63,7 +63,7 @@
 | 課題 | Align なし | Align あり |
 | --- | --- | --- |
 | **エージェントの仕様逸脱** | 計画変更が Slack や Notion に置かれたまま、稼働中のセッションが古い仕様を作り続ける。 | イミュータブルなバージョン付き目標、明示的な承認者グループ、読み取りごとの配信レシート、さらに Claude Code、Codex、Antigravity、Cursor、Gemini CLI を横断するリアルタイムな replan / hold / stop 指示。 |
-| **無防備な編集とレビュー** | 一発実行のシェル操作がワーキングツリーを書き換え、監査ログもロールバック手段も残らない。 | マルチプロバイダー BYOK レビュー（Anthropic、OpenAI、またはローカル OpenAI 互換エンドポイント）、ゼロ Docker の `patch_worktree` または密閉コンテナのサンドボックス編集、クロス OS 承認（Touch ID、パスキー、または TTY）、バイト単位のレシート（`align sent --share-card`）、そして `align undo` による即時取り消し。 |
+| **無防備な編集とレビュー** | 一発実行のシェル操作がワーキングツリーを書き換え、監査ログもロールバック手段も残らない。 | マルチプロバイダー BYOK レビュー（Anthropic、OpenAI、またはローカル OpenAI 互換エンドポイント）、ゼロ Docker の `patch_worktree` または密閉コンテナのサンドボックス編集、クロス OS ローカル承認（macOS Touch ID または Linux/SSH Ed25519 TTY、ブラウザサインインは WebAuthn パスキー対応）、バイト単位のレシート（`align sent --share-card`）、そして `align undo` による即時取り消し。 |
 | **見えないトークン消費** | どの目標にトークンが消費されているか、いつチームの月次予算を超えるかが把握できない。 | 定価ベースでのローカル・トランスクリプト計測（クラウド側で不透明なハーネスには未計測ラベルを明示）、目標ごとのエージェント時間目標配分率、80% / 100% 通知付きのチーム月次予算。 |
 | **Slack での diff コピペレビュー** | メンバー同士がチャットでパッチを送り合い、お互いの作業ファイルを上書きしてしまう。 | マルチプレイヤー型 **Teammate Inbox**（`/app/inbox`）と静止時ゼロバイトの `/app/h/<token>` ハンドオフ招待リンクにより、都度承認、権限保存、または受信した編集の新しいドラフトブランチへの反映（`align drafts`）を実現。 |
 
@@ -82,7 +82,7 @@
   </tr>
   <tr>
     <td><b>マルチプロバイダー BYOK、ゼロ Docker サンドボックス、クロス OS 承認</b></td>
-    <td><code>align on</code> を使えば、<b>Anthropic</b>、<b>OpenAI</b>、または<b>ローカル / OpenAI 互換</b>の BYOK エンドポイントへ直接 TLS 通信で接続できます（プロンプトが Align を経由することはありません）。<b>ゼロ Docker</b> の Tier 1（<code>patch_worktree</code>）モードですぐに開始でき、必要に応じてネットワーク遮断型の Tier 2 密閉コンテナ（<code>align sandbox setup</code>）へアップグレード可能です。すべての機密転送は <b>macOS Touch ID</b>（Secure Enclave P-256）、ブラウザの <b>WebAuthn パスキー</b>、または Linux/SSH の <b>Ed25519 TTY 確認</b>で承認され、<code>align sent</code> にバイト単位で記録、<code>align sent --share-card</code> で PR 用の Markdown カードを出力、<code>align limit</code> で上限を設定、<code>align undo</code> でクリーンに元へ戻せます。</td>
+    <td><code>align on</code> を使えば、<b>Anthropic</b>、<b>OpenAI</b>、または<b>ローカル / OpenAI 互換</b>の BYOK エンドポイントへ直接 TLS 通信で接続できます（プロンプトが Align を経由することはありません）。<b>ゼロ Docker</b> の Tier 1（<code>patch_worktree</code>）モードですぐに開始でき、必要に応じてネットワーク遮断型の Tier 2 密閉コンテナ（<code>align sandbox setup</code>）へアップグレード可能です。すべての機密転送はローカルで <b>macOS Touch ID</b>（Secure Enclave P-256）または Linux/SSH の <b>Ed25519 TTY ソフトウェアキー</b>で承認され（ブラウザサインインは <b>WebAuthn パスキー</b>対応）、<code>align sent</code> にバイト単位で記録、<code>align sent --share-card</code> で PR 用の Markdown カードを出力、<code>align limit</code> で上限を設定、<code>align undo</code> でクリーンに元へ戻せます。</td>
   </tr>
   <tr>
     <td><b>マルチプレイヤー Teammate Inbox と <code>/app/h/&lt;token&gt;</code> ハンドオフ</b></td>
@@ -115,13 +115,13 @@ flowchart LR
     Proposals -- "読み取り専用 OAuth" --> MCP["/api/mcp (MCP サーバー)"]
     Inbox <--> CLI
     CLI <--> Agents["Claude Code, Codex, Antigravity, Cursor, Gemini CLI"]
-    CLI -- "Touch ID / Passkey / TTY" --> Sandbox["BYOK レビューとゼロ Docker / コンテナサンドボックス"]
+    CLI -- "Touch ID / Ed25519 TTY" --> Sandbox["BYOK レビューとゼロ Docker / コンテナサンドボックス"]
     MCP -. "目標・制約・ブリーフ" .-> Agents
 ```
 
 1. **意思決定は人が Web アプリで行う。** 目標にはイミュータブルなバージョン、指標、制約、目標配分率を持たせます。承認者が提案を判断し、稼働中セッションへいつローンチするかを決めます。
 2. **ローカルフックがセッションを同期し続ける。** Claude Code、Codex、Antigravity、Cursor、Gemini CLI にわたるオフラインフックはローカルファイルのみを読み取り（ネットワーク通信は一切行わず）、300 ms 以内に終了して、バックグラウンドで単発の軽量な `align sync` を起動します。停止ラッチと目標保留は即座にフェイルクローズで適用されます。
-3. **機密性の高いローカル操作は常にゲート管理される。** 直接 BYOK レビュー（Anthropic、OpenAI、またはローカルエンドポイント）、ゼロ Docker または密閉コンテナでのサンドボックス編集、そして `/app/h/<token>` チームハンドオフは人の承認（macOS Touch ID、パスキー、または TTY）を必要とし、完全なローカルレシート（`align sent --share-card`）を残し、きれいに元へ戻せます。
+3. **機密性の高いローカル操作は常にゲート管理される。** 直接 BYOK レビュー（Anthropic、OpenAI、またはローカルエンドポイント）、ゼロ Docker または密閉コンテナでのサンドボックス編集、そして `/app/h/<token>` チームハンドオフは人の承認（macOS Touch ID または Linux/SSH Ed25519 TTY、ブラウザサインインは WebAuthn パスキー）を必要とし、完全なローカルレシート（`align sent --share-card`）を残し、きれいに元へ戻せます。
 
 ---
 
@@ -165,8 +165,8 @@ align on                                     # Anthropic、OpenAI、またはロ
 | --- | --- |
 | `align status` | ペアリング済みワークスペース、有効なフック、レビュー、Teammate Inbox、ローカルサービスの統合読み取り専用サマリー（`--json` 対応） |
 | `align doctor` | ローカル状態ストア、ハーネスフックのプローブ、承認鍵の状態、オプションのオンライン接続性を検証（`--fix`、`--online`） |
-| `align on` | クロス OS 承認（Touch ID / パスキー / TTY）、BYOK プロバイダー（Anthropic / OpenAI / ローカル）、ゼロ Docker または密閉コンテナサンドボックス、Teammate Inbox を設定 |
-| `align ask <person> "<msg>"` | チームメンバーへ墨消し済みのレビューまたは `--change` 編集リクエストを送信、あるいは静止時ゼロバイトの `/app/h/<token>` ハンドオフ招待リンクを発行 |
+| `align on` | クロス OS 承認（macOS Touch ID または Linux/SSH Ed25519 TTY）、BYOK プロバイダー（Anthropic / OpenAI / ローカル）、ゼロ Docker または密閉コンテナサンドボックス、Teammate Inbox を設定 |
+| `align ask <email> <cwd> <prompt>` | チームメンバーへ墨消し済みのレビューまたは `--change` 編集リクエストを送信、あるいは静止時ゼロバイトの `/app/h/<token>` ハンドオフ招待リンクを発行 |
 | `align sent` | マシン外へ送信された全ペイロードを一覧表示（`align sent --show <sha256>` で正確なバイト列を確認、`align sent --share-card` でソースコードを含まない Markdown PR 安全レシートを出力） |
 | `align undo` | 現在のリポジトリに適用された直近のサンドボックス編集を取り消し |
 | `align inbox` | チームメンバーとの送受信レビュー・編集リクエストを表示（`/app/inbox` と同期） |
@@ -190,7 +190,7 @@ align on                                     # Anthropic、OpenAI、またはロ
 - **エビデンスや成果物の真偽は検証しません。** エビデンスリンクには追加者のラベル（`self-reported` または `agent-reported`）が付くのみで、内容の検証は行いません。Align が記録するのは目標の読み取りと配信レシートであり、エージェントの作業が目標を満たしたかどうかではありません。
 - **目標の更新と保留が届くのは `align` CLI 経由で接続されたセッションのみであり、ハーネスごとの境界を率直に開示します。** 更新・リクエスト・停止・保留は CLI フックを実行している Claude Code、Codex、Antigravity、Cursor、Gemini CLI セッションに届きます（Codex ホスト型 `WebSearch` が `PreToolUse` をバイパスする点や、Cursor のトークン使用量がローカルで未計測と表示される点など、既知の制約は UI に明示されます）。MCP のみで接続している AI アプリは目標を読み取れますが、Align から停止させることはできません。
 - **MCP アプリがどの目標バージョンに基づいて行動したかは把握できません。** Home および Apps 画面では、アプリの最終接続時刻と最終目標読み取り時刻のみを表示し、それをどう利用したかは追跡しません。
-- **目標の意思決定レコードは暗号署名されていません。** ワークスペースの意思決定レコードは外部署名なしで Align のデータベースに保存されます（ローカル転送および Teammate Inbox 承認に使われるハードウェア / パスキー / ソフトウェア承認署名とは別機構であり、UI やレシート上で混同されることはありません）。
+- **目標の意思決定レコードは暗号署名されていません。** ワークスペースの意思決定レコードは外部署名なしで Align のデータベースに保存されます（ローカル転送および Teammate Inbox 承認に使われる macOS Touch ID ハードウェアおよび Linux/SSH Ed25519 ソフトウェアキーの承認署名、ならびにブラウザサインイン用の WebAuthn パスキーとは別機構であり、UI やレシート上で混同されることはありません）。
 - **外部チームによる独立評価はまだ完了していません。** Align は現在 Phase A 外部パイロットチーム向けの準備段階にあります（[docs/HOSTING.md](../HOSTING.md) および [docs/roadmap/active-work.md](../roadmap/active-work.md) を参照）。
 
 ---

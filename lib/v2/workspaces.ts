@@ -14,6 +14,7 @@ import { cancelDeparture, noteDeparture, personName, RESTORE_DAYS } from "./rete
 import { workspaceSteering, writeSteering } from "./steering";
 import { oneLine, type Body } from "./validate";
 import { closeLiveHandoffsFor } from "./v3-relay-retention.mts";
+import { notifyRelayChange } from "./relay/wakeup";
 
 // Workspaces, members, invites and teams. Teams are stored as pods (v2_pods, pod_ ids); every response, message and
 // audit action says "team". The /pods routes remain as aliases of /teams.
@@ -101,8 +102,19 @@ export function canReviewGoalList(pp: PolicyPrincipal) {
     get<{ is_sample: number | null }>("SELECT is_sample FROM v2_workspaces WHERE id = ?", pp.wsId)?.is_sample === 0;
 }
 
+const hasHandoffInvitesTable = () => !!get("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'v3_handoff_invites'");
+const hasHandoffInvitePolicyColumn = () => (get<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0) >= 39;
+
 export function workspaceDetail(pp: PolicyPrincipal) {
-  const ws = get<{ id: string; name: string; created_at: string; steering: "off" | "on" }>("SELECT id, name, created_at, steering FROM v2_workspaces WHERE id = ?", pp.wsId);
+  const ws = hasHandoffInvitePolicyColumn()
+    ? get<{ id: string; name: string; created_at: string; steering: "off" | "on"; members_may_send_handoff_invites: number }>(
+        "SELECT id, name, created_at, steering, members_may_send_handoff_invites FROM v2_workspaces WHERE id = ?",
+        pp.wsId,
+      )
+    : get<{ id: string; name: string; created_at: string; steering: "off" | "on"; members_may_send_handoff_invites?: number }>(
+        "SELECT id, name, created_at, steering FROM v2_workspaces WHERE id = ?",
+        pp.wsId,
+      );
   if (!ws) throw notFound();
   const members = all<{ id: string; name: string; email: string; role: WsRole }>(
     "SELECT u.id, u.name, u.email, m.role FROM v2_members m JOIN ba_user u ON u.id = m.user_id WHERE m.ws_id = ? ORDER BY u.name, u.id",
@@ -116,25 +128,63 @@ export function workspaceDetail(pp: PolicyPrincipal) {
       pod.id,
     ),
   }));
-  return { workspace: ws, role: pp.wsRole, me: pp.userId, members, teams, can_review_goals: canReviewGoalList(pp) };
+  return {
+    workspace: {
+      id: ws.id,
+      name: ws.name,
+      created_at: ws.created_at,
+      steering: ws.steering,
+      members_may_send_handoff_invites: Boolean(ws.members_may_send_handoff_invites),
+    },
+    role: pp.wsRole,
+    me: pp.userId,
+    members,
+    teams,
+    can_review_goals: canReviewGoalList(pp),
+  };
 }
 
-/** PATCH { name?, steering? } (owners): rename the workspace and/or turn steering on or off (lib/v2/steering.ts).
- *  At least one of them; both in one transaction. */
+/** PATCH { name?, steering?, members_may_send_handoff_invites? } (owners): rename the workspace, turn steering on or
+ *  off (lib/v2/steering.ts), and/or toggle teammate handoff invite permission. At least one of them; all in one tx. */
 export async function updateWorkspace(pp: PolicyPrincipal, b: Body) {
   need(pp, "workspace.manage");
-  if (b.name === undefined && b.steering === undefined) throw badRequest("Send name or steering");
+  if (b.name === undefined && b.steering === undefined && b.members_may_send_handoff_invites === undefined) {
+    throw badRequest("Send name, steering or members_may_send_handoff_invites");
+  }
   // A one-line name, cleaned as a device name is: one of only invisible characters or marks is blank (E2E-WEB cycle 13 W8).
   const name = b.name === undefined ? undefined : oneLine(b, "name", 100);
+  let handoffInvites: boolean | undefined;
+  if (b.members_may_send_handoff_invites !== undefined) {
+    if (typeof b.members_may_send_handoff_invites !== "boolean") {
+      throw badRequest("members_may_send_handoff_invites must be true or false");
+    }
+    if (!hasHandoffInvitePolicyColumn()) {
+      throw new V2Error(503, "relay_schema_unavailable", "Shareable handoff links are not available on this server yet.");
+    }
+    handoffInvites = b.members_may_send_handoff_invites;
+  }
   const at = nowIso();
   const steering = await tx(() => {
+    need(memberPrincipal(pp.wsId, pp.userId), "workspace.manage");
     if (name !== undefined) {
       run("UPDATE v2_workspaces SET name = ? WHERE id = ?", name, pp.wsId);
       audit(pp.wsId, pp.userId, "workspace.renamed", pp.wsId, at);
     }
+    if (handoffInvites !== undefined) {
+      run("UPDATE v2_workspaces SET members_may_send_handoff_invites = ? WHERE id = ?", +handoffInvites, pp.wsId);
+      audit(pp.wsId, pp.userId, handoffInvites ? "workspace.handoff_invites_enabled" : "workspace.handoff_invites_disabled", pp.wsId, at);
+    }
     return b.steering === undefined ? workspaceSteering(pp.wsId) : writeSteering(pp, b.steering, at);
   });
-  return { id: pp.wsId, name: get<{ name: string }>("SELECT name FROM v2_workspaces WHERE id = ?", pp.wsId)!.name, steering };
+  const row = hasHandoffInvitePolicyColumn()
+    ? get<{ name: string; members_may_send_handoff_invites: number }>("SELECT name, members_may_send_handoff_invites FROM v2_workspaces WHERE id = ?", pp.wsId)!
+    : get<{ name: string; members_may_send_handoff_invites?: number }>("SELECT name FROM v2_workspaces WHERE id = ?", pp.wsId)!;
+  return {
+    id: pp.wsId,
+    name: row.name,
+    steering,
+    members_may_send_handoff_invites: Boolean(row.members_may_send_handoff_invites),
+  };
 }
 
 /** Soft delete (softDeleteWorkspace in lib/v2/core.mts, the one deletion path, shared with account deletion and
@@ -214,6 +264,7 @@ export async function setMemberRole(pp: PolicyPrincipal, userId: string, role: W
     }
     audit(pp.wsId, pp.userId, "member.role_changed", userId, at);
   });
+  if (role === "viewer") notifyRelayChange({ workspaceId: pp.wsId, userIds: [userId] });
   return { user_id: userId, role };
 }
 
@@ -237,6 +288,7 @@ export async function removeMember(pp: PolicyPrincipal, userId: string, { delete
     audit(pp.wsId, pp.userId, leaving ? "member.left" : "member.removed", userId, at);
     if (deleteSessions && deleteMemberSessions(pp.wsId, userId)) audit(pp.wsId, pp.userId, "member.sessions_deleted", userId, at);
   });
+  notifyRelayChange({ workspaceId: pp.wsId, userIds: [userId] });
 }
 
 // ---- audit trail (owners only) ----
@@ -273,6 +325,12 @@ export async function createInvite(pp: PolicyPrincipal, email: string, role: WsR
   const id = newId("inv");
   const at = nowIso();
   await tx(() => {
+    need(memberPrincipal(pp.wsId, pp.userId), "workspace.manage");
+    if (teamId && !get("SELECT 1 AS x FROM v2_pods WHERE ws_id = ? AND id = ?", pp.wsId, teamId)) throw notFound();
+    if (get("SELECT 1 AS x FROM v2_members m JOIN ba_user u ON u.id = m.user_id WHERE m.ws_id = ? AND lower(u.email) = ?", pp.wsId, e)) {
+      throw conflict("already_member", "That person is already a member.");
+    }
+    checkMemberCap(pp.wsId, true);
     run(
       "INSERT INTO v2_invites (id, ws_id, token_hash, email, role, team_id, team_role, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       id,
@@ -324,7 +382,14 @@ interface InviteRow {
 
 function inviteByToken(token: string): InviteRow {
   if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw notFound();
-  const r = get<InviteRow>("SELECT id, ws_id, email, role, team_id, team_role, expires_at, accepted_at FROM v2_invites WHERE token_hash = ?", sha256hex(token));
+  const r = hasHandoffInvitesTable()
+    ? get<InviteRow>(
+        `SELECT i.id, i.ws_id, i.email, i.role, i.team_id, i.team_role, i.expires_at, i.accepted_at
+         FROM v2_invites i
+         WHERE i.token_hash = ? AND NOT EXISTS (SELECT 1 FROM v3_handoff_invites hi WHERE hi.invite_id = i.id)`,
+        sha256hex(token),
+      )
+    : get<InviteRow>("SELECT id, ws_id, email, role, team_id, team_role, expires_at, accepted_at FROM v2_invites WHERE token_hash = ?", sha256hex(token));
   if (!r || r.accepted_at || Date.parse(r.expires_at) <= Date.now()) throw notFound();
   if (!get(`SELECT 1 AS x WHERE ${LIVE_WS("?")}`, r.ws_id)) throw notFound();
   return r;
@@ -353,7 +418,15 @@ export function previewInvite(token: string, user: { id: string; email: string }
  *  the invite's usual 404. */
 function alreadyJoinedWith(token: string, userId: string) {
   if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return;
-  const used = get<{ ws_id: string }>("SELECT ws_id FROM v2_invites WHERE token_hash = ? AND accepted_at IS NOT NULL AND accepted_by = ?", sha256hex(token), userId);
+  const used = hasHandoffInvitesTable()
+    ? get<{ ws_id: string }>(
+        `SELECT i.ws_id FROM v2_invites i
+         WHERE i.token_hash = ? AND i.accepted_at IS NOT NULL AND i.accepted_by = ?
+           AND NOT EXISTS (SELECT 1 FROM v3_handoff_invites hi WHERE hi.invite_id = i.id)`,
+        sha256hex(token),
+        userId,
+      )
+    : get<{ ws_id: string }>("SELECT ws_id FROM v2_invites WHERE token_hash = ? AND accepted_at IS NOT NULL AND accepted_by = ?", sha256hex(token), userId);
   if (used && get(`SELECT 1 AS x FROM v2_members WHERE ws_id = ? AND user_id = ? AND ${LIVE_WS("ws_id")}`, used.ws_id, userId)) {
     throw new V2Error(409, "already_member", "You already joined this workspace with this invite, in another tab or window.", { workspace_id: used.ws_id });
   }
@@ -381,7 +454,18 @@ export async function acceptInvite(token: string, user: { id: string; email: str
     if (get("SELECT 1 AS x FROM v2_members WHERE ws_id = ? AND user_id = ?", r.ws_id, user.id)) throw conflict("already_member", "You are already a member.");
     checkMemberCap(r.ws_id, false);
     const at = nowIso();
-    if (run("UPDATE v2_invites SET accepted_at = ?, accepted_by = ? WHERE id = ? AND accepted_at IS NULL AND expires_at > ?", at, user.id, r.id, at) !== 1) throw notFound();
+    const updated = hasHandoffInvitesTable()
+      ? run(
+          `UPDATE v2_invites SET accepted_at = ?, accepted_by = ?
+           WHERE id = ? AND accepted_at IS NULL AND expires_at > ?
+             AND NOT EXISTS (SELECT 1 FROM v3_handoff_invites hi WHERE hi.invite_id = v2_invites.id)`,
+          at,
+          user.id,
+          r.id,
+          at,
+        )
+      : run("UPDATE v2_invites SET accepted_at = ?, accepted_by = ? WHERE id = ? AND accepted_at IS NULL AND expires_at > ?", at, user.id, r.id, at);
+    if (updated !== 1) throw notFound();
     run("INSERT INTO v2_members (ws_id, user_id, role, created_at) VALUES (?, ?, ?, ?)", r.ws_id, user.id, r.role, at);
     cancelDeparture(r.ws_id, user.id);
     // An invite that names a team joins that team too (a team removed meanwhile is simply skipped).

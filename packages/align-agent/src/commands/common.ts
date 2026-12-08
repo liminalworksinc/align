@@ -47,7 +47,7 @@ export const HELP = `align ${VERSION}: Align local agent
 
   align start                  start the local Align web app and open your browser
   align login [--server <url> | --dev] [--name <device name>]
-  align install [--claude] [--codex] [--dry-run]
+  align install [--all] [--claude] [--codex] [--antigravity] [--cursor] [--gemini] [--opencode] [--dry-run]
   align status [--json]        pairing, hooks, local coordination (v3), inbox, and service status
   align doctor [--online] [--fix] [--json]
                                check Node, all 3 local state stores, hooks, v3 readiness, and service

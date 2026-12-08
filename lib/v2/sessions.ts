@@ -14,7 +14,7 @@ import { memberPrincipal, need } from "./workspaces";
 import { expireStoppedSessionTargets, holdNewlyBound } from "./requests";
 import { personName } from "./retention";
 import { homeTeamId } from "./spend-home";
-import { budgetBurn, budgetStamp } from "./budgets";
+import { budgetBurn, budgetStamp, observeTeamCrossingsInTx } from "./budgets";
 import { shareAgainText, shareAgainWords, sharingStoppedText } from "./share-again.mts";
 import { b64url, iso, nonNegInt, oneOf, optInt, optOneOf, optStr, str, type Body } from "./validate";
 import {
@@ -545,7 +545,11 @@ export async function ingestUsage(pp: PolicyPrincipal, dev: DevicePrincipal, key
   const at = nowIso();
   return tx(() => {
     touchWs(pp.wsId);
-    const list = all<{ epoch_id: string; starts_at: string; ends_at: string | null }>("SELECT epoch_id, starts_at, ends_at FROM v2_epochs WHERE ws_id = ? AND session_key = ?", pp.wsId, key);
+    const list = all<{ epoch_id: string; starts_at: string; ends_at: string | null; goal_id: string | null; spend_team_id: string | null }>(
+      "SELECT epoch_id, starts_at, ends_at, goal_id, spend_team_id FROM v2_epochs WHERE ws_id = ? AND session_key = ?",
+      pp.wsId,
+      key,
+    );
     const epochs = new Map(list.map((e) => [e.epoch_id, e]));
     // Whether some epoch of this session was open at `t`, i.e. the session was shared then.
     const shared = (t: number) => list.some((e) => Date.parse(e.starts_at) <= t && (e.ends_at === null || t < Date.parse(e.ends_at)));
@@ -556,6 +560,8 @@ export async function ingestUsage(pp: PolicyPrincipal, dev: DevicePrincipal, key
     // epoch started), by key, so the
     // device counts them as not shared (E2E-AGENT cycle 6); a key stored before with other values is not one of them.
     const refused: string[] = [];
+    const thisMonth = at.slice(0, 7);
+    const touchedEpochs = new Set<string>();
     for (const r of rows) {
       const e = epochs.get(r.epoch_id as string);
       if (!e) {
@@ -590,6 +596,9 @@ export async function ingestUsage(pp: PolicyPrincipal, dev: DevicePrincipal, key
       );
       if (n) {
         accepted++;
+        if (typeof r.ts === "string" && r.ts.slice(0, 7) === thisMonth && typeof r.est_list_usd_micros === "number" && r.est_list_usd_micros > 0) {
+          touchedEpochs.add(e.epoch_id);
+        }
         continue;
       }
       const prev = get<Record<string, unknown>>(`SELECT ${USAGE_FIELDS.join(", ")} FROM v2_usage WHERE ws_id = ? AND session_key = ? AND request_key = ?`, pp.wsId, key, r.request_key);
@@ -597,6 +606,16 @@ export async function ingestUsage(pp: PolicyPrincipal, dev: DevicePrincipal, key
       else conflicts++;
     }
     if (conflicts) run("UPDATE v2_sessions SET conflicts = conflicts + ? WHERE ws_id = ? AND session_key = ?", conflicts, pp.wsId, key);
+    if (touchedEpochs.size) {
+      const teams = new Set<string>();
+      for (const epochId of touchedEpochs) {
+        const e = epochs.get(epochId);
+        if (!e) continue;
+        const teamId = e.goal_id ? goalRow(pp.wsId, e.goal_id)?.pod_id : e.spend_team_id;
+        if (teamId) teams.add(teamId);
+      }
+      if (teams.size) observeTeamCrossingsInTx(pp.wsId, teams);
+    }
     return { accepted, duplicates, conflicts, refused };
   });
 }

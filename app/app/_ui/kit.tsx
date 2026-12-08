@@ -37,52 +37,88 @@ export function labelledFieldError(message: string | null, field: string, label:
 }
 
 /** Reads and writes in flight through api(), and when the last one settled: the live stream (_ui/live.ts) opens once
- *  the page's own reads have gone quiet, so it never competes with them. */
-export const apiActivity = { inflight: 0, settledAt: 0 };
+ *  the page's own reads have gone quiet, so it never competes with them. `inApiFetch` prevents live.ts's window.fetch
+ *  wrapper from double-counting requests already tracked here. */
+export const apiActivity = { inflight: 0, settledAt: 0, inApiFetch: 0 };
 
 export async function api<T = unknown>(path: string, init?: { method?: string; body?: unknown; headers?: Record<string, string> }): Promise<T> {
   apiActivity.inflight++;
   try {
     return await apiCall<T>(path, init);
   } finally {
-    apiActivity.inflight--;
+    apiActivity.inflight = Math.max(0, apiActivity.inflight - 1);
     apiActivity.settledAt = Date.now();
   }
 }
 
 async function apiCall<T>(path: string, init?: { method?: string; body?: unknown; headers?: Record<string, string> }): Promise<T> {
-  const res = await fetch(path, {
-    method: init?.method ?? (init?.body !== undefined ? "POST" : "GET"),
-    headers: { ...(init?.body !== undefined ? { "content-type": "application/json" } : {}), ...init?.headers },
-    body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
-    cache: "no-store",
-    credentials: "same-origin",
-  });
+  apiActivity.inApiFetch++;
+  let pending: Promise<Response>;
+  try {
+    pending = fetch(path, {
+      method: init?.method ?? (init?.body !== undefined ? "POST" : "GET"),
+      headers: { ...(init?.body !== undefined ? { "content-type": "application/json" } : {}), ...init?.headers },
+      body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
+      cache: "no-store",
+      credentials: "same-origin",
+    });
+  } finally {
+    apiActivity.inApiFetch--;
+  }
+  const res = await pending;
   if (res.status === 204) return undefined as T;
   const data = (await res.json().catch(() => ({}))) as { error?: string; message?: string; code?: string };
   if (!res.ok) {
-    if (res.status === 401 && typeof window !== "undefined") go(`/app/sign-in?next=${encodeURIComponent(window.location.pathname)}`);
+    if (res.status === 401 && typeof window !== "undefined") {
+      go(`/app/sign-in?next=${encodeURIComponent(window.location.pathname + window.location.search)}`);
+    }
     throw new ApiError(res.status, data.error ?? data.code ?? "error", data.message ?? `Something went wrong (${res.status}).`);
   }
   return data as T;
 }
 
 export function useApi<T>(path: string | null) {
-  const [state, setState] = useState<{ data: T | null; error: string | null; loading: boolean }>({ data: null, error: null, loading: true });
+  const [state, setState] = useState<{
+    path: string | null;
+    data: T | null;
+    error: string | null;
+    status: number | null;
+    loading: boolean;
+  }>({
+    path,
+    data: null,
+    error: null,
+    status: null,
+    loading: path !== null,
+  });
   const [tick, setTick] = useState(0);
   useEffect(() => {
     if (!path) return;
     let live = true;
     api<T>(path).then(
-      (data) => live && setState({ data, error: null, loading: false }),
-      (e: Error) => live && setState((s) => ({ ...s, error: e.message, loading: false })),
+      (data) => live && setState({ path, data, error: null, status: null, loading: false }),
+      (e: Error) =>
+        live &&
+        setState((s) => ({
+          path,
+          data: s.path === path ? s.data : null,
+          error: e.message,
+          status: e instanceof ApiError ? e.status : null,
+          loading: false,
+        })),
     );
     return () => {
       live = false;
     };
   }, [path, tick]);
   const reload = useCallback(() => setTick((t) => t + 1), []);
-  return { ...state, reload };
+  if (path === null) {
+    return { data: null as T | null, error: null as string | null, status: null as number | null, loading: false, reload };
+  }
+  if (state.path !== path) {
+    return { data: null as T | null, error: null as string | null, status: null as number | null, loading: true, reload };
+  }
+  return { data: state.data, error: state.error, status: state.status, loading: state.loading, reload };
 }
 
 /** Run an action, keep its error for display, reload afterwards. A 403 reauth_required (the action needs a sign-in from
@@ -113,6 +149,7 @@ export interface WsSummary {
   id: string;
   name: string;
   role: "owner" | "member" | "viewer";
+  is_sample?: boolean;
   teams: { id: string; name: string; role: "lead" | "member" }[];
 }
 
@@ -167,7 +204,7 @@ function WsSwitch({ ws, list }: { ws?: string; list: WsSummary[] }) {
       className="min-h-[36px] w-full min-w-0 rounded-(--radius-s) border border-(--edge) bg-(--bg-inset) px-2 text-[14px] text-(--text-1) max-lg:min-h-[44px]"
       value={ws ?? ""}
       onChange={(e) => {
-        if (e.target.value) go(`/app/w/${e.target.value}`);
+        go(e.target.value ? `/app/w/${e.target.value}` : "/app");
       }}
     >
       <option value="">All workspaces</option>

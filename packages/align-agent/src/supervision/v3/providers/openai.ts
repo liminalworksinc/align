@@ -149,7 +149,7 @@ export function createOpenAIProvider(destination: Destination): ReviewProvider {
     buildProbeBody(model: string): Buffer {
       return buildOpenAIRequestBody({
         model,
-        instructions: "Reply with ok.",
+        instructions: "Reply with the single word ok.",
         messages: [{ role: "user", text: "ok" }],
         maxOutputTokens: 16,
       });

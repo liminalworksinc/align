@@ -78,7 +78,7 @@ function formatExpiry(ms: number): string {
 
 function PublicFrame({ children }: { children: ReactNode }) {
   return (
-    <div className="min-h-screen bg-(--bg) text-(--text-1)">
+    <div className="min-h-screen bg-(--bg-page) text-(--text-1)">
       <header className="border-b border-(--line) bg-(--bg-panel)">
         <div className="mx-auto flex max-w-2xl items-center justify-between gap-3 px-4 py-3">
           <Link href="/" className="font-display text-[20px] font-semibold tracking-tight text-(--text-1)">
@@ -162,11 +162,25 @@ export default function HandoffInviteView({ me, token, recent }: { me: Me | null
       <Panel className="mb-4">
         {preview.loading && <Loading />}
 
-        {preview.error && (
-          <Err>
-            This handoff link is not valid. It may have expired, been declined, or been withdrawn. No code bytes were stored on the server.
-          </Err>
-        )}
+        {preview.error &&
+          (preview.status === 404 || preview.status === 410 ? (
+            <Err>
+              This handoff link is not valid. It may have expired, been declined, or been withdrawn. No code bytes were stored on the server.
+            </Err>
+          ) : (
+            <div className="space-y-3">
+              <Err>
+                {preview.status === 503
+                  ? "Teammate handoffs are temporarily unavailable on this server. Try again in a moment."
+                  : preview.status === null
+                    ? "Align couldn't be reached to load this handoff. Check your connection and try again."
+                    : preview.error}
+              </Err>
+              <Btn kind="secondary" disabled={preview.loading} onClick={preview.reload}>
+                Retry
+              </Btn>
+            </div>
+          ))}
 
         {declined && (
           <Note>

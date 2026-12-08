@@ -341,7 +341,7 @@ export function NorthstarDemo({ footer }: { footer: ReactNode }) {
             )}
 
             <p className="mt-auto border-t border-(--line) pt-2.5 font-sans text-[12px] text-(--text-3)">
-              Hooks read local cached state only. Your prompts and model traffic stay directly between your machine and your model provider.
+              Hooks read local cached state only. Prompts stay directly between your machine and your BYOK provider (OpenAI, Anthropic, or local OpenAI-compatible).
             </p>
           </div>
         </div>
@@ -429,7 +429,7 @@ export function NorthstarDemo({ footer }: { footer: ReactNode }) {
 
           <div className="flex min-w-0 flex-col gap-3 rounded-(--radius-m) border border-(--line) bg-(--bg-inset) p-4 font-mono text-[13px]">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-(--line) pb-2.5">
-              <span className="font-medium text-(--text-1)">Local machine · git worktree</span>
+              <span className="font-medium text-(--text-1)">Local machine · patch_worktree (zero Docker)</span>
               <StatusPill tone={inbox === "declined" ? "declined" : inbox === "waiting" ? "neutral" : "receipt"}>
                 Working tree: untouched
               </StatusPill>
@@ -438,7 +438,7 @@ export function NorthstarDemo({ footer }: { footer: ReactNode }) {
             {inbox === "waiting" && (
               <div className="flex flex-col gap-2 text-[12px] text-(--text-2)">
                 <p className="text-(--text-1)">Zero source bytes on server before consent.</p>
-                <p>1. {NORTHSTAR_PREVIEW_INBOX.sender} confirmed locally with Touch ID and shared metadata only.</p>
+                <p>1. {NORTHSTAR_PREVIEW_INBOX.sender} confirmed locally (macOS Touch ID or Linux TTY) and shared metadata only.</p>
                 <p>2. Click <span className="text-(--text-1)">Confirm with Touch ID &amp; land draft branch</span> to issue a single-use SHA-256 grant and land onto <span className="text-(--st-launched)">{NORTHSTAR_PREVIEW_INBOX.draftBranch}</span>.</p>
               </div>
             )}
@@ -475,7 +475,7 @@ export function NorthstarDemo({ footer }: { footer: ReactNode }) {
             )}
 
             <p className="mt-auto border-t border-(--line) pt-2.5 font-sans text-[12px] text-(--text-3)">
-              Incoming edits land only onto isolated <code className="font-mono">align/*</code> draft branches. Your working tree is never touched without explicit apply.
+              Incoming edits land via zero-Docker <code className="font-mono">patch_worktree</code> onto isolated <code className="font-mono">align/*</code> draft branches. Your working tree is never touched without explicit apply.
             </p>
           </div>
         </div>

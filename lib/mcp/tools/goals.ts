@@ -96,7 +96,14 @@ const ActivityGoalOut = z.object({
   goal: z.object({ id: z.string(), title: UT, team: Team }),
   sessions: z.number(),
   active_now: z.number(),
-  by_harness: z.object({ "claude-code": z.number(), codex: z.number() }),
+  by_harness: z.object({
+    "claude-code": z.number(),
+    codex: z.number(),
+    antigravity: z.number(),
+    cursor: z.number(),
+    "gemini-cli": z.number(),
+    opencode: z.number(),
+  }),
   last_activity_at: z.string().nullable(),
   /** The checklist's §E2, as the goal page shows it: agent_reported (from the align CLI on developers' machines) or
    *  not_observed (nothing in the window). */
@@ -121,14 +128,34 @@ function activityOut(pp: PolicyPrincipal, g: GoalRow, a: GoalActivity): z.infer<
     goal: { id: g.id, title: ut(g.title), team: teamOf(g.pod_id) },
     sessions: a.sessions,
     active_now: a.active_now,
-    by_harness: { "claude-code": a.by_harness["claude-code"], codex: a.by_harness.codex },
+    by_harness: {
+      "claude-code": a.by_harness["claude-code"] ?? 0,
+      codex: a.by_harness.codex ?? 0,
+      antigravity: a.by_harness.antigravity ?? 0,
+      cursor: a.by_harness.cursor ?? 0,
+      "gemini-cli": a.by_harness["gemini-cli"] ?? 0,
+      opencode: a.by_harness.opencode ?? 0,
+    },
     last_activity_at: a.last_activity_at,
     evidence_class: a.evidence_class === "agent_reported" ? "agent_reported" : "not_observed",
     detail: d && { files: d.files.map(ut), files_hidden: d.files_hidden, mine: d.mine.map((m) => ({ session_key: m.session_key, harness: m.harness, state: m.state, last_activity_at: m.last_activity_at })) },
   };
 }
+const EXTRA_HARNESS_LABELS = [
+  ["antigravity", "Antigravity"],
+  ["cursor", "Cursor"],
+  ["gemini-cli", "Gemini CLI"],
+  ["opencode", "OpenCode"],
+] as const;
+const harnessSummary = (by: z.infer<typeof ActivityGoalOut>["by_harness"]) => {
+  const parts = [`${by["claude-code"]} Claude Code`, `${by.codex} Codex`];
+  for (const [key, label] of EXTRA_HARNESS_LABELS) {
+    if (by[key] > 0) parts.push(`${by[key]} ${label}`);
+  }
+  return parts.join(", ");
+};
 const activityLine = (a: z.infer<typeof ActivityGoalOut>) =>
-  `- goal ${a.goal.id} ${tag(a.goal.title.untrusted_text)}: ${count(a.sessions, "session")} (${a.by_harness["claude-code"]} Claude Code, ${a.by_harness.codex} Codex), ${a.active_now} active now, last activity ${a.last_activity_at ?? "none"} (${a.evidence_class === "agent_reported" ? "agent reported" : "not observed"})${a.detail ? `; files ${a.detail.files.map((f) => tag(f.untrusted_text)).join(", ") || "none shown"}${a.detail.files_hidden ? ` (+${a.detail.files_hidden} without a path)` : ""}; ${a.detail.mine.length} of yours` : ""}`;
+  `- goal ${a.goal.id} ${tag(a.goal.title.untrusted_text)}: ${count(a.sessions, "session")} (${harnessSummary(a.by_harness)}), ${a.active_now} active now, last activity ${a.last_activity_at ?? "none"} (${a.evidence_class === "agent_reported" ? "agent reported" : "not observed"})${a.detail ? `; files ${a.detail.files.map((f) => tag(f.untrusted_text)).join(", ") || "none shown"}${a.detail.files_hidden ? ` (+${a.detail.files_hidden} without a path)` : ""}; ${a.detail.mine.length} of yours` : ""}`;
 
 // ---------- align_get_brief ----------
 

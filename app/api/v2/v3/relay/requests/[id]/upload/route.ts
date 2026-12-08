@@ -11,7 +11,7 @@ const body = z.strictObject({
 /** The sender's computer uploads the bytes its delivery grant covers. JSON escaping can make the body up to six times
  *  the size of the bytes (MAX_UPLOAD_BODY_BYTES). */
 export const POST = route<{ id: string }>(async (req, { id }) => {
-  const p = relayDevice(req);
+  const p = await relayDevice(req);
   const b = await input(req, body, MAX_UPLOAD_BODY_BYTES);
   return noStore(await uploadHandoff(p, b.workspace_id, idParam(id, /^ho_[A-Za-z0-9-]{1,80}$/), b.grant_id, b.digest, b.bytes, b.payload));
 });

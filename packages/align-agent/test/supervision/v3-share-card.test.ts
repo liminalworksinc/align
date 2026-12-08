@@ -368,6 +368,35 @@ test("cmdAsk redacts files locally, stores blob locally, and sends metadata only
     assert.ok(stored, "expected redacted blob to be stored locally");
     assert.equal(stored.equals(bundle.payloadBytes), true);
 
+    // Matching v3_outbox + v3_relay_out row written keyed by correlation_id for automatic daemon upload.
+    const checkDb = openV3Store(v3Dir);
+    try {
+      const outRow = checkDb.prepare("SELECT id, workspace, recipient, sha256, byte_length, state FROM v3_outbox WHERE id = ?").get(created.correlation_id) as Record<string, unknown> | undefined;
+      assert.ok(outRow, "expected v3_outbox row keyed by correlation_id");
+      assert.equal(outRow.workspace, "ws_test123");
+      assert.equal(outRow.recipient, "invite:bob@acme.com");
+      assert.equal(outRow.sha256, created.payload_digest);
+      assert.equal(outRow.byte_length, created.payload_bytes);
+      assert.equal(outRow.state, "pending_consent");
+      const relayOut = checkDb.prepare("SELECT rule_id, harness, recipient_label FROM v3_relay_out WHERE id = ?").get(created.correlation_id) as Record<string, unknown> | undefined;
+      assert.ok(relayOut, "expected v3_relay_out row keyed by correlation_id");
+      assert.equal(relayOut.rule_id, "browser");
+      assert.equal(relayOut.recipient_label, "bob@acme.com");
+    } finally {
+      checkDb.close();
+    }
+
+    // Path safety: deny-listed .env, binary files, and intermediate directory symlinks escaping cwd are rejected.
+    fs.writeFileSync(path.join(repoDir, ".env"), "SECRET=123\n");
+    assert.throws(() => prepareLocalHandoffBundle({ action: "review", summary: "check", files: [".env"], cwd: repoDir }), /secrets by convention/);
+    fs.writeFileSync(path.join(repoDir, "image.bin"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02]));
+    assert.throws(() => prepareLocalHandoffBundle({ action: "review", summary: "check", files: ["image.bin"], cwd: repoDir }), /Binary files/);
+    const outsideDir = path.join(tmp, "outside");
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideDir, "escape.txt"), "outside\n");
+    fs.symlinkSync(outsideDir, path.join(repoDir, "linked-dir"));
+    assert.throws(() => prepareLocalHandoffBundle({ action: "review", summary: "check", files: ["linked-dir/escape.txt"], cwd: repoDir }), /inside the current folder/);
+
     const rendered = lines.join("\n");
     assert.match(rendered, /0 bytes uploaded yet/);
     assert.match(rendered, /https:\/\/app\.align\.dev\/app\/h\/T{43}/);

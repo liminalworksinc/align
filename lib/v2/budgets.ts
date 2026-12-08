@@ -130,11 +130,43 @@ export function deviceBudgetStamps(dev: DevicePrincipal, now = Date.now()) {
     [currentMonth(now), ...workspaces, dev.user.id], now);
 }
 
-/** Repeated observations never change the first time; no usage path or background process writes these. */
+/** Repeated observations never change the first time; recorded on usage ingest and as fallback on budget burn reads. */
 function observeCrossings(ws: string, team: string, month: string, thresholds: number[], asOf: string, now: number) {
   if (month !== currentMonth(now)) return;
   for (const threshold of thresholds) run(`INSERT OR IGNORE INTO v2_budget_crossings
     (ws_id, pod_id, month, threshold, observed_at, as_of) VALUES (?, ?, ?, ?, ?, ?)`, ws, team, month, threshold, new Date(now).toISOString(), asOf);
+}
+
+/**
+ * Caller holds a write transaction. Proactively evaluates current-month budget threshold crossings for teams touched
+ * by newly recorded session usage so Home alerts appear without waiting for a manual budget read.
+ */
+export function observeTeamCrossingsInTx(ws: string, teamIds: Iterable<string>, now = Date.now()) {
+  const month = currentMonth(now);
+  const m = spendMonth(month);
+  const asOf = Math.max(m.start, Math.min(now, m.end));
+  const asOfIso = new Date(asOf).toISOString();
+  const seen = new Set<string>();
+  for (const teamId of teamIds) {
+    if (!teamId || seen.has(teamId)) continue;
+    seen.add(teamId);
+    const e = budgetOf(ws, teamId, month);
+    if (!e) continue;
+    const grants = all<{ approved_usd_micros: number; expires_at: string }>(
+      "SELECT approved_usd_micros, expires_at FROM v2_budget_requests WHERE ws_id = ? AND pod_id = ? AND month = ? AND state = 'granted' AND expires_at > ? AND updated_at < ? ORDER BY expires_at",
+      ws,
+      teamId,
+      month,
+      now >= m.end ? m.from : new Date(now).toISOString(),
+      m.to,
+    );
+    const effective = e.amount_usd_micros + grants.reduce((n, g) => n + g.approved_usd_micros, 0);
+    if (effective <= 0) continue;
+    const sums = teamSums(ws, teamId, m.from, asOfIso);
+    if (sums.priced <= 0) continue;
+    const reached = [80, 100].filter((t) => sums.priced * 100 >= effective * t);
+    if (reached.length) observeCrossings(ws, teamId, month, reached, asOfIso, now);
+  }
 }
 
 export function homeBudgetCrossings(pp: PolicyPrincipal) {

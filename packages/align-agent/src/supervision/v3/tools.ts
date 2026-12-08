@@ -171,7 +171,14 @@ export function startV3Runtime(alignHomeDir: string): void {
 export function setV3RuntimeForTests(next: V3Runtime | null): void { replaced = next; }
 
 const HARNESS_BY_CLIENT: Readonly<Record<string, string>> = Object.freeze({
-  "antigravity-client": "antigravity", "claude-code": "claude-code", "codex-mcp-client": "codex",
+  "antigravity-client": "antigravity",
+  "claude-code": "claude-code",
+  "codex-mcp-client": "codex",
+  cursor: "cursor",
+  "cursor-vscode": "cursor",
+  "gemini-cli": "gemini-cli",
+  "gemini-cli-mcp-client": "gemini-cli",
+  opencode: "opencode",
 });
 /** The harness id results return to: prefers `x-align-harness` set by `mcp-stdio`, then `clientInfo.name`. */
 export function harnessFor(ctx: ToolCtx): string {

@@ -327,7 +327,7 @@ private func checkDeviceID(_ run: inout SelfTestRun) {
 
 private func checkLabels(_ run: inout SelfTestRun) {
     let titles: [(ApprovalKind, String, String)] = [
-        (.repoRule, "Allow Codex in this repository?", "Always for this repo"),
+        (.repoRule, "Allow Align in this repository?", "Always for this repo"),
         (.personRule, "Allow requests with this person?", "Always"),
         (.raiseLimit, "Raise the spending limit?", "Raise limit"),
         (.scope, "Allow changes outside the usual files?", "Allow"),

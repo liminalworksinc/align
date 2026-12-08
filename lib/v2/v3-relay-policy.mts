@@ -1,5 +1,5 @@
-/** The first schema that has the live relay's tables (migration 38). */
-export const LIVE_RELAY_SCHEMA = 38;
+/** The minimum schema that has the live relay's full tables and columns (migration 39). */
+export const LIVE_RELAY_SCHEMA = 39;
 
 /**
  * The live relay (Teammate Inbox) between two people's computers. It uses real sign-in and requires the database to be
