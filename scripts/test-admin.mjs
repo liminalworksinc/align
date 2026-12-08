@@ -150,7 +150,7 @@ function migrateFixture(dir, shift = 0) {
     });
     const { migrate } = await import("./lib/v2/db.ts");
     migrate();
-  `, String(shift)], { cwd: ROOT, env: { ...process.env, ALIGN_DATA_DIR: dir }, encoding: "utf8" });
+  `, String(shift)], { cwd: ROOT, env: { ...process.env, ALIGN_DATA_DIR: dir, ALIGN_SCHEMA_MAX: String(MIGRATED) }, encoding: "utf8" });
   if (upgrade.status !== 0) throw new Error(upgrade.error?.message ?? upgrade.stderr);
   return upgrade;
 }

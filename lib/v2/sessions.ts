@@ -97,10 +97,10 @@ function parseBypassList(raw: unknown, fieldName: string): string[] {
   if (list.length > MAX_BYPASS_ITEMS) throw badRequest(`${fieldName} may have at most ${MAX_BYPASS_ITEMS} items`);
   const out: string[] = [];
   for (const item of list) {
-    if (typeof item !== "string") throw badRequest(`${fieldName} items must be strings`);
+    if (typeof item !== "string") throw badRequest(`each entry in ${fieldName} must be a string`);
     const cleaned = item.trim();
     if (!cleaned || cleaned.length > MAX_BYPASS_ITEM_LEN) {
-      throw badRequest(`${fieldName} items must be 1 to ${MAX_BYPASS_ITEM_LEN} characters`);
+      throw badRequest(`each entry in ${fieldName} must be 1 to ${MAX_BYPASS_ITEM_LEN} characters`);
     }
     if (!out.includes(cleaned)) out.push(cleaned);
   }
