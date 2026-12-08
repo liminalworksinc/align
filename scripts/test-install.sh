@@ -408,6 +408,90 @@ else
   fail "--cli-only installed align --help exits 0"
 fi
 
+# --helper-url without --helper-sha256 fails closed
+set +e
+no_hsha_out="$(bash "$INSTALLER" --cli-only --tarball-url "file://${PACK_TGZ}" --tarball-sha256 "$PACK_SHA" --helper-url "/tmp/fake-helper.tar.gz" --dir "$CLI_DRY_DIR" --bin-dir "$CLI_DRY_BIN" 2>&1)"
+no_hsha_rc=$?
+set -e
+if [ "$no_hsha_rc" -ne 0 ]; then
+  pass "--cli-only refuses --helper-url without --helper-sha256"
+else
+  fail "--cli-only refuses --helper-url without --helper-sha256" "got exit code 0"
+fi
+assert_contains "$no_hsha_out" "--helper-sha256 is required" "--cli-only explains missing helper checksum"
+
+# Build a real local dummy helper archive (zero network) and verify fail-closed + verified install + --skip-helper
+HELPER_SRC_DIR="${TMP_ROOT}/helper-src"
+mkdir -p "$HELPER_SRC_DIR"
+printf '#!/bin/sh\necho helper-ok\n' > "${HELPER_SRC_DIR}/align-confirm-helper"
+chmod 755 "${HELPER_SRC_DIR}/align-confirm-helper"
+HELPER_TGZ="${TMP_ROOT}/align-confirm-helper-test.tar.gz"
+tar -czf "$HELPER_TGZ" -C "$HELPER_SRC_DIR" align-confirm-helper
+if command -v sha256sum >/dev/null 2>&1; then
+  HELPER_SHA="$(sha256sum "$HELPER_TGZ" | awk '{print tolower($1)}')"
+else
+  HELPER_SHA="$(shasum -a 256 "$HELPER_TGZ" | awk '{print tolower($1)}')"
+fi
+
+CLI_BAD_HELPER_DIR="${TMP_ROOT}/cli-bad-helper"
+CLI_BAD_HELPER_BIN="${TMP_ROOT}/cli-bad-helper-bin"
+set +e
+bad_hsha_out="$(bash "$INSTALLER" \
+  --cli-only \
+  --tarball-url "file://${PACK_TGZ}" \
+  --tarball-sha256 "$PACK_SHA" \
+  --helper-url "file://${HELPER_TGZ}" \
+  --helper-sha256 "0000000000000000000000000000000000000000000000000000000000000000" \
+  --dir "$CLI_BAD_HELPER_DIR" \
+  --bin-dir "$CLI_BAD_HELPER_BIN" 2>&1)"
+bad_hsha_rc=$?
+set -e
+if [ "$bad_hsha_rc" -ne 0 ] && [ ! -e "${CLI_BAD_HELPER_BIN}/align" ]; then
+  pass "--cli-only rejects bad helper SHA-256 and skips wrapper install"
+else
+  fail "--cli-only rejects bad helper SHA-256 and skips wrapper install" "rc=${bad_hsha_rc} out=${bad_hsha_out}"
+fi
+assert_contains "$bad_hsha_out" "SHA-256 checksum mismatch for helper archive" "--cli-only reports helper checksum mismatch"
+
+CLI_HELPER_DIR="${TMP_ROOT}/cli-with-helper"
+CLI_HELPER_BIN="${TMP_ROOT}/cli-with-helper-bin"
+set +e
+cli_helper_out="$(bash "$INSTALLER" \
+  --cli-only \
+  --tarball-url "file://${PACK_TGZ}" \
+  --tarball-sha256 "$PACK_SHA" \
+  --helper-url "file://${HELPER_TGZ}" \
+  --helper-sha256 "$HELPER_SHA" \
+  --dir "$CLI_HELPER_DIR" \
+  --bin-dir "$CLI_HELPER_BIN" 2>&1)"
+cli_helper_rc=$?
+set -e
+if [ "$cli_helper_rc" -eq 0 ] && [ -x "${CLI_HELPER_DIR}/dist/native/align-confirm-helper" ]; then
+  pass "--cli-only installs verified macOS Touch ID helper into dist/native/align-confirm-helper"
+else
+  fail "--cli-only installs verified macOS Touch ID helper into dist/native/align-confirm-helper" "rc=${cli_helper_rc} out=${cli_helper_out}"
+fi
+
+CLI_SKIP_HELPER_DIR="${TMP_ROOT}/cli-skip-helper"
+CLI_SKIP_HELPER_BIN="${TMP_ROOT}/cli-skip-helper-bin"
+set +e
+cli_skip_out="$(bash "$INSTALLER" \
+  --cli-only \
+  --tarball-url "file://${PACK_TGZ}" \
+  --tarball-sha256 "$PACK_SHA" \
+  --helper-url "file://${HELPER_TGZ}" \
+  --helper-sha256 "$HELPER_SHA" \
+  --skip-helper \
+  --dir "$CLI_SKIP_HELPER_DIR" \
+  --bin-dir "$CLI_SKIP_HELPER_BIN" 2>&1)"
+cli_skip_rc=$?
+set -e
+if [ "$cli_skip_rc" -eq 0 ] && [ ! -e "${CLI_SKIP_HELPER_DIR}/dist/native/align-confirm-helper" ]; then
+  pass "--cli-only --skip-helper omits helper install cleanly"
+else
+  fail "--cli-only --skip-helper omits helper install cleanly" "rc=${cli_skip_rc} out=${cli_skip_out}"
+fi
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 if [ "$FAIL_COUNT" -ne 0 ]; then
   exit 1
