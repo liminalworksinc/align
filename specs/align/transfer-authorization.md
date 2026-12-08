@@ -354,8 +354,18 @@ requirements above differ, these govern; enforcement PR 1 reconciles the text.
    preset. Only the owner's recently signed-in browser may change it, the agent can never change it, and the author's item
    waits for the owner. Widening the ceiling sends nothing by itself.
 
-Still open for the founder: whether vendor sends may use Liminal's own provider account (which would mean Align relays the
-redacted prompt), how a server-held preview interacts with volume snapshots, and whether existing testers re-approve.
+Settled (founder, Dec 7, 2026):
+
+6. **Vendor provider accounts (BYOK-only for Free and Team).** Vendor sends SHALL NOT use Liminal's own provider account
+   for Free or Team tiers; Align does not relay redacted prompts through a server LLM proxy. Any managed enterprise proxy
+   is deferred to post-Series A Enterprise if demanded.
+7. **Server-held author previews and volume snapshots.** Align SHALL NOT store unencrypted author previews on the server
+   volume (including the 7-day Fly volume snapshot window). Previews stay strictly local on the author's computer (as
+   migration 38 live relay does for `v3_handoffs`); if cross-device author preview is ever enabled later, each preview
+   must be encrypted with a per-item random DEK kept only in memory or KMS-shredded on delete or expiry so cryptographic
+   erasure holds independently of volume snapshots.
+8. **Existing testers re-approval.** Launch of `app.align.dev` starts from a clean slate: all users give fresh explicit
+   consent on the production deployment, and no legacy prototype consent rows are carried over.
 
 ## Proposed harness-native amendment (NON-AUTHORITATIVE)
 
@@ -820,9 +830,11 @@ no draft was made. Default off.
 `align v3 pause` blocks new asks and sends at once, stops containers, and holds that person's requests on the server at
 their original deadlines. Resume permits new work and restarts nothing.
 
-The server applies migrations up to `ALIGN_SCHEMA_MAX` (36 through 38, default 36), refuses to start on a higher schema
-without changing it, and answers the relay routes with `503 relay_schema_unavailable` below 38. A backup, migrate,
-verify and restore drill runs in the suite.
+The server applies migrations up to `ALIGN_SCHEMA_MAX` (36 through 38; default 38 in local mode when `HOSTED` is not `1`,
+default 36 in hosted mode when `HOSTED=1`), refuses to start on a higher schema without changing it, and answers the relay
+routes with `503 relay_schema_unavailable` below 38. `ALIGN_V3_RELAY` defaults on in local mode (`0` disables it, and any
+other non-empty value fails closed to off) and defaults off in hosted mode (`1` enables it). A backup, migrate, verify and
+restore drill runs in the suite.
 
 #### Scenario: Pause while work is running
 
@@ -888,11 +900,28 @@ Asking:
 - A search that reads every file under a directory is refused when the closed directory is under it. A call nested too
   deeply to read is refused.
 
-Decisions still open: whether one-time answers signed by a replaced key should stand; whether a failed or system
-cancelled Touch ID prompt, or a closed window, should leave an incoming request waiting rather than decline it;
-whether the person's own clean filters (git-lfs, git-crypt) may run during a snapshot or such files are left out;
-whether a dropped background rule should keep an open approval window valid; and whether a crash between the spend
-reservation and the send should release the reservation on restart.
+Settled founder rulings (December 7, 2026; all eight open items from December 2 and December 6 are now settled):
+
+- **Vendor sends (BYOK-only for Free and Team):** Free and Team tiers are strictly BYOK with no server LLM proxy using
+  Liminal's provider account (managed enterprise proxy deferred to post-Series A Enterprise if demanded).
+- **Server-held previews and volume snapshots:** Unencrypted previews SHALL NOT be stored on the server volume. Previews
+  stay strictly local on the author's computer; any future cross-device preview requires per-item random DEK encryption
+  with memory-only or KMS-shredded key erasure independent of 7-day volume snapshots.
+- **Clean-slate re-approval at launch:** All users re-approve with fresh explicit consent on `app.align.dev`; legacy
+  prototype consent rows are not carried over.
+- **One-time answers signed by a replaced approval key:** Void them. Keeping the migration 38 server rule above, replacing
+  an approval key ends open requests that relied on a one-time answer signed by the old key, while answers given in a
+  recent browser session stand.
+- **Failed or system-cancelled Touch ID prompt, or closed window:** Leave an incoming request waiting (`pending_consent`).
+  Only an explicit Decline transitions the handoff to `denied`; cancellation creates zero authority and keeps the request
+  queued.
+- **Git clean filters (`git-lfs`, `git-crypt`) during a snapshot:** Leave filtered files out by default (skip running repo
+  clean filters during snapshot assembly, and list skipped paths in snapshot metadata).
+- **Dropped background rule or policy revision change while an approval window is open:** Invalidate the open approval
+  window. Refuse the signed response as a stale `policy_revision` mismatch and prompt fresh.
+- **Crash between spend reservation and send:** Auto-release stale reservations on daemon startup after a 5-minute TTL
+  only if no `sent` or `unknown` transfer row exists for that grant; any request that reached the broker (`sent` or
+  `unknown`) keeps its conservative reservation.
 
 #### Scenario: A rule ends while another request is in flight
 

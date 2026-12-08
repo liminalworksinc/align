@@ -2,9 +2,10 @@
 // rechecked against the actual bytes right before the write, money is reserved first, and every attempt that got as
 // far as a reservation is recorded. If the daemon stops between the reservation and the write, no byte has left and no
 // row is written, and the reservation still counts for that day when the daemon starts again. Nothing in this file logs.
-import { parseResponse } from "./responses.ts";
+import { destinationAudience, destinationPort, destinationScheme, parseResponseForProvider } from "./provider.ts";
+import type { ReviewProvider } from "./provider.ts";
 import type {
-  DispatchOutcome, Grant, GrantCheck, GrantClaim, RefusalCode, SendState, Transport, TransportResult, V3Config, WireFacts,
+  DispatchOutcome, Grant, GrantCheck, GrantClaim, RefusalCode, SendState, TokenUsage, Transport, TransportResult, V3Config, WireFacts,
 } from "./types.ts";
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -24,7 +25,9 @@ export interface BrokerPorts {
   readonly keepSpend: (reservationId: string) => void;
   readonly releaseSpend: (reservationId: string) => void;
   readonly worstCaseMicros: (inputBytes: number, maxOutputTokens: number) => number;
-  readonly actualMicros: (inputTokens: number, outputTokens: number) => number;
+  readonly actualMicros: (inputTokens: number, outputTokens: number, usage?: TokenUsage) => number;
+  /** Optional usage-aware settlement hook (falls back to actualMicros when omitted). */
+  readonly actualUsageMicros?: (usage: TokenUsage) => number;
   /** Persist one transfer row with its exact bytes. Returns a row id. */
   readonly recordTransfer: (row: BrokerTransfer, bytes: Buffer, now: number) => number;
   readonly updateTransfer: (id: number,
@@ -87,12 +90,14 @@ export class Broker {
   readonly #ports: BrokerPorts;
   readonly #cfg: V3Config;
   readonly #transport: Transport;
+  readonly #provider: ReviewProvider | null;
   readonly #inFlight = new Set<string>();
 
-  constructor(ports: BrokerPorts, cfg: V3Config, transport: Transport) {
+  constructor(ports: BrokerPorts, cfg: V3Config, transport: Transport, provider?: ReviewProvider) {
     this.#ports = ports;
     this.#cfg = cfg;
     this.#transport = transport;
+    this.#provider = provider ?? null;
   }
 
   async dispatch(request: DispatchRequest): Promise<DispatchOutcome> {
@@ -113,13 +118,16 @@ export class Broker {
   /** Shape checks with no side effects. Null means the request is not one this broker may carry. */
   #prepare(request: DispatchRequest): Prepared | null {
     const { destination, limits } = this.#cfg;
+    const audience = destinationAudience(destination);
     const { grant, claim, body, maxOutputTokens, redactions, stillAuthorized } = request;
     if (!grant || !isName(grant.id) || !claim || claim.kind !== "dispatch" ||
-        claim.audience !== destination.host + destination.path ||
+        claim.audience !== audience ||
         // The grant names the account label and the model, and they are the ones this broker sends with.
         claim.account !== destination.account || claim.model !== destination.model ||
         (request.keyId !== undefined && request.keyId !== null && !isName(request.keyId)) ||
         this.#transport.host !== destination.host || this.#transport.path !== destination.path ||
+        (this.#transport.scheme !== undefined && this.#transport.scheme !== destinationScheme(destination)) ||
+        (this.#transport.port !== undefined && this.#transport.port !== destinationPort(destination)) ||
         !isName(claim.ruleId) || !isName(claim.conversationId) || !isCount(claim.turn) || !isCount(claim.step) ||
         !Buffer.isBuffer(body) || body.byteLength === 0 || body.byteLength > MAX_BODY_BYTES ||
         !isCount(maxOutputTokens) || maxOutputTokens === 0 || maxOutputTokens > limits.outputTokens ||
@@ -128,7 +136,7 @@ export class Broker {
       grant, claim, body: Buffer.from(body), maxOutputTokens, stillAuthorized, keyId: request.keyId ?? null,
       row: Object.freeze({
         grantId: grant.id, ruleId: claim.ruleId, conversationId: claim.conversationId, turn: claim.turn, step: claim.step,
-        direction: "to_provider", destination: destination.host + destination.path, account: destination.account,
+        direction: "to_provider", destination: audience, account: destination.account,
         model: destination.model, redactions,
       }),
     };
@@ -195,12 +203,23 @@ export class Broker {
 
     if (send === "sent") {
       const status = result.status;
-      const response = status === 200 && result.body ? parseResponse(result.body) : null;
+      const response = status === 200 && result.body
+        ? (this.#provider ? this.#provider.parseResponse(result.body) : parseResponseForProvider(cfg.destination.provider, result.body))
+        : null;
       if (response) {
-        const { inputTokens, outputTokens } = response;
+        const { inputTokens, outputTokens, usage } = response;
         // Money and the receipt come before release. If either cannot be written, the response is withheld.
         const cost = attempt(() => {
-          const actual = inputTokens !== null && outputTokens !== null ? ports.actualMicros(inputTokens, outputTokens) : worst;
+          let actual: number;
+          if (ports.actualUsageMicros && usage) {
+            actual = ports.actualUsageMicros(usage);
+          } else if (inputTokens !== null && outputTokens !== null) {
+            actual = usage !== undefined
+              ? ports.actualMicros(inputTokens, outputTokens, usage)
+              : ports.actualMicros(inputTokens, outputTokens);
+          } else {
+            actual = worst;
+          }
           if (!isCount(actual)) return null;
           ports.settleSpend(reservation, actual);
           return actual;

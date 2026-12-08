@@ -114,20 +114,20 @@ curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/
 
 ```sh
 # 1. 启动本地 Web 应用（监听 127.0.0.1:3100，数据保存在 data/ 目录的单个 SQLite 文件中）
-npm ci
-npm run dev        # 或执行：npm run build && npm start
+cd ~/.align-app
+npm run quickstart    # 自动安装依赖、启动 Align 并打开预填登录链接
+# 或手动运行：npm ci && npm run dev
 ```
 
 首次启动时，Align 会创建一个 **Local owner** 账号（`owner@align.localhost`），并在终端打印一次性登录链接（同时保存在 `data/v2/sign-in.txt`）。打开该链接即可创建工作区，或先体验内置的 **Northstar** 示例工作区。
 
 ```sh
-# 2. 构建 align CLI 并与本地服务配对
-cd packages/align-agent && npm ci && npm run build
-node dist/cli.js login --server http://127.0.0.1:3100   # 在 /app/device 页面确认设备码
-node dist/cli.js install                                # 安装 Claude Code 与 Codex hooks
+# 2. 将 align CLI 与本地服务配对
+align login --server http://127.0.0.1:3100   # 在 /app/device 页面确认设备码
+align install                                # 安装 Claude Code 与 Codex hooks
 
 # 3. 可选（macOS）：启用 Touch ID 审批、隔离沙盒与 Teammate Inbox
-node dist/cli.js on
+align on
 ```
 
 如需完整上手指南（通行密钥、邀请队友、MCP 配置与日常工作流），请参阅 [docs/user/getting-started.md](../user/getting-started.md)。如需了解环境变量、数据保留策略、团队预算、测试套件与自托管部署（`HOSTED=1`），请参阅 [docs/OPERATIONS.md](../OPERATIONS.md)。
@@ -187,16 +187,6 @@ node dist/cli.js on
 ## 社区与贡献
 
 如果 Align 帮你稳住了编程 Agent 的开发节奏，欢迎点亮 Star、提交 [Issue](https://github.com/liminalworksinc/align/issues) 反馈 Bug 或流程卡点，或直接发起 [Pull Request](https://github.com/liminalworksinc/align/pulls)。我们欢迎代码、文档以及 `docs/i18n/` 多语言 README 翻译贡献，请先阅读 [CONTRIBUTING.md](../../CONTRIBUTING.md) 了解流程，如需负责任地披露安全漏洞请参阅 [SECURITY.md](../../SECURITY.md)。
-
-<p align="center">
-  <a href="https://star-history.com/#liminalworksinc/align&Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date&theme=dark">
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date">
-      <img alt="Align Star 增长历史曲线图" src="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date" width="600">
-    </picture>
-  </a>
-</p>
 
 <p align="center">
   基于 <a href="../../LICENSE">MIT 许可证</a> 开源。<br>

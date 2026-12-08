@@ -120,8 +120,8 @@ test("v3 live relay", { timeout: 420_000 }, async (t) => {
     return asked;
   }
 
-  await t.test("below schema 38 the relay answers 503, and switched off it answers 404", async () => {
-    await start(false, { relay: true });
+  await t.test("below schema 38 the relay answers 503, switched off or mistyped it answers 404, and local defaults turn it on at schema 38", async () => {
+    await start(false, { relay: true, env: { ALIGN_SCHEMA_MAX: "36" } });
     assert.equal(read("PRAGMA user_version")[0].user_version, 36);
     ann = await signup("ann"); bo = await signup("bo"); cy = await signup("cy"); dee = await signup("dee");
     ws = expect(await post("/api/v2/workspaces", { name: "Relay" }, ann), 201).id;
@@ -140,16 +140,24 @@ test("v3 live relay", { timeout: 420_000 }, async (t) => {
     assert.deepEqual(read("SELECT name FROM sqlite_master WHERE name IN ('v3_handoffs','v3_person_rules','v3_approval_keys')"), []);
     await stop();
 
-    await start(false, { relay: false, env: { ALIGN_SCHEMA_MAX: "38" } });
-    assert.equal(read("PRAGMA user_version")[0].user_version, 38);
+    // Local mode without ALIGN_SCHEMA_MAX migrates to 39 by default; explicit ALIGN_V3_RELAY=0 turns the relay off.
+    await start(false, { relay: false });
+    assert.equal(read("PRAGMA user_version")[0].user_version, 39);
     for (const r of [get(`/directory?workspace_id=${ws}`, A), propose(A, bo, "hello"), get(`/requests?workspace_id=${ws}`, ann), get("/poll?cursor=0", A),
       send("/approval-key", { public_key: approver().publicKey }, A), rule(ann, bo, "send"), decide(ann, "ho_none", "accept"), account(A, { opted_in: true }),
       send("/rules", { nonsense: true }, ann), request("GET", `/app/relay?workspace_id=${ws}`, undefined, ann),
       request("GET", "/app/approval-key?code=BCDF-GHJK", undefined, ann)]) assert.equal((await r).status, 404);
     await stop();
 
-    // From here on: no test identity provider. The flag and the schema are the whole switch.
-    await start(false, { relay: true, env: { ALIGN_SCHEMA_MAX: "38", ALIGN_TEST_IDP: "" } });
+    // A non-empty typo (ALIGN_V3_RELAY=true) fails closed to 404 even in local mode.
+    await start(false, { relay: "default", env: { ALIGN_V3_RELAY: "true" } });
+    assert.equal((await get(`/directory?workspace_id=${ws}`, A)).status, 404);
+    assert.equal((await request("GET", `/app/relay?workspace_id=${ws}`, undefined, ann)).status, 404);
+    await stop();
+
+    // Local mode defaults: neither ALIGN_V3_RELAY nor ALIGN_SCHEMA_MAX set, and no test identity provider.
+    await start(false, { relay: "default", env: { ALIGN_TEST_IDP: "" } });
+    assert.equal(read("PRAGMA user_version")[0].user_version, 39);
     const directory = await ok(get(`/directory?workspace_id=${ws}`, A));
     assert.deepEqual(directory.account, { opted_in: false, held: false });
     assert.deepEqual(directory.approval_key, { registered: false, key_id: null });

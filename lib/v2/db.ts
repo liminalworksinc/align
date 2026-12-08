@@ -43,13 +43,21 @@ function lockDown(file: string) {
 // Keep the default ceiling independent of MIGRATIONS.length and of ALIGN_V3_RELAY (a route flag).
 const STABLE_SCHEMA_MAX = STABLE_SCHEMA_VERSION;
 /**
+ * Default schema ceiling when ALIGN_SCHEMA_MAX is unset: hosted mode stops at STABLE_SCHEMA_VERSION (36);
+ * local mode migrates through SCHEMA_VERSION (38) so Teammate Inbox works out of the box.
+ */
+export function defaultSchemaMax(env: NodeJS.ProcessEnv = process.env): number {
+  return env.HOSTED === "1" ? STABLE_SCHEMA_MAX : SCHEMA_VERSION;
+}
+
+/**
  * The newest schema this startup migrates to and accepts. ALIGN_SCHEMA_MAX sets it explicitly, anywhere from the stable
- * schema to the newest one this build knows. Unset, startup stays at the stable schema. A database above the ceiling is
+ * schema to the newest one this build knows. Unset, startup uses defaultSchemaMax(env). A database above the ceiling is
  * refused and left as it is.
  */
-function startupSchemaMax(): number {
-  const raw = process.env.ALIGN_SCHEMA_MAX;
-  if (raw === undefined || raw === "") return STABLE_SCHEMA_MAX;
+function startupSchemaMax(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.ALIGN_SCHEMA_MAX;
+  if (raw === undefined || raw === "") return defaultSchemaMax(env);
   const max = Number(raw);
   if (!Number.isInteger(max) || max < STABLE_SCHEMA_MAX || max > SCHEMA_VERSION) {
     throw new Error(`ALIGN_SCHEMA_MAX must be a whole number from ${STABLE_SCHEMA_MAX} to ${SCHEMA_VERSION}`);

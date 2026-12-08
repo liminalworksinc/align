@@ -114,8 +114,9 @@ curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/
 
 ```sh
 # 1. Démarrer l'application web locale (écoute sur 127.0.0.1:3100, un seul fichier SQLite dans data/)
-npm ci
-npm run dev        # ou : npm run build && npm start
+cd ~/.align-app
+npm run quickstart    # installe les dépendances, démarre Align et ouvre le lien de connexion prérempli
+# ou manuellement : npm ci && npm run dev
 ```
 
 Au premier lancement, Align crée un compte **Local owner** (`owner@align.localhost`) et affiche dans votre terminal un lien de connexion à usage unique (également enregistré dans `data/v2/sign-in.txt`). Ouvrez-le pour créer un workspace ou explorer le workspace d'exemple **Northstar** intégré.
@@ -186,16 +187,6 @@ Consultez [packages/align-agent/README.md](../../packages/align-agent/README.md)
 ## Communauté et contribution
 
 Si Align vous aide à garder vos agents de code sur la bonne trajectoire, mettez une étoile au dépôt, ouvrez une [issue](https://github.com/liminalworksinc/align/issues) pour signaler un bug ou une friction de workflow, ou proposez une [pull request](https://github.com/liminalworksinc/align/pulls). Les contributions au code, à la documentation et aux traductions du README dans `docs/i18n/` sont les bienvenues ; consultez [CONTRIBUTING.md](../../CONTRIBUTING.md) pour démarrer et [SECURITY.md](../../SECURITY.md) pour la divulgation responsable.
-
-<p align="center">
-  <a href="https://star-history.com/#liminalworksinc/align&Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date&theme=dark">
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date">
-      <img alt="Historique des étoiles GitHub d'Align" src="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date" width="600">
-    </picture>
-  </a>
-</p>
 
 <p align="center">
   Publié sous <a href="../../LICENSE">licence MIT</a>.<br>

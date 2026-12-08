@@ -758,9 +758,15 @@ try {
   // The old flag answered {"error":"Not found"} from proxy.ts; a route's own 404 is {"error":"not_found"} (or Better Auth's).
   const closed = routes.filter((_, i) => [probes[2 * i], probes[2 * i + 1]].some((r) => r.status === 404 && r.json?.error === "Not found"));
   check(`local: all ${routes.length} v2 paths (/app pages and /api/v2 routes) are served with no flag set`, routes.length >= 40 && closed.length === 0, `closed: ${closed.join(" ")}`);
-  // -- the edge: / -> /app, retired v1 paths, the loopback Host rule --
+  // -- the edge: / public landing, retired v1 paths, the loopback Host rule --
   const root = await call("anon", "GET", "/");
-  check("local: / redirects to /app (307, Location ending in /app)", root.status === 307 && /\/app$/.test(root.headers.get("location") ?? ""), `${root.status} ${root.headers.get("location")}`);
+  check(
+    "local: / renders public landing and Northstar preview (200, zero cookies, links to /app/sign-in, /privacy, /trust)",
+    root.status === 200 && root.setCookies.length === 0 &&
+      root.text.includes("Keep every coding agent on the approved plan") &&
+      root.text.includes('href="/app/sign-in"') && root.text.includes('href="/privacy"') && root.text.includes('href="/trust"'),
+    `${root.status} cookies=${root.setCookies.length}`,
+  );
   const retired = await Promise.all(["/setup", "/new", "/w/x", "/api/session", "/api/proposals", "/api/state", "/api/workspaces/config", "/api/directives"].map((p) => call("anon", "GET", p).then((r) => ({ p, r }))));
   const retiredPost = await Promise.all(["/api/sessions/events", "/api/proposals", "/api/workspaces"].map((p) => call("anon", "POST", p, { body: {} }).then((r) => ({ p, r }))));
   check("local: retired v1 paths answer 404 (/setup, /new, /w/<id>, /api/session, /api/proposals, /api/state, /api/workspaces*, /api/directives, /api/sessions/events)", [...retired, ...retiredPost].every((x) => x.r.status === 404), [...retired, ...retiredPost].map((x) => `${x.p}:${x.r.status}`).join(" "));
@@ -1105,10 +1111,10 @@ try {
     "v2_excerpt_share_ids", "v2_excerpt_storage_cleanup", "v2_model_send_windows", "v2_model_check_blocks",
     "ba_user", "ba_passkey",
   ];
-  // Default startup stops at the stable schema (36). Schema 38 (lib/v2/core.mts SCHEMA_VERSION) needs
-  // ALIGN_SCHEMA_MAX=38, which scripts/test-v3-live-relay.mjs and scripts/test-migration-upgrade.mjs exercise.
-  check(`storage: WAL, migrated to the stable ceiling (user_version ${pragmas.uv} = 36; lib/v2/core.mts SCHEMA_VERSION ${SCHEMA_VERSION} = 38), v2 tables and Better Auth tables, limits on goals and goal versions`,
-    SCHEMA_VERSION === 38 && pragmas.jm === "wal" && pragmas.uv === 36 &&
+  // Local mode (Mode L) defaults to SCHEMA_VERSION (39) so Teammate Inbox works out of the box; hosted mode
+  // remains pinned at STABLE_SCHEMA_VERSION (36) unless ALIGN_SCHEMA_MAX is set explicitly.
+  check(`storage: WAL, migrated to local schema ceiling (user_version ${pragmas.uv} = ${SCHEMA_VERSION}; lib/v2/core.mts SCHEMA_VERSION ${SCHEMA_VERSION} = 39), v2 tables and Better Auth tables, limits on goals and goal versions`,
+    SCHEMA_VERSION === 39 && pragmas.jm === "wal" && pragmas.uv === SCHEMA_VERSION &&
     requiredTables.every((table) => pragmas.tables.includes(table)) && limitCols.every(Boolean), `${JSON.stringify(pragmas)} ${limitCols}`);
   const launchCols = withDb((d) => [["v2_change_requests", ["launch", "approved_json", "launch_by", "launch_at"]], ["v2_change_request_revisions", ["condition", "acknowledged_by", "acknowledged_at"]]].every(([t, cols]) => cols.every((c) => d.prepare(`PRAGMA table_info(${t})`).all().some((x) => x.name === c))));
   const budgetIndexes = withDb((d) => [
@@ -16455,9 +16461,16 @@ try {
   await sleep(300);
   const turnstileWarnings = (goodRun.stderr() + goodRun.stdout()).split("\n").filter((l) => l.includes("ALIGN_TURNSTILE_SITE_KEY and ALIGN_TURNSTILE_SECRET_KEY are not set"));
   check("hosted: without Turnstile keys the server starts and logs one warning that there is no bot check", turnstileWarnings.length === 1, (goodRun.stderr() + goodRun.stdout()).slice(-400));
-  // -- the hosted route allowlist: / -> /app; /app*, /api/v2/*, /api/mcp, /oauth/*, /.well-known/*, /api/oauth/* and static assets; else 404 --
+  // -- the hosted route allowlist: / public landing; /new -> /app; /app*, /api/v2/*, /api/mcp, /oauth/*, /.well-known/*, /api/oauth/*, /privacy, /trust and static assets; else 404 --
   const hRoot = await hosted("GET", "/");
-  check("hosted: / redirects to https://<host>/app (307)", hRoot.status === 307 && hRoot.headers.location === `https://${HOSTED_HOST}/app`, `${hRoot.status} ${hRoot.headers.location}`);
+  check(
+    "hosted: / renders public landing and Northstar preview (200, zero cookies, links to /app/sign-in, /app/request-access, /privacy, /trust)",
+    hRoot.status === 200 && !(hRoot.headers["set-cookie"]?.length) &&
+      hRoot.text.includes("Keep every coding agent on the approved plan") &&
+      hRoot.text.includes('href="/app/sign-in"') && hRoot.text.includes('href="/app/request-access"') &&
+      hRoot.text.includes('href="/privacy"') && hRoot.text.includes('href="/trust"'),
+    `${hRoot.status} cookies=${hRoot.headers["set-cookie"]?.length ?? 0}`,
+  );
   const hNew = await Promise.all([hosted("GET", "/new"), hosted("GET", "/new?code=abc")]);
   check(
     "hosted (LIM-2473): a v1 invite link, /new, redirects to https://<host>/app (307), and a query goes no further",

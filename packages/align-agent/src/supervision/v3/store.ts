@@ -6,12 +6,14 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 export type V3Db = DatabaseSync;
-export const V3_SCHEMA_VERSION = 2;
+export const V3_SCHEMA_VERSION = 3;
 
 const ddl = `
 CREATE TABLE v3_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
 CREATE TABLE v3_enrollment (
-  device_id TEXT PRIMARY KEY, public_key TEXT NOT NULL, enrolled_at INTEGER NOT NULL, revoked_at INTEGER
+  device_id TEXT PRIMARY KEY, public_key TEXT NOT NULL, enrolled_at INTEGER NOT NULL, revoked_at INTEGER,
+  key_alg TEXT NOT NULL DEFAULT 'ecdsa-p256' CHECK (key_alg IN ('ecdsa-p256', 'ed25519')),
+  assurance TEXT NOT NULL DEFAULT 'touch-id' CHECK (assurance IN ('touch-id', 'passkey', 'software-key'))
 ) STRICT;
 CREATE TABLE v3_challenges (
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, nonce TEXT NOT NULL, statement_sha256 TEXT NOT NULL,
@@ -22,7 +24,8 @@ CREATE TABLE v3_rules (
   binding TEXT NOT NULL, scope TEXT NOT NULL CHECK (scope IN ('always','once')),
   statement_sha256 TEXT NOT NULL, decision_payload TEXT NOT NULL, decision_signature TEXT NOT NULL,
   device_id TEXT NOT NULL, policy_rev INTEGER NOT NULL, created_at INTEGER NOT NULL,
-  used_at INTEGER, revoked_at INTEGER, revoke_reason TEXT, item TEXT
+  used_at INTEGER, revoked_at INTEGER, revoke_reason TEXT, item TEXT,
+  assurance TEXT NOT NULL DEFAULT 'touch-id' CHECK (assurance IN ('touch-id', 'passkey', 'software-key'))
 ) STRICT;
 CREATE INDEX v3_rules_live ON v3_rules(kind, subject) WHERE revoked_at IS NULL;
 CREATE TABLE v3_conversations (
@@ -45,7 +48,8 @@ CREATE TABLE v3_transfers (
   destination TEXT NOT NULL, account TEXT, model TEXT, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL,
   redactions INTEGER NOT NULL DEFAULT 0,
   outcome TEXT NOT NULL CHECK (outcome IN ('sent','unknown','refused','discarded')),
-  input_tokens INTEGER, output_tokens INTEGER, cost_micros INTEGER
+  input_tokens INTEGER, output_tokens INTEGER, cost_micros INTEGER,
+  execution_tier TEXT, approval_assurance TEXT
 ) STRICT;
 CREATE INDEX v3_transfers_conv ON v3_transfers(conversation_id, id);
 CREATE TABLE v3_spend (
@@ -77,6 +81,19 @@ ALTER TABLE v3_rules ADD COLUMN item TEXT;
 ALTER TABLE v3_day_limits ADD COLUMN decision_payload TEXT;
 ALTER TABLE v3_day_limits ADD COLUMN decision_signature TEXT;
 `;
+
+const upgradeFrom2Steps: ReadonlyArray<readonly [string, string, string]> = [
+  ["v3_enrollment", "key_alg", "ALTER TABLE v3_enrollment ADD COLUMN key_alg TEXT NOT NULL DEFAULT 'ecdsa-p256' CHECK (key_alg IN ('ecdsa-p256', 'ed25519'))"],
+  ["v3_enrollment", "assurance", "ALTER TABLE v3_enrollment ADD COLUMN assurance TEXT NOT NULL DEFAULT 'touch-id' CHECK (assurance IN ('touch-id', 'passkey', 'software-key'))"],
+  ["v3_rules", "assurance", "ALTER TABLE v3_rules ADD COLUMN assurance TEXT NOT NULL DEFAULT 'touch-id' CHECK (assurance IN ('touch-id', 'passkey', 'software-key'))"],
+  ["v3_transfers", "execution_tier", "ALTER TABLE v3_transfers ADD COLUMN execution_tier TEXT"],
+  ["v3_transfers", "approval_assurance", "ALTER TABLE v3_transfers ADD COLUMN approval_assurance TEXT"],
+];
+
+function tableHasColumn(db: V3Db, table: string, column: string): boolean {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  return cols.some(c => c.name === column);
+}
 
 /** Open (creating if needed) <home>/state.db with mode 0600 in a 0700 directory. */
 export function openV3Store(home: string): V3Db {
@@ -113,6 +130,22 @@ export function openV3Store(home: string): V3Db {
         throw error;
       }
       row = { value: "2" };
+    }
+    if (row?.value === "2") {
+      // Schema 3 adds multi-algorithm/assurance columns (defaulting existing macOS rows to ecdsa-p256 / touch-id)
+      // and optional execution_tier / approval_assurance metadata on transfers.
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        for (const [table, column, sql] of upgradeFrom2Steps) {
+          if (!tableHasColumn(db, table, column)) db.exec(sql);
+        }
+        db.exec("UPDATE v3_meta SET value = '3' WHERE key = 'schema'");
+        db.exec("COMMIT");
+      } catch (error) {
+        if (db.isTransaction) db.exec("ROLLBACK");
+        throw error;
+      }
+      row = { value: "3" };
     }
     if (row?.value !== String(V3_SCHEMA_VERSION)) throw new Error(`Unsupported v3 state schema ${row?.value ?? "none"}`);
   }

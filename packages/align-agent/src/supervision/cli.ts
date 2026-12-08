@@ -36,6 +36,8 @@ const USAGE = `usage: align supervise <command>
   adapter-hook <id> <event>  send a mapped custom hook event from stdin
   ingress-url <target>       print a private URL for anthropic, openai, google or otlp
   version
+
+Supervision state lives in ALIGN_SUPERVISION_HOME (default ~/.align-local), separate from ALIGN_HOME (~/.align).
 `;
 const ACTIVE_FLAGS = ["--guardrails", "--steering", "--wake", "--proxy", "--otlp"];
 
@@ -199,7 +201,7 @@ export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = p
     }
     case "retention": {
       if (rest[0] !== "status") {
-        process.stderr.write("usage: align supervise retention status\n(set windows in <ALIGN_HOME>/retention.json: light_days, routine_days, forensic_days, enabled)\n");
+        process.stderr.write("usage: align supervise retention status\n(set windows in <ALIGN_SUPERVISION_HOME>/retention.json (default ~/.align-local/retention.json): light_days, routine_days, forensic_days, enabled)\n");
         return 2;
       }
       const { DatabaseSync } = await import("node:sqlite");

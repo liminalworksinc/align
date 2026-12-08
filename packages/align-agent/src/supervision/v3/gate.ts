@@ -15,11 +15,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-/** Added to the MCP server's instructions while v3 is on, so "have Codex review, fix or build" maps to the tools. */
-export const V3_INSTRUCTIONS = " To have Codex review, fix or build something in the repository you are working in, call align_review " +
+/** Added to the MCP server's instructions while v3 is on, so "have a review model review, fix or build" maps to the tools. */
+export const V3_INSTRUCTIONS = " To have the configured review model review, fix or build something in the repository you are working in, call align_review " +
   "or align_change with cwd set to your working directory. Do not start codex, claude, opencode or gemini in a shell for that.";
 /** The same line for a client that told Align which folder its session works in: there is no folder to pass. */
-export const V3_INSTRUCTIONS_IN_FOLDER = " To have Codex review, fix or build something in the repository you are working in, call align_review " +
+export const V3_INSTRUCTIONS_IN_FOLDER = " To have the configured review model review, fix or build something in the repository you are working in, call align_review " +
   "or align_change. Do not start codex, claude, opencode or gemini in a shell for that.";
 export const v3Instructions = (knowsFolder: boolean): string => knowsFolder ? V3_INSTRUCTIONS_IN_FOLDER : V3_INSTRUCTIONS;
 
@@ -173,6 +173,7 @@ export function ownCommand(command: string): string | null {
     // `drafts <person> off`, plain `off` and a plain `sent`/`receipt` take nothing new, so they pass.
     if (sub === "off" && rest.includes("--forget-keys")) return `${prefix} off --forget-keys`;
     if (sub === "drafts" && rest.includes("on")) return `${prefix} drafts`;
+    if (sub === "sandbox" && rest[0] === "setup") return `${prefix} sandbox setup`;
     if ((sub === "sent" || sub === "receipt") && rest.some(arg => arg === "--show" || arg.startsWith("--show="))) return `${prefix} ${sub} --show`;
     // The plain listing has no word of the sender's. The JSON one carries each request's summary.
     // Top-level `align requests --json` is the separate workspace-directives command, not the teammate inbox.
@@ -443,7 +444,7 @@ function commandNamesClosed(command: string, alignHomeDir: string, closed: Close
 
 // Nothing here says how to name the folder: a hook does not know whether this client told Align its folder, and the
 // tool's own listing does.
-const LAUNCH = (executor: string): string => `Align: do not start ${executor} in a shell. To have Codex review code call the align_review tool, and to have it ` +
+const LAUNCH = (executor: string): string => `Align: do not start ${executor} in a shell. To have the configured review model review code call the align_review tool, and to have it ` +
   "make a change call the align_change tool. This tool call was not run.";
 const CLOSED_COMMAND = "Align: this command names the directory where Align keeps its approval key and provider key. This tool call was not run.";
 const CLOSED_FILE = "Align: this file is in the directory where Align keeps its approval key and provider key. This tool call was not run.";

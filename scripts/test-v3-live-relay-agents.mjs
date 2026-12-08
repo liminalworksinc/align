@@ -46,8 +46,8 @@ test("requests between two people: real sign-in, the agent's own client, a produ
   const handoffs = () => read("SELECT id, state, payload, held, payload_bytes AS bytes, payload_digest AS digest FROM v3_handoffs ORDER BY seq");
   const account = (who) => read("SELECT opted_in, held FROM v3_relay_accounts WHERE user_id = ?", who.id)[0];
 
-  await start(false, { relay: true, env: { ALIGN_SCHEMA_MAX: "38" } });
-  assert.equal(read("PRAGMA user_version")[0].user_version, 38);
+  await start(false, { relay: true, env: { ALIGN_SCHEMA_MAX: "39" } });
+  assert.equal(read("PRAGMA user_version")[0].user_version, 39);
   const annUser = await signup("ann"), boUser = await signup("bo");
   const ws = expect(await post("/api/v2/workspaces", { name: "Relay" }, annUser), 201).id;
   const invite = expect(await post(`/api/v2/workspaces/${ws}/invites`, { email: boUser.email, role: "member" }, annUser), 201);

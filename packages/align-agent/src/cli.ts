@@ -8,11 +8,13 @@ import { measureCommand } from "./measure.ts";
 import { MIN_NODE, unsupportedNode } from "./node-version.ts";
 import { resolvePaths } from "./paths.ts";
 import { VERSION } from "./version.ts";
+import { cmdAsk } from "./commands/ask.ts";
 import {
   cmdDoctor,
   cmdInstall,
   cmdLogin,
   cmdLogout,
+  cmdStart,
   cmdStatus,
   cmdSync,
   cmdUninstall,
@@ -20,7 +22,7 @@ import {
   installLines,
   takePairingNote,
 } from "./commands/auth.ts";
-import { commandHelp, distDir, err, HELP, out, personPresent, UsageError } from "./commands/common.ts";
+import { ADVANCED_HELP, commandHelp, distDir, err, HELP, out, personPresent, UsageError } from "./commands/common.ts";
 import { cmdConfig, cmdDataSharing, cmdLatch, cmdRequests } from "./commands/governance.ts";
 import { cmdAnalysis, cmdAsks, cmdExcerpt, cmdGoals, cmdSessions, cmdTeam } from "./commands/sessions.ts";
 import { cmdBind, cmdDeleteHistory, cmdRules, cmdShare, cmdStopSharing } from "./commands/sharing.ts";
@@ -33,15 +35,52 @@ const TOP_LEVEL_V3_COMMANDS = new Set([
   "sent", "receipt", "undo",
   "permissions", "revoke",
   "inbox", "approve", "decline", "withdraw", "drafts",
+  "sandbox",
 ]);
+
+const ASK_HELP_LINES = [
+  "  align ask <email> [--change | --message] [--workspace <name|id>] [--files <path>...] <summary>",
+  "                               create a zero-bytes-at-rest shareable handoff link (/app/h/<token>)",
+].join("\n");
+
+const SHARE_CARD_HELP_LINES = [
+  "  align sent --share-card [sha256] [--branch [name]]",
+  "                               print a copy-ready, zero-code Markdown PR safety receipt",
+].join("\n");
+
+const CLI_HELP = (() => {
+  let text = HELP;
+  const inboxLine = "  align inbox [--json]";
+  const inboxIdx = text.indexOf(inboxLine);
+  if (inboxIdx >= 0) {
+    text = `${text.slice(0, inboxIdx)}${ASK_HELP_LINES}\n${text.slice(inboxIdx)}`;
+  } else {
+    text = `${text}\n${ASK_HELP_LINES}`;
+  }
+  const showLine = "  align sent --show <sha256>   print the exact bytes of one transfer";
+  if (text.includes(showLine)) {
+    text = text.replace(showLine, `${showLine}\n${SHARE_CARD_HELP_LINES}`);
+  }
+  return text;
+})();
+
+function helpForCommand(cmd: string): string {
+  if (cmd === "ask") return ASK_HELP_LINES;
+  const base = commandHelp(cmd);
+  if (cmd === "sent" && !base.includes("--share-card")) {
+    return `${base}\n${SHARE_CARD_HELP_LINES}`;
+  }
+  return base;
+}
 
 export async function main(argv: string[]): Promise<void> {
   const [cmd, ...rest] = argv;
-  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") return out(HELP);
+  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") return out(CLI_HELP);
+  if (cmd === "advanced") return out(ADVANCED_HELP);
   if (cmd === "--version" || cmd === "version") return out(VERSION);
   // `align <command> --help` (before any `--`): that command's lines of the help, never "no session matches".
   const opts = rest.includes("--") ? rest.slice(0, rest.indexOf("--")) : rest;
-  if (cmd !== "supervise" && cmd !== "v3" && (opts.includes("--help") || opts.includes("-h"))) return out(commandHelp(cmd));
+  if (cmd !== "supervise" && cmd !== "v3" && (opts.includes("--help") || opts.includes("-h"))) return out(helpForCommand(cmd));
   // One clear message on an unsupported Node, before anything else runs (and before node:sqlite loads).
   const old = unsupportedNode(process.env);
   if (old) {
@@ -66,6 +105,10 @@ export async function main(argv: string[]): Promise<void> {
     if (code) process.exitCode = code;
     return;
   }
+  // `align start` locates and launches the local Align web app without creating ALIGN_HOME.
+  if (cmd === "start") return await cmdStart(rest, process.env);
+  // `align doctor` inspects all 3 local state stores read-only unless `--fix` is passed.
+  if (cmd === "doctor") return await cmdDoctor(process.env, rest);
   // `align install --dry-run` writes nothing, not even ALIGN_HOME.
   if (cmd === "install" && opts.includes("--dry-run")) return installLines(resolvePaths(process.env), process.env, rest);
   const ctx = openCtx(process.env);
@@ -89,7 +132,7 @@ export async function main(argv: string[]): Promise<void> {
       case "logout":
         return await cmdLogout(ctx);
       case "status":
-        return await cmdStatus(ctx);
+        return await cmdStatus(ctx, rest);
       case "sessions":
         return await cmdSessions(ctx, rest);
       case "goals":
@@ -110,6 +153,9 @@ export async function main(argv: string[]): Promise<void> {
         return await cmdTeam(ctx, rest);
       case "measure":
         return out(await measureCommand(ctx, rest));
+      case "ask":
+        await cmdAsk(ctx, rest);
+        return;
       case "asks":
         return await cmdAsks(ctx, rest);
       case "data-sharing":
@@ -136,10 +182,8 @@ export async function main(argv: string[]): Promise<void> {
         return await cmdUninstall(ctx, rest);
       case "sync":
         return await cmdSync(ctx, rest);
-      case "doctor":
-        return await cmdDoctor(ctx);
       default:
-        throw new UsageError(`unknown command "${cmd}"\n\n${HELP}`);
+        throw new UsageError(`unknown command "${cmd}"\n\n${CLI_HELP}`);
     }
   } finally {
     try {

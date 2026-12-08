@@ -10,42 +10,73 @@ import { agentMayRead } from "../../hooks/siblings.ts";
 import { ensurePrivateDir, writeFileAtomic, writeJsonAtomic } from "../../shared/fsx.ts";
 import { recordSupervisionHome } from "./armed.ts";
 import { dollars, repoFolder, usd } from "./ask.ts";
-import { MODEL_PREFERENCE, enabledMarker, loadV3Config, pricesFor, readOpenAIKey, v3EnabledAt, v3Home } from "./config.ts";
+import {
+  ANTHROPIC_DEFAULT_RETENTION,
+  ANTHROPIC_HOST,
+  ANTHROPIC_MODEL_PREFERENCE,
+  ANTHROPIC_PATH,
+  MODEL_PREFERENCE,
+  OPENAI_DEFAULT_RETENTION,
+  OPENAI_HOST,
+  OPENAI_PATH,
+  enabledMarker,
+  loadV3Config,
+  pricesFor,
+  providerKeyPath,
+  readProviderKey,
+  v3EnabledAt,
+  v3Home,
+} from "./config.ts";
 import { undoLast } from "./land.ts";
+import {
+  KEY_SHAPE,
+  createProvider,
+  destinationAudience,
+  providerDisplayName,
+  validateCustomEndpoint,
+} from "./provider.ts";
+import type { ReviewProvider } from "./provider.ts";
 import { listTransfers, recordTransfer, summarizeTransfers, transferBytes, updateTransferOutcome } from "./receipts.ts";
 import { openPairedRelay, pairing, readRelayLink, removeRelayLink, writeRelayLink } from "./relay-host.ts";
 import type { RelayWire } from "./relay-client.ts";
 import { approve, decline, inbox, outbox, personRules, relayStatus, revokePerson, setDraftBranch, syncPause, turnOff, turnOn, withdraw } from "./relay.ts";
 import type { Relay } from "./relay.ts";
-import { buildRequestBody, parseResponse, userText } from "./responses.ts";
-import { httpsTransport } from "./transport.ts";
+import { directTransport } from "./transport.ts";
 import { currentEnrollment, enroll, listRules, requestDecision, revokeRules } from "./rules.ts";
-import { Runner, loadRunnerConfig } from "./runner.ts";
+import { Runner, hostIsLocal, loadRunnerConfig } from "./runner.ts";
 import { createRuntime, helperBinaryPath, pause, pauseMarker, pausedSince, resume } from "./runtime.ts";
 import type { V3Runtime } from "./runtime.ts";
+import { buildShareCardFromDb } from "./share-card.ts";
 import { repoIdentity } from "./snapshot.ts";
-import { actualMicros, dailyLimitMicros, dayKey, setDailyLimit, spentMicros, standingLimitMicros } from "./spend.ts";
+import { actualUsageMicros, dailyLimitMicros, dayKey, setDailyLimit, spentMicros, standingLimitMicros } from "./spend.ts";
 import { lastWindow } from "./window-time.ts";
 import type { LastWindow } from "./window-time.ts";
-import { limitScope, resumeScope, resumeStatement, standingLimitStatement, turnOnScope, turnOnStatement } from "./statement.ts";
+import { executionTierLabel, limitScope, resumeScope, resumeStatement, standingLimitStatement, turnOnScope, turnOnStatement } from "./statement.ts";
 import { V3Refusal } from "./types.ts";
-import type { HelperPort, RefusalCode, RepoRuleBinding, RuleRecord, SignedDecision, Transport, V3Config } from "./types.ts";
+import type { Destination, ExecutionTier, HelperPort, ProviderKind, RefusalCode, RepoRuleBinding, RuleRecord, SignedDecision, Transport, V3Config } from "./types.ts";
 
 export const V3_USAGE = `usage: align <command>   (legacy alias: align v3 <command>)
 
-  on [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]
-                     turn Align on: approval key, provider key, model, container image,
-                     and requests between people when this Mac is signed in to Align.
+  on [--provider openai|anthropic|openai-compatible] [--model <id>]
+     [--base-url <url>] [--allow-lan] [--key-file <path>]
+     [--no-docker] [--docker] [--skip-image] [--no-requests]
+                     turn Align on in <10s (Tier 1 instant mode works without Docker):
+                     approval key, provider key, model, and teammate requests when signed in.
                      Asks you once, in a window on this Mac
+  sandbox setup      pull the digest-pinned sealed container image to enable Tier 2
+                     test_command execution (requires Docker, Colima, OrbStack or Rancher)
+  sandbox status     show active sandbox tier (patch_worktree vs sealed_container)
   off [--forget-keys]
                      turn Align off: end every saved permission and stop every container
-  v3 status [--json] model, limits, spending today, saved permissions, keys, containers and the hook
+  v3 status [--json] provider, model, sandbox tier, limits, spending today, permissions and hook
   pause              stop new requests, running work and containers at once
   resume             allow new requests again. Asks you in a window on this Mac
   sent [--since <hours>h|<days>d] [--conversation <id>] [--json]
                      what was sent off this machine (alias: receipt)
   sent --show <sha256>
                      print the exact bytes of one transfer
+  sent --share-card [sha256] [--branch [name]]
+                     print a copy-ready, zero-code Markdown PR safety receipt
   undo [--cwd <dir>] reverse the most recent change Align applied in a repository
   permissions [--json]
                      list saved permissions for repositories and people
@@ -111,6 +142,24 @@ function flag(args: string[], name: string): boolean {
   if (at < 0) return false;
   args.splice(at, 1);
   return true;
+}
+function optionalFlagValue(args: string[], name: string): { present: boolean; value?: string } {
+  const eqPrefix = `${name}=`;
+  const eqAt = args.findIndex(a => a.startsWith(eqPrefix));
+  if (eqAt >= 0) {
+    const value = args[eqAt]!.slice(eqPrefix.length);
+    args.splice(eqAt, 1);
+    return { present: true, value };
+  }
+  const at = args.indexOf(name);
+  if (at < 0) return { present: false };
+  const next = args[at + 1];
+  if (next !== undefined && !next.startsWith("-")) {
+    args.splice(at, 2);
+    return { present: true, value: next };
+  }
+  args.splice(at, 1);
+  return { present: true };
 }
 function noMore(args: string[]): void {
   if (args.length) throw new Stop(`Unexpected argument: ${args[0]}`, "Run `align help`.", 2);
@@ -216,13 +265,16 @@ const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 const HELPER_PACKAGE = path.join(PACKAGE_ROOT, "native", "align-confirm-helper");
 
 /**
- * Put the approval helper where the daemon looks for it. The copy comes from this package only: the built helper, or
- * a build from its source when there is none. Nothing a caller passes and nothing in the environment chooses it.
+ * Put the approval helper where the daemon looks for it. The copy comes from this package only: the built helper,
+ * the bundled copy next to dist/, or a build from its source when there is none. Nothing a caller passes and nothing
+ * in the environment (including NODE_PATH or parent node_modules) chooses it.
  */
 function installHelper(cfg: V3Config, io: Io): void {
   const target = helperBinaryPath(cfg);
   const built = path.join(HELPER_PACKAGE, ".build", "release", "align-confirm-helper");
-  let source = [built, path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "native", "align-confirm-helper")].find(file => fs.existsSync(file));
+  const bundled = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "native", "align-confirm-helper");
+  const candidates = [built, bundled];
+  let source = candidates.find(file => fs.existsSync(file));
   if (!source && fs.existsSync(target)) return;
   if (!source && fs.existsSync(path.join(HELPER_PACKAGE, "Package.swift"))) {
     io.err("Building the approval window. This takes about a minute, once.");
@@ -255,16 +307,29 @@ export const SETUP_RECORD = "setup";
  * leaves this machine like any other request, so it is in the record like any other: the row is written before the
  * first byte goes, and says afterwards what became of it. With no row there is no send.
  */
-async function probeModel(rt: V3Runtime, transport: Transport, model: string, check: { readonly id: string; readonly step: number }): Promise<Probe> {
+async function probeModel(
+  rt: V3Runtime,
+  provider: ReviewProvider,
+  transport: Transport,
+  model: string,
+  check: { readonly id: string; readonly step: number },
+  localFree = false,
+): Promise<Probe> {
   const { cfg, db } = rt;
-  const body = buildRequestBody({ model, instructions: "Reply with the single word ok.", input: [userText("ok")], maxOutputTokens: 16 });
+  const body = provider.buildRequestBody({
+    model,
+    instructions: "Reply with the single word ok.",
+    messages: [{ role: "user", text: "ok" }],
+    maxOutputTokens: 16,
+  });
   let row: number | null = null;
   let unrecorded = false;
+  const destination = destinationAudience(provider.destination);
   const beforeWrite = (): boolean => {
     try {
       row = recordTransfer(db, cfg.home, {
         grantId: SETUP_RECORD, ruleId: SETUP_RECORD, conversationId: check.id, turn: 0, step: check.step, direction: "to_provider",
-        destination: cfg.destination.host + cfg.destination.path, account: cfg.destination.account, model, redactions: 0, outcome: "unknown",
+        destination, account: provider.destination.account, model, redactions: 0, outcome: "unknown",
       }, body, cfg.now());
       return true;
     } catch {
@@ -280,27 +345,51 @@ async function probeModel(rt: V3Runtime, transport: Transport, model: string, ch
   try { result = await transport.post(body, { timeoutMs: 30_000, beforeWrite }); } catch { return unrecorded ? "unrecorded" : "unreachable"; }
   if (result.send === "no_send") { became("refused"); return unrecorded ? "unrecorded" : "unreachable"; }
   if (result.send !== "sent" || result.status === null) return "unreachable";
-  const reply = result.status === 200 && result.body ? parseResponse(result.body) : null;
+  const reply = result.status === 200 && result.body ? provider.parseResponse(result.body) : null;
   if (reply && reply.inputTokens !== null && reply.outputTokens !== null) {
-    const cost = actualMicros({ ...cfg, prices: pricesFor(model) }, reply.inputTokens, reply.outputTokens);
+    const usage = reply.usage ?? { inputTokens: reply.inputTokens, outputTokens: reply.outputTokens };
+    const cost = actualUsageMicros({ ...cfg, prices: pricesFor(model, { localFree }) }, usage);
     became("sent", { inputTokens: reply.inputTokens, outputTokens: reply.outputTokens, ...(Number.isSafeInteger(cost) ? { costMicros: cost } : {}) });
   } else became("sent");
   if (result.status >= 200 && result.status < 300) return "ok";
   if (result.status === 401 || result.status === 403) return "key_refused";
   if (result.status === 400 || result.status === 404) return "model_unavailable";
-  if (result.status === 429) return "limited";
+  if (result.status === 429 || result.status === 529) return "limited";
   return "unreachable";
+}
+
+function readRawSavedConfig(home: string): Record<string, unknown> {
+  try {
+    const value: unknown = JSON.parse(fs.readFileSync(path.join(home, "config.json"), "utf8"));
+    return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  } catch { return {}; }
 }
 
 function saveConfig(home: string, patch: Record<string, unknown>): void {
   ensurePrivateDir(home);
   const file = path.join(home, "config.json");
-  let current: Record<string, unknown> = {};
-  try {
-    const value: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (typeof value === "object" && value !== null && !Array.isArray(value)) current = value as Record<string, unknown>;
-  } catch { /* first write */ }
-  writeJsonAtomic(file, { ...current, ...patch }, 0o600);
+  const current = readRawSavedConfig(home);
+  const next: Record<string, unknown> = { ...current };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) delete next[key];
+    else next[key] = value;
+  }
+  writeJsonAtomic(file, next, 0o600);
+}
+
+function isProviderKind(value: unknown): value is ProviderKind {
+  return value === "openai" || value === "anthropic" || value === "openai-compatible";
+}
+
+function providerEnvKeyName(provider: ProviderKind): string {
+  return provider === "openai" ? "ALIGN_OPENAI_API_KEY"
+    : provider === "anthropic" ? "ALIGN_ANTHROPIC_API_KEY"
+    : "ALIGN_PROVIDER_API_KEY";
+}
+
+function keyStoragePath(home: string, provider: ProviderKind): string {
+  // Keep legacy <v3Home>/openai.key for OpenAI so existing tools and tests stay 100% compatible.
+  return provider === "openai" ? path.join(home, "openai.key") : providerKeyPath(home, provider);
 }
 
 /** Why a window did not end in an approval, in words for the person who ran the command. */
@@ -312,38 +401,156 @@ function notApproved(code: RefusalCode, again: string): Stop {
 }
 
 async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): Promise<number> {
+  const providerFlag = flagValue(args, "--provider");
   const wantedModel = flagValue(args, "--model");
+  const baseUrlFlag = flagValue(args, "--base-url");
+  const allowLanFlag = flag(args, "--allow-lan");
   const keyFile = flagValue(args, "--key-file");
+  const noDocker = flag(args, "--no-docker");
+  const wantDocker = flag(args, "--docker");
   const skipImage = flag(args, "--skip-image");
   const noRequests = flag(args, "--no-requests");
   noMore(args);
   requirePerson("align on", env, deps);
+  if (noDocker && wantDocker) {
+    throw new Stop("Pass either --no-docker or --docker, not both.", "Run `align help`.", 2);
+  }
   if (!deps.helper && process.platform !== "darwin") throw new Stop("Align approvals need macOS, because approvals are made in a native window.", "Run this on a Mac.");
 
   const home = v3Home(env);
+  const saved = readRawSavedConfig(home);
+
+  let provider: ProviderKind;
+  if (providerFlag !== undefined) {
+    if (!isProviderKind(providerFlag)) {
+      throw new Stop(`Unknown provider: ${providerFlag}.`, "Use --provider openai, --provider anthropic, or --provider openai-compatible.", 2);
+    }
+    provider = providerFlag;
+  } else if (baseUrlFlag !== undefined) {
+    provider = "openai-compatible";
+  } else if (isProviderKind(env.ALIGN_PROVIDER?.trim())) {
+    provider = env.ALIGN_PROVIDER!.trim() as ProviderKind;
+  } else if (isProviderKind(saved.provider)) {
+    provider = saved.provider;
+  } else if (env.ALIGN_PROVIDER_BASE_URL?.trim()) {
+    provider = "openai-compatible";
+  } else if (env.ALIGN_OPENAI_API_KEY?.trim() || env.ALIGN_OPENAI_MODEL?.trim()) {
+    provider = "openai";
+  } else if (env.ALIGN_ANTHROPIC_API_KEY?.trim() || env.ALIGN_ANTHROPIC_MODEL?.trim()) {
+    provider = "anthropic";
+  } else {
+    provider = "openai";
+  }
+
+  if (provider !== "openai-compatible" && (baseUrlFlag !== undefined || allowLanFlag)) {
+    throw new Stop("--base-url and --allow-lan are only valid with --provider openai-compatible.", "Run `align help`.", 2);
+  }
+
+  const allowLan = provider === "openai-compatible" && (allowLanFlag || env.ALIGN_PROVIDER_ALLOW_LAN === "1" || saved.allowLan === true);
+  let validatedEndpoint: ReturnType<typeof validateCustomEndpoint> | null = null;
+  let normalizedBaseUrl: string | undefined;
+  let probeDestination: Destination;
+  let candidates: string[];
+
+  if (provider === "anthropic") {
+    candidates = wantedModel ? [wantedModel]
+      : env.ALIGN_ANTHROPIC_MODEL?.trim() ? [env.ALIGN_ANTHROPIC_MODEL.trim()]
+      : env.ALIGN_PROVIDER_MODEL?.trim() ? [env.ALIGN_PROVIDER_MODEL.trim()]
+      : [...ANTHROPIC_MODEL_PREFERENCE];
+    probeDestination = Object.freeze({
+      provider: "anthropic",
+      scheme: "https",
+      host: ANTHROPIC_HOST,
+      port: 443,
+      path: ANTHROPIC_PATH,
+      account: env.ALIGN_ANTHROPIC_ACCOUNT_LABEL || env.ALIGN_PROVIDER_ACCOUNT_LABEL || (typeof saved.account === "string" ? saved.account : "") || "dedicated Align key",
+      model: candidates[0]!,
+      retention: env.ALIGN_ANTHROPIC_RETENTION || env.ALIGN_PROVIDER_RETENTION || (typeof saved.retention === "string" ? saved.retention : "") || ANTHROPIC_DEFAULT_RETENTION,
+    });
+  } else if (provider === "openai-compatible") {
+    const rawBaseUrl = baseUrlFlag?.trim() || env.ALIGN_PROVIDER_BASE_URL?.trim() || (typeof saved.baseUrl === "string" ? saved.baseUrl.trim() : "");
+    try {
+      validatedEndpoint = validateCustomEndpoint(rawBaseUrl, { allowLan });
+      const hostBracketed = validatedEndpoint.host.includes(":") && !validatedEndpoint.host.startsWith("[")
+        ? `[${validatedEndpoint.host}]` : validatedEndpoint.host;
+      normalizedBaseUrl = `${validatedEndpoint.scheme}://${hostBracketed}:${validatedEndpoint.port}${validatedEndpoint.path}`;
+    } catch (err) {
+      throw new Stop((err as Error).message, "Pass a valid --base-url (https://... or http://127.0.0.1:<port>/v1).", 2);
+    }
+    const chosenModel = wantedModel?.trim() || env.ALIGN_PROVIDER_MODEL?.trim() || (typeof saved.model === "string" ? saved.model.trim() : "");
+    if (!chosenModel) {
+      throw new Stop(
+        "Specify --model <id> for an OpenAI-compatible endpoint.",
+        "Example: `align on --provider openai-compatible --base-url http://127.0.0.1:11434/v1 --model qwen2.5-coder:32b`.",
+        2,
+      );
+    }
+    candidates = [chosenModel];
+    const defaultRetention = validatedEndpoint.isLoopback
+      ? "Local loopback endpoint (never leaves this machine)"
+      : "Custom endpoint: Align cannot verify provider data retention";
+    probeDestination = Object.freeze({
+      provider: "openai-compatible",
+      scheme: validatedEndpoint.scheme,
+      host: validatedEndpoint.host,
+      port: validatedEndpoint.port,
+      path: validatedEndpoint.path,
+      account: env.ALIGN_PROVIDER_ACCOUNT_LABEL || (typeof saved.account === "string" ? saved.account : "") || (validatedEndpoint.isLoopback ? "local endpoint" : "custom endpoint key"),
+      model: chosenModel,
+      retention: env.ALIGN_PROVIDER_RETENTION || (typeof saved.retention === "string" ? saved.retention : "") || defaultRetention,
+    });
+  } else {
+    candidates = wantedModel ? [wantedModel]
+      : env.ALIGN_OPENAI_MODEL?.trim() ? [env.ALIGN_OPENAI_MODEL.trim()]
+      : env.ALIGN_PROVIDER_MODEL?.trim() ? [env.ALIGN_PROVIDER_MODEL.trim()]
+      : [...MODEL_PREFERENCE];
+    probeDestination = Object.freeze({
+      provider: "openai",
+      host: OPENAI_HOST,
+      path: OPENAI_PATH,
+      account: env.ALIGN_OPENAI_ACCOUNT_LABEL || env.ALIGN_PROVIDER_ACCOUNT_LABEL || (typeof saved.account === "string" ? saved.account : "") || "dedicated Align key",
+      model: candidates[0]!,
+      retention: env.ALIGN_OPENAI_RETENTION || env.ALIGN_PROVIDER_RETENTION || (typeof saved.retention === "string" ? saved.retention : "") || OPENAI_DEFAULT_RETENTION,
+    });
+  }
+
+  const providerObj = createProvider(probeDestination, { allowLan });
+  const providerName = providerObj.displayName;
+  const envKeyVar = providerEnvKeyName(provider);
+  const stored = keyStoragePath(home, provider);
+
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
   fs.chmodSync(home, 0o700);
 
   // 1. The provider key: given now, already in the environment, already stored, or asked for once. It is stored
   // only after the person has approved in the window below and the provider has accepted it, so a key that fails
-  // its check never takes the place of one that works.
-  const stored = path.join(home, "openai.key");
+  // its check never takes the place of one that works. Loopback local endpoints (Ollama/vLLM) require no key.
   let key: string | null = null;
   if (keyFile) {
     try { key = fs.readFileSync(keyFile, "utf8").trim() || null; } catch { key = null; }
-    if (!key) throw new Stop(`No key could be read from ${keyFile}.`, "Pass a file that holds the OpenAI API key.");
-  } else if (env.ALIGN_OPENAI_API_KEY?.trim()) key = env.ALIGN_OPENAI_API_KEY.trim();
-  else if (readOpenAIKey(home, { ...env, ALIGN_OPENAI_API_KEY: "" }) === null && !deps.transport) {
-    key = await (deps.readSecret ?? promptSecret)("OpenAI API key for Align (it is stored for Align only and is not shown): ");
-    if (!key) throw new Stop("No OpenAI API key was given.", "Set ALIGN_OPENAI_API_KEY, or pass --key-file <path>, then run `align on` again.");
+    if (!key) throw new Stop(`No key could be read from ${keyFile}.`, `Pass a file that holds the ${providerName} API key.`);
+  } else if (env[envKeyVar]?.trim()) {
+    key = env[envKeyVar]!.trim();
+  } else if (providerObj.requiresKey && readProviderKey(home, provider, { ...env, [envKeyVar]: "" }) === null && !deps.transport) {
+    key = await (deps.readSecret ?? promptSecret)(`${providerName} API key for Align (it is stored for Align only and is not shown): `);
+    if (!key) throw new Stop(`No ${providerName} API key was given.`, `Set ${envKeyVar}, or pass --key-file <path>, then run \`align on\` again.`);
   }
-  if (key && (/\s/.test(key) || key.length < 20)) throw new Stop("That does not look like an API key.", "Check the key and run `align on` again.");
+  if (key !== null) {
+    const badKey = provider === "openai-compatible" ? !KEY_SHAPE.test(key) : (/\s/.test(key) || key.length < 20);
+    if (badKey) throw new Stop("That does not look like an API key.", "Check the key and run `align on` again.");
+  }
 
   // 2. The one check that a person is at this Mac. With no approval key yet, it is the window that creates the key.
   // With a key, turning Align on from off takes one window signed by that key. An existing key is kept, because
   // replacing it ends every rule. Until the person approves, nothing here is stored and nothing is switched.
-  if (!deps.helper) installHelper(loadV3Config(env), io);
-  const rt = openRuntime(env, deps);
+  const runtimeEnv: NodeJS.ProcessEnv = {
+    ...env,
+    ALIGN_PROVIDER: provider,
+    ...(normalizedBaseUrl ? { ALIGN_PROVIDER_BASE_URL: normalizedBaseUrl } : {}),
+    ...(allowLan ? { ALIGN_PROVIDER_ALLOW_LAN: "1" } : {}),
+  };
+  if (!deps.helper) installHelper(loadV3Config(runtimeEnv), io);
+  const rt = openRuntime(runtimeEnv, deps);
   const { cfg, db } = rt;
   const marker = enabledMarker(path.dirname(home));
   let enrolled = currentEnrollment(db);
@@ -355,43 +562,71 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
     }
     enrolled = made;
   } else if (!fs.existsSync(marker)) {
-    const decided = await requestDecision(db, cfg, rt.helper, { kind: "resume", statement: turnOnStatement(), scope: { what: turnOnScope(), item: null } });
+    const turnOnText = provider === "openai" && !noDocker
+      ? turnOnStatement()
+      : turnOnStatement({ providerName, executionTier: noDocker ? "patch_worktree" : undefined });
+    const decided = await requestDecision(db, cfg, rt.helper, { kind: "resume", statement: turnOnText, scope: { what: turnOnScope(), item: null } });
     if (typeof decided === "string") throw notApproved(decided, "align on");
   }
 
   // 3. The key works, and the first model in the preference list that this account can use. The check sends with the
   // new key itself, before it is stored.
-  const readKey = (): string | null => key ?? readOpenAIKey(home, env);
-  const probeTransport = deps.checkTransport ? deps.checkTransport(readKey) : deps.transport ?? httpsTransport({ readKey });
-  const candidates = wantedModel ? [wantedModel] : env.ALIGN_OPENAI_MODEL ? [env.ALIGN_OPENAI_MODEL] : [...MODEL_PREFERENCE];
+  const readKey = (): string | null => key ?? readProviderKey(home, provider, env);
+  const probeTransport = deps.checkTransport
+    ? deps.checkTransport(readKey)
+    : deps.transport ?? directTransport(providerObj, { readKey, allowLan });
   let model: string | null = null;
   const check = `${SETUP_RECORD}_${cfg.now().toString(36)}`;
+  const localFree = validatedEndpoint?.isLoopback === true;
   for (const [step, candidate] of candidates.entries()) {
-    const probe = await probeModel(rt, probeTransport, candidate, { id: check, step });
+    const probe = await probeModel(rt, providerObj, probeTransport, candidate, { id: check, step }, localFree);
     if (probe === "ok") { model = candidate; break; }
     if (probe === "unrecorded") throw new Stop("Align could not write its record of what is sent, so nothing was sent.", "Check that the disk is not full, then run `align on` again.");
-    if (probe === "key_refused") throw new Stop("OpenAI refused the key.", "Check the key, then run `align on --key-file <path>`.");
-    if (probe === "limited") throw new Stop("OpenAI answered that this key is over its rate limit or has no credit.", "Check the account's billing, then run `align on` again.");
-    if (probe === "unreachable") throw new Stop("Align could not get an answer from api.openai.com.", "Check the network connection, then run `align on` again.");
+    if (probe === "key_refused") throw new Stop(`${providerName} refused the key.`, "Check the key, then run `align on --key-file <path>`.");
+    if (probe === "limited") throw new Stop(`${providerName} answered that this key is over its rate limit or has no credit.`, "Check the account's billing, then run `align on` again.");
+    if (probe === "unreachable") throw new Stop(`Align could not get an answer from ${probeDestination.host}.`, "Check the network connection, then run `align on` again.");
   }
   if (!model) {
     throw new Stop(`This key cannot use ${candidates.length === 1 ? `the model ${candidates[0]}` : "any of the models Align knows"}.`,
       "Run `align on --model <id>` with a model this key can use.");
   }
-  if (key) writeSecret(stored, key);
-  saveConfig(home, { model });
+  if (key !== null) {
+    writeSecret(stored, key);
+    if (provider === "openai") {
+      // Remove any older keys/openai.key shadow so openai.key is the single source of truth.
+      fs.rmSync(providerKeyPath(home, "openai"), { force: true });
+    }
+  }
+  saveConfig(home, {
+    provider,
+    model,
+    baseUrl: normalizedBaseUrl,
+    allowLan: provider === "openai-compatible" && allowLan ? true : undefined,
+    ...(noDocker ? { executionPreference: "no_docker" } : wantDocker ? { executionPreference: "auto" } : {}),
+  });
 
-  // 4. The sealed container image, so the first change does not wait for a download.
-  let container = "No container runtime was found. Reviews work now. Changes need Docker, Colima or OrbStack running.";
-  const runnerConfig = loadRunnerConfig(home, env);
-  if (runnerConfig) {
-    const runner = new Runner(runnerConfig);
-    if (runner.blocked()) runner.stopAll();
-    if (runner.imagePresent()) container = "The container image is ready.";
-    else if (skipImage) container = "The container image is not downloaded yet. The first change will refuse and say so.";
-    else {
-      io.err("Downloading the container image for changes. This happens once.");
-      container = runner.pullImage() ? "The container image is ready." : "The container image could not be downloaded. Reviews work now. Run `align on` again for changes.";
+  // 4. Non-blocking sandbox readiness: Tier 1 instant mode works immediately with zero Docker required.
+  // Pulling the Tier 2 container image only runs when explicitly requested with `--docker` or `align sandbox setup`.
+  let sandboxLine: string;
+  if (noDocker) {
+    sandboxLine = "Sandbox: Tier 1 instant mode (no Docker). Reviews and patch-only draft-branch edits work now. Run `align sandbox setup` anytime to enable Tier 2 sealed container execution.";
+  } else {
+    const runnerConfig = loadRunnerConfig(home, env);
+    if (runnerConfig && hostIsLocal(runnerConfig.host)) {
+      const runner = new Runner(runnerConfig);
+      if (runner.blocked()) runner.stopAll();
+      if (runner.imagePresent()) {
+        sandboxLine = "Sandbox: Tier 2 sealed container is ready (Tier 1 instant mode also available).";
+      } else if (wantDocker && !skipImage) {
+        io.err("Downloading the sealed container image for Tier 2 changes. This happens once.");
+        sandboxLine = runner.pullImage()
+          ? "Sandbox: Tier 2 sealed container is ready."
+          : "Sandbox: Tier 1 instant mode ready (container image download failed; run `align sandbox setup` later for Tier 2 test execution).";
+      } else {
+        sandboxLine = "Instant mode ready: reviews and patch-only draft-branch edits work now (no Docker required). Run `align sandbox setup` once Docker, Colima or OrbStack is running to enable containerized test execution.";
+      }
+    } else {
+      sandboxLine = "Instant mode ready: reviews and patch-only draft-branch edits work now (no Docker required). Run `align sandbox setup` once Docker, Colima or OrbStack is running to enable containerized test execution.";
     }
   }
 
@@ -406,10 +641,10 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
     writeRelayLink(home, { workspaceHome: deps.workspaceHome });
     try {
       const relay = openPairedRelay(rt, { workspaceHome: deps.workspaceHome }, {}, deps.relayWire);
-      const key = relay ? await turnOn(relay) : null;
-      requests = !key ? requests
-        : key.registered ? `Requests between people: on for ${paired.person} at ${paired.server}.`
-        : `Requests between people: one step left. Open ${key.url} in your browser and confirm the code ${key.code}. That registers this Mac's approval key with your account.`;
+      const reg = relay ? await turnOn(relay) : null;
+      requests = !reg ? requests
+        : reg.registered ? `Requests between people: on for ${paired.person} at ${paired.server}.`
+        : `Requests between people: one step left. Open ${reg.url} in your browser and confirm the code ${reg.code}. That registers this Mac's approval key with your account.`;
     } catch (err) {
       // Nothing is left behind that would make the daemon keep asking a server that does not offer this.
       removeRelayLink(home);
@@ -425,17 +660,90 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
 
   const config = loadV3Config(env, deps.now ?? Date.now);
   const health = await (deps.health ?? (() => daemonHealth(path.dirname(home))))();
+  const modelNote = config.prices.localFree
+    ? " (local unmetered)"
+    : config.prices.assumed ? " (no price is known for it, so it is costed at the highest rate)" : "";
   io.out([
     "Align is on.",
-    `  Model: ${model}${config.prices.assumed ? " (no price is known for it, so it is costed at the highest rate)" : ""}`,
+    `  Model: ${model}${modelNote}`,
+    `  Provider: ${providerDisplayName(config.destination)} (${destinationAudience(config.destination)})`,
     `  Sent with: ${config.destination.account}. Retention: ${config.destination.retention}.`,
     `  Daily limit: ${dollars(dailyLimitMicros(db, config, dayKey(cfg.now())))}`,
     `  Approval key: ${enrolled.deviceId}`,
-    `  ${container}`,
+    `  ${sandboxLine}`,
     `  ${requests}`,
     ...hookLines(health, true, workspaceHookInstalled(deps)).map(line => `  ${line}`),
-    "One small fixed request with no code in it was sent to api.openai.com to check the key. It is in `align sent`.",
-    "Start a new session in your coding app. Then ask it to have Codex review or change something.",
+    `One small fixed request with no code in it was sent to ${config.destination.host} to check the key. It is in \`align sent\`.`,
+    "Start a new session in your coding app. Then ask it to review or change code through Align.",
+  ].join("\n"));
+  return 0;
+}
+
+/** Opt into or inspect the Tier 2 sealed container sandbox (`align sandbox setup` / `align sandbox status`). */
+async function sandboxCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): Promise<number> {
+  const sub = args.shift() ?? "status";
+  noMore(args);
+  const home = v3Home(env);
+  if (sub === "status") {
+    const saved = readRawSavedConfig(home);
+    const pref = saved.executionPreference === "no_docker" ? "no_docker" : saved.executionPreference === "docker_only" ? "docker_only" : "auto";
+    const runnerConfig = loadRunnerConfig(home, env);
+    let runtime = false;
+    let image = false;
+    let stopUnconfirmed: string | null = null;
+    if (runnerConfig && hostIsLocal(runnerConfig.host)) {
+      const runner = new Runner(runnerConfig);
+      runner.recheckUnconfirmed();
+      runtime = true;
+      image = runner.imagePresent();
+      stopUnconfirmed = runner.blocked();
+    }
+    const activeTier: ExecutionTier = pref !== "no_docker" && runtime && image && !stopUnconfirmed ? "sealed_container" : "patch_worktree";
+    io.out([
+      `Active execution tier: ${activeTier} (${executionTierLabel(activeTier)}).`,
+      `  Preference: ${pref}`,
+      `  Container runtime: ${runtime ? (image ? "ready" : "found, image not pulled yet") : "not found"}`,
+      ...(stopUnconfirmed ? [`  Stop unconfirmed: ${stopUnconfirmed}`] : []),
+      ...(activeTier === "patch_worktree" ? ["  Run `align sandbox setup` once Docker, Colima or OrbStack is running to enable Tier 2."] : []),
+    ].join("\n"));
+    return 0;
+  }
+  if (sub !== "setup") {
+    throw new Stop(`Unknown sandbox subcommand: ${sub}.`, "Use `align sandbox setup` or `align sandbox status`.", 2);
+  }
+  requirePerson("align sandbox setup", env, deps);
+  const runnerConfig = loadRunnerConfig(home, env);
+  const dockerExecutable = (bin: string): boolean => {
+    try { fs.accessSync(bin, fs.constants.X_OK); return true; } catch { return false; }
+  };
+  if (!runnerConfig || !dockerExecutable(runnerConfig.docker)) {
+    throw new Stop(
+      "No container runtime (Docker, Colima, OrbStack or Rancher Desktop) was found.",
+      "Install or start Docker, Colima or OrbStack, then run `align sandbox setup`. Tier 1 instant patch-only mode works without Docker.",
+    );
+  }
+  if (!hostIsLocal(runnerConfig.host)) {
+    throw new Stop(
+      "The configured Docker host is not a local unix:// socket.",
+      "Point DOCKER_HOST or ALIGN_V3_DOCKER_HOST at a local socket, then run `align sandbox setup`.",
+    );
+  }
+  const runner = new Runner(runnerConfig);
+  if (runner.blocked()) runner.stopAll();
+  if (!runner.imagePresent()) {
+    io.err("Pulling the digest-pinned sealed container image. This happens once.");
+    if (!runner.pullImage()) {
+      throw new Stop(
+        "Could not pull the sealed container image.",
+        "Check that Docker, Colima or OrbStack is running and connected to the network, then run `align sandbox setup` again.",
+      );
+    }
+  }
+  saveConfig(home, { executionPreference: "auto" });
+  io.out([
+    "Tier 2 sealed container sandbox is ready.",
+    `  Image: ${runnerConfig.image}`,
+    "  Execution mode: Sealed container mode (no network; may run build/test commands inside container).",
   ].join("\n"));
   return 0;
 }
@@ -503,6 +811,7 @@ async function off(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: 
   removeRelayLink(home);
   if (forget) {
     fs.rmSync(path.join(home, "openai.key"), { force: true });
+    fs.rmSync(path.join(home, "keys"), { recursive: true, force: true });
     fs.rmSync(path.join(home, "confirm"), { recursive: true, force: true });
     rt.db.prepare("UPDATE v3_enrollment SET revoked_at = ? WHERE revoked_at IS NULL").run(rt.cfg.now());
   }
@@ -520,8 +829,8 @@ async function off(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: 
   const lines = ["Align is off.", `  Saved permissions ended: ${ended}`, ...(people ? [people] : [])];
   lines.push(stopped.confirmed ? "  No container is running." : `  A container stop could not be confirmed${stopped.remaining.length ? ` (${stopped.remaining.join(", ")})` : ""}. Run \`align pause\` once your container runtime is running.`);
   if (forget) {
-    lines.push("  The stored OpenAI key and the approval key were deleted.");
-  } else lines.push("  The stored OpenAI key and the approval key are kept for next time. `align off --forget-keys` deletes them.");
+    lines.push("  The stored provider keys and the approval key were deleted.");
+  } else lines.push("  The stored provider keys and the approval key are kept for next time. `align off --forget-keys` deletes them.");
   lines.push("  The record of what was sent is kept. `align sent` shows it.");
   io.out(lines.join("\n"));
   return stopped.confirmed ? 0 : 1;
@@ -614,10 +923,15 @@ async function status(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, i
     runner.recheckUnconfirmed();
     container = { runtime: true, image: runner.imagePresent(), stop_unconfirmed: runner.blocked() };
   }
+  const activeTier: ExecutionTier = cfg.executionPreference !== "no_docker" && container.runtime && container.image && !container.stop_unconfirmed
+    ? "sealed_container" : "patch_worktree";
   const health = await (deps.health ?? (() => daemonHealth(alignHomeDir)))();
   const report = {
     on: enabled, set_up: true, paused: fs.existsSync(pauseMarker(cfg)),
-    model: cfg.destination.model, price_known: !cfg.prices.assumed, account: cfg.destination.account, retention: cfg.destination.retention,
+    provider: cfg.destination.provider,
+    model: cfg.destination.model, price_known: !cfg.prices.assumed, local_free: cfg.prices.localFree === true,
+    account: cfg.destination.account, retention: cfg.destination.retention,
+    execution_tier: activeTier, execution_preference: cfg.executionPreference ?? "auto",
     daily_limit_usd: dailyLimitMicros(db, cfg, day) / 1_000_000, spent_today_usd: usd(spentMicros(db, day)),
     limits: {
       input_kb_per_request: Math.round(cfg.limits.inputBytes / 1024), steps_per_change: cfg.limits.stepsPerChange,
@@ -629,17 +943,23 @@ async function status(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, i
     last_window: lastWindow(db),
   };
   if (json) { io.out(JSON.stringify(report)); return 0; }
+  const providerLabel = providerDisplayName(cfg.destination);
+  const keyStatus = !rt.provider.requiresKey && readProviderKey(home, cfg.destination.provider, env) === null
+    ? "not required (local loopback)"
+    : report.provider_key ? "stored" : "missing. Run `align on`.";
   const lines = [
     `Align is ${report.on ? "on" : "off"}${report.paused ? ", and paused" : ""}.`,
-    `  Model: ${report.model}${report.price_known ? "" : " (no price is known for it, so it is costed at the highest rate)"}`,
+    `  Provider: ${providerLabel} (${destinationAudience(cfg.destination)})`,
+    `  Model: ${report.model}${report.local_free ? " (local unmetered)" : report.price_known ? "" : " (no price is known for it, so it is costed at the highest rate)"}`,
     `  Sent with: ${report.account}. Retention: ${report.retention}.`,
+    `  Sandbox: ${activeTier} (${executionTierLabel(activeTier)}).`,
     `  Today: ${dollars(spentMicros(db, day))} of ${dollars(dailyLimitMicros(db, cfg, day))} spent.`,
     `  Limits: ${report.limits.input_kb_per_request} KB per request, ${report.limits.steps_per_change} steps and ${report.limits.minutes_per_change} minutes per change.`,
-    `  OpenAI key: ${report.provider_key ? "stored" : "missing. Run `align on`."}`,
+    `  ${providerLabel} key: ${keyStatus}`,
     `  Approval key: ${report.approval_key ?? "missing. Run `align on`."}`,
     container.runtime
-      ? `  Containers: ${container.stop_unconfirmed ? `a stop could not be confirmed (${container.stop_unconfirmed}). Start the container runtime and run this again.` : container.image ? "ready." : "the image is not downloaded. Run `align on`."}`
-      : "  Containers: no container runtime found. Reviews work. Changes need Docker, Colima or OrbStack running.",
+      ? `  Containers: ${container.stop_unconfirmed ? `a stop could not be confirmed (${container.stop_unconfirmed}). Start the container runtime and run this again.` : container.image ? "ready." : "the image is not downloaded. Run `align sandbox setup` for Tier 2."}`
+      : "  Containers: no container runtime found. Tier 1 instant mode works now; install Docker, Colima or OrbStack and run `align sandbox setup` for Tier 2.",
     ...hookLines(health, report.on, report.hook_installed).map(line => `  ${line}`),
     report.requests
       ? `  Requests between people: ${report.requests.unread} unread, ${report.requests.waiting_for_you} waiting for you, ${report.requests.in_flight} on their way, ${report.requests.held} held. \`align inbox\` lists them.`
@@ -658,10 +978,45 @@ async function status(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, i
 
 function receipt(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): number {
   const show = flagValue(args, "--show");
+  const shareCard = optionalFlagValue(args, "--share-card");
+  const branchOpt = optionalFlagValue(args, "--branch");
   const since = flagValue(args, "--since");
   const conversation = flagValue(args, "--conversation");
   const json = flag(args, "--json");
   noMore(args);
+  if (branchOpt.present && !shareCard.present) {
+    throw new Stop("--branch can only be used with --share-card.", "Run `align sent --share-card --branch`.", 2);
+  }
+  if (shareCard.present) {
+    if (show !== undefined) {
+      throw new Stop("Pass either --show or --share-card, not both.", "Run `align help`.", 2);
+    }
+    if (shareCard.value !== undefined) {
+      if (!/^[a-f0-9]{4,64}$/i.test(shareCard.value)) {
+        throw new Stop(
+          "--share-card takes a 4 to 64 character hex sha256 prefix, or no value for the latest transfer.",
+          "Copy a sha256 prefix from `align sent`.",
+          2,
+        );
+      }
+      if (branchOpt.present) {
+        throw new Stop("Pass either a sha256 prefix or --branch with --share-card, not both.", "Run `align help`.", 2);
+      }
+    }
+    const rt = existing(env, deps);
+    const card = buildShareCardFromDb(rt.db, {
+      ...(shareCard.value !== undefined ? { sha256Prefix: shareCard.value } : {}),
+      ...(branchOpt.present ? { branch: true, ...(branchOpt.value ? { branchName: branchOpt.value } : {}) } : {}),
+    });
+    if (!card) {
+      if (shareCard.value !== undefined) {
+        throw new Stop(`No transfer matches sha256 prefix "${shareCard.value}".`, "Run `align sent` to list recorded transfers.");
+      }
+      throw new Stop("No transfers have been recorded yet.", "Run a review or change first, then run `align sent --share-card`.");
+    }
+    io.out(json ? JSON.stringify({ markdown: card }) : card);
+    return 0;
+  }
   const rt = existing(env, deps);
   if (show !== undefined) {
     if (!/^[a-f0-9]{64}$/.test(show)) throw new Stop("--show takes the 64-character sha256 of one transfer.", "Copy it from `align sent`.", 2);
@@ -679,14 +1034,29 @@ function receipt(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io
   const filter = conversation ? { conversationId: conversation } : { sinceTs };
   const summary = summarizeTransfers(rt.db, filter);
   const rows = listTransfers(rt.db, { ...filter, limit: 200 });
+  const tiers = new Map<number, string>();
+  if (rows.length > 0) {
+    try {
+      const placeholders = rows.map(() => "?").join(", ");
+      const found = rt.db.prepare(`SELECT id, execution_tier FROM v3_transfers WHERE id IN (${placeholders}) AND execution_tier IS NOT NULL`)
+        .all(...rows.map(r => r.id)) as { id: number; execution_tier: string }[];
+      for (const f of found) tiers.set(f.id, f.execution_tier);
+    } catch { /* older schema */ }
+  }
   if (json) {
-    io.out(JSON.stringify({ transfers: summary.transfers, bytes: summary.bytes, secrets_removed: summary.redactions, cost_usd: usd(summary.costMicros), by_outcome: summary.byOutcome, items: rows }));
+    const items = rows.map(row => ({
+      ...row,
+      ...(tiers.has(row.id) ? { execution_tier: tiers.get(row.id) } : {}),
+    }));
+    io.out(JSON.stringify({ transfers: summary.transfers, bytes: summary.bytes, secrets_removed: summary.redactions, cost_usd: usd(summary.costMicros), by_outcome: summary.byOutcome, items }));
     return 0;
   }
   const lines = [`${summary.transfers} transfers, ${summary.bytes} bytes, ${summary.redactions} secrets removed, ${dollars(summary.costMicros)}.`];
   for (const row of rows) {
+    const tier = tiers.get(row.id);
+    const tierTag = tier ? `  [${tier}]` : "";
     lines.push(`  ${when(row.ts)}  ${row.direction === "to_provider" ? "sent to" : row.direction === "to_harness" ? "returned to" : row.direction === "to_relay" ? "relayed to" : "received from"} ${row.destination}` +
-      `${row.model ? ` (${row.model})` : ""}  ${row.bytes} bytes  ${row.redactions} removed  ${row.outcome}${row.costMicros ? `  ${dollars(row.costMicros)}` : ""}  ${row.sha256}`);
+      `${row.model ? ` (${row.model})` : ""}${tierTag}  ${row.bytes} bytes  ${row.redactions} removed  ${row.outcome}${row.costMicros ? `  ${dollars(row.costMicros)}` : ""}  ${row.sha256}`);
   }
   if (rows.length) lines.push("`align sent --show <sha256>` prints the exact bytes of one transfer.");
   io.out(lines.join("\n"));
@@ -883,6 +1253,7 @@ export async function v3Command(argv: string[], env: NodeJS.ProcessEnv, deps: V3
     switch (command) {
       case undefined: case "help": case "--help": case "-h": io.out(V3_USAGE.trimEnd()); return 0;
       case "on": return await on(args, env, deps, io);
+      case "sandbox": return await sandboxCommand(args, env, deps, io);
       case "off": return await off(args, env, deps, io);
       case "status": return await status(args, env, deps, io);
       case "pause": return await pauseCommand(args, env, deps, io);

@@ -10,7 +10,8 @@ import { consumeGrant, issueGrant } from "./grants.ts";
 import { git, gitEnv } from "./land.ts";
 import { recordTransfer } from "./receipts.ts";
 import { redactForEgress } from "./redact.ts";
-import { assistantText, buildRequestBody, userText } from "./responses.ts";
+import { createProvider, destinationAudience, providerDisplayName } from "./provider.ts";
+import type { ConversationMessage } from "./types.ts";
 import { consumeOnceRule, currentEnrollment, listRules, requestDecision, requestRule, revokeRules, ruleStillValid } from "./rules.ts";
 import type { V3Runtime } from "./runtime.ts";
 import { buildSnapshot, narrowSnapshot, renderSelection, selectForBudget } from "./snapshot.ts";
@@ -95,7 +96,7 @@ const REFUSALS: Partial<Record<RefusalCode, readonly [string, string]>> = {
   send_unknown: ["The request was sent but no answer came back. It was not retried.", "Ask again. `align sent` lists what was sent."],
   bad_response: ["The provider returned an error.", "Ask again. If it repeats, run `align on` to check your key and model."],
   authority_ended: ["Permission ended while the request was running, so the result was discarded.", "Ask again."],
-  rule_suspended: ["The OpenAI key was replaced after this repository was approved, so nothing was sent.", "Ask again. The approval window shows once more."],
+  rule_suspended: ["The provider key was replaced after this repository was approved, so nothing was sent.", "Ask again. The approval window shows once more."],
   conversation_closed: ["Another request for this session is still running.", "Wait for it to finish, then ask again."],
   paused: ["Align is paused.", "Run `align resume`, then ask again."],
   record_failed: ["Align could not write its record of the transfer, so nothing was passed on.", "Check free disk space, then ask again."],
@@ -116,7 +117,8 @@ export function preflight(rt: V3Runtime): void {
   if (rt.paused()) throw refusalFor("paused");
   if (!currentEnrollment(rt.db)) throw refusalFor("not_enrolled");
   if (!rt.hasKey()) {
-    refuse("config_missing", "No OpenAI key is configured for Align.", "Run `align on` and paste the dedicated key when asked.");
+    const name = providerDisplayName(rt.cfg.destination);
+    refuse("config_missing", `No ${name} key is configured for Align.`, "Run `align on` and paste the dedicated key when asked.");
   }
 }
 
@@ -172,7 +174,10 @@ function repoTerms(rt: V3Runtime, repoId: string): { live: RuleRecord[]; key: st
   const live = listRules(rt.db).filter(r => r.kind === "repo" && r.subject === repoId);
   const wanted = canonicalJson(rt.cfg.destination);
   const key = rt.keyId();
-  if (key === null) refuse("config_missing", "No OpenAI key is configured for Align.", "Run `align on` and paste the dedicated key when asked.");
+  if (key === null) {
+    const name = providerDisplayName(rt.cfg.destination);
+    refuse("config_missing", `No ${name} key is configured for Align.`, "Run `align on` and paste the dedicated key when asked.");
+  }
   return { live, key, sameTerms: bound => canonicalJson(bound.destination) === wanted && bound.key === key };
 }
 
@@ -345,7 +350,7 @@ export async function sendStep(rt: V3Runtime, ctx: TurnContext, step: number, bo
   const { cfg, db } = rt;
   for (let attempt = 0; ; attempt++) {
     const claim: GrantClaim = {
-      kind: "dispatch", audience: cfg.destination.host + cfg.destination.path, ruleId: ctx.rule.id,
+      kind: "dispatch", audience: destinationAudience(cfg.destination), ruleId: ctx.rule.id,
       conversationId: ctx.turn.conversationId, turn: ctx.turn.turn, step, policyRev: policyRev(db),
       exact: { sha256: sha256(body), byteLength: body.byteLength },
       account: cfg.destination.account, model: cfg.destination.model,
@@ -484,9 +489,16 @@ export async function review(rt: V3Runtime, request: ReviewRequest): Promise<Rev
   const { turn } = ctx;
   try {
     const history = turn.fresh ? [] : recentHistory(readHistory(db, cfg.home, turn.conversationId), historyShare(cfg));
-    const body = buildRequestBody({
-      model: cfg.destination.model, instructions: REVIEW_INSTRUCTIONS, maxOutputTokens: cfg.limits.outputTokens,
-      input: [...history.map(e => e.role === "user" ? userText(e.text) : assistantText(e.text)), userText(ask)],
+    const provider = createProvider(cfg.destination, { allowLan: cfg.allowLan });
+    const messages: ConversationMessage[] = [
+      ...history.map(e => ({ role: e.role, text: e.text }) as ConversationMessage),
+      { role: "user", text: ask },
+    ];
+    const body = provider.buildRequestBody({
+      model: cfg.destination.model,
+      instructions: REVIEW_INSTRUCTIONS,
+      maxOutputTokens: cfg.limits.outputTokens,
+      messages,
     });
     const sent = await sendStep(rt, ctx, 0, body, redactions);
     // A reasoning model can spend its whole output allowance before it writes any text. That is not a provider error.
@@ -505,7 +517,7 @@ export async function review(rt: V3Runtime, request: ReviewRequest): Promise<Rev
     // The stored answer is the redacted one: history is resent on the next turn and kept on disk.
     appendHistory(db, cfg.home, turn.conversationId, { role: "assistant", text: answer.text });
     rt.notifyOnce(`${request.harness}:${request.session}`, "Align sent code for review",
-      `${selection.included.length} files (${kb(body.byteLength)}) from ${path.basename(snapshot.repoRoot)} to OpenAI. ` +
+      `${selection.included.length} files (${kb(body.byteLength)}) from ${path.basename(snapshot.repoRoot)} to ${providerDisplayName(cfg.destination)}. ` +
       `${redactions} secrets removed first.`);
     const notable = selection.leftOut.filter(f => f.reason !== "not_selected")
       .sort((a, b) => leftOutRank(a.reason) - leftOutRank(b.reason));

@@ -1,4 +1,5 @@
 import { all, get } from "./db";
+import type { CanonicalHarness } from "./core.mts";
 import { visibleGoals, visibleGoal, type GoalRow } from "./goals";
 import { activityEvidence, type EvidenceClass } from "./home-core.mts";
 import { nowIso } from "./ids";
@@ -15,12 +16,14 @@ export const ACTIVITY_WINDOW_DAYS = 14;
 const ACTIVE_MS = 90 * 60 * 1000;
 const DAY_MS = 24 * 3600 * 1000;
 
+export type HarnessCounts = { "claude-code": number; codex: number } & Record<string, number>;
+
 export interface GoalActivity {
   /** Distinct sessions with an epoch bound to (or governed by) the goal that overlaps the window. */
   sessions: number;
   /** Of those: shared, agent not stopped, and active (usage or epoch start) in the last 90 minutes. */
   active_now: number;
-  by_harness: { "claude-code": number; codex: number };
+  by_harness: HarnessCounts;
   /** The latest usage, epoch start or work signal on the goal, or null. */
   last_activity_at: string | null;
   /** The checklist's §E2: all of the above comes from the align CLI on developers' machines, so agent_reported, or
@@ -33,7 +36,7 @@ export interface GoalActivity {
     /** Distinct path hashes that have no path. */
     files_hidden: number;
     /** The reader's own sessions bound to the goal. */
-    mine: { session_key: string; harness: "claude-code" | "codex"; state: string; last_activity_at: string | null }[];
+    mine: { session_key: string; harness: CanonicalHarness; state: string; last_activity_at: string | null }[];
   } | null;
 }
 
@@ -43,7 +46,7 @@ export type GoalActivityItem = GoalActivity & { goal: { id: string; title: strin
 interface SessionLine {
   session_key: string;
   user_id: string;
-  harness: "claude-code" | "codex";
+  harness: CanonicalHarness;
   state: string;
   agent_stopped: number;
   governing_goal_id: string | null;
@@ -81,12 +84,12 @@ function activityOf(pp: PolicyPrincipal, g: GoalRow, now = Date.now()): GoalActi
       )?.t,
       get<{ t: string | null }>("SELECT MAX(starts_at) AS t FROM v2_epochs WHERE ws_id = ? AND session_key = ? AND goal_id = ?", ws, key, g.id)?.t,
     );
-  const by_harness = { "claude-code": 0, codex: 0 };
+  const by_harness: HarnessCounts = { "claude-code": 0, codex: 0 };
   let active_now = 0;
   const mine: NonNullable<GoalActivity["detail"]>["mine"] = [];
   const cutoff = new Date(now - ACTIVE_MS).toISOString();
   for (const s of lines) {
-    by_harness[s.harness]++;
+    by_harness[s.harness] = (by_harness[s.harness] ?? 0) + 1;
     const last = lastOf(s.session_key);
     const onGoalNow = s.open_goal === g.id || s.governing_goal_id === g.id;
     if (s.state === "shared" && !s.agent_stopped && onGoalNow && !!last && last >= cutoff) active_now++;

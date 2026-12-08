@@ -215,3 +215,78 @@ Sources: https://learn.chatgpt.com/docs/config-file/config-reference.md, https:/
 4. When a hook blocks a prompt (an `::align` command), Claude Code puts the original text back in the input box; the
    user clears it with Ctrl+U before typing the next prompt.
 5. Transcript cache writes without the 5m/1h split stay `cache_write_unsplit` and unpriced instead of assuming a tier.
+
+## Antigravity hooks and transcripts (verified 2026-12-07)
+
+- Config target: `~/.gemini/config/hooks.json` and `~/.gemini/config/mcp_config.json`.
+- Disambiguation from Gemini CLI: both Antigravity and Gemini CLI store state under `~/.gemini/`. Detection for
+  Antigravity probes `~/.gemini/antigravity/`, `~/.gemini/config/hooks.json`, `~/.gemini/config/mcp_config.json`, or
+  `agy` on `PATH`, and never triggers from bare `~/.gemini/` or `~/.gemini/settings.json`. Install never touches
+  `~/.gemini/settings.json`.
+- Registered events: `SessionStart`, `PreInvocation`, `PreToolUse` (matcher `"*"`), `PostToolUse` (matcher `"*"`),
+  `Stop`, timeout `5` seconds.
+- Payload shape: `conversation_id` (or `conversationId` / `session_id`), `workspace_paths[0]` (or `cwd` /
+  `workspace_root`). `PreToolUse` nests tool fields inside `toolCall: { id, name, args }` (with some argument values
+  double-encoded as JSON string literals). The hot adapter unwraps `toolCall` and decodes double-encoded strings before
+  the v3 gate and workspace handlers run.
+- Output contract: Antigravity requires valid JSON on stdout (never empty string; empty allow is `{}`).
+  - `PreToolUse` / `PreInvocation` deny: `{"decision":"deny","reason":...}` (exit 0).
+  - `PreInvocation` context injection: `{"injectSteps":[{"systemMessage":{"systemMessage":...}}]}` (capped at 9,000
+    characters). `PreToolUse` and `PostToolUse` do not support advisory context injection (`midTurnContextInject: false`),
+    so goal deltas wait for the next `PreInvocation`.
+  - `Stop` continue: `{"decision":"continue","reason":...}` (exit 0).
+- Local metering: `exact_tokens` from `~/.gemini/antigravity/brain/<conv>/.system_generated/logs/transcript.jsonl`
+  (`PLANNER_RESPONSE` and `CHECKPOINT` rows keyed by `antigravity:<conv>:step:<step_index>`). Note: `input_tokens` is
+  treated as excluding `cache_read_tokens`; verify against future builds if Antigravity changes to inclusive counts.
+
+## Cursor hooks and metering honesty (verified 2026-12-07)
+
+- Config target: `~/.cursor/hooks.json` (`"version": 1`) and `~/.cursor/mcp.json`.
+- Detection: `~/.cursor/`, `~/Library/Application Support/Cursor` (macOS), `~/.config/Cursor` (Linux), or `cursor` on
+  `PATH`.
+- Hook schema: flat array of command objects per camelCase event (`sessionStart`, `beforeSubmitPrompt`, `preToolUse`,
+  `beforeShellExecution`, `postToolUse`, `stop`), timeout `5` seconds. Both `preToolUse` and `beforeShellExecution` set
+  native `"failClosed": true` so process crashes or timeouts block execution instead of failing open.
+- Payload shape: `conversation_id`, `generation_id` (`rootTurnId`), `cwd` / `workspace_roots[0]`. `beforeShellExecution`
+  sends `{ command, cwd }` without `tool_name` and is normalized into `tool: { name: "Shell", input: { command, cwd } }`.
+- Output contract:
+  - `preToolUse` / `beforeShellExecution` allow: `{"permission":"allow"}` (exit 0).
+  - `preToolUse` / `beforeShellExecution` deny: `{"permission":"deny","user_message":...,"agent_message":...}` (exit 0;
+    fallback crash/timeout deny exits with code `2` plus stderr and deny JSON).
+  - `beforeSubmitPrompt` block: `{"continue":false,"user_message":...}` (exit 0).
+  - `sessionStart` / `beforeSubmitPrompt` context injection: `{"additional_context":...}` (capped at 8,000 characters).
+  - `stop` continue: `{"followup_message":...}` (exit 0).
+- Local metering boundary: `partial_unmetered`. Local transcripts under
+  `~/.cursor/projects/<hash>/agent-transcripts/<id>/<id>.jsonl` provide session discovery, but Cursor bills token usage
+  cloud-side and local token counters are unreliable or empty. Align never fabricates `$0.00` or synthetic token usage
+  rows for Cursor and reports Cursor spend explicitly as `"Spend not metered locally"`.
+
+## Gemini CLI hooks, MCP, and metering (verified 2026-12-07)
+
+- Config target: `~/.gemini/settings.json` (top-level `"hooks"` and optional `"mcpServers.align"`).
+- Disambiguation from Antigravity: detection probes `~/.gemini/settings.json`, `~/.gemini/tmp/`, or `gemini` on `PATH`,
+  and never triggers from `~/.gemini/antigravity/` or `~/.gemini/config/` alone. Install never touches `~/.gemini/config/`.
+- Critical wire details:
+  - `timeout` is in **milliseconds** (`5000`, not `5`).
+  - `BeforeTool` and `AfterTool` use RegExp matchers (`".*"`), whereas `SessionStart`, `BeforeAgent`, and `AfterAgent`
+    use `"*"`.
+  - Strict JSON-only stdout: any non-JSON stdout causes Gemini CLI to ignore the hook and fail open.
+- Output contract:
+  - `BeforeTool` / `BeforeAgent` deny: `{"decision":"deny","reason":...}` (exit 0; fallback crash/timeout deny exits
+    with code `2` plus stderr and deny JSON).
+  - `SessionStart` / `BeforeAgent` context injection:
+    `{"hookSpecificOutput":{"hookEventName":<event>,"additionalContext":...}}` (capped at 9,000 characters).
+  - Default allow: `{}` (exit 0).
+- MCP registration: `mcpServers.align = { "httpUrl": "<origin>/api/mcp", "oauth": { "enabled": true }, "timeout": 10000 }`.
+  Requires a one-time `/mcp auth align` inside Gemini CLI.
+- Local metering: `exact_tokens` from `~/.gemini/tmp/<hash>/chats/*.jsonl` and legacy whole-session `*.json` snapshots
+  (supporting `GEMINI_DATA_DIR` and `GEMINI_CLI_HOME` overrides). Thought tokens are folded into `output_tokens`
+  (consistent with Codex `reasoning_output_tokens`), keyed deterministically by `gemini-cli:<session_id>:<message_id>`.
+
+## OpenCode plugin adapter (verified 2026-12-07)
+
+- Config target: `${XDG_CONFIG_HOME:-~/.config}/opencode/plugins/align.ts` (managed shim re-exporting Align's compiled
+  `opencode-plugin.js`) and optional `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.json` remote MCP registration.
+- Enforcement and metering: `hard_fail_closed` via `tool.execute.before` throws and `plugin_reported` metering via
+  `client.session.messages()` on `session.idle`.
+

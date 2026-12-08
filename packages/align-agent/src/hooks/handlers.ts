@@ -1,3 +1,4 @@
+import { HOT_ADAPTERS } from "../adapters/hot.ts";
 import { invalidatePastOffer, suggestionsQuiet } from "../shared/goal-suggestions.ts";
 import { takeGoalSuggestion } from "./goal-suggestions.ts";
 import type { AnalysisTurn } from "../shared/analysis.ts";
@@ -532,7 +533,14 @@ export function sessionStartUncounted(home: string, harness: Harness, input: Hoo
     cwd,
     transcript_path: typeof input.transcript_path === "string" ? input.transcript_path : null,
     model: typeof input.model === "string" ? input.model : null,
-    api_key_env: harness === "claude-code" ? !!(env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN) : !!env.OPENAI_API_KEY,
+    api_key_env:
+      harness === "claude-code"
+        ? !!(env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN)
+        : harness === "codex"
+          ? !!env.OPENAI_API_KEY
+          : harness === "gemini-cli" || harness === "antigravity"
+            ? !!(env.GEMINI_API_KEY || env.GOOGLE_API_KEY)
+            : false,
     cloud_provider_env: harness === "claude-code" && ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"].some((k) => env[k] === "1"),
     ts: new Date().toISOString(),
   });
@@ -1042,10 +1050,9 @@ function goalTitles(home: string, hot: HotState): string[] {
 }
 
 // ---------- PreToolUse ----------
-const READ_ONLY: Record<Harness, Set<string>> = {
-  "claude-code": new Set(["Read", "Glob", "Grep", "LS"]),
-  codex: new Set(["update_plan"]),
-};
+function isReadOnlyTool(harness: Harness, toolName: string | undefined): boolean {
+  return !!toolName && (HOT_ADAPTERS[harness]?.readOnlyTools.has(toolName) ?? false);
+}
 
 export const DENY_REASON =
   "Align: this session was stopped from its Align workspace. Tools are blocked until it is resumed there. Tell the user and wait for instructions.";
@@ -1127,8 +1134,10 @@ export function preToolUseUncounted(home: string, harness: Harness, input: HookI
   const sib = siblingEdits(home, harness, lid, input, opts);
   if (sib.held) return sib.held;
   // Context from a subagent's tool call reaches only that subagent, so the delta waits for the main agent.
-  const delta = input.agent_id ? null : midTurnDelta(home, lid, harness);
-  if (!sib.note) return delta;
+  // Harnesses without mid-turn tool context injection (Antigravity, Cursor, Gemini CLI) defer deltas to the next prompt boundary.
+  const canInjectMidTurn = HOT_ADAPTERS[harness]?.capabilities.midTurnContextInject !== false;
+  const delta = input.agent_id || !canInjectMidTurn ? null : midTurnDelta(home, lid, harness);
+  if (!sib.note || !canInjectMidTurn) return delta;
   const prev = (delta?.hookSpecificOutput as { additionalContext?: string } | undefined)?.additionalContext;
   return { ...delta, hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: prev ? `${prev}\n${sib.note}` : sib.note } };
 }
@@ -1146,7 +1155,7 @@ export function latchDenyUncounted(home: string, harness: Harness, input: HookIn
   const allowed =
     latch.state === "absent" ||
     (latch.state === "ok" && latch.value && latch.value.stopped !== true) ||
-    (latch.state === "ok" && !!input.tool_name && READ_ONLY[harness].has(input.tool_name));
+    (latch.state === "ok" && isReadOnlyTool(harness, input.tool_name));
   if (!allowed) {
     if (opts.record !== false) noteBlockTold(home, lid, { stop: true });
     return denyOutput(latch.state === "ok" ? stopReason(latch.value, lid) : DENY_REASON);
@@ -1185,7 +1194,7 @@ function siblingEdits(home: string, harness: Harness, lid: string, input: HookIn
   const agent = typeof input.agent_id === "string" && input.agent_id ? input.agent_id.slice(0, 64) : null;
   // Calls this agent made before this one are over: those still undecided (no PostToolUse came, or none is installed)
   // are decided by their evidence now (A2-local-1, A3-local-4, 5).
-  const post = harness === "claude-code" && !!opts.post;
+  const post = (HOT_ADAPTERS[harness]?.capabilities.postToolVerdict ?? false) && (harness !== "claude-code" || !!opts.post);
   settleQuietly(home, lid, { by: "hook", agent });
   const files = editedPaths(harness, input.tool_name, input.tool_input, cwd);
   const subject = commitSubject(input.tool_name, input.tool_input);
@@ -1377,7 +1386,8 @@ function midTurnDelta(home: string, lid: string, harness: Harness): HookOutput {
   if (!hot?.share) return null;
   const pre = readInjected(home, lid);
   const own = deltaKind(hot, pre);
-  const messageDue = harness === "claude-code" && (!pre.opened_epoch || pre.opened_epoch.epoch_id === hot.binding?.epoch_id) && budgetNotes(home, lid, hot, Date.now(), "message", false).length > 0;
+  const userVisibleToolNotice = HOT_ADAPTERS[harness]?.capabilities.userVisibleToolNotice === true;
+  const messageDue = userVisibleToolNotice && (!pre.opened_epoch || pre.opened_epoch.epoch_id === hot.binding?.epoch_id) && budgetNotes(home, lid, hot, Date.now(), "message", false).length > 0;
   if (!own && !messageDue && !(hot.share.state === "shared" && contextChanged(hot, pre))) return null;
   const release = claimDelta(home, lid);
   if (!release) return null;
@@ -1392,7 +1402,7 @@ function midTurnDelta(home: string, lid: string, harness: Harness): HookOutput {
       reportApplied(home, lid, inj, hot.pending_directives);
     }
     if (hot.share.state === "shared") parts.push(...contextNotes(inj, hot.context_goals));
-    const spending = harness === "claude-code" && (!inj.opened_epoch || inj.opened_epoch.epoch_id === hot.binding?.epoch_id) ? budgetNotes(home, lid, hot, Date.now(), "message") : [];
+    const spending = userVisibleToolNotice && (!inj.opened_epoch || inj.opened_epoch.epoch_id === hot.binding?.epoch_id) ? budgetNotes(home, lid, hot, Date.now(), "message") : [];
     if (!parts.length && !spending.length) return null;
     if (parts.length) writeInjected(home, lid, inj);
     return { ...(parts.length ? { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: parts.join("\n") } } : {}),

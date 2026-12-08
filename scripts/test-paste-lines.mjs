@@ -9,7 +9,25 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { AGENT_RELEASE, AGENT_REPO, agentInstallLine, agentTarball, claudeCodeLine, codexLine, HOSTED_ORIGIN, safeMcpUrl, shq } from "../lib/paste-lines.ts";
+import {
+  AGENT_RELEASE,
+  AGENT_REPO,
+  agentInstallLine,
+  agentTarball,
+  antigravityLine,
+  claudeCodeLine,
+  codexLine,
+  cursorLine,
+  cursorMcpJson,
+  geminiCliLine,
+  harnessSetupSnippets,
+  HOSTED_ORIGIN,
+  mergeSessionLists,
+  resolveSessionHonesty,
+  safeMcpUrl,
+  shq,
+  unmeteredSessionsNote,
+} from "../lib/paste-lines.ts";
 
 let passed = 0;
 let failed = 0;
@@ -40,7 +58,7 @@ function sandbox() {
   const work = path.join(root, "work");
   mkdirSync(bin);
   mkdirSync(work);
-  for (const name of ["codex", "claude"]) {
+  for (const name of ["codex", "claude", "align", "gemini"]) {
     const f = path.join(bin, name);
     // Each call appends its arguments, one per line, then a separator, outside the work folder.
     writeFileSync(f, `#!/bin/sh\nfor a in "$@"; do printf '%s\\n' "$a"; done >> "${bin}/${name}.args"\necho --- >> "${bin}/${name}.args"\n`);
@@ -64,8 +82,22 @@ const argsOf = (box, name) => {
 };
 
 // ---- URLs ----
-for (const good of [URL, "https://align-test.fly.dev/api/mcp", "http://[::1]:3000/api/mcp", "http://localhost:3000/api/mcp", "http://invalid.invalid/api/mcp"])
-  check(`a URL Align makes is accepted, single-quoted in both lines: ${good}`, safeMcpUrl(good) === good && codexLine(good) === `codex mcp add align --url '${good}'` && claudeCodeLine(good) === `claude mcp add --transport http --scope user align '${good}'; claude mcp login align`);
+for (const good of [URL, "https://align-test.fly.dev/api/mcp", "http://[::1]:3000/api/mcp", "http://localhost:3000/api/mcp", "http://invalid.invalid/api/mcp"]) {
+  const origin = good.slice(0, -"/api/mcp".length);
+  const allFive = [claudeCodeLine(good), codexLine(good), antigravityLine(good), cursorLine(good), geminiCliLine(good)];
+  check(
+    `a URL Align makes is accepted, single-quoted with no double quotes in all 5 harness lines: ${good}`,
+    safeMcpUrl(good) === good &&
+      claudeCodeLine(good) === `claude mcp add --transport http --scope user align '${good}'; claude mcp login align` &&
+      codexLine(good) === `codex mcp add align --url '${good}'` &&
+      antigravityLine(good) === `align install --antigravity && align login --server '${origin}'` &&
+      cursorLine(good) === `align install --cursor && align login --server '${origin}'` &&
+      geminiCliLine(good) === `gemini mcp add --transport http align '${good}'` &&
+      JSON.parse(cursorMcpJson(good) ?? "{}")?.mcpServers?.align?.url === good &&
+      allFive.every((line) => typeof line === "string" && !line.includes('"')),
+    JSON.stringify(allFive),
+  );
+}
 for (const bad of [
   "https://a.example/api/mcp'; touch PWNED; '",
   "https://a.example/api/mcp$(touch PWNED)",
@@ -77,18 +109,54 @@ for (const bad of [
   "https://user:pw@a.example/api/mcp",
   "http://127.0.0.1:3100;touch${IFS}x/api/mcp",
 ])
-  check(`a URL Align couldn't have made shows no command: ${JSON.stringify(bad)}`, safeMcpUrl(bad) === null && codexLine(bad) === null && claudeCodeLine(bad) === null);
+  check(
+    `a URL Align couldn't have made shows no command for any of the 5 harnesses: ${JSON.stringify(bad)}`,
+    safeMcpUrl(bad) === null &&
+      codexLine(bad) === null &&
+      claudeCodeLine(bad) === null &&
+      antigravityLine(bad) === null &&
+      cursorLine(bad) === null &&
+      cursorMcpJson(bad) === null &&
+      geminiCliLine(bad) === null,
+  );
+
+const snippets = harnessSetupSnippets(URL);
+check(
+  "harnessSetupSnippets returns all 5 harnesses with Claude Code and Codex first",
+  snippets.length === 5 &&
+    JSON.stringify(snippets.map((s) => s.id)) === JSON.stringify(["claude-code", "codex", "antigravity", "cursor", "gemini-cli"]) &&
+    snippets.every((s) => typeof s.line === "string" && !s.line.includes('"')),
+  JSON.stringify(snippets),
+);
 
 // ---- the Apps tab passes only the URL; the builders take nothing else ----
 const view = readFileSync(path.join(process.cwd(), "app/app/w/[ws]/apps/view.tsx"), "utf8")
   .split("\n")
   .filter((l) => !l.trim().startsWith("//"))
   .join("\n");
-const calls = view.match(/(?:claudeCodeLine|codexLine)\([^)]*\)/g) ?? [];
+const calls = view.match(/(?:claudeCodeLine|codexLine|antigravityLine|cursorLine|geminiCliLine)\([^)]*\)/g) ?? [];
 check(
-  "the Apps tab calls each line builder once with only the URL; the builders take one parameter; no workspace or company name reaches them",
-  codexLine.length === 1 && claudeCodeLine.length === 1 && calls.length === 2 && calls.every((c) => /^(?:claudeCodeLine|codexLine)\(apps\.data\.url\)$/.test(c)) && !/company/i.test(view),
+  "the Apps tab calls all 5 harness line builders once with only the URL; each takes one parameter; no workspace or company name reaches them",
+  codexLine.length === 1 &&
+    claudeCodeLine.length === 1 &&
+    antigravityLine.length === 1 &&
+    cursorLine.length === 1 &&
+    geminiCliLine.length === 1 &&
+    calls.length === 5 &&
+    calls.every((c) => /^(?:claudeCodeLine|codexLine|antigravityLine|cursorLine|geminiCliLine)\(apps\.data\.url\)$/.test(c)) &&
+    !/company/i.test(view),
   calls.join(" "),
+);
+check(
+  "the Apps tab includes the Enforcement by connection type panel without extra tables, em dashes, or forbidden words",
+  view.includes('title="Enforcement by connection type"') &&
+    view.includes("data-enforcement-panel") &&
+    view.includes("web_search") &&
+    view.includes("Spend not metered locally") &&
+    (view.match(/<thead\b/g) ?? []).length === 1 &&
+    !/\u2014/.test(view) &&
+    !/\b(working|stuck|blocked|diverged)\b/i.test(view) &&
+    !/current plan|delivery receipt/i.test(view),
 );
 // The align CLI line (LIM-2504). The switch: no release is set in the committed file, so there is no line and the
 // Apps tab keeps its current step 3 text (PR 68's, byte for byte) with no step 4: never a link that 404s. With a
@@ -132,28 +200,114 @@ check(
   "with a release on the hosted server the line ends with a plain align login; a bad URL gives no line",
   agentInstallLine(`${HOSTED_ORIGIN}/api/mcp`, REL)?.endsWith(`&& "$HOME/.local/bin/align" install && "$HOME/.local/bin/align" login`) === true && agentInstallLine("http://evil.test/api/mcp; touch x", REL) === null,
 );
-check("the lines carry no hooks, settings file or agent instruction file", ![claudeCodeLine(URL), codexLine(URL)].some((l) => /AGENTS|hooks|settings|node -e|printf|>>/.test(l)), claudeCodeLine(URL));
+check(
+  "the 5 harness lines carry no hooks files, settings files, redirections, or inline scripts",
+  ![claudeCodeLine(URL), codexLine(URL), antigravityLine(URL), cursorLine(URL), geminiCliLine(URL)].some((l) => /AGENTS|hooks|settings|node -e|printf|>>/.test(l ?? "")),
+  claudeCodeLine(URL),
+);
 
-// ---- in every shell: each line run twice, only the URL reaches the stub, nothing else runs or is written ----
+// ---- Honest enforcement, bypass disclosure, and unmetered spend helpers ----
+{
+  const claudeLegacy = resolveSessionHonesty({ harness: "claude-code" });
+  const codexLegacy = resolveSessionHonesty({ harness: "codex" });
+  const cursorLegacy = resolveSessionHonesty({ harness: "cursor" });
+  const agyAlias = resolveSessionHonesty({ harness: "agy" });
+  const geminiAlias = resolveSessionHonesty({ harness: "gemini" });
+  const advisory = resolveSessionHonesty({ harness: "claude-code", enforcement_tier: "advisory_hooks", metering_fidelity: "exact_tokens" });
+  const mcpOnly = resolveSessionHonesty({ harness: "cursor", enforcement_tier: "mcp_read_only", metering_fidelity: "none" });
+  const jsonBypass = resolveSessionHonesty({ harness: "codex", enforcement_tier: "hard_fail_closed", bypasses_pre_tool_json: '["web_search","code_interpreter"]' });
+  const badJsonBypass = resolveSessionHonesty({ harness: "codex", enforcement_tier: "hard_fail_closed", bypasses_pre_tool_json: "{not-json" });
+  const explicitEmptyBypass = resolveSessionHonesty({ harness: "codex", enforcement_tier: "hard_fail_closed", bypasses_pre_tool: [] });
+  const unknownLegacy = resolveSessionHonesty({ harness: "unknown-tool" });
+
+  check(
+    "resolveSessionHonesty maps enforcement tiers to crisp honest labels and stop capability",
+    claudeLegacy.enforcementLabel === "Tool gate active" &&
+      claudeLegacy.canHardStop === true &&
+      advisory.enforcementLabel === "Context only" &&
+      advisory.canHardStop === false &&
+      mcpOnly.enforcementLabel === "Read-only MCP" &&
+      mcpOnly.canHardStop === false &&
+      agyAlias.harness === "antigravity" &&
+      agyAlias.enforcementLabel === "Tool gate active" &&
+      geminiAlias.harness === "gemini-cli" &&
+      geminiAlias.enforcementLabel === "Tool gate active" &&
+      unknownLegacy.enforcementLabel === null &&
+      unknownLegacy.spendUnmeteredLocally === false,
+    JSON.stringify({ claudeLegacy, advisory, mcpOnly, unknownLegacy }),
+  );
+  check(
+    "resolveSessionHonesty discloses Codex web_search caveat and handles array, JSON string, malformed JSON, and explicit empty bypass lists safely",
+    codexLegacy.bypassesPreTool.includes("web_search") &&
+      /web_search/.test(codexLegacy.hostedToolCaveat ?? "") &&
+      JSON.stringify(jsonBypass.bypassesPreTool) === JSON.stringify(["web_search", "code_interpreter"]) &&
+      badJsonBypass.hostedToolCaveat === null &&
+      explicitEmptyBypass.hostedToolCaveat === null &&
+      claudeLegacy.hostedToolCaveat === null,
+    JSON.stringify({ codexLegacy, jsonBypass, badJsonBypass, explicitEmptyBypass }),
+  );
+  check(
+    "resolveSessionHonesty flags partial_unmetered and none as Spend not metered locally (never $0.00)",
+    cursorLegacy.spendUnmeteredLocally === true &&
+      cursorLegacy.meteringLabel === "Spend not metered locally" &&
+      mcpOnly.spendUnmeteredLocally === true &&
+      mcpOnly.meteringLabel === "Spend not metered locally" &&
+      claudeLegacy.spendUnmeteredLocally === false &&
+      claudeLegacy.meteringLabel === null,
+    JSON.stringify({ cursorLegacy, mcpOnly, claudeLegacy }),
+  );
+  const merged = mergeSessionLists(
+    [{ session_key: "s1", harness: "cursor", metering_fidelity: "partial_unmetered" }, { session_key: "s2", harness: "claude-code" }],
+    [{ session_key: "s1", harness: "cursor" }, { session_key: "s3", harness: "codex" }],
+  );
+  check(
+    "mergeSessionLists deduplicates mine + all and unmeteredSessionsNote produces truthful footnotes only when unmetered sessions exist",
+    merged.length === 3 &&
+      unmeteredSessionsNote([{ harness: "claude-code" }, { harness: "codex" }]) === null &&
+      unmeteredSessionsNote(merged) === "Spend totals exclude 1 Cursor session (spend not metered locally)." &&
+      unmeteredSessionsNote([{ harness: "cursor" }, { harness: "cursor" }]) === "Spend totals exclude 2 Cursor sessions (spend not metered locally)." &&
+      unmeteredSessionsNote([{ harness: "cursor" }, { harness: "gemini-cli", metering_fidelity: "none" }]) ===
+        "Spend totals exclude 2 sessions whose spend is not metered locally (Cursor, Gemini CLI).",
+    JSON.stringify({ mergedCount: merged.length, note: unmeteredSessionsNote(merged) }),
+  );
+}
+
+// ---- in every shell: each of the 5 harness lines runs twice, only the URL/origin reaches its stub, nothing else runs or is written ----
 for (const shell of SHELLS) {
   const box = sandbox();
   try {
+    const origin = URL.slice(0, -"/api/mcp".length);
     for (let i = 0; i < 2; i++) {
       run(shell, claudeCodeLine(URL), box);
       run(shell, codexLine(URL), box);
+      run(shell, antigravityLine(URL), box);
+      run(shell, cursorLine(URL), box);
+      run(shell, geminiCliLine(URL), box);
     }
     const cl = argsOf(box, "claude");
     const cx = argsOf(box, "codex");
+    const al = argsOf(box, "align");
+    const gm = argsOf(box, "gemini");
     const written = walk(box.root).filter((f) => !f.startsWith(box.bin + path.sep));
     check(
-      `${path.basename(shell)}: the Claude Code line gives claude only [mcp add --transport http --scope user align URL] then [mcp login align], twice; the Codex line gives codex only [mcp add align --url URL], twice; no file is written`,
+      `${path.basename(shell)}: all 5 harness lines pass only expected single-quoted URL/origin args to claude, codex, align, and gemini stubs twice; no file is written`,
       pwned(box).length === 0 &&
         written.length === 0 &&
         cl.length === 4 &&
         [0, 2].every((i) => JSON.stringify(cl[i]) === JSON.stringify(["mcp", "add", "--transport", "http", "--scope", "user", "align", URL]) && JSON.stringify(cl[i + 1]) === JSON.stringify(["mcp", "login", "align"])) &&
         cx.length === 2 &&
-        cx.every((c) => JSON.stringify(c) === JSON.stringify(["mcp", "add", "align", "--url", URL])),
-      `written=${JSON.stringify(written)} claude=${JSON.stringify(cl)} codex=${JSON.stringify(cx)}`,
+        cx.every((c) => JSON.stringify(c) === JSON.stringify(["mcp", "add", "align", "--url", URL])) &&
+        al.length === 8 &&
+        [0, 4].every(
+          (i) =>
+            JSON.stringify(al[i]) === JSON.stringify(["install", "--antigravity"]) &&
+            JSON.stringify(al[i + 1]) === JSON.stringify(["login", "--server", origin]) &&
+            JSON.stringify(al[i + 2]) === JSON.stringify(["install", "--cursor"]) &&
+            JSON.stringify(al[i + 3]) === JSON.stringify(["login", "--server", origin]),
+        ) &&
+        gm.length === 2 &&
+        gm.every((g) => JSON.stringify(g) === JSON.stringify(["mcp", "add", "--transport", "http", "align", URL])),
+      `written=${JSON.stringify(written)} claude=${JSON.stringify(cl)} codex=${JSON.stringify(cx)} align=${JSON.stringify(al)} gemini=${JSON.stringify(gm)}`,
     );
     // shq: hostile strings come back exactly, and nothing runs.
     const wrong = HOSTILE.filter((h) => run(shell, `printf '%s' ${shq(h)}`, box) !== h);

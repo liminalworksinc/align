@@ -1,102 +1,92 @@
-// `align install` / `align uninstall`. Install adds hook handlers and nothing else: no telemetry settings, no login
-// item. Claude Code gets a skills-directory plugin (CLAUDE_CONFIG_DIR/skills/align), which it loads in every session
-// with no install step and no settings.json edit. Codex gets a minimal merge into hooks.json with a timestamped backup.
-// ALIGN_HOME/install.json records what was added so uninstall reverts exactly that. Hooks run from
-// ALIGN_HOME/bin/current, never from a git worktree.
-import crypto from "node:crypto";
+// Unified `align install` / `align uninstall` driven by HarnessAdapter registry and ConfigEditor.
+// Preserves 100% backward compatibility for Claude Code skills-dir plugin and Codex static hooks.json,
+// while supporting Antigravity (~/.gemini/config/hooks.json), Cursor (~/.cursor/hooks.json),
+// Gemini CLI (~/.gemini/settings.json), and OpenCode (~/.config/opencode/plugins/align.ts).
+// ALIGN_HOME/install.json records what was added so uninstall reverts cleanly.
 import fs from "node:fs";
 import path from "node:path";
+import { CLAUDE_POST_FLAG, claudePluginDir, claudePluginHooksFile } from "./adapters/claude-code.ts";
+import {
+  ADAPTERS,
+  ALL_ADAPTERS,
+  detectAllHarnesses,
+  resolveHarnessPaths,
+} from "./adapters/registry.ts";
+import {
+  backupsOf,
+  ConfigEditor,
+  sha256File,
+  stripMatcherGroupHooks,
+} from "./adapters/shared/config-editor.ts";
+import { shellQuote } from "./adapters/shared/hook-wire.ts";
+import type { BuiltinHarnessId, FileEditRecord } from "./adapters/types.ts";
 import type { Paths } from "./paths.ts";
+import { readJson, writeJsonAtomic } from "./shared/fsx.ts";
 import { layout } from "./shared/layout.ts";
-import { readJson, writeFileAtomic, writeJsonAtomic } from "./shared/fsx.ts";
+
+export { sha256File };
 
 export const HOOK_EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"] as const;
 
 /**
- * Claude Code runs StopFailure instead of Stop when a turn ends on an API error; Codex has no such event. Claude Code
- * also gets PostToolUse and PostToolUseFailure (a shell command that exited non-zero), which confirm that an edit
- * recorded at PreToolUse ran, so one refused at its permission prompt is never reported as made (A1-local-1). Codex
- * keeps the file-change rule.
+ * Backward-compatible event list helper used by local-topology, doctor, and tests.
  */
 export function hookEvents(harness: "claude" | "codex"): readonly string[] {
-  return harness === "claude" ? ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "StopFailure"] : HOOK_EVENTS;
+  return harness === "claude" ? ADAPTERS["claude-code"].hookEvents : ADAPTERS.codex.hookEvents;
 }
 
-/** Events whose handler takes a tool matcher. */
 const TOOL_EVENTS = new Set(["PreToolUse", "PostToolUse", "PostToolUseFailure"]);
+
 export interface InstallOptions {
-  claude: boolean;
-  codex: boolean;
+  claude?: boolean;
+  codex?: boolean;
+  antigravity?: boolean;
+  cursor?: boolean;
+  gemini?: boolean;
+  opencode?: boolean;
+  all?: boolean;
+  noMcp?: boolean;
+  remoteMcpUrl?: string | null;
   dryRun: boolean;
   distDir: string;
   version: string;
   nodePath: string;
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface InstallRecord {
+  schema_version?: number;
   version: string;
   installed_at: string;
   node: string;
   hook_sha256: string;
+  harnesses?: BuiltinHarnessId[];
+  files?: FileEditRecord[];
   /** `skills_created`: the skills folder (CLAUDE_CONFIG_DIR/skills) did not exist before Align's first install, so
-   *  uninstall removes it when it is empty again (cycle 6). Absent in records from before: never removed. */
+   *  uninstall removes it when it is empty again. Absent in records from before: never removed. */
   claude?: { plugin: string; skills_created?: boolean };
   codex?: { hooks: string; hooks_backup: string | null; hooks_created: boolean };
 }
 
 /** The Claude Code plugin folder. `claude plugin disable align@skills-dir` turns it off without uninstalling. */
 export function pluginDir(paths: Paths): string {
-  return path.join(paths.claudeDir, "skills", "align");
+  return claudePluginDir(paths.claudeDir);
 }
 
 export function pluginHooksFile(paths: Paths): string {
-  return path.join(pluginDir(paths), "hooks", "hooks.json");
+  return claudePluginHooksFile(paths.claudeDir);
 }
 
-function isOurPlugin(paths: Paths): boolean {
-  try {
-    return fs.readFileSync(pluginHooksFile(paths), "utf8").includes(path.join(paths.alignHome, "bin", "current", "hook.js"));
-  } catch {
-    return false;
-  }
-}
-
-/** Claude Code's PreToolUse says the plugin installs PostToolUse too, so the hook counts an edit only once that hook
- *  saw its own call run, from the session's first call (E2E acycle2 A2-local-1). */
-export const POST_FLAG = "--post-tool-use";
+/** Claude Code's PreToolUse says the plugin installs PostToolUse too. */
+export const POST_FLAG = CLAUDE_POST_FLAG;
 
 export function hookCommand(nodePath: string, alignHome: string, harness: "claude" | "codex", event: string): string {
-  const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-  return `${q(nodePath)} ${q(path.join(alignHome, "bin", "current", "hook.js"))} ${harness} ${event}${harness === "claude" && event === "PreToolUse" ? ` ${POST_FLAG}` : ""}`;
-}
-
-function isOurs(handler: unknown, alignHome: string): boolean {
-  const cmd = handler && typeof handler === "object" ? (handler as Record<string, unknown>).command : null;
-  return typeof cmd === "string" && cmd.includes(path.join(alignHome, "bin", "current", "hook.js"));
+  return `${shellQuote(nodePath)} ${shellQuote(path.join(alignHome, "bin", "current", "hook.js"))} ${harness} ${event}${harness === "claude" && event === "PreToolUse" ? ` ${POST_FLAG}` : ""}`;
 }
 
 /** Remove our handlers from a hooks object (Claude settings.hooks or Codex hooks.json .hooks). Returns count removed. */
 export function stripHooks(hooks: Record<string, unknown> | undefined, alignHome: string): number {
-  if (!hooks || typeof hooks !== "object") return 0;
-  let removed = 0;
-  for (const event of Object.keys(hooks)) {
-    const groups = hooks[event];
-    if (!Array.isArray(groups)) continue;
-    const kept: unknown[] = [];
-    for (const g of groups) {
-      if (!g || typeof g !== "object" || !Array.isArray((g as Record<string, unknown>).hooks)) {
-        kept.push(g);
-        continue;
-      }
-      const handlers = (g as { hooks: unknown[] }).hooks;
-      const rest = handlers.filter((h) => !isOurs(h, alignHome));
-      removed += handlers.length - rest.length;
-      if (rest.length) kept.push({ ...(g as object), hooks: rest });
-    }
-    if (kept.length) hooks[event] = kept;
-    else delete hooks[event];
-  }
-  return removed;
+  return stripMatcherGroupHooks(hooks, path.join(alignHome, "bin", "current", "hook.js"));
 }
 
 export function mergeHooks(hooks: Record<string, unknown>, alignHome: string, nodePath: string, harness: "claude" | "codex"): void {
@@ -110,72 +100,6 @@ export function mergeHooks(hooks: Record<string, unknown>, alignHome: string, no
   }
 }
 
-function backup(file: string, dryRun: boolean): string | null {
-  if (!fs.existsSync(file)) return null;
-  const dest = `${file}.align-backup-${new Date().toISOString().replace(/[:.]/g, "-")}`;
-  if (!dryRun) fs.copyFileSync(file, dest);
-  return dest;
-}
-
-/** The backups Align wrote of `file` (`<file>.align-backup-<timestamp>`). */
-function backupsOf(file: string): string[] {
-  const dir = path.dirname(file);
-  const prefix = `${path.basename(file)}.align-backup-`;
-  try {
-    return fs
-      .readdirSync(dir)
-      .filter((f) => f.startsWith(prefix))
-      .map((f) => path.join(dir, f));
-  } catch {
-    return [];
-  }
-}
-
-const jsonText = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
-
-/** JSON with keys sorted and an empty `hooks` object left out: the same content whatever its order or layout. */
-function canonical(value: unknown): string {
-  const norm = (v: unknown): unknown =>
-    Array.isArray(v) ? v.map(norm) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, norm((v as Record<string, unknown>)[k])])) : v;
-  const top = { ...(value as Record<string, unknown>) };
-  if (top.hooks && typeof top.hooks === "object" && !Object.keys(top.hooks).length) delete top.hooks;
-  return JSON.stringify(norm(top));
-}
-
-/**
- * Write `doc` (a file with Align's handlers taken out) back to `file`. When a backup Align made on install holds no
- * Align handler and the same content, its bytes are written instead, so the user's file comes back byte for byte, its
- * own layout and indentation included (cycle 5); otherwise it is written as JSON with two-space indents.
- */
-function writeRestored(file: string, doc: Record<string, unknown>, backups: string[], home: string): void {
-  const want = canonical(doc);
-  for (const b of [...backups].sort()) {
-    try {
-      const text = fs.readFileSync(b, "utf8");
-      const v = text.trim() ? (JSON.parse(text) as Record<string, unknown>) : {};
-      if (!v || typeof v !== "object" || Array.isArray(v) || stripHooks(v.hooks as Record<string, unknown>, home)) continue;
-      if (canonical(v) === want) return writeFileAtomic(file, fs.readFileSync(b), fs.existsSync(file) ? fs.statSync(file).mode & 0o777 : 0o600);
-    } catch {
-      /* not a usable backup */
-    }
-  }
-  writeJsonFile(file, doc);
-}
-
-function readJsonFile(file: string): Record<string, unknown> {
-  if (!fs.existsSync(file)) return {};
-  const text = fs.readFileSync(file, "utf8");
-  if (!text.trim()) return {};
-  const v = JSON.parse(text);
-  if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error(`${file} is not a JSON object`);
-  return v as Record<string, unknown>;
-}
-
-function writeJsonFile(file: string, value: unknown): void {
-  const mode = fs.existsSync(file) ? fs.statSync(file).mode & 0o777 : 0o600;
-  writeFileAtomic(file, jsonText(value), mode);
-}
-
 function copyDir(src: string, dest: string): void {
   fs.mkdirSync(dest, { recursive: true, mode: 0o700 });
   for (const e of fs.readdirSync(src, { withFileTypes: true })) {
@@ -186,27 +110,51 @@ function copyDir(src: string, dest: string): void {
   }
 }
 
-export function sha256File(file: string): string | null {
-  try {
-    return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-  } catch {
-    return null;
+function selectTargetHarnesses(o: InstallOptions, hPaths: ReturnType<typeof resolveHarnessPaths>, env: NodeJS.ProcessEnv): BuiltinHarnessId[] {
+  const explicit: BuiltinHarnessId[] = [];
+  if (o.claude) explicit.push("claude-code");
+  if (o.codex) explicit.push("codex");
+  if (o.antigravity) explicit.push("antigravity");
+  if (o.cursor) explicit.push("cursor");
+  if (o.gemini) explicit.push("gemini-cli");
+  if (o.opencode) explicit.push("opencode");
+  if (explicit.length) return explicit;
+
+  if (o.all) {
+    const detected = detectAllHarnesses(hPaths, env);
+    const found = ALL_ADAPTERS.filter((a) => detected[a.id].installed).map((a) => a.id);
+    return found.length ? found : ["claude-code", "codex"];
   }
+
+  // Default (no flags): preserve 100% backward compatibility with Claude Code + Codex.
+  return ["claude-code", "codex"];
 }
 
 export function install(paths: Paths, o: InstallOptions): { lines: string[]; record: InstallRecord } {
+  const env = o.env ?? process.env;
   const home = paths.alignHome;
+  const hPaths = resolveHarnessPaths(paths, env);
   const lines: string[] = [];
   const say = (s: string) => lines.push(s);
   const prev = readJson<InstallRecord>(layout.install(home));
+
+  const targets = selectTargetHarnesses(o, hPaths, env);
+  const prevHarnesses = new Set<BuiltinHarnessId>(prev?.harnesses ?? []);
+  if (prev?.claude) prevHarnesses.add("claude-code");
+  if (prev?.codex) prevHarnesses.add("codex");
+
   const record: InstallRecord = {
+    schema_version: 2,
     version: o.version,
     installed_at: new Date().toISOString(),
     node: o.nodePath,
     hook_sha256: sha256File(path.join(o.distDir, "hook.js")) || "",
+    harnesses: [...new Set([...prevHarnesses, ...targets])],
+    files: [...(prev?.files ?? [])],
     ...(prev?.claude ? { claude: prev.claude } : {}),
     ...(prev?.codex ? { codex: prev.codex } : {}),
   };
+
   const binDir = path.join(home, "bin", o.version);
   const current = path.join(home, "bin", "current");
   say(`${o.dryRun ? "Would copy" : "Copying"} ${o.distDir} to ${binDir} and point ${current} at it.`);
@@ -220,120 +168,111 @@ export function install(paths: Paths, o: InstallOptions): { lines: string[]; rec
     fs.renameSync(tmp, current);
   }
 
-  if (o.claude) {
-    const dir = pluginDir(paths);
-    if (fs.existsSync(dir) && !isOurPlugin(paths)) throw new Error(`${dir} exists and is not Align's plugin; move it and run align install again`);
-    // Whether this install makes the skills folder: kept from the first install, so a reinstall does not claim it.
-    const skillsCreated = prev?.claude ? !!prev.claude.skills_created : !fs.existsSync(path.dirname(dir));
-    const hooks: Record<string, unknown> = {};
-    mergeHooks(hooks, home, o.nodePath, "claude");
-    say(`${o.dryRun ? "Would install" : "Installed"} the Align plugin for Claude Code at ${dir} (hooks ${hookEvents("claude").join(", ")}; tool events matcher "*"). New sessions load it; \`claude plugin disable align@skills-dir\` turns it off.`);
-    if (!o.dryRun) {
-      fs.mkdirSync(path.join(dir, ".claude-plugin"), { recursive: true });
-      fs.mkdirSync(path.join(dir, "hooks"), { recursive: true });
-      writeJsonFile(path.join(dir, ".claude-plugin", "plugin.json"), {
-        name: "align",
-        description: "Gives shared sessions their Align goal and enforces stops from the Align workspace. Hooks only.",
-        version: o.version,
-        author: { name: "Liminal" },
-      });
-      writeJsonFile(pluginHooksFile(paths), { hooks });
+  const editor = new ConfigEditor(home);
+  const hookJs = path.join(home, "bin", "current", "hook.js");
+  const mcpStdioJs = path.join(home, "bin", "current", "supervision", "mcp", "stdio.js");
+
+  const editsByPath = new Map<string, FileEditRecord>((record.files ?? []).map((e) => [e.path, e]));
+  const warnings: string[] = [];
+  const actions: string[] = [];
+
+  for (const id of targets) {
+    const adapter = ADAPTERS[id];
+    const res = adapter.install({
+      paths: hPaths,
+      env,
+      alignHome: home,
+      nodePath: o.nodePath,
+      hookJs,
+      mcpStdioJs,
+      remoteMcpUrl: o.remoteMcpUrl ?? null,
+      version: o.version,
+      installMcp: o.noMcp ? false : Boolean(o.remoteMcpUrl),
+      dryRun: o.dryRun,
+      editor,
+      prevRecord: prev as Record<string, unknown> | null,
+    });
+    lines.push(...res.lines);
+    warnings.push(...res.warnings);
+    actions.push(...res.actionsNeeded);
+    for (const edit of res.edits) {
+      const prior = editsByPath.get(edit.path);
+      // Preserve earliest existed/backup provenance across reinstalls so uninstall knows whether Align created the file.
+      editsByPath.set(edit.path, prior ? { ...edit, existed: prior.existed, backup: prior.backup ?? edit.backup } : edit);
     }
-    // Handlers an earlier Align merged into settings.json would run a second time next to the plugin's.
-    const file = path.join(paths.claudeDir, "settings.json");
-    if (fs.existsSync(file)) {
-      const settings = readJsonFile(file);
-      const removed = stripHooks(settings.hooks as Record<string, unknown>, home);
-      if (removed) {
-        if (settings.hooks && !Object.keys(settings.hooks as object).length) delete settings.hooks;
-        const b = backup(file, o.dryRun);
-        if (!o.dryRun) writeJsonFile(file, settings);
-        say(`${o.dryRun ? "Would remove" : "Removed"} ${removed} hook handlers an earlier Align added to ${file} (backup ${b}).`);
-      }
+    if (id === "claude-code" && res.legacyRecord) {
+      record.claude = res.legacyRecord as InstallRecord["claude"];
     }
-    record.claude = { plugin: dir, ...(skillsCreated ? { skills_created: true } : {}) };
+    if (id === "codex" && res.legacyRecord) {
+      record.codex = res.legacyRecord as InstallRecord["codex"];
+    }
   }
 
-  if (o.codex) {
-    const hooksFile = path.join(paths.codexHome, "hooks.json");
-    const existedBefore = fs.existsSync(hooksFile);
-    const doc = readJsonFile(hooksFile);
-    const hooks = (doc.hooks && typeof doc.hooks === "object" ? doc.hooks : {}) as Record<string, unknown>;
-    mergeHooks(hooks, home, o.nodePath, "codex");
-    doc.hooks = hooks;
-    // A reinstall that changes nothing writes nothing, so it leaves no backup either.
-    const same = existedBefore && fs.readFileSync(hooksFile, "utf8") === jsonText(doc);
-    const hb = same ? null : backup(hooksFile, o.dryRun);
-    if (same) say(`Codex hooks in ${hooksFile} are already up to date.`);
-    else say(`${o.dryRun ? "Would merge" : "Merged"} Codex hooks (SessionStart, UserPromptSubmit, PreToolUse matcher "*", Stop) into ${hooksFile}${hb ? `; backup ${hb}` : ""}.`);
-    say("  Codex will list the new hooks as needing review. Open /hooks in Codex and trust them; Align never writes trust entries.");
-    const configFile = path.join(paths.codexHome, "config.toml");
-    if (fs.existsSync(configFile) && /^\s*hooks\s*=\s*false/m.test(fs.readFileSync(configFile, "utf8"))) {
-      say("  Warning: config.toml sets hooks = false under [features]; Codex will not run any hooks until that is removed.");
-    }
-    if (!o.dryRun && !same) {
-      fs.mkdirSync(paths.codexHome, { recursive: true });
-      writeJsonFile(hooksFile, doc);
-    }
-    record.codex = {
-      hooks: hooksFile,
-      hooks_backup: prev?.codex?.hooks_backup ?? hb ?? null,
-      hooks_created: prev?.codex ? prev.codex.hooks_created : !existedBefore,
-    };
+  for (const w of warnings) {
+    if (!lines.some((l) => l.includes(w))) say(`  Warning: ${w}`);
+  }
+  if (actions.length && targets.some((t) => t !== "claude-code" && t !== "codex")) {
+    say("One-time actions needed:");
+    for (const a of actions) say(`  - ${a}`);
   }
 
+  record.files = [...editsByPath.values()];
   if (!o.dryRun) writeJsonAtomic(layout.install(home), record);
   return { lines, record };
 }
 
-export function uninstall(paths: Paths, opts: { purge: boolean }): string[] {
+export function uninstall(paths: Paths, opts: { purge: boolean; env?: NodeJS.ProcessEnv }): string[] {
+  const env = opts.env ?? process.env;
   const home = paths.alignHome;
+  const hPaths = resolveHarnessPaths(paths, env);
   const lines: string[] = [];
   const rec = readJson<InstallRecord>(layout.install(home));
-  if (isOurPlugin(paths)) {
-    fs.rmSync(pluginDir(paths), { recursive: true, force: true });
-    lines.push(`Removed the Align plugin for Claude Code (${pluginDir(paths)}).`);
+  const editor = new ConfigEditor(home);
+  const allEdits = rec?.files ?? [];
+
+  // Run uninstall for every installed adapter (plus Claude Code and Codex always for v1 compatibility).
+  const toUninstall = new Set<BuiltinHarnessId>(["claude-code", "codex"]);
+  for (const h of rec?.harnesses ?? []) toUninstall.add(h);
+  for (const e of allEdits) toUninstall.add(e.harness);
+
+  for (const id of toUninstall) {
+    const adapter = ADAPTERS[id];
+    if (!adapter) continue;
+    const harnessEdits = allEdits.filter((e) => e.harness === id);
+    const removed = adapter.uninstall({
+      paths: hPaths,
+      alignHome: home,
+      editor,
+      edits: harnessEdits,
+      prevRecord: rec as Record<string, unknown> | null,
+    });
+    lines.push(...removed);
   }
-  // The skills folder Align's install made goes too, when nothing else is in it (cycle 6).
-  const skills = path.dirname(pluginDir(paths));
-  if (rec?.claude?.skills_created) {
-    try {
-      if (!fs.readdirSync(skills).length) {
-        fs.rmdirSync(skills);
-        lines.push(`Removed ${skills}, which Align's install created and is empty now.`);
-      }
-    } catch {
-      /* gone already, or not empty */
+
+  // Clean up any remaining Align backup files on known config targets.
+  const trackedFiles = new Set<string>([
+    path.join(paths.claudeDir, "settings.json"),
+    rec?.codex?.hooks || path.join(paths.codexHome, "hooks.json"),
+    path.join(hPaths.geminiConfigDir, "hooks.json"),
+    path.join(hPaths.cursorDir, "hooks.json"),
+    hPaths.geminiSettingsFile,
+    ...allEdits.map((e) => e.path),
+  ]);
+  const removedBackups: string[] = [...editor.cleanedBackups];
+  for (const f of trackedFiles) {
+    for (const b of backupsOf(f)) {
+      fs.rmSync(b, { force: true });
+      if (!removedBackups.includes(b)) removedBackups.push(b);
     }
   }
-  // Uninstall removes only Align's own handlers, so the files end as the user's own again: the backups Align made of
-  // them on install are no longer needed and go too (no new backup is written).
-  const claudeFile = path.join(paths.claudeDir, "settings.json");
-  if (fs.existsSync(claudeFile)) {
-    const s = readJsonFile(claudeFile);
-    const removed = stripHooks(s.hooks as Record<string, unknown>, home);
-    if (s.hooks && !Object.keys(s.hooks as object).length) delete s.hooks;
-    if (removed) {
-      writeRestored(claudeFile, s, backupsOf(claudeFile), home);
-      lines.push(`Removed ${removed} Align hook handlers from ${claudeFile}.`);
-    }
+  if (removedBackups.length) {
+    lines.push(`Removed ${removedBackups.length} backup file(s) Align made when installing (${removedBackups.map((b) => path.basename(b)).join(", ")}).`);
   }
-  const codexHooks = rec?.codex?.hooks || path.join(paths.codexHome, "hooks.json");
-  if (fs.existsSync(codexHooks)) {
-    const d = readJsonFile(codexHooks);
-    const removed = stripHooks(d.hooks as Record<string, unknown>, home);
-    if (removed) {
-      const createdByUs = !!rec?.codex?.hooks_created;
-      const empty = Object.keys(d).every((k) => k === "hooks") && !Object.keys((d.hooks as object) || {}).length;
-      if (createdByUs && empty) fs.rmSync(codexHooks, { force: true });
-      else writeRestored(codexHooks, d, backupsOf(codexHooks), home);
-      lines.push(`Removed ${removed} Align hook handlers from ${codexHooks}${createdByUs && empty ? " (file deleted; Align created it)" : ""}.`);
-    }
+
+  for (const name of ["context-cost", "budgets-cache", "budget-attribution", "budget-shown"]) {
+    fs.rmSync(path.join(home, name), { recursive: true, force: true });
   }
-  const backups = [...backupsOf(claudeFile), ...backupsOf(codexHooks)];
-  for (const b of backups) fs.rmSync(b, { force: true });
-  if (backups.length) lines.push(`Removed ${backups.length} backup file(s) Align made when installing (${backups.map((b) => path.basename(b)).join(", ")}).`);
-  for (const name of ["context-cost", "budgets-cache", "budget-attribution", "budget-shown"]) fs.rmSync(path.join(home, name), { recursive: true, force: true });
+
   if (opts.purge) {
     fs.rmSync(home, { recursive: true, force: true });
     lines.push(`Deleted ${home} (local ledger, keys and tokens).`);

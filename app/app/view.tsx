@@ -24,6 +24,7 @@ export default function Home({ me, creation }: { me: Me; creation: CreationOptio
   const list = useApi<{ workspaces: WsSummary[]; deleted: DeletedWs[] }>("/api/v2/workspaces");
   const [name, setName] = useState("");
   const [code, setCode] = useState("");
+  const [highlightSample] = useState(() => typeof window !== "undefined" && new URLSearchParams(window.location.search).get("sample") === "1");
   const act = useAction();
   const sample = useAction();
   // Restoring needs a sign-in from the last 15 minutes: a 403 reauth_required shows Sign in again (useAction keeps it).
@@ -74,6 +75,7 @@ export default function Home({ me, creation }: { me: Me; creation: CreationOptio
       )}
       {/* Where a workspace needs a creation code, the code goes to the person's real workspace: no sample offer. */}
       {list.data && list.data.workspaces.length === 0 && !creation.closed && !creation.needsCode && (
+        <div className={highlightSample ? "rounded-(--radius-l) ring-1 ring-(--accent-text)" : undefined} data-sample-highlight={highlightSample ? "1" : undefined}>
         <Panel title="Try Align with a sample" actions={<Pill tone="violet">Fictional</Pill>}>
           <p className="mb-3 max-w-prose text-[15px] text-(--text-2)">
             Northstar is a made-up company with a company goal, two team goals that contribute to it and a change request waiting for a decision. You own all of it, so you can try every step. It is an ordinary workspace you can delete from its People tab.
@@ -93,6 +95,7 @@ export default function Home({ me, creation }: { me: Me; creation: CreationOptio
           {!bot.ready && <Note>Complete the check under &quot;Or start your own&quot; first.</Note>}
           <Err>{sample.error}</Err>
         </Panel>
+        </div>
       )}
       {restore.reauth && (
         <SignInAgain me={me} next="/app">

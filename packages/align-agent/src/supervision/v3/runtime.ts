@@ -5,28 +5,32 @@ import fs from "node:fs";
 import path from "node:path";
 import { Broker } from "./broker.ts";
 import type { BrokerPorts } from "./broker.ts";
-import { keyFingerprint, loadV3Config, readOpenAIKey } from "./config.ts";
+import { keyFingerprint, loadV3Config, readProviderKey } from "./config.ts";
 import { closeAllOpen } from "./conversations.ts";
 import { consumeGrant, loadOrCreateIssuerKey } from "./grants.ts";
 import type { IssuerKeys } from "./grants.ts";
 import { swiftHelper } from "./helper.ts";
 import { expireUndo } from "./land.ts";
+import { createProvider, LOCAL_NO_KEY_ID } from "./provider.ts";
+import type { ReviewProvider } from "./provider.ts";
 import { pruneTransferBlobs, recordTransfer, TRANSFER_KEEP_MS, updateTransferOutcome } from "./receipts.ts";
 import { loadRunnerConfig, Runner } from "./runner.ts";
 import type { StopReport } from "./runner.ts";
-import { actualMicros, keepSpend, keepStaleReservations, releaseSpend, reserveSpend, settleSpend, worstCaseMicros } from "./spend.ts";
+import { actualMicros, actualUsageMicros, keepSpend, keepStaleReservations, releaseSpend, reserveSpend, settleSpend, worstCaseMicros } from "./spend.ts";
 import { pruneSnapshotCache } from "./snapshot.ts";
 import { openV3Store } from "./store.ts";
 import type { V3Db } from "./store.ts";
-import { httpsTransport } from "./transport.ts";
+import { directTransport } from "./transport.ts";
 import { V3Refusal } from "./types.ts";
 import type { HelperPort, Transport, V3Config } from "./types.ts";
+import { pruneStaleWorktrees, WORKTREE_STALE_MS } from "./worktree-preview.ts";
 
 export interface V3Runtime {
   readonly cfg: V3Config;
   readonly db: V3Db;
   readonly keys: IssuerKeys;
   readonly helper: HelperPort;
+  readonly provider: ReviewProvider;
   readonly transport: Transport;
   readonly broker: Broker;
   /** Posts one quiet desktop notification the first time it is called with a key, and nothing after that. */
@@ -99,6 +103,7 @@ export function sweepRetention(rt: Pick<V3Runtime, "cfg" | "db">): { blobs: numb
   try { done.blobs = pruneTransferBlobs(rt.db, rt.cfg.home, TRANSFER_KEEP_MS, now); } catch { /* next sweep */ }
   try { done.undo = expireUndo(rt.db, rt.cfg.home, now); } catch { /* next sweep */ }
   try { done.cache = pruneSnapshotCache(path.join(rt.cfg.home, "cache"), TRANSFER_KEEP_MS, now); } catch { /* next sweep */ }
+  try { pruneStaleWorktrees(rt.cfg.home, WORKTREE_STALE_MS, now); } catch { /* next sweep */ }
   return done;
 }
 
@@ -115,7 +120,9 @@ export function createRuntime(options: RuntimeOptions = {}): V3Runtime {
         "Check free disk space and the permissions of the Align folder, then start Align again.");
     }
   }
-  const transport = options.transport ?? httpsTransport({ readKey: () => readOpenAIKey(cfg.home, env) });
+  const provider = createProvider(cfg.destination, { allowLan: cfg.allowLan });
+  const readKey = (): string | null => readProviderKey(cfg.home, cfg.destination.provider, env);
+  const transport = options.transport ?? directTransport(provider, { readKey, allowLan: cfg.allowLan });
   const helper = options.helper ?? swiftHelper({
     binary: helperBinaryPath(cfg), keyPath: helperKeyPath(cfg), tmpDir: path.join(cfg.home, "tmp"),
   });
@@ -127,7 +134,8 @@ export function createRuntime(options: RuntimeOptions = {}): V3Runtime {
     keepSpend: (id) => { if (!keepSpend(db, id)) throw new Error("spend was not kept"); },
     releaseSpend: (id) => { if (!releaseSpend(db, id)) throw new Error("spend was not released"); },
     worstCaseMicros: (inputBytes, maxOutputTokens) => worstCaseMicros(cfg, inputBytes, maxOutputTokens),
-    actualMicros: (inputTokens, outputTokens) => actualMicros(cfg, inputTokens, outputTokens),
+    actualMicros: (inputTokens, outputTokens, usage) => actualMicros(cfg, inputTokens, outputTokens, usage),
+    actualUsageMicros: (usage) => actualUsageMicros(cfg, usage),
     recordTransfer: (row, bytes, now) => recordTransfer(db, cfg.home, row, bytes, now),
     updateTransfer: (id, patch) => { if (!updateTransferOutcome(db, id, patch)) throw new Error("transfer was not updated"); },
   };
@@ -136,28 +144,30 @@ export function createRuntime(options: RuntimeOptions = {}): V3Runtime {
   let runner: Runner | null = options.runner ?? null;
   const cache = new Map<string, unknown>();
   return Object.freeze({
-    cfg, db, keys, helper, transport,
-    broker: new Broker(ports, cfg, transport),
+    cfg, db, keys, helper, provider, transport,
+    broker: new Broker(ports, cfg, transport, provider),
     notifyOnce: (key: string, title: string, text: string) => {
       if (notified.has(key)) return;
       notified.add(key);
       try { notify(title, text); } catch { /* A notification is a courtesy. */ }
     },
     paused: () => fs.existsSync(pauseMarker(cfg)),
-    hasKey: () => options.transport !== undefined || readOpenAIKey(cfg.home, env) !== null,
+    hasKey: () => options.transport !== undefined || !provider.requiresKey || readKey() !== null,
     keyId: () => {
       // A rule is bound to the key its requests go out with. A supplied transport that sends with a key of its own
       // says which one. One that holds no key leaves the key stored here, or a fixed name when there is none.
       if (options.transport?.keyId) return options.transport.keyId();
-      const key = readOpenAIKey(cfg.home, env);
-      return key !== null ? keyFingerprint(key) : options.transport !== undefined ? "supplied-transport" : null;
+      const key = readKey();
+      if (key !== null) return keyFingerprint(key);
+      if (!provider.requiresKey) return LOCAL_NO_KEY_ID;
+      return options.transport !== undefined ? "supplied-transport" : null;
     },
     runner: () => {
       if (runner) return runner;
       const found = loadRunnerConfig(cfg.home, env);
       if (!found) {
         throw new V3Refusal("runner_unavailable", "No container runtime was found, so Align cannot run changes in a sealed container.",
-          "Start Docker, Colima or OrbStack, then ask again.");
+          "Start Docker, Colima or OrbStack and run `align sandbox setup`, or call align_change without test_command to use Tier 1 instant mode.");
       }
       runner = new Runner(found);
       return runner;
@@ -180,6 +190,7 @@ export function createRuntime(options: RuntimeOptions = {}): V3Runtime {
 export function pause(cfg: V3Config, env: NodeJS.ProcessEnv = process.env): StopReport {
   fs.mkdirSync(cfg.home, { recursive: true, mode: 0o700 });
   fs.writeFileSync(pauseMarker(cfg), `${new Date(cfg.now()).toISOString()}\n`, { mode: 0o600 });
+  try { pruneStaleWorktrees(cfg.home, 0, cfg.now()); } catch { /* best-effort cleanup */ }
   const found = loadRunnerConfig(cfg.home, env);
   return found ? new Runner(found).stopAll() : { confirmed: true, remaining: [] };
 }

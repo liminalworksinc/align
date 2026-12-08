@@ -3,10 +3,20 @@
 
 export interface ExactBytes { readonly sha256: string; readonly byteLength: number }
 
+export type ProviderKind = "openai" | "anthropic" | "openai-compatible";
+export type ApprovalAssurance = "touch-id" | "passkey" | "software-key";
+export type ApprovalKeyAlg = "ecdsa-p256" | "ed25519";
+export type ExecutionTier = "patch_worktree" | "sealed_container";
+export type ExecutionPreference = "auto" | "no_docker" | "docker_only";
+
 /** The one external destination a rule can name. Every field is shown to the person and bound into the rule. */
 export interface Destination {
-  readonly provider: "openai";
+  readonly provider: ProviderKind;
+  /** "http" is permitted only for verified loopback (127.0.0.1, ::1, localhost). Omitted means "https". */
+  readonly scheme?: "https" | "http";
   readonly host: string;
+  /** Explicit port (443 default for https). Omitted means the default port for the scheme. */
+  readonly port?: number;
   readonly path: string;
   readonly account: string;
   readonly model: string;
@@ -33,12 +43,26 @@ export interface V3Limits {
   readonly challengeMs: number;
 }
 
-export interface V3Prices {
+export interface V3PriceCard {
   /** Picodollars per token (USD per million tokens * 1e6), the unit spend/prices.ts uses. */
   readonly inputPicoPerToken: number;
   readonly outputPicoPerToken: number;
+  readonly cacheReadPicoPerToken?: number;
+  readonly cacheWrite5mPicoPerToken?: number;
+  readonly cacheWrite1hPicoPerToken?: number;
+  readonly cacheWritePicoPerToken?: number;
+}
+
+export interface V3Prices extends V3PriceCard {
   /** True when the model had no row and the highest known price was used. */
   readonly assumed: boolean;
+  /** True for verified loopback endpoints metered at $0.00 (local unmetered). */
+  readonly localFree?: boolean;
+  /** Optional long-context rate card when total prompt tokens exceed `inputTokens`. */
+  readonly over?: {
+    readonly inputTokens: number;
+    readonly rates: V3PriceCard;
+  };
 }
 
 export interface V3Config {
@@ -48,6 +72,10 @@ export interface V3Config {
   readonly limits: V3Limits;
   readonly prices: V3Prices;
   readonly now: () => number;
+  /** Optional execution tier preference for align_change (patch_worktree vs sealed_container). */
+  readonly executionPreference?: ExecutionPreference;
+  /** True only when the user explicitly opted into HTTPS to private RFC1918 / ULA LAN hosts. */
+  readonly allowLan?: boolean;
 }
 
 // ---- Redaction -------------------------------------------------------------------------------------------------
@@ -204,7 +232,9 @@ export type GrantCheck = "ok" | "invalid" | "expired" | "used" | "mismatch";
 export type SendState = "no_send" | "sent" | "unknown";
 export interface TransportResult { readonly send: SendState; readonly status: number | null; readonly body: Buffer | null }
 export interface Transport {
+  readonly scheme?: "https" | "http";
   readonly host: string;
+  readonly port?: number;
   readonly path: string;
   /**
    * beforeWrite runs once the socket is connected, immediately before the body is written. False aborts with no_send.
@@ -220,13 +250,34 @@ export interface Transport {
 /** What the transport knows at the moment of the write. */
 export interface WireFacts { readonly keyId: string }
 export interface ToolCall { readonly id: string; readonly name: string; readonly arguments: string }
+
+/** Provider-neutral conversation message used across review and change loops. */
+export type ConversationMessage =
+  | { readonly role: "user"; readonly text: string }
+  | { readonly role: "assistant"; readonly text: string; readonly toolCalls?: readonly ToolCall[]; readonly opaqueState?: readonly unknown[] }
+  | { readonly role: "tool_result"; readonly callId: string; readonly toolName: string; readonly output: string };
+
+/** Provider-neutral token usage including prompt cache read/write tiers. */
+export interface TokenUsage {
+  readonly inputTokens: number | null;
+  readonly outputTokens: number | null;
+  readonly cacheReadTokens?: number;
+  readonly cacheWrite5mTokens?: number;
+  readonly cacheWrite1hTokens?: number;
+  readonly cacheWriteUnsplitTokens?: number;
+}
+
 export interface ModelResponse {
   readonly text: string;
   readonly toolCalls: readonly ToolCall[];
   /** Output items to resend verbatim on the next step of a tool loop. */
   readonly outputItems: readonly unknown[];
+  /** Provider-specific opaque state (e.g. OpenAI reasoning items, Anthropic thinking/redacted_thinking blocks). */
+  readonly opaqueState?: readonly unknown[];
   readonly inputTokens: number | null;
   readonly outputTokens: number | null;
+  /** Optional structured token usage including cache tiers. */
+  readonly usage?: TokenUsage;
   /** True when the model stopped at the output limit. */
   readonly truncated?: boolean;
 }

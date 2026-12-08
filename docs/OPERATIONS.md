@@ -56,6 +56,8 @@ The CLI and its hooks require Node.js 24 or later and refuse an older Node with 
 - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`: Optional Google sign-in provider.
 - `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`: Optional GitHub sign-in provider.
 - `ALIGN_SESSION_MAX_DAYS`: Absolute session cap, `1` to `365` days, default `30` (local mode ignores a bad value).
+- `ALIGN_V3_RELAY`: Teammate Inbox live relay switch. Defaults to on in local mode when unset or empty; set `0` to disable (any other non-empty value fails closed to off).
+- `ALIGN_SCHEMA_MAX`: Database schema ceiling (`36` to `38`). Defaults to `38` in local mode so Teammate Inbox works out of the box.
 
 **Test-only settings** (refused in hosted mode):
 
@@ -128,7 +130,7 @@ The server refuses to start unless these are set:
 | `ALIGN_DATA_DIR` | An absolute path outside the app directory (the volume) |
 | Sign-in | `ALIGN_EMAIL_API_URL` (https), `ALIGN_EMAIL_API_KEY` and `ALIGN_EMAIL_FROM`, or a Google or GitHub client |
 
-`ALIGN_FIRST_OWNER_EMAIL` lets one address make the first account by email code, and its first workspace needs no creation code; after that, an email code signs in only an existing account, someone with a pending invite, or someone with an unused creation code bound to their address. `ALIGN_SESSION_MAX_DAYS` (optional, `1` to `365`, default `30`) caps how long a sign-in lasts; hosted mode startup refuses any other value. Passkeys use the public host as their relying party, so changing `ALIGN_PUBLIC_ORIGIN`'s host makes existing passkeys unusable. See [docs/HOSTING.md](HOSTING.md) for the Docker image, the volume, and the deploy steps.
+`ALIGN_FIRST_OWNER_EMAIL` lets one address make the first account by email code, and its first workspace needs no creation code; after that, an email code signs in an existing account, someone with a pending invite, someone with an unused creation code bound to their address, or (when `ALIGN_CREATION=open`) any non-disposable email address. `ALIGN_SESSION_MAX_DAYS` (optional, `1` to `365`, default `30`) caps how long a sign-in lasts; hosted mode startup refuses any other value. Passkeys use the public host as their relying party, so changing `ALIGN_PUBLIC_ORIGIN`'s host makes existing passkeys unusable. See [docs/HOSTING.md](HOSTING.md) for the Docker image, the volume, and the deploy steps.
 
 ### Workspace creation and abuse controls
 
@@ -143,6 +145,8 @@ Hosted mode only; local mode ignores all of these:
 | `ALIGN_MAX_SESSIONS_PER_DEVICE_DAY` | `500` | New shared sessions per computer in any 24 hours (`session_cap`) |
 | `ALIGN_TURNSTILE_SITE_KEY`, `ALIGN_TURNSTILE_SECRET_KEY` | unset | Cloudflare Turnstile on email-code sign-in, access requests, and workspace creation (both or neither; without them the server logs one warning) |
 | `ALIGN_TURNSTILE_VERIFY_URL` | Cloudflare's | The siteverify URL (https; tests point it at a stub) |
+| `ALIGN_V3_RELAY` | unset (off) | Teammate Inbox live relay switch in hosted mode: strictly opt-in (`1` enables; `0`, unset, or any other value keeps it off) |
+| `ALIGN_SCHEMA_MAX` | `36` | Database schema ceiling (`36` to `38`) in hosted mode; set `38` alongside `ALIGN_V3_RELAY=1` when enabling the live relay |
 
 `ALIGN_FOLLOW_UP_URL` (both modes, optional) is the decision value card's follow-up link on an approved Goal proposal: an `https` URL without credentials or a non-default port, or a `mailto:` with one address and only a subject. When it is unset, hosted mode links to its own `/app/request-access?interest=evaluate&via=value_card` and local mode shows no link; when it is set but not one of those, the card shows no link and the server logs one warning at startup.
 

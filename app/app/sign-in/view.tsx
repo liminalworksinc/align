@@ -187,11 +187,34 @@ export default function SignIn({ next, options, email: email0, code: code0 }: { 
             }}
           >
             <Field label="Email">
-              <Input type="email" name="email" value={email} onChange={(e) => setEmail(e.target.value)} required autoComplete={passkeys ? "email webauthn" : "email"} maxLength={320} />
+              <Input
+                type="email"
+                name="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                required
+                autoComplete={passkeys ? "email webauthn" : "email"}
+                placeholder={options.local ? "owner@align.localhost" : undefined}
+                maxLength={320}
+              />
             </Field>
-            <Btn type="submit" disabled={busy || !email.trim() || !bot.ready}>
-              Send code
-            </Btn>
+            <div className="flex flex-wrap items-center gap-2">
+              <Btn type="submit" disabled={busy || !email.trim() || !bot.ready}>
+                Send code
+              </Btn>
+              {options.local && email.trim().toLowerCase() !== "owner@align.localhost" && (
+                <Btn
+                  kind="secondary"
+                  disabled={busy}
+                  onClick={() => {
+                    setEmail("owner@align.localhost");
+                    setError(null);
+                  }}
+                >
+                  Fill local owner
+                </Btn>
+              )}
+            </div>
           </form>
         )}
         {options.email && step === "code" && (

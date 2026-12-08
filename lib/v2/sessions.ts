@@ -17,6 +17,15 @@ import { homeTeamId } from "./spend-home";
 import { budgetBurn, budgetStamp } from "./budgets";
 import { shareAgainText, shareAgainWords, sharingStoppedText } from "./share-again.mts";
 import { b64url, iso, nonNegInt, oneOf, optInt, optOneOf, optStr, str, type Body } from "./validate";
+import {
+  CANONICAL_HARNESSES,
+  ENFORCEMENT_TIERS,
+  METERING_FIDELITIES,
+  normalizeHarness,
+  type CanonicalHarness,
+  type EnforcementTier,
+  type MeteringFidelity,
+} from "./core.mts";
 import { EPOCH_ORIGINS, type EpochOrigin } from "./epoch-origin.mts";
 
 // Shared sessions, binding epochs and usage. docs/v2/WIRE.md "Shared sessions".
@@ -30,7 +39,7 @@ export interface SessionRow {
   session_key: string;
   user_id: string;
   device_id: string | null;
-  harness: "claude-code" | "codex";
+  harness: CanonicalHarness;
   repo_key: string;
   repo_alias: string | null;
   title: string | null;
@@ -46,8 +55,94 @@ export interface SessionRow {
   conflicts: number;
   work_signals: number | null;
   analysis_deleted_at: string | null;
+  enforcement_tier?: EnforcementTier | null;
+  metering_fidelity?: MeteringFidelity | null;
+  bypasses_pre_tool_json?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+interface DefaultHarnessCapabilities {
+  enforcement_tier: EnforcementTier;
+  metering_fidelity: MeteringFidelity;
+  bypasses_pre_tool: readonly string[];
+}
+
+const DEFAULT_HARNESS_CAPABILITIES: Readonly<Record<CanonicalHarness, DefaultHarnessCapabilities>> = {
+  "claude-code": { enforcement_tier: "hard_fail_closed", metering_fidelity: "exact_tokens", bypasses_pre_tool: [] },
+  codex: { enforcement_tier: "hard_fail_closed", metering_fidelity: "exact_tokens", bypasses_pre_tool: ["web_search"] },
+  antigravity: { enforcement_tier: "hard_fail_closed", metering_fidelity: "exact_tokens", bypasses_pre_tool: [] },
+  cursor: { enforcement_tier: "hard_fail_closed", metering_fidelity: "partial_unmetered", bypasses_pre_tool: [] },
+  "gemini-cli": { enforcement_tier: "hard_fail_closed", metering_fidelity: "exact_tokens", bypasses_pre_tool: [] },
+  opencode: { enforcement_tier: "hard_fail_closed", metering_fidelity: "plugin_reported", bypasses_pre_tool: [] },
+};
+
+const MAX_BYPASS_ITEMS = 20;
+const MAX_BYPASS_ITEM_LEN = 64;
+
+function hasCapabilityColumns(): boolean {
+  return (get<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0) >= 39;
+}
+
+function parseBypassList(raw: unknown, fieldName: string): string[] {
+  let list: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      list = JSON.parse(raw);
+    } catch {
+      throw badRequest(`${fieldName} must be valid JSON array of tool names`);
+    }
+  }
+  if (!Array.isArray(list)) throw badRequest(`${fieldName} must be an array of tool names`);
+  if (list.length > MAX_BYPASS_ITEMS) throw badRequest(`${fieldName} may have at most ${MAX_BYPASS_ITEMS} items`);
+  const out: string[] = [];
+  for (const item of list) {
+    if (typeof item !== "string") throw badRequest(`each entry in ${fieldName} must be a string`);
+    const cleaned = item.trim();
+    if (!cleaned || cleaned.length > MAX_BYPASS_ITEM_LEN) {
+      throw badRequest(`each entry in ${fieldName} must be 1 to ${MAX_BYPASS_ITEM_LEN} characters`);
+    }
+    if (!out.includes(cleaned)) out.push(cleaned);
+  }
+  return out;
+}
+
+function parseSessionCapabilities(b: Body): {
+  enforcement_tier: EnforcementTier | null;
+  metering_fidelity: MeteringFidelity | null;
+  bypasses_pre_tool_json: string | null;
+} {
+  const nested = b.capabilities && typeof b.capabilities === "object" && !Array.isArray(b.capabilities) ? (b.capabilities as Body) : null;
+  const src: Body = nested ? { ...nested, ...b } : b;
+  const enforcement_tier = optOneOf(src, "enforcement_tier", ENFORCEMENT_TIERS);
+  const metering_fidelity = optOneOf(src, "metering_fidelity", METERING_FIDELITIES);
+  let bypasses_pre_tool_json: string | null = null;
+  if (src.bypasses_pre_tool !== undefined && src.bypasses_pre_tool !== null) {
+    bypasses_pre_tool_json = JSON.stringify(parseBypassList(src.bypasses_pre_tool, "bypasses_pre_tool"));
+  } else if (src.bypasses_pre_tool_json !== undefined && src.bypasses_pre_tool_json !== null) {
+    bypasses_pre_tool_json = JSON.stringify(parseBypassList(src.bypasses_pre_tool_json, "bypasses_pre_tool_json"));
+  }
+  return { enforcement_tier, metering_fidelity, bypasses_pre_tool_json };
+}
+
+function storedBypassList(json: string | null | undefined, fallback: readonly string[]): string[] {
+  if (json === null || json === undefined) return [...fallback];
+  try {
+    const parsed = JSON.parse(json);
+    if (Array.isArray(parsed) && parsed.every((x) => typeof x === "string")) return parsed;
+  } catch {
+    /* fall back to defaults */
+  }
+  return [...fallback];
+}
+
+function sessionCapabilities(s: Pick<SessionRow, "harness" | "enforcement_tier" | "metering_fidelity" | "bypasses_pre_tool_json">) {
+  const defaults = DEFAULT_HARNESS_CAPABILITIES[s.harness] ?? DEFAULT_HARNESS_CAPABILITIES["claude-code"];
+  const enforcement_tier = s.enforcement_tier ?? defaults.enforcement_tier;
+  const metering_fidelity = s.metering_fidelity ?? defaults.metering_fidelity;
+  const bypasses_pre_tool = storedBypassList(s.bypasses_pre_tool_json, defaults.bypasses_pre_tool);
+  const bypasses_pre_tool_json = s.bypasses_pre_tool_json ?? JSON.stringify(bypasses_pre_tool);
+  return { enforcement_tier, metering_fidelity, bypasses_pre_tool, bypasses_pre_tool_json };
 }
 
 interface EpochRow {
@@ -125,7 +220,13 @@ export function ownSession(pp: PolicyPrincipal, p: Principal, key: string): Sess
 
 const shareOut = (s: SessionRow) => {
   const e = openEpoch(s.ws_id, s.session_key);
-  return { session_key: s.session_key, state: s.state as "shared" | "suspended" | "stopped", current_epoch: e ? epochOut(e) : null };
+  return {
+    session_key: s.session_key,
+    harness: s.harness,
+    state: s.state as "shared" | "suspended" | "stopped",
+    current_epoch: e ? epochOut(e) : null,
+    ...sessionCapabilities(s),
+  };
 };
 
 /** Current captured attribution for the owner's hook. No current-home guess can rewrite an existing epoch. */
@@ -149,7 +250,10 @@ export async function currentSessionBudget(pp: PolicyPrincipal, key: string, att
 
 export async function putSession(pp: PolicyPrincipal, dev: DevicePrincipal, key: string, b: Body) {
   need(pp, "session.share");
-  const harness = oneOf(b, "harness", ["claude-code", "codex"] as const);
+  const rawHarness = str(b, "harness", 64);
+  const harness = normalizeHarness(rawHarness);
+  if (!harness) throw badRequest(`harness must be one of ${CANONICAL_HARNESSES.join(", ")}`);
+  const capabilities = parseSessionCapabilities(b);
   const repoKey = b64url(b, "repo_key", 43, 43);
   const alias = optStr(b, "repo_alias", 100);
   const startedAt = iso(b, "started_at");
@@ -157,6 +261,11 @@ export async function putSession(pp: PolicyPrincipal, dev: DevicePrincipal, key:
   const title = optStr(b, "title", 200);
   const at = nowIso();
   const out = await tx(() => {
+    const capCols = hasCapabilityColumns();
+    if (!capCols && harness !== "claude-code" && harness !== "codex") {
+      throw badRequest("harness must be claude-code or codex on this database schema version");
+    }
+    const defaults = DEFAULT_HARNESS_CAPABILITIES[harness];
     touchWs(pp.wsId);
     const s = sessionRow(pp.wsId, key);
     const ended = s?.state === "stopped" && (s.ended_reason === "device_signed_out" ? s.device_id !== dev.deviceId : s.ended_reason === "member_removed");
@@ -165,16 +274,36 @@ export async function putSession(pp: PolicyPrincipal, dev: DevicePrincipal, key:
       // has been let back in): the same person's machine, paired again (it still derives the same session key from its
       // local secret), shares it again from now on.
       if (s.harness !== harness || s.repo_key !== repoKey) throw conflict("session_conflict", "This session key was shared with a different harness or repo");
-      run(
-        "UPDATE v2_sessions SET device_id = ?, state = 'shared', stopped_at = NULL, ended_reason = NULL, work_signals = CASE WHEN device_id = ? THEN work_signals END, repo_alias = ?, title = ?, updated_at = ? WHERE ws_id = ? AND session_key = ?",
-        dev.deviceId,
-        dev.deviceId,
-        alias,
-        title,
-        at,
-        pp.wsId,
-        key,
-      );
+      if (capCols) {
+        run(
+          `UPDATE v2_sessions SET device_id = ?, state = 'shared', stopped_at = NULL, ended_reason = NULL,
+             work_signals = CASE WHEN device_id = ? THEN work_signals END, repo_alias = ?, title = ?,
+             enforcement_tier = COALESCE(?, enforcement_tier), metering_fidelity = COALESCE(?, metering_fidelity),
+             bypasses_pre_tool_json = COALESCE(?, bypasses_pre_tool_json), updated_at = ?
+           WHERE ws_id = ? AND session_key = ?`,
+          dev.deviceId,
+          dev.deviceId,
+          alias,
+          title,
+          capabilities.enforcement_tier,
+          capabilities.metering_fidelity,
+          capabilities.bypasses_pre_tool_json,
+          at,
+          pp.wsId,
+          key,
+        );
+      } else {
+        run(
+          "UPDATE v2_sessions SET device_id = ?, state = 'shared', stopped_at = NULL, ended_reason = NULL, work_signals = CASE WHEN device_id = ? THEN work_signals END, repo_alias = ?, title = ?, updated_at = ? WHERE ws_id = ? AND session_key = ?",
+          dev.deviceId,
+          dev.deviceId,
+          alias,
+          title,
+          at,
+          pp.wsId,
+          key,
+        );
+      }
       audit(pp.wsId, dev.user.id, "session.shared_again", null, at);
     } else if (s) {
       if (s.user_id !== dev.user.id) throw notFound();
@@ -183,27 +312,65 @@ export async function putSession(pp: PolicyPrincipal, dev: DevicePrincipal, key:
       if (s.state === "stopped") throw conflict("sharing_stopped", "Sharing was stopped for this session");
       if (s.device_id !== dev.deviceId) throw notFound();
       if (s.harness !== harness || s.repo_key !== repoKey) throw conflict("session_conflict", "This session key was shared with a different harness or repo");
-      run("UPDATE v2_sessions SET repo_alias = ?, title = ?, updated_at = ? WHERE ws_id = ? AND session_key = ?", alias, title, at, pp.wsId, key);
+      if (capCols) {
+        run(
+          `UPDATE v2_sessions SET repo_alias = ?, title = ?,
+             enforcement_tier = COALESCE(?, enforcement_tier), metering_fidelity = COALESCE(?, metering_fidelity),
+             bypasses_pre_tool_json = COALESCE(?, bypasses_pre_tool_json), updated_at = ?
+           WHERE ws_id = ? AND session_key = ?`,
+          alias,
+          title,
+          capabilities.enforcement_tier,
+          capabilities.metering_fidelity,
+          capabilities.bypasses_pre_tool_json,
+          at,
+          pp.wsId,
+          key,
+        );
+      } else {
+        run("UPDATE v2_sessions SET repo_alias = ?, title = ?, updated_at = ? WHERE ws_id = ? AND session_key = ?", alias, title, at, pp.wsId, key);
+      }
     } else {
       // Hosted: at most ALIGN_MAX_SESSIONS_PER_DEVICE_DAY new sessions per device in any 24 hours (counted durably, so
       // deleting a session doesn't give the slot back).
       const c = caps();
       if (c && !takeDurable([{ key: `sessions-device:${dev.deviceId}`, max: c.sessionsPerDeviceDay, windowMs: 24 * 3600 * 1000 }])) throw sessionCapError(c.sessionsPerDeviceDay);
-      run(
-        `INSERT INTO v2_sessions (ws_id, session_key, user_id, device_id, harness, repo_key, repo_alias, title, started_at, state, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'shared', ?, ?)`,
-        pp.wsId,
-        key,
-        dev.user.id,
-        dev.deviceId,
-        harness,
-        repoKey,
-        alias,
-        title,
-        startedAt,
-        at,
-        at,
-      );
+      if (capCols) {
+        run(
+          `INSERT INTO v2_sessions (ws_id, session_key, user_id, device_id, harness, repo_key, repo_alias, title, started_at, state, enforcement_tier, metering_fidelity, bypasses_pre_tool_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'shared', ?, ?, ?, ?, ?)`,
+          pp.wsId,
+          key,
+          dev.user.id,
+          dev.deviceId,
+          harness,
+          repoKey,
+          alias,
+          title,
+          startedAt,
+          capabilities.enforcement_tier ?? defaults.enforcement_tier,
+          capabilities.metering_fidelity ?? defaults.metering_fidelity,
+          capabilities.bypasses_pre_tool_json ?? JSON.stringify(defaults.bypasses_pre_tool),
+          at,
+          at,
+        );
+      } else {
+        run(
+          `INSERT INTO v2_sessions (ws_id, session_key, user_id, device_id, harness, repo_key, repo_alias, title, started_at, state, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'shared', ?, ?)`,
+          pp.wsId,
+          key,
+          dev.user.id,
+          dev.deviceId,
+          harness,
+          repoKey,
+          alias,
+          title,
+          startedAt,
+          at,
+          at,
+        );
+      }
       // The workspace's first shared session, and each person's first in it.
       event("first_session_captured", { ws: pp.wsId, user: dev.user.id, props: { harness }, at });
       event("member_first_session_captured", { ws: pp.wsId, user: dev.user.id, props: { harness }, at });
@@ -594,6 +761,7 @@ export function listSessions(pp: PolicyPrincipal) {
     return {
       session_key: s.session_key,
       harness: s.harness,
+      ...sessionCapabilities(s),
       repo_alias: s.repo_alias,
       title: s.title,
       started_at: s.started_at,
@@ -627,6 +795,7 @@ export function listSessions(pp: PolicyPrincipal) {
             owner: { id: s.user_id, name: personName(s.user_id, s.owner_name) },
             repo_alias: s.repo_alias,
             harness: s.harness,
+            ...sessionCapabilities(s),
             // When it started: with the key's end, it tells one person's sessions in one repository apart (W3).
             started_at: s.started_at,
             origin: e?.origin ?? null,

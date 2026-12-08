@@ -1,5 +1,6 @@
-# Align hosted mode (HOSTED=1); deploy steps in docs/HOSTING.md. Secrets (ALIGN_SECRET, BETTER_AUTH_SECRET,
-# ALIGN_EMAIL_API_KEY, any Google or GitHub client) are set with fly secrets, never here.
+# Align hosted mode (HOSTED=1); deploy steps and Phase A Cloud runbook in docs/HOSTING.md. Secrets (ALIGN_SECRET,
+# BETTER_AUTH_SECRET, ALIGN_EMAIL_API_KEY, ALIGN_TURNSTILE_SECRET_KEY, Google/GitHub OAuth clients) are set with
+# fly secrets, never here.
 # One machine only: most limits are in process memory and the volume attaches to a single machine (docs/HOSTING.md).
 app = "align-pg-draft"
 primary_region = "sjc"
@@ -10,21 +11,26 @@ primary_region = "sjc"
 [env]
   HOSTED = "1"
   ALIGN_DATA_DIR = "/data"
+  # For production Align Cloud, update app, ALIGN_HOSTS, ALIGN_PUBLIC_ORIGIN, and health-check Host together (e.g. app.align.dev).
   ALIGN_HOSTS = "align-pg-draft.fly.dev"
   ALIGN_PUBLIC_ORIGIN = "https://align-pg-draft.fly.dev"
   # Sign-in codes by email (all three settings, or none and a Google or GitHub client; the key is a secret).
   ALIGN_EMAIL_API_URL = "https://api.resend.com/emails"
   ALIGN_EMAIL_FROM = "Align <signin@theliminalspace.io>"
+  # Phase A Align Cloud: Teammate Inbox live relay and schema 39 (6 harnesses, multi-alg approval keys, /app/h/<token>).
+  ALIGN_V3_RELAY = "1"
+  ALIGN_SCHEMA_MAX = "39"
   # The one address that may make the first account by email code. Set it before the first deploy.
   # ALIGN_FIRST_OWNER_EMAIL = "owner@example.com"
-  # Who may create workspaces: codes (default; issue them with scripts/align-admin.mjs), open, or closed. Caps
-  # (defaults shown) and the Turnstile site key (its secret key is a secret) are optional.
+  # Who may create workspaces: codes (default; issue with scripts/align-admin.mjs), open (Phase A self-serve once
+  # Turnstile, OAuth, and Resend secrets are set), or closed (kill switch). Caps (defaults shown; see docs/HOSTING.md
+  # for Phase A scaling overrides) and the Turnstile site key (its secret key is a secret) are optional.
   # ALIGN_CREATION = "codes"
   # ALIGN_MAX_WORKSPACES = "100"
   # ALIGN_MAX_OWNED_WORKSPACES = "2"
   # ALIGN_MAX_MEMBERS = "25"
   # ALIGN_MAX_SESSIONS_PER_DEVICE_DAY = "500"
-  # ALIGN_TURNSTILE_SITE_KEY = "0x…"
+  # ALIGN_TURNSTILE_SITE_KEY = "0x..."
 
 [http_service]
   internal_port = 8080
@@ -35,7 +41,7 @@ primary_region = "sjc"
   # Each open workspace tab holds one live stream (LIM-2503, lib/v2/live.ts), a long request. Fly's default limit (25
   # connections) would queue everyone past the 25th tab, so the limit counts requests (founder ruling 2026-11-11: hard
   # about 300). The app caps its own streams under that (ALIGN_LIVE_STREAMS_TOTAL, default 200; 50 per workspace), so
-  # streams can never take the room ordinary requests need.
+  # streams can never take the room ordinary requests need. See docs/HOSTING.md for Phase A scaling overrides.
   [http_service.concurrency]
     type = "requests"
     soft_limit = 250

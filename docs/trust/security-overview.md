@@ -177,6 +177,12 @@ sent to [LEGAL ENTITY]. The local server answers only to loopback host names, so
 its own name. It prints sign-in codes instead of emailing them. It reaches the internet only for Google or GitHub
 sign-in, if configured, and to read the client document of an AI app the person connects. <!-- proxy.ts; lib/v2/mail.ts -->
 
+Local supervision (`align on`) uses bring-your-own-key (BYOK) model providers configured directly on the person's own
+machine: OpenAI (`api.openai.com`), Anthropic (`api.anthropic.com`), or a user-configured OpenAI-compatible HTTPS or
+verified loopback local endpoint (such as Ollama, vLLM, or LM Studio). Those requests leave the device directly over
+direct TLS (or loopback HTTP for local models) after local secret redaction, approval confirmation, and exact-byte
+receipt recording. Neither the hosted nor local Align server makes any model requests.
+
 ## How the code is made
 
 - The code is in git. Dependencies are locked with `package-lock.json`, and the sign-in library (Better Auth and its

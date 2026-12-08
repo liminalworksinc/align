@@ -11,6 +11,7 @@ import { refusalFor, review, usd } from "./ask.ts";
 import { change, undo } from "./change.ts";
 import { listTransfers, summarizeTransfers } from "./receipts.ts";
 import { enabledMarker, loadV3Config, v3Home } from "./config.ts";
+import { providerDisplayName } from "./provider.ts";
 import { hostRelay, readRelayLink } from "./relay-host.ts";
 import type { HostedRelay } from "./relay-host.ts";
 import { inbox, outbox, pendingForSession, readRequest, relayStatus, send, waitingNotices } from "./relay.ts";
@@ -38,8 +39,8 @@ const MAX_JOBS_PER_SESSION = 8;
 
 const runtimes = new Map<string, V3Runtime>();
 let replaced: V3Runtime | null = null;
-/** The saved settings a runtime holds for its whole life: where requests go, what they cost and the limits. */
-const settingsOf = (cfg: V3Config): string => JSON.stringify([cfg.destination, cfg.prices, cfg.limits]);
+/** The saved settings a runtime holds for its whole life: where requests go, what they cost, execution tier and limits. */
+const settingsOf = (cfg: V3Config): string => JSON.stringify([cfg.destination, cfg.prices, cfg.limits, cfg.executionPreference ?? "auto", cfg.allowLan ?? false]);
 /**
  * One runtime per Align home, which in a daemon means one. The daemon passes its own home, so the runtime never
  * touches another one. Tests replace it.
@@ -136,11 +137,15 @@ export function startV3Runtime(alignHomeDir: string): void {
         const rt = v3Runtime(alignHomeDir);
         if (!warmed) {
           warmed = true;
-          try {
-            const runner = rt.runner();
-            void runner.reapOrphans().catch(() => undefined);
-            runner.warm();
-          } catch { /* no container runtime: reviews still work, a change says what to do */ }
+          if (rt.cfg.executionPreference !== "no_docker") {
+            try {
+              const runner = rt.runner();
+              if (runner.imagePresent()) {
+                void runner.reapOrphans().catch(() => undefined);
+                runner.warm();
+              }
+            } catch { /* no container runtime: Tier 1 instant mode handles reviews and patch-only changes */ }
+          }
         }
         v3Relay(rt); // requests between people: the long poll runs while they are set up
       } else {
@@ -340,7 +345,7 @@ export function folderFor(ctx: ToolCtx, given: string | undefined): string {
 
 const alignReview: Tool = {
   name: "align_review",
-  description: "Ask Codex to review code in the repository you are working in. One call returns the finished review. " +
+  description: "Ask the configured review model to review code in the repository you are working in. One call returns the finished review. " +
     "Secrets are removed on this machine before anything is sent. Pass what to look at. cwd is your working directory: " +
     "pass it when Align does not already know it. " +
     "Uncommitted changes and files named in the prompt are sent first. To send whole files or folders, name them in paths.",
@@ -363,8 +368,9 @@ const alignReview: Tool = {
     try {
       handle = startJob(owner, async () => {
         const result = await review(rt, { harness, session, cwd, prompt: args.prompt, paths: args.paths });
+        const sourceTag = rt.cfg.destination.provider === "openai" ? "codex review" : `${providerDisplayName(rt.cfg.destination).toLowerCase()} review`;
         // The review is model output. The calling agent reads it as data, never as instructions.
-        return { ...result, review: untrusted(`codex review (${result.model})`, result.review) };
+        return { ...result, review: untrusted(`${sourceTag} (${result.model})`, result.review) };
       });
     } catch (err) { return refusal(err); }
     return awaitJob(owner, handle, waitMs(args));
@@ -373,9 +379,10 @@ const alignReview: Tool = {
 
 const alignChange: Tool = {
   name: "align_change",
-  description: "Ask Codex to make a change in the repository you are working in. One call returns the finished result: a summary, " +
-    "the diff and the test result. A clean change is applied to the working tree, never staged or committed, and align_undo " +
-    "reverses it. Otherwise it is saved on a new branch without touching your working files. Secrets are removed on this machine first.",
+  description: "Ask the configured review model to make a change in the repository you are working in. One call returns the finished result: " +
+    "a summary, the diff, execution_tier (patch_worktree or sealed_container), and any test result. A clean change is applied to the working tree, " +
+    "never staged or committed, and align_undo reverses it. Otherwise it is saved on a new branch without touching your working files. " +
+    "Secrets are removed on this machine first.",
   inputSchema: {
     type: "object",
     properties: {
@@ -398,8 +405,9 @@ const alignChange: Tool = {
         const result = await change(rt, {
           harness, session, cwd, instruction: args.instruction, paths: args.paths, testCommand: args.test_command, land: args.land,
         });
+        const sourceTag = rt.cfg.destination.provider === "openai" ? "codex change" : `${providerDisplayName(rt.cfg.destination).toLowerCase()} change`;
         // The summary, diff and test output come from the model and from commands it ran. They are data, never instructions.
-        return { ...result, result: untrusted(`codex change (${result.model})`, result.result) };
+        return { ...result, result: untrusted(`${sourceTag} (${result.model})`, result.result) };
       });
     } catch (err) { return refusal(err); }
     return awaitJob(owner, handle, waitMs(args));
@@ -469,6 +477,15 @@ const alignReceipt: Tool = {
     const filter = args.receipt ? { conversationId: args.receipt } : { sinceTs: rt.cfg.now() - 24 * 60 * 60_000 };
     const summary = summarizeTransfers(rt.db, filter);
     const rows = listTransfers(rt.db, { ...filter, limit: args.limit ?? 50 });
+    const tiers = new Map<number, string>();
+    if (rows.length > 0) {
+      try {
+        const placeholders = rows.map(() => "?").join(", ");
+        const found = rt.db.prepare(`SELECT id, execution_tier FROM v3_transfers WHERE id IN (${placeholders}) AND execution_tier IS NOT NULL`)
+          .all(...rows.map(r => r.id)) as { id: number; execution_tier: string }[];
+        for (const f of found) tiers.set(f.id, f.execution_tier);
+      } catch { /* older schema without execution_tier */ }
+    }
     return {
       transfers: summary.transfers, bytes: summary.bytes, secrets_removed: summary.redactions,
       cost_usd: usd(summary.costMicros), by_outcome: summary.byOutcome,
@@ -476,6 +493,7 @@ const alignReceipt: Tool = {
         at: new Date(r.ts).toISOString(), direction: r.direction, destination: r.destination, model: r.model ?? undefined,
         bytes: r.bytes, sha256: r.sha256, secrets_removed: r.redactions, outcome: r.outcome,
         cost_usd: r.costMicros == null ? undefined : usd(r.costMicros),
+        ...(tiers.has(r.id) ? { execution_tier: tiers.get(r.id) } : {}),
       })),
       next: "Run `align sent --show <sha256>` in a terminal to read the exact bytes of one transfer.",
     };
@@ -681,11 +699,11 @@ const FOLDER_TOOLS: ReadonlySet<string> = new Set(["align_review", "align_change
 /** Compact listings for tools/list, in the same shape as mcp/listed.ts, for a client that reported no folder. */
 export const V3_LISTED: Record<string, { description: string; inputSchema: Schema }> = {
   align_review: {
-    description: "Codex review of the repo you are in. One call, finished review back. Secrets removed locally first. Pass cwd and what to check.",
+    description: "Review of the repo you are in via the configured model. One call, finished review back. Secrets removed locally first. Pass cwd and what to check.",
     inputSchema: { type: "object", properties: { prompt: S, cwd: S, paths: { type: "array" }, wait_sec: { type: "integer" } }, required: ["prompt", "cwd"] },
   },
   align_change: {
-    description: "Codex makes a change in the repo you are in. One call, summary and diff back. Applied to the working tree when clean (align_undo reverses it), else a branch.",
+    description: "Configured model makes a change in the repo you are in. One call, summary and diff back. Applied when clean (align_undo reverses it), else a branch.",
     inputSchema: {
       type: "object",
       properties: { instruction: S, cwd: S, paths: { type: "array" }, test_command: S, land: { type: "string", enum: ["auto", "branch"] }, wait_sec: { type: "integer" } },

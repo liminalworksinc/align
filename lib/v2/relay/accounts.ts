@@ -3,7 +3,10 @@ import { all, get, run, tx } from "../db";
 import type { DevicePrincipal } from "../devices";
 import { badRequest, notFound, V2Error } from "../errors";
 import { sha256hex } from "../ids";
-import { approvalKeyId } from "../v3-approval.mts";
+import {
+  approvalKeyAlg, approvalKeyId, isApprovalAssurance, isApprovalKeyAlg, isAssuranceCompatible,
+  type ApprovalAssurance, type ApprovalKeyAlg,
+} from "../v3-approval.mts";
 import {
   account, approvalKey, bump, close, closeOpen, CODE_ALPHABET, device, ensureAccount, KEY_REQUEST_MS,
   KEY_REQUESTS_PER_HOUR, member, needLiveRelay, nextSeq, OPEN, ref, revokeRuleRow,
@@ -60,14 +63,38 @@ export function normalizeKeyCode(input: unknown): string | null {
 
 /** A device asks for its approval key to be registered. Nothing is registered here: the answer is a code its owner
  *  confirms in a browser signed in recently. */
-export async function requestApprovalKey(p: DevicePrincipal, publicKey: string) {
+export async function requestApprovalKey(
+  p: DevicePrincipal,
+  publicKey: string,
+  options?: { keyAlg?: ApprovalKeyAlg; assurance?: ApprovalAssurance },
+) {
   needLiveRelay();
+  const detectedAlg = approvalKeyAlg(publicKey);
   const keyId = approvalKeyId(publicKey);
-  if (!keyId) throw badRequest("The approval key must be the base64 of an uncompressed P-256 public key (65 bytes).");
+  if (!detectedAlg || !keyId) {
+    throw badRequest("The approval key must be the base64 of an uncompressed P-256 public key (88 characters) or an ed25519:<base64> key (52 characters).");
+  }
+  if (options?.keyAlg !== undefined && (!isApprovalKeyAlg(options.keyAlg) || options.keyAlg !== detectedAlg)) {
+    throw badRequest("The declared approval key algorithm does not match the public key format.");
+  }
+  const assurance: ApprovalAssurance = options?.assurance !== undefined
+    ? options.assurance
+    : detectedAlg === "ecdsa-p256"
+      ? "touch-id"
+      : "software-key";
+  if (!isApprovalAssurance(assurance) || !isAssuranceCompatible(detectedAlg, assurance)) {
+    throw badRequest("An Ed25519 approval key cannot claim Touch ID assurance.");
+  }
+  const isDefaultTouchId = detectedAlg === "ecdsa-p256" && assurance === "touch-id";
   return tx(() => {
     if (!get("SELECT 1 AS x FROM v2_devices WHERE id = ? AND user_id = ? AND revoked_at IS NULL", p.deviceId, p.user.id)) throw notFound();
     const current = approvalKey(p.deviceId, p.user.id);
-    if (current?.key_id === keyId && current.public_key === publicKey) return { registered: true, key_id: keyId };
+    if (current?.key_id === keyId && current.public_key === publicKey &&
+        (current.key_alg ?? "ecdsa-p256") === detectedAlg && (current.assurance ?? "touch-id") === assurance) {
+      return isDefaultTouchId
+        ? { registered: true, key_id: keyId }
+        : { registered: true, key_id: keyId, key_alg: detectedAlg, assurance };
+    }
     const now = Date.now();
     const recent = get<{ n: number }>("SELECT COUNT(*) AS n FROM v3_approval_key_requests WHERE device_id = ? AND created_at > ?", p.deviceId, now - 3_600_000)!.n;
     if (recent >= KEY_REQUESTS_PER_HOUR) {
@@ -76,16 +103,22 @@ export async function requestApprovalKey(p: DevicePrincipal, publicKey: string) 
     // One live request per device: a new one replaces the last.
     run("UPDATE v3_approval_key_requests SET decided_at = ? WHERE device_id = ? AND decided_at IS NULL", now, p.deviceId);
     const c = code();
-    run(`INSERT INTO v3_approval_key_requests(id, code_hash, device_id, user_id, key_id, public_key, created_at, expires_at)
-      VALUES(?,?,?,?,?,?,?,?)`, ref("akr"), sha256hex(c), p.deviceId, p.user.id, keyId, publicKey, now, now + KEY_REQUEST_MS);
-    return { registered: false, key_id: keyId, code: c, verify_path: `/app/approval-key?code=${c}`, expires_at: now + KEY_REQUEST_MS };
+    run(`INSERT INTO v3_approval_key_requests(id, code_hash, device_id, user_id, key_id, public_key, key_alg, assurance, created_at, expires_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?)`, ref("akr"), sha256hex(c), p.deviceId, p.user.id, keyId, publicKey, detectedAlg, assurance, now, now + KEY_REQUEST_MS);
+    return {
+      registered: false, key_id: keyId, key_alg: detectedAlg, assurance, code: c,
+      verify_path: `/app/approval-key?code=${c}`, expires_at: now + KEY_REQUEST_MS,
+    };
   });
 }
 
-type KeyRequest = { id: string; device_id: string; user_id: string; key_id: string; public_key: string; expires_at: number };
+type KeyRequest = {
+  id: string; device_id: string; user_id: string; key_id: string; public_key: string;
+  key_alg: ApprovalKeyAlg; assurance: ApprovalAssurance; expires_at: number;
+};
 function pendingKeyRequest(user: string, input: unknown, now: number) {
   const c = normalizeKeyCode(input);
-  const r = c ? get<KeyRequest>(`SELECT id, device_id, user_id, key_id, public_key, expires_at FROM v3_approval_key_requests
+  const r = c ? get<KeyRequest>(`SELECT id, device_id, user_id, key_id, public_key, key_alg, assurance, expires_at FROM v3_approval_key_requests
     WHERE code_hash = ? AND decided_at IS NULL AND expires_at > ?`, sha256hex(c), now) : undefined;
   // A code for someone else's computer is simply not found.
   if (!r || r.user_id !== user) throw notFound();
@@ -94,15 +127,20 @@ function pendingKeyRequest(user: string, input: unknown, now: number) {
   return { request: r, deviceName: d.name };
 }
 
-/** What the confirm page shows: the computer, the key, and whether it replaces one. */
+/** What the confirm page shows: the computer, the key, its assurance when non-default, and whether it replaces one. */
 export function lookupApprovalKeyRequest(user: string, input: unknown) {
   needLiveRelay();
   const now = Date.now();
   const { request, deviceName } = pendingKeyRequest(user, input, now);
   const current = approvalKey(request.device_id, user);
+  const keyAlg: ApprovalKeyAlg = request.key_alg ?? "ecdsa-p256";
+  const assurance: ApprovalAssurance = request.assurance ?? "touch-id";
+  const replaces = current && current.key_id !== request.key_id ? current.key_id : null;
+  if (keyAlg === "ecdsa-p256" && assurance === "touch-id") {
+    return { device_name: deviceName, key_id: request.key_id, replaces, expires_at: request.expires_at };
+  }
   return {
-    device_name: deviceName, key_id: request.key_id, replaces: current && current.key_id !== request.key_id ? current.key_id : null,
-    expires_at: request.expires_at,
+    device_name: deviceName, key_id: request.key_id, key_alg: keyAlg, assurance, replaces, expires_at: request.expires_at,
   };
 }
 
@@ -113,8 +151,13 @@ export async function confirmApprovalKey(user: string, input: unknown) {
   return tx(() => {
     const now = Date.now();
     const { request } = pendingKeyRequest(user, input, now);
+    const keyAlg: ApprovalKeyAlg = request.key_alg ?? "ecdsa-p256";
+    const assurance: ApprovalAssurance = request.assurance ?? "touch-id";
+    if (!isAssuranceCompatible(keyAlg, assurance)) {
+      throw badRequest("An Ed25519 approval key cannot claim Touch ID assurance.");
+    }
     const old = approvalKey(request.device_id, user);
-    if (old && old.key_id !== request.key_id) {
+    if (old && (old.key_id !== request.key_id || (old.assurance ?? "touch-id") !== assurance)) {
       for (const r of all<{ id: string; ws_id: string }>(`SELECT id, ws_id FROM v3_person_rules
         WHERE owner_id = ? AND key_id = ? AND revoked_at IS NULL`, user, old.key_id)) revokeRuleRow(r.id, user, now);
       // So do the requests still open on a one-time answer the old key signed: to send one, accept one or release one.
@@ -126,11 +169,14 @@ export async function confirmApprovalKey(user: string, input: unknown) {
         close(h.id, h.sender_id === user ? "withdrawn" : "denied", user, now);
       }
     }
-    run(`INSERT INTO v3_approval_keys(device_id, user_id, key_id, public_key, registered_at) VALUES(?,?,?,?,?)
+    run(`INSERT INTO v3_approval_keys(device_id, user_id, key_id, public_key, key_alg, assurance, registered_at) VALUES(?,?,?,?,?,?,?)
       ON CONFLICT(device_id) DO UPDATE SET user_id = excluded.user_id, key_id = excluded.key_id,
-        public_key = excluded.public_key, registered_at = excluded.registered_at`,
-      request.device_id, user, request.key_id, request.public_key, now);
+        public_key = excluded.public_key, key_alg = excluded.key_alg, assurance = excluded.assurance, registered_at = excluded.registered_at`,
+      request.device_id, user, request.key_id, request.public_key, keyAlg, assurance, now);
     run("UPDATE v3_approval_key_requests SET decided_at = ? WHERE id = ?", now, request.id);
-    return { device_id: request.device_id, key_id: request.key_id, registered: true };
+    if (keyAlg === "ecdsa-p256" && assurance === "touch-id") {
+      return { device_id: request.device_id, key_id: request.key_id, registered: true };
+    }
+    return { device_id: request.device_id, key_id: request.key_id, key_alg: keyAlg, assurance, registered: true };
   });
 }

@@ -114,8 +114,9 @@ curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/
 
 ```sh
 # 1. Yerel web uygulamasını başlatın (127.0.0.1:3100 adresine bağlanır, data/ altında tek SQLite dosyası)
-npm ci
-npm run dev        # veya: npm run build && npm start
+cd ~/.align-app
+npm run quickstart    # bağımlılıkları kurar, Align'ı başlatır ve ön doldurulmuş giriş bağlantısını açar
+# veya manuel olarak: npm ci && npm run dev
 ```
 
 İlk başlatmada Align bir **Local owner** hesabı (`owner@align.localhost`) oluşturur ve terminalinize tek kullanımlık bir giriş bağlantısı yazdırır (aynı zamanda `data/v2/sign-in.txt` dosyasına kaydedilir). Bir çalışma alanı oluşturmak veya yerleşik **Northstar** örnek çalışma alanını incelemek için bu bağlantıyı açın.
@@ -186,16 +187,6 @@ Eksiksiz CLI referansı, satır içi `::align` oturum komutları ve isteğe bağ
 ## Topluluk ve Katkı
 
 Align kodlama ajanlarınızı yolda tutmanıza yardımcı oluyorsa depoya yıldız verin, hata veya iş akışı pürüzleri için bir [issue](https://github.com/liminalworksinc/align/issues) açın ya da bir [pull request](https://github.com/liminalworksinc/align/pulls) gönderin. Kod, belge ve `docs/i18n/` içindeki README çevirilerine katkılarınız memnuniyetle karşılanır; başlamak için [CONTRIBUTING.md](../../CONTRIBUTING.md) ve sorumlu güvenlik bildirimi için [SECURITY.md](../../SECURITY.md) belgelerine göz atın.
-
-<p align="center">
-  <a href="https://star-history.com/#liminalworksinc/align&Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date&theme=dark">
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date">
-      <img alt="Align Yıldız Geçmişi Grafiği" src="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date" width="600">
-    </picture>
-  </a>
-</p>
 
 <p align="center">
   <a href="../../LICENSE">MIT Lisansı</a> altında yayımlanmıştır.<br>

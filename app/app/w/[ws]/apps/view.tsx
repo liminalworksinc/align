@@ -1,10 +1,10 @@
 "use client";
 import { PAGE_H1 } from "@/app/app/_ui/page-title";
 import { useState } from "react";
-import { api, Btn, Err, Field, Input, Shell, SignInAgain, useAction, useApi, when } from "../../../_ui/kit";
+import { api, Btn, Err, Field, Input, Pill, Shell, SignInAgain, useAction, useApi, when } from "../../../_ui/kit";
 import { EmptyState, EvidenceLabel, Panel } from "../../../_ui/ds";
 import type { Me } from "../../../_ui/server";
-import { agentInstallLine, claudeCodeLine, codexLine } from "@/lib/paste-lines";
+import { agentInstallLine, antigravityLine, claudeCodeLine, codexLine, cursorLine, geminiCliLine } from "@/lib/paste-lines";
 
 // The Apps tab (LIM-2472 workstream S, item 3): AI apps connected to this workspace through Align's OAuth server, as
 // self-contained panels: how to connect one, what Align can and can't tell about an app, and the connections. A
@@ -163,6 +163,12 @@ export default function AppsPage({ me, ws }: { me: Me; ws: string }) {
                   <p className="text-[14px] text-(--text-2)">Paste into a sh, bash or zsh terminal:</p>
                   <PasteLine label="Claude Code" line={claudeCodeLine(apps.data.url)} />
                   <PasteLine label="Codex" line={codexLine(apps.data.url)} />
+                  <PasteLine label="Antigravity" line={antigravityLine(apps.data.url)} />
+                  <PasteLine label="Cursor" line={cursorLine(apps.data.url)} />
+                  <PasteLine label="Gemini CLI" line={geminiCliLine(apps.data.url)} />
+                  <p className="text-[13px] text-(--text-3)">
+                    In Gemini CLI, run <code className="font-mono text-[12.5px]">/mcp auth align</code> once after adding the server. Antigravity and Cursor use <code className="font-mono text-[12.5px]">align install</code> from step 5 to register both hooks and MCP.
+                  </p>
                 </Step>
                 {/* What the approval page asks and what success looks like, said before it happens (first-time tester
                     reports: a tester couldn't tell whether the connection worked). */}
@@ -183,9 +189,9 @@ export default function AppsPage({ me, ws }: { me: Me; ws: string }) {
                 </Step>
                 {/* Only once AGENT_RELEASE names a published release (lib/paste-lines.ts). */}
                 {agentInstallLine(apps.data.url) !== null && (
-                  <Step n={5} title="For goal context inside Claude Code and Codex sessions, install the align CLI">
+                  <Step n={5} title="For goal context, stop controls, and local spend across your coding apps, install the align CLI">
                     <p className="text-[14px] text-(--text-2)" data-connect-cli>
-                      Needs Node 24 or later, and no administrator rights: it installs <code className="font-mono text-[13px]">align</code> into <code className="font-mono text-[13px]">~/.local</code> in your home folder, after checking the release&apos;s checksum. It then opens Align&apos;s device page with a code: press <strong>Look up</strong>, check the code matches your terminal, tick this workspace and press <strong>Approve</strong>. Keep the terminal open; it says &ldquo;Signed in as&rdquo; you when the device is connected. Run it later as <code className="font-mono text-[13px]">~/.local/bin/align</code>.
+                      Needs Node 24 or later, and no administrator rights: it installs <code className="font-mono text-[13px]">align</code> into <code className="font-mono text-[13px]">~/.local</code> in your home folder, after checking the release&apos;s checksum. <code className="font-mono text-[13px]">align install</code> auto-detects Claude Code, Codex, Antigravity, Cursor, and Gemini CLI, then opens Align&apos;s device page with a code: press <strong>Look up</strong>, check the code matches your terminal, tick this workspace and press <strong>Approve</strong>. Keep the terminal open; it says &ldquo;Signed in as&rdquo; you when the device is connected. Run it later as <code className="font-mono text-[13px]">~/.local/bin/align</code>.
                     </p>
                     <PasteLine label="align CLI" line={agentInstallLine(apps.data.url)} />
                   </Step>
@@ -229,6 +235,37 @@ export default function AppsPage({ me, ws }: { me: Me; ws: string }) {
             <p className="mt-3 text-[13px] text-(--text-3)">{role === "owner" ? "As a workspace owner you see every connection here." : "You see the apps you connected. Owners see everyone's."}</p>
           </Panel>
         </div>
+
+        <Panel eyebrow="Honest boundaries" title="Enforcement by connection type">
+          <dl data-enforcement-panel className="grid min-w-0 grid-cols-1 gap-4 text-[14px] md:grid-cols-2">
+            <div className="flex min-w-0 flex-col gap-1.5">
+              <dt className="flex flex-wrap items-center gap-2 font-semibold text-(--text-1)">
+                CLI hooks (Sessions tab) <Pill tone="green">Tool gate active</Pill>
+              </dt>
+              <dd className="space-y-1.5 text-(--text-2)">
+                <p>
+                  Paired through <code className="font-mono text-[13px]">align install</code> for Claude Code, Codex, Antigravity, Cursor, and Gemini CLI. Local fail-closed hooks deny tool calls on a Stop or Goal Hold and enforce local approval gates.
+                </p>
+                <p className="text-[13px] text-(--text-3)">
+                  Known harness limits: Codex hosted tools (<code className="font-mono text-[12.5px]">web_search</code>) run outside <code className="font-mono text-[12.5px]">PreToolUse</code> hooks. Cursor keeps token counts cloud-side, so Align shows &ldquo;Spend not metered locally&rdquo; rather than $0.00.
+                </p>
+              </dd>
+            </div>
+            <div className="flex min-w-0 flex-col gap-1.5">
+              <dt className="flex flex-wrap items-center gap-2 font-semibold text-(--text-1)">
+                MCP-only connection (listed below) <Pill tone="neutral">Read-only MCP</Pill>
+              </dt>
+              <dd className="space-y-1.5 text-(--text-2)">
+                <p>
+                  Reads workspace goals and briefs through <code className="font-mono text-[13px]">/api/mcp</code> (plus optional evidence links when approved). Align records a Receipt when the app reads goals, and cannot stop sessions, hold goals, or gate tool calls.
+                </p>
+                <p className="text-[13px] text-(--text-3)">
+                  MCP-only connections do not meter local token spend.
+                </p>
+              </dd>
+            </div>
+          </dl>
+        </Panel>
 
         <Panel eyebrow="Connections" title={apps.data ? `${list.length} ${list.length === 1 ? "app" : "apps"}` : "Connections"} padded={false}>
           <div className="p-4">

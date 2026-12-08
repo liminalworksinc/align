@@ -114,8 +114,9 @@ curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/
 
 ```sh
 # 1. Запустите локальное веб-приложение (слушает 127.0.0.1:3100, один файл SQLite в data/)
-npm ci
-npm run dev        # или: npm run build && npm start
+cd ~/.align-app
+npm run quickstart    # установит зависимости, запустит Align и откроет предзаполненную ссылку для входа
+# или вручную: npm ci && npm run dev
 ```
 
 При первом запуске Align создает учетную запись **Local owner** (`owner@align.localhost`) и печатает в терминале одноразовую ссылку для входа (также сохраняется в `data/v2/sign-in.txt`). Откройте ее, чтобы создать рабочее пространство или изучить встроенный демо-воркспейс **Northstar**.
@@ -186,16 +187,6 @@ align on
 ## Сообщество и участие
 
 Если Align помогает удерживать ваших кодинг-агентов в рамках плана, поставьте репозиторию звезду, откройте [issue](https://github.com/liminalworksinc/align/issues) с описанием бага или шероховатости в работе либо отправьте [pull request](https://github.com/liminalworksinc/align/pulls). Приветствуются вклад в код, документацию и переводы README в `docs/i18n/`; с чего начать, читайте в [CONTRIBUTING.md](../../CONTRIBUTING.md), а правила ответственного раскрытия уязвимостей описаны в [SECURITY.md](../../SECURITY.md).
-
-<p align="center">
-  <a href="https://star-history.com/#liminalworksinc/align&Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date&theme=dark">
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date">
-      <img alt="График роста звезд Align на GitHub" src="https://api.star-history.com/svg?repos=liminalworksinc/align&type=Date" width="600">
-    </picture>
-  </a>
-</p>
 
 <p align="center">
   Распространяется под <a href="../../LICENSE">лицензией MIT</a>.<br>

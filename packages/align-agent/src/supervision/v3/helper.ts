@@ -8,16 +8,44 @@ import type { KeyObject } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { canonicalJson } from "./canonical.ts";
+import { passkeyHelper } from "./passkey-helper.ts";
+import type { PasskeyHelperOptions } from "./passkey-helper.ts";
+import { ttySoftwareHelper } from "./tty-helper.ts";
+import type { TtySoftwareHelperOptions } from "./tty-helper.ts";
 import type {
-  Challenge, DecisionChoice, DecisionKind, DecisionPayload, EnrollOutcome, HelperOutcome, HelperPort, SignedDecision, WindowTiming,
+  ApprovalAssurance, ApprovalKeyAlg, Challenge, DecisionChoice, DecisionKind, DecisionPayload, EnrollOutcome, HelperOutcome,
+  HelperPort, SignedDecision, WindowTiming,
 } from "./types.ts";
 
 export interface SwiftHelperOptions { readonly binary: string; readonly keyPath: string; readonly tmpDir: string }
 
+export interface DecisionPayloadV2 extends Omit<DecisionPayload, "v"> {
+  readonly v: 2;
+  readonly assurance: ApprovalAssurance;
+}
+export type VerifiedDecisionPayload = DecisionPayload | DecisionPayloadV2;
+
+export interface VerifyDecisionOptions {
+  readonly expectedAssurance?: ApprovalAssurance;
+  readonly expectedKeyAlg?: ApprovalKeyAlg;
+}
+
+export const APPROVAL_ASSURANCES: readonly ApprovalAssurance[] = Object.freeze(["touch-id", "passkey", "software-key"]);
+export const APPROVAL_KEY_ALGS: readonly ApprovalKeyAlg[] = Object.freeze(["ecdsa-p256", "ed25519"]);
+export const ASSURANCE_LABELS: Readonly<Record<ApprovalAssurance, string>> = Object.freeze({
+  "touch-id": "Touch ID (Secure Enclave)",
+  passkey: "Passkey (WebAuthn UV)",
+  "software-key": "Software key (TTY confirmation)",
+});
+
 const DECISION_KINDS: readonly DecisionKind[] = ["enroll", "repo_rule", "person_rule", "raise_limit", "scope", "resume"];
 const DECISION_CHOICES: readonly DecisionChoice[] = ["always", "once"];
-const PAYLOAD_FIELDS = Object.freeze(["v", "kind", "challenge_id", "nonce", "statement_sha256", "decision", "device_id",
+const PAYLOAD_FIELDS_V1 = Object.freeze(["v", "kind", "challenge_id", "nonce", "statement_sha256", "decision", "device_id",
   "policy_rev", "decided_at", "helper_version"]);
+const PAYLOAD_FIELDS_V2 = Object.freeze([...PAYLOAD_FIELDS_V1, "assurance"]);
+const ED25519_PREFIX = "ed25519:";
+const ED25519_PUBLIC_KEY_CHARS = 52;
+const ED25519_KEY_ID_DOMAIN = Buffer.from("align-ed25519-v1\0", "utf8");
 const MAX_PAYLOAD_CHARS = 4096;
 const MAX_SIGNATURE_CHARS = 256;
 const MAX_STDOUT_BYTES = 64 * 1024;
@@ -36,6 +64,20 @@ function sanitizeDetail(text: string): string {
 
 // ---- Keys and signatures ---------------------------------------------------------------------------------------
 
+export function isApprovalAssurance(value: unknown): value is ApprovalAssurance {
+  return typeof value === "string" && (APPROVAL_ASSURANCES as readonly string[]).includes(value);
+}
+
+export function isApprovalKeyAlg(value: unknown): value is ApprovalKeyAlg {
+  return typeof value === "string" && (APPROVAL_KEY_ALGS as readonly string[]).includes(value);
+}
+
+/** Strict non-conflation rule: Touch ID requires ECDSA P-256; an Ed25519 key can never claim Touch ID. */
+export function isAssuranceCompatible(keyAlg: ApprovalKeyAlg, assurance: ApprovalAssurance): boolean {
+  if (!isApprovalKeyAlg(keyAlg) || !isApprovalAssurance(assurance)) return false;
+  return !(assurance === "touch-id" && keyAlg !== "ecdsa-p256");
+}
+
 /** Decode base64 and accept it only when it is the one standard encoding of those bytes. */
 function strictBase64(text: unknown, maxChars: number): Buffer | null {
   if (typeof text !== "string" || text.length === 0 || text.length > maxChars) return null;
@@ -49,61 +91,137 @@ function x963Bytes(publicKeyX963Base64: unknown): Buffer | null {
   return bytes && bytes.length === 65 && bytes[0] === 0x04 ? bytes : null;
 }
 
+/** The 32 raw bytes of an `ed25519:<base64>` (52-char) public key, or null. */
+function ed25519Bytes(publicKey: unknown): Buffer | null {
+  if (typeof publicKey !== "string" || publicKey.length !== ED25519_PUBLIC_KEY_CHARS || !publicKey.startsWith(ED25519_PREFIX)) return null;
+  const bytes = strictBase64(publicKey.slice(ED25519_PREFIX.length), 44);
+  return bytes && bytes.length === 32 ? bytes : null;
+}
+
 /** Throws unless the bytes are a point on P-256. */
-function importPublicKey(bytes: Buffer): KeyObject {
+function importP256PublicKey(bytes: Buffer): KeyObject {
   return createPublicKey({
     format: "jwk",
     key: { kty: "EC", crv: "P-256", x: bytes.subarray(1, 33).toString("base64url"), y: bytes.subarray(33, 65).toString("base64url") },
   });
 }
 
-/** First 32 hex characters of SHA-256 over the 65-byte public key. Throws TypeError when the key is not a P-256 public key. */
-export function deviceIdFor(publicKeyX963Base64: string): string {
-  const bytes = x963Bytes(publicKeyX963Base64);
-  if (!bytes) throw new TypeError("deviceIdFor: expected a base64 uncompressed P-256 public key");
-  try { importPublicKey(bytes); } catch { throw new TypeError("deviceIdFor: the key is not a point on P-256"); }
-  return createHash("sha256").update(bytes).digest("hex").slice(0, 32);
+function importEd25519PublicKey(bytes: Buffer): KeyObject {
+  return createPublicKey({
+    format: "jwk",
+    key: { kty: "OKP", crv: "Ed25519", x: bytes.toString("base64url") },
+  });
+}
+
+type ParsedApprovalKey =
+  | { readonly alg: "ecdsa-p256"; readonly bytes: Buffer; readonly key: KeyObject }
+  | { readonly alg: "ed25519"; readonly bytes: Buffer; readonly key: KeyObject };
+
+function parseApprovalKey(publicKey: unknown): ParsedApprovalKey | null {
+  const p256 = x963Bytes(publicKey);
+  if (p256) {
+    try { return { alg: "ecdsa-p256", bytes: p256, key: importP256PublicKey(p256) }; } catch { return null; }
+  }
+  const ed = ed25519Bytes(publicKey);
+  if (ed) {
+    try { return { alg: "ed25519", bytes: ed, key: importEd25519PublicKey(ed) }; } catch { return null; }
+  }
+  return null;
+}
+
+/** The algorithm of an encoded approval public key (`ecdsa-p256` or `ed25519`), or null when malformed. */
+export function keyAlgFor(publicKey: unknown): ApprovalKeyAlg | null {
+  return parseApprovalKey(publicKey)?.alg ?? null;
+}
+
+/**
+ * First 32 hex characters of SHA-256 over the public key (raw 65-byte X9.63 for P-256, domain-separated
+ * `align-ed25519-v1\0 || raw32` for `ed25519:<b64>`). Throws TypeError when the key is invalid.
+ */
+export function deviceIdFor(publicKey: string): string {
+  const parsed = parseApprovalKey(publicKey);
+  if (!parsed) throw new TypeError("deviceIdFor: expected a base64 uncompressed P-256 public key or ed25519:<base64> key");
+  if (parsed.alg === "ecdsa-p256") {
+    return createHash("sha256").update(parsed.bytes).digest("hex").slice(0, 32);
+  }
+  return createHash("sha256").update(Buffer.concat([ED25519_KEY_ID_DOMAIN, parsed.bytes])).digest("hex").slice(0, 32);
+}
+
+/** Effective assurance level carried by a verified payload. Legacy v1 payloads are Touch ID only. */
+export function decisionAssurance(payload: VerifiedDecisionPayload): ApprovalAssurance {
+  return payload.v === 2 ? payload.assurance : "touch-id";
 }
 
 function isSafeCount(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-/** Exactly the DecisionPayload fields with the right types, or null. */
-function asDecisionPayload(value: unknown): DecisionPayload | null {
+/** Exactly the DecisionPayload (v: 1) or DecisionPayloadV2 (v: 2) fields with the right types, or null. */
+function asDecisionPayload(value: unknown): VerifiedDecisionPayload | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-  const keys = Object.keys(value);
-  if (keys.length !== PAYLOAD_FIELDS.length || !PAYLOAD_FIELDS.every(key => Object.hasOwn(value, key))) return null;
   const p = value as Record<string, unknown>;
-  if (p.v !== 1 || typeof p.kind !== "string" || !(DECISION_KINDS as readonly string[]).includes(p.kind)) return null;
+  const version = p.v;
+  if (version !== 1 && version !== 2) return null;
+  const expectedFields = version === 1 ? PAYLOAD_FIELDS_V1 : PAYLOAD_FIELDS_V2;
+  const keys = Object.keys(value);
+  if (keys.length !== expectedFields.length || !expectedFields.every(key => Object.hasOwn(value, key))) return null;
+  if (typeof p.kind !== "string" || !(DECISION_KINDS as readonly string[]).includes(p.kind)) return null;
   if (typeof p.decision !== "string" || !(DECISION_CHOICES as readonly string[]).includes(p.decision)) return null;
   if (typeof p.challenge_id !== "string" || !p.challenge_id || typeof p.nonce !== "string" || !p.nonce) return null;
   if (typeof p.statement_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(p.statement_sha256)) return null;
   if (typeof p.device_id !== "string" || !/^[a-f0-9]{32}$/.test(p.device_id)) return null;
   if (!isSafeCount(p.policy_rev) || !isSafeCount(p.decided_at)) return null;
   if (typeof p.helper_version !== "string" || !p.helper_version) return null;
+  if (version === 1) {
+    return Object.freeze({
+      v: 1, kind: p.kind as DecisionKind, challenge_id: p.challenge_id, nonce: p.nonce, statement_sha256: p.statement_sha256,
+      decision: p.decision as DecisionChoice, device_id: p.device_id, policy_rev: p.policy_rev, decided_at: p.decided_at,
+      helper_version: p.helper_version,
+    });
+  }
+  if (!isApprovalAssurance(p.assurance)) return null;
   return Object.freeze({
-    v: 1, kind: p.kind as DecisionKind, challenge_id: p.challenge_id, nonce: p.nonce, statement_sha256: p.statement_sha256,
+    v: 2, kind: p.kind as DecisionKind, challenge_id: p.challenge_id, nonce: p.nonce, statement_sha256: p.statement_sha256,
     decision: p.decision as DecisionChoice, device_id: p.device_id, policy_rev: p.policy_rev, decided_at: p.decided_at,
-    helper_version: p.helper_version,
+    helper_version: p.helper_version, assurance: p.assurance,
   });
 }
 
-/** Verify an ECDSA P-256 SHA-256 DER signature over the payload bytes and return the parsed payload, or null. */
-export function verifyDecision(publicKeyX963Base64: string, decision: SignedDecision): DecisionPayload | null {
+/**
+ * Verify a decision signature over canonical payload bytes:
+ * - ecdsa-p256 (88-char X9.63): DER ECDSA-SHA256, accepts v: 1 (legacy Touch ID) or v: 2 with valid assurance.
+ * - ed25519 (52-char ed25519:<b64>): raw 64-byte Ed25519, requires v: 2 and rejects any touch-id claim.
+ */
+export function verifyDecision(
+  publicKey: string,
+  decision: SignedDecision,
+  options?: VerifyDecisionOptions,
+): VerifiedDecisionPayload | null {
   try {
-    const keyBytes = x963Bytes(publicKeyX963Base64);
-    if (!keyBytes || typeof decision !== "object" || decision === null) return null;
+    const parsedKey = parseApprovalKey(publicKey);
+    if (!parsedKey || typeof decision !== "object" || decision === null) return null;
+    if (options?.expectedKeyAlg && parsedKey.alg !== options.expectedKeyAlg) return null;
+    if (options?.expectedAssurance && !isAssuranceCompatible(parsedKey.alg, options.expectedAssurance)) return null;
     const { payload, signature } = decision;
     if (typeof payload !== "string" || payload.length === 0 || payload.length > MAX_PAYLOAD_CHARS || !payload.isWellFormed()) return null;
     const signatureBytes = strictBase64(signature, MAX_SIGNATURE_CHARS);
     if (!signatureBytes) return null;
-    const key = importPublicKey(keyBytes);
-    if (!verify("sha256", Buffer.from(payload, "utf8"), { key, dsaEncoding: "der" }, signatureBytes)) return null;
+    if (parsedKey.alg === "ecdsa-p256") {
+      if (!verify("sha256", Buffer.from(payload, "utf8"), { key: parsedKey.key, dsaEncoding: "der" }, signatureBytes)) return null;
+    } else {
+      if (signatureBytes.length !== 64 || !verify(null, Buffer.from(payload, "utf8"), parsedKey.key, signatureBytes)) return null;
+    }
     // The signature covers bytes. The checks below make sure those bytes are the single canonical encoding of a
     // well-typed payload, so two different texts can never stand for the same decision.
     const parsed = asDecisionPayload(JSON.parse(payload));
     if (!parsed || canonicalJson(parsed) !== payload) return null;
+    if (parsedKey.alg === "ed25519" && parsed.v !== 2) return null;
+    const effective = decisionAssurance(parsed);
+    if (!isAssuranceCompatible(parsedKey.alg, effective)) return null;
+    if (options?.expectedAssurance) {
+      if (parsed.v === 1 && options.expectedAssurance !== "touch-id") return null;
+      if (effective !== options.expectedAssurance) return null;
+    }
     return parsed;
   } catch {
     return null;
@@ -276,7 +394,10 @@ function enrollOutcome(run: HelperRun): EnrollOutcome {
     if (line.status !== "enrolled" || typeof deviceId !== "string" || typeof publicKeyX963 !== "string" ||
         typeof payload !== "string" || payload.length === 0 || typeof signature !== "string" || signature.length === 0) return UNAVAILABLE;
     // The id is derived here as well, so a helper cannot report an id that does not belong to the key.
-    try { if (deviceIdFor(publicKeyX963) !== deviceId) return UNAVAILABLE; } catch { return UNAVAILABLE; }
+    // The Swift Touch ID helper must only enroll ECDSA P-256 keys (never Ed25519).
+    try {
+      if (keyAlgFor(publicKeyX963) !== "ecdsa-p256" || deviceIdFor(publicKeyX963) !== deviceId) return UNAVAILABLE;
+    } catch { return UNAVAILABLE; }
     return { status: "enrolled", deviceId, publicKeyX963, decision: { payload, signature }, ...shown(line) };
   }
   if (code === 2 && line.status === "invalid" && line.reason === "expired") return { status: "timeout" };
@@ -331,6 +452,87 @@ export function swiftHelper(options: SwiftHelperOptions): HelperPort {
     decide(challenge: Challenge): Promise<HelperOutcome> {
       return showWindow<HelperOutcome>(challenge, file => ["--decide", "--challenge", file, "--key", keyPath], decideOutcome,
         UNAVAILABLE, { status: "timeout" });
+    },
+  });
+}
+
+// ---- Cross-OS approval helper dispatch -------------------------------------------------------------------------
+
+export type ApprovalHelperConfig =
+  | { readonly mode: "touch-id"; readonly swift: SwiftHelperOptions }
+  | { readonly mode: "passkey"; readonly passkey: PasskeyHelperOptions }
+  | { readonly mode: "software-key"; readonly tty: TtySoftwareHelperOptions };
+
+export interface AssuranceHelperPort extends HelperPort {
+  readonly assurance: ApprovalAssurance;
+}
+
+/** Honest human-readable label for an approval assurance level. */
+export function assuranceLabel(assurance: ApprovalAssurance): string {
+  return ASSURANCE_LABELS[assurance];
+}
+
+/** Pick the default approval assurance mode for the current OS and binary availability. */
+export function detectDefaultApprovalMode(
+  platform: NodeJS.Platform = process.platform,
+  swiftBinaryAvailable = false,
+): ApprovalAssurance {
+  if (platform === "darwin" && swiftBinaryAvailable) return "touch-id";
+  return "software-key";
+}
+
+/**
+ * Dispatch across `touch-id` (macOS Swift Secure Enclave), `passkey` (WebAuthn UV), and `software-key`
+ * (interactive /dev/tty Ed25519) while enforcing strict non-conflation on every enroll and decide outcome:
+ * - `touch-id` requires an `ecdsa-p256` key and refuses `ed25519` or non-touch-id payloads.
+ * - `software-key` requires an `ed25519` key and `v: 2` payloads with `assurance: "software-key"` (never `touch-id`).
+ * - `passkey` requires `v: 2` payloads with `assurance: "passkey"` (never `touch-id`).
+ */
+export function createApprovalHelper(config: ApprovalHelperConfig): AssuranceHelperPort {
+  const inner: HelperPort = config.mode === "touch-id"
+    ? swiftHelper(config.swift)
+    : config.mode === "passkey"
+      ? passkeyHelper(config.passkey)
+      : ttySoftwareHelper(config.tty);
+  const mode = config.mode;
+
+  function decisionMatchesMode(decision: SignedDecision, publicKey?: string): boolean {
+    if (publicKey !== undefined) {
+      const parsed = verifyDecision(publicKey, decision, {
+        expectedAssurance: mode,
+        ...(mode === "touch-id" ? { expectedKeyAlg: "ecdsa-p256" as const } : mode === "software-key" ? { expectedKeyAlg: "ed25519" as const } : {}),
+      });
+      return parsed !== null;
+    }
+    // Without the public key on hand (decide() relies on rules.ts to check the signature against the stored enrollment),
+    // still fail closed if the payload JSON claims a mismatched assurance level.
+    try {
+      const parsed = asDecisionPayload(JSON.parse(decision.payload));
+      if (!parsed || canonicalJson(parsed) !== decision.payload) return false;
+      if (mode === "touch-id") return parsed.v === 1 || (parsed.v === 2 && parsed.assurance === "touch-id");
+      return parsed.v === 2 && parsed.assurance === mode;
+    } catch {
+      return false;
+    }
+  }
+
+  return Object.freeze({
+    assurance: mode,
+    async enroll(challenge: Challenge): Promise<EnrollOutcome> {
+      const outcome = await inner.enroll(challenge);
+      if (outcome.status !== "enrolled") return outcome;
+      const alg = keyAlgFor(outcome.publicKeyX963);
+      if (!alg || !isAssuranceCompatible(alg, mode)) return UNAVAILABLE;
+      if (mode === "software-key" && alg !== "ed25519") return UNAVAILABLE;
+      if (mode === "touch-id" && alg !== "ecdsa-p256") return UNAVAILABLE;
+      if (!decisionMatchesMode(outcome.decision, outcome.publicKeyX963)) return UNAVAILABLE;
+      return outcome;
+    },
+    async decide(challenge: Challenge): Promise<HelperOutcome> {
+      const outcome = await inner.decide(challenge);
+      if (outcome.status !== "decided") return outcome;
+      if (!decisionMatchesMode(outcome.decision)) return UNAVAILABLE;
+      return outcome;
     },
   });
 }

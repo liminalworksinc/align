@@ -7,7 +7,7 @@ export type UsageSource = "transcript" | "rollout";
 export interface UsageEvent {
   kind: "request";
   harness: Harness;
-  provider: "anthropic" | "openai";
+  provider: "anthropic" | "openai" | "google" | "unknown";
   /** Provider request identity, namespaced: req_..., msg:..., uuid:..., resp_..., tc:... */
   provider_id: string;
   native_session_id: string;

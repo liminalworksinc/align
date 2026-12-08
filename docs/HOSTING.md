@@ -21,10 +21,10 @@ retention schedule in [RETENTION.md](RETENTION.md), which the server applies its
 
 | Area | HOSTED=1 behaviour |
 |---|---|
-| Routes | Only `/app*`, `/api/v2/*`, `/api/mcp`, `/oauth/*`, `/.well-known/*`, `/api/oauth/*`, exactly `/privacy` and `/trust` (the public trust pages, built from `docs/trust` and `docs/RETENTION.md`), and Next's static assets. `/` redirects to `https://<host>/app`. **Every other path is 404** `{"error":"Not found"}`, so a route added later stays closed until it is added to `proxy.ts`. |
+| Routes | Exact `/` (public landing and interactive Northstar preview), `/app*` (including `/app/h/<token>` shareable handoff invites when `ALIGN_V3_RELAY=1`), `/api/v2/*`, `/api/mcp`, `/oauth/*`, `/.well-known/*`, `/api/oauth/*`, exactly `/privacy` and `/trust` (the public trust pages, built from `docs/trust` and `docs/RETENTION.md`), and Next's static assets. `/new` redirects to `https://<host>/app`. **Every other path is 404** `{"error":"Not found"}`, so a route added later stays closed until it is added to `proxy.ts`. |
 | Hosts | Only the host names in `ALIGN_HOSTS` are served. Every other Host gets 421, loopback included. |
 | Proxy | Without `X-Forwarded-Proto: https`, 403 `{"error":"Use https"}`. Without `Fly-Client-IP`, 403 `{"error":"Use the public address"}`. |
-| Sign-in | Email one-time codes through an HTTPS email API, and Google or GitHub when configured; passkeys (added from `/app/account`) with the `ALIGN_PUBLIC_ORIGIN` host as relying party. No account is made at startup. An email code creates an account only for a pending invite, an unused creation code bound to the address, or `ALIGN_FIRST_OWNER_EMAIL` while the server has no account. The test identity provider is refused. |
+| Sign-in | Email one-time codes through an HTTPS email API, and Google or GitHub when configured; passkeys (added from `/app/account`) with the `ALIGN_PUBLIC_ORIGIN` host as relying party. No account is made at startup. Under `ALIGN_CREATION=codes` (default), an email code creates an account only for a pending invite, an unused creation code bound to the address, or `ALIGN_FIRST_OWNER_EMAIL` while the server has no account. Under `ALIGN_CREATION=open`, any non-disposable email address may create an account by email code (guarded by Turnstile when configured). The test identity provider is refused. |
 | Sessions | 7 days, extended on use, and never more than `ALIGN_SESSION_MAX_DAYS` (default 30) after the sign-in. Sensitive actions need a sign-in from the last 15 minutes. **Sign out everywhere** on `/app/account` ends every session of the person, and optionally unpairs their devices and disconnects their AI apps. |
 | Creating workspaces | `ALIGN_CREATION` (`codes` by default, `open`, `closed`): a single-use creation code per workspace, except `ALIGN_FIRST_OWNER_EMAIL`'s first one on an empty server. Caps: `ALIGN_MAX_WORKSPACES` (100), `ALIGN_MAX_OWNED_WORKSPACES` (2), both counting live workspaces only (restoring a deleted one must fit again), `ALIGN_MAX_MEMBERS` (25, open invites included), `ALIGN_MAX_SESSIONS_PER_DEVICE_DAY` (500). Disposable email domains can't create or request access. |
 | Bot check | Cloudflare Turnstile on email-code send and sign-in, access requests and workspace creation, when `ALIGN_TURNSTILE_SITE_KEY` and `ALIGN_TURNSTILE_SECRET_KEY` are set. Without them the server starts and logs one warning. |
@@ -71,7 +71,10 @@ built image.
 | `BETTER_AUTH_SECRET` | `fly secrets` | `openssl rand -hex 32` |
 | `GOOGLE_CLIENT_ID`/`_SECRET`, `GITHUB_CLIENT_ID`/`_SECRET` | `fly secrets` | optional, each pair together. The callback URLs are `https://<host>/api/v2/auth/callback/google` and `/github`. |
 | `ALIGN_CREATION` | `fly.toml` | optional: `codes` (default), `open`, or `closed` to stop new workspaces without a deploy (`fly secrets set ALIGN_CREATION=closed` restarts the machine with it) |
-| `ALIGN_MAX_WORKSPACES`, `ALIGN_MAX_OWNED_WORKSPACES`, `ALIGN_MAX_MEMBERS`, `ALIGN_MAX_SESSIONS_PER_DEVICE_DAY` | `fly.toml` | optional caps (defaults 100, 2, 25, 500) |
+| `ALIGN_V3_RELAY` | `fly.toml` | optional in hosted mode (default off when `HOSTED=1`, on in local mode): set `"1"` to enable Teammate Inbox (`/app/inbox`, `/app/relay`), `/app/approval-key`, and `/app/h/<token>` handoff invites |
+| `ALIGN_SCHEMA_MAX` | `fly.toml` | optional in hosted mode (defaults to `36` when `HOSTED=1`): set `"39"` to migrate through schema 39 (6-harness capabilities, multi-algorithm approval keys, and handoff invites) |
+| `ALIGN_MAX_WORKSPACES`, `ALIGN_MAX_OWNED_WORKSPACES`, `ALIGN_MAX_MEMBERS`, `ALIGN_MAX_SESSIONS_PER_DEVICE_DAY` | `fly.toml` | optional caps (code defaults 100, 2, 25, 500; Phase A `fly.toml` sets 1000, 5, 100, 2000) |
+| `ALIGN_LIVE_STREAMS_TOTAL`, `ALIGN_LIVE_STREAMS_PER_WORKSPACE` | `fly.toml` | optional SSE stream caps (code defaults 200, 50; Phase A `fly.toml` sets 600, 100 under `soft_limit = 700` / `hard_limit = 1000`) |
 | `ALIGN_TURNSTILE_SITE_KEY` | `fly.toml` | optional: the Turnstile widget's site key (set the secret key too) |
 | `ALIGN_TURNSTILE_SECRET_KEY` | `fly secrets` | optional: the Turnstile secret key |
 | `ALIGN_FOLLOW_UP_URL` | `fly.toml` | optional: the decision value card's follow-up link, an https URL (no credentials, default port) or a `mailto:` with one address and only a subject. Unset, the card links to `<ALIGN_PUBLIC_ORIGIN>/app/request-access?interest=evaluate&via=value_card`; set but not one of those, the card shows no link and the server logs one warning at startup (it still starts) |
@@ -133,7 +136,57 @@ The report reads the server's content-free product events (`v2_events`) and its 
 counts, durations and workspace ids only. LOIs count only when the operator records them; `loi_signed` needs
 `--verified-original` (the countersigned original in hand), so a form or a claim never counts as signed.
 
-## Deploy steps
+## Phase A Align Cloud deployment runbook
+
+Phase A runs **Align Cloud** on a single performance Fly.io machine with WAL SQLite before introducing Postgres or multi-machine coordination (deferred to Phase B after crossing 20+ active external teams).
+
+### 1. Required configuration and secrets
+
+1. **Domain and Fly app:** Provision the production Fly app and TLS certificate for the public domain (for example `app.align.dev`). Update `app`, `ALIGN_HOSTS`, `ALIGN_PUBLIC_ORIGIN`, and `[http_service.checks.headers].Host` in `fly.toml` together so `proxy.ts` accepts both edge traffic and internal health checks.
+2. **Relay and schema 39:** Keep `ALIGN_V3_RELAY = "1"` and `ALIGN_SCHEMA_MAX = "39"` in `fly.toml` so Teammate Inbox (`/app/inbox`), cross-OS approval key registration (`/app/approval-key`), 6-harness capability reporting, and zero-bytes-at-rest handoff invites (`/app/h/<token>`) are active on day one.
+3. **Self-serve open signup (`ALIGN_CREATION=open`):** Enable `ALIGN_CREATION = "open"` only after configuring Turnstile, OAuth, and Resend below. Under `open`, both OAuth and non-disposable email-OTP signups can create accounts and workspaces without manual creation codes. Keep `fly secrets set ALIGN_CREATION=closed` ready as a zero-deploy kill switch if abuse spikes.
+4. **Cloudflare Turnstile (required before `open`):** Create a Turnstile widget for the production hostname, set `ALIGN_TURNSTILE_SITE_KEY` in `fly.toml`, and set `ALIGN_TURNSTILE_SECRET_KEY` with `fly secrets set`. Turnstile protects email-code sends, OTP sign-in, access requests, and workspace creation.
+5. **GitHub and Google OAuth:** Register OAuth apps pointing to:
+   - `https://<host>/api/v2/auth/callback/github`
+   - `https://<host>/api/v2/auth/callback/google`
+   Set `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GOOGLE_CLIENT_ID`, and `GOOGLE_CLIENT_SECRET` via `fly secrets set`.
+6. **Resend email delivery:** Verify the sending domain in Resend, set `ALIGN_EMAIL_API_URL = "https://api.resend.com/emails"` and `ALIGN_EMAIL_FROM` in `fly.toml`, and set `ALIGN_EMAIL_API_KEY` via `fly secrets set`.
+
+```sh
+fly apps create <prod-app-name>
+fly volumes create align_data --size 20 --region sjc
+fly secrets set \
+  ALIGN_SECRET=$(openssl rand -hex 32) \
+  BETTER_AUTH_SECRET=$(openssl rand -hex 32) \
+  ALIGN_EMAIL_API_KEY=... \
+  ALIGN_TURNSTILE_SECRET_KEY=... \
+  GITHUB_CLIENT_ID=... GITHUB_CLIENT_SECRET=... \
+  GOOGLE_CLIENT_ID=... GOOGLE_CLIENT_SECRET=...
+fly deploy --ha=false
+fly scale count 1
+```
+
+### 2. Litestream WAL backup guidance
+
+Daily Fly volume snapshots (`scheduled_snapshots = true`, `snapshot_retention = 7`) provide a 24-hour recovery point objective (RPO) and match the 7-day snapshot expiry window in [RETENTION.md](RETENTION.md). For sub-minute RPO on production Align Cloud:
+
+- Replicate `/data/v2/align.sqlite` continuously with **Litestream** (`litestream replicate`) to an encrypted S3-compatible bucket (such as Cloudflare R2 or Amazon S3) with lifecycle expiry aligned to [RETENTION.md](RETENTION.md) (7-day backup retention so deleted workspaces and accounts do not linger beyond the disclosed window).
+- Run Litestream against the WAL file alongside the single Node process (never run a second Align server against `/data`), and periodically test `litestream restore` into a scratch directory followed by `node scripts/align-admin.mjs workspaces list` to confirm integrity.
+- **Trust-pack gate before enabling:** Any external object-storage provider or endpoint added for Litestream replication must be added to `docs/trust/subprocessors.md` and reflected in `docs/RETENTION.md` before turning it on for customer data.
+
+### 3. Phase A capacity envelope and Phase B trigger
+
+| Parameter | Phase A production setting | Notes |
+| --- | --- | --- |
+| Machine sizing (`[[vm]]`) | `cpu_kind = "performance"`, `cpus = 2`, `memory = "4gb"` | Handles ~50 to 200+ active pilot teams on WAL SQLite with sub-millisecond reads. |
+| Volume (`[[mounts]]`) | 20 GB encrypted Fly volume (`/data`), 7-day daily snapshots | Single machine only (`/data/.pid` enforces single-writer safety). |
+| Fly request concurrency | `soft_limit = 700`, `hard_limit = 1000` (`type = "requests"`) | Leaves 400 request slots above the SSE cap for API writes, OAuth, MCP, and relay long-polls. |
+| Live SSE streams | `ALIGN_LIVE_STREAMS_TOTAL = "600"`, `ALIGN_LIVE_STREAMS_PER_WORKSPACE = "100"` | Streams return `429 too_many_streams` above cap without blocking ordinary requests. |
+| Workspace and member caps | `1000` workspaces, `5` owned per user, `100` members/ws, `2000` sessions/device-day | Protects single-node disk and memory under `ALIGN_CREATION=open`. |
+
+**Phase B scaling gate:** Stay on Phase A single-node WAL SQLite until Align Cloud crosses **20+ active external teams** (or hits sustained >60% SSE concurrency / enterprise multi-region HA requirements). Phase B introduces the async Postgres store driver (`lib/v2/store/`), `LISTEN/NOTIFY` SSE fan-out, and Migration 40 billing/entitlements.
+
+## Deploy steps (minimal prototype)
 
 ```sh
 fly apps create align-pg-draft
@@ -173,7 +226,7 @@ https in the browser. There is no fuller CSP yet.
 ## Smoke test on the live URL
 
 1. A wrong Host gets 421; plain http gets 403.
-2. `/` redirects to `https://<host>/app`; `/setup` and `/api/state` are 404.
+2. `/` serves the public landing page and interactive preview; `/new` redirects to `https://<host>/app`; `/setup` and `/api/state` are 404.
 3. The server refuses to start without `ALIGN_PUBLIC_ORIGIN` (redeploy with it unset, then put it back).
 4. `/api/mcp` without a token is 401 with a `resource_metadata` link to
    `https://<host>/.well-known/oauth-protected-resource/api/mcp`, and with an `Origin` header it is 403.

@@ -4,7 +4,7 @@ import type { AnalysisTurn, DriftFeedback } from "./analysis.ts";
 import type { ReleaseReaches, ShareFacts, ShareNow, ShareTold } from "./ended.ts";
 import type { EpochOrigin } from "./epoch-origin.ts";
 
-export type Harness = "claude-code" | "codex";
+export type Harness = "claude-code" | "codex" | "antigravity" | "cursor" | "gemini-cli" | "opencode";
 
 export interface Measure {
   id: string;

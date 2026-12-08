@@ -8,6 +8,8 @@ import { PAGE_H1 } from "../_ui/page-title";
 import type { Me } from "../_ui/server";
 
 type Action = "message" | "review" | "change";
+type ApprovalAssurance = "touch-id" | "passkey" | "software-key";
+type ApprovalKeyAlg = "ecdsa-p256" | "ed25519";
 type Row = {
   id: string;
   role: "sender" | "recipient";
@@ -29,6 +31,13 @@ type Rule = {
   actions: Action[];
   draft_branch: boolean;
   source: "browser" | "device";
+  approval_assurance?: ApprovalAssurance | null;
+};
+type Computer = {
+  name: string;
+  key_id: string;
+  assurance?: ApprovalAssurance;
+  key_alg?: ApprovalKeyAlg;
 };
 type Inbox = {
   workspace: { id: string; name: string };
@@ -36,9 +45,21 @@ type Inbox = {
   requests: Row[];
   rules: Rule[];
   people: { id: string; label: string }[];
-  computers: { name: string; key_id: string }[];
+  computers: Computer[];
 };
 type Failure = { message: string; signIn?: "required" | "again" };
+
+const ASSURANCE_BADGE: Record<ApprovalAssurance, { kind: "approved" | "launched" | "pending"; label: string }> = {
+  "touch-id": { kind: "approved", label: "Touch ID (Secure Enclave)" },
+  passkey: { kind: "launched", label: "Passkey (WebAuthn UV)" },
+  "software-key": { kind: "pending", label: "Software key (TTY confirmation)" },
+};
+
+function ruleSourceLabel(rule: Rule): string {
+  if (rule.source !== "device") return "Added on this page";
+  const assurance: ApprovalAssurance = rule.approval_assurance ?? "touch-id";
+  return `Approved with ${ASSURANCE_BADGE[assurance].label}`;
+}
 
 const BTN_BASE =
   "inline-flex min-h-[36px] max-sm:min-h-[44px] items-center justify-center rounded-(--radius-s) border px-3.5 py-1.5 text-[14px] font-medium transition-[color,background-color,border-color,opacity] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--focus) disabled:cursor-not-allowed disabled:opacity-50";
@@ -349,11 +370,29 @@ export default function RelayInbox({
                   </button>
                 )}
               </div>
-              <p className="text-[13px] text-(--text-3)">
-                {data.computers.length === 0
-                  ? "No computer has Touch ID verified yet, so approvals and rules are managed on this page."
-                  : `Touch ID verified on: ${data.computers.map((c) => c.name).join(", ")}.`}
-              </p>
+              {data.computers.length === 0 ? (
+                <p className="text-[13px] text-(--text-3)">
+                  No computer has an approval key verified yet, so approvals and rules are managed on this page.
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  <p className="text-[13px] text-(--text-3)">Verified approval keys:</p>
+                  <ul className="flex flex-wrap gap-2">
+                    {data.computers.map((c) => {
+                      const badge = ASSURANCE_BADGE[c.assurance ?? "touch-id"];
+                      return (
+                        <li
+                          key={c.key_id}
+                          className="inline-flex flex-wrap items-center gap-1.5 rounded-(--radius-s) border border-(--line) bg-(--bg-inset) px-2.5 py-1 text-[13px] text-(--text-1)"
+                        >
+                          <span className="font-medium">{c.name}</span>
+                          <StatusPill kind={badge.kind} label={badge.label} size="s" />
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
             </div>
           </Panel>
 
@@ -521,9 +560,16 @@ export default function RelayInbox({
                             : `${name(rule.person_id)} can send requests to you.`}
                           {rule.draft_branch ? " Edit requests can save on a new branch." : ""}
                         </p>
-                        <p className="text-[12px] text-(--text-3)">
-                          {rule.source === "device" ? "Approved on your computer" : "Added on this page"}
-                        </p>
+                        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                          <p className="text-[12px] text-(--text-3)">{ruleSourceLabel(rule)}</p>
+                          {rule.source === "device" && (
+                            <StatusPill
+                              kind={ASSURANCE_BADGE[rule.approval_assurance ?? "touch-id"].kind}
+                              label={ASSURANCE_BADGE[rule.approval_assurance ?? "touch-id"].label}
+                              size="s"
+                            />
+                          )}
+                        </div>
                       </div>
                       <button
                         type="button"

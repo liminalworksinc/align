@@ -1,17 +1,16 @@
-// Incremental transcript/rollout tailer. Reads each file from its saved byte offset, detects rewrites and truncation
-// (inode change, shrink, or a changed prefix), and keeps per-file parser state so a restart resumes exactly.
-// A trailing line without a newline is parsed when it is complete JSON, but the offset stays before it so the next
-// pass reads it again; request keys and root-turn uniqueness make that idempotent.
+// Incremental transcript/rollout tailer across all metered HarnessAdapters.
+// Reads each JSONL file from its saved byte offset (detecting rewrites and truncation via inode, size, and
+// prefix hash), and supports snapshot-diff JSON files (e.g. Gemini CLI legacy whole-session .json chats).
+// Harnesses with `partial_unmetered` fidelity (Cursor) never emit synthetic usage rows.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { ADAPTERS, ALL_ADAPTERS, resolveHarnessPaths } from "./adapters/registry.ts";
 import type { Ctx } from "./context.ts";
+import { tx } from "./db.ts";
 import { applyEvents } from "./ledger.ts";
 import type { Harness } from "./shared/types.ts";
-import { initClaudeState, parseClaudeLine, type ClaudeFileState } from "./spend/claude.ts";
-import { initCodexState, parseCodexLine, type CodexFileState } from "./spend/codex.ts";
 import type { ParsedEvent } from "./spend/events.ts";
-import { tx } from "./db.ts";
 
 const PREFIX_MAX = 64 * 1024;
 const CHUNK_MAX = 16 * 1024 * 1024;
@@ -36,42 +35,17 @@ function hashPrefix(fd: number, len: number): string {
   return crypto.createHash("sha256").update(buf.subarray(0, n)).digest("hex");
 }
 
-function walk(dir: string, match: (file: string) => boolean, minMtime: number, out: string[], depth = 0): void {
-  if (depth > 6) return;
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const e of entries) {
-    const p = path.join(dir, e.name);
-    if (e.isDirectory()) walk(p, match, minMtime, out, depth + 1);
-    else if (e.isFile() && match(p)) {
-      try {
-        if (fs.statSync(p).mtimeMs >= minMtime) out.push(p);
-      } catch {
-        /* vanished */
-      }
+export function discover(ctx: Ctx): { file: string; harness: Harness; format?: "jsonl" | "json_snapshot" | "sqlite_readonly" }[] {
+  const minMtime = Date.now() - ctx.config.tail_days * 86_400_000;
+  const hPaths = resolveHarnessPaths(ctx.paths, ctx.env);
+  const found: { file: string; harness: Harness; format?: "jsonl" | "json_snapshot" | "sqlite_readonly" }[] = [];
+  for (const adapter of ALL_ADAPTERS) {
+    if (!adapter.createMeterParser && !adapter.parseSnapshotFile) continue;
+    for (const src of adapter.discoverTranscripts(hPaths, minMtime)) {
+      found.push({ file: src.file, harness: src.harness, format: src.format });
     }
   }
-}
-
-export function discover(ctx: Ctx): { file: string; harness: Harness }[] {
-  const minMtime = Date.now() - ctx.config.tail_days * 86_400_000;
-  const claude: string[] = [];
-  walk(path.join(ctx.paths.claudeDir, "projects"), (f) => f.endsWith(".jsonl"), minMtime, claude);
-  const codex: string[] = [];
-  for (const sub of ["sessions", "archived_sessions"]) {
-    walk(path.join(ctx.paths.codexHome, sub), (f) => /rollout-.*\.jsonl$/.test(path.basename(f)), minMtime, codex);
-  }
-  return [...claude.map((file) => ({ file, harness: "claude-code" as Harness })), ...codex.map((file) => ({ file, harness: "codex" as Harness }))];
-}
-
-type AnyState = ClaudeFileState | CodexFileState;
-
-function freshState(harness: Harness, file: string): AnyState {
-  return harness === "claude-code" ? initClaudeState(file) : initCodexState(`tc:${crypto.createHash("sha256").update(file).digest("hex").slice(0, 24)}`);
+  return found;
 }
 
 export interface TailResult {
@@ -81,8 +55,11 @@ export interface TailResult {
   events: number;
 }
 
-/** Tail one file. Exposed for tests. */
+/** Tail one file (JSONL incremental or whole-file JSON snapshot). Exposed for tests. */
 export function tailFile(ctx: Ctx, file: string, harness: Harness): { bytes: number; rewrite: boolean; events: ParsedEvent[] } {
+  const adapter = ADAPTERS[harness];
+  if (!adapter) return { bytes: 0, rewrite: false, events: [] };
+
   let st: fs.Stats;
   try {
     st = fs.statSync(file);
@@ -94,17 +71,40 @@ export function tailFile(ctx: Ctx, file: string, harness: Harness): { bytes: num
   if (row && row.ino === st.ino && row.dev === st.dev && row.size === st.size && row.offset === st.size && row.mtime_ms === Math.floor(st.mtimeMs)) {
     return { bytes: 0, rewrite: false, events: [] };
   }
+
+  // Whole-session JSON snapshot files (e.g. Gemini CLI legacy .json chats).
+  if (file.endsWith(".json") && adapter.parseSnapshotFile) {
+    const prevState = row ? JSON.parse(row.state_json) : null;
+    const { events, nextState } = adapter.parseSnapshotFile(file, prevState);
+    const bytes = Math.max(0, st.size - (row?.offset ?? 0));
+    const rewrite = !!row && (st.ino !== row.ino || st.dev !== row.dev || st.size < row.size);
+    tx(ctx.db, () => {
+      applyEvents(ctx, events);
+      ctx.db
+        .prepare(
+          `INSERT INTO files(path, harness, dev, ino, size, offset, prefix_len, prefix_hash, state_json, mtime_ms, rewrites) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(path) DO UPDATE SET dev=excluded.dev, ino=excluded.ino, size=excluded.size, offset=excluded.offset, prefix_len=excluded.prefix_len,
+             prefix_hash=excluded.prefix_hash, state_json=excluded.state_json, mtime_ms=excluded.mtime_ms, rewrites=files.rewrites+excluded.rewrites`,
+        )
+        .run(file, harness, st.dev, st.ino, st.size, st.size, 0, "", JSON.stringify(nextState), Math.floor(st.mtimeMs), rewrite ? 1 : 0);
+    });
+    return { bytes, rewrite, events };
+  }
+
+  if (!adapter.createMeterParser) return { bytes: 0, rewrite: false, events: [] };
+  const parser = adapter.createMeterParser(file);
+
   const fd = fs.openSync(file, "r");
   try {
     let offset = row ? row.offset : 0;
-    let state: AnyState = row ? JSON.parse(row.state_json) : freshState(harness, file);
+    let state: unknown = row ? JSON.parse(row.state_json) : parser.initState();
     let rewrite = false;
     if (row) {
       const prefixLen = Math.min(row.prefix_len, st.size);
       if (st.ino !== row.ino || st.dev !== row.dev || st.size < row.offset || prefixLen < row.prefix_len || hashPrefix(fd, prefixLen) !== row.prefix_hash) {
         rewrite = true;
         offset = 0;
-        state = freshState(harness, file);
+        state = parser.initState();
       }
     }
     if (!rewrite && row && st.size === row.offset) return { bytes: 0, rewrite: false, events: [] };
@@ -119,7 +119,7 @@ export function tailFile(ctx: Ctx, file: string, harness: Harness): { bytes: num
       const nl = text.indexOf(0x0a, start);
       if (nl < 0) break;
       const line = text.subarray(start, nl).toString("utf8");
-      events.push(...parseLine(harness, line, state));
+      events.push(...parser.parseLine(line, state));
       start = nl + 1;
       consumed = start;
     }
@@ -128,8 +128,8 @@ export function tailFile(ctx: Ctx, file: string, harness: Harness): { bytes: num
       const tail = text.subarray(start).toString("utf8");
       try {
         JSON.parse(tail);
-        const scratch = JSON.parse(JSON.stringify(state)) as AnyState;
-        events.push(...parseLine(harness, tail, scratch));
+        const scratch = JSON.parse(JSON.stringify(state));
+        events.push(...parser.parseLine(tail, scratch));
       } catch {
         /* partial line: wait for the rest */
       }
@@ -151,10 +151,6 @@ export function tailFile(ctx: Ctx, file: string, harness: Harness): { bytes: num
   } finally {
     fs.closeSync(fd);
   }
-}
-
-function parseLine(harness: Harness, line: string, state: AnyState): ParsedEvent[] {
-  return harness === "claude-code" ? parseClaudeLine(line, state as ClaudeFileState) : parseCodexLine(line, state as CodexFileState);
 }
 
 /** One pass over all files; with budgetMs, keep passing until caught up or the budget runs out. */

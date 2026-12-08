@@ -1,8 +1,10 @@
 "use client";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { cloneElement, isValidElement, useCallback, useEffect, useId, useRef, useState, type ReactNode, type Ref } from "react";
 import { ThemeSettingCompact } from "./ds";
 import { ProposeControl } from "./propose";
+import { resolveWorkspaceNav, WorkspaceSubNav, type RailPillar } from "./workspace-subnav";
 
 // Shared client pieces for the goal sessions web app: the API helper, a data hook, layout and form controls.
 
@@ -114,32 +116,15 @@ export interface WsSummary {
   teams: { id: string; name: string; role: "lead" | "member" }[];
 }
 
-/** Concept A navigation (LIM-2472): grouped by what a person is doing, the command center first. Labels keep the
- *  existing tab names so every page's `tab` prop still marks its place. */
-const NAV: { group: string; items: { href: string; label: string }[] }[] = [
-  // Home sits at the top with no group label: the label named the product ("command center"), which it no longer is.
-  { group: "", items: [{ href: "", label: "Home" }] },
-  {
-    group: "Plan",
-    items: [
-      { href: "/goals", label: "Goals" },
-      { href: "/alignments", label: "Alignments" },
-      { href: "/requests", label: "Proposals" },
-      { href: "/asks", label: "Asks" },
-    ],
-  },
-  // "Agents", not "Work": the Work page is the evidence for one goal, opened from a decision (ruling eaa5cf92 item 1),
-  // and is not in this menu. Whether Sessions stays here is the founder's open question.
-  {
-    group: "Agents",
-    items: [
-      { href: "/sessions", label: "Sessions" },
-      { href: "/apps", label: "Apps" },
-      { href: "/spend", label: "Spend" },
-    ],
-  },
-  { group: "Team", items: [{ href: "/people", label: "People" }] },
-];
+/** The 4 daily-loop workspace pillars. Sub-views for each pillar render in WorkspaceSubNav above <main>. */
+function dailyLoopItems(ws: string): { pillar: RailPillar; href: string; label: string; prefetch?: false }[] {
+  return [
+    { pillar: "inbox", href: `/app/inbox?workspace_id=${ws}`, label: "Inbox", prefetch: false },
+    { pillar: "agents", href: `/app/w/${ws}/sessions`, label: "Live Agents" },
+    { pillar: "plan", href: `/app/w/${ws}`, label: "Plan" },
+    { pillar: "spend", href: `/app/w/${ws}/spend`, label: "Spend & Audit" },
+  ];
+}
 
 async function signOut() {
   await fetch("/api/v2/auth/sign-out", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }).catch(() => undefined);
@@ -195,9 +180,44 @@ function WsSwitch({ ws, list }: { ws?: string; list: WsSummary[] }) {
   );
 }
 
-function NavBody({ ws, tab, list, me, current }: { ws?: string; tab?: string; list: WsSummary[] | null; me: { id?: string; name: string; email: string }; current?: WsSummary }) {
+function NavBody({
+  ws,
+  pillar,
+  list,
+  me,
+  current,
+}: {
+  ws?: string;
+  pillar: RailPillar | null;
+  list: WsSummary[] | null;
+  me: { id?: string; name: string; email: string };
+  current?: WsSummary;
+}) {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
+      {list && list.length > 0 && (
+        <div className="flex flex-col gap-1">
+          <WsSwitch ws={ws} list={list} />
+          {current && <p className="px-1 font-mono text-[11px] uppercase tracking-[0.1em] text-(--text-3)">You are {current.role === "owner" ? "an owner" : `a ${current.role}`}</p>}
+        </div>
+      )}
+      {ws && (
+        <nav aria-label="Primary" className="flex flex-col gap-0.5">
+          <p className="px-2.5 pb-0.5 font-mono text-[11px] uppercase tracking-[0.1em] text-(--text-3)">Daily loop</p>
+          {dailyLoopItems(ws).map((item) => (
+            <Link
+              key={item.pillar}
+              href={item.href}
+              prefetch={item.prefetch}
+              data-rail={item.pillar}
+              aria-current={pillar === item.pillar ? "page" : undefined}
+              className={navLink(pillar === item.pillar)}
+            >
+              {item.label}
+            </Link>
+          ))}
+        </nav>
+      )}
       {/* One way to change the plan from anywhere (ruling eaa5cf92 item 10). People propose; viewers can't. */}
       {ws && current && current.role !== "viewer" && (
         <ProposeControl
@@ -206,35 +226,20 @@ function NavBody({ ws, tab, list, me, current }: { ws?: string; tab?: string; li
           className="inline-flex min-h-[36px] w-full items-center justify-center rounded-(--radius-s) border border-(--line-strong) px-3 text-[14px] font-medium text-(--text-1) hover:bg-(--bg-raised) max-lg:min-h-[44px]"
         />
       )}
-      {list && list.length > 0 && (
-        <div className="flex flex-col gap-1">
-          <WsSwitch ws={ws} list={list} />
-          {current && <p className="px-1 font-mono text-[11px] uppercase tracking-[0.1em] text-(--text-3)">You are {current.role === "owner" ? "an owner" : `a ${current.role}`}</p>}
-        </div>
-      )}
-      {ws && (
-        <nav aria-label="Workspace" className="flex flex-col gap-3">
-          {NAV.map((g) => (
-            <div key={g.group} className="flex flex-col gap-0.5">
-              {g.group && <p className="px-2.5 font-mono text-[11px] uppercase tracking-[0.1em] text-(--text-3)">{g.group}</p>}
-              {/* The workspace-wide record is an owner's audit page (ruling eaa5cf92 item 1); the server decides what it shows. */}
-              {[...g.items, ...(g.group === "Team" && current?.role === "owner" ? [{ href: "/record", label: "Record" }] : [])].map((t) => (
-                <Link key={t.href} href={`/app/w/${ws}${t.href}`} aria-current={tab === t.label ? "page" : undefined} className={navLink(tab === t.label)}>
-                  {t.label}
-                </Link>
-              ))}
-            </div>
-          ))}
-        </nav>
-      )}
       <div className="mt-auto flex flex-col gap-0.5 border-t border-(--line) pt-3">
-        <Link href={ws ? `/app/inbox?workspace_id=${ws}` : "/app/inbox"} prefetch={false} aria-current={tab === "Teammate inbox" ? "page" : undefined} className={navLink(tab === "Teammate inbox")}>
-          Teammate inbox
-        </Link>
-        <Link href="/app/devices" aria-current={tab === "Your computers" || tab === "Devices" ? "page" : undefined} className={navLink(tab === "Your computers" || tab === "Devices")}>
+        {ws ? (
+          <Link href={`/app/w/${ws}/people`} aria-current={pillar === "people" ? "page" : undefined} className={navLink(pillar === "people")}>
+            People
+          </Link>
+        ) : (
+          <Link href="/app/inbox" prefetch={false} aria-current={pillar === "inbox" ? "page" : undefined} className={navLink(pillar === "inbox")}>
+            Teammate inbox
+          </Link>
+        )}
+        <Link href="/app/devices" aria-current={pillar === "computers" ? "page" : undefined} className={navLink(pillar === "computers")}>
           Your computers
         </Link>
-        <Link href="/app/account" aria-current={tab === "Account" ? "page" : undefined} className={navLink(tab === "Account")}>
+        <Link href="/app/account" aria-current={pillar === "account" ? "page" : undefined} className={navLink(pillar === "account")}>
           Account
         </Link>
         <button type="button" onClick={signOut} className={`${navLink(false)} w-full text-left`}>
@@ -251,10 +256,12 @@ function NavBody({ ws, tab, list, me, current }: { ws?: string; tab?: string; li
   );
 }
 
-/** Page frame (LIM-2472 concept A): a dense left rail at 1024px and up (workspace switcher, grouped navigation,
- *  devices, account, appearance); below that a top bar with a Menu button that opens the same navigation as a sheet.
+/** Page frame (LIM-2472 concept A): a dense left rail at 1024px and up (workspace switcher, 4-item daily loop,
+ *  compact footer); below that a top bar with a Menu button that opens the same navigation as a sheet.
  *  Every bar wraps and a word longer than its line breaks, so no /app page scrolls sideways at 390 or 320. */
 export function Shell({ me, ws, tab, children }: { me: { id?: string; name: string; email: string; passkeyPrompt?: boolean }; ws?: string; tab?: string; children: ReactNode }) {
+  const pathname = usePathname();
+  const { pillar, activeTab } = resolveWorkspaceNav(tab, pathname);
   const list = useApi<{ workspaces: WsSummary[] }>("/api/v2/workspaces");
   const current = list.data?.workspaces.find((w) => w.id === ws);
   const [menu, setMenu] = useState(false);
@@ -278,7 +285,7 @@ export function Shell({ me, ws, tab, children }: { me: { id?: string; name: stri
         <Link href="/app" className="px-2 font-display text-[26px] leading-none text-(--text-1)">
           Align
         </Link>
-        <NavBody ws={ws} tab={tab} list={list.data?.workspaces ?? null} me={me} current={current} />
+        <NavBody ws={ws} pillar={pillar} list={list.data?.workspaces ?? null} me={me} current={current} />
       </aside>
       <div className="min-w-0 flex-1">
         <header className="flex items-center gap-3 border-b border-(--line) bg-(--bg-inset) px-4 py-2 lg:hidden">
@@ -306,10 +313,11 @@ export function Shell({ me, ws, tab, children }: { me: { id?: string; name: stri
             className="flex flex-col border-b border-(--line) bg-(--bg-inset) px-3 py-3 lg:hidden"
             data-menu-sheet
           >
-            <NavBody ws={ws} tab={tab} list={list.data?.workspaces ?? null} me={me} current={current} />
+            <NavBody ws={ws} pillar={pillar} list={list.data?.workspaces ?? null} me={me} current={current} />
           </div>
         )}
         {me.passkeyPrompt && <PasskeyPrompt />}
+        {ws && <WorkspaceSubNav ws={ws} pillar={pillar} activeTab={activeTab} isOwner={current?.role === "owner"} />}
         <main className="mx-auto max-w-[1280px] px-6 py-5 [overflow-wrap:anywhere] max-sm:px-4 max-sm:py-4">{children}</main>
       </div>
     </div>

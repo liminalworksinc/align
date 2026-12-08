@@ -1,0 +1,534 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { cmdAsk, parseAskArgs, prepareLocalHandoffBundle } from "../../src/commands/ask.ts";
+import type { Ctx } from "../../src/context.ts";
+import { v3Command } from "../../src/supervision/v3/cli.ts";
+import { readExactBlob, recordTransfer } from "../../src/supervision/v3/receipts.ts";
+import {
+  buildShareCardFromDb,
+  formatBranchShareCard,
+  formatKeyFingerprint,
+  formatShareCard,
+  inferProviderLabel,
+} from "../../src/supervision/v3/share-card.ts";
+import { openV3Store } from "../../src/supervision/v3/store.ts";
+import { VERSION } from "../../src/version.ts";
+
+const DIGEST_A = createHash("sha256").update("clean-payload-a").digest("hex");
+const DIGEST_B = createHash("sha256").update("clean-payload-b").digest("hex");
+const KEY_FP = "8a1f920b73c41e5566778899aabb4d2c";
+
+test("formatShareCard produces clean copy-ready Markdown with zero em dashes", () => {
+  const card = formatShareCard({
+    transfer: {
+      ts: Date.UTC(2026, 11, 7, 14, 55, 0),
+      direction: "to_provider",
+      destination: "https://api.anthropic.com/v1/messages",
+      model: "claude-sonnet-4-5",
+      bytes: 14280,
+      sha256: DIGEST_A,
+      redactions: 2,
+      outcome: "sent",
+      costMicros: 42_000,
+    },
+    action: "change",
+    sandboxTier: "sealed_container",
+    approvalAssurance: "touch-id",
+    keyFingerprint: KEY_FP,
+    undoable: true,
+  });
+
+  assert.match(card, /^<!-- align-receipt:v1 -->/);
+  assert.match(card, /\*\*Align Safety Receipt\*\* \| Verified locally/);
+  assert.match(card, /Sealed no-network container/);
+  assert.match(card, /Touch ID \(Secure Enclave\) \(`key: 8a1f\.\.\.4d2c`\)/);
+  assert.match(card, /2 secrets redacted locally/);
+  assert.match(card, new RegExp(`SHA-256 \`${DIGEST_A.slice(0, 8)}\\.\\.\\.${DIGEST_A.slice(-4)}\``));
+  assert.match(card, /Anthropic \/ `claude-sonnet-4-5` \(14,280 bytes, \$0\.04\)/);
+  assert.match(card, /undoable via `align undo`/);
+  assert.match(card, new RegExp(`\`${DIGEST_A}\``));
+  assert.equal(card.includes("\u2014"), false, "must never contain an em dash");
+  assert.equal(card.includes("\u2013"), false, "must never contain an en dash");
+});
+
+test("formatShareCard reflects honest non-conflated assurance and sandbox tiers", () => {
+  const worktreeCard = formatShareCard({
+    transfer: {
+      ts: Date.UTC(2026, 11, 7, 15, 0, 0),
+      direction: "to_provider",
+      destination: "http://127.0.0.1:11434/v1/chat/completions",
+      model: "qwen2.5-coder:32b",
+      bytes: 2048,
+      sha256: DIGEST_B,
+      redactions: 0,
+      outcome: "sent",
+      costMicros: 0,
+    },
+    action: "review",
+    sandboxTier: "patch_worktree",
+    approvalAssurance: "software-key",
+    keyFingerprint: KEY_FP,
+  });
+
+  assert.match(worktreeCard, /Isolated git worktree \(zero-Docker\)/);
+  assert.match(worktreeCard, /Software key \(TTY confirmation\)/);
+  assert.doesNotMatch(worktreeCard, /Touch ID/);
+  assert.match(worktreeCard, /Local \/ `qwen2\.5-coder:32b` \(2,048 bytes, \$0\.00 \(local\)\)/);
+
+  const passkeyCard = formatShareCard({
+    transfer: {
+      ts: Date.UTC(2026, 11, 7, 15, 5, 0),
+      direction: "to_provider",
+      destination: "https://api.openai.com/v1/responses",
+      model: "gpt-5.4",
+      bytes: 512,
+      sha256: DIGEST_A,
+      redactions: 1,
+      outcome: "sent",
+      costMicros: null,
+    },
+    action: "review",
+    sandboxTier: "none",
+    approvalAssurance: "passkey",
+  });
+
+  assert.match(passkeyCard, /Passkey \(WebAuthn UV\)/);
+  assert.match(passkeyCard, /1 secret redacted locally/);
+  assert.match(passkeyCard, /unmetered/);
+});
+
+test("formatShareCard strips secrets, local paths, emails, and injection from all untrusted fields", () => {
+  const fakeSecret = "sk-proj-abc1234567890SECRETTOKENVALUE9999";
+  const fakeGhToken = "ghp_1234567890abcdefghijklmnopQRSTUV";
+  const fakeAwsKey = "AKIAIOSFODNN7EXAMPLE";
+  const fakeLocalPath = path.posix.join("/", "Users", "devperson", "private-monorepo", "src", "auth.ts");
+  const fakeWinPath = ["C:", "Users", "devperson", "secrets", ".env"].join("\\");
+  const fakeEmail = "alice@secretcorp.internal";
+
+  const card = formatShareCard({
+    transfer: {
+      ts: Date.UTC(2026, 11, 7, 15, 10, 0),
+      direction: "to_provider",
+      destination: `https://user:${fakeSecret}@example.com/path?token=${fakeGhToken}`,
+      model: `${fakeLocalPath} ${fakeAwsKey}`,
+      bytes: 4096,
+      sha256: DIGEST_A,
+      redactions: 3,
+      outcome: "sent",
+      costMicros: 1500,
+    },
+    providerLabel: `Provider ${fakeEmail} \u2014 ${fakeWinPath}`,
+    keyFingerprint: fakeSecret,
+    action: "review",
+    sandboxTier: "patch_worktree",
+    approvalAssurance: "touch-id",
+  });
+
+  for (const forbidden of [
+    fakeSecret,
+    fakeGhToken,
+    fakeAwsKey,
+    fakeLocalPath,
+    fakeWinPath,
+    fakeEmail,
+    path.posix.join("/", "Users", ""),
+    ["C:", "Users", ""].join("\\"),
+    "\u2014",
+  ]) {
+    assert.equal(card.includes(forbidden), false, `card leaked forbidden token: ${forbidden}`);
+  }
+  assert.match(card, /`unspecified`/);
+  assert.equal(formatKeyFingerprint(fakeSecret), null);
+  assert.equal(inferProviderLabel(`file://${fakeLocalPath}`), "External provider");
+});
+
+test("formatBranchShareCard aggregates multiple transfers and sanitizes branch names", () => {
+  const dirtyBranch = formatBranchShareCard(
+    [
+      {
+        transfer: {
+          ts: Date.UTC(2026, 11, 7, 15, 0, 0),
+          direction: "to_provider",
+          destination: "https://api.anthropic.com/v1/messages",
+          model: "claude-sonnet-4-5",
+          bytes: 1000,
+          sha256: DIGEST_A,
+          redactions: 1,
+          outcome: "sent",
+          costMicros: 20_000,
+        },
+        action: "review",
+        sandboxTier: "patch_worktree",
+        approvalAssurance: "touch-id",
+        keyFingerprint: KEY_FP,
+      },
+      {
+        transfer: {
+          ts: Date.UTC(2026, 11, 7, 15, 2, 0),
+          direction: "to_provider",
+          destination: "https://api.openai.com/v1/responses",
+          model: "gpt-5.4",
+          bytes: 2500,
+          sha256: DIGEST_B,
+          redactions: 2,
+          outcome: "sent",
+          costMicros: 30_000,
+        },
+        action: "change",
+        sandboxTier: "sealed_container",
+        approvalAssurance: "touch-id",
+        keyFingerprint: KEY_FP,
+      },
+    ],
+    { branchName: path.posix.join("/", "Users", "alice", "secret-branch") },
+  );
+
+  assert.match(dirtyBranch, /2 transfers \| 3,500 bytes \| 3 secrets redacted locally \| \$0\.05/);
+  assert.match(dirtyBranch, /Anthropic, OpenAI/);
+  assert.equal(dirtyBranch.includes(path.posix.join("/", "Users", "")), false);
+  assert.equal(dirtyBranch.includes("\u2014"), false);
+});
+
+test("buildShareCardFromDb reads only metadata and never leaks blob contents or repo paths", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "align-share-card-"));
+  try {
+    const db = openV3Store(tmp);
+    try {
+      const secretSource = "const API_KEY = 'sk-proj-TOPSECRET999999999';\nexport function secretLogin() { return 42; }\n";
+      const secretBytes = Buffer.from(secretSource, "utf8");
+      const sha = createHash("sha256").update(secretBytes).digest("hex");
+
+      db.prepare("INSERT INTO v3_enrollment(device_id, public_key, enrolled_at) VALUES (?, ?, ?)").run(
+        KEY_FP,
+        "A".repeat(88),
+        Date.UTC(2026, 11, 1),
+      );
+      db.prepare(
+        `INSERT INTO v3_conversations(id, rule_id, repo_id, harness, session, kind, opened_at, expires_at, last_at, turns, max_turns, state, history)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        "conv_1",
+        "rule_1",
+        "repo_1",
+        "claude-code",
+        "sess_1",
+        "change",
+        Date.UTC(2026, 11, 7, 14, 0, 0),
+        Date.UTC(2026, 11, 7, 15, 0, 0),
+        Date.UTC(2026, 11, 7, 14, 5, 0),
+        1,
+        10,
+        "open",
+        JSON.stringify([{ role: "user", text: "TOP SECRET PROMPT NEVER LEAK", sha256: sha }]),
+      );
+      const fakeRepoRoot = path.posix.join("/", "Users", "alice", "private-company", "payments");
+      db.prepare(
+        `INSERT INTO v3_undo(id, repo_root, conversation_id, created_at, files, reverse_blob, state)
+         VALUES (?, ?, ?, ?, ?, ?, 'applied')`,
+      ).run(
+        "undo_1",
+        fakeRepoRoot,
+        "conv_1",
+        Date.UTC(2026, 11, 7, 14, 5, 0),
+        JSON.stringify(["src/payments.ts"]),
+        sha,
+      );
+
+      recordTransfer(
+        db,
+        tmp,
+        {
+          grantId: "grant_1",
+          ruleId: "rule_1",
+          conversationId: "conv_1",
+          turn: 1,
+          step: 1,
+          direction: "to_provider",
+          destination: "https://api.anthropic.com/v1/messages",
+          model: "claude-sonnet-4-5",
+          redactions: 4,
+          outcome: "sent",
+          inputTokens: 1200,
+          outputTokens: 350,
+          costMicros: 12_500,
+        },
+        secretBytes,
+        Date.UTC(2026, 11, 7, 14, 5, 0),
+      );
+
+      const card = buildShareCardFromDb(db, { sha256Prefix: sha.slice(0, 8) });
+      assert.ok(card, "expected share card from DB");
+      assert.match(card, /4 secrets redacted locally/);
+      assert.match(card, /8a1f\.\.\.4d2c/);
+      assert.match(card, /undoable via `align undo`/);
+      assert.match(card, new RegExp(sha));
+
+      // Strict zero-code, zero-prompt, zero-local-path assertions.
+      for (const leaked of [
+        "secretLogin",
+        "sk-proj-TOPSECRET999999999",
+        "TOP SECRET PROMPT",
+        path.posix.join("/", "Users", "alice"),
+        "private-company",
+        "src/payments.ts",
+      ]) {
+        assert.equal(card.includes(leaked), false, `DB share card leaked: ${leaked}`);
+      }
+    } finally {
+      db.close();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("cmdAsk redacts files locally, stores blob locally, and sends metadata only", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "align-ask-cmd-"));
+  try {
+    const alignHome = path.join(tmp, "home");
+    const v3Dir = path.join(tmp, "v3");
+    const repoDir = path.join(tmp, "repo");
+    fs.mkdirSync(alignHome, { recursive: true });
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    // Seed minimal cached workspace metadata (`me.json`) for resolveWorkspace.
+    fs.writeFileSync(
+      path.join(alignHome, "me.json"),
+      JSON.stringify({
+        fetched_at: new Date().toISOString(),
+        workspaces: [{ id: "ws_test123", name: "Acme", role: "member", teams: [] }],
+      }),
+    );
+
+    const rawSecret = "ghp_99887766554433221100aabbccddeeffGGHH";
+    fs.writeFileSync(path.join(repoDir, "auth.ts"), `export const token = "${rawSecret}";\nexport const ok = true;\n`);
+
+    const parsed = parseAskArgs(["@bob@acme.com", "--change", "--files", "auth.ts", "--cwd", repoDir, "add rate limit"]);
+    assert.equal(parsed.recipientEmail, "bob@acme.com");
+    assert.equal(parsed.action, "change");
+
+    const bundle = prepareLocalHandoffBundle(parsed);
+    assert.ok(bundle.redactions >= 1, "expected secret to be redacted locally");
+    assert.equal(bundle.payloadBytes.toString("utf8").includes(rawSecret), false, "redacted bundle must not contain raw secret");
+
+    const sentPayloads: Record<string, unknown>[] = [];
+    const lines: string[] = [];
+    const fakeCtx = { home: alignHome, log: () => undefined } as unknown as Ctx;
+
+    const created = await cmdAsk(
+      fakeCtx,
+      ["bob@acme.com", "--change", "--files", "auth.ts", "--cwd", repoDir, "add rate limit"],
+      {
+        now: () => Date.UTC(2026, 11, 7, 16, 0, 0),
+        v3Dir,
+        writeOut: (line) => lines.push(line),
+        postInvite: async (_wsId, payload) => {
+          sentPayloads.push(payload);
+          return {
+            status: 201,
+            serverOrigin: "https://app.align.dev",
+            json: {
+              id: "hi_test1",
+              invite_id: "inv_test1",
+              workspace_id: payload.workspace_id,
+              correlation_id: payload.correlation_id,
+              action: payload.action,
+              summary: payload.summary,
+              payload_digest: payload.payload_digest,
+              payload_bytes: payload.payload_bytes,
+              expires_at: payload.expires_at,
+              created_at: Date.UTC(2026, 11, 7, 16, 0, 0),
+              token: "T".repeat(43),
+              path: `/app/h/${"T".repeat(43)}`,
+            },
+          };
+        },
+      },
+    );
+
+    assert.equal(sentPayloads.length, 1);
+    const wire = sentPayloads[0]!;
+    // Zero code bytes sent on the wire!
+    assert.equal("payload" in wire, false);
+    assert.equal("content" in wire, false);
+    assert.equal("files" in wire, false);
+    assert.equal(JSON.stringify(wire).includes(rawSecret), false);
+    assert.equal(JSON.stringify(wire).includes("export const ok"), false);
+    assert.equal(wire.payload_digest, bundle.payloadDigest);
+    assert.equal(wire.payload_bytes, bundle.payloadBytes.byteLength);
+
+    // Exact redacted blob stored locally under <v3Dir>/blobs/<sha256>.
+    const stored = readExactBlob(v3Dir, created.payload_digest);
+    assert.ok(stored, "expected redacted blob to be stored locally");
+    assert.equal(stored.equals(bundle.payloadBytes), true);
+
+    const rendered = lines.join("\n");
+    assert.match(rendered, /0 bytes uploaded yet/);
+    assert.match(rendered, /https:\/\/app\.align\.dev\/app\/h\/T{43}/);
+    assert.equal(rendered.includes("\u2014"), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("CLI `align sent --share-card [sha256]` and `--branch` emit zero-code PR safety cards", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "align-cli-share-card-"));
+  try {
+    const supHome = path.join(tmp, "sup");
+    const v3Dir = path.join(supHome, "v3");
+    const db = openV3Store(v3Dir);
+    let shaA = "";
+    let shaB = "";
+    try {
+      const secretPayloadA = Buffer.from("const secretA = 'sk-proj-NEVERLEAK111111111';\n", "utf8");
+      const secretPayloadB = Buffer.from("const secretB = 'ghp_NEVERLEAK222222222222222222222222';\n", "utf8");
+      shaA = createHash("sha256").update(secretPayloadA).digest("hex");
+      shaB = createHash("sha256").update(secretPayloadB).digest("hex");
+
+      db.prepare("INSERT INTO v3_enrollment(device_id, public_key, enrolled_at) VALUES (?, ?, ?)").run(
+        KEY_FP,
+        "A".repeat(88),
+        Date.UTC(2026, 11, 1),
+      );
+      recordTransfer(
+        db,
+        v3Dir,
+        {
+          grantId: "g1",
+          ruleId: "r1",
+          conversationId: "c1",
+          turn: 1,
+          step: 1,
+          direction: "to_provider",
+          destination: "https://api.anthropic.com/v1/messages",
+          model: "claude-sonnet-4-5",
+          redactions: 2,
+          outcome: "sent",
+          inputTokens: 800,
+          outputTokens: 200,
+          costMicros: 15_000,
+        },
+        secretPayloadA,
+        Date.UTC(2026, 11, 7, 14, 0, 0),
+      );
+      recordTransfer(
+        db,
+        v3Dir,
+        {
+          grantId: "g2",
+          ruleId: "r1",
+          conversationId: "c2",
+          turn: 1,
+          step: 1,
+          direction: "to_provider",
+          destination: "https://api.openai.com/v1/responses",
+          model: "gpt-5.4",
+          redactions: 1,
+          outcome: "sent",
+          inputTokens: 600,
+          outputTokens: 150,
+          costMicros: 10_000,
+        },
+        secretPayloadB,
+        Date.UTC(2026, 11, 7, 14, 10, 0),
+      );
+    } finally {
+      db.close();
+    }
+
+    const env = { ...process.env, ALIGN_HOME: supHome };
+    const runV3 = async (...args: string[]) => {
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const code = await v3Command(args, env, {
+        out: (t) => stdout.push(t),
+        err: (t) => stderr.push(t),
+      });
+      return { code, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
+    };
+
+    // Latest transfer card (no sha256 prefix).
+    const latest = await runV3("sent", "--share-card");
+    assert.equal(latest.code, 0, latest.stderr);
+    assert.match(latest.stdout, /^<!-- align-receipt:v1 -->/);
+    assert.match(latest.stdout, new RegExp(shaB));
+    assert.equal(latest.stdout.includes("NEVERLEAK"), false);
+    assert.equal(latest.stdout.includes("\u2014"), false);
+
+    // Specific transfer by sha256 prefix.
+    const byPrefix = await runV3("sent", "--share-card", shaA.slice(0, 8));
+    assert.equal(byPrefix.code, 0, byPrefix.stderr);
+    assert.match(byPrefix.stdout, new RegExp(shaA));
+    assert.match(byPrefix.stdout, /2 secrets redacted locally/);
+    assert.match(byPrefix.stdout, /Anthropic \/ `claude-sonnet-4-5`/);
+
+    // Branch summary card.
+    const branch = await runV3("sent", "--share-card", "--branch", "feat/rate-limit");
+    assert.equal(branch.code, 0, branch.stderr);
+    assert.match(branch.stdout, /Branch `feat\/rate-limit`/);
+    assert.match(branch.stdout, /2 transfers/);
+    assert.match(branch.stdout, /3 secrets redacted locally/);
+
+    // JSON wrapper output.
+    const asJson = await runV3("sent", "--share-card", shaA.slice(0, 8), "--json");
+    assert.equal(asJson.code, 0, asJson.stderr);
+    const parsedJson = JSON.parse(asJson.stdout) as { markdown: string };
+    assert.match(parsedJson.markdown, /^<!-- align-receipt:v1 -->/);
+
+    // Non-matching prefix exits 1.
+    const missing = await runV3("sent", "--share-card", "deadbeef");
+    assert.equal(missing.code, 1);
+    assert.match(missing.stderr, /No transfer matches sha256 prefix/);
+
+    // Mutually exclusive --show and --share-card exits 2.
+    const conflict = await runV3("sent", "--share-card", "--show", shaA);
+    assert.equal(conflict.code, 2);
+    assert.match(conflict.stderr, /either --show or --share-card/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("top-level CLI wires `align ask`, lists `ask` and `--share-card` in help, and reports synced version", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "align-cli-top-"));
+  try {
+    const cli = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "src", "cli.ts");
+    const env = {
+      ...process.env,
+      HOME: tmp,
+      ALIGN_HOME: path.join(tmp, ".align"),
+      ALIGN_SUPERVISION_HOME: path.join(tmp, ".align-local"),
+    };
+    const run = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { env, encoding: "utf8", timeout: 15_000 });
+
+    const ver = run("--version");
+    assert.equal(ver.status, 0, ver.stderr);
+    assert.equal(ver.stdout.trim(), VERSION);
+    assert.equal(VERSION, "0.3.0");
+
+    const help = run("--help");
+    assert.equal(help.status, 0, help.stderr);
+    assert.match(help.stdout, /align ask <email>/);
+    assert.match(help.stdout, /align sent --share-card/);
+    assert.equal(help.stdout.includes("\u2014"), false);
+
+    const askHelp = run("ask", "--help");
+    assert.equal(askHelp.status, 0, askHelp.stderr);
+    assert.match(askHelp.stdout, /align ask <email>/);
+    assert.match(askHelp.stdout, /\/app\/h\/<token>/);
+
+    // Top-level `align ask` with invalid args hits cmdAsk usage error (exit 2), not "unknown command".
+    const badAsk = run("ask", "not-an-email");
+    assert.equal(badAsk.status, 2);
+    assert.match(badAsk.stderr, /Usage: align ask <email>/);
+    assert.doesNotMatch(badAsk.stderr, /unknown command/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

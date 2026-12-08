@@ -45,9 +45,39 @@ export function needPerson(what: string): void {
 
 export const HELP = `align ${VERSION}: Align local agent
 
+  align start                  start the local Align web app and open your browser
   align login [--server <url> | --dev] [--name <device name>]
+  align install [--claude] [--codex] [--dry-run]
+  align status [--json]        pairing, hooks, local coordination (v3), inbox, and service status
+  align doctor [--online] [--fix] [--json]
+                               check Node, all 3 local state stores, hooks, v3 readiness, and service
+  align on [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]
+                               turn Align on so your coding app can have Codex review or change code
+  align off [--forget-keys]    turn Align off, end saved permissions and stop containers
+  align inbox [--json]         requests from teammates, requests you sent, and saved teammate permissions
+  align approve <request id>   open the approval window for a request waiting for you
+  align drafts <name or email> on|off
+                               draft change requests from a teammate on a new branch without touching your working files
+  align sent [--since <hours>h|<days>d] [--conversation <id>] [--json]
+                               list what was sent off this machine (alias: align receipt)
+  align sent --show <sha256>   print the exact bytes of one transfer
+  align undo [--cwd <dir>]     reverse the most recent change Align applied in a repository
+  align limit <dollars>        set the daily spending limit
+  align permissions [--json]   list saved permissions for repositories and people
+  align permissions remove <folder|person> | --person <name or email> | --all
+                               end a saved permission (alias: align revoke)
+
+  align advanced               workspace sharing, goals, budgets, data-sharing, excerpts, and supervision commands`;
+
+export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervision commands
+
   align logout
-  align status
+  align uninstall [--purge]
+  align sync                   (hooks also run this in the background, one pass each)
+  align pause                  stop new requests, running work and containers at once
+  align resume                 allow new requests again (asks you in a window on this Mac)
+  align decline <request id>   decline a request you received
+  align withdraw <request id>  take back a request you sent
   align sessions [--all] [--json]
   align goals [--workspace <name|id>] [--refresh] [--json]
   align share --dir [<folder>] --workspace <name|id> --goal <ref|none> [--signals] [--yes]   share every new session started in a folder
@@ -55,6 +85,9 @@ export const HELP = `align ${VERSION}: Align local agent
                                also share that folder's sessions of the last 1 to 14 days, each from its start
   align share <session|--latest> [--cwd [dir]] --workspace <name|id> --goal <ref|none> [--alias <name>] [--from start|now] [--yes]
   align unshare --dir [<folder>]
+  align stop-sharing <session>
+  align delete-history <session> [--yes]
+  align bind <session> --goal <ref|none>
   align rules
   align team [--cwd <dir>]      work in flight toward this folder's goal and related ones (alias: align pod)
   align measure device                               show this paired machine's ID
@@ -77,9 +110,6 @@ export const HELP = `align ${VERSION}: Align local agent
   align excerpt readers <session>
   align excerpt preview|share <session> --turn <id> --file <path> --reader <id> --purpose <text> --hours <n>
     For share, include --confirm <preview code>. Repeat --reader to add a reader.
-  align stop-sharing <session>
-  align delete-history <session> [--yes]
-  align bind <session> --goal <ref|none>
   align requests [--all] [--json] [--session <session>]   requests from people who can approve your sessions' goals
   align requests accept|decline <id> [--session <session>]
   align latch status           stop latches and goal holds
@@ -87,36 +117,16 @@ export const HELP = `align ${VERSION}: Align local agent
   align steering status [--workspace <name|id>]
   align budget [--team <name>] [--workspace <name|id>]   this folder's monthly team budget and estimates
   align budget request --amount <USD> --reason <text> [--team <name>] [--goal <ref>] [--session <ref> ...] [--workspace <name|id>]
-  align install [--claude] [--codex] [--dry-run]
-  align uninstall [--purge]
-  align sync                   (hooks also run this in the background, one pass each)
-  align doctor
-  align on [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]
-                               turn Align on so your coding app can have Codex review or change code
-  align off [--forget-keys]    turn Align off, end saved permissions and stop containers
-  align pause                  stop new requests, running work and containers at once
-  align resume                 allow new requests again (asks you in a window on this Mac)
-  align limit <dollars>        set the daily spending limit
-  align sent [--since <hours>h|<days>d] [--conversation <id>] [--json]
-                               list what was sent off this machine (alias: align receipt)
-  align sent --show <sha256>   print the exact bytes of one transfer
-  align undo [--cwd <dir>]     reverse the most recent change Align applied in a repository
-  align permissions [--json]   list saved permissions for repositories and people
-  align permissions remove <folder|person> | --person <name or email> | --all
-                               end a saved permission (alias: align revoke)
-  align inbox [--json]         requests from teammates, requests you sent, and saved teammate permissions
-  align approve <request id>   open the approval window for a request waiting for you
-  align decline <request id>   decline a request you received
-  align withdraw <request id>  take back a request you sent
-  align drafts <name or email> on|off
-                               draft change requests from a teammate on a new branch without touching your working files
   align supervise --help       local session briefs, spend and execution logs
 
 <session> is a local id, a native session id prefix, or "latest".`;
 
+const SESSION_FOOTNOTE = '<session> is a local id, a native session id prefix, or "latest".';
+
 /** The help lines of one command (its usage lines and their continuations), or the whole help for an unknown one. */
 export function commandHelp(cmd: string): string {
-  const lines = HELP.split("\n");
+  if (cmd === "advanced") return ADVANCED_HELP;
+  const lines = `${HELP}\n${ADVANCED_HELP}`.split("\n");
   const linesOut: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     if (!lines[i].startsWith(`  align ${cmd} `) && lines[i] !== `  align ${cmd}`) continue;
@@ -124,7 +134,7 @@ export function commandHelp(cmd: string): string {
     while (i + 1 < lines.length && /^ {10,}\S/.test(lines[i + 1])) linesOut.push(lines[++i]);
   }
   if (!linesOut.length) return HELP;
-  return [...linesOut, ...(linesOut.some((l) => l.includes("<session")) ? ["", lines[lines.length - 1]] : [])].join("\n");
+  return [...linesOut, ...(linesOut.some((l) => l.includes("<session")) ? ["", SESSION_FOOTNOTE] : [])].join("\n");
 }
 
 /**
