@@ -18,6 +18,8 @@ DEFAULT_BRANCH="${ALIGN_BRANCH:-main}"
 PINNED_RELEASE_VERSION="0.3.0"
 PINNED_TARBALL_URL="https://github.com/liminalworksinc/align/releases/download/agent-v${PINNED_RELEASE_VERSION}/liminal-align-agent-${PINNED_RELEASE_VERSION}.tgz"
 PINNED_TARBALL_SHA256="8e82c5c4b773fd19f8fc7f7a1869c35734d9b0a5451ff537fb54d9ea3ac33294"
+PINNED_HELPER_URL="https://github.com/liminalworksinc/align/releases/download/agent-v${PINNED_RELEASE_VERSION}/align-confirm-helper-${PINNED_RELEASE_VERSION}-darwin-universal.tar.gz"
+PINNED_HELPER_SHA256="fd8448aae1ada0626fddd17fd5abd1313d6ac636b03e8ea39b6a432432dcfe0e"
 
 INSTALL_DIR="$DEFAULT_INSTALL_DIR"
 DIR_EXPLICIT=0
@@ -27,6 +29,8 @@ BRANCH="$DEFAULT_BRANCH"
 CLI_ONLY=0
 TARBALL_URL="${ALIGN_TARBALL_URL:-}"
 TARBALL_SHA256="${ALIGN_TARBALL_SHA256:-}"
+HELPER_URL="${ALIGN_HELPER_URL:-}"
+HELPER_SHA256="${ALIGN_HELPER_SHA256:-}"
 SKIP_HELPER=0
 DRY_RUN=0
 
@@ -66,17 +70,21 @@ Options:
                     Tarball URL or local path for --cli-only (requires --tarball-sha256)
   --tarball-sha256 <hex>
                     Expected lowercase 64-char SHA-256 checksum for --tarball-url
+  --helper-url <u|p>
+                    macOS Touch ID helper archive URL or local path for --cli-only (requires --helper-sha256)
+  --helper-sha256 <hex>
+                    Expected lowercase 64-char SHA-256 checksum for --helper-url
   --dir <path>      Install directory (default: ${DEFAULT_INSTALL_DIR})
   --bin-dir <path>  Directory for the \`align\` executable wrapper (default: ${DEFAULT_BIN_DIR})
   --repo <url>      Git repository URL or local path (default: ${DEFAULT_REPO_URL})
   --branch <ref>    Git branch to install or update (default: ${DEFAULT_BRANCH})
-  --skip-helper     Skip building the optional macOS Touch ID confirm helper
+  --skip-helper     Skip installing or building the optional macOS Touch ID confirm helper
   --dry-run         Print planned steps without modifying disk
   -h, --help        Show this help message and exit
 
 Environment overrides:
   ALIGN_INSTALL_DIR, ALIGN_CLI_DIR, ALIGN_BIN_DIR, ALIGN_REPO_URL, ALIGN_BRANCH,
-  ALIGN_TARBALL_URL, ALIGN_TARBALL_SHA256
+  ALIGN_TARBALL_URL, ALIGN_TARBALL_SHA256, ALIGN_HELPER_URL, ALIGN_HELPER_SHA256
 EOF
 }
 
@@ -155,6 +163,13 @@ check_prerequisites() {
         fi
         ;;
     esac
+    case "$HELPER_URL" in
+      http://*|https://*)
+        if ! command -v curl >/dev/null 2>&1; then
+          die "curl is not installed; required to download the verified macOS Touch ID helper."
+        fi
+        ;;
+    esac
     ok "CLI-only fast-path tools found (tar, sha256 verifier)"
     return 0
   fi
@@ -196,6 +211,24 @@ parse_args() {
         ;;
       --tarball-sha256=*)
         TARBALL_SHA256="${1#--tarball-sha256=}"
+        shift
+        ;;
+      --helper-url)
+        [ "$#" -ge 2 ] || die "Missing value for --helper-url"
+        HELPER_URL="$2"
+        shift 2
+        ;;
+      --helper-url=*)
+        HELPER_URL="${1#--helper-url=}"
+        shift
+        ;;
+      --helper-sha256)
+        [ "$#" -ge 2 ] || die "Missing value for --helper-sha256"
+        HELPER_SHA256="$2"
+        shift 2
+        ;;
+      --helper-sha256=*)
+        HELPER_SHA256="${1#--helper-sha256=}"
         shift
         ;;
       --dir)
@@ -255,12 +288,14 @@ parse_args() {
   done
 
   if [ "$CLI_ONLY" -eq 1 ]; then
+    local using_pinned_tarball=0
     if [ "$DIR_EXPLICIT" -eq 0 ] && [ -z "${ALIGN_INSTALL_DIR:-}" ]; then
       INSTALL_DIR="$DEFAULT_CLI_DIR"
     fi
     if [ -z "$TARBALL_URL" ] && [ -z "$TARBALL_SHA256" ]; then
       TARBALL_URL="$PINNED_TARBALL_URL"
       TARBALL_SHA256="$PINNED_TARBALL_SHA256"
+      using_pinned_tarball=1
     elif [ -n "$TARBALL_URL" ] && [ -z "$TARBALL_SHA256" ]; then
       die "--tarball-sha256 is required when --tarball-url is set (refusing unverified tarball)."
     elif [ -z "$TARBALL_URL" ] && [ -n "$TARBALL_SHA256" ]; then
@@ -268,6 +303,22 @@ parse_args() {
     fi
     if ! [[ "$TARBALL_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
       die "--tarball-sha256 must be a 64-character lowercase hex SHA-256 digest."
+    fi
+
+    if [ -n "$HELPER_URL" ] && [ -z "$HELPER_SHA256" ]; then
+      die "--helper-sha256 is required when --helper-url is set (refusing unverified helper archive)."
+    elif [ -z "$HELPER_URL" ] && [ -n "$HELPER_SHA256" ]; then
+      die "--helper-url is required when --helper-sha256 is set."
+    elif [ -z "$HELPER_URL" ] && [ -z "$HELPER_SHA256" ] && [ "$using_pinned_tarball" -eq 1 ] && [ "$(uname -s)" = "Darwin" ] && [ "$SKIP_HELPER" -eq 0 ]; then
+      HELPER_URL="$PINNED_HELPER_URL"
+      HELPER_SHA256="$PINNED_HELPER_SHA256"
+    fi
+    if [ -n "$HELPER_SHA256" ] && ! [[ "$HELPER_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+      die "--helper-sha256 must be a 64-character lowercase hex SHA-256 digest."
+    fi
+    if [ "$SKIP_HELPER" -eq 1 ]; then
+      HELPER_URL=""
+      HELPER_SHA256=""
     fi
   fi
 
@@ -289,10 +340,42 @@ compute_sha256() {
   fi
 }
 
+fetch_archive() {
+  local src="$1"
+  local dest="$2"
+  local label="$3"
+  case "$src" in
+    http://*|https://*)
+      if ! curl -fsSL "$src" -o "$dest"; then
+        return 1
+      fi
+      ;;
+    file://*)
+      local local_src="${src#file://}"
+      if [ ! -f "$local_src" ]; then
+        warn "${label} file not found: ${local_src}"
+        return 1
+      fi
+      cp "$local_src" "$dest"
+      ;;
+    *)
+      if [ ! -f "$src" ]; then
+        warn "${label} file not found: ${src}"
+        return 1
+      fi
+      cp "$src" "$dest"
+      ;;
+  esac
+}
+
 install_cli_only() {
   step "Installing prebuilt Align CLI (--cli-only fast path)"
   info "Tarball:   ${TARBALL_URL}"
   info "SHA-256:   ${TARBALL_SHA256}"
+  if [ -n "$HELPER_URL" ]; then
+    info "Helper:    ${HELPER_URL}"
+    info "SHA-256:   ${HELPER_SHA256}"
+  fi
   info "Directory: ${INSTALL_DIR}"
 
   if [ -e "$INSTALL_DIR" ]; then
@@ -308,6 +391,11 @@ install_cli_only() {
     info "[dry-run] fetch verified tarball from \"${TARBALL_URL}\""
     info "[dry-run] verify SHA-256 matches ${TARBALL_SHA256}"
     info "[dry-run] extract tarball into \"${INSTALL_DIR}\" (zero git clone, zero npm ci, zero tsc)"
+    if [ -n "$HELPER_URL" ]; then
+      info "[dry-run] fetch verified macOS Touch ID helper from \"${HELPER_URL}\""
+      info "[dry-run] verify helper SHA-256 matches ${HELPER_SHA256}"
+      info "[dry-run] install align-confirm-helper into \"${INSTALL_DIR}/dist/native/align-confirm-helper\""
+    fi
     return 0
   fi
 
@@ -317,29 +405,10 @@ install_cli_only() {
   stage_dir="${tmp_work}/stage"
   mkdir -p "$stage_dir"
 
-  case "$TARBALL_URL" in
-    http://*|https://*)
-      if ! curl -fsSL "$TARBALL_URL" -o "$tmp_tgz"; then
-        rm -rf "$tmp_work"
-        die "Failed to download ${TARBALL_URL}."
-      fi
-      ;;
-    file://*)
-      local local_src="${TARBALL_URL#file://}"
-      if [ ! -f "$local_src" ]; then
-        rm -rf "$tmp_work"
-        die "Tarball file not found: ${local_src}"
-      fi
-      cp "$local_src" "$tmp_tgz"
-      ;;
-    *)
-      if [ ! -f "$TARBALL_URL" ]; then
-        rm -rf "$tmp_work"
-        die "Tarball file not found: ${TARBALL_URL}"
-      fi
-      cp "$TARBALL_URL" "$tmp_tgz"
-      ;;
-  esac
+  if ! fetch_archive "$TARBALL_URL" "$tmp_tgz" "Tarball"; then
+    rm -rf "$tmp_work"
+    die "Failed to fetch ${TARBALL_URL}."
+  fi
 
   actual_sha="$(compute_sha256 "$tmp_tgz")"
   if [ "$actual_sha" != "$TARBALL_SHA256" ]; then
@@ -355,6 +424,39 @@ install_cli_only() {
   if [ ! -f "${stage_dir}/dist/cli.js" ]; then
     rm -rf "$tmp_work"
     die "Extracted tarball does not contain dist/cli.js."
+  fi
+
+  if [ -n "$HELPER_URL" ]; then
+    local tmp_helper helper_stage actual_helper_sha
+    tmp_helper="${tmp_work}/align-confirm-helper.tar.gz"
+    helper_stage="${tmp_work}/helper-stage"
+    mkdir -p "$helper_stage"
+
+    if ! fetch_archive "$HELPER_URL" "$tmp_helper" "Helper archive"; then
+      rm -rf "$tmp_work"
+      die "Failed to fetch ${HELPER_URL}."
+    fi
+
+    actual_helper_sha="$(compute_sha256 "$tmp_helper")"
+    if [ "$actual_helper_sha" != "$HELPER_SHA256" ]; then
+      rm -rf "$tmp_work"
+      die "SHA-256 checksum mismatch for helper archive: expected ${HELPER_SHA256}, got ${actual_helper_sha}."
+    fi
+    ok "Verified macOS Touch ID helper SHA-256 (${actual_helper_sha})"
+
+    if ! tar -xzf "$tmp_helper" -C "$helper_stage"; then
+      rm -rf "$tmp_work"
+      die "Failed to extract ${HELPER_URL}."
+    fi
+    if [ ! -f "${helper_stage}/align-confirm-helper" ]; then
+      rm -rf "$tmp_work"
+      die "Extracted helper archive does not contain align-confirm-helper."
+    fi
+
+    mkdir -p "${stage_dir}/dist/native"
+    cp "${helper_stage}/align-confirm-helper" "${stage_dir}/dist/native/align-confirm-helper"
+    chmod 755 "${stage_dir}/dist/native/align-confirm-helper"
+    ok "Installed verified macOS Touch ID helper into dist/native/align-confirm-helper"
   fi
 
   mkdir -p "$(dirname "$INSTALL_DIR")"
