@@ -412,6 +412,7 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
   const wantDocker = flag(args, "--docker");
   const skipImage = flag(args, "--skip-image");
   const noRequests = flag(args, "--no-requests");
+  const allowSoftwareKey = flag(args, "--allow-software-key") || env.ALIGN_ALLOW_SOFTWARE_KEY === "1";
   noMore(args);
   requirePerson("align on", env, deps);
   if (noDocker && wantDocker) {
@@ -419,6 +420,12 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
   }
   if (!deps.helper && process.platform === "win32") {
     throw new Stop("Align approvals require macOS (Touch ID) or a POSIX terminal (Linux / WSL / SSH).", "Run this on macOS or Linux/WSL.");
+  }
+  if (!deps.helper && process.platform !== "darwin" && !allowSoftwareKey) {
+    throw new Stop(
+      "Hardware-backed Touch ID approvals require macOS. On Linux/WSL/SSH, Align falls back to a 0600 Ed25519 software key on disk (readable by processes running as your user).",
+      "Re-run with `align on --allow-software-key` (or set ALIGN_ALLOW_SOFTWARE_KEY=1) to opt in explicitly.",
+    );
   }
 
   const home = v3Home(env);

@@ -37,7 +37,7 @@ function view(h: Handoff, viewer: string, now: number) {
   return {
     id: h.id, workspace_id: h.ws_id, role: sender ? "sender" as const : "recipient" as const, state, held: !!h.held,
     held_by_you: !!(sender ? h.held_sender : h.held_recipient), held_by_other: !!(sender ? h.held_recipient : h.held_sender),
-    person: { id: peer?.id ?? "", label: peer ? personLabel(peer) : "" },
+    person: { id: peer?.id ?? "", label: peer ? personLabel(peer) : "", ...(peer?.email ? { email: peer.email } : {}) },
     action: h.action, summary: h.summary, digest: h.payload_digest, bytes: h.payload_bytes, reply_to: h.reply_to,
     created_at: h.created_at, expires_at: h.expires_at, seq: h.seq,
     ...(sender ? { correlation_id: h.correlation_id } : { draft_branch: !!h.draft_branch }),

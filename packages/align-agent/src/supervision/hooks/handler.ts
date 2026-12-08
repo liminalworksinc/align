@@ -209,7 +209,7 @@ export function denyOutput(flavor: HookInput["flavor"], reason: string): HookOut
 
 function contextOutput(input: HookInput, text: string): HookOutput {
   if (!text) {
-    if (input.flavor === "cursor") return input.event === "pre_tool" ? json({ permission: "allow" }) : json({});
+    if (input.flavor === "cursor") return json({});
     return input.flavor === "antigravity" || input.flavor === "gemini-cli" || input.flavor === "opencode" || input.flavor === "manifest" ? json({}) : ok();
   }
   const t = cap(text, input.flavor);

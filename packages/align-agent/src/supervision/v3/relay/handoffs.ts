@@ -200,9 +200,10 @@ export function noteSent(relay: Relay, item: RelayItem): OutRow | null {
   // The server must be describing the request that was approved here.
   if (item.digest !== row.sha256 || item.bytes !== row.byte_length || item.action !== row.action) return null;
   if (row.recipient.startsWith("invite:")) {
-    const invitedEmail = row.recipient.slice("invite:".length).toLowerCase();
-    const peerLabel = item.person.label.trim().toLowerCase();
-    if (peerLabel !== invitedEmail && !peerLabel.endsWith(`(${invitedEmail})`)) return null;
+    const invitedEmail = row.recipient.slice("invite:".length).trim().toLowerCase();
+    const peerEmail = item.person.email?.trim().toLowerCase();
+    // Require exact match on the server's verified account email column (never parse display labels).
+    if (!peerEmail || peerEmail !== invitedEmail) return null;
     relay.rt.db.prepare("UPDATE v3_outbox SET recipient = ? WHERE id = ?").run(item.person.id, row.id);
     relay.rt.db.prepare("UPDATE v3_relay_out SET recipient_label = ? WHERE id = ?").run(item.person.label, row.id);
   } else if (item.person.id !== row.recipient) {
