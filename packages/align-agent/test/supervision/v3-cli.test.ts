@@ -140,7 +140,7 @@ test("`align v3 on` stores and switches nothing until a person approves in the w
   // First time: the window that creates the approval key. Closed, timed out or not shown, it leaves nothing behind.
   const s = setup({ ALIGN_OPENAI_API_KEY: SYNTHETIC_KEY });
   for (const [answer, said] of [["cancel", /You closed the window, so nothing was changed\./], ["timeout", /The window was not answered in time, so nothing was changed\./],
-    ["unavailable", /The approval key could not be created on this Mac\./]] as const) {
+    ["unavailable", process.platform === "darwin" ? /The approval key could not be created on this Mac\./ : /The local software approval key could not be created\./]] as const) {
     s.helper.scriptEnroll(answer);
     assert.equal(await s.run("on"), 1, answer);
     assert.match(s.err.at(-1)!, said);
