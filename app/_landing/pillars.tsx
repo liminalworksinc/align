@@ -11,13 +11,13 @@ const PILLARS = [
     eyebrow: "02 · Offline fail-closed hooks",
     accent: "text-(--st-launched)",
     title: "Sub-300 ms local enforcement, zero prompt proxy",
-    body: "Local Claude Code and Codex hooks enforce goal holds and inject launched deltas offline without proxying your prompts or model API traffic.",
+    body: "Local hooks for Claude Code, Codex, Antigravity, Cursor, and Gemini CLI enforce goal holds and inject launched deltas offline with BYOK providers (OpenAI, Anthropic, or local OpenAI-compatible).",
   },
   {
-    eyebrow: "03 · Touch ID & Teammate Inbox",
+    eyebrow: "03 · patch_worktree & Teammate Inbox",
     accent: "text-(--st-approved)",
-    title: "Double-consented draft branches with instant undo",
-    body: "Review and hand off isolated agent edits with macOS Touch ID signing, local secret redaction, draft-branch landing, and one-command rollback.",
+    title: "Zero-Docker draft branches with instant undo",
+    body: "Review and hand off isolated agent edits via zero-Docker patch_worktree with macOS Touch ID or Linux TTY approvals, local secret redaction, draft-branch landing, and one-command rollback.",
   },
 ] as const;
 

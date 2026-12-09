@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { FormField, Panel, SelectInput, TextArea, TextInput } from "../../../_ui/ds";
 import { ApiError, api, Btn, Err, Loading, Note, usd, useApi } from "../../../_ui/kit";
 import { NoticeBox, useNotice, type Notice } from "../../../_ui/notice";
@@ -52,9 +52,13 @@ function BudgetLinks({ ws, rows }: { ws: string; rows: BudgetRequestView[] }) {
   </li>)}</ul>;
 }
 
-export function BudgetRequestsTab({ ws }: { ws: string }) {
+export function BudgetRequestsTab({ ws, reloadToken = 0 }: { ws: string; reloadToken?: number }) {
   const [month, setMonth] = useState(new Date().toISOString().slice(0, 7)), [cursor, setCursor] = useState("");
   const d = useApi<Groups>(`${base(ws)}/budget-requests?month=${month}&limit=50&cursor=${encodeURIComponent(cursor)}`);
+  const { reload } = d;
+  useEffect(() => {
+    if (reloadToken) reload();
+  }, [reloadToken, reload]);
   const rows = d.data ? [...new Map([...d.data.waiting_on_me, ...d.data.mine, ...d.data.others].map((r) => [r.id, r])).values()] : [];
   return <Panel title="Budget requests" className="my-5">
     <FormField label="Request month (UTC)"><TextInput type="month" value={month} onChange={(e) => { setMonth(e.target.value); setCursor(""); }} /></FormField>

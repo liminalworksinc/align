@@ -9,6 +9,8 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { resolveHarnessPaths } from "./adapters/registry.ts";
+import { ANTIGRAVITY_HOT, CURSOR_HOT, GEMINI_CLI_HOT } from "./adapters/hot.ts";
 import { credentialsFile, loadCredentials, loadPendingRevokes } from "./api.ts";
 import { hooksBuildDiffers } from "./build.ts";
 import type { Config } from "./context.ts";
@@ -18,10 +20,12 @@ import { readJson } from "./shared/fsx.ts";
 import { layout } from "./shared/layout.ts";
 import type { MeFile } from "./shared/types.ts";
 import { recordedSupervisionHome, supervisionHomeNote } from "./supervision/v3/armed.ts";
-import { loadV3Config, readOpenAIKey } from "./supervision/v3/config.ts";
+import { loadV3Config, providerKeyPath, readProviderKey } from "./supervision/v3/config.ts";
+import { createProvider } from "./supervision/v3/provider.ts";
 import { readRelayLink } from "./supervision/v3/relay-host.ts";
 import { findDockerCli, hostIsLocal } from "./supervision/v3/runner.ts";
 import { dailyLimitMicros, dayKey, spentMicros } from "./supervision/v3/spend.ts";
+import type { ProviderKind } from "./supervision/v3/types.ts";
 
 export interface TopologyPaths {
   workspaceHome: string;
@@ -91,6 +95,10 @@ export interface PairingInspect {
 export interface HooksInspect {
   claude: string;
   codex: string;
+  antigravity: string;
+  cursor: string;
+  gemini: string;
+  opencode: string;
   hash: string;
   hookNodePath: string | null;
   hookNodeMissing: boolean;
@@ -120,9 +128,10 @@ export interface V3Inspect {
   unreadableError: string | null;
   enrolled: boolean;
   deviceId: string | null;
-  provider: "openai";
+  provider: ProviderKind;
   model: string;
   hasProviderKey: boolean;
+  requiresProviderKey?: boolean;
   helperPath: string;
   helperReady: boolean;
   helperPlatform: NodeJS.Platform;
@@ -268,19 +277,20 @@ function findDockerHostForEnv(homeDir: string, v3Home: string, env: NodeJS.Proce
 
 function inspectHooksReadOnly(env: NodeJS.ProcessEnv, distDir?: string): HooksInspect {
   const paths = resolvePaths(env);
+  const hPaths = resolveHarnessPaths(paths, env);
   const home = paths.alignHome;
   const rec = readJson<InstallRecord>(layout.install(home));
   const marker = path.join(home, "bin", "current", "hook.js");
-  const count = (file: string, harness: "claude" | "codex", key: (j: Record<string, unknown>) => unknown) => {
+  const countEvents = (file: string, events: readonly string[], key: (j: Record<string, unknown>) => unknown) => {
     try {
       const j = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
       const hooks = (key(j) || {}) as Record<string, unknown>;
-      return hookEvents(harness).filter((e) => JSON.stringify(hooks[e] || []).includes(marker)).length;
+      return events.filter((e) => JSON.stringify(hooks[e] || []).includes(marker)).length;
     } catch {
       return 0;
     }
   };
-  const c = count(pluginHooksFile(paths), "claude", (j) => j.hooks);
+  const c = countEvents(pluginHooksFile(paths), hookEvents("claude"), (j) => j.hooks);
   let older = false;
   try {
     const parsed = JSON.parse(fs.readFileSync(pluginHooksFile(paths), "utf8")) as { hooks?: { PreToolUse?: unknown } };
@@ -289,17 +299,34 @@ function inspectHooksReadOnly(env: NodeJS.ProcessEnv, distDir?: string): HooksIn
     /* not installed */
   }
   const olderWords = "edits in its sessions are confirmed from the files' content, not by Claude Code; run `align install`";
-  const x = count(path.join(paths.codexHome, "hooks.json"), "codex", (j) => j.hooks);
+  const x = countEvents(path.join(paths.codexHome, "hooks.json"), hookEvents("codex"), (j) => j.hooks);
+  const agCount = countEvents(path.join(hPaths.geminiConfigDir, "hooks.json"), ANTIGRAVITY_HOT.hookEvents, (j) => j.hooks);
+  const curCount = countEvents(path.join(hPaths.cursorDir, "hooks.json"), CURSOR_HOT.hookEvents, (j) => j.hooks);
+  const gemCount = countEvents(hPaths.geminiSettingsFile, GEMINI_CLI_HOT.hookEvents, (j) => j.hooks);
+  let opencode = "not installed";
+  const ocPlugin = path.join(hPaths.opencodeDir, "plugins", "align.ts");
+  try {
+    const raw = fs.readFileSync(ocPlugin, "utf8");
+    if (raw.includes(home) || raw.includes("opencode-plugin.js")) opencode = "installed";
+  } catch {
+    /* not installed */
+  }
   const installed = sha256File(marker);
   const hash = !rec ? "not installed" : !installed ? "missing" : installed === rec.hook_sha256 ? "ok" : "modified since install";
   const n = hookEvents("claude").length;
   const m = hookEvents("codex").length;
+  const agTotal = ANTIGRAVITY_HOT.hookEvents.length;
+  const curTotal = CURSOR_HOT.hookEvents.length;
+  const gemTotal = GEMINI_CLI_HOT.hookEvents.length;
   const claude = c === n && !older ? "installed" : c === n ? `installed by an older Align (${olderWords})` : c ? `partial (${c}/${n}; ${olderWords})` : "not installed";
   const codex = x === m ? "installed (trust them in Codex /hooks)" : x ? `partial (${x}/${m})` : "not installed";
+  const antigravity = agCount === agTotal ? "installed" : agCount ? `partial (${agCount}/${agTotal})` : "not installed";
+  const cursor = curCount === curTotal ? "installed" : curCount ? `partial (${curCount}/${curTotal})` : "not installed";
+  const gemini = gemCount === gemTotal ? "installed" : gemCount ? `partial (${gemCount}/${gemTotal})` : "not installed";
   const hookNodePath = rec?.node ?? null;
   const hookNodeMissing = !!(hookNodePath && !fs.existsSync(hookNodePath));
   const buildDiffers = distDir ? !!hooksBuildDiffers(home, distDir) : false;
-  return { claude, codex, hash, hookNodePath, hookNodeMissing, buildDiffers };
+  return { claude, codex, antigravity, cursor, gemini, opencode, hash, hookNodePath, hookNodeMissing, buildDiffers };
 }
 
 function collectWarnings(t: Omit<LocalTopology, "warnings">): TopologyWarning[] {
@@ -369,10 +396,11 @@ function collectWarnings(t: Omit<LocalTopology, "warnings">): TopologyWarning[] 
     });
   }
   if (t.stores.v3.keyFileExists && t.stores.v3.keyFileMode !== null && (t.stores.v3.keyFileMode & 0o077) !== 0) {
+    const keyLabel = t.v3.provider === "openai" ? "openai.key" : `keys/${t.v3.provider}.key`;
     warnings.push({
       code: "v3_key_mode",
       level: "fail",
-      message: `v3 openai.key has permissions ${t.stores.v3.keyFileMode.toString(8)} (expected 600).`,
+      message: `v3 ${keyLabel} has permissions ${t.stores.v3.keyFileMode.toString(8)} (expected 600).`,
       fixable: true,
     });
   }
@@ -419,11 +447,12 @@ function collectWarnings(t: Omit<LocalTopology, "warnings">): TopologyWarning[] 
       message: "Touch ID approval helper is missing or not executable. Run `align on`.",
     });
   }
-  if (t.v3.armed && !t.v3.hasProviderKey) {
+  if (t.v3.armed && t.v3.requiresProviderKey !== false && !t.v3.hasProviderKey) {
+    const keyLabel = t.v3.provider === "openai" ? "openai.key" : `keys/${t.v3.provider}.key`;
     warnings.push({
       code: "v3_provider_key_missing",
       level: "warn",
-      message: "No v3 provider API key is readable. Run `align on` or check openai.key permissions.",
+      message: `No v3 provider API key is readable. Run \`align on\` or check ${keyLabel} permissions.`,
     });
   }
   if (t.service.staleSocket) {
@@ -596,11 +625,37 @@ export function inspectLocalTopologySync(env: NodeJS.ProcessEnv = process.env, o
   const v3Stat = statEntry(v3Home);
   const v3DbPath = path.join(v3Home, "state.db");
   const v3DbStat = statEntry(v3DbPath);
-  const v3KeyPath = path.join(v3Home, "openai.key");
-  const v3KeyStat = statEntry(v3KeyPath);
+  // Load active configured provider so key checks inspect the configured provider (openai / anthropic / openai-compatible).
+  const v3CfgEnv: NodeJS.ProcessEnv = { ...env, ALIGN_HOME: path.dirname(v3Home) };
+  let v3Cfg;
+  try {
+    v3Cfg = loadV3Config(v3CfgEnv);
+  } catch {
+    v3Cfg = loadV3Config({ ...v3CfgEnv, ALIGN_PROVIDER: "openai" });
+  }
+  let activeProvider: ProviderKind = v3Cfg.destination.provider;
+  let model = v3Cfg.destination.model;
+  if (v3Cfg.home !== v3Home) {
+    const saved = readJson<{ provider?: unknown; model?: unknown }>(path.join(v3Home, "config.json"));
+    if (saved?.provider === "openai" || saved?.provider === "anthropic" || saved?.provider === "openai-compatible") {
+      if (!env.ALIGN_PROVIDER) activeProvider = saved.provider;
+    }
+    if (!env.ALIGN_OPENAI_MODEL && !env.ALIGN_ANTHROPIC_MODEL && !env.ALIGN_PROVIDER_MODEL && typeof saved?.model === "string" && saved.model) {
+      model = saved.model;
+    }
+  }
+  const providerKeyFile = providerKeyPath(v3Home, activeProvider);
+  const legacyOpenAiKeyFile = path.join(v3Home, "openai.key");
+  const primaryKeyStat = statEntry(providerKeyFile);
+  const legacyKeyStat = activeProvider === "openai" ? statEntry(legacyOpenAiKeyFile) : { exists: false, isFile: false, mode: null };
+  const v3KeyStat = primaryKeyStat.exists && primaryKeyStat.isFile ? primaryKeyStat : legacyKeyStat;
   const v3Armed = env.ALIGN_V3 === "0" ? false : env.ALIGN_V3 === "1" ? true : fs.existsSync(path.join(v3Home, "enabled"));
   const v3Paused = fs.existsSync(path.join(v3Home, "paused"));
-  const keyFromEnv = !!env.ALIGN_OPENAI_API_KEY?.trim();
+  const keyFromEnv = activeProvider === "anthropic"
+    ? !!env.ALIGN_ANTHROPIC_API_KEY?.trim()
+    : activeProvider === "openai-compatible"
+      ? !!env.ALIGN_PROVIDER_API_KEY?.trim()
+      : !!env.ALIGN_OPENAI_API_KEY?.trim();
 
   const v3Store: V3StoreInspect = {
     path: v3Home,
@@ -650,17 +705,14 @@ export function inspectLocalTopologySync(env: NodeJS.ProcessEnv = process.env, o
     relayLinkMatches,
   };
 
-  // v3 config, helper, sandbox, and read-only SQLite inspection
-  const v3CfgEnv: NodeJS.ProcessEnv = { ...env, ALIGN_HOME: path.dirname(v3Home) };
-  const v3Cfg = loadV3Config(v3CfgEnv);
-  // If ALIGN_V3_HOME was overridden to a directory not named "v3", load saved model directly from v3Home/config.json.
-  let model = v3Cfg.destination.model;
-  if (v3Cfg.home !== v3Home) {
-    const saved = readJson<{ model?: unknown }>(path.join(v3Home, "config.json"));
-    if (!env.ALIGN_OPENAI_MODEL && typeof saved?.model === "string" && saved.model) model = saved.model;
+  // v3 provider key, helper, sandbox, and read-only SQLite inspection
+  let requiresProviderKey = true;
+  try {
+    requiresProviderKey = createProvider(v3Cfg.destination, { allowLan: v3Cfg.allowLan }).requiresKey;
+  } catch {
+    requiresProviderKey = true;
   }
-
-  const hasProviderKey = readOpenAIKey(v3Home, env) !== null;
+  const hasProviderKey = readProviderKey(v3Home, activeProvider, env) !== null;
   const helperPath = path.join(v3Home, "bin", "align-confirm-helper");
   let helperReady = false;
   try {
@@ -743,9 +795,10 @@ export function inspectLocalTopologySync(env: NodeJS.ProcessEnv = process.env, o
     unreadableError,
     enrolled,
     deviceId: v3DeviceId,
-    provider: "openai",
+    provider: activeProvider,
     model,
     hasProviderKey,
+    requiresProviderKey,
     helperPath,
     helperReady,
     helperPlatform: process.platform,

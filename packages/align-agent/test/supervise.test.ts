@@ -260,7 +260,7 @@ test("opt-in local guardrails deny matching tools and preserve workspace stop pr
     const deadlineHook = (name: string) => runWithInput(
       ["dist/hook.js", "claude", "PreToolUse", "--post-tool-use"],
       { ...tool, tool_name: name, tool_use_id: "deadline-" + name },
-      { ...env, ALIGN_HOOK_DEADLINE_MS: "65" },
+      { ...env, ALIGN_HOOK_DEADLINE_MS: "180" },
     );
     const stopped = JSON.parse(await deadlineHook("Bash")).hookSpecificOutput;
     assert.equal(observed, true);

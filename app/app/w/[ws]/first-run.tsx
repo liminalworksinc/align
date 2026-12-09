@@ -155,7 +155,9 @@ export default function FirstRun({
   const viewer = self?.role === "viewer";
   // An empty workspace is its own state (below), shown whether or not this person has connected an agent: the first
   // goal is the step that matters, and it must not vanish with the connect panel.
-  const sample = self?.name === SAMPLE_NAME ? self : list.find((w) => w.name === SAMPLE_NAME && w.id !== ws);
+  const isSample = (w: WsSummary | undefined) =>
+    Boolean(w && (w.is_sample === true || (w.is_sample === undefined && w.name === SAMPLE_NAME)));
+  const sample = isSample(self) ? self : list.find((w) => isSample(w) && w.id !== ws);
   const inSample = sample?.id === ws;
   // The sample label describes the workspace, so it survives connecting an app and read-only access.
   const sampleNotice = inSample ? (

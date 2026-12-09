@@ -70,15 +70,26 @@ test("validateCustomEndpoint enforces HTTPS for remote, loopback-only HTTP, homo
     isPrivateLan: false,
   });
 
-  // Private RFC1918 / ULA requires BOTH HTTPS and allowLan: true
+  // Private RFC1918 / ULA requires explicit allowLan: true (HTTPS or plain HTTP when explicitly opted in).
   assert.throws(() => validateCustomEndpoint("https://192.168.1.25:8443/v1"), V3Refusal);
-  assert.throws(() => validateCustomEndpoint("http://192.168.1.25:8443/v1", { allowLan: true }), V3Refusal);
+  assert.throws(() => validateCustomEndpoint("http://192.168.1.25:8443/v1"), V3Refusal);
   assert.throws(() => validateCustomEndpoint("https://10.0.0.8/v1"), V3Refusal);
   assert.throws(() => validateCustomEndpoint("https://[fd12:3456::1]:8443/v1"), V3Refusal);
   const lanOk = validateCustomEndpoint("https://192.168.1.25:8443/v1", { allowLan: true });
   assert.equal(lanOk.isPrivateLan, true);
   assert.equal(lanOk.isLoopback, false);
   assert.equal(lanOk.scheme, "https");
+  const lanHttpOk = validateCustomEndpoint("http://192.168.1.25:11434/v1", { allowLan: true });
+  assert.equal(lanHttpOk.isPrivateLan, true);
+  assert.equal(lanHttpOk.isLoopback, false);
+  assert.equal(lanHttpOk.scheme, "http");
+  const cgnatHttpOk = validateCustomEndpoint("http://100.64.1.5:8000/v1", { allowLan: true });
+  assert.equal(cgnatHttpOk.isPrivateLan, true);
+  assert.equal(cgnatHttpOk.scheme, "http");
+
+  // Azure-style query params (e.g. ?api-version=...) are allowed and preserved on path; secret params are rejected.
+  const azureOk = validateCustomEndpoint("https://my-resource.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-10-21");
+  assert.equal(azureOk.path, "/openai/deployments/gpt-4o/chat/completions?api-version=2024-10-21");
 
   // Forbidden URLs: creds, queries, fragments, homographs, plain HTTP remote, IMDS, link-local, multicast, unspecified, obfuscated IPs
   const rejected: Array<[string, string, boolean?]> = [
@@ -266,10 +277,56 @@ test("Chat Completions serialization and parsing handles tools, tool results, tr
   assert.deepEqual(parsedRes.toolCalls, [{ id: "call_2", name: "read_file", arguments: "{\"path\":\"b.ts\"}" }]);
   assert.deepEqual(parsedRes.usage, { inputTokens: 60, outputTokens: 50, cacheReadTokens: 40 });
 
-  // content_filter finish_reason is rejected
+  // tool_choice === "none" omits parallel_tool_calls for local server compatibility
+  const noToolsReq = JSON.parse(buildOpenAICompatibleRequestBody({
+    model: "qwen2.5-coder:32b",
+    instructions: "Be concise.",
+    maxOutputTokens: 128,
+    tools: [{ name: "read_file", description: "Read", parameters: { type: "object", properties: {} } }],
+    toolChoice: "none",
+    messages: [{ role: "user", text: "hi" }],
+  }).toString("utf8")) as Record<string, unknown>;
+  assert.equal(noToolsReq.tool_choice, "none");
+  assert.equal("parallel_tool_calls" in noToolsReq, false);
+
+  // eos, end_turn, and content_filter finish_reasons are accepted; unknown finish_reason is rejected.
+  for (const finishReason of ["eos", "end_turn", "content_filter"]) {
+    const okFinish = parseOpenAICompatibleResponse(Buffer.from(JSON.stringify({
+      choices: [{ finish_reason: finishReason, message: { role: "assistant", content: "ok" } }],
+    }), "utf8"));
+    assert.ok(okFinish, `expected finish_reason ${finishReason} to be accepted`);
+    assert.equal(okFinish.text, "ok");
+  }
   assert.equal(parseOpenAICompatibleResponse(Buffer.from(JSON.stringify({
-    choices: [{ finish_reason: "content_filter", message: { role: "assistant", content: "filtered" } }],
+    choices: [{ finish_reason: "unexpected_error_reason", message: { role: "assistant", content: "x" } }],
   }), "utf8")), null);
+
+  // Object tc.function.arguments, missing tc.id, and reasoning_content preservation in opaqueState.
+  const localCompat = parseOpenAICompatibleResponse(Buffer.from(JSON.stringify({
+    choices: [{
+      finish_reason: "tool_calls",
+      message: {
+        role: "assistant",
+        content: null,
+        reasoning_content: "checking file first",
+        tool_calls: [{ function: { name: "read_file", arguments: { path: "src/a.ts" } } }],
+      },
+    }],
+  }), "utf8"));
+  assert.ok(localCompat);
+  assert.deepEqual(localCompat.toolCalls, [{ id: "call_0", name: "read_file", arguments: "{\"path\":\"src/a.ts\"}" }]);
+  assert.equal((localCompat.opaqueState?.[0] as Record<string, unknown>)?.reasoning_content, "checking file first");
+  const resent = JSON.parse(buildOpenAICompatibleRequestBody({
+    model: "deepseek-r1",
+    instructions: "Help.",
+    maxOutputTokens: 128,
+    messages: [
+      { role: "user", text: "Check" },
+      { role: "assistant", text: "", toolCalls: localCompat.toolCalls, opaqueState: localCompat.opaqueState },
+      { role: "tool_result", callId: "call_0", toolName: "read_file", output: "ok" },
+    ],
+  }).toString("utf8")) as { messages: Array<Record<string, unknown>> };
+  assert.equal(resent.messages[2]?.reasoning_content, "checking file first");
 });
 
 test("loopback HTTP Ollama/vLLM endpoint runs without API key, meters at $0.00, runs beforeWrite after connect, and records full destination", async (t: TestContext) => {

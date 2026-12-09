@@ -137,8 +137,16 @@ export async function createGrant(
  * Rotate a refresh token. The presented secret must be the grant's current one, for the same client, before its
  * expiry, while the person is still a member. Presenting the previous secret again means it was copied: the grant is
  * removed, so neither copy works any more (OAuth 2.1 refresh token rotation).
+ * If `allowScope` is supplied, it runs only after the grant secret and client are authenticated, and before rotation,
+ * so a refused scope widening never leaks grant scopes to unauthenticated callers and never burns a live token.
  */
-export async function rotateGrant(ws: string, id: string, secret: string, clientId: string): Promise<{ grant: Grant; refresh_token: string } | null> {
+export async function rotateGrant(
+  ws: string,
+  id: string,
+  secret: string,
+  clientId: string,
+  allowScope?: (storedScope: string) => boolean,
+): Promise<{ grant: Grant; refresh_token: string } | { invalidScope: string } | null> {
   const next = randomBytes(32).toString("base64url");
   return tx(() => {
     const gr = get<Grant>("SELECT * FROM v2_oauth_grants WHERE id = ? AND ws_id = ?", id, ws);
@@ -149,6 +157,7 @@ export async function rotateGrant(ws: string, id: string, secret: string, client
       return null;
     }
     if (!same(gr.refresh_hash, h) || gr.client_id !== clientId || gr.kid !== grantKid() || gr.refresh_exp <= Date.now() || !isMember(gr.ws_id, gr.user_id)) return null;
+    if (allowScope && !allowScope(gr.scope)) return { invalidScope: gr.scope };
     const rotated: Grant = { ...gr, prev_refresh_hash: gr.refresh_hash, refresh_hash: refreshHash(next) };
     run("UPDATE v2_oauth_grants SET refresh_hash = ?, prev_refresh_hash = ? WHERE id = ?", rotated.refresh_hash, rotated.prev_refresh_hash, id);
     pinClient(rotated.client_id, rotated.refresh_exp);
@@ -224,11 +233,11 @@ function noteGrant(seen: Map<string, number>, column: "last_used_at" | "last_rea
   seen.set(id, now);
   while (seen.size > 10_000) seen.delete(seen.keys().next().value!);
   setImmediate(() => {
-    try {
+    void tx(() => {
       run(`UPDATE v2_oauth_grants SET ${column} = ? WHERE id = ?`, new Date(now).toISOString(), id);
-    } catch {
+    }).catch(() => {
       seen.delete(id);
-    }
+    });
   });
 }
 
@@ -254,13 +263,17 @@ export function noteGoalsSent(id: string, wsId: string, goals: { id: string; ver
   for (const x of fresh) sentSeen.add(`${id}|${x.id}|${x.version}`);
   while (sentSeen.size > 50_000) sentSeen.delete(sentSeen.values().next().value!);
   setImmediate(() => {
-    for (const x of fresh) {
-      try {
-        run("INSERT OR IGNORE INTO v2_oauth_goal_sends (grant_id, ws_id, goal_id, version, sent_at) VALUES (?, ?, ?, ?, ?)", id, wsId, x.id, x.version, at);
-      } catch {
-        sentSeen.delete(`${id}|${x.id}|${x.version}`);
+    void tx(() => {
+      for (const x of fresh) {
+        try {
+          run("INSERT OR IGNORE INTO v2_oauth_goal_sends (grant_id, ws_id, goal_id, version, sent_at) VALUES (?, ?, ?, ?, ?)", id, wsId, x.id, x.version, at);
+        } catch {
+          sentSeen.delete(`${id}|${x.id}|${x.version}`);
+        }
       }
-    }
+    }).catch(() => {
+      for (const x of fresh) sentSeen.delete(`${id}|${x.id}|${x.version}`);
+    });
   });
 }
 

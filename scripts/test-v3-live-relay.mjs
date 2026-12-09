@@ -750,7 +750,7 @@ test("v3 live relay", { timeout: 420_000 }, async (t) => {
     assert.deepEqual(inbox.account, { opted_in: true, held: false });
     assert.deepEqual(inbox.requests.map((r) => [r.id, r.role, r.state]), [[h.id, "recipient", "accepted"]]);
     assert.equal(JSON.stringify(inbox).includes("dgrant_"), false, "a browser never sees a delivery grant");
-    assert.deepEqual(inbox.computers, [{ name: "Fixture adapter", key_id: keyB.keyId }]);
+    assert.deepEqual(inbox.computers, [{ name: "Fixture adapter", key_id: keyB.keyId, key_alg: "ecdsa-p256", assurance: "touch-id" }]);
     await refused(get(`/requests?workspace_id=${ws}`, dee), 404);
     await refused(get(`/requests?workspace_id=${ws}`, B), 403, "bearer_not_allowed");
     assert.ok(refusals.length > 20);

@@ -46,7 +46,7 @@ provider's account id. It reads no other data from either service.
 
 ## Not subprocessors
 
-- **AI apps you connect.** When a person connects an AI app (Claude, ChatGPT, Claude Code, Codex) to Align, the app
+- **AI apps you connect.** When a person connects an AI app (Claude, ChatGPT, Claude Code, Codex, Antigravity, Cursor, Gemini CLI, OpenCode) to Align, the app
   reads one workspace through Align's MCP endpoint, as that person and with their permissions. The app is that
   person's or their organization's own tool, under their own agreement with its maker, not a service Align uses.
   To learn an app's name and its allowed return addresses, Align fetches the app's public client document from the
@@ -79,6 +79,11 @@ In local mode the database stays in `data/v2/align.sqlite` on the person's own m
 that machine, not emailed, and the bot check is off. The local server reaches the internet only to sign in with
 Google or GitHub, if the person configured them, and to read the client document of an AI app the person connects.
 [LEGAL ENTITY] receives nothing from a local server. <!-- lib/v2/mail.ts; lib/v2/config.ts turnstile() is hosted only -->
+
+For local BYOK supervision (`align on`), the CLI sends user-approved, locally redacted requests directly from the
+person's machine to the provider they configure: OpenAI (`api.openai.com`), Anthropic (`api.anthropic.com`), or a
+user-configured OpenAI-compatible HTTPS or loopback endpoint (such as Ollama, vLLM, or LM Studio). Those providers are
+used under the person's own API key and agreement, not as Align subprocessors.
 
 ## Changes to this list
 

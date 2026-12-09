@@ -532,6 +532,8 @@ export async function createGoal(pp: PolicyPrincipal, b: Body): Promise<Goal> {
     const actor = memberPrincipal(pp.wsId, pp.userId);
     need(actor, "goal.create", { kind: "goal_draft", podId });
     if (level === "company" && actor.wsRole !== "owner") throw forbidden("owner_only", "Only a workspace owner can create a company goal.");
+    const currentCount = get<{ n: number }>("SELECT COUNT(*) AS n FROM v2_goals WHERE ws_id = ?", pp.wsId)?.n ?? 0;
+    if (currentCount >= 1000) throw conflict("too_many_goals", "This workspace has the maximum number of goals.");
     const dependsOn = dependsIn(actor, b.depends_on ?? [], null);
     const measures = measuresIn(b.measures ?? [], [], pp.wsId, { kind: "goal", ownerId: pp.userId, visibility, podId, level });
     const created = insertGoal(pp, { title, level, podId, visibility, measures, anchors, dependsOn, limits, targetShare }, at);

@@ -10,6 +10,7 @@ import { endEpochs, getSession, sessionCwds, type SessionRow } from "./ledger.ts
 import { ACCESS_LOST, addNotice, addShareNotice, DEVICE_SIGNED_OUT, ENDED_UNREAD as ENDED_UNREAD_KEY, endedByLogin, getShare, notePriorShare, renderEndedShares, renderHot, sharedBefore, snapshot, stoppedByPerson, stoppedOnDeviceKey } from "./hot.ts";
 
 export { ENDED_UNREAD, notePriorShare, sharedBefore, stoppedByPerson } from "./hot.ts";
+import { resolveHotAdapter } from "./adapters/hot.ts";
 import { clockOffset, loadCredentials, signedIn } from "./api.ts";
 import { gitInfo } from "./shared/anchors.ts";
 import { clean, requestShortId } from "./shared/envelope.ts";
@@ -51,7 +52,16 @@ export interface SharePlan {
   starts_at: string;
   session_key: string;
   repo_key: string;
-  put_body: { harness: string; repo_key: string; repo_alias: string | null; started_at: string; title: null };
+  put_body: {
+    harness: string;
+    repo_key: string;
+    repo_alias: string | null;
+    started_at: string;
+    title: null;
+    enforcement_tier: string;
+    metering_fidelity: string;
+    bypasses_pre_tool: string[];
+  };
   epoch_body: { epoch_id: string; goal_id: string | null; starts_at: string; root_turn: null; cause: "manual"; origin: EpochOrigin | null };
   rows_now: number;
   unfinalized_now: number;
@@ -77,6 +87,10 @@ export function planShare(ctx: Ctx, lid: string, workspace: { id: string; name: 
   const counts = ctx.db
     .prepare("SELECT SUM(CASE WHEN finalized=1 THEN 1 ELSE 0 END) AS fin, SUM(CASE WHEN finalized=0 THEN 1 ELSE 0 END) AS unf FROM requests WHERE local_id=? AND COALESCE(ts, created_at) >= ?")
     .get(lid, starts_at) as { fin: number | null; unf: number | null };
+  const adapter = resolveHotAdapter(s.harness);
+  const enforcement_tier = adapter?.capabilities.enforcementTier ?? "hard_fail_closed";
+  const metering_fidelity = adapter?.capabilities.localMetering ?? "exact_tokens";
+  const bypasses_pre_tool = adapter ? [...adapter.capabilities.bypassesPreTool] : [];
   return {
     session: s,
     workspace,
@@ -86,7 +100,16 @@ export function planShare(ctx: Ctx, lid: string, workspace: { id: string; name: 
     starts_at,
     session_key: skey,
     repo_key: rkey,
-    put_body: { harness: s.harness, repo_key: rkey, repo_alias: savedAlias, started_at: started, title: null },
+    put_body: {
+      harness: s.harness,
+      repo_key: rkey,
+      repo_alias: savedAlias,
+      started_at: started,
+      title: null,
+      enforcement_tier,
+      metering_fidelity,
+      bypasses_pre_tool,
+    },
     epoch_body: { epoch_id: freshEpochId(ctx, epochId), goal_id: goal ? goal.id : null, starts_at, root_turn: null, cause: "manual", origin },
     rows_now: counts.fin || 0,
     unfinalized_now: counts.unf || 0,

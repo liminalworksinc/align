@@ -3,7 +3,7 @@ import { signPayload } from "../secret";
 import { config } from "../config";
 import { accessAudienceMatches, mcpAuthority, resourceIndicatorsMatch, SCOPE, supportedScopes } from "./mcp-authority.mts";
 import { ClientUnreachable, redirectAllowed, resolveClient, type OAuthClient } from "./clients";
-import { createGrant, grantScope, liveGrant, newGrantId, parseRefresh, removeGrant, rotateGrant } from "./grants";
+import { createGrant, liveGrant, newGrantId, parseRefresh, removeGrant, rotateGrant } from "./grants";
 
 export { authServerMetadata, protectedResourceMetadata, MCP_PATH, PRM_PATH, SCOPE, EVIDENCE_SCOPE } from "./mcp-authority.mts";
 
@@ -231,17 +231,21 @@ export async function exchange(form: URLSearchParams, authority: ReturnType<type
   }
   if (type === "refresh_token") {
     const r = parseRefresh(form.get("refresh_token"));
-    // A refresh keeps the grant's scopes. It may ask for fewer (RFC 6749 section 6), never for more; a refused ask
-    // is checked before rotating, so it doesn't spend the refresh token.
-    const stored = r ? grantScope(r.ws, r.id) : null;
+    // Authenticate the refresh secret and client before checking scope widening (RFC 6749 section 6),
+    // and check before rotating so a refused widening does not spend a live refresh token.
     const asked = form.get("scope");
     const names = (asked ?? "").split(" ").filter(Boolean);
-    if (stored !== null) {
-      const had = grantedScopes(stored);
-      if (names.some((x) => !had.includes(x))) throw new TokenError("invalid_scope", `This app was allowed ${had.join(" ")} only. Connect Align again to allow more.`);
-    }
-    const out = r ? await rotateGrant(r.ws, r.id, r.secret, clientId).catch(() => null) : null;
+    const out = r
+      ? await rotateGrant(r.ws, r.id, r.secret, clientId, (stored) => {
+          const had = grantedScopes(stored);
+          return !names.some((x) => !had.includes(x));
+        }).catch(() => null)
+      : null;
     if (!out) throw new TokenError("invalid_grant", "This sign-in has ended. Connect Align again.");
+    if ("invalidScope" in out) {
+      const had = grantedScopes(out.invalidScope);
+      throw new TokenError("invalid_scope", `This app was allowed ${had.join(" ")} only. Connect Align again to allow more.`);
+    }
     const held = grantedScopes(out.grant.scope);
     const scopes = asked === null ? held : held.filter((x) => x === SCOPE || names.includes(x));
     return {

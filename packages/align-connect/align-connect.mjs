@@ -62,8 +62,9 @@ function save(data) {
 let store = load();
 
 // ---- OAuth ----
+const FETCH_TIMEOUT_MS = 30_000;
 async function json(url, init) {
-  const r = await fetch(url, init);
+  const r = await fetch(url, { ...init, signal: init?.signal ?? AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   const body = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(`${init?.method ?? "GET"} ${url}: ${r.status} ${body.error_description ?? body.error ?? ""}`.trim());
   return body;
@@ -138,23 +139,31 @@ async function signIn() {
 
 const tokenFields = (t) => ({ access_token: t.access_token, refresh_token: t.refresh_token, expires_at: Date.now() + (t.expires_in ?? 3600) * 1000 });
 
+let refreshing = null;
 async function refresh() {
   if (!store.refresh_token) return false;
-  try {
-    const t = await json(store.token_endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: store.refresh_token, client_id: store.client_id, resource: store.resource }),
-    });
-    store = { ...store, ...tokenFields(t) };
-    save(store);
-    return true;
-  } catch (e) {
-    log(`refresh failed (${e.message}); signing in again`);
-    store = {};
-    save(store);
-    return false;
-  }
+  if (refreshing) return refreshing;
+  const usedRefreshToken = store.refresh_token;
+  refreshing = (async () => {
+    try {
+      const t = await json(store.token_endpoint, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: usedRefreshToken, client_id: store.client_id, resource: store.resource }),
+      });
+      store = { ...store, ...tokenFields(t) };
+      save(store);
+      return true;
+    } catch (e) {
+      log(`refresh failed (${e.message}); signing in again`);
+      store = {};
+      save(store);
+      return false;
+    }
+  })().finally(() => {
+    refreshing = null;
+  });
+  return refreshing;
 }
 
 /** A usable access token: the stored one, a refreshed one, or a new sign-in (one at a time). */
@@ -167,6 +176,22 @@ async function token(force = false) {
   return store.access_token;
 }
 
+/** Parse the first non-empty SSE event payload, joining multi-line `data:` fields per the SSE specification. */
+function parseSseData(text) {
+  const events = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n\n");
+  for (const block of events) {
+    const dataLines = [];
+    for (const line of block.split("\n")) {
+      if (line.startsWith("data:")) {
+        dataLines.push(line.startsWith("data: ") ? line.slice(6) : line.slice(5));
+      }
+    }
+    const payload = dataLines.join("\n").trim();
+    if (payload) return payload;
+  }
+  return "";
+}
+
 // ---- relay ----
 let protocolVersion = null;
 let sessionId = null;
@@ -176,7 +201,7 @@ async function forward(msg, retried = false) {
   const headers = { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${await token()}` };
   if (protocolVersion) headers["mcp-protocol-version"] = protocolVersion;
   if (sessionId) headers["mcp-session-id"] = sessionId;
-  const r = await fetch(MCP, { method: "POST", headers, body: JSON.stringify(msg) });
+  const r = await fetch(MCP, { method: "POST", headers, body: JSON.stringify(msg), signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   if (r.status === 401 && !retried) {
     store.expires_at = 0;
     await token(true);
@@ -186,13 +211,7 @@ async function forward(msg, retried = false) {
   if (r.status === 202 || msg.id === undefined) return null;
   const text = await r.text();
   const type = r.headers.get("content-type") || "";
-  const body = type.includes("text/event-stream")
-    ? text
-        .split("\n")
-        .filter((l) => l.startsWith("data:"))
-        .map((l) => l.slice(5).trim())
-        .find(Boolean)
-    : text;
+  const body = type.includes("text/event-stream") ? parseSseData(text) : text;
   try {
     return JSON.parse(body);
   } catch {
@@ -201,8 +220,9 @@ async function forward(msg, retried = false) {
 }
 
 const out = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
+const inFlight = new Set();
 const rl = readline.createInterface({ input: process.stdin });
-rl.on("line", async (line) => {
+rl.on("line", (line) => {
   if (!line.trim()) return;
   let msg;
   try {
@@ -210,14 +230,19 @@ rl.on("line", async (line) => {
   } catch {
     return log("ignored a line that is not JSON");
   }
-  try {
-    const res = await forward(msg);
-    if (msg.method === "initialize" && res?.result?.protocolVersion) protocolVersion = res.result.protocolVersion;
-    if (res) out(res);
-  } catch (e) {
-    log(e.message);
-    if (msg.id !== undefined) out({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: `Align is not reachable: ${e.message}` } });
-  }
+  const work = (async () => {
+    try {
+      const res = await forward(msg);
+      if (msg.method === "initialize" && res?.result?.protocolVersion) protocolVersion = res.result.protocolVersion;
+      if (res) out(res);
+    } catch (e) {
+      log(e.message);
+      if (msg.id !== undefined) out({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: `Align is not reachable: ${e.message}` } });
+    }
+  })().finally(() => inFlight.delete(work));
+  inFlight.add(work);
 });
-rl.on("close", () => process.exit(0));
+rl.on("close", () => {
+  void Promise.allSettled([...inFlight]).finally(() => process.exit(0));
+});
 log(`relaying to ${MCP}${store.access_token ? " (signed in)" : " (will ask you to sign in)"}`);

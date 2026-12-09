@@ -5,7 +5,7 @@
 // status 0 with code "unreachable"; an answer that is not in the expected shape is code "bad_answer". Nothing throws.
 import { api, DeviceChanged, SignedOut } from "../../api.ts";
 import type { Ctx } from "../../context.ts";
-import type { RelayAction, RelayDirection, SignedDecision } from "./types.ts";
+import type { ApprovalAssurance, ApprovalKeyAlg, RelayAction, RelayDirection, SignedDecision } from "./types.ts";
 
 export type RelayState = "pending_consent" | "accepted" | "deliverable" | "claimed" | "denied" | "withdrawn" | "expired";
 export const RELAY_STATES: readonly RelayState[] = ["pending_consent", "accepted", "deliverable", "claimed", "denied", "withdrawn", "expired"];
@@ -36,7 +36,7 @@ export interface RelayDirectory {
 /** One request as the server shows it to one of its two people. No bytes. */
 export interface RelayItem {
   readonly id: string; readonly workspace_id: string; readonly role: "sender" | "recipient"; readonly state: RelayState;
-  readonly held: boolean; readonly held_by_you: boolean; readonly person: { readonly id: string; readonly label: string };
+  readonly held: boolean; readonly held_by_you: boolean; readonly person: { readonly id: string; readonly label: string; readonly email?: string };
   readonly action: RelayAction; readonly summary: string; readonly digest: string; readonly bytes: number;
   readonly reply_to: string | null; readonly created_at: number; readonly expires_at: number; readonly seq: number;
   /** Sender only: the id this computer gave the request. */
@@ -132,12 +132,13 @@ function readItem(v: unknown): RelayItem | null {
       !bool(v.held) || !bool(v.held_by_you) || !id(v.person.id) || !str(v.person.label) || !(RELAY_ACTIONS as readonly unknown[]).includes(v.action) ||
       !str(v.summary, MAX_SUMMARY_CHARS) || !sha(v.digest) || !int(v.bytes) || v.bytes < 1 || v.bytes > MAX_RELAY_BYTES ||
       !(v.reply_to === null || id(v.reply_to)) || !int(v.created_at) || !int(v.expires_at) || !int(v.seq)) return null;
+  if (v.person.email !== undefined && !str(v.person.email, 320)) return null;
   if (v.correlation_id !== undefined && !id(v.correlation_id)) return null;
   if (v.draft_branch !== undefined && !bool(v.draft_branch)) return null;
   if (v.grant_id !== undefined && !id(v.grant_id)) return null;
   return {
     id: v.id, workspace_id: v.workspace_id, role: v.role, state: v.state as RelayState, held: v.held, held_by_you: v.held_by_you,
-    person: { id: v.person.id, label: v.person.label }, action: v.action as RelayAction, summary: v.summary, digest: v.digest, bytes: v.bytes,
+    person: { id: v.person.id, label: v.person.label, ...(v.person.email === undefined ? {} : { email: v.person.email }) }, action: v.action as RelayAction, summary: v.summary, digest: v.digest, bytes: v.bytes,
     reply_to: v.reply_to as string | null, created_at: v.created_at, expires_at: v.expires_at, seq: v.seq,
     ...(v.correlation_id === undefined ? {} : { correlation_id: v.correlation_id }),
     ...(v.draft_branch === undefined ? {} : { draft_branch: v.draft_branch }),
@@ -217,8 +218,16 @@ export class RelayClient {
   }
 
   /** Ask for this computer's approval key to be registered. Unregistered, the answer carries the page its owner confirms on. */
-  requestApprovalKey(publicKeyX963: string): Promise<RelayAnswer<ApprovalKeyAnswer>> {
-    return this.#call("POST", "/approval-key", { public_key: publicKeyX963 }, (v): ApprovalKeyAnswer | null => {
+  requestApprovalKey(
+    publicKeyX963: string,
+    options?: { readonly keyAlg?: ApprovalKeyAlg; readonly assurance?: ApprovalAssurance },
+  ): Promise<RelayAnswer<ApprovalKeyAnswer>> {
+    const body: Record<string, unknown> = {
+      public_key: publicKeyX963,
+      ...(options?.keyAlg ? { key_alg: options.keyAlg } : {}),
+      ...(options?.assurance ? { assurance: options.assurance } : {}),
+    };
+    return this.#call("POST", "/approval-key", body, (v): ApprovalKeyAnswer | null => {
       if (!rec(v) || !bool(v.registered) || !str(v.key_id, 64)) return null;
       if (v.registered) return { registered: true, key_id: v.key_id };
       if (!str(v.code, 16) || !str(v.verify_path, 128) || !/^\/app\/approval-key\?code=[A-Za-z-]{1,16}$/.test(v.verify_path) || !int(v.expires_at)) return null;

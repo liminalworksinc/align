@@ -37,7 +37,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, createHmac, generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import os from "node:os";
@@ -47,17 +47,27 @@ import { MIGRATIONS } from "../lib/v2/migrations/index.mts";
 import { pathToFileURL } from "node:url";
 
 const STORAGE_ONLY = process.argv.includes("--storage-only");
+const BUILD = !process.argv.includes("--no-build");
 const PORT = Number(process.argv[2]);
 if (!STORAGE_ONLY && (!Number.isInteger(PORT) || PORT === 3100)) {
-  console.error("usage: node scripts/test-v2.mjs <port> (not 3100)");
+  console.error("usage: node scripts/test-v2.mjs <port> [--no-build] (not 3100)");
   process.exit(2);
 }
 const BASE = `http://127.0.0.1:${PORT}`;
 const ROOT = process.cwd();
-if (path.resolve(ROOT) === path.join(os.homedir(), "liminal/align")) {
-  console.error(`test-v2: refusing the main checkout ${ROOT}; run from a worktree`);
-  process.exit(2);
+if (process.env.ALIGN_ALLOW_MAIN_CHECKOUT !== "1") {
+  const gDir = spawnSync("git", ["-C", ROOT, "rev-parse", "--git-dir"], { encoding: "utf8" });
+  const gCommon = spawnSync("git", ["-C", ROOT, "rev-parse", "--git-common-dir"], { encoding: "utf8" });
+  if (gDir.status === 0 && gCommon.status === 0) {
+    const absDir = realpathSync(path.resolve(ROOT, gDir.stdout.trim()));
+    const absCommon = realpathSync(path.resolve(ROOT, gCommon.stdout.trim()));
+    if (absDir === absCommon) {
+      console.error(`test-v2: refusing the main checkout ${ROOT}; run from a git worktree (or set ALIGN_ALLOW_MAIN_CHECKOUT=1)`);
+      process.exit(2);
+    }
+  }
 }
+const NEXT_BIN = path.join(ROOT, "node_modules/next/dist/bin/next");
 if (!STORAGE_ONLY && spawnSync("lsof", ["-nP", `-iTCP:${PORT}`, "-sTCP:LISTEN"]).status === 0) {
   console.error(`test-v2: port ${PORT} is already in use`);
   process.exit(2);
@@ -154,7 +164,7 @@ async function startServer(env) {
   rmSync(path.join(ROOT, "data/.secret"), { force: true });
   const clean = { ...process.env };
   for (const k of Object.keys(clean)) if (SETTING.test(k)) delete clean[k];
-  server = spawn("npx", ["next", "start", "-H", "127.0.0.1", "-p", String(PORT)], { env: { ...clean, ...env }, stdio: ["ignore", "pipe", "pipe"], detached: true });
+  server = spawn(process.execPath, [NEXT_BIN, "start", "-H", "127.0.0.1", "-p", String(PORT)], { env: { ...clean, ...env }, stdio: ["ignore", "pipe", "pipe"], detached: true });
   let exited = false;
   let stderr = "";
   stdout = "";
@@ -162,7 +172,7 @@ async function startServer(env) {
   server.stdout.on("data", (c) => (stdout += c));
   server.on("exit", () => (exited = true));
   let last = 0;
-  for (let i = 0; i < 90 && !exited; i++) {
+  for (let i = 0; i < 600 && !exited; i++) {
     try {
       const r = env.HOSTED === "1" ? await hosted("GET", "/api/v2/auth/get-session") : await fetch(`${BASE}/api/v2/auth/get-session`);
       // Finish the response so a stopped phase cannot answer the next readiness probe on its still-active connection.
@@ -171,24 +181,92 @@ async function startServer(env) {
       if (r.status === 200) return { started: true, stderr: () => stderr, stdout: () => stdout, exited, last };
       if (r.status === 503) break; // up, but serving nothing (proxy.ts startupProblems)
     } catch {}
-    await sleep(1000);
+    await sleep(150);
   }
   return { started: false, stderr: () => stderr, stdout: () => stdout, exited, last };
 }
 async function stopServer() {
-  if (!server) return;
-  try {
-    process.kill(-server.pid, "SIGTERM");
-  } catch {}
-  spawnSync("pkill", ["-f", `next start -H 127.0.0.1 -p ${PORT}`]);
+  const proc = server;
   server = null;
-  await sleep(2500);
+  if (!proc) return;
+  const done =
+    proc.exitCode !== null || proc.signalCode !== null
+      ? Promise.resolve()
+      : new Promise((resolve) => {
+          proc.once("close", resolve);
+          proc.once("exit", resolve);
+        });
+  try {
+    process.kill(-proc.pid, "SIGTERM");
+  } catch {}
+  const deadline = Date.now() + 2500;
+  const softWait = Math.min(2000, Math.max(0, deadline - Date.now()));
+  const state = await Promise.race([done.then(() => "exited"), sleep(softWait).then(() => "timeout")]);
+  if (state === "timeout") {
+    try {
+      process.kill(-proc.pid, "SIGKILL");
+    } catch {}
+    spawnSync("pkill", ["-f", `next.*start -H 127.0.0.1 -p ${PORT}`]);
+    await Promise.race([done, sleep(Math.max(0, deadline - Date.now()))]);
+  }
+  while (Date.now() < deadline) {
+    try {
+      process.kill(-proc.pid, 0);
+      await sleep(25);
+    } catch {
+      break;
+    }
+  }
   rmSync(path.join(ROOT, "data/.secret"), { force: true });
 }
 async function mustStart(env) {
   const r = await startServer(env);
   if (!r.started) throw new Error(`server did not start: ${r.stderr().slice(-600)}`);
   return r;
+}
+
+// ---- shared Puppeteer browser (reuses one Chrome process with isolated browser contexts per test block) ----
+let sharedBrowser = null;
+async function getSharedBrowser() {
+  if (sharedBrowser && sharedBrowser.connected) return sharedBrowser;
+  const { default: puppeteer } = await import("puppeteer-core");
+  sharedBrowser = await puppeteer.launch({
+    executablePath: CHROME,
+    headless: true,
+    args: ["--no-first-run", "--no-default-browser-check"],
+  });
+  sharedBrowser.on("disconnected", () => {
+    sharedBrowser = null;
+  });
+  return sharedBrowser;
+}
+async function openBrowserSession() {
+  const root = await getSharedBrowser();
+  const primaryCtx = await root.createBrowserContext();
+  const contexts = [primaryCtx];
+  return {
+    newPage: () => primaryCtx.newPage(),
+    createBrowserContext: async () => {
+      const ctx = await root.createBrowserContext();
+      contexts.push(ctx);
+      return ctx;
+    },
+    close: async () => {
+      for (const ctx of contexts.splice(0).reverse()) {
+        try {
+          await ctx.close();
+        } catch {}
+      }
+    },
+  };
+}
+async function closeSharedBrowser() {
+  const b = sharedBrowser;
+  sharedBrowser = null;
+  if (!b) return;
+  try {
+    await b.close();
+  } catch {}
 }
 process.on("exit", () => {
   if (server)
@@ -636,9 +714,15 @@ if (STORAGE_ONLY || process.argv.includes("--tx-setup-only")) {
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 }
-const build = spawnSync("npx", ["next", "build"], { cwd: ROOT, encoding: "utf8", env: { ...process.env, HOSTED: "", ALIGN_DATA_DIR: path.join(tmpRoot, "build") } });
-if (build.status !== 0) {
-  console.log(`FAIL  next build\n${(build.stdout + build.stderr).slice(-1500)}`);
+if (BUILD) {
+  const build = spawnSync(process.execPath, [NEXT_BIN, "build"], { cwd: ROOT, encoding: "utf8", env: { ...process.env, HOSTED: "", ALIGN_DATA_DIR: path.join(tmpRoot, "build") } });
+  if (build.status !== 0) {
+    console.log(`FAIL  next build\n${(build.stdout + build.stderr).slice(-1500)}`);
+    process.exit(1);
+  }
+}
+if (!existsSync(path.join(ROOT, ".next/BUILD_ID"))) {
+  console.log("FAIL  no app build to reuse (.next/BUILD_ID); run without --no-build");
   process.exit(1);
 }
 
@@ -817,7 +901,7 @@ try {
   else {
     const clean = { ...process.env };
     for (const k of Object.keys(clean)) if (SETTING.test(k)) delete clean[k];
-    const second = spawn("npx", ["next", "start", "-H", "127.0.0.1", "-p", String(PORT + 1)], { env: { ...clean, ALIGN_DATA_DIR: localDir }, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    const second = spawn(process.execPath, [NEXT_BIN, "start", "-H", "127.0.0.1", "-p", String(PORT + 1)], { env: { ...clean, ALIGN_DATA_DIR: localDir }, stdio: ["ignore", "pipe", "pipe"], detached: true });
     let out2 = "";
     second.stdout.on("data", (c) => (out2 += c));
     second.stderr.on("data", (c) => (out2 += c));
@@ -2039,15 +2123,15 @@ try {
         authResults.map((r) => r.status).join() === "401,404,403" && authResults.every((r) => !r.headers.get("content-disposition")), authResults.map((r) => `${r.status} ${r.text}`).join(" | "));
 
       if (existsSync(CHROME)) {
-        const { default: puppeteer } = await import("puppeteer-core");
-        const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+        const browser = await openBrowserSession();
         const downloads = mkdtempSync(path.join(os.tmpdir(), "align-spend-export-"));
         try {
           const page = await browser.newPage(), errors = [];
           page.on("pageerror", (e) => errors.push(String(e)));
           await page.setCookie(...U4.cookie.split("; ").map((c) => ({ name: c.slice(0, c.indexOf("=")), value: c.slice(c.indexOf("=") + 1), url: BASE })));
           const cdp = await page.createCDPSession();
-          await cdp.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: downloads });
+          const ctxId = page.browserContext().id;
+          await cdp.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: downloads, ...(ctxId ? { browserContextId: ctxId } : {}) });
           await page.setViewport({ width: 1280, height: 900 });
           await page.goto(`${BASE}/app/w/${A}/spend`, { waitUntil: "networkidle0" });
           await page.waitForSelector('input[aria-label="Export month (UTC)"]');
@@ -3059,8 +3143,7 @@ try {
     check("LIM-2522: draft reads are rate limited per person", hits.slice(0, 18).every((code) => code === 200) && hits[18] === 429, hits.join());
 
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true });
+      const browser = await openBrowserSession();
       try {
         const page = await browser.newPage();
         const errors = [];
@@ -3720,8 +3803,7 @@ try {
     `${deskMeBefore.text} ${deskMe.text} ${webMe.text}`,
   );
   if (existsSync(CHROME)) {
-    const { default: puppeteer } = await import("puppeteer-core");
-    const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+    const browser = await openBrowserSession();
     try {
       const page = await browser.newPage();
       await page.setCookie(...U5.cookie.split("; ").map((c) => ({ name: c.slice(0, c.indexOf("=")), value: c.slice(c.indexOf("=") + 1), url: BASE })));
@@ -4471,8 +4553,7 @@ try {
       const DG = cDevice();
       const SG = await cShare(DG, "ended-g");
       const SH = await cShare(DG, "ended-h");
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       try {
         const page = await browser.newPage();
         const errors = [];
@@ -4769,8 +4850,7 @@ try {
     await put(D1, unpricedSession);
     await epoch(D1, unpricedSession, { epoch_id: unpricedEpoch, goal_id: unpricedGoal.id, starts_at: T0, origin: "suggested_rule" });
     const unpricedUpload = await upload(D1, unpricedSession, [usageRow(D1, "spend-unpriced-only", unpricedEpoch, { est_list_usd_micros: null })]);
-    const { default: puppeteer } = await import("puppeteer-core");
-    const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+    const browser = await openBrowserSession();
     try {
       const page = await browser.newPage();
       const errors = [];
@@ -5253,8 +5333,7 @@ try {
   check("sign out everywhere: without the options only web sessions end; paired devices keep working", soePlain.status === 200 && soePlain.json?.devices === 0 && soePlain.json?.apps === 0 && dev9b.status === 200, `${soePlain.text} ${dev9b.status}`);
 
   if (existsSync(CHROME)) {
-    const { default: puppeteer } = await import("puppeteer-core");
-    const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+    const browser = await openBrowserSession();
     try {
       const page = await browser.newPage();
       const errors = [];
@@ -5841,8 +5920,7 @@ try {
     // The web app: chips on the Goals tab, then "Paste meeting notes" -> Propose these limits (a member) and
     // Add to a new version (the goal's owner, through the goal page's form).
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       try {
         const asUser = async (u) => {
           const page = await browser.newPage();
@@ -6622,8 +6700,7 @@ try {
     const beforeRevoke = revokeCanaries.every((canary) => inLiveFiles(dbFile, canary));
     let revoked;
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       try {
         const page = await browser.newPage();
         await page.setCookie(...KV.cookie.split("; ").map((c) => ({ name: c.slice(0, c.indexOf("=")), value: c.slice(c.indexOf("=") + 1), url: BASE })));
@@ -6869,8 +6946,7 @@ try {
   check("goal activity: a session whose agent was stopped is not active now (it counts again once resumed)", stopped?.sessions === 2 && stopped.active_now === 0 && resumed?.active_now === 1, `${JSON.stringify(stopped)} ${JSON.stringify(resumed)}`);
 
   if (existsSync(CHROME)) {
-    const { default: puppeteer } = await import("puppeteer-core");
-    const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+    const browser = await openBrowserSession();
     try {
       const X7 = (await ka(KR, "POST", "/asks", askBody({ text: "Please review the SSO rollout plan" }))).json;
       const page = await browser.newPage();
@@ -7219,8 +7295,7 @@ try {
     //    second (LIM-2445, #38: the card is taller than the screen, so "half of it" never happened); the Apps tab's
     //    terminal lines --
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       try {
         const page = await browser.newPage();
         const errors = [];
@@ -7486,8 +7561,7 @@ try {
     check("decide setup: a pending request from a member on the owner's goal", cr1?.state === "pending" && cr1.can.withdraw === true, JSON.stringify(cr1)?.slice(0, 200));
 
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       try {
         const errors = [];
         const pageAs = async (u, width = 1000) => {
@@ -7734,8 +7808,7 @@ try {
     if (existsSync(CHROME)) {
       const fcore = await import(pathToFileURL(path.join(ROOT, "lib/v2/core.mts")).href);
       const fkid = fcore.hmac(fcore.serverSecret(onDir, {}), "align-grant-kid").slice(0, 16);
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       try {
         const errors = [];
         const pageAs = async (u, width = 1000, blockStorage = false) => {
@@ -8158,8 +8231,7 @@ try {
 
     // -- the web UI (Chrome): the hold banner and the "Agents on this goal" card; the Goals and Sessions tabs --
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       try {
         const page = await browser.newPage();
         const errors = [];
@@ -8508,8 +8580,7 @@ try {
 
     // -- the page (Chrome) --
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       try {
         const errors = [];
         const pageAs = async (u, width = 1000) => {
@@ -8626,8 +8697,7 @@ try {
       `${apHL.text.slice(0, 200)} ${JSON.stringify(lX?.change_requests)} ${JSON.stringify(lM?.change_requests)}`,
     );
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       try {
         const page = await browser.newPage();
         await page.setViewport({ width: 1000, height: 844 });
@@ -8661,8 +8731,7 @@ try {
       `${crD.status} ${rjD.text.slice(0, 200)} ${JSON.stringify(dM?.change_requests?.declined)}`,
     );
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       try {
         const page = await browser.newPage();
         const errors = [];
@@ -9361,8 +9430,7 @@ try {
 
     // -- the web: approve in one window, see it in the other within about a second --
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       try {
         const asCookies = (u) => u.cookie.split("; ").map((c) => ({ name: c.slice(0, c.indexOf("=")), value: c.slice(c.indexOf("=") + 1), url: BASE }));
         const cA = await browser.createBrowserContext();
@@ -9622,8 +9690,7 @@ try {
     check("team budgets: changing clears omitted allowance; removal preserves immutable budget history and grants; repeated removal changes nothing", changed.json.budget.allowance_usd_micros === null && removed.json.budget === null && removed.json.effective_budget_usd_micros === null && removed.json.history.map((h) => h.action).join() === "set,changed,changed,changed,removed" && removedAgain.json.history.length === 5 && (await read(SM, low.json)).json.authority === "allowance", removed.text);
 
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       try {
         const errors = [];
         const as = async (u) => {
@@ -10193,8 +10260,7 @@ try {
 
     // -- the screens: a target on a new goal, the Spend tab's allocation and switch, target changes on Alignments --
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       try {
         const errors = [];
         const pageAs = async (u, width = 1000) => {
@@ -10475,8 +10541,7 @@ try {
 
     // -- the browser: what each person sees --
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       const errors = [];
       const as = async (u, width = 1100, height = 900) => {
         const ctx = await browser.createBrowserContext();
@@ -11280,8 +11345,7 @@ try {
     const crL = (await ka(KB, "POST", kcrs(KGL.id), { base_version: 1, changes: { title: "Launch notes, shorter" }, reason: "Shorter is better" })).json;
     const apLaunch = await kAct(KA, KGL.id, crL?.id, "approve", { revision: 1 });
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       const errors = [];
       const as = async (u, width = 1100, height = 900) => {
         const ctx = await browser.createBrowserContext();
@@ -11771,8 +11835,7 @@ try {
     check("c3 setup (C3-4, C3-5): an approved request waiting for launch, and a request behind its goal", apL.status === 200 && !!crR?.id && bumpR.status === 201, `${apL.status} ${apL.text.slice(0, 200)} ${bumpR.status}`);
 
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       const errors = [];
       const as = async (u, width = 1100, height = 900) => {
         const ctx = await browser.createBrowserContext();
@@ -12133,8 +12196,7 @@ try {
     check("c4 web fix setup (X3): a proposal with a reason, countered with no note", rl.status === 201 && rlCtr.status === 200 && rlCtr.json?.state === "countered" && rlCtr.json.note === null, `${rl.status} ${rl.text.slice(0, 200)} ${rlCtr.status} ${rlCtr.text.slice(0, 200)}`);
 
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       const errors = [];
       const as = async (u, width = 1100, height = 900) => {
         const ctx = await browser.createBrowserContext();
@@ -12353,8 +12415,7 @@ try {
     const e4 = await zPropose(GE4, { title: "Evidence in the browser, renamed" });
     const w2 = await zPropose(GW2, { title: "Withdraw in the browser, renamed" });
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       const errors = [];
       const as = async (u) => {
         const ctx = await browser.createBrowserContext();
@@ -12670,8 +12731,7 @@ try {
     const t3 = await qa(QB, "POST", "/reallocations", { targets: [{ goal_id: GU3.id, target_share: 20 }], note: "Even more" });
     const ask2 = await qa(QB, "POST", "/asks", { team_id: QT, text: "Cycle 9: in the browser", source: { kind: "manual", date: "2026-11-01" } });
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       const errors = [];
       const as = async (u) => {
         const ctx = await browser.createBrowserContext();
@@ -13059,8 +13119,7 @@ try {
     const askIn = await ra(RC, "POST", `/asks/${ask.json?.id}/accept`, {});
     const askDone = await ra(RC, "POST", `/asks/${ask.json?.id}/done`, {});
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       const errors = [];
       const as = async (u) => {
         const ctx = await browser.createBrowserContext();
@@ -13260,8 +13319,7 @@ try {
     const n2 = await sRl(11);
     const n2Ok = await sRlAct(SO, n2, "approve", { revision: 1 });
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       const errors = [];
       const as = async (u) => {
         const ctx = await browser.createBrowserContext();
@@ -13412,8 +13470,7 @@ try {
     const c1Cr = await tCr("c1");
     const c1CrOk = await ta(TO, "POST", `/goals/${c1Cr.g?.id}/change-requests/${c1Cr.cr?.id}/approve`, { revision: 1 });
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       const errors = [];
       const as = async (u) => {
         const ctx = await browser.createBrowserContext();
@@ -13900,8 +13957,7 @@ try {
     check("a1 web fix setup: a goal whose only work signals have no paths (detail files [] and files_hidden 2)", hid.json?.accepted === 2 && hidAct?.detail?.files?.length === 0 && hidAct.detail.files_hidden === 2, `${hid.text} ${JSON.stringify(hidAct?.detail)}`);
 
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       const errors = [];
       const as = async (u, width = 1100, height = 900) => {
         const ctx = await browser.createBrowserContext();
@@ -14133,8 +14189,7 @@ try {
       if (approve) await change(owner, `${base}/${queued.json.id}`, "approve");
     }
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       try {
         const page = await browser.newPage();
         const errors = [];
@@ -14741,8 +14796,7 @@ try {
       `${hiddenResult.status} ${hiddenRefused.status}`);
 
     if (!existsSync(CHROME)) throw new Error("Chrome is required for the reading source and spend layout check.");
-    const { default: puppeteer } = await import("puppeteer-core");
-    const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+    const browser = await openBrowserSession();
     try {
       const page = await browser.newPage();
       await page.setViewport({ width: 390, height: 844 });
@@ -15149,8 +15203,7 @@ try {
     const before = state();
     let deferredSnapshot;
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true });
+      const browser = await openBrowserSession();
       try {
         const page = await browser.newPage();
         await page.emulateTimezone("America/Los_Angeles");
@@ -15345,6 +15398,46 @@ try {
   } catch (e) {
     check("LIM-2525: review setup and browser flow", false, e.stack ?? String(e));
   }
+
+  // -- v3/v4 UI browser smoke: landing (/), Teammate Inbox (/app/inbox), and handoff invite (/app/h/<token>) --
+  if (existsSync(CHROME)) {
+    const browser = await openBrowserSession();
+    try {
+      const errors = [];
+      const page = await browser.newPage();
+      page.on("pageerror", (e) => errors.push(String(e)));
+      await page.setViewport({ width: 1280, height: 900 });
+
+      const landingRes = await page.goto(`${BASE}/`, { waitUntil: "networkidle0" });
+      const landingText = await page.evaluate(() => document.body.innerText);
+      check(
+        "v3/v4 UI smoke (Chrome): / renders the public landing page with zero page errors",
+        landingRes?.status() === 200 && landingText.includes("Keep every coding agent on the approved plan.") && errors.length === 0,
+        `${landingRes?.status()} ${errors.join(" | ")}`,
+      );
+
+      const handoffRes = await page.goto(`${BASE}/app/h/nonexistent-token`, { waitUntil: "networkidle0" });
+      await page.waitForFunction(() => document.body.innerText.includes("This handoff link is not valid"), { timeout: 10000 });
+      const handoffText = await page.evaluate(() => document.body.innerText);
+      check(
+        "v3/v4 UI smoke (Chrome): /app/h/nonexistent-token renders Teammate handoff invalid-link notice with zero page errors",
+        handoffRes?.status() === 200 && handoffText.includes("Teammate handoff") && handoffText.includes("This handoff link is not valid") && errors.length === 0,
+        `${handoffRes?.status()} ${errors.join(" | ")}`,
+      );
+
+      await page.setCookie(...U1.cookie.split("; ").map((c) => ({ name: c.slice(0, c.indexOf("=")), value: c.slice(c.indexOf("=") + 1), url: BASE })));
+      const inboxRes = await page.goto(`${BASE}/app/inbox`, { waitUntil: "networkidle0" });
+      await page.waitForFunction(() => document.body.innerText.includes("Teammate inbox"), { timeout: 10000 });
+      const inboxText = await page.evaluate(() => document.body.innerText);
+      check(
+        "v3/v4 UI smoke (Chrome): /app/inbox renders Teammate inbox for a signed-in member with zero page errors",
+        inboxRes?.status() === 200 && inboxText.includes("Teammate inbox") && errors.length === 0,
+        `${inboxRes?.status()} ${errors.join(" | ")}`,
+      );
+    } finally {
+      await browser.close();
+    }
+  } else check("v3/v4 UI smoke (Chrome): /, /app/inbox, /app/h/nonexistent-token", false, `Chrome not found: ${CHROME}`);
 
   // -- the private-goal canary never reached anyone but its owner --
   const leaks = seen.filter((s) => s.who !== "U2" && s.text.includes(CANARY));
@@ -15763,8 +15856,7 @@ try {
     await ws(r1, "DELETE", W8);
     const R8 = await signUp("R8", "Rory Eight", "r8@example.test");
     if (existsSync(CHROME)) {
-      const { default: puppeteer } = await import("puppeteer-core");
-      const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      const browser = await openBrowserSession();
       const asUser = async (page, u) => {
         await page.deleteCookie(...(await page.cookies(BASE)));
         const [name, ...v] = u.cookie.split("; ").find((c) => c.startsWith("align_v2.session_token=")).split("=");
@@ -16675,8 +16767,8 @@ try {
   await sleep(300);
   const failLog = eRun.stderr() + eRun.stdout();
   check(
-    "hosted email: an email API failure fails the send (5xx), the code is deleted, and the log names only the status (never the address, code or key)",
-    failSend.status >= 500 && mails.length === mailsBefore + 1 && !withDb((d) => d.prepare("SELECT 1 FROM ba_verification WHERE identifier = ?").get("sign-in-otp-fail@example.test")) && failLog.includes("Sign-in email failed: HTTP 500") && !failLog.includes("fail@example.test") && !failLog.includes(MAIL_KEY),
+    "hosted email: an email API failure exhausts bounded retries, fails the send (5xx), deletes the code, and logs only the status (never the address, code or key)",
+    failSend.status >= 500 && mails.length === mailsBefore + 3 && !withDb((d) => d.prepare("SELECT 1 FROM ba_verification WHERE identifier = ?").get("sign-in-otp-fail@example.test")) && failLog.includes("Sign-in email failed: HTTP 500") && !failLog.includes("fail@example.test") && !failLog.includes(MAIL_KEY),
     `${failSend.status} ${failSend.text} ${failLog.slice(-300)}`,
   );
   const codes = mails.map((m) => /code is (\d{6})/.exec(m.body?.text ?? "")?.[1]).filter(Boolean);
@@ -17019,8 +17111,8 @@ try {
   const v1SignIn = await hosted("GET", "/app/sign-in");
   const v1Field = await hosted("GET", "/app", { cookie: BOB.cookie });
   check(
-    "gate (LIM-2473, founder's wording): the sign-in page says \"Have an invite code? Sign in first, then enter it.\"; the code field says \"Use the code you were given.\" and has no alc_ placeholder",
-    v1SignIn.text.includes("Have an invite code? Sign in first, then enter it.") && v1Field.text.includes('name="creation_code"') && v1Field.text.includes("Use the code you were given.") && !v1Field.text.includes('placeholder="alc_'),
+    "gate (LIM-2473): the sign-in page says \"Have a creation code? Sign in first, then enter it to create a workspace.\"; the code field says \"Use the code you were given.\" and has no alc_ placeholder",
+    v1SignIn.text.includes("Have a creation code? Sign in first, then enter it to create a workspace.") && v1Field.text.includes('name="creation_code"') && v1Field.text.includes("Use the code you were given.") && !v1Field.text.includes('placeholder="alc_'),
     `${v1SignIn.status} ${v1Field.status}`,
   );
   // LIM-2480: no prior invite/account; import is the only way this tester qualifies for email sign-in.
@@ -17071,8 +17163,7 @@ try {
   // LIM-2480: exercise the real hosted pages and handlers. Only delivery and the external bot widget are fakes.
   // Interception preserves the public HTTPS origin (and Secure cookies) while forwarding to the isolated server.
   if (existsSync(CHROME)) {
-    const { default: puppeteer } = await import("puppeteer-core");
-    const browser = await puppeteer.launch({ executablePath: CHROME, headless: true });
+    const browser = await openBrowserSession();
     try {
       for (const width of [1440, 390, 320]) for (const theme of ["light", "dark"]) {
         const context = await browser.createBrowserContext();
@@ -17315,6 +17406,7 @@ try {
 } catch (e) {
   check("v2 run", false, e?.stack ?? e);
 } finally {
+  await closeSharedBrowser();
   await stopServer();
   rmSync(tmpRoot, { recursive: true, force: true });
 }

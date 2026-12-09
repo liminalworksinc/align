@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Lightweight documentation hygiene check:
-// 1. Verifies zero broken relative markdown links and HTML src/srcset paths in README.md, AGENTS.md, CLAUDE.md, SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, and active docs/.
-// 2. Verifies zero leaked local user paths or file-scheme URLs in README.md, AGENTS.md, CLAUDE.md, SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, and all docs/.
+// 1. Verifies zero broken relative markdown links and HTML src/srcset paths in README.md, AGENTS.md, CLAUDE.md, SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, active docs/, and specs/.
+// 2. Verifies zero leaked local user paths or file-scheme URLs in README.md, AGENTS.md, CLAUDE.md, SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, all docs/, and specs/.
 // 3. Verifies removed scaffolding directories (components/, .literate/, flavors/, skills/) are absent.
 // 4. Verifies README drift guards across README.md and all docs/i18n/README.*.md files (zero em dashes, no premature api.star-history.com chart, consistent Quick Start cd ~/.align-app / npm run quickstart / align CLI commands).
 
@@ -62,8 +62,9 @@ const rootDocs = [
   .map((f) => path.join(ROOT, f))
   .filter((f) => existsSync(f));
 
-const activeDocFiles = [...rootDocs, ...walkMarkdown(path.join(ROOT, "docs"), { skipDirs: ACTIVE_SKIP_DIRS })];
-const allDocFiles = [...rootDocs, ...walkMarkdown(path.join(ROOT, "docs"))];
+const specFiles = walkMarkdown(path.join(ROOT, "specs"));
+const activeDocFiles = [...rootDocs, ...walkMarkdown(path.join(ROOT, "docs"), { skipDirs: ACTIVE_SKIP_DIRS }), ...specFiles];
+const allDocFiles = [...rootDocs, ...walkMarkdown(path.join(ROOT, "docs")), ...specFiles];
 
 // 1. Check relative markdown links and HTML src/srcset paths in active docs
 const LINK_RE = /!?\[[^\]]*\]\(([^)]+)\)/g;

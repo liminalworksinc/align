@@ -16,7 +16,8 @@ export { MAX_PAYLOAD_BYTES, MAX_SUMMARY_CHARS, MAX_UPLOAD_BODY_BYTES, needLiveRe
 export { confirmApprovalKey, lookupApprovalKeyRequest, normalizeKeyCode, requestApprovalKey, setRelayAccount } from "./relay/accounts";
 export { createPersonRule, listPersonRules, revokePersonRule } from "./relay/rules";
 export {
-  changedHandoffs, claimHandoff, decideHandoff, expireMine, newCorrelationId, proposeHandoff, relayDirectory,
-  relayInbox, uploadHandoff, type Proposal,
+  changedHandoffs, claimHandoff, decideHandoff, deviceWorkspaces, expireMine, newCorrelationId, proposeHandoff,
+  relayDirectory, relayInbox, uploadHandoff, type Proposal,
 } from "./relay/handoffs";
 export { cleanupLiveRelayOnDeviceRevoke } from "./relay/revoke";
+export { acquireRelayPollSlot, notifyRelayChange, waitForRelayWakeup } from "./relay/wakeup";

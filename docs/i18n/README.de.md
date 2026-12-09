@@ -19,7 +19,7 @@
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
   <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-5%20Coding%20Harnesses-111827?style=flat-square" alt="Funktioniert mit Claude Code, Codex, Antigravity, Cursor und Gemini CLI"></a>
   <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protokoll: MCP + OAuth"></a>
-  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Passkey%20%2F%20TTY-0F766E?style=flat-square" alt="Local-First: SQLite + Touch ID, Passkey und TTY"></a>
+  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Ed25519%20TTY-0F766E?style=flat-square" alt="Local-First: SQLite + macOS Touch ID und Linux/SSH Ed25519 TTY"></a>
 </p>
 
 <p align="center">
@@ -63,7 +63,7 @@ Coding-Agenten arbeiten schnell, und Pläne ändern sich noch schneller. Ohne ei
 | Problem | Ohne Align | Mit Align |
 | --- | --- | --- |
 | **Agenten-Drift** | Planänderungen liegen in Slack oder Notion, während laufende Sessions weiter nach der alten Spec bauen. | Unveränderliche, versionierte Ziele, explizite Freigabekreise, Zustellbestätigungen bei jedem Lesezugriff sowie Live-Direktiven für Replan, Hold oder Stop über Claude Code, Codex, Antigravity, Cursor und Gemini CLI hinweg. |
-| **Unkontrollierte Edits & Reviews** | Ad-hoc-Shell-Läufe verändern dein Arbeitsverzeichnis ohne Audit-Trail oder Rollback. | Multi-Provider-BYOK-Reviews (Anthropic, OpenAI oder lokale OpenAI-kompatible Endpunkte), Sandbox-Edits ohne Docker (`patch_worktree`) oder im abgeschotteten Container mit plattformübergreifender Freigabe (Touch ID, Passkey oder TTY), Byte-für-Byte-Quittungen (`align sent --share-card`) und sofortiges `align undo`. |
+| **Unkontrollierte Edits & Reviews** | Ad-hoc-Shell-Läufe verändern dein Arbeitsverzeichnis ohne Audit-Trail oder Rollback. | Multi-Provider-BYOK-Reviews (Anthropic, OpenAI oder lokale OpenAI-kompatible Endpunkte), Sandbox-Edits ohne Docker (`patch_worktree`) oder im abgeschotteten Container mit plattformübergreifender lokaler Freigabe (macOS Touch ID oder Linux/SSH Ed25519 TTY; WebAuthn-Passkeys für die Browser-Anmeldung), Byte-für-Byte-Quittungen (`align sent --share-card`) und sofortiges `align undo`. |
 | **Unsichtbare Kosten** | Keine Transparenz darüber, welche Ziele Tokens verbrauchen oder wann ein Team sein Monatsbudget überschreitet. | Lokale Transkript-Verbrauchsmessung zu Listenpreisen (mit ehrlicher Kennzeichnung als nicht gemessen, wo ein Harness in der Cloud intransparent ist), Zielanteile für Agentenzeit pro Ziel und monatliche Teambudgets mit Hinweisen bei 80 % und 100 %. |
 | **Slack-Copy-Paste-Reviews** | Teammitglieder tauschen Patches im Chat aus und überschreiben sich gegenseitig Arbeitsdateien. | Multiplayer **Teammate Inbox** (`/app/inbox`) und `/app/h/<token>`-Übergabe-Einladungslinks ohne ruhende Daten für einmalige Freigaben, gespeicherte Berechtigungen oder die Übernahme eingehender Änderungen auf einen neuen Draft-Branch (`align drafts`). |
 
@@ -82,7 +82,7 @@ Coding-Agenten arbeiten schnell, und Pläne ändern sich noch schneller. Ohne ei
   </tr>
   <tr>
     <td><b>Multi-Provider-BYOK, Sandbox ohne Docker &amp; Cross-OS-Freigabe</b></td>
-    <td>Starte <code>align on</code> mit <b>Anthropic</b>-, <b>OpenAI</b>- oder <b>lokalen / OpenAI-kompatiblen</b> BYOK-Endpunkten über direktes TLS (Prompts laufen niemals über Align als Proxy). Starte sofort im <b>Zero-Docker</b>-Modus Tier 1 (<code>patch_worktree</code>) oder wechsle auf einen abgeschotteten Tier-2-Container ohne Netzwerk (<code>align sandbox setup</code>). Jede sensible Übertragung wird per <b>macOS Touch ID</b> (Secure Enclave P-256), Browser-<b>WebAuthn-Passkey</b> oder Linux/SSH-<b>Ed25519-TTY-Bestätigung</b> freigegeben, Byte für Byte in <code>align sent</code> protokolliert, per <code>align sent --share-card</code> als PR-fertige Markdown-Karte exportiert, über <code>align limit</code> gedeckelt und mit <code>align undo</code> sauber rückgängig gemacht.</td>
+    <td>Starte <code>align on</code> mit <b>Anthropic</b>-, <b>OpenAI</b>- oder <b>lokalen / OpenAI-kompatiblen</b> BYOK-Endpunkten über direktes TLS (Prompts laufen niemals über Align als Proxy). Starte sofort im <b>Zero-Docker</b>-Modus Tier 1 (<code>patch_worktree</code>) oder wechsle auf einen abgeschotteten Tier-2-Container ohne Netzwerk (<code>align sandbox setup</code>). Jede sensible Übertragung wird lokal per <b>macOS Touch ID</b> (Secure Enclave P-256) oder Linux/SSH-<b>Ed25519-TTY-Softwareschlüssel</b> bestätigt (die Browser-Anmeldung unterstützt zudem <b>WebAuthn-Passkeys</b>), Byte für Byte in <code>align sent</code> protokolliert, per <code>align sent --share-card</code> als PR-fertige Markdown-Karte exportiert, über <code>align limit</code> gedeckelt und mit <code>align undo</code> sauber rückgängig gemacht.</td>
   </tr>
   <tr>
     <td><b>Multiplayer Teammate Inbox &amp; <code>/app/h/&lt;token&gt;</code>-Übergaben</b></td>
@@ -115,13 +115,13 @@ flowchart LR
     Proposals -- "Read-only OAuth" --> MCP["/api/mcp (MCP-Server)"]
     Inbox <--> CLI
     CLI <--> Agents["Claude Code, Codex, Antigravity, Cursor, Gemini CLI"]
-    CLI -- "Touch ID / Passkey / TTY" --> Sandbox["BYOK-Reviews & Zero-Docker- / Container-Sandbox"]
+    CLI -- "Touch ID / Ed25519 TTY" --> Sandbox["BYOK-Reviews & Zero-Docker- / Container-Sandbox"]
     MCP -. "Ziele, Grenzen, Briefs" .-> Agents
 ```
 
 1. **Menschen entscheiden in der Web-App.** Ziele tragen unveränderliche Versionen, Messgrößen, Grenzen und Zielanteile. Freigabeberechtigte entscheiden über Vorschläge und bestimmen den Zeitpunkt für den Rollout an laufende Sessions.
 2. **Lokale Hooks halten Sessions synchron.** Offline-Hooks für Claude Code, Codex, Antigravity, Cursor und Gemini CLI lesen ausschließlich lokale Dateien (nie das Netzwerk), beenden sich innerhalb von 300 ms und starten im Hintergrund einen kurzen `align sync`-Durchlauf. Stop-Sperren und Ziel-Holds greifen sofort im Fail-Closed-Modus.
-3. **Sensible lokale Aktionen bleiben geschützt.** Direkte BYOK-Reviews (Anthropic, OpenAI oder lokale Endpunkte), Sandbox-Edits ohne Docker oder im abgeschotteten Container sowie `/app/h/<token>`-Übergaben an Kollegen erfordern menschliche Freigabe (macOS Touch ID, Passkey oder TTY), erstellen vollständige lokale Quittungen (`align sent --share-card`) und lassen sich sauber rückgängig machen.
+3. **Sensible lokale Aktionen bleiben geschützt.** Direkte BYOK-Reviews (Anthropic, OpenAI oder lokale Endpunkte), Sandbox-Edits ohne Docker oder im abgeschotteten Container sowie `/app/h/<token>`-Übergaben an Kollegen erfordern menschliche Freigabe (macOS Touch ID oder Linux/SSH Ed25519 TTY; WebAuthn-Passkeys dienen der Browser-Anmeldung), erstellen vollständige lokale Quittungen (`align sent --share-card`) und lassen sich sauber rückgängig machen.
 
 ---
 
@@ -165,8 +165,8 @@ Die wichtigsten Befehle für lokale Koordination, Datenschutz, Budgets und Team-
 | --- | --- |
 | `align status` | Einheitliche Read-only-Übersicht über gekoppelte Workspaces, aktive Hooks, Reviews, Teammate Inbox und lokalen Dienst (`--json` unterstützt) |
 | `align doctor` | Prüft lokale Zustandsspeicher, Hook-Probes der Harnesses, Status des Freigabeschlüssels und optionale Online-Konnektivität (`--fix`, `--online`) |
-| `align on` | Konfiguriert Cross-OS-Freigabe (Touch ID / Passkey / TTY), BYOK-Provider (Anthropic / OpenAI / lokal), Zero-Docker- oder abgeschottete Container-Sandbox und Teammate Inbox |
-| `align ask <person> "<msg>"` | Sendet eine geschwärzte Review- oder `--change`-Anfrage an einen Kollegen oder erzeugt einen `/app/h/<token>`-Übergabelink ohne ruhende Daten |
+| `align on` | Konfiguriert Cross-OS-Freigabe (macOS Touch ID oder Linux/SSH Ed25519 TTY), BYOK-Provider (Anthropic / OpenAI / lokal), Zero-Docker- oder abgeschottete Container-Sandbox und Teammate Inbox |
+| `align ask <email> <cwd> <prompt>` | Sendet eine geschwärzte Review- oder `--change`-Anfrage an einen Kollegen oder erzeugt einen `/app/h/<token>`-Übergabelink ohne ruhende Daten |
 | `align sent` | Listet jede Payload auf, die deinen Rechner verlassen hat (`align sent --show <sha256>` zeigt die exakten Bytes; `align sent --share-card` erstellt eine codefreie Markdown-PR-Sicherheitsquittung) |
 | `align undo` | Macht die zuletzt im aktuellen Repository angewendete Sandbox-Änderung rückgängig |
 | `align inbox` | Zeigt ein- und ausgehende Code-Reviews und Änderungsanfragen von Kollegen (entspricht `/app/inbox`) |
@@ -190,7 +190,7 @@ Siehe [packages/align-agent/README.md](../../packages/align-agent/README.md) fü
 - **Keine automatische Prüfung von Nachweisen oder Ergebnissen.** Nachweis-Links werden danach gekennzeichnet, wer sie hinzugefügt hat (`self-reported` oder `agent-reported`), und nicht geprüft. Align protokolliert Ziel-Lesezugriffe und Zustellbestätigungen, nicht ob die Arbeit eines Agenten das Ziel tatsächlich erfüllt hat.
 - **Ziel-Updates und Holds erreichen nur Sessions mit angebundener `align`-CLI, mit ehrlichen Grenzen pro Harness.** Updates, Anfragen, Stopps und Holds erreichen Claude Code-, Codex-, Antigravity-, Cursor- und Gemini CLI-Sessions mit aktiven CLI-Hooks (mit bekannten Einschränkungen direkt in der Oberfläche ausgewiesen, etwa dass Codex-gehostetes `WebSearch` `PreToolUse` umgeht und der Cursor-Token-Verbrauch lokal als nicht gemessen markiert wird). Eine KI-App, die nur über MCP angebunden ist, kann Ziele lesen, aber nicht von Align gestoppt werden.
 - **Keine Aussage darüber, auf welcher Zielversion eine MCP-App gehandelt hat.** Home und Apps zeigen, wann sich eine App zuletzt verbunden und wann sie zuletzt Ziele gelesen hat, nicht wie sie diese verwendet hat.
-- **Ziel-Entscheidungsprotokolle sind nicht kryptografisch signiert.** Workspace-Entscheidungsprotokolle liegen ohne externe Signaturen in der Datenbank von Align (getrennt von lokalen Hardware-, Passkey- oder Software-Freigabesignaturen für Übertragungen und Teammate-Inbox-Freigaben, die in Oberfläche und Quittungen niemals vermischt werden).
+- **Ziel-Entscheidungsprotokolle sind nicht kryptografisch signiert.** Workspace-Entscheidungsprotokolle liegen ohne externe Signaturen in der Datenbank von Align (getrennt von lokalen macOS-Touch-ID-Hardware- und Linux/SSH-Ed25519-Software-Freigabesignaturen für Übertragungen und Teammate-Inbox-Freigaben sowie WebAuthn-Passkeys für die Browser-Anmeldung, die in Oberfläche und Quittungen niemals vermischt werden).
 - **Noch keine unabhängige Evaluierung durch ein externes Team.** Align bereitet sich auf externe Phase-A-Pilotteams vor (siehe [docs/HOSTING.md](../HOSTING.md) und [docs/roadmap/active-work.md](../roadmap/active-work.md)).
 
 ---

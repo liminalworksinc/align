@@ -23,6 +23,7 @@ export const HOOK_DIRECTORIES = [".husky", ".githooks", ".lefthook", ".lefthook-
  * simple-git-hooks). Changing one is the same as writing a hook.
  */
 const HOOK_SETTINGS_FILES = new Set([
+  ".gitattributes", ".envrc",
   ".pre-commit-config.yaml", ".pre-commit-config.yml",
   ...["lefthook", ".lefthook", "lefthook-local", ".lefthook-local"].flatMap(name => ["yml", "yaml", "json", "toml"].map(ext => `${name}.${ext}`)),
   ...[".huskyrc", ".huskyrc.json", ".huskyrc.yaml", ".huskyrc.yml", ".huskyrc.js", ".huskyrc.cjs", "husky.config.js", "husky.config.cjs"],
@@ -133,7 +134,12 @@ export const fold = (name: string): string => name.normalize("NFKD").replace(/\p
 const under = (dir: string, rel: string): boolean => dir === "." ? !rel.includes("/") && GIT_HOOK_NAMES.has(fold(rel))
   : fold(rel) === fold(dir) || fold(rel).startsWith(`${fold(dir)}/`);
 
-export const isHookSettings = (rel: string): boolean => HOOK_SETTINGS_FILES.has(fold(rel.slice(rel.lastIndexOf("/") + 1)));
+export const isHookSettings = (rel: string): boolean => {
+  const folded = fold(rel);
+  const base = folded.slice(folded.lastIndexOf("/") + 1);
+  if (HOOK_SETTINGS_FILES.has(base)) return true;
+  return folded === ".vscode/tasks.json" || folded.endsWith("/.vscode/tasks.json");
+};
 
 /**
  * The hook settings a package.json holds, as comparable text, or "" when it holds none. A missing file, or one that

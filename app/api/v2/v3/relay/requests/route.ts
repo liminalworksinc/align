@@ -20,7 +20,7 @@ export const GET = route(async (req) => {
 
 /** The sender's computer proposes a request. */
 export const POST = route(async (req) => {
-  const p = relayDevice(req);
+  const p = await relayDevice(req);
   const b = await input(req, proposal);
   return noStore(await proposeHandoff(p, {
     workspace: b.workspace_id, correlation: b.correlation_id, recipient: b.recipient_id, action: b.action, expiresAt: b.expires_at,

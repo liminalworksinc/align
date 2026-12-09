@@ -14,7 +14,8 @@ import type { Destination, ModelResponse, TokenUsage, ToolCall, V3Prices } from 
 
 const KEY_SHAPE = /^[\x21-\x7e]{1,512}$/;
 const USER_AGENT = "align-local";
-const ALLOWED_FINISH_REASONS = new Set(["stop", "tool_calls", "length", "function_call"]);
+const ALLOWED_FINISH_REASONS = new Set(["stop", "tool_calls", "length", "function_call", "eos", "end_turn", "content_filter"]);
+const SECRET_QUERY_KEYS = new Set(["api_key", "apikey", "key", "token", "access_token", "secret", "password", "auth", "authorization"]);
 const CONTROL_OR_SPACE = /[\u0000-\u0020\u007f-\u009f]/;
 const NON_ASCII = /[^\x21-\x7e]/;
 const STRICT_IPV4 = /^(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})$/;
@@ -167,7 +168,8 @@ export function isIpAllowedForTarget(
 ): boolean {
   const kind = classifyIp(ip);
   if (options.scheme === "http") {
-    return options.isLoopbackDestination && kind === "loopback";
+    if (options.isLoopbackDestination) return kind === "loopback";
+    return options.allowLan === true && kind === "private_lan";
   }
   if (options.isLoopbackDestination) {
     return kind === "loopback";
@@ -245,10 +247,24 @@ export function validateCustomEndpoint(
   if (NON_ASCII.test(rawUrl)) {
     rejectEndpoint("Custom endpoint URL must use plain ASCII characters (non-ASCII homographs are rejected).");
   }
-  if (rawUrl.includes("?") || rawUrl.includes("#")) {
-    rejectEndpoint("Custom endpoint URL must not include a query string or fragment.");
+  if (rawUrl.includes("#")) {
+    rejectEndpoint("Custom endpoint URL must not include a fragment.");
   }
-  const rawPathMatch = /^https?:\/\/[^/?#]+(\/.*)?$/i.exec(rawUrl);
+  const qIdx = rawUrl.indexOf("?");
+  if (qIdx !== -1) {
+    const rawQuery = rawUrl.slice(qIdx + 1);
+    if (!rawQuery) {
+      rejectEndpoint("Custom endpoint URL must not end with an empty query string.");
+    }
+    const params = new URLSearchParams(rawQuery);
+    for (const [k] of params.entries()) {
+      if (SECRET_QUERY_KEYS.has(k.toLowerCase())) {
+        rejectEndpoint(`Custom endpoint URL must not include credentials in query parameter "${k}".`);
+      }
+    }
+  }
+  const rawWithoutQuery = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
+  const rawPathMatch = /^https?:\/\/[^/?#]+(\/.*)?$/i.exec(rawWithoutQuery);
   const rawPathPart = rawPathMatch?.[1] ?? "";
   if (rawPathPart.includes("\\") || /(?:^|\/)\.\.(?:\/|$)/.test(rawPathPart)) {
     rejectEndpoint("Custom endpoint path must not contain backslashes or parent directory segments.");
@@ -267,8 +283,8 @@ export function validateCustomEndpoint(
   if (parsed.username !== "" || parsed.password !== "") {
     rejectEndpoint("Custom endpoint URL must not include embedded credentials.");
   }
-  if (parsed.search !== "" || parsed.hash !== "") {
-    rejectEndpoint("Custom endpoint URL must not include a query string or fragment.");
+  if (parsed.hash !== "") {
+    rejectEndpoint("Custom endpoint URL must not include a fragment.");
   }
 
   const rawHost = extractRawHost(rawUrl);
@@ -283,14 +299,8 @@ export function validateCustomEndpoint(
   const rawLoopback = isLoopbackHostname(rawHost);
   const hostLoopback = isLoopbackHostname(host);
   const isLoopback = rawLoopback && hostLoopback;
-
-  if (scheme === "http" && !isLoopback) {
-    rejectEndpoint(
-      "Plain http:// endpoints are allowed only for loopback (127.0.0.1, ::1, or localhost). Use https:// for remote hosts.",
-    );
-  }
-
   const allowLan = options.allowLan === true;
+
   let isPrivateLan = false;
   if (net.isIP(host) !== 0) {
     const ipClass = classifyIp(host);
@@ -302,14 +312,25 @@ export function validateCustomEndpoint(
       rejectEndpoint(`Loopback IP ${host} is not allowed; use 127.0.0.1 or ::1 explicitly.`);
     }
     if (ipClass === "private_lan") {
-      if (scheme !== "https" || !allowLan) {
+      if (!allowLan) {
         rejectEndpoint(
-          `Private network IP ${host} requires https:// and explicit --allow-lan opt-in.`,
-          "Use https:// with --allow-lan if you intend to send code to a private LAN endpoint.",
+          `Private network IP ${host} requires explicit --allow-lan opt-in.`,
+          "Pass --allow-lan if you intend to send code to a private LAN endpoint.",
         );
       }
       isPrivateLan = true;
+    } else if (scheme === "http" && !isLoopback) {
+      rejectEndpoint(
+        "Plain http:// endpoints are allowed only for loopback (127.0.0.1, ::1, or localhost) or RFC1918/CGNAT LAN with --allow-lan.",
+      );
     }
+  } else if (scheme === "http" && !isLoopback) {
+    if (!allowLan) {
+      rejectEndpoint(
+        "Plain http:// endpoints are allowed only for loopback (127.0.0.1, ::1, or localhost) or private LAN with --allow-lan. Use https:// for remote hosts.",
+      );
+    }
+    isPrivateLan = true;
   }
 
   const port = parsed.port ? Number(parsed.port) : (scheme === "http" ? 80 : 443);
@@ -317,7 +338,7 @@ export function validateCustomEndpoint(
     rejectEndpoint("Custom endpoint port must be between 1 and 65535.");
   }
 
-  const normalizedPath = normalizeCompletionsPath(parsed.pathname);
+  const normalizedPath = `${normalizeCompletionsPath(parsed.pathname)}${parsed.search}`;
 
   return Object.freeze({
     scheme,
@@ -346,6 +367,8 @@ export function buildOpenAICompatibleRequestBody(spec: ProviderRequestSpec): Buf
       messages.push({ role: "user", content: msg.text });
     } else if (msg.role === "assistant") {
       if (typeof msg.text !== "string") throw new TypeError("Malformed request spec");
+      const opaqueFirst = Array.isArray(msg.opaqueState) && isRecord(msg.opaqueState[0]) ? msg.opaqueState[0] : null;
+      const reasoningContent = opaqueFirst && typeof opaqueFirst.reasoning_content === "string" ? opaqueFirst.reasoning_content : undefined;
       if (Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0) {
         const toolCalls = msg.toolCalls.map(call => {
           if (!isRecord(call) || typeof call.id !== "string" || !call.id ||
@@ -361,10 +384,15 @@ export function buildOpenAICompatibleRequestBody(spec: ProviderRequestSpec): Buf
         messages.push({
           role: "assistant",
           content: msg.text.length > 0 ? msg.text : null,
+          ...(reasoningContent !== undefined ? { reasoning_content: reasoningContent } : {}),
           tool_calls: toolCalls,
         });
       } else {
-        messages.push({ role: "assistant", content: msg.text });
+        messages.push({
+          role: "assistant",
+          content: msg.text,
+          ...(reasoningContent !== undefined ? { reasoning_content: reasoningContent } : {}),
+        });
       }
     } else if (msg.role === "tool_result") {
       if (typeof msg.callId !== "string" || !msg.callId || typeof msg.output !== "string") {
@@ -395,7 +423,9 @@ export function buildOpenAICompatibleRequestBody(spec: ProviderRequestSpec): Buf
       };
     });
     request.tool_choice = spec.toolChoice === "none" ? "none" : "auto";
-    request.parallel_tool_calls = false;
+    if (spec.toolChoice !== "none") {
+      request.parallel_tool_calls = false;
+    }
   }
 
   return Buffer.from(JSON.stringify(request), "utf8");
@@ -443,16 +473,34 @@ export function parseOpenAICompatibleResponse(body: Buffer): (ModelResponse & { 
     const toolCalls: ToolCall[] = [];
     if (choice.message.tool_calls !== undefined && choice.message.tool_calls !== null) {
       if (!Array.isArray(choice.message.tool_calls)) return null;
-      for (const tc of choice.message.tool_calls as unknown[]) {
-        if (!isRecord(tc) || typeof tc.id !== "string" || !tc.id || !tc.id.isWellFormed()) return null;
-        if (tc.type !== undefined && tc.type !== "function") return null;
-        if (!isRecord(tc.function)) return null;
-        const { name, arguments: args } = tc.function;
-        if (typeof name !== "string" || !name || !name.isWellFormed() ||
-            typeof args !== "string" || !args.isWellFormed()) {
+      for (let idx = 0; idx < choice.message.tool_calls.length; idx++) {
+        const tc = choice.message.tool_calls[idx] as unknown;
+        if (!isRecord(tc)) return null;
+        let callId: string;
+        if (tc.id === undefined || tc.id === null || tc.id === "") {
+          callId = `call_${idx}`;
+        } else if (typeof tc.id === "string" && tc.id.isWellFormed()) {
+          callId = tc.id;
+        } else {
           return null;
         }
-        toolCalls.push(Object.freeze({ id: tc.id, name, arguments: args }));
+        if (tc.type !== undefined && tc.type !== "function") return null;
+        if (!isRecord(tc.function)) return null;
+        const { name, arguments: rawArgs } = tc.function;
+        if (typeof name !== "string" || !name || !name.isWellFormed()) return null;
+        let args: string;
+        if (typeof rawArgs === "string") {
+          if (!rawArgs.isWellFormed()) return null;
+          args = rawArgs;
+        } else if (rawArgs === undefined || rawArgs === null) {
+          args = "{}";
+        } else if (isRecord(rawArgs)) {
+          args = JSON.stringify(rawArgs);
+          if (!args.isWellFormed()) return null;
+        } else {
+          return null;
+        }
+        toolCalls.push(Object.freeze({ id: callId, name, arguments: args }));
       }
     }
 
@@ -469,6 +517,9 @@ export function parseOpenAICompatibleResponse(body: Buffer): (ModelResponse & { 
       role: "assistant",
       content: text.length > 0 ? text : (toolCalls.length > 0 ? null : ""),
     };
+    if (typeof choice.message.reasoning_content === "string" && choice.message.reasoning_content.isWellFormed()) {
+      cleanAssistant.reasoning_content = choice.message.reasoning_content;
+    }
     if (toolCalls.length > 0) {
       cleanAssistant.tool_calls = Object.freeze(toolCalls.map(tc => Object.freeze({
         id: tc.id,

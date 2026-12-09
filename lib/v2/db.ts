@@ -25,6 +25,7 @@ interface V2Db {
   domain: DatabaseSync;
   auth: DatabaseSync;
   stmts: Map<string, StatementSync>;
+  stmtOrder: Set<string>;
 }
 
 const g = globalThis as unknown as { __alignV2Db?: V2Db };
@@ -44,7 +45,7 @@ function lockDown(file: string) {
 const STABLE_SCHEMA_MAX = STABLE_SCHEMA_VERSION;
 /**
  * Default schema ceiling when ALIGN_SCHEMA_MAX is unset: hosted mode stops at STABLE_SCHEMA_VERSION (36);
- * local mode migrates through SCHEMA_VERSION (38) so Teammate Inbox works out of the box.
+ * local mode migrates through SCHEMA_VERSION (39) so Teammate Inbox works out of the box.
  */
 export function defaultSchemaMax(env: NodeJS.ProcessEnv = process.env): number {
   return env.HOSTED === "1" ? STABLE_SCHEMA_MAX : SCHEMA_VERSION;
@@ -96,7 +97,8 @@ export function openDb(): V2Db {
   try {
     const domain = connect(file, 0);
     lockDown(file);
-    g.__alignV2Db = { file, domain, auth, stmts: new Map() };
+    g.__alignV2Db = { file, domain, auth, stmts: new Map(), stmtOrder: new Set() };
+    dbState().tableColumns.clear();
     return g.__alignV2Db;
   } catch (error) {
     auth.close();
@@ -106,12 +108,24 @@ export function openDb(): V2Db {
 
 export const authDb = () => openDb().auth;
 
+const MAX_STMTS = 500;
+
 function stmt(sql: string): StatementSync {
   const d = openDb();
   let s = d.stmts.get(sql);
-  if (!s) {
-    s = d.domain.prepare(sql);
-    d.stmts.set(sql, s);
+  if (s) {
+    d.stmtOrder.delete(sql);
+    d.stmtOrder.add(sql);
+    return s;
+  }
+  s = d.domain.prepare(sql);
+  d.stmts.set(sql, s);
+  d.stmtOrder.add(sql);
+  while (d.stmts.size > MAX_STMTS) {
+    const oldest = d.stmtOrder.values().next().value;
+    if (oldest === undefined) break;
+    d.stmtOrder.delete(oldest);
+    d.stmts.delete(oldest);
   }
   return s;
 }
@@ -149,7 +163,13 @@ export const onWsChange = (l: TouchListener) => touches().onChange(l);
  *  discard() after a ROLLBACK. Without it, touches inside such a transaction are dropped. */
 export const holdTouches = (): TouchHold => touches().hold();
 
-let depth = 0;
+interface V2DbState {
+  depth: number;
+  previewing: Outbound[] | null;
+  tableColumns: Map<string, { names: string[]; pk: string[] }>;
+}
+const gs = globalThis as unknown as { __alignV2DbState?: V2DbState };
+const dbState = (): V2DbState => (gs.__alignV2DbState ??= { depth: 0, previewing: null, tableColumns: new Map() });
 const gc = globalThis as unknown as { __alignExcerptCleanup?: ReturnType<typeof setTimeout> };
 
 function cleanExcerptStorage() {
@@ -233,11 +253,12 @@ function forgetElapsedDispatchWindows() {
 /** Run `fn` synchronously inside BEGIN IMMEDIATE ... COMMIT (ROLLBACK if it throws). A busy start is retried
  *  asynchronously for up to ~5 s. Nested calls join the outer transaction. */
 export async function tx<T>(fn: () => T): Promise<T> {
-  if (depth > 0) return fn();
+  const state = dbState();
+  if (state.depth > 0) return fn();
   for (let attempt = 0; ; attempt++) {
     let held: TouchHold | undefined;
     const d = await begin();
-    depth++;
+    state.depth++;
     try {
       held = holdTouches();
       clearElapsedDispatchWindows();
@@ -256,7 +277,7 @@ export async function tx<T>(fn: () => T): Promise<T> {
       rememberOtherDispatchWindows();
     } finally {
       held?.discard();
-      depth--;
+      state.depth--;
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
@@ -282,16 +303,15 @@ export interface Outbound {
   what: string;
 }
 
-let previewing: Outbound[] | null = null;
 /** True while previewTx runs a decision: nothing may leave the database. */
-export const inPreview = () => previewing !== null;
+export const inPreview = () => dbState().previewing !== null;
 /** Record something a decision would send, instead of sending it (only while a preview runs). */
 export function captureOutbound(o: Outbound) {
-  previewing?.push(o);
+  dbState().previewing?.push(o);
 }
 
-const tableColumns = new Map<string, { names: string[]; pk: string[] }>();
 function columnsOf(table: string) {
+  const tableColumns = dbState().tableColumns;
   let c = tableColumns.get(table);
   if (!c) {
     const info = all<{ name: string; pk: number; cid: number }>(`SELECT name, pk, cid FROM pragma_table_info(?) ORDER BY cid`, table);
@@ -317,12 +337,13 @@ export interface Preview<T, R> {
 /** Run `fn` as tx() would, record what it changes and would send, run `observe` on the result, then roll everything
  *  back. An error from `fn` is returned (ok false), never thrown, after the rollback. Setup errors throw after cleanup. */
 export async function previewTx<T, R>(fn: () => T, observe?: (changes: RowChange[]) => R): Promise<Preview<T, R>> {
-  if (depth > 0 || previewing) throw new Error("previewTx can't run inside another transaction");
+  const state = dbState();
+  if (state.depth > 0 || state.previewing) throw new Error("previewTx can't run inside another transaction");
   let session: ReturnType<DatabaseSync["createSession"]> | undefined;
   const d = await begin();
-  depth++;
+  state.depth++;
   try {
-    previewing = [];
+    state.previewing = [];
     session = d.createSession();
     const out: Preview<T, R> = { ok: false, changes: [], outbound: [] };
     const plain = rowidTables();
@@ -339,7 +360,7 @@ export async function previewTx<T, R>(fn: () => T, observe?: (changes: RowChange
     if (out.ok) {
       out.changes = changesFrom(readChangeset(session.changeset()));
       for (const t of plain) for (const r of all<Row>(`SELECT * FROM "${t}" WHERE rowid > ? ORDER BY rowid`, maxRow.get(t)!)) out.changes.push({ table: t, op: "insert", before: null, after: r });
-      out.outbound = [...previewing];
+      out.outbound = [...state.previewing];
       if (observe) out.observed = observe(out.changes);
     }
     return out;
@@ -355,8 +376,8 @@ export async function previewTx<T, R>(fn: () => T, observe?: (changes: RowChange
     try {
       d.exec("ROLLBACK");
     } catch {}
-    previewing = null;
-    depth--;
+    state.previewing = null;
+    state.depth--;
     // A closed connection or one still in a transaction would break later writes (or commit the preview): replace it.
     if (!d.isOpen || d.isTransaction) reopenDomain(d);
   }
@@ -370,6 +391,7 @@ function reopenDomain(d: DatabaseSync) {
   } catch {}
   db.domain = connect(db.file, 0);
   db.stmts.clear();
+  db.stmtOrder.clear();
   console.error("Align: an approval preview left its connection in a transaction; it was rolled back and reopened");
 }
 
@@ -415,6 +437,7 @@ export function migrate() {
         if (broken.length) throw new Error(`migration ${v + 1} left ${count(broken.length, "broken reference")}`);
         d.exec(`PRAGMA user_version = ${v + 1}`);
         d.exec("COMMIT");
+        dbState().tableColumns.clear();
         if (skippedBases) console.warn(`migration ${v + 1} skipped ${count(skippedBases, "change request revision")} with missing base versions`);
       } catch (e) {
         d.exec("ROLLBACK");

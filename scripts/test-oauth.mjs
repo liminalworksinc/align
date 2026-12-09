@@ -13,7 +13,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, createHmac, generateKeyPairSync, randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import os from "node:os";
@@ -28,10 +28,19 @@ if (!Number.isInteger(PORT) || PORT === 3100) {
   process.exit(2);
 }
 const ROOT = process.cwd();
-if (path.resolve(ROOT) === path.join(os.homedir(), "liminal/align")) {
-  console.error(`test-oauth: refusing the main checkout ${ROOT}; run from a worktree`);
-  process.exit(2);
+if (process.env.ALIGN_ALLOW_MAIN_CHECKOUT !== "1") {
+  const gDir = spawnSync("git", ["-C", ROOT, "rev-parse", "--git-dir"], { encoding: "utf8" });
+  const gCommon = spawnSync("git", ["-C", ROOT, "rev-parse", "--git-common-dir"], { encoding: "utf8" });
+  if (gDir.status === 0 && gCommon.status === 0) {
+    const absDir = realpathSync(path.resolve(ROOT, gDir.stdout.trim()));
+    const absCommon = realpathSync(path.resolve(ROOT, gCommon.stdout.trim()));
+    if (absDir === absCommon) {
+      console.error(`test-oauth: refusing the main checkout ${ROOT}; run from a git worktree (or set ALIGN_ALLOW_MAIN_CHECKOUT=1)`);
+      process.exit(2);
+    }
+  }
 }
+const NEXT_BIN = path.join(ROOT, "node_modules/next/dist/bin/next");
 if (spawnSync("lsof", ["-nP", `-iTCP:${PORT}`, "-sTCP:LISTEN"]).status === 0) {
   console.error(`test-oauth: port ${PORT} is already in use`);
   process.exit(2);
@@ -105,26 +114,52 @@ async function start(env) {
   rmSync(path.join(ROOT, "data/.secret"), { force: true });
   const clean = { ...process.env };
   for (const k of Object.keys(clean)) if (/^(ALIGN_|HOSTED$|AI_GATEWAY_API_KEY$|BETTER_AUTH_|GOOGLE_|GITHUB_)/.test(k)) delete clean[k];
-  server = spawn("npx", ["next", "start", "-H", "127.0.0.1", "-p", String(PORT)], { env: { ...clean, ...env }, stdio: ["ignore", "ignore", "pipe"], detached: true });
+  server = spawn(process.execPath, [NEXT_BIN, "start", "-H", "127.0.0.1", "-p", String(PORT)], { env: { ...clean, ...env }, stdio: ["ignore", "ignore", "pipe"], detached: true });
   let err = "";
+  let exited = false;
   server.stderr.on("data", (c) => (err += c));
-  for (let i = 0; i < 90; i++) {
+  server.on("exit", () => (exited = true));
+  for (let i = 0; i < 600 && !exited; i++) {
     try {
       const r = await req("GET", "/api/v2/auth/get-session");
       if (r.status === 200) return;
     } catch {}
-    await sleep(1000);
+    await sleep(150);
   }
   throw new Error(`server did not start: ${err.slice(-400)}`);
 }
 async function stop() {
-  if (!server) return;
-  try {
-    process.kill(-server.pid, "SIGTERM");
-  } catch {}
-  spawnSync("pkill", ["-f", `next start -H 127.0.0.1 -p ${PORT}`]);
+  const proc = server;
   server = null;
-  await sleep(2500);
+  if (!proc) return;
+  const done =
+    proc.exitCode !== null || proc.signalCode !== null
+      ? Promise.resolve()
+      : new Promise((resolve) => {
+          proc.once("close", resolve);
+          proc.once("exit", resolve);
+        });
+  try {
+    process.kill(-proc.pid, "SIGTERM");
+  } catch {}
+  const deadline = Date.now() + 2500;
+  const softWait = Math.min(2000, Math.max(0, deadline - Date.now()));
+  const state = await Promise.race([done.then(() => "exited"), sleep(softWait).then(() => "timeout")]);
+  if (state === "timeout") {
+    try {
+      process.kill(-proc.pid, "SIGKILL");
+    } catch {}
+    spawnSync("pkill", ["-f", `next.*start -H 127.0.0.1 -p ${PORT}`]);
+    await Promise.race([done, sleep(Math.max(0, deadline - Date.now()))]);
+  }
+  while (Date.now() < deadline) {
+    try {
+      process.kill(-proc.pid, 0);
+      await sleep(25);
+    } catch {
+      break;
+    }
+  }
   rmSync(path.join(ROOT, "data/.secret"), { force: true });
 }
 process.on("exit", () => {
@@ -1670,7 +1705,7 @@ async function rotation(env) {
 // ---- run ----
 if (BUILD) {
   console.log("building…");
-  const b = spawnSync("npx", ["next", "build"], { cwd: ROOT, stdio: ["ignore", "ignore", "inherit"], env: { ...process.env, HOSTED: "", ALIGN_DATA_DIR: "", ALIGN_TEST_IDP: "" } });
+  const b = spawnSync(process.execPath, [NEXT_BIN, "build"], { cwd: ROOT, stdio: ["ignore", "ignore", "inherit"], env: { ...process.env, HOSTED: "", ALIGN_DATA_DIR: "", ALIGN_TEST_IDP: "" } });
   if (b.status !== 0) process.exit(1);
 }
 const tmp = mkdtempSync(path.join(os.tmpdir(), "align-oauth-"));

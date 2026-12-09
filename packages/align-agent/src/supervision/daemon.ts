@@ -109,7 +109,7 @@ function wakeBlock(ctx: DaemonContext, workspaceHome: string, target: WakeTarget
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(session_id)) return "session id cannot be used for wake";
   if (status === "paused" || localPauseReason(ctx.layout.home, session_id)) return "session is paused";
   if (status === "waiting_for_input") return "session is waiting for input";
-  if (harness === "claude-code" || harness === "codex") {
+  if (harness === "claude-code" || harness === "codex" || harness === "antigravity" || harness === "cursor" || harness === "gemini-cli") {
     try {
       if (latchDenyUncounted(workspaceHome, harness, { session_id, cwd: cwd ?? undefined }, { record: false })) {
         return "workspace stopped the session or held its goal";

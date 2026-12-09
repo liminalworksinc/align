@@ -4,7 +4,7 @@ import type { DevicePrincipal, UserRef } from "../devices";
 import { badRequest, conflict, forbidden, notFound } from "../errors";
 import { sha256hex } from "../ids";
 import { scheduleOptionalSessionExpiry } from "../retention";
-import { personLabel, personSubject, workspaceLabel, type RelayAction, type RelayDirection } from "../v3-approval.mts";
+import { personLabel, personSubject, workspaceLabel, type ApprovalAssurance, type ApprovalKeyAlg, type RelayAction, type RelayDirection } from "../v3-approval.mts";
 import { expireLiveHandoffs, HANDOFF_MAX_MS, markRelayPayloadCleanup } from "../v3-relay-retention.mts";
 import { listPersonRules } from "./rules";
 import {
@@ -13,6 +13,7 @@ import {
   needsPerson, nextSeq, notApproved, onceStatements, OPEN, OUTSTANDING_PER_SENDER, POLL_BATCH, PROPOSALS_PER_DAY, ref,
   userRow, wrongState, wsRow, type Decider, type Grant, type Handoff, type HandoffState,
 } from "./shared";
+import { notifyRelayChange } from "./wakeup";
 
 function handoff(ws: string, id: string, now: number): Handoff {
   const h = get<Handoff>(`SELECT ${HANDOFF_COLUMNS} FROM v3_handoffs WHERE ws_id = ? AND id = ?`, ws, id);
@@ -36,7 +37,7 @@ function view(h: Handoff, viewer: string, now: number) {
   return {
     id: h.id, workspace_id: h.ws_id, role: sender ? "sender" as const : "recipient" as const, state, held: !!h.held,
     held_by_you: !!(sender ? h.held_sender : h.held_recipient), held_by_other: !!(sender ? h.held_recipient : h.held_sender),
-    person: { id: peer?.id ?? "", label: peer ? personLabel(peer) : "" },
+    person: { id: peer?.id ?? "", label: peer ? personLabel(peer) : "", ...(peer?.email ? { email: peer.email } : {}) },
     action: h.action, summary: h.summary, digest: h.payload_digest, bytes: h.payload_bytes, reply_to: h.reply_to,
     created_at: h.created_at, expires_at: h.expires_at, seq: h.seq,
     ...(sender ? { correlation_id: h.correlation_id } : { draft_branch: !!h.draft_branch }),
@@ -108,6 +109,7 @@ export async function proposeHandoff(p: DevicePrincipal, input: Proposal) {
     else acceptUnderRule(handoff(ws, id, now), now);
     return view(handoff(ws, id, now), sender, now);
   });
+  notifyRelayChange({ workspaceId: input.workspace, userIds: [p.user.id, input.recipient] });
   scheduleOptionalSessionExpiry();
   return res;
 }
@@ -115,12 +117,14 @@ export async function proposeHandoff(p: DevicePrincipal, input: Proposal) {
 /** Accept, deny, withdraw or release one request. Accepting and releasing need the person: see `Decider`. */
 export async function decideHandoff(by: Decider, ws: string, id: string, decision: "accept" | "deny" | "withdraw" | "release") {
   needLiveRelay();
-  return tx(() => {
+  let participants: readonly string[] = [];
+  const res = await tx(() => {
     const user = by.via === "browser" ? by.user : by.device.user.id, now = Date.now();
     if (by.via === "device") device(by.device, ws); else member(ws, user);
     const h = handoff(ws, id, now);
     const sender = h.sender_id === user, recipient = h.recipient_id === user;
     if (!sender && !recipient) throw notFound();
+    participants = [h.sender_id, h.recipient_id];
     if (!isOpen(h.state)) throw wrongState();
     if (decision === "withdraw" || decision === "deny") {
       // The sender withdraws, the recipient denies. Either may do so from a device: it only ever stops a request.
@@ -159,6 +163,8 @@ export async function decideHandoff(by: Decider, ws: string, id: string, decisio
     issueGrant(h, now, { authority: by.via, ruleId: null, draftBranch: false, actor: user });
     return view(handoff(ws, id, now), user, now);
   });
+  notifyRelayChange({ workspaceId: ws, userIds: participants });
+  return res;
 }
 
 /**
@@ -168,11 +174,13 @@ export async function decideHandoff(by: Decider, ws: string, id: string, decisio
  */
 export async function uploadHandoff(p: DevicePrincipal, ws: string, id: string, grantId: string, digest: string, bytes: number, payload: string) {
   needLiveRelay();
+  let participants: readonly string[] = [];
   const res = await tx(() => {
     const now = Date.now();
     device(p, ws);
     const h = handoff(ws, id, now);
     if (h.sender_id !== p.user.id || h.sender_device_id !== p.deviceId) throw notFound();
+    participants = [h.sender_id, h.recipient_id];
     if (h.state !== "accepted") throw grantVoid();
     deliverable(h, now);
     if (!recipientStillAgrees(h)) throw grantVoid();
@@ -189,6 +197,7 @@ export async function uploadHandoff(p: DevicePrincipal, ws: string, id: string, 
       payload, nextSeq(), h.id, now) !== 1) throw wrongState();
     return view(handoff(ws, id, now), p.user.id, now);
   });
+  notifyRelayChange({ workspaceId: ws, userIds: participants });
   scheduleOptionalSessionExpiry();
   return res;
 }
@@ -199,11 +208,13 @@ export async function uploadHandoff(p: DevicePrincipal, ws: string, id: string, 
  */
 export async function claimHandoff(p: DevicePrincipal, ws: string, id: string) {
   needLiveRelay();
-  return tx(() => {
+  let participants: readonly string[] = [];
+  const res = await tx(() => {
     const now = Date.now();
     device(p, ws);
     const h = handoff(ws, id, now);
     if (h.recipient_id !== p.user.id) throw notFound();
+    participants = [h.sender_id, h.recipient_id];
     if (h.state !== "deliverable") throw wrongState();
     deliverable(h, now);
     const g = grantOf(h.id);
@@ -219,12 +230,14 @@ export async function claimHandoff(p: DevicePrincipal, ws: string, id: string) {
     markRelayPayloadCleanup(sql);
     return { ...view(handoff(ws, id, now), p.user.id, now), draft_branch: draftBranch, payload: body };
   });
+  notifyRelayChange({ workspaceId: ws, userIds: participants });
+  return res;
 }
 
 // ---- what a device or a page reads ----
 
 /** The device's own workspaces: paired for them, still a member, and not a viewer. */
-const deviceWorkspaces = (p: DevicePrincipal) => all<{ ws_id: string }>(`SELECT g.ws_id FROM v2_device_grants g
+export const deviceWorkspaces = (p: DevicePrincipal) => all<{ ws_id: string }>(`SELECT g.ws_id FROM v2_device_grants g
   JOIN v2_devices d ON d.id = g.device_id AND d.revoked_at IS NULL AND d.user_id = ?
   JOIN v2_members m ON m.ws_id = g.ws_id AND m.user_id = d.user_id AND m.role <> 'viewer'
   JOIN v2_workspaces w ON w.id = g.ws_id AND w.deleted_at IS NULL WHERE g.device_id = ? ORDER BY g.ws_id LIMIT 100`, p.user.id, p.deviceId).map((r) => r.ws_id);
@@ -244,7 +257,9 @@ export async function expireMine(user: string) {
   const now = Date.now();
   if (!get(`SELECT 1 AS x FROM v3_handoffs WHERE (sender_id = ? OR recipient_id = ?)
     AND state IN (${OPEN}) AND expires_at <= ? LIMIT 1`, user, user, now)) return 0;
-  return tx(() => expireLiveHandoffs(sql, Date.now(), user));
+  const expired = await tx(() => expireLiveHandoffs(sql, Date.now(), user));
+  if (expired > 0) notifyRelayChange({ userIds: [user] });
+  return expired;
 }
 
 /** What a computer needs to address a request: the workspace, its own state there, and who can be asked. */
@@ -282,8 +297,11 @@ export function relayInbox(user: string, ws: string) {
     workspace: { id: w.id, name: w.name }, account: { opted_in: !!a.opted_in, held: !!a.held },
     requests: rows.map((h) => view(h, user, now)), rules: listPersonRules({ user }, ws),
     people: people.map((u) => ({ id: u.id, label: personLabel(u) })),
-    computers: all<{ name: string; key_id: string }>(`SELECT d.name, k.key_id FROM v3_approval_keys k JOIN v2_devices d ON d.id = k.device_id
-      WHERE k.user_id = ? AND d.revoked_at IS NULL ORDER BY d.name, d.id LIMIT 50`, user),
+    computers: all<{ name: string; key_id: string; key_alg: ApprovalKeyAlg; assurance: ApprovalAssurance }>(
+      `SELECT d.name, k.key_id, k.key_alg, k.assurance FROM v3_approval_keys k JOIN v2_devices d ON d.id = k.device_id
+       WHERE k.user_id = ? AND d.revoked_at IS NULL ORDER BY d.name, d.id LIMIT 50`,
+      user,
+    ),
   };
 }
 

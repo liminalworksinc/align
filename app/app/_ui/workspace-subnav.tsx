@@ -16,6 +16,8 @@ export const TAB_TO_RAIL: Record<string, RailPillar> = {
   Proposals: "plan",
   Alignments: "plan",
   Asks: "plan",
+  Work: "plan",
+  Dependencies: "plan",
   Plan: "plan",
   Spend: "spend",
   Record: "spend",
@@ -41,6 +43,8 @@ export function resolveWorkspaceNav(tab: string | undefined, pathname: string | 
   if (/^\/app\/w\/[^/]+\/(?:requests|decisions)(?:\/|$)/.test(p)) return { pillar: "plan", activeTab: "Proposals" };
   if (/^\/app\/w\/[^/]+\/alignments(?:\/|$)/.test(p)) return { pillar: "plan", activeTab: "Alignments" };
   if (/^\/app\/w\/[^/]+\/asks(?:\/|$)/.test(p)) return { pillar: "plan", activeTab: "Asks" };
+  if (/^\/app\/w\/[^/]+\/work(?:\/|$)/.test(p)) return { pillar: "plan", activeTab: "Work" };
+  if (/^\/app\/w\/[^/]+\/dependencies(?:\/|$)/.test(p)) return { pillar: "plan", activeTab: "Dependencies" };
   if (/^\/app\/w\/[^/]+\/people(?:\/|$)/.test(p)) return { pillar: "people", activeTab: "People" };
   if (/^\/app\/w\/[^/]+(?:\/|$)/.test(p)) return { pillar: "plan", activeTab: "Home" };
   if (/^\/app\/(?:inbox|relay)(?:\/|$)/.test(p)) return { pillar: "inbox", activeTab: "Teammate inbox" };
@@ -64,6 +68,8 @@ function itemsForPillar(ws: string, pillar: RailPillar | null, activeTab: string
       { label: "Proposals", href: `/app/w/${ws}/requests`, active: activeTab === "Proposals" },
       { label: "Alignments", href: `/app/w/${ws}/alignments`, active: activeTab === "Alignments" },
       { label: "Asks", href: `/app/w/${ws}/asks`, active: activeTab === "Asks" },
+      ...(activeTab === "Work" ? [{ label: "Work", href: `/app/w/${ws}/work`, active: true }] : []),
+      ...(activeTab === "Dependencies" ? [{ label: "Dependencies", href: `/app/w/${ws}/dependencies`, active: true }] : []),
     ];
   }
   if (pillar === "agents") {

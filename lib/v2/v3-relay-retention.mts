@@ -35,6 +35,19 @@ export function closeLiveHandoffsFor(db: Sql, workspace: string, participant: st
   db.run(`UPDATE v3_person_rules SET revoked_at=?, revoked_by=? WHERE ws_id=? AND (owner_id=? OR peer_id=?) AND revoked_at IS NULL`,
     now, actor, workspace, participant, participant);
   db.run("UPDATE v3_relay_accounts SET opted_in=0, revision=revision+1, updated_at=? WHERE ws_id=? AND user_id=?", now, workspace, participant);
+  if (db.get("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='v3_handoff_invites'")) {
+    const pendingInvites = db.all<{ id: string; invite_id: string }>(
+      `SELECT hi.id, hi.invite_id FROM v3_handoff_invites hi
+       JOIN v2_invites i ON i.id = hi.invite_id
+       WHERE hi.ws_id=? AND hi.sender_id=? AND i.accepted_at IS NULL`,
+      workspace,
+      participant,
+    );
+    for (const inv of pendingInvites) {
+      db.run("DELETE FROM v3_handoff_invites WHERE id=?", inv.id);
+      db.run("DELETE FROM v2_invites WHERE id=? AND accepted_at IS NULL", inv.invite_id);
+    }
+  }
 }
 
 /**
@@ -52,6 +65,18 @@ export function closeLiveWorkspace(db: Sql, workspace: string, actor: string | n
   if (clearedPayload) markRelayPayloadCleanup(db);
   db.run("UPDATE v3_person_rules SET revoked_at=?, revoked_by=? WHERE ws_id=? AND revoked_at IS NULL", now, actor, workspace);
   db.run("UPDATE v3_relay_accounts SET opted_in=0, revision=revision+1, updated_at=? WHERE ws_id=?", now, workspace);
+  if (db.get("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='v3_handoff_invites'")) {
+    const pendingInvites = db.all<{ id: string; invite_id: string }>(
+      `SELECT hi.id, hi.invite_id FROM v3_handoff_invites hi
+       JOIN v2_invites i ON i.id = hi.invite_id
+       WHERE hi.ws_id=? AND i.accepted_at IS NULL`,
+      workspace,
+    );
+    for (const inv of pendingInvites) {
+      db.run("DELETE FROM v3_handoff_invites WHERE id=?", inv.id);
+      db.run("DELETE FROM v2_invites WHERE id=? AND accepted_at IS NULL", inv.invite_id);
+    }
+  }
 }
 
 /** A request can wait for at most this long, so no unclaimed bytes outlive it. */

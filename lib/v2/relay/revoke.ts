@@ -1,6 +1,7 @@
 import { all, get, run } from "../db";
 import { LIVE_RELAY_SCHEMA } from "../v3-relay-policy.mts";
 import { bump, close, OPEN, revokeRuleRow } from "./shared";
+import { notifyRelayChange } from "./wakeup";
 
 /**
  * Caller holds the transaction (devices.ts revokeInTx). Schema-guarded cleanup when a device is revoked, whether or
@@ -39,5 +40,26 @@ export function cleanupLiveRelayOnDeviceRevoke(deviceId: string, actor: string |
       affected.set(`${row.ws_id}\0${ownerId}`, [row.ws_id, ownerId]);
     }
   }
-  for (const [wsId, userId] of affected.values()) bump(wsId, userId, now);
+  if (get("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'v3_handoff_invites'")) {
+    const pendingInvites = all<{ id: string; invite_id: string }>(
+      `SELECT hi.id, hi.invite_id FROM v3_handoff_invites hi
+       JOIN v2_invites i ON i.id = hi.invite_id
+       WHERE hi.sender_device_id = ? AND i.accepted_at IS NULL`,
+      deviceId,
+    );
+    for (const inv of pendingInvites) {
+      run("DELETE FROM v3_handoff_invites WHERE id = ?", inv.id);
+      run("DELETE FROM v2_invites WHERE id = ? AND accepted_at IS NULL", inv.invite_id);
+    }
+  }
+  const wakeTargets: Array<readonly [string, string]> = [];
+  for (const [wsId, userId] of affected.values()) {
+    bump(wsId, userId, now);
+    wakeTargets.push([wsId, userId]);
+  }
+  if (wakeTargets.length) {
+    queueMicrotask(() => {
+      for (const [wsId, userId] of wakeTargets) notifyRelayChange({ workspaceId: wsId, userIds: [userId] });
+    });
+  }
 }

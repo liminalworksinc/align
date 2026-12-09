@@ -50,7 +50,7 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     }
   }
 
-  let alice, bob, carol, dave, eve, viewer, ws, deviceAlice;
+  let alice, bob, carol, dave, eve, viewer, ws, deviceAlice, deviceBob;
 
   await t.test("fails closed with 503 below schema 39 and 404 when relay is off", async () => {
     await start(false, { relay: true, env: { ALIGN_SCHEMA_MAX: "38" } });
@@ -130,6 +130,70 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     );
     assert.equal(rejectedExpiry.status, 400);
 
+    // Bare device token requires active relay opt-in (no silent auto-enroll).
+    const notOptedIn = await post(
+      "/api/v2/v3/relay/handoff-invites",
+      {
+        workspace_id: ws,
+        recipient_email: bob.email,
+        action: "change",
+        summary: "Requires opt-in",
+        payload_digest: digest,
+        payload_bytes: bytes,
+      },
+      deviceAlice,
+    );
+    assert.equal(notOptedIn.status, 403);
+    assert.equal(notOptedIn.json?.error, "relay_off");
+
+    // Opt Alice into the live relay first.
+    expect(await post("/api/v2/v3/relay/account", { workspace_id: ws, opted_in: true }, alice), 200);
+
+    // Browser calls must name a real paired computer (never omit or send "browser").
+    const browserNoDevice = await post(
+      "/api/v2/v3/relay/handoff-invites",
+      {
+        workspace_id: ws,
+        recipient_email: bob.email,
+        action: "change",
+        summary: "Missing device",
+        payload_digest: digest,
+        payload_bytes: bytes,
+      },
+      alice,
+    );
+    assert.equal(browserNoDevice.status, 400);
+    const browserLiteral = await post(
+      "/api/v2/v3/relay/handoff-invites",
+      {
+        workspace_id: ws,
+        recipient_email: bob.email,
+        action: "change",
+        summary: "Literal browser device",
+        payload_digest: digest,
+        payload_bytes: bytes,
+        sender_device_id: "browser",
+      },
+      alice,
+    );
+    assert.equal(browserLiteral.status, 400);
+
+    // Device token rejects mismatched sender_device_id.
+    const mismatchedDev = await post(
+      "/api/v2/v3/relay/handoff-invites",
+      {
+        workspace_id: ws,
+        recipient_email: bob.email,
+        action: "change",
+        summary: "Wrong device id",
+        payload_digest: digest,
+        payload_bytes: bytes,
+        sender_device_id: "dv_other_device",
+      },
+      deviceAlice,
+    );
+    assert.equal(mismatchedDev.status, 400);
+
     // Create valid metadata-only handoff invite via paired device.
     const corrId = key();
     const createRes = await post(
@@ -151,6 +215,10 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     assert.equal(created.payload_digest, digest);
     assert.equal(created.payload_bytes, bytes);
     assert.equal(created.action, "change");
+
+    // Standard /api/v2/invites/<token> routes refuse handoff-invite tokens so /app/invite/[token] cannot bypass consent.
+    assert.equal((await request("GET", `/api/v2/invites/${created.token}`, undefined, bob)).status, 404);
+    assert.equal((await post(`/api/v2/invites/${created.token}/accept`, {}, bob)).status, 404);
 
     // Verify zero code bytes stored anywhere in v3_handoff_invites.
     const tableCols = read("PRAGMA table_info(v3_handoff_invites)").map((c) => c.name);
@@ -292,7 +360,7 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     assert.equal(uploaded.state, "deliverable");
 
     // Bob pairs a device and claims the exact bytes (server wipes payload on claim).
-    const deviceBob = await pair(bob, ws);
+    deviceBob = await pair(bob, ws);
     const claimed = expect(
       await post(`/api/v2/v3/relay/requests/${accepted.handoff_id}/claim`, { workspace_id: ws }, deviceBob),
       200,
@@ -319,6 +387,7 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
           summary: "Check middleware",
           payload_digest: digest,
           payload_bytes: bytes,
+          sender_device_id: deviceAlice.adapterId,
         },
         alice,
       ),
@@ -344,6 +413,7 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
           summary: "Quick question",
           payload_digest: digest,
           payload_bytes: bytes,
+          sender_device_id: deviceAlice.adapterId,
         },
         alice,
       ),
@@ -372,12 +442,16 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
         summary: "Viewer attempt",
         payload_digest: digest,
         payload_bytes: bytes,
+        sender_device_id: deviceAlice.adapterId,
       },
       viewer,
     );
     assert.equal(viewerAttempt.status, 404);
 
-    // 4. Workspace policy: default members_may_send_handoff_invites = 1 allows member Bob to invite Eve.
+    // 4. Workspace policy: default members_may_send_handoff_invites = true allows member Bob to invite Eve.
+    const detailBefore = expect(await request("GET", `/api/v2/workspaces/${ws}`, undefined, alice), 200);
+    assert.equal(detailBefore.workspace.members_may_send_handoff_invites, true);
+
     const bobInvite = expect(
       await post(
         "/api/v2/v3/relay/handoff-invites",
@@ -388,17 +462,20 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
           summary: "Review API routes",
           payload_digest: digest,
           payload_bytes: bytes,
+          sender_device_id: deviceBob.adapterId,
         },
         bob,
       ),
       201,
     );
 
-    // Disable members_may_send_handoff_invites = 0:
-    // - Non-owner Bob is refused on create (403 handoff_invites_disabled).
-    // - Pending non-owner invite is revoked on preview and refused on accept (403 handoff_invites_disabled).
-    // - Workspace owner Alice is STILL allowed to create invites!
-    execSql("UPDATE v2_workspaces SET members_may_send_handoff_invites = 0 WHERE id = ?", ws);
+    // Non-owner cannot toggle members_may_send_handoff_invites (403); owner updates via PATCH /api/v2/workspaces/:ws.
+    const memberToggle = await request("PATCH", `/api/v2/workspaces/${ws}`, { members_may_send_handoff_invites: false }, bob);
+    assert.equal(memberToggle.status, 403);
+    const patchedOff = expect(await request("PATCH", `/api/v2/workspaces/${ws}`, { members_may_send_handoff_invites: false }, alice), 200);
+    assert.equal(patchedOff.members_may_send_handoff_invites, false);
+    const detailAfter = expect(await request("GET", `/api/v2/workspaces/${ws}`, undefined, alice), 200);
+    assert.equal(detailAfter.workspace.members_may_send_handoff_invites, false);
 
     const blockedCreate = await post(
       "/api/v2/v3/relay/handoff-invites",
@@ -409,6 +486,7 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
         summary: "Should be blocked",
         payload_digest: digest,
         payload_bytes: bytes,
+        sender_device_id: deviceBob.adapterId,
       },
       bob,
     );
@@ -432,11 +510,18 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
           summary: "Owner invite works",
           payload_digest: digest,
           payload_bytes: bytes,
+          sender_device_id: deviceAlice.adapterId,
         },
         alice,
       ),
       201,
     );
     assert.equal(ownerStillAllowed.action, "review");
+
+    // 5. Demoting a member to viewer deletes their pending v3_handoff_invites and paired v2_invites rows.
+    setSignedInAt(alice, Date.now());
+    expect(await request("POST", `/api/v2/workspaces/${ws}/members/${bob.id}`, { role: "viewer" }, alice), 200);
+    assert.equal(read("SELECT COUNT(*) AS n FROM v3_handoff_invites WHERE id = ?", bobInvite.id)[0].n, 0);
+    assert.equal(read("SELECT COUNT(*) AS n FROM v2_invites WHERE id = ?", bobInvite.invite_id)[0].n, 0);
   });
 });

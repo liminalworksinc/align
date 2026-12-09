@@ -38,8 +38,8 @@ id, at most 64 characters); see "MCP workspace selection".
 | `align_get_asks` | tool | `state?`, `team_id?` | The asks between teams the person can read |
 | `align_get_goal_activity` | tool | `goal_id?` | Agent activity toward each readable goal over 14 days: counts and times, and for the goal's own people the file paths and their own sessions |
 | `align_get_brief` | tool | none | The person's goals with measures and limits, what on them waits on someone's approval, and the open and accepted asks of their teams |
-| (none) | resource | — | No MCP resources are registered |
-| (none) | prompt | — | No MCP prompts are registered |
+| (none) | resource | - | No MCP resources are registered |
+| (none) | prompt | - | No MCP prompts are registered |
 
 **Auth model.** Every request needs `Authorization: Bearer <token>`. Two token kinds are
 accepted, in local mode (Mode L) and when hosted alike:
@@ -109,7 +109,7 @@ call a device route, and a device token cannot confirm an approval key or accept
 
 ### Deferred relay behavior (SPEC-002)
 
-This rehearsal does not implement standard MCP Tasks, server-pushed delivery or general MCP inbox/queue discovery, general workstream-bound plan dispatch, real plan/payload transfer, or generic provider STOP. The prototype tracks task and round lineage, not general workstream identity. Inspection of a handback is not a tool that publishes its outcome. Accept plus standing-rule creation is deferred until there is one atomic service action; the UI must not compose two independent writes and present them as one. A live connector, isolated provider execution with independently approved egress, author-side preview/redaction for real bytes, owner ceilings, and hosted enablement need separate review and evidence. See the [v3 release review packet](../../docs/roadmap/v3-release-review-packet.md).
+This rehearsal does not implement standard MCP Tasks, server-pushed delivery or general MCP inbox/queue discovery, general workstream-bound plan dispatch, real plan/payload transfer, or generic provider STOP. The prototype tracks task and round lineage, not general workstream identity. Inspection of a handback is not a tool that publishes its outcome. Accept plus standing-rule creation is deferred until there is one atomic service action; the UI must not compose two independent writes and present them as one. A live connector, isolated provider execution with independently approved egress, author-side preview/redaction for real bytes, owner ceilings, and hosted enablement need separate review and evidence. See the [v3 release review packet](../../docs/history/v3-review/v3-release-review-packet.md).
 
 ### Requirement: MCP Streamable HTTP endpoint and instructions
 

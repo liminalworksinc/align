@@ -369,7 +369,7 @@ Settled (founder, Dec 7, 2026):
 
 ## Proposed harness-native amendment (NON-AUTHORITATIVE)
 
-**December 4, 2026 — proposal for review only.** Sean signed off on documenting the design direction, not on a pinned server contract. Nothing in this section supersedes the ratified text above or approves new consent paths, a real-content build, a hosted migration, or activation. The December 3 v3 fixture amendment remains synthetic only. See the [pre-build review and unresolved decisions](../../docs/roadmap/v3-sean-prebuild-review.md).
+**December 4, 2026 (proposal for review only).** Sean signed off on documenting the design direction, not on a pinned server contract. Nothing in this section supersedes the ratified text above or approves new consent paths, a real-content build, a hosted migration, or activation. The December 3 v3 fixture amendment remains synthetic only. See the [pre-build review and unresolved decisions](../../docs/history/v3-review/v3-sean-prebuild-review.md).
 
 ### Trusted OS decision, scoped to the first same-owner candidate
 
@@ -400,7 +400,7 @@ Resume permits new eligible work only. Clearing one hold requires a fresh, expli
 
 ### Unresolved enforcement and rollout decisions
 
-RELAY-05 needs database backstops for scoped relations and immutable lineage, single consumable grant, legal transitions and status/payload consistency, with disposable proof of consume/revoke/claim ordering, failed enqueue rollback, cleanup and upgrade/restore. No trigger should hold back policy changes while authority is outstanding. SPEC-001 remains a **separate hosted schema decision**: ordinary startup can apply schema 37 even with relay disabled. Either isolate migration 37 from hosted startup in a separately reviewed release design, or separately approve a schema-only hosted rollout while relay remains hard-off and rollback is proven. There is no decision between options, migration rewrite, migration 38, hosted write, or release here. See the [schema/rollback review](../../docs/roadmap/v3-sean-prebuild-review.md#schema-37-options-and-rollback-spec-001).
+RELAY-05 needs database backstops for scoped relations and immutable lineage, single consumable grant, legal transitions and status/payload consistency, with disposable proof of consume/revoke/claim ordering, failed enqueue rollback, cleanup and upgrade/restore. No trigger should hold back policy changes while authority is outstanding. SPEC-001 remains a **separate hosted schema decision**: ordinary startup can apply schema 37 even with relay disabled. Either isolate migration 37 from hosted startup in a separately reviewed release design, or separately approve a schema-only hosted rollout while relay remains hard-off and rollback is proven. There is no decision between options, migration rewrite, migration 38, hosted write, or release here. See the [schema/rollback review](../../docs/history/v3-review/v3-sean-prebuild-review.md#schema-37-options-and-rollback-spec-001).
 
 ## December 4, 2026 amendment: bounded same-owner v3
 

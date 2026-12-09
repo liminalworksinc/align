@@ -198,7 +198,17 @@ export function noteSent(relay: Relay, item: RelayItem): OutRow | null {
   const row = outRow(relay, item.correlation_id);
   if (!row || row.workspace !== item.workspace_id || (row.remote_id !== null && row.remote_id !== item.id)) return null;
   // The server must be describing the request that was approved here.
-  if (item.digest !== row.sha256 || item.bytes !== row.byte_length || item.person.id !== row.recipient || item.action !== row.action) return null;
+  if (item.digest !== row.sha256 || item.bytes !== row.byte_length || item.action !== row.action) return null;
+  if (row.recipient.startsWith("invite:")) {
+    const invitedEmail = row.recipient.slice("invite:".length).trim().toLowerCase();
+    const peerEmail = item.person.email?.trim().toLowerCase();
+    // Require exact match on the server's verified account email column (never parse display labels).
+    if (!peerEmail || peerEmail !== invitedEmail) return null;
+    relay.rt.db.prepare("UPDATE v3_outbox SET recipient = ? WHERE id = ?").run(item.person.id, row.id);
+    relay.rt.db.prepare("UPDATE v3_relay_out SET recipient_label = ? WHERE id = ?").run(item.person.label, row.id);
+  } else if (item.person.id !== row.recipient) {
+    return null;
+  }
   const arrived = item.state === "deliverable" || item.state === "claimed";
   // A proposal whose answers were lost did reach the server. Its id there is kept so the next step can withdraw it.
   // Once its bytes are on the server it was sent after all, and is recorded as below.

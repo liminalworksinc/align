@@ -64,10 +64,14 @@ export function launchdPlist(s: ServiceSpec): string {
 }
 
 export function systemdUnit(s: ServiceSpec): string {
-  const q = (v: string) => `"${v.replace(/(["\\\\])/g, "\\\\$1")}"`;
+  const esc = (v: string) => v.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%");
+  const q = (v: string) => `"${esc(v)}"`;
   const unified = s.commandArgs !== undefined;
   const args = [s.node, s.daemon, ...(s.commandArgs ?? [])].map(q).join(" ");
   const runtimeEnv = Object.entries(s.wakeEnvironment ?? {}).map(([key, value]) => "\nEnvironment=" + q(key + "=" + value)).join("");
+  const logDest = `append:${esc(s.log)}`;
+  const restart = s.startOnLogin === false ? "no" : "on-failure";
+  const installSection = s.startOnLogin === false ? "" : "\n[Install]\nWantedBy=default.target\n";
   return `[Unit]
 Description=Align local supervisor daemon (align-d)
 
@@ -76,13 +80,13 @@ ExecStart=${args}
 Environment=${q(`${unified ? "ALIGN_SUPERVISION_HOME" : "ALIGN_HOME"}=${s.alignHome}`)}${runtimeEnv}
 Environment=${q(`ALIGN_PORT=${s.port}`)}
 Environment="ALIGN_WAKE=${unified ? 0 : 1}"
+Environment=${q(`HOME=${s.home}`)}
 Environment=${q(`PATH=${s.path}`)}
-Restart=on-failure
+StandardOutput=${logDest}
+StandardError=${logDest}
+Restart=${restart}
 RestartSec=2
-
-[Install]
-WantedBy=default.target
-`;
+${installSection}`;
 }
 
 /** Write the service file and (unless `load` is false) start it. Returns lines describing what happened. */
@@ -123,7 +127,11 @@ export function installService(s: ServiceSpec, opts: { load: boolean; dryRun: bo
       if (lastErr) throw lastErr;
     } else {
       execFileSync("systemctl", ["--user", "daemon-reload"], { stdio: "pipe" });
-      execFileSync("systemctl", ["--user", "enable", "--now", `${label}.service`], { stdio: "pipe" });
+      if (s.startOnLogin === false) {
+        execFileSync("systemctl", ["--user", "start", `${label}.service`], { stdio: "pipe" });
+      } else {
+        execFileSync("systemctl", ["--user", "enable", "--now", `${label}.service`], { stdio: "pipe" });
+      }
     }
     lines.push(`Started ${label} (${kind}).`);
   } catch (err) {

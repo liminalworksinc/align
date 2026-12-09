@@ -17,7 +17,7 @@ body:
       options:
         - "Web App / Goals / Proposals"
         - "Local align CLI & Hooks"
-        - "Codex Review / Sandbox / Touch ID"
+        - "BYOK Review / Sandbox / Approval Keys"
         - "Teammate Inbox"
         - "MCP / OAuth"
         - "Self-Hosting / Docker"
@@ -83,6 +83,9 @@ body:
         - "Claude Code"
         - "Codex"
         - "Antigravity"
+        - "Cursor"
+        - "Gemini CLI"
+        - "OpenCode"
         - "Other"
     validations:
       required: true

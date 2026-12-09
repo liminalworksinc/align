@@ -149,6 +149,7 @@ export function workspacesNaming(db: Sql, userId: string): string[] {
   parts.push("SELECT ws_id FROM v2_directives WHERE hold_json IS NOT NULL AND json_extract(hold_json, '$.by') = ?1");
   parts.push("SELECT ws_id FROM v2_invites WHERE accepted_by = ?1");
   if (tableExists(db, "v3_handoffs")) for (const [t, c] of LIVE_RELAY_PERSON_COLUMNS) parts.push(`SELECT ws_id FROM ${t} WHERE ${c} = ?1`);
+  if (tableExists(db, "v3_handoff_invites")) parts.push("SELECT ws_id FROM v3_handoff_invites WHERE sender_id = ?1");
   return db.all<{ ws_id: string }>(parts.join(" UNION "), userId).map((r) => r.ws_id);
 }
 
@@ -204,6 +205,17 @@ export function pseudonymise(db: Sql, wsId: string, userId: string, at: string, 
     db.run("DELETE FROM v3_relay_accounts WHERE ws_id = ? AND user_id = ?", wsId, userId);
     db.run("UPDATE v3_person_rules SET revoked_by = ? WHERE ws_id = ? AND revoked_by = ?", pid, wsId, userId);
     db.run("UPDATE v3_handoffs SET decided_by = ? WHERE ws_id = ? AND decided_by = ?", pid, wsId, userId);
+  }
+  if (tableExists(db, "v3_handoff_invites")) {
+    // v3_handoff_invites.sender_id has a foreign key to ba_user(id) and stores sender_device_id, so remove the
+    // departed member's handoff-invite records (and any still-unaccepted paired invite rows) rather than keeping them.
+    db.run(
+      "DELETE FROM v2_invites WHERE ws_id = ? AND accepted_at IS NULL AND id IN (SELECT invite_id FROM v3_handoff_invites WHERE ws_id = ? AND sender_id = ?)",
+      wsId,
+      wsId,
+      userId,
+    );
+    db.run("DELETE FROM v3_handoff_invites WHERE ws_id = ? AND sender_id = ?", wsId, userId);
   }
   return pid;
 }

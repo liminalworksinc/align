@@ -8,7 +8,7 @@ import { deviceAuth, route } from "@/lib/v2/http";
 // sessions whose share the server ended (Stop sharing on the web, say), so the device ends its own share at its next
 // pass instead of at the session's next usage upload.
 export const GET = route(async (req) => {
-  const dev = deviceAuth(req);
+  const dev = await deviceAuth(req);
   const cursor = parseCursor(new URL(req.url).searchParams.get("cursor"));
   const directives = directivesFor(dev, cursor, 100);
   return { directives, next_cursor: String(directives.length ? directives[directives.length - 1].seq : cursor), workspaces: [...dev.grants].sort(), ended_sessions: endedSessionsFor(dev), budget_stamps: deviceBudgetStamps(dev) };

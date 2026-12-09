@@ -17,7 +17,7 @@ const createSchema = z.strictObject({
   payload_bytes: z.number().int().min(1).max(MAX_PAYLOAD_BYTES),
   expires_at: z.number().int().positive().optional(),
   correlation_id: identifier.optional(),
-  sender_device_id: identifier.optional(),
+  sender_device_id: identifier.refine((v) => v !== "browser").optional(),
 });
 
 /** Authenticated workspace member (browser or paired device) creates a metadata-only handoff invite. */

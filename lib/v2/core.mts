@@ -464,26 +464,42 @@ export interface EmailApi {
 }
 
 const EMAIL_TIMEOUT_MS = 10_000;
+const EMAIL_MAX_RETRIES = 2;
+
+function emailBackoffMs(attempt: number): number {
+  return 250 * 2 ** attempt + Math.floor(Math.random() * 150);
+}
 
 /** One message through the Resend-compatible email API: an HTTPS POST of {from, to, subject, text} with the Bearer
- *  key, 10 s timeout. Throws on a failure; logs only the HTTP status or the error's name, never the address, text or
- *  key. `what` names the message in that log line ("Sign-in email"). */
+ *  key, 10 s timeout, and up to 2 bounded jittered retries on transient 429/5xx/network errors. Throws on a failure;
+ *  logs only the HTTP status or the error's name, never the address, text or key. `what` names the message in that log
+ *  line ("Sign-in email"). */
 export async function postEmail(api: EmailApi, msg: { to: string; subject: string; text: string }, what: string): Promise<void> {
-  let res: Response;
-  try {
-    res = await fetch(api.url, {
-      method: "POST",
-      headers: { authorization: `Bearer ${api.key}`, "content-type": "application/json" },
-      body: JSON.stringify({ from: api.from, to: msg.to, subject: msg.subject, text: msg.text }),
-      signal: AbortSignal.timeout(EMAIL_TIMEOUT_MS),
-      redirect: "error",
-    });
-  } catch (e) {
-    console.error(`${what} failed:`, (e as Error)?.name ?? "unknown");
-    throw new Error(`The ${what.toLowerCase()} could not be sent`);
-  }
-  await res.body?.cancel().catch(() => undefined);
-  if (!res.ok) {
+  const body = JSON.stringify({ from: api.from, to: msg.to, subject: msg.subject, text: msg.text });
+  for (let attempt = 0; ; attempt++) {
+    let res: Response;
+    try {
+      res = await fetch(api.url, {
+        method: "POST",
+        headers: { authorization: `Bearer ${api.key}`, "content-type": "application/json" },
+        body,
+        signal: AbortSignal.timeout(EMAIL_TIMEOUT_MS),
+        redirect: "error",
+      });
+    } catch (e) {
+      if (attempt < EMAIL_MAX_RETRIES) {
+        await new Promise((r) => setTimeout(r, emailBackoffMs(attempt)));
+        continue;
+      }
+      console.error(`${what} failed:`, (e as Error)?.name ?? "unknown");
+      throw new Error(`The ${what.toLowerCase()} could not be sent`);
+    }
+    await res.body?.cancel().catch(() => undefined);
+    if (res.ok) return;
+    if ((res.status === 429 || res.status >= 500) && attempt < EMAIL_MAX_RETRIES) {
+      await new Promise((r) => setTimeout(r, emailBackoffMs(attempt)));
+      continue;
+    }
     console.error(`${what} failed: HTTP`, res.status);
     throw new Error(`The ${what.toLowerCase()} could not be sent`);
   }

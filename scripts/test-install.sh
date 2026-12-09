@@ -205,6 +205,22 @@ else
   fail "installed wrapper ${TMP_BIN}/align is executable"
 fi
 
+RESOLVED_NODE="$(command -v node)"
+wrapper_text="$(cat "${TMP_BIN}/align")"
+assert_contains "$wrapper_text" "NODE_BIN=\"${RESOLVED_NODE}\"" "wrapper pins validated Node 24+ binary path"
+assert_contains "$wrapper_text" 'NODE_BIN="node"' "wrapper includes fallback to node on PATH"
+
+# Verify wrapper works in a minimal non-interactive PATH without node on PATH
+set +e
+minimal_path_out="$(PATH="/usr/bin:/bin" "${TMP_BIN}/align" --version 2>&1)"
+minimal_path_rc=$?
+set -e
+if [ "$minimal_path_rc" -eq 0 ]; then
+  pass "wrapper executes under minimal PATH using pinned Node binary"
+else
+  fail "wrapper executes under minimal PATH using pinned Node binary" "rc=${minimal_path_rc} out=${minimal_path_out}"
+fi
+
 # Verify installed CLI executes and exits 0
 set +e
 cli_help_out="$("${TMP_BIN}/align" --help 2>&1)"
@@ -399,6 +415,39 @@ else
   fail "--cli-only verified tarball install succeeds" "rc=${cli_real_rc} out=${cli_real_out}"
 fi
 assert_contains "$cli_real_out" "Align CLI installed (--cli-only fast path)." "--cli-only prints fast-path summary"
+if printf '%s' "$cli_real_out" | grep -Fq -- "npx -y @liminal/align-agent"; then
+  fail "--cli-only post-install note omits unpublished npx package" "found npx -y @liminal/align-agent in output"
+else
+  pass "--cli-only post-install note omits unpublished npx package"
+fi
+# Verify no leftover staging directories remain in parent dir after both failed and successful --cli-only installs
+leftover_tmp="$(find "$TMP_ROOT" -maxdepth 2 -name '.align-cli-install.*' 2>/dev/null || true)"
+if [ -z "$leftover_tmp" ]; then
+  pass "--cli-only leaves no .align-cli-install.* staging dirs after failures or success"
+else
+  fail "--cli-only leaves no .align-cli-install.* staging dirs after failures or success" "found: ${leftover_tmp}"
+fi
+# Verify fetch_archive enforces HTTPS (--proto '=https') and rejects plain http://
+if grep -Fq -- "--proto '=https'" "$INSTALLER"; then
+  pass "scripts/install.sh passes --proto '=https' to curl for remote downloads"
+else
+  fail "scripts/install.sh passes --proto '=https' to curl for remote downloads"
+fi
+set +e
+http_out="$(bash "$INSTALLER" \
+  --cli-only \
+  --tarball-url "http://example.com/liminal-align-agent.tgz" \
+  --tarball-sha256 "$PACK_SHA" \
+  --dir "${TMP_ROOT}/cli-http-reject" \
+  --bin-dir "${TMP_ROOT}/cli-http-reject-bin" 2>&1)"
+http_rc=$?
+set -e
+if [ "$http_rc" -ne 0 ]; then
+  pass "--cli-only rejects plain http:// tarball URL"
+else
+  fail "--cli-only rejects plain http:// tarball URL" "got exit code 0"
+fi
+assert_contains "$http_out" "must use https://" "--cli-only explains plain http:// refusal"
 PACK_VER="$(node -p 'require(process.argv[1]).version' "${INSTALL_DIR}/packages/align-agent/package.json")"
 cli_ver="$("${CLI_REAL_BIN}/align" --version 2>&1)"
 assert_contains "$cli_ver" "$PACK_VER" "--cli-only installed binary reports packed version (${PACK_VER})"

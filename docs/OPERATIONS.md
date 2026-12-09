@@ -57,7 +57,7 @@ The CLI and its hooks require Node.js 24 or later and refuse an older Node with 
 - `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`: Optional GitHub sign-in provider.
 - `ALIGN_SESSION_MAX_DAYS`: Absolute session cap, `1` to `365` days, default `30` (local mode ignores a bad value).
 - `ALIGN_V3_RELAY`: Teammate Inbox live relay switch. Defaults to on in local mode when unset or empty; set `0` to disable (any other non-empty value fails closed to off).
-- `ALIGN_SCHEMA_MAX`: Database schema ceiling (`36` to `38`). Defaults to `38` in local mode so Teammate Inbox works out of the box.
+- `ALIGN_SCHEMA_MAX`: Database schema ceiling (`36` to `39`). Defaults to `39` in local mode so Teammate Inbox, 6-harness support, multi-algorithm approval keys, and `/app/h/<token>` handoff invites work out of the box.
 
 **Test-only settings** (refused in hosted mode):
 
@@ -118,7 +118,7 @@ Model limit checks are a separate opt-in for the workspace decision service show
 
 ## Hosted mode (`HOSTED=1`)
 
-One server behind an HTTPS edge (Fly.io), for one public origin. Only `/app*`, `/api/v2/*`, `/api/mcp`, `/oauth/*`, `/.well-known/*`, `/api/oauth/*`, the public trust pages `/privacy` and `/trust`, and static assets are served; `/` redirects to `/app` and everything else is 404.
+One server behind an HTTPS edge (Fly.io), for one public origin. Only `/`, `/app*`, `/app/h/<token>` (when `ALIGN_V3_RELAY=1`), `/api/v2/*`, `/api/mcp`, `/oauth/*`, `/.well-known/*`, `/api/oauth/*`, the public trust pages `/privacy` and `/trust`, and static assets are served; `/` serves the public landing page and interactive Northstar preview with zero cookies, and everything outside the allowlist is 404.
 
 The server refuses to start unless these are set:
 
@@ -146,7 +146,7 @@ Hosted mode only; local mode ignores all of these:
 | `ALIGN_TURNSTILE_SITE_KEY`, `ALIGN_TURNSTILE_SECRET_KEY` | unset | Cloudflare Turnstile on email-code sign-in, access requests, and workspace creation (both or neither; without them the server logs one warning) |
 | `ALIGN_TURNSTILE_VERIFY_URL` | Cloudflare's | The siteverify URL (https; tests point it at a stub) |
 | `ALIGN_V3_RELAY` | unset (off) | Teammate Inbox live relay switch in hosted mode: strictly opt-in (`1` enables; `0`, unset, or any other value keeps it off) |
-| `ALIGN_SCHEMA_MAX` | `36` | Database schema ceiling (`36` to `38`) in hosted mode; set `38` alongside `ALIGN_V3_RELAY=1` when enabling the live relay |
+| `ALIGN_SCHEMA_MAX` | `36` | Database schema ceiling (`36` to `39`) in hosted mode; set `39` alongside `ALIGN_V3_RELAY=1` when enabling the live relay and `/app/h/<token>` handoff invites |
 
 `ALIGN_FOLLOW_UP_URL` (both modes, optional) is the decision value card's follow-up link on an approved Goal proposal: an `https` URL without credentials or a non-default port, or a `mailto:` with one address and only a subject. When it is unset, hosted mode links to its own `/app/request-access?interest=evaluate&via=value_card` and local mode shows no link; when it is set but not one of those, the card shows no link and the server logs one warning at startup.
 
@@ -235,7 +235,7 @@ scripts/test-image.sh                   # the hosted Docker image (needs Docker)
 
 | Path | What |
 | --- | --- |
-| `app/app/` | The web app (`/app`), including **Teammate inbox** (`/app/inbox`), **Goal proposals** (`/w/<ws>/requests`), **Your computers** (`/app/devices`), and Touch ID verification (`/app/approval-key`) |
+| `app/app/` | The web app (`/app`), including **Teammate inbox** (`/app/inbox`), shareable handoff invites (`/app/h/<token>`), **Goal proposals** (`/app/w/<ws>/requests`), **Your computers** (`/app/devices`), and approval-key confirmation (`/app/approval-key`) |
 | `app/api/v2/` | The HTTP API; [docs/v2/WIRE.md](v2/WIRE.md) is the wire contract the CLI uses |
 | `app/api/mcp`, `lib/mcp/` | The read-only MCP endpoint (plus the opt-in evidence tool) |
 | `app/oauth/`, `app/api/oauth/`, `app/.well-known/`, `lib/oauth/` | The OAuth authorization server for AI apps |

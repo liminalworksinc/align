@@ -60,7 +60,7 @@ test("legacy upgrade preserves workspace and changed Claude config, and restores
   const run = (...args: string[]) => execFileSync(process.execPath, ["dist/cli.js", "supervise", ...args], { env, encoding: "utf8", stdio: "pipe" });
 
   const preview = JSON.parse(run("install", "--dry-run"));
-  assert.equal(preview.legacyVersion, "0.3.2");
+  assert.equal(preview.legacyVersion, "0.3.0");
   assert.equal(preview.recordedService?.state, "unchanged");
   assert.equal(preview.registrations.find((entry: { path: string }) => entry.path === claude).state, "changed");
   assert.equal(preview.registrations.find((entry: { path: string }) => entry.path === legacyAdapter).state, "changed");

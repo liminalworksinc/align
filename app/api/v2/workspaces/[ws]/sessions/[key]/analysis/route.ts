@@ -6,8 +6,8 @@ import { enter } from "@/lib/v2/workspaces";
 
 type Params = { ws: string; key: string };
 
-function scope(req: Request, { ws, key }: Params) {
-  const device = deviceAuth(req);
+async function scope(req: Request, { ws, key }: Params) {
+  const device = await deviceAuth(req);
   return [enter(device, idParam(ws, ID_RE)), device, idParam(key, SESSION_KEY_RE)] as const;
 }
 
@@ -24,8 +24,8 @@ export const GET = route<Params>(async (req, { ws, key }) => {
   }
   return readFindings(pp, p, session, query.get("status") === "1", query.get("epoch"));
 });
-export const POST = route<Params>(async (req, params) => putFinding(...scope(req, params), await readJson(req, 1024)));
+export const POST = route<Params>(async (req, params) => putFinding(...(await scope(req, params)), await readJson(req, 1024)));
 export const DELETE = route<Params>(async (req, params) => {
-  await deleteFindings(...scope(req, params), new URL(req.url).searchParams.get("before"));
+  await deleteFindings(...(await scope(req, params)), new URL(req.url).searchParams.get("before"));
   return noContent();
 });

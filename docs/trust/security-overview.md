@@ -11,7 +11,7 @@ stay on the machine where the session ran. The excerpts and model checks describ
 
 - One server on one Fly.io machine, behind Fly's HTTPS edge, with one SQLite database on a Fly volume that Fly
   encrypts at rest.
-- The server stores session text only when someone confirms a selected excerpt.
+- The server stores session text only when someone confirms a selected excerpt, and (when Teammate Inbox `ALIGN_V3_RELAY=1` is enabled) holds user-initiated redacted review or change payloads (`v3_handoffs`, up to 256 KiB) transiently in SQLite for up to 72 hours while `deliverable` before clearing them on claim, denial, withdrawal, or expiry (plus up to 7 days in Fly volume snapshots when hosted).
 - People sign in as themselves: an emailed one-time code, Google, GitHub, or a passkey. There are no passwords.
 - Sessions last 7 days from last use and never more than 30 days from sign-in. Sensitive actions need a sign-in from
   the last 15 minutes. "Sign out everywhere" ends every session at once.
@@ -40,7 +40,8 @@ stay on the machine where the session ran. The excerpts and model checks describ
 | Stored | Not stored |
 | --- | --- |
 | Account: email, name, profile picture address from Google or GitHub, linked sign-in methods, passkeys (public keys) | Passwords (there are none) |
-| Workspace: members and roles, teams, invites, goals and their versions, alignments, change requests and decisions, directives | Full transcripts and automated copies of prompt text, tool output, replies, code and files |
+| Workspace: members and roles, teams, invites, goals and their versions, alignments, change requests and decisions, directives | Full transcripts and automated copies of prompt text, tool output, replies, or unshared code and files (exceptions: confirmed deliberate excerpts and, when `ALIGN_V3_RELAY=1`, user-initiated Teammate Inbox redacted handoff payloads up to 256 KiB held transiently up to 72 hours while `deliverable`) |
+| Teammate Inbox (`ALIGN_V3_RELAY=1`): `v3_handoffs` (redacted review/change payload up to 256 KiB while `deliverable` up to 72h; metadata 30d past deadline), `v3_handoff_invites` (metadata only, zero code bytes at rest; 7d after expiry), `v3_approval_keys` (device public keys and assurance levels), `v3_person_rules` (standing rules; 30d after revocation once unreferenced), used approval records (7d), and approval-key requests (1d past expiry) | Source bytes before double consent (handoff invites store zero code bytes at rest; payloads are nulled on claim, denial, withdrawal, or expiry and flushed from WAL) |
 | Shared sessions: harness, a hashed repository key, an optional repository alias, times, state, goal binding, token usage and estimated cost | A session title: the `align` agent sends none <!-- docs/RETENTION.md --> |
 | File hashes for edits and claims. Work signals add repo-relative paths, branch names, commit subjects and task or claim labels for people who can read the goal. Claims expire at one hour and other activity at 24 hours. | Anything from a session the person did not choose to share |
 | Change request evidence: typed links (pull request, CI run, incident, dashboard, document or other) labelled self-reported or agent-reported, and a goal snapshot Align computes itself | Evidence ratings or independent fact checks |
@@ -123,7 +124,7 @@ Email codes alone are a single factor (NIST AAL1). People who want a phishing-re
 - A write made with the sign-in cookie must carry this server's exact `Origin`, so another site can't make one.
   <!-- lib/v2/http.ts -->
 - Device and MCP routes refuse requests from browsers. <!-- lib/v2/http.ts; specs/align/mcp.md -->
-- The AI app consent page can't be framed, cached or leaked in a `Referer`. <!-- next.config.ts -->
+- `proxy.ts` sets `Strict-Transport-Security: max-age=31536000` (when hosted), `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, and `X-Content-Type-Options: nosniff`; sensitive consent and relay pages (`/oauth/authorize`, `/app/approval-key`, `/app/relay`, `/app/h/*`) also set `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. <!-- proxy.ts; next.config.ts -->
 - Text written by people comes back to AI apps marked as untrusted, so an agent can tell data from instructions.
   <!-- lib/mcp/register.ts -->
 - Align sends agents only facts and an enforced stop: no free-text instructions, and nothing wakes an idle agent.
@@ -167,7 +168,11 @@ Email codes alone are a single factor (NIST AAL1). People who want a phishing-re
 The full schedule is [RETENTION.md](../RETENTION.md). In short: shared session rows are rolled up without the person
 after 13 months; the audit log is kept 1 year; removed members are shown as "Former member" after 30 days; a deleted
 workspace can be restored for 30 days and is then purged, and is gone from every snapshot within 38 days; an account
-deleted in the app is deleted at once. Approved and declined access requests are deleted 13 months after the
+deleted in the app is deleted at once. When Teammate Inbox (`ALIGN_V3_RELAY=1`) is enabled, `v3_handoffs` deliverable
+payloads (up to 256 KiB) stay at most 72 hours and are nulled on claim, denial, withdrawal, or expiry (leaving Fly
+volume snapshots within 7 days); closed/expired handoff metadata and revoked `v3_person_rules` are deleted after 30
+days, expired `v3_handoff_invites` and used approval records after 7 days, and closed/expired approval-key requests
+after 1 day. Approved and declined access requests are deleted 13 months after the
 decision, pending ones 13 months after they were made. Product events are kept 13 months.
 
 ## Local mode
@@ -188,8 +193,9 @@ receipt recording. Neither the hosted nor local Align server makes any model req
 - The code is in git. Dependencies are locked with `package-lock.json`, and the sign-in library (Better Auth and its
   passkey plugin) is pinned to an exact version. <!-- package.json -->
 - Integration tests start real servers and cover sign-in, authorization, the hosted edge, connected apps and the
-  retention job (`scripts/test-v2.mjs`, `scripts/test-oauth.mjs`), and the hosted image has its own test
-  (`scripts/test-image.sh`). They are run by developers; no CI service runs them yet.
+  retention job (`scripts/test-v2.mjs`, `scripts/test-oauth.mjs`, `scripts/test-agent-live.mjs`, `scripts/test-budgets.mjs`,
+  and `scripts/test-v3-live-relay*.mjs`), and the hosted image has its own test (`scripts/test-image.sh`). GitHub Actions
+  (`app-tests.yml`) runs the full suite on every pull request and push to `main`.
 
 ## Reporting a vulnerability
 
@@ -207,7 +213,7 @@ These are not in place. Each is available to discuss for a specific customer.
   GitHub access and refresh tokens, which are encrypted.
 - Browser session tokens are stored as issued, not hashed, and so is a Google ID token.
 - No off-site backups, no standby machine, and one region.
-- No site-wide Content-Security-Policy or HSTS header yet (the consent page has its own framing protections).
-- No automated dependency or secret scanning in CI, and no CI test run.
+- No full site-wide `script-src`/`default-src` Content-Security-Policy yet (`proxy.ts` sets `Strict-Transport-Security: max-age=31536000` when hosted, `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, and `X-Content-Type-Options: nosniff`).
+- No automated secret scanning in CI yet (GitHub Actions `app-tests.yml` runs the full test suite on every PR and push to `main`).
 - No bug bounty.
 - No written incident-response runbook; the commitment to customers is in the [DPA](dpa.md): notice within 72 hours.

@@ -1,7 +1,7 @@
 "use client";
 import { PAGE_H1 } from "@/app/app/_ui/page-title";
 import { useState } from "react";
-import { api, go, Btn, Err, Field, Input, Loading, Note, Pill, Select, Shell, SignInAgain, useAction, useApi, when } from "../../../_ui/kit";
+import { api, go, Btn, Err, Field, Input, Loading, Pill, Select, Shell, SignInAgain, useAction, useApi, when } from "../../../_ui/kit";
 import { EmptyState, Panel } from "../../../_ui/ds";
 import type { Me } from "../../../_ui/server";
 import type { WsDetail } from "../../../_ui/types";
@@ -208,13 +208,17 @@ export default function People({ me, ws }: { me: Me; ws: string }) {
   // sets the team role back to Member and says so once.
   const [leadCleared, setLeadCleared] = useState(false);
   const [link, setLink] = useState<string | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
   const [teamName, setTeamName] = useState("");
   const [removing, setRemoving] = useState<string | null>(null);
   const [dropSessions, setDropSessions] = useState(false);
   const act = useAction();
+  const handoffPolicy = useAction();
   // Deleting the workspace has its own action, so its "Sign in again" shows next to the card, at the foot of the page.
   const del = useAction();
   const wsName = d.data?.workspace.name ?? "this workspace";
+  const membersMaySendHandoffInvites =
+    d.data?.members_may_send_handoff_invites ?? d.data?.workspace.members_may_send_handoff_invites ?? true;
   const teamsOf = (userId: string) => d.data?.teams.filter((t) => t.members.some((m) => m.id === userId)) ?? [];
 
   return (
@@ -232,6 +236,36 @@ export default function People({ me, ws }: { me: Me; ws: string }) {
       {d.data && (
         <div className="flex flex-col gap-4">
           {owner && <SharingRestrictions ws={ws} />}
+          {owner && (
+            <Panel title="Teammate Inbox handoff invites">
+              <p className="mb-2 text-[14px] text-(--text-2)">
+                Allow workspace members to generate shareable Teammate Inbox handoff invite links. Workspace owners can always send handoff invites.
+              </p>
+              <label className="flex min-h-[44px] items-center gap-2 text-[14px] text-(--text-1)">
+                <input
+                  type="checkbox"
+                  name="members-may-send-handoff-invites"
+                  className="size-4 shrink-0 accent-(--accent-text)"
+                  checked={membersMaySendHandoffInvites}
+                  disabled={handoffPolicy.busy}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    void handoffPolicy.run(
+                      () => api(`/api/v2/workspaces/${ws}`, { method: "PATCH", body: { members_may_send_handoff_invites: next } }),
+                      d.reload,
+                    );
+                  }}
+                />
+                <span>Members may send Teammate Inbox handoff invites</span>
+              </label>
+              {handoffPolicy.reauth && (
+                <SignInAgain me={me} next={`/app/w/${ws}/people`}>
+                  {handoffPolicy.reauth}
+                </SignInAgain>
+              )}
+              <Err>{handoffPolicy.error}</Err>
+            </Panel>
+          )}
           <Panel
             title="Members"
             actions={
@@ -330,6 +364,7 @@ export default function People({ me, ws }: { me: Me; ws: string }) {
                     const body = { email, role, team_id: inviteTeam || null, team_role: inviteTeam ? inviteTeamRole : null };
                     const r = await api<{ path: string }>(`/api/v2/workspaces/${ws}/invites`, { body });
                     setLink(`${window.location.origin}${r.path}`);
+                    setCopiedLink(false);
                     setEmail("");
                     invites.reload();
                   });
@@ -396,9 +431,21 @@ export default function People({ me, ws }: { me: Me; ws: string }) {
                 </Btn>
               </form>
               {link && (
-                <Note>
-                  Send this link to them yourself. It works once, for that email address, for 7 days: <code className="break-all font-mono text-(--text-1)">{link}</code>
-                </Note>
+                <div className="my-2 flex flex-wrap items-center justify-between gap-2 rounded-(--radius-s) border border-(--line) bg-(--bg-inset) px-3 py-2 text-[14px] text-(--text-2)">
+                  <p className="min-w-0 flex-1">
+                    Send this link to them yourself. It works once, for that email address, for 7 days:{" "}
+                    <code className="break-all font-mono text-(--text-1)">{link}</code>
+                  </p>
+                  <Btn
+                    kind="secondary"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(link).catch(() => undefined);
+                      setCopiedLink(true);
+                    }}
+                  >
+                    {copiedLink ? "Copied" : "Copy link"}
+                  </Btn>
+                </div>
               )}
               {invites.data && invites.data.invites.length > 0 && (
                 <ul aria-label="Invites" className="mt-4 divide-y divide-(--line) border-t border-(--line) text-[14px] text-(--text-2)">

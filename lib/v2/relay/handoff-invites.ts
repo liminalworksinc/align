@@ -17,6 +17,7 @@ import {
   PROPOSALS_PER_DAY, account, device, ensureAccount, heldRefusal, issueGrant, liveRule, member,
   needLiveRelay, nextSeq, ref, revokeRuleRow, userRow, type Handoff,
 } from "./shared";
+import { notifyRelayChange } from "./wakeup";
 
 // Zero-bytes-at-rest shareable handoff invites (/app/h/<token>).
 //
@@ -192,8 +193,17 @@ export async function createHandoffInvite(caller: HandoffInviteCaller, input: Cr
 
     let senderDeviceId: string;
     if (caller.device) {
+      if (input.senderDeviceId !== undefined && input.senderDeviceId !== caller.device.deviceId) {
+        throw badRequest("The sender device must match the authenticated computer.");
+      }
+      if (!senderAcc.opted_in) {
+        throw forbidden("relay_off", "Turn requests on for this workspace first.");
+      }
       senderDeviceId = caller.device.deviceId;
-    } else if (input.senderDeviceId) {
+    } else {
+      if (!input.senderDeviceId || input.senderDeviceId === "browser") {
+        throw badRequest("Choose a paired computer with access to this workspace before sending a handoff invite.");
+      }
       const owned = get(
         `SELECT 1 AS x FROM v2_devices d JOIN v2_device_grants g ON g.device_id = d.id
          WHERE d.id = ? AND d.user_id = ? AND g.ws_id = ? AND d.revoked_at IS NULL`,
@@ -203,8 +213,6 @@ export async function createHandoffInvite(caller: HandoffInviteCaller, input: Cr
       );
       if (!owned) throw notFound();
       senderDeviceId = input.senderDeviceId;
-    } else {
-      senderDeviceId = "browser";
     }
 
     const correlationId = input.correlationId ?? newCorrelationId();
@@ -232,7 +240,7 @@ export async function createHandoffInvite(caller: HandoffInviteCaller, input: Cr
     }
 
     ensureAccount(ws, senderId, now);
-    if (!senderAcc.opted_in) {
+    if (!caller.device && !senderAcc.opted_in) {
       run("UPDATE v3_relay_accounts SET opted_in = 1, updated_at = ? WHERE ws_id = ? AND user_id = ?", now, ws, senderId);
     }
 
@@ -291,6 +299,7 @@ export async function createHandoffInvite(caller: HandoffInviteCaller, input: Cr
     };
   });
 
+  notifyRelayChange({ workspaceId: ws, userIds: [senderId] });
   scheduleOptionalSessionExpiry();
   return res;
 }
@@ -341,10 +350,14 @@ export async function respondHandoffInvite(
   needHandoffInvites();
   if (!TOKEN_RE.test(token)) throw notFound();
 
+  let wakeWs: string | undefined;
+  let wakeUsers: readonly string[] = [];
   const res = await tx(() => {
     const now = Date.now();
     const row = lookupJoinedInvite(token);
     if (!row || row.ws_deleted_at !== null) throw notFound();
+    wakeWs = row.ws_id;
+    wakeUsers = [row.sender_id, user.id];
 
     if (row.accepted_at !== null) {
       throw conflict("invite_used", "This handoff invite has already been used.");
@@ -493,6 +506,7 @@ export async function respondHandoffInvite(
     };
   });
 
+  notifyRelayChange({ workspaceId: wakeWs, userIds: wakeUsers });
   scheduleOptionalSessionExpiry();
   return res;
 }

@@ -16,6 +16,6 @@
 
 - [ ] Branch is rebased onto the latest `main` (`rebased-on-main` check)
 - [ ] Docs and trust sync checked (`docs/trust/`, `docs/RETENTION.md`, and `docs/trust/subprocessors.md` updated if server behavior, retention, or external hosts changed)
-- [ ] No historical SQL migrations `1..38` in `lib/v2/migrations/` were modified (any schema change uses a new numbered migration and bumps `SCHEMA_VERSION` in `lib/v2/core.mts`)
+- [ ] No historical SQL migrations `1..39` in `lib/v2/migrations/` were modified (any schema change uses a new numbered migration and bumps `SCHEMA_VERSION` in `lib/v2/core.mts`)
 - [ ] `node scripts/check-docs.mjs` passes with zero errors
 - [ ] No secrets, machine-local paths, em dashes, or AI attribution included

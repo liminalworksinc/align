@@ -495,13 +495,16 @@ cross-origin cookie writes including those from another localhost port, and refu
 
 ### Requirement: Served paths in both modes
 
-The server SHALL redirect `/` to `/app`, serve every path under `/app`, and answer every path under `/api/v2`, in
-both modes and without any feature flag.
+The server SHALL serve the public landing and interactive Northstar preview at `/` (200, zero cookies), serve every path
+under `/app`, and answer every path under `/api/v2`, in both modes and without any feature flag. Teammate Inbox relay
+pages (`/app/h/<token>`, `/app/approval-key`, `/app/relay`) and `/api/v2/v3/*` routes require `ALIGN_V3_RELAY=1` (on by
+default in Mode L, strictly opt-in when hosted) and schema 38+ (schema 39 for multi-harness support, multi-algorithm
+approval keys, and zero-bytes-at-rest `/app/h/<token>` handoff invites).
 
 #### Scenario: Root
 
 - **WHEN** a browser requests `/` on a Mode L or hosted server
-- **THEN** the server responds 307 with `Location` ending in `/app`
+- **THEN** the server responds 200 with zero cookies and renders the public landing and interactive Northstar preview with links to `/app/sign-in`, `/privacy`, and `/trust`
 
 #### Scenario: Retired paths
 
@@ -511,7 +514,7 @@ both modes and without any feature flag.
 ### Requirement: Hosted edge and route allowlist
 
 The server SHALL, when `HOSTED=1`, answer at the request edge 503 when misconfigured, 421 for a `Host` not in `ALIGN_HOSTS`, 403 without `X-Forwarded-Proto: https` or
-without `Fly-Client-IP`, and 404 `{"error":"Not found"}` for every path outside `/app*`, `/api/v2/*`, `/api/mcp`,
+without `Fly-Client-IP`, and 404 `{"error":"Not found"}` for every path outside `/`, `/app*` (including `/app/h/<token>` when `ALIGN_V3_RELAY=1`), `/api/v2/*`, `/api/mcp`,
 `/oauth/*`, `/.well-known/*`, `/api/oauth/*`, exactly `/privacy` and `/trust` (the public trust pages), and the
 static assets.
 
@@ -1416,7 +1419,7 @@ is off` and `server_time`.
 
 #### Scenario: Sharing
 
-- **WHEN** a device PUTs a new session key with `harness` `claude-code` or `codex` and a 43-character base64url `repo_key`
+- **WHEN** a device PUTs a new session key with canonical `harness` (`claude-code`, `codex`, `antigravity`, `cursor`, `gemini-cli`, or `opencode`, with legacy aliases normalized by migration 39) and a 43-character base64url `repo_key`
 - **THEN** the response is `{session_key, state:"shared", current_epoch:null}`; the same key with another harness or repo is 409 `session_conflict`, a stopped session 409 `sharing_stopped`, and a key shared by another person or device 404
 
 #### Scenario: Sharing again after the device signed out
@@ -1799,7 +1802,7 @@ ignores it.
 ### Requirement: Goal activity counts
 
 The server SHALL serve `GET /api/v2/workspaces/{ws}/goals/{goal}/activity` (browser session) to readers of the goal
-(404 otherwise) as `{window_days:14, sessions, active_now, by_harness:{claude-code, codex}, last_activity_at, evidence_class, detail}`,
+(404 otherwise) as `{window_days:14, sessions, active_now, by_harness:{claude-code, codex, antigravity, cursor, gemini-cli, opencode}, last_activity_at, evidence_class, detail}`,
 counting the distinct shared sessions with a spending period bound to the goal (or governed by it) that overlaps the last 14
 days, of those the ones shared, with the agent not stopped, still on the goal and with usage or a binding in the last
 90 minutes (`active_now`), and the latest usage, spending period start or work signal on the goal; `evidence_class` SHALL be

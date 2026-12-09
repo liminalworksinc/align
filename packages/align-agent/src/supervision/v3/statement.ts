@@ -55,6 +55,9 @@ const HARNESS_NAMES: Readonly<Record<string, string>> = Object.freeze({
   antigravity: "Antigravity (which sends them to Google)",
   "claude-code": "Claude Code (which sends them to Anthropic)",
   codex: "Codex",
+  cursor: "Cursor",
+  "gemini-cli": "Gemini CLI (which sends them to Google)",
+  opencode: "OpenCode",
 });
 function harnessName(id: string): string {
   return Object.hasOwn(HARNESS_NAMES, id) ? HARNESS_NAMES[id] : plain(id);

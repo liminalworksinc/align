@@ -19,7 +19,7 @@
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
   <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-5%20Coding%20Harnesses-111827?style=flat-square" alt="支持 Claude Code、Codex、Antigravity、Cursor 与 Gemini CLI"></a>
   <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protocol: MCP + OAuth"></a>
-  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Passkey%20%2F%20TTY-0F766E?style=flat-square" alt="Local-First: SQLite + Touch ID、Passkey 与 TTY"></a>
+  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Ed25519%20TTY-0F766E?style=flat-square" alt="Local-First: SQLite + macOS Touch ID 与 Linux/SSH Ed25519 TTY"></a>
 </p>
 
 <p align="center">
@@ -63,7 +63,7 @@
 | 痛点 | 没有 Align | 使用 Align |
 | --- | --- | --- |
 | **Agent 偏离目标** | 计划变更停留在 Slack 或 Notion 里，运行中的会话仍在按昨天的旧规格写代码。 | 不可变的版本化目标、明确的审批人集合、每次读取均留有送达回执，并跨 Claude Code、Codex、Antigravity、Cursor 与 Gemini CLI 实时下发重规划（replan）、暂停（hold）或停止（stop）指令。 |
-| **无保护的直接修改与审查** | 一次性 Shell 执行直接改写工作区，没有审计记录也无法回滚。 | 多模型提供商 BYOK 代码审查（Anthropic、OpenAI 或本地 OpenAI 兼容端点）、零 Docker 的 `patch_worktree` 或封闭容器沙盒编辑，经跨系统审批确认（Touch ID、Passkey 或 TTY），按字节记录回执（`align sent --share-card`），并可通过 `align undo` 一键撤销。 |
+| **无保护的直接修改与审查** | 一次性 Shell 执行直接改写工作区，没有审计记录也无法回滚。 | 多模型提供商 BYOK 代码审查（Anthropic、OpenAI 或本地 OpenAI 兼容端点）、零 Docker 的 `patch_worktree` 或封闭容器沙盒编辑，经跨系统本地审批确认（macOS Touch ID 或 Linux/SSH Ed25519 TTY；浏览器登录支持 WebAuthn 通行密钥），按字节记录回执（`align sent --share-card`），并可通过 `align undo` 一键撤销。 |
 | **Token 开销不透明** | 看不清哪些目标在消耗 Token，也无法及时察觉团队何时超出月度预算。 | 按官方标价在本地计量对话记录消耗（对云端不透明的客户端诚实标注未计量状态）、目标级 Agent 时间目标占比，以及带 80% / 100% 提醒的团队月度预算。 |
 | **在聊天软件里复制粘贴 diff** | 队友通过聊天工具来回传补丁，很容易互相覆盖本地工作文件。 | 多人协作的 **Teammate Inbox**（`/app/inbox`）与静态零字节留存的 `/app/h/<token>` 交接邀请链接，支持单次批准、保存长期权限，或将收到的修改落地到新的草稿分支（`align drafts`）。 |
 
@@ -82,7 +82,7 @@
   </tr>
   <tr>
     <td><b>多模型提供商 BYOK、零 Docker 沙盒与跨系统审批</b></td>
-    <td>运行 <code>align on</code>，即可通过直连 TLS 接入 <b>Anthropic</b>、<b>OpenAI</b> 或<b>本地 / OpenAI 兼容</b> BYOK 端点（提示词从不经由 Align 中转）。开箱即可启用<b>零 Docker</b> 的 Tier 1（<code>patch_worktree</code>）模式，也可升级为无网络的 Tier 2 封闭容器模式（<code>align sandbox setup</code>）。所有敏感传输均通过 <b>macOS Touch ID</b>（Secure Enclave P-256）、浏览器 <b>WebAuthn 通行密钥</b>或 Linux/SSH <b>Ed25519 TTY 确认</b>完成授权，逐字节记录于 <code>align sent</code>，可通过 <code>align sent --share-card</code> 导出可直接贴入 PR 的 Markdown 回执卡片，用 <code>align limit</code> 设置消费上限，并用 <code>align undo</code> 干净回滚。</td>
+    <td>运行 <code>align on</code>，即可通过直连 TLS 接入 <b>Anthropic</b>、<b>OpenAI</b> 或<b>本地 / OpenAI 兼容</b> BYOK 端点（提示词从不经由 Align 中转）。开箱即可启用<b>零 Docker</b> 的 Tier 1（<code>patch_worktree</code>）模式，也可升级为无网络的 Tier 2 封闭容器模式（<code>align sandbox setup</code>）。所有敏感传输均在本地通过 <b>macOS Touch ID</b>（Secure Enclave P-256）或 Linux/SSH <b>Ed25519 TTY 软件密钥</b>完成授权（浏览器登录支持 <b>WebAuthn 通行密钥</b>），逐字节记录于 <code>align sent</code>，可通过 <code>align sent --share-card</code> 导出可直接贴入 PR 的 Markdown 回执卡片，用 <code>align limit</code> 设置消费上限，并用 <code>align undo</code> 干净回滚。</td>
   </tr>
   <tr>
     <td><b>多人协作 Teammate Inbox 与 <code>/app/h/&lt;token&gt;</code> 交接</b></td>
@@ -115,13 +115,13 @@ flowchart LR
     Proposals -- "只读 OAuth" --> MCP["/api/mcp (MCP Server)"]
     Inbox <--> CLI
     CLI <--> Agents["Claude Code, Codex, Antigravity, Cursor, Gemini CLI"]
-    CLI -- "Touch ID / Passkey / TTY" --> Sandbox["BYOK 审查与零 Docker / 容器沙盒"]
+    CLI -- "Touch ID / Ed25519 TTY" --> Sandbox["BYOK 审查与零 Docker / 容器沙盒"]
     MCP -. "目标、约束、简报" .-> Agents
 ```
 
 1. **人在 Web 应用中做决策。** 目标包含不可变的版本号、衡量指标、约束边界与目标时间占比。审批人对提案做出决定，并自行选择何时向运行中的会话发布更新。
 2. **本地 Hooks 让会话保持同步。** 覆盖 Claude Code、Codex、Antigravity、Cursor 与 Gemini CLI 的离线 Hooks 仅读取本地文件（从不发起网络请求），在 300 ms 内退出，并在后台触发一次轻量级单轮 `align sync`。停止锁存（stop latches）与目标暂停（goal holds）会立即默认阻断。
-3. **敏感的本地操作始终受控。** 直连 BYOK 代码审查（Anthropic、OpenAI 或本地端点）、零 Docker 或封闭容器沙盒编辑，以及 `/app/h/<token>` 队友交接均需人工审批确认（macOS Touch ID、Passkey 或 TTY），保留完整的本地回执（`align sent --share-card`），并可干净地撤销。
+3. **敏感的本地操作始终受控。** 直连 BYOK 代码审查（Anthropic、OpenAI 或本地端点）、零 Docker 或封闭容器沙盒编辑，以及 `/app/h/<token>` 队友交接均需人工审批确认（macOS Touch ID 或 Linux/SSH Ed25519 TTY；WebAuthn 通行密钥用于浏览器登录），保留完整的本地回执（`align sent --share-card`），并可干净地撤销。
 
 ---
 
@@ -165,8 +165,8 @@ align on                                     # 支持 Anthropic、OpenAI 或本�
 | --- | --- |
 | `align status` | 汇总已配对工作区、活跃 Hooks、审查记录、Teammate Inbox 与本地服务的统一只读状态（支持 `--json`） |
 | `align doctor` | 检查本地状态存储、客户端 Hook 探针、审批密钥状态及可选的在线连通性（`--fix`、`--online`） |
-| `align on` | 配置跨系统审批（Touch ID / Passkey / TTY）、BYOK 模型提供商（Anthropic / OpenAI / 本地端点）、零 Docker 或封闭容器沙盒以及 Teammate Inbox |
-| `align ask <person> "<msg>"` | 向队友发送脱敏代码审查或 `--change` 修改请求，或生成静态零字节留存的 `/app/h/<token>` 交接邀请链接 |
+| `align on` | 配置跨系统审批（macOS Touch ID 或 Linux/SSH Ed25519 TTY）、BYOK 模型提供商（Anthropic / OpenAI / 本地端点）、零 Docker 或封闭容器沙盒以及 Teammate Inbox |
+| `align ask <email> <cwd> <prompt>` | 向队友发送脱敏代码审查或 `--change` 修改请求，或生成静态零字节留存的 `/app/h/<token>` 交接邀请链接 |
 | `align sent` | 列出所有曾离开本机的负载记录（`align sent --show <sha256>` 可逐字节查看原始内容；`align sent --share-card` 可输出不含源码的 Markdown PR 安全回执卡片） |
 | `align undo` | 撤销当前代码仓库中最近一次应用的沙盒编辑 |
 | `align inbox` | 查看收到与发出的队友代码审查及编辑请求（与 `/app/inbox` 同步） |
@@ -190,7 +190,7 @@ align on                                     # 支持 Anthropic、OpenAI 或本�
 - **不验证证据或交付结果。** 证据链接仅按添加者身份标注（`self-reported` 或 `agent-reported`），不会做事实校验。Align 记录的是目标读取与送达回执，而不是判断 Agent 的产出是否真正达成了目标。
 - **目标更新与暂停指令仅触达通过 `align` CLI 连接的会话，并如实披露各客户端边界。** 更新、请求、停止与暂停指令只对运行了 CLI hooks 的 Claude Code、Codex、Antigravity、Cursor 与 Gemini CLI 会话生效（已知局限会在界面中明确披露，例如 Codex 托管的 `WebSearch` 会绕过 `PreToolUse`，以及 Cursor 的 Token 消耗在本地标注为未计量）。仅通过 MCP 连接的 AI 应用可以读取目标，但无法被 Align 停止。
 - **无法知晓 MCP 应用具体依据哪个目标版本执行了操作。** Home 与 Apps 页面只展示应用最近一次连接和最近一次读取目标的时间，而不追踪应用内部如何使用这些目标。
-- **目标决策记录尚未进行加密签名。** 工作区决策记录存储在 Align 数据库中，暂未附带外部密码学签名（与用于本地传输和队友收件箱审批的硬件 / 通行密钥 / 软件审批签名相互独立，界面与回执中从不混淆两者）。
+- **目标决策记录尚未进行加密签名。** 工作区决策记录存储在 Align 数据库中，暂未附带外部密码学签名（与用于本地传输和队友收件箱审批的 macOS Touch ID 硬件和 Linux/SSH Ed25519 软件密钥审批签名，以及用于浏览器登录的 WebAuthn 通行密钥相互独立，界面与回执中从不混淆）。
 - **尚未有外部团队完成独立评估。** Align 正在为 Phase A 外部试点团队做准备（参见 [docs/HOSTING.md](../HOSTING.md) 与 [docs/roadmap/active-work.md](../roadmap/active-work.md)）。
 
 ---

@@ -458,7 +458,14 @@ export async function cmdStatus(ctx: Ctx, argv: string[] = []): Promise<void> {
   }
   out(`  Last sync:  ${last ? `${shortTime(last.at)} (${last.ms} ms)` : "never"}`);
   if (last?.error) out(`  Server:     unreachable since ${shortTime(last.error_since || last.at)}: ${last.error}; ${unuploadedRows(ctx)} usage rows wait to upload`);
-  out(`  Hooks:      Claude Code ${st.claude}; Codex ${st.codex}; hook file ${st.hash}`);
+  const extraHooks = [
+    topology.hooks.antigravity !== "not installed" ? `Antigravity ${topology.hooks.antigravity}` : null,
+    topology.hooks.cursor !== "not installed" ? `Cursor ${topology.hooks.cursor}` : null,
+    topology.hooks.gemini !== "not installed" ? `Gemini CLI ${topology.hooks.gemini}` : null,
+    topology.hooks.opencode !== "not installed" ? `OpenCode ${topology.hooks.opencode}` : null,
+  ].filter(Boolean);
+  const extraHooksText = extraHooks.length ? `; ${extraHooks.join("; ")}` : "";
+  out(`  Hooks:      Claude Code ${st.claude}; Codex ${st.codex}${extraHooksText}; hook file ${st.hash}`);
   out(`  Outbox:     ${outboxDepth(ctx)} pending`);
   out(`  Shares:     ${shares.length ? shares.map((s) => `${s.n} ${s.state}`).join(", ") : "none (all sessions private)"}`);
   out(`  Unpriced:   ${unpriced.length ? unpriced.map((u) => `${u.n} ${u.unpriced}`).join(", ") : "0"}`);
@@ -553,11 +560,10 @@ export function installLines(paths: Paths, env: NodeJS.ProcessEnv, argv: string[
       "dry-run": { type: "boolean" },
     },
   });
-  const anyExplicit = !!(values.claude || values.codex || values.antigravity || values.cursor || values.gemini || values.opencode);
   const res = install(paths, {
     all: !!values.all,
-    claude: !!values.claude || (!anyExplicit && !values.all),
-    codex: !!values.codex || (!anyExplicit && !values.all),
+    claude: !!values.claude,
+    codex: !!values.codex,
     antigravity: !!values.antigravity,
     cursor: !!values.cursor,
     gemini: !!values.gemini,
@@ -571,7 +577,8 @@ export function installLines(paths: Paths, env: NodeJS.ProcessEnv, argv: string[
   });
   res.lines.forEach((l) => out(l));
   out("No background process: hooks start a short `align sync` (at most every 10 to 30 seconds) that exits when done.");
-  const onlyClaudeCodex = !values.all && !values.antigravity && !values.cursor && !values.gemini && !values.opencode;
+  const installedHarnesses = res.record.harnesses ?? [];
+  const onlyClaudeCodex = installedHarnesses.every((h) => h === "claude-code" || h === "codex");
   out(
     onlyClaudeCodex
       ? "Restart running Claude Code and Codex sessions to pick up the hooks."
@@ -687,6 +694,7 @@ function applySafeDoctorFixes(topology: LocalTopology): string[] {
     for (const suffix of ["", "-wal", "-shm"]) tightenFile(path.join(topology.stores.supervision.path, `align.db${suffix}`));
     tightenDir(topology.stores.v3.path, topology.stores.v3.exists, topology.stores.v3.isSymlink, topology.stores.v3.mode);
     tightenFile(path.join(topology.stores.v3.path, "openai.key"));
+    tightenFile(path.join(topology.stores.v3.path, "keys", `${topology.v3.provider}.key`));
     for (const suffix of ["", "-wal", "-shm"]) tightenFile(path.join(topology.stores.v3.path, `state.db${suffix}`));
   }
 
@@ -800,6 +808,10 @@ export async function cmdDoctor(env: NodeJS.ProcessEnv = process.env, argv: stri
   const s = topology.hooks;
   add("claude hooks", s.claude === "installed" ? "OK" : "WARN", s.claude);
   add("codex hooks", s.codex.startsWith("installed") ? "OK" : "WARN", s.codex);
+  if (s.antigravity !== "not installed") add("antigravity hooks", s.antigravity.startsWith("installed") ? "OK" : "WARN", s.antigravity);
+  if (s.cursor !== "not installed") add("cursor hooks", s.cursor.startsWith("installed") ? "OK" : "WARN", s.cursor);
+  if (s.gemini !== "not installed") add("gemini-cli hooks", s.gemini.startsWith("installed") ? "OK" : "WARN", s.gemini);
+  if (s.opencode !== "not installed") add("opencode plugin", s.opencode.startsWith("installed") ? "OK" : "WARN", s.opencode);
   add("hook file", s.hash === "ok" ? "OK" : "WARN", s.hash);
   if (s.claude !== "installed" || !s.codex.startsWith("installed") || s.hash !== "ok") {
     addStep("Run `align install` to install or refresh Claude Code and Codex hooks.");

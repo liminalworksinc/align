@@ -9,7 +9,7 @@ import { emailOTP, genericOAuth } from "better-auth/plugins";
 import { config, hostAllowed } from "../config";
 import { clientNet } from "../ratelimit";
 import { captchaPlugin } from "./captcha";
-import { creationMode, emailSignInEnabled, githubConfigured, googleConfigured, localCodesPerHour, localOwnerEmail, publicOrigin, RECENT_SIGN_IN_MS, sessionMaxDays, testIdpEnabled, testOAuthUrl } from "./config";
+import { creationMode, emailSignInEnabled, githubConfigured, googleConfigured, localCodesPerHour, localOwnerEmail, publicOrigin, RECENT_SIGN_IN_MS, sessionMaxDays, testIdpEnabled, testOAuthUrl, trustedIpHeader } from "./config";
 import { liveCodeFor } from "./core.mts";
 import { audit, authDb, dbDir, get, LIVE_WS, run, sql, tx } from "./db";
 import { isDisposable } from "./disposable";
@@ -195,7 +195,7 @@ const beforeHook = createAuthMiddleware(async (ctx) => {
       // its limit is per address (above) with only a generous machine-wide ceiling against a runaway script. The local
       // owner's address is outside the ceiling: its code is printed only in the terminal running Align, and it is how
       // the owner gets back in (npm run sign-in-link), so a ceiling others used up never locks the owner out.
-      if (config().hosted) limits.push({ key: `otp-client:ip:${clientNet(ctx.request.headers.get("fly-client-ip") ?? "unknown")}`, max: 10, windowMs: 60 * 60 * 1000 });
+      if (config().hosted) limits.push({ key: `otp-client:ip:${clientNet(ctx.request.headers.get(trustedIpHeader()) ?? "unknown")}`, max: 10, windowMs: 60 * 60 * 1000 });
       else if (email !== localOwnerEmail()) limits.push((ceiling = { key: "otp-client:local", max: localCodesPerHour(), windowMs: 60 * 60 * 1000 }));
     }
     // Hosted, also 5 per address per hour, stored so a restart doesn't reset it. Keyed by an HMAC of the address, so
@@ -407,8 +407,8 @@ export function authOptions(): BetterAuthOptions {
     advanced: {
       cookiePrefix: COOKIE_PREFIX,
       useSecureCookies: hosted,
-      // Fly's edge sets Fly-Client-IP (proxy.ts refuses hosted requests without it). Mode L has one client.
-      ipAddress: hosted ? { ipAddressHeaders: ["fly-client-ip"] } : { disableIpTracking: true },
+      // Trusted proxy sets the client IP header (default Fly-Client-IP; proxy.ts refuses hosted requests without it). Mode L has one client.
+      ipAddress: hosted ? { ipAddressHeaders: [trustedIpHeader()] } : { disableIpTracking: true },
       database: { generateId: ({ model }) => (/user$/.test(model) ? `u_${rand32(15)}` : rand32(20)) },
     },
     logger: { level: "error" },

@@ -2,9 +2,9 @@
 # Secrets come from the platform (fly secrets), never from this file or a file in the image.
 # The build context is an allowlist (.dockerignore): only the app's own source goes in. Scripts, tests, docs, the
 # local agent packages and any .env file never reach the image, except the operator script (scripts/align-admin.mjs)
-# and the three modules it imports (lib/v2/core.mts, lib/v2/retention-core.mts, lib/v2/metrics-core.mts), which the
-# runtime gets so `fly ssh console` can run it. The trust documents (docs/trust, docs/RETENTION.md) enter the build
-# stage only.
+# and the five modules it imports (lib/v2/core.mts, lib/v2/retention-core.mts, lib/v2/metrics-core.mts,
+# lib/v2/excerpt-retention.mts, lib/v2/v3-relay-retention.mts), which the runtime gets so `fly ssh console` can run it.
+# The trust documents (docs/trust, docs/RETENTION.md) enter the build stage only.
 FROM node:24-bookworm-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
@@ -33,8 +33,9 @@ COPY scripts/align-admin.mjs ./scripts/align-admin.mjs
 COPY lib/v2/core.mts lib/v2/retention-core.mts lib/v2/metrics-core.mts lib/v2/excerpt-retention.mts lib/v2/v3-relay-retention.mts ./lib/v2/
 RUN mkdir -p /data && chown -R node:node /data /app/.next
 EXPOSE 8080
-# Fly mounts the volume over /data owned by root, so the container starts as root only to hand /data to the node
-# user; setpriv then execs the server in place as node, so it is PID 1 itself (no npx, shell or root parent).
+# Fly mounts the volume over /data owned by root on first boot, so the container starts as root only to hand /data to
+# the node user when ownership is missing or mismatched (skipping a slow recursive chown on every restart); setpriv
+# then execs the server in place as node, so it is PID 1 itself (no npx, shell or root parent).
 # Fly's proxy terminates TLS and connects over the machine's private interface, so bind all interfaces here;
 # proxy.ts answers only for ALIGN_HOSTS, forwarded https and requests that came through Fly's edge.
-CMD ["sh", "-c", "chown -R node:node /data && exec setpriv --reuid=node --regid=node --init-groups node node_modules/next/dist/bin/next start -H 0.0.0.0 -p 8080"]
+CMD ["sh", "-c", "if [ \"$(stat -c %U:%G /data)\" != \"node:node\" ] || [ -n \"$(find /data -maxdepth 2 \\( ! -user node -o ! -group node \\) -print -quit 2>/dev/null)\" ]; then chown -R node:node /data; fi && exec setpriv --reuid=node --regid=node --init-groups node node_modules/next/dist/bin/next start -H 0.0.0.0 -p 8080"]

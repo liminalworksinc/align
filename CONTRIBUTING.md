@@ -1,6 +1,6 @@
 # Contributing to Align
 
-Thank you for your interest in contributing to Align (`liminalworksinc/align`). Align keeps coding agents on the approved plan through versioned team goals, isolated Codex reviews, undoable sandbox edits confirmed with macOS Touch ID, and a multiplayer teammate inbox.
+Thank you for your interest in contributing to Align (`liminalworksinc/align`). Align keeps coding agents on the approved plan through versioned team goals, multi-provider BYOK reviews, zero-Docker and sealed-container undoable sandbox edits confirmed via macOS Touch ID or Linux/SSH Ed25519 TTY, and a multiplayer teammate inbox.
 
 Before participating, please read our [Code of Conduct](CODE_OF_CONDUCT.md). If you believe you have found a security vulnerability, do not open a public issue or pull request; follow the private reporting instructions in [SECURITY.md](SECURITY.md).
 
@@ -16,9 +16,9 @@ Before participating, please read our [Code of Conduct](CODE_OF_CONDUCT.md). If 
 
 For full architectural context and contributor rules, see [AGENTS.md](AGENTS.md) and [specs/align/spec.md](specs/align/spec.md).
 
-- `app/`: Next.js 16 web application (`/app`, `/app/inbox`, `/w/<ws>/requests`, `/api/v2/*`, `/api/mcp`, `/oauth/*`, `/privacy`, `/trust`).
+- `app/`: Next.js 16 web application (`/`, `/app`, `/app/inbox`, `/app/h/<token>`, `/app/w/<ws>/requests`, `/api/v2/*`, `/api/mcp`, `/oauth/*`, `/privacy`, `/trust`).
 - `lib/`: Core server domain, SQLite storage and migrations (`lib/v2/`), OAuth (`lib/oauth/`), MCP (`lib/mcp/`), trust pages (`lib/trust/`), and config.
-- `packages/align-agent/`: Local `align` CLI, Claude Code and Codex hooks, isolated sandbox runner, macOS Touch ID approval helper, and Align background service.
+- `packages/align-agent/`: Local `align` CLI, coding-harness hooks (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, OpenCode), zero-Docker and container sandbox runners, macOS Touch ID and Linux/SSH Ed25519 TTY approval helpers, and Align background service.
 - `packages/align-connect/`: Stdio MCP bridge for clients without OAuth support.
 - `specs/align/`: Behavioral contract specifications.
 - `docs/`: User guide ([docs/user/getting-started.md](docs/user/getting-started.md)), hosting and MCP guides, retention policy ([docs/RETENTION.md](docs/RETENTION.md)), trust pack (`docs/trust/`), and README translations (`docs/i18n/`).
@@ -76,7 +76,7 @@ npm run --prefix packages/align-agent test:confirm-helper
 
 Please follow these repository rules on every pull request:
 
-1. **Never mutate historical SQL migrations `1..38`**: Do not edit existing migration files `1..38` in `lib/v2/migrations/`. Always add a new numbered migration and increment `SCHEMA_VERSION` in `lib/v2/core.mts`.
+1. **Never mutate historical SQL migrations `1..39`**: Do not edit existing migration files `1..39` in `lib/v2/migrations/`. Always add a new numbered migration and increment `SCHEMA_VERSION` in `lib/v2/core.mts`.
 2. **Never commit secrets or local paths**: Keep `.env` files, keys, credentials, machine-local home directory paths, and local file-scheme URLs out of tracked files.
 3. **Keep trust and retention docs in sync with code**: The `/privacy` and `/trust` pages build directly from `docs/trust/` and [docs/RETENTION.md](docs/RETENTION.md). Automated tests (`scripts/test-v2.mjs`) verify that [docs/trust/subprocessors.md](docs/trust/subprocessors.md) lists every external host the server can call.
 4. **No em dashes or AI attribution**: Do not include `Co-Authored-By`, AI tool names, or em dashes in commit messages, documentation, or user-facing copy. Use standard ASCII punctuation (commas, colons, parentheses, or hyphens) instead.

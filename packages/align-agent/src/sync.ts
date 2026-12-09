@@ -1,3 +1,4 @@
+import { resolveHotAdapter } from "./adapters/hot.ts";
 import { matchRule, readRules } from "./shared/rules.ts";
 import { recordSuggestionReply } from "./goal-suggestions.ts";
 import { recordAnalysis, runAnalysis } from "./analysis.ts";
@@ -461,6 +462,15 @@ async function perform(ctx: Ctx, item: OutboxRow): Promise<void> {
       return;
     }
     case "put_session": {
+      if (p.body && typeof p.body === "object" && p.body.enforcement_tier === undefined) {
+        const adapter = resolveHotAdapter(typeof p.body.harness === "string" ? p.body.harness : null);
+        p.body = {
+          ...p.body,
+          enforcement_tier: adapter?.capabilities.enforcementTier ?? "hard_fail_closed",
+          metering_fidelity: adapter?.capabilities.localMetering ?? "exact_tokens",
+          bypasses_pre_tool: adapter ? [...adapter.capabilities.bypassesPreTool] : [],
+        };
+      }
       let r = await api(ctx, "PUT", base, { body: await wireBody(ctx, item, p, "started_at") });
       if (await learnClock(ctx, r, p)) r = await api(ctx, "PUT", base, { body: await wireBody(ctx, item, p, "started_at", true) });
       if (r.status === 200) {

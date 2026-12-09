@@ -6,6 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { disableFilterFlags } from "./snapshot/git.ts";
 import type { V3Db } from "./store.ts";
 import { V3Refusal } from "./types.ts";
 
@@ -65,15 +66,16 @@ export function pathBlocked(repoRoot: string, rel: string): boolean {
   return !safeRepoPath(rel) || pathKind(repoRoot, rel).kind === "blocked";
 }
 
-/** `bytes` as git would check them out at `rel`, with line endings converted and filters run. */
+/** `bytes` as git would check them out at `rel`, with line endings converted and external filter commands disabled. */
 function checkoutForm(repoRoot: string, rel: string, bytes: Buffer, tmpDir: string): Buffer {
   fs.mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
   // A private object folder, so nothing is added to the repository's own objects.
   const objects = fs.mkdtempSync(path.join(tmpDir, "objects-"));
   try {
     const env = gitEnv({ GIT_OBJECT_DIRECTORY: objects, GIT_LFS_SKIP_SMUDGE: "1" });
+    const filterFlags = disableFilterFlags(repoRoot, env);
     const id = git(repoRoot, ["hash-object", "-w", "--no-filters", "--stdin"], env, bytes);
-    return execFileSync("git", ["-C", repoRoot, ...SAFE_GIT_FLAGS, "cat-file", "--filters", `--path=${rel}`, id], {
+    return execFileSync("git", ["-C", repoRoot, ...SAFE_GIT_FLAGS, ...filterFlags, "cat-file", "--filters", `--path=${rel}`, id], {
       env, maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
     });
   } finally {

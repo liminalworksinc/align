@@ -1,5 +1,6 @@
 "use client";
 import { PAGE_H1 } from "@/app/app/_ui/page-title";
+import Link from "next/link";
 import { useRef, useState } from "react";
 import { api, ApiError, Btn, Err, Field, Input, Note, Shell, SignInAgain, useAction, useApi, type WsSummary } from "../_ui/kit";
 import { Panel } from "../_ui/ds";
@@ -166,7 +167,15 @@ export default function DeviceApprove({ me, code: code0, recent }: { me: Me; cod
                   {w.name}
                 </label>
               ))}
-              {list.data?.workspaces.length === 0 && <Note>You are not in any workspace yet, so there is nothing to grant.</Note>}
+              {list.data?.workspaces.length === 0 && (
+                <Note>
+                  You are not in any workspace yet, so there is nothing to grant.{" "}
+                  <Link href="/app" className="font-medium text-(--accent-text) underline underline-offset-2">
+                    Create a workspace first
+                  </Link>
+                  .
+                </Note>
+              )}
               <div className="mt-3 flex gap-2">
                 <Btn onClick={() => void decide(true)} disabled={act.busy || chosen.length === 0}>
                   Approve

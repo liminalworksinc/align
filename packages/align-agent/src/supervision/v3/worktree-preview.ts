@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { gitEnv, safeRepoPath } from "./land.ts";
 import type { BranchResult, FileChange } from "./land.ts";
+import { disableFilterFlags } from "./snapshot/git.ts";
 
 /**
  * Hardened git configuration flags for temporary worktree operations:
@@ -51,8 +52,8 @@ function worktreeGitEnv(): NodeJS.ProcessEnv {
   return gitEnv({ GIT_LFS_SKIP_SMUDGE: "1" });
 }
 
-function runWorktreeGit(cwd: string, args: readonly string[]): string {
-  return execFileSync("git", ["-C", cwd, ...SAFE_WORKTREE_GIT_FLAGS, ...args], {
+function runWorktreeGit(cwd: string, args: readonly string[], extraFlags: readonly string[] = []): string {
+  return execFileSync("git", ["-C", cwd, ...SAFE_WORKTREE_GIT_FLAGS, ...extraFlags, ...args], {
     env: worktreeGitEnv(),
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
@@ -77,14 +78,15 @@ export function previewDraftBranch(input: WorktreePreviewInput): WorktreePreview
   const checkoutPaths = changes
     .filter(c => c.after !== null && safeRepoPath(c.path))
     .map(c => c.path);
+  const filterFlags = disableFilterFlags(repoRoot, worktreeGitEnv());
 
   try {
-    runWorktreeGit(repoRoot, ["worktree", "add", "--detach", "--no-checkout", worktreeDir, branch.commit]);
+    runWorktreeGit(repoRoot, ["worktree", "add", "--detach", "--no-checkout", worktreeDir, branch.commit], filterFlags);
 
     if (checkoutPaths.length > 0) {
       for (let i = 0; i < checkoutPaths.length; i += CHECKOUT_BATCH_SIZE) {
         const batch = checkoutPaths.slice(i, i + CHECKOUT_BATCH_SIZE);
-        runWorktreeGit(worktreeDir, ["checkout", "--force", branch.commit, "--", ...batch]);
+        runWorktreeGit(worktreeDir, ["checkout", "--force", branch.commit, "--", ...batch], filterFlags);
       }
       // Verify every checked-out path materialized as a regular non-symlink file inside the isolated worktree.
       for (const rel of checkoutPaths) {
@@ -96,10 +98,10 @@ export function previewDraftBranch(input: WorktreePreviewInput): WorktreePreview
       }
     }
 
-    const stat = runWorktreeGit(worktreeDir, ["diff", "--stat", "--no-color", branch.parent, branch.commit]);
+    const stat = runWorktreeGit(worktreeDir, ["diff", "--stat", "--no-color", branch.parent, branch.commit], filterFlags);
     const check = spawnSync(
       "git",
-      ["-C", worktreeDir, ...SAFE_WORKTREE_GIT_FLAGS, "diff", "--check", "--no-color", branch.parent, branch.commit],
+      ["-C", worktreeDir, ...SAFE_WORKTREE_GIT_FLAGS, ...filterFlags, "diff", "--check", "--no-color", branch.parent, branch.commit],
       { env: worktreeGitEnv(), encoding: "utf8", maxBuffer: 4 * 1024 * 1024 },
     );
     const warnings = check.status === 2 ? (check.stdout ?? "").trim() : "";
@@ -107,9 +109,9 @@ export function previewDraftBranch(input: WorktreePreviewInput): WorktreePreview
     onMounted?.(worktreeDir);
     return { verified: true, stat, warnings, checkedOut: checkoutPaths.length };
   } finally {
-    try { runWorktreeGit(repoRoot, ["worktree", "remove", "--force", worktreeDir]); } catch { /* cleaned below */ }
+    try { runWorktreeGit(repoRoot, ["worktree", "remove", "--force", worktreeDir], filterFlags); } catch { /* cleaned below */ }
     try { fs.rmSync(worktreeDir, { recursive: true, force: true }); } catch { /* already gone */ }
-    try { runWorktreeGit(repoRoot, ["worktree", "prune"]); } catch { /* best-effort prune */ }
+    try { runWorktreeGit(repoRoot, ["worktree", "prune"], filterFlags); } catch { /* best-effort prune */ }
   }
 }
 

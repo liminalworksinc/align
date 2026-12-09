@@ -19,7 +19,7 @@
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
   <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-5%20Coding%20Harnesses-111827?style=flat-square" alt="Claude Code, Codex, Antigravity, Cursor और Gemini CLI के साथ काम करता है"></a>
   <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protocol: MCP + OAuth"></a>
-  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Passkey%20%2F%20TTY-0F766E?style=flat-square" alt="Local-First: SQLite + Touch ID, Passkey और TTY"></a>
+  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Ed25519%20TTY-0F766E?style=flat-square" alt="Local-First: SQLite + macOS Touch ID और Linux/SSH Ed25519 TTY"></a>
 </p>
 
 <p align="center">
@@ -63,7 +63,7 @@ Coding agents तेजी से काम करते हैं, और य�
 | समस्या | Align के बिना | Align के साथ |
 | --- | --- | --- |
 | **Agent का भटकना** | योजना में बदलाव Slack या Notion में पड़े रहते हैं जबकि चल रहे sessions पुराने spec पर काम करते रहते हैं। | Immutable versioned लक्ष्य, स्पष्ट approval sets, हर read पर delivery receipts, और Claude Code, Codex, Antigravity, Cursor व Gemini CLI में लाइव replan, hold या stop निर्देश। |
-| **बिना नियंत्रण edits और समीक्षाएं** | एक बार के shell runs बिना audit trail या rollback के आपके working tree को बदल देते हैं। | Multi-provider BYOK समीक्षाएं (Anthropic, OpenAI, या लोकल OpenAI-compatible endpoints), cross-OS स्वीकृति (Touch ID, passkey या TTY) के साथ zero-Docker `patch_worktree` या sealed-container sandbox edits, बाइट-दर-बाइट रसीदें (`align sent --share-card`), और तुरंत `align undo`। |
+| **बिना नियंत्रण edits और समीक्षाएं** | एक बार के shell runs बिना audit trail या rollback के आपके working tree को बदल देते हैं। | Multi-provider BYOK समीक्षाएं (Anthropic, OpenAI, या लोकल OpenAI-compatible endpoints), cross-OS लोकल स्वीकृति (macOS Touch ID या Linux/SSH Ed25519 TTY; ब्राउज़र साइन-इन के लिए WebAuthn passkeys) के साथ zero-Docker `patch_worktree` या sealed-container sandbox edits, बाइट-दर-बाइट रसीदें (`align sent --share-card`), और तुरंत `align undo`। |
 | **अदृश्य खर्च** | यह नहीं पता चलता कि कौन से लक्ष्य tokens खर्च कर रहे हैं या टीम कब अपना मासिक बजट पार कर लेती है। | List price पर लोकल transcript metering (जहां harness क्लाउड-ओपेक है वहां स्पष्ट unmetered लेबल के साथ), लक्ष्य स्तर पर agent-time लक्ष्य हिस्सेदारी, और 80% / 100% सूचनाओं के साथ मासिक टीम बजट। |
 | **Slack कॉपी-पेस्ट समीक्षाएं** | Teammates चैट में पैच भेजते हैं और एक-दूसरे की वर्किंग फाइलों को ओवरराइट कर देते हैं। | Multiplayer **Teammate Inbox** (`/app/inbox`) और zero-bytes-at-rest `/app/h/<token>` हैंडऑफ़ आमंत्रण लिंक, जिनसे एक बार मंज़ूरी दें, अनुमतियां सेव करें, या आने वाले edits को नई draft branch (`align drafts`) पर उतारें। |
 
@@ -82,7 +82,7 @@ Coding agents तेजी से काम करते हैं, और य�
   </tr>
   <tr>
     <td><b>Multi-provider BYOK, zero-Docker sandbox और cross-OS स्वीकृति</b></td>
-    <td>डायरेक्ट TLS के ज़रिए <b>Anthropic</b>, <b>OpenAI</b> या <b>लोकल / OpenAI-compatible</b> BYOK endpoints के साथ <code>align on</code> चलाएं (प्रॉम्प्ट कभी Align से प्रॉक्सी नहीं होते)। तुरंत <b>zero-Docker</b> Tier 1 (<code>patch_worktree</code>) मोड में शुरू करें या बिना नेटवर्क वाले Tier 2 sealed container (<code>align sandbox setup</code>) पर अपग्रेड करें। हर संवेदनशील ट्रांसफर की पुष्टि <b>macOS Touch ID</b> (Secure Enclave P-256), ब्राउज़र <b>WebAuthn passkey</b> या Linux/SSH <b>Ed25519 TTY पुष्टि</b> से होती है, यह <code>align sent</code> में बाइट-दर-बाइट लॉग होता है, <code>align sent --share-card</code> से PR-रेडी Markdown कार्ड एक्सपोर्ट करता है, <code>align limit</code> से खर्च सीमित करता है और <code>align undo</code> से साफ तरीके से वापस हो जाता है।</td>
+    <td>डायरेक्ट TLS के ज़रिए <b>Anthropic</b>, <b>OpenAI</b> या <b>लोकल / OpenAI-compatible</b> BYOK endpoints के साथ <code>align on</code> चलाएं (प्रॉम्प्ट कभी Align से प्रॉक्सी नहीं होते)। तुरंत <b>zero-Docker</b> Tier 1 (<code>patch_worktree</code>) मोड में शुरू करें या बिना नेटवर्क वाले Tier 2 sealed container (<code>align sandbox setup</code>) पर अपग्रेड करें। हर संवेदनशील ट्रांसफर की लोकल पुष्टि <b>macOS Touch ID</b> (Secure Enclave P-256) या Linux/SSH <b>Ed25519 TTY सॉफ़्टवेयर कुंजी</b> से होती है (ब्राउज़र साइन-इन के लिए <b>WebAuthn passkeys</b> उपलब्ध हैं), यह <code>align sent</code> में बाइट-दर-बाइट लॉग होता है, <code>align sent --share-card</code> से PR-रेडी Markdown कार्ड एक्सपोर्ट करता है, <code>align limit</code> से खर्च सीमित करता है और <code>align undo</code> से साफ तरीके से वापस हो जाता है।</td>
   </tr>
   <tr>
     <td><b>Multiplayer Teammate Inbox और <code>/app/h/&lt;token&gt;</code> हैंडऑफ़</b></td>
@@ -115,13 +115,13 @@ flowchart LR
     Proposals -- "Read-only OAuth" --> MCP["/api/mcp (MCP सर्वर)"]
     Inbox <--> CLI
     CLI <--> Agents["Claude Code, Codex, Antigravity, Cursor, Gemini CLI"]
-    CLI -- "Touch ID / Passkey / TTY" --> Sandbox["BYOK समीक्षा और Zero-Docker / Container Sandbox"]
+    CLI -- "Touch ID / Ed25519 TTY" --> Sandbox["BYOK समीक्षा और Zero-Docker / Container Sandbox"]
     MCP -. "लक्ष्य, सीमाएं, briefs" .-> Agents
 ```
 
 1. **लोग वेब ऐप में निर्णय लेते हैं।** लक्ष्यों में immutable संस्करण, मापदंड, सीमाएं और लक्ष्य हिस्सेदारी होती है। अनुमोदक प्रस्तावों पर फैसला लेते हैं और तय करते हैं कि उन्हें चल रहे sessions में कब लॉन्च करना है।
 2. **लोकल hooks sessions को सिंक में रखते हैं।** Claude Code, Codex, Antigravity, Cursor और Gemini CLI में ऑफ़लाइन hooks केवल लोकल फाइलें पढ़ते हैं (कभी नेटवर्क नहीं), 300 ms के भीतर बाहर निकलते हैं, और बैकग्राउंड में एक छोटा वन-पास `align sync` चलाते हैं। Stop latches और goal holds तुरंत fail-closed लागू होते हैं।
-3. **संवेदनशील लोकल क्रियाएं सुरक्षित रहती हैं।** डायरेक्ट BYOK समीक्षाएं (Anthropic, OpenAI या लोकल endpoints), zero-Docker या sealed-container sandbox edits, और `/app/h/<token>` teammate हैंडऑफ़ के लिए मानव स्वीकृति (macOS Touch ID, passkey या TTY) जरूरी है, ये पूर्ण लोकल रसीदें (`align sent --share-card`) रिकॉर्ड करते हैं और साफ तरीके से undo हो जाते हैं।
+3. **संवेदनशील लोकल क्रियाएं सुरक्षित रहती हैं।** डायरेक्ट BYOK समीक्षाएं (Anthropic, OpenAI या लोकल endpoints), zero-Docker या sealed-container sandbox edits, और `/app/h/<token>` teammate हैंडऑफ़ के लिए मानव स्वीकृति (macOS Touch ID या Linux/SSH Ed25519 TTY; ब्राउज़र साइन-इन के लिए WebAuthn passkeys) जरूरी है, ये पूर्ण लोकल रसीदें (`align sent --share-card`) रिकॉर्ड करते हैं और साफ तरीके से undo हो जाते हैं।
 
 ---
 
@@ -165,8 +165,8 @@ align on                                     # Anthropic, OpenAI या लो�
 | --- | --- |
 | `align status` | पेयर किए गए workspaces, सक्रिय hooks, समीक्षाओं, Teammate Inbox और लोकल सेवा का एकीकृत रीड-ओनली सारांश (`--json` समर्थित) |
 | `align doctor` | लोकल स्टेट स्टोर्स, हार्नेस hook प्रोब्स, स्वीकृति कुंजी की स्थिति और वैकल्पिक ऑनलाइन कनेक्टिविटी की जांच करें (`--fix`, `--online`) |
-| `align on` | Cross-OS स्वीकृति (Touch ID / passkey / TTY), BYOK प्रोवाइडर (Anthropic / OpenAI / लोकल), zero-Docker या sealed-container sandbox और Teammate Inbox कॉन्फ़िगर करें |
-| `align ask <person> "<msg>"` | किसी teammate को redacted समीक्षा या `--change` अनुरोध भेजें या zero-bytes-at-rest `/app/h/<token>` हैंडऑफ़ आमंत्रण लिंक बनाएं |
+| `align on` | Cross-OS स्वीकृति (macOS Touch ID या Linux/SSH Ed25519 TTY), BYOK प्रोवाइडर (Anthropic / OpenAI / लोकल), zero-Docker या sealed-container sandbox और Teammate Inbox कॉन्फ़िगर करें |
+| `align ask <email> <cwd> <prompt>` | किसी teammate को redacted समीक्षा या `--change` अनुरोध भेजें या zero-bytes-at-rest `/app/h/<token>` हैंडऑफ़ आमंत्रण लिंक बनाएं |
 | `align sent` | आपके कंप्यूटर से बाहर भेजे गए हर पेलोड की सूची देखें (`align sent --show <sha256>` सटीक बाइट्स दिखाता है; `align sent --share-card` बिना कोड वाली Markdown PR सुरक्षा रसीद प्रिंट करता है) |
 | `align undo` | वर्तमान रिपॉजिटरी में लागू सबसे हालिया sandbox edit को वापस लें |
 | `align inbox` | आने और जाने वाली teammate कोड समीक्षाएं और edit अनुरोध देखें (`/app/inbox` के समान) |
@@ -190,7 +190,7 @@ align on                                     # Anthropic, OpenAI या लो�
 - **यह साक्ष्य या परिणामों का सत्यापन नहीं करता।** साक्ष्य लिंक इस आधार पर लेबल किए जाते हैं कि उन्हें किसने जोड़ा (`self-reported` या `agent-reported`) और उनकी जांच नहीं की जाती। Align लक्ष्य के पठन और डिलीवरी रसीदें रिकॉर्ड करता है, यह नहीं कि agent का काम लक्ष्य पर खरा उतरा या नहीं।
 - **लक्ष्य अपडेट और holds केवल `align` CLI से जुड़े sessions तक पहुंचते हैं, और हर हार्नेस की सीमाएं स्पष्ट रूप से बताई जाती हैं।** अपडेट, अनुरोध, stops और holds केवल CLI hooks चलाने वाले Claude Code, Codex, Antigravity, Cursor और Gemini CLI sessions तक पहुंचते हैं (ज्ञात सीमाएं UI में स्पष्ट रूप से दिखाई जाती हैं, जैसे Codex hosted `WebSearch` का `PreToolUse` को बायपास करना और Cursor token उपयोग का लोकली unmetered चिह्नित होना)। केवल MCP के माध्यम से जुड़ा कोई AI ऐप लक्ष्य पढ़ सकता है, लेकिन Align उसे रोक नहीं सकता।
 - **इसे नहीं पता होता कि किसी MCP ऐप ने लक्ष्य के किस संस्करण पर काम किया।** Home और Apps दिखाते हैं कि कोई ऐप आखिरी बार कब कनेक्ट हुआ और उसने आखिरी बार लक्ष्य कब पढ़े, यह नहीं कि उसने उनका उपयोग कैसे किया।
-- **लक्ष्य निर्णय रिकॉर्ड क्रिप्टोग्राफ़िक रूप से हस्ताक्षरित नहीं हैं।** Workspace निर्णय रिकॉर्ड बिना बाहरी हस्ताक्षर के Align के डेटाबेस में रहते हैं (यह लोकल ट्रांसफर और Teammate Inbox स्वीकृतियों के लिए उपयोग होने वाले हार्डवेयर / passkey / सॉफ़्टवेयर स्वीकृति हस्ताक्षरों से अलग है, और UI या रसीदों में कभी भी दोनों को आपस में मिलाया नहीं जाता)।
+- **लक्ष्य निर्णय रिकॉर्ड क्रिप्टोग्राफ़िक रूप से हस्ताक्षरित नहीं हैं।** Workspace निर्णय रिकॉर्ड बिना बाहरी हस्ताक्षर के Align के डेटाबेस में रहते हैं (यह लोकल ट्रांसफर और Teammate Inbox स्वीकृतियों के लिए उपयोग होने वाले macOS Touch ID हार्डवेयर और Linux/SSH Ed25519 सॉफ़्टवेयर-कुंजी स्वीकृति हस्ताक्षरों तथा ब्राउज़र साइन-इन के लिए WebAuthn passkeys से अलग है, और UI या रसीदों में कभी भी इन्हें आपस में मिलाया नहीं जाता)।
 - **अभी तक किसी बाहरी टीम ने स्वतंत्र मूल्यांकन पूरा नहीं किया है।** Align Phase A बाहरी पायलट टीमों के लिए तैयारी कर रहा है ([docs/HOSTING.md](../HOSTING.md) और [docs/roadmap/active-work.md](../roadmap/active-work.md) देखें)।
 
 ---

@@ -19,7 +19,7 @@
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
   <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-5%20Coding%20Harnesses-111827?style=flat-square" alt="Berjalan dengan Claude Code, Codex, Antigravity, Cursor, dan Gemini CLI"></a>
   <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protokol: MCP + OAuth"></a>
-  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Passkey%20%2F%20TTY-0F766E?style=flat-square" alt="Local-First: SQLite + Touch ID, Passkey, dan TTY"></a>
+  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Ed25519%20TTY-0F766E?style=flat-square" alt="Local-First: SQLite + macOS Touch ID dan Linux/SSH Ed25519 TTY"></a>
 </p>
 
 <p align="center">
@@ -63,7 +63,7 @@ Coding agent bergerak cepat, dan rencana berubah lebih cepat lagi. Tanpa lapisan
 | Kendala | Tanpa Align | Dengan Align |
 | --- | --- | --- |
 | **Agent melenceng** | Perubahan rencana mengendap di Slack atau Notion sementara sesi yang berjalan terus membangun spesifikasi lama. | Tujuan berversi yang tidak dapat diubah, daftar penyetuju yang jelas, tanda terima pengiriman di setiap pembacaan, serta arahan replan, tahan (hold), atau hentikan secara langsung di Claude Code, Codex, Antigravity, Cursor, dan Gemini CLI. |
-| **Suntingan & tinjauan tanpa pengaman** | Perintah shell sekali jalan mengubah working tree Anda tanpa jejak audit maupun cara membatalkan. | Tinjauan BYOK multipenyedia (Anthropic, OpenAI, atau endpoint lokal kompatibel OpenAI), suntingan sandbox `patch_worktree` tanpa Docker atau kontainer tertutup dengan persetujuan lintas OS (Touch ID, passkey, atau TTY), tanda terima byte demi byte (`align sent --share-card`), dan `align undo` instan. |
+| **Suntingan & tinjauan tanpa pengaman** | Perintah shell sekali jalan mengubah working tree Anda tanpa jejak audit maupun cara membatalkan. | Tinjauan BYOK multipenyedia (Anthropic, OpenAI, atau endpoint lokal kompatibel OpenAI), suntingan sandbox `patch_worktree` tanpa Docker atau kontainer tertutup dengan persetujuan lokal lintas OS (macOS Touch ID atau Linux/SSH Ed25519 TTY; passkey WebAuthn untuk masuk peramban), tanda terima byte demi byte (`align sent --share-card`), dan `align undo` instan. |
 | **Pengeluaran tak terlihat** | Tidak ada visibilitas tujuan mana yang membakar token atau kapan tim melewati anggaran bulanan. | Pengukuran transkrip lokal berdasarkan harga daftar (dengan label belum terukur yang jujur untuk harness tertutup di cloud), porsi target waktu agent per tujuan, serta anggaran tim bulanan dengan pemberitahuan 80% / 100%. |
 | **Tinjauan salin-tempel di Slack** | Rekan tim saling kirim patch lewat obrolan dan menimpa berkas kerja satu sama lain. | **Teammate Inbox** multipemain (`/app/inbox`) dan tautan undangan serah terima zero-bytes-at-rest `/app/h/<token>` untuk menyetujui sekali, menyimpan izin, atau mendaratkan suntingan masuk ke cabang draf baru (`align drafts`). |
 
@@ -82,7 +82,7 @@ Coding agent bergerak cepat, dan rencana berubah lebih cepat lagi. Tanpa lapisan
   </tr>
   <tr>
     <td><b>BYOK multipenyedia, sandbox tanpa Docker &amp; persetujuan lintas OS</b></td>
-    <td>Jalankan <code>align on</code> dengan endpoint BYOK <b>Anthropic</b>, <b>OpenAI</b>, atau <b>lokal / kompatibel OpenAI</b> melalui TLS langsung (prompt tidak pernah melalui proxy Align). Mulai seketika dalam mode Tier 1 <b>tanpa Docker</b> (<code>patch_worktree</code>) atau tingkatkan ke kontainer tertutup tanpa jaringan Tier 2 (<code>align sandbox setup</code>). Setiap transfer sensitif dikonfirmasi melalui <b>macOS Touch ID</b> (Secure Enclave P-256), <b>WebAuthn passkey</b> peramban, atau <b>konfirmasi Ed25519 TTY</b> Linux/SSH, dicatat byte demi byte di <code>align sent</code>, mengekspor kartu Markdown siap PR melalui <code>align sent --share-card</code>, membatasi pengeluaran dengan <code>align limit</code>, dan dibatalkan dengan bersih melalui <code>align undo</code>.</td>
+    <td>Jalankan <code>align on</code> dengan endpoint BYOK <b>Anthropic</b>, <b>OpenAI</b>, atau <b>lokal / kompatibel OpenAI</b> melalui TLS langsung (prompt tidak pernah melalui proxy Align). Mulai seketika dalam mode Tier 1 <b>tanpa Docker</b> (<code>patch_worktree</code>) atau tingkatkan ke kontainer tertutup tanpa jaringan Tier 2 (<code>align sandbox setup</code>). Setiap transfer sensitif dikonfirmasi secara lokal melalui <b>macOS Touch ID</b> (Secure Enclave P-256) atau <b>kunci perangkat lunak Ed25519 TTY</b> Linux/SSH (dengan <b>WebAuthn passkey</b> untuk masuk peramban), dicatat byte demi byte di <code>align sent</code>, mengekspor kartu Markdown siap PR melalui <code>align sent --share-card</code>, membatasi pengeluaran dengan <code>align limit</code>, dan dibatalkan dengan bersih melalui <code>align undo</code>.</td>
   </tr>
   <tr>
     <td><b>Teammate Inbox multipemain &amp; serah terima <code>/app/h/&lt;token&gt;</code></b></td>
@@ -115,13 +115,13 @@ flowchart LR
     Proposals -- "OAuth Hanya-Baca" --> MCP["/api/mcp (Server MCP)"]
     Inbox <--> CLI
     CLI <--> Agents["Claude Code, Codex, Antigravity, Cursor, Gemini CLI"]
-    CLI -- "Touch ID / Passkey / TTY" --> Sandbox["Tinjauan BYOK & Sandbox Tanpa Docker / Kontainer"]
+    CLI -- "Touch ID / Ed25519 TTY" --> Sandbox["Tinjauan BYOK & Sandbox Tanpa Docker / Kontainer"]
     MCP -. "Tujuan, batasan, ringkasan" .-> Agents
 ```
 
 1. **Manusia memutuskan di aplikasi web.** Tujuan menyimpan versi yang tidak dapat diubah, ukuran, batasan, dan porsi target. Penyetuju memutuskan proposal dan memilih kapan meluncurkannya ke sesi yang sedang berjalan.
 2. **Hook lokal menjaga sesi tetap sinkron.** Hook luring di Claude Code, Codex, Antigravity, Cursor, dan Gemini CLI hanya membaca berkas lokal (tidak pernah mengakses jaringan), selesai dalam 300 ms, dan memicu satu putaran singkat `align sync` di latar belakang. Kunci penghentian dan penahanan tujuan langsung berlaku secara fail-closed.
-3. **Tindakan lokal yang sensitif tetap terjaga.** Tinjauan BYOK langsung (Anthropic, OpenAI, atau endpoint lokal), suntingan sandbox tanpa Docker atau dalam kontainer tertutup, serta serah terima rekan tim `/app/h/<token>` memerlukan persetujuan manusia (macOS Touch ID, passkey, atau TTY), mencatat tanda terima lokal lengkap (`align sent --share-card`), dan dapat dibatalkan dengan bersih.
+3. **Tindakan lokal yang sensitif tetap terjaga.** Tinjauan BYOK langsung (Anthropic, OpenAI, atau endpoint lokal), suntingan sandbox tanpa Docker atau dalam kontainer tertutup, serta serah terima rekan tim `/app/h/<token>` memerlukan persetujuan manusia (macOS Touch ID atau Linux/SSH Ed25519 TTY; passkey WebAuthn digunakan untuk masuk peramban), mencatat tanda terima lokal lengkap (`align sent --share-card`), dan dapat dibatalkan dengan bersih.
 
 ---
 
@@ -165,8 +165,8 @@ Perintah tingkat atas untuk koordinasi lokal, privasi, anggaran, dan alur kerja 
 | --- | --- |
 | `align status` | Ringkasan hanya-baca terpadu mencakup workspace terpasang, hook aktif, tinjauan, Teammate Inbox, dan layanan lokal (mendukung `--json`) |
 | `align doctor` | Memverifikasi penyimpanan status lokal, pemeriksaan hook harness, status kunci persetujuan, dan konektivitas daring opsional (`--fix`, `--online`) |
-| `align on` | Mengonfigurasi persetujuan lintas OS (Touch ID / passkey / TTY), penyedia BYOK (Anthropic / OpenAI / lokal), sandbox tanpa Docker atau kontainer tertutup, dan Teammate Inbox |
-| `align ask <person> "<msg>"` | Mengirim permintaan tinjauan teredaksi atau `--change` ke rekan tim, atau membuat tautan undangan serah terima zero-bytes-at-rest `/app/h/<token>` |
+| `align on` | Mengonfigurasi persetujuan lintas OS (macOS Touch ID atau Linux/SSH Ed25519 TTY), penyedia BYOK (Anthropic / OpenAI / lokal), sandbox tanpa Docker atau kontainer tertutup, dan Teammate Inbox |
+| `align ask <email> <cwd> <prompt>` | Mengirim permintaan tinjauan teredaksi atau `--change` ke rekan tim, atau membuat tautan undangan serah terima zero-bytes-at-rest `/app/h/<token>` |
 | `align sent` | Menampilkan setiap payload yang dikirim keluar dari komputer Anda (`align sent --show <sha256>` mencetak byte persisnya; `align sent --share-card` mencetak tanda terima keamanan PR Markdown tanpa kode) |
 | `align undo` | Membatalkan suntingan sandbox terakhir yang diterapkan di repositori saat ini |
 | `align inbox` | Melihat tinjauan kode dan permintaan suntingan rekan tim yang masuk dan keluar (sama seperti `/app/inbox`) |
@@ -190,7 +190,7 @@ Lihat [packages/align-agent/README.md](../../packages/align-agent/README.md) unt
 - **Tidak memverifikasi bukti atau hasil.** Tautan bukti diberi label berdasarkan siapa yang menambahkannya (`self-reported` atau `agent-reported`) dan tidak pernah diperiksa. Align mencatat pembacaan tujuan dan tanda terima pengiriman, bukan apakah pekerjaan agent memenuhi tujuan.
 - **Pembaruan dan penahanan tujuan hanya menjangkau sesi yang terhubung melalui `align` CLI, dengan batasan tiap harness yang transparan.** Pembaruan, permintaan, penghentian, dan penahanan menjangkau sesi Claude Code, Codex, Antigravity, Cursor, dan Gemini CLI yang menjalankan hook CLI (dengan catatan yang diketahui diungkapkan secara jujur di UI, seperti `WebSearch` hosted Codex yang melewati `PreToolUse` dan pemakaian token Cursor yang ditandai belum terukur secara lokal). Aplikasi AI yang hanya terhubung lewat MCP dapat membaca tujuan, tetapi tidak dapat dihentikan oleh Align.
 - **Tidak mengetahui versi tujuan mana yang dijalankan oleh aplikasi MCP.** Halaman Home dan Apps menampilkan kapan aplikasi terakhir terhubung dan terakhir membaca tujuan, bukan bagaimana aplikasi menggunakannya.
-- **Catatan keputusan tujuan tidak ditandatangani secara kriptografis.** Catatan keputusan workspace tersimpan di basis data Align tanpa tanda tangan eksternal (terpisah dari tanda tangan persetujuan perangkat keras/passkey/perangkat lunak lokal yang digunakan untuk transfer dan persetujuan Teammate Inbox, dan keduanya tidak pernah dicampuradukkan di UI maupun tanda terima).
+- **Catatan keputusan tujuan tidak ditandatangani secara kriptografis.** Catatan keputusan workspace tersimpan di basis data Align tanpa tanda tangan eksternal (terpisah dari tanda tangan persetujuan perangkat keras macOS Touch ID dan kunci perangkat lunak Linux/SSH Ed25519 lokal yang digunakan untuk transfer dan persetujuan Teammate Inbox, serta passkey WebAuthn untuk masuk peramban, yang tidak pernah dicampuradukkan di UI maupun tanda terima).
 - **Belum ada tim eksternal yang menyelesaikan evaluasi independen.** Align sedang bersiap untuk tim uji coba eksternal Tahap A (lihat [docs/HOSTING.md](../HOSTING.md) dan [docs/roadmap/active-work.md](../roadmap/active-work.md)).
 
 ---

@@ -19,7 +19,7 @@
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
   <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-5%20Coding%20Harnesses-111827?style=flat-square" alt="Claude Code, Codex, Antigravity, Cursor ve Gemini CLI ile uyumlu"></a>
   <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protokol: MCP + OAuth"></a>
-  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Passkey%20%2F%20TTY-0F766E?style=flat-square" alt="Yerel Öncelikli: SQLite + Touch ID, Passkey ve TTY"></a>
+  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Ed25519%20TTY-0F766E?style=flat-square" alt="Yerel Öncelikli: SQLite + macOS Touch ID ve Linux/SSH Ed25519 TTY"></a>
 </p>
 
 <p align="center">
@@ -63,7 +63,7 @@ Kodlama ajanları hızlı hareket eder, planlar ise daha da hızlı değişir. O
 | Sorun | Align olmadan | Align ile |
 | --- | --- | --- |
 | **Ajan sapması** | Plan değişiklikleri Slack veya Notion'da kalırken çalışan oturumlar eski spesifikasyonu geliştirmeye devam eder. | Değişmez sürümlenmiş hedefler, açık onay grupları, her okumada teslimat makbuzları ve Claude Code, Codex, Antigravity, Cursor ile Gemini CLI genelinde canlı yeniden planlama, duraklatma (hold) veya durdurma yönergeleri. |
-| **Kontrolsüz düzenlemeler ve incelemeler** | Tek seferlik kabuk komutları denetim kaydı veya geri alma olmadan çalışma ağacınızı değiştirir. | Çok sağlayıcılı BYOK incelemeleri (Anthropic, OpenAI veya yerel OpenAI uyumlu uç noktalar), çapraz işletim sistemi onaylı (Touch ID, passkey veya TTY) Docker'sız `patch_worktree` veya mühürlü konteyner sandbox düzenlemeleri, bayt bayt makbuzlar (`align sent --share-card`) ve anında `align undo`. |
+| **Kontrolsüz düzenlemeler ve incelemeler** | Tek seferlik kabuk komutları denetim kaydı veya geri alma olmadan çalışma ağacınızı değiştirir. | Çok sağlayıcılı BYOK incelemeleri (Anthropic, OpenAI veya yerel OpenAI uyumlu uç noktalar), çapraz işletim sistemi yerel onaylı (macOS Touch ID veya Linux/SSH Ed25519 TTY; tarayıcı oturumu için WebAuthn passkey'ler) Docker'sız `patch_worktree` veya mühürlü konteyner sandbox düzenlemeleri, bayt bayt makbuzlar (`align sent --share-card`) ve anında `align undo`. |
 | **Görünmeyen harcamalar** | Hangi hedeflerin token harcadığı veya ekibin aylık bütçeyi ne zaman aştığı görünmez. | Liste fiyatı üzerinden yerel transkript ölçümü (bulut tarafı kapalı olan harness'lar için dürüst "ölçülmedi" etiketleriyle), hedef bazlı ajan süresi hedef payları ve %80 / %100 bildirimli aylık ekip bütçeleri. |
 | **Slack kopyala-yapıştır incelemeleri** | Ekip arkadaşları sohbet üzerinden yamalar paylaşır ve birbirlerinin çalışma dosyalarını ezer. | Tek seferlik onay, izin kaydetme veya gelen düzenlemeleri yeni bir taslak dalına (`align drafts`) aktarma için çok oyunculu **Teammate Inbox** (`/app/inbox`) ve durgun veride sıfır baytlı `/app/h/<token>` devir davet bağlantıları. |
 
@@ -82,7 +82,7 @@ Kodlama ajanları hızlı hareket eder, planlar ise daha da hızlı değişir. O
   </tr>
   <tr>
     <td><b>Çok sağlayıcılı BYOK, Docker'sız sandbox ve çapraz OS onayı</b></td>
-    <td>Doğrudan TLS üzerinden <b>Anthropic</b>, <b>OpenAI</b> veya <b>yerel / OpenAI uyumlu</b> BYOK uç noktalarıyla <code>align on</code> çalıştırın (istemler asla Align üzerinden vekil olarak geçmez). <b>Docker'sız</b> Tier 1 (<code>patch_worktree</code>) modunda anında başlayın veya ağsız Tier 2 mühürlü konteynere (<code>align sandbox setup</code>) yükseltin. Her hassas aktarım <b>macOS Touch ID</b> (Secure Enclave P-256), tarayıcı <b>WebAuthn passkey</b> veya Linux/SSH <b>Ed25519 TTY onayı</b> ile doğrulanır, <code>align sent</code> içinde bayt bayt kaydedilir, <code>align sent --share-card</code> ile PR'a hazır Markdown kartları dışa aktarır, <code>align limit</code> ile harcamayı sınırlar ve <code>align undo</code> ile temizce geri alınır.</td>
+    <td>Doğrudan TLS üzerinden <b>Anthropic</b>, <b>OpenAI</b> veya <b>yerel / OpenAI uyumlu</b> BYOK uç noktalarıyla <code>align on</code> çalıştırın (istemler asla Align üzerinden vekil olarak geçmez). <b>Docker'sız</b> Tier 1 (<code>patch_worktree</code>) modunda anında başlayın veya ağsız Tier 2 mühürlü konteynere (<code>align sandbox setup</code>) yükseltin. Her hassas aktarım yerel olarak <b>macOS Touch ID</b> (Secure Enclave P-256) veya Linux/SSH <b>Ed25519 TTY yazılım anahtarı</b> ile onaylanır (tarayıcı oturumu <b>WebAuthn passkey</b> destekler), <code>align sent</code> içinde bayt bayt kaydedilir, <code>align sent --share-card</code> ile PR'a hazır Markdown kartları dışa aktarır, <code>align limit</code> ile harcamayı sınırlar ve <code>align undo</code> ile temizce geri alınır.</td>
   </tr>
   <tr>
     <td><b>Çok oyunculu Teammate Inbox ve <code>/app/h/&lt;token&gt;</code> devirleri</b></td>
@@ -115,13 +115,13 @@ flowchart LR
     Proposals -- "Salt okunur OAuth" --> MCP["/api/mcp (MCP Sunucusu)"]
     Inbox <--> CLI
     CLI <--> Agents["Claude Code, Codex, Antigravity, Cursor, Gemini CLI"]
-    CLI -- "Touch ID / Passkey / TTY" --> Sandbox["BYOK İncelemeleri ve Docker'sız / Konteyner Sandbox"]
+    CLI -- "Touch ID / Ed25519 TTY" --> Sandbox["BYOK İncelemeleri ve Docker'sız / Konteyner Sandbox"]
     MCP -. "Hedefler, sınırlar, özetler" .-> Agents
 ```
 
 1. **Kararları web uygulamasında insanlar verir.** Hedefler değişmez sürümler, ölçütler, sınırlar ve hedef payları taşır. Onaylayıcılar tekliflere karar verir ve bunların çalışan oturumlara ne zaman yayınlanacağını seçer.
 2. **Yerel hook'lar oturumları senkronize tutar.** Claude Code, Codex, Antigravity, Cursor ve Gemini CLI genelindeki çevrimdışı hook'lar yalnızca yerel dosyaları okur (asla ağa çıkmaz), 300 ms içinde sonlanır ve arka planda tek geçişli kısa bir `align sync` tetikler. Durdurma kilitleri ve hedef duraklatmaları anında fail-closed olarak devreye girer.
-3. **Hassas yerel işlemler kapı arkasında kalır.** Doğrudan BYOK incelemeleri (Anthropic, OpenAI veya yerel uç noktalar), Docker'sız veya mühürlü konteyner sandbox düzenlemeleri ve `/app/h/<token>` ekip arkadaşı devirleri insan onayı (macOS Touch ID, passkey veya TTY) gerektirir, eksiksiz yerel makbuzlar kaydeder (`align sent --share-card`) ve temiz biçimde geri alınır.
+3. **Hassas yerel işlemler kapı arkasında kalır.** Doğrudan BYOK incelemeleri (Anthropic, OpenAI veya yerel uç noktalar), Docker'sız veya mühürlü konteyner sandbox düzenlemeleri ve `/app/h/<token>` ekip arkadaşı devirleri insan onayı (macOS Touch ID veya Linux/SSH Ed25519 TTY; tarayıcı oturumu için WebAuthn passkey'ler) gerektirir, eksiksiz yerel makbuzlar kaydeder (`align sent --share-card`) ve temiz biçimde geri alınır.
 
 ---
 
@@ -165,8 +165,8 @@ Yerel koordinasyon, gizlilik, bütçeler ve ekip arkadaşı iş akışları içi
 | --- | --- |
 | `align status` | Eşleştirilmiş çalışma alanları, etkin hook'lar, incelemeler, Teammate Inbox ve yerel servis genelinde birleşik salt okunur özet (`--json` destekli) |
 | `align doctor` | Yerel durum depolarını, harness hook yoklamalarını, onay anahtarı durumunu ve isteğe bağlı çevrimiçi bağlantıyı doğrular (`--fix`, `--online`) |
-| `align on` | Çapraz OS onayını (Touch ID / passkey / TTY), BYOK sağlayıcısını (Anthropic / OpenAI / yerel), Docker'sız veya mühürlü konteyner sandbox'ı ve Teammate Inbox'ı yapılandırır |
-| `align ask <person> "<msg>"` | Bir ekip arkadaşına maskelenmiş inceleme veya `--change` isteği gönderir ya da durgun veride sıfır baytlı `/app/h/<token>` devir davet bağlantısı üretir |
+| `align on` | Çapraz OS onayını (macOS Touch ID veya Linux/SSH Ed25519 TTY), BYOK sağlayıcısını (Anthropic / OpenAI / yerel), Docker'sız veya mühürlü konteyner sandbox'ı ve Teammate Inbox'ı yapılandırır |
+| `align ask <email> <cwd> <prompt>` | Bir ekip arkadaşına maskelenmiş inceleme veya `--change` isteği gönderir ya da durgun veride sıfır baytlı `/app/h/<token>` devir davet bağlantısı üretir |
 | `align sent` | Bilgisayarınızdan dışarı gönderilen her yükü listeler (`align sent --show <sha256>` tam baytları yazdırır; `align sent --share-card` kod içermeyen PR güvenlik makbuzu Markdown kartı üretir) |
 | `align undo` | Mevcut depoda uygulanan en son sandbox düzenlemesini geri alır |
 | `align inbox` | Gelen ve giden ekip arkadaşı kod incelemelerini ve düzenleme isteklerini görüntüler (`/app/inbox` ile aynıdır) |
@@ -190,7 +190,7 @@ Eksiksiz CLI referansı, satır içi `::align` oturum komutları ve isteğe bağ
 - **Kanıtları veya sonuçları doğrulamaz.** Kanıt bağlantıları bunları kimin eklediğine göre etiketlenir (`self-reported` veya `agent-reported`) ve hiçbir zaman kontrol edilmez. Align hedef okumalarını ve teslimat makbuzlarını kaydeder; ajanın çalışmasının hedefi karşılayıp karşılamadığını ölçmez.
 - **Hedef güncellemeleri ve duraklatmalar yalnızca `align` CLI üzerinden bağlı oturumlara ulaşır ve her harness için dürüst sınırlar taşır.** Güncellemeler, istekler, durdurmalar ve duraklatmalar CLI hook'ları çalıştıran Claude Code, Codex, Antigravity, Cursor ve Gemini CLI oturumlarına ulaşır (Codex barındırılan `WebSearch` aracının `PreToolUse` kancasını atlaması ve Cursor token kullanımının yerel olarak ölçülmemiş işaretlenmesi gibi bilinen sınırlamalar arayüzde açıkça gösterilir). Yalnızca MCP üzerinden bağlı bir yapay zeka uygulaması hedefleri okuyabilir, ancak Align tarafından durdurulamaz.
 - **Bir MCP uygulamasının hangi hedef sürümüne göre hareket ettiğini bilmez.** Home ve Apps ekranları bir uygulamanın en son ne zaman bağlandığını ve hedefleri en son ne zaman okuduğunu gösterir, bunları nasıl kullandığını değil.
-- **Hedef karar kayıtları kriptografik olarak imzalanmaz.** Çalışma alanı karar kayıtları harici imza olmadan Align veritabanında tutulur (aktarımlar ve Teammate Inbox onayları için kullanılan yerel donanım/passkey/yazılım onay imzalarından ayrıdır ve arayüzde veya makbuzlarda asla karıştırılmaz).
+- **Hedef karar kayıtları kriptografik olarak imzalanmaz.** Çalışma alanı karar kayıtları harici imza olmadan Align veritabanında tutulur (aktarımlar ve Teammate Inbox onayları için kullanılan yerel macOS Touch ID donanım ve Linux/SSH Ed25519 yazılım anahtarı onay imzalarından ve tarayıcı oturumu için kullanılan WebAuthn passkey'lerden ayrıdır; arayüzde veya makbuzlarda asla karıştırılmaz).
 - **Henüz hiçbir dış ekip bağımsız bir değerlendirme tamamlamamıştır.** Align, Aşama A dış pilot ekipleri için hazırlanmaktadır (bkz. [docs/HOSTING.md](../HOSTING.md) ve [docs/roadmap/active-work.md](../roadmap/active-work.md)).
 
 ---

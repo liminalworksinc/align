@@ -31,12 +31,12 @@ type Rule = {
   actions: Action[];
   draft_branch: boolean;
   source: "browser" | "device";
-  approval_assurance?: ApprovalAssurance | null;
+  approval_assurance?: ApprovalAssurance | string | null;
 };
 type Computer = {
   name: string;
   key_id: string;
-  assurance?: ApprovalAssurance;
+  assurance?: ApprovalAssurance | string | null;
   key_alg?: ApprovalKeyAlg;
 };
 type Inbox = {
@@ -52,14 +52,23 @@ type Failure = { message: string; signIn?: "required" | "again" };
 const ASSURANCE_BADGE: Record<ApprovalAssurance, { kind: "approved" | "launched" | "pending"; label: string }> = {
   "touch-id": { kind: "approved", label: "Touch ID (Secure Enclave)" },
   passkey: { kind: "launched", label: "Passkey (WebAuthn UV)" },
-  "software-key": { kind: "pending", label: "Software key (TTY confirmation)" },
+  "software-key": { kind: "pending", label: "Software key (Ed25519 TTY)" },
 };
+const UNKNOWN_ASSURANCE_BADGE = { kind: "draft" as const, label: "Unverified assurance" };
+
+function assuranceBadge(assurance: ApprovalAssurance | string | null | undefined) {
+  if (assurance === "touch-id" || assurance === "passkey" || assurance === "software-key") {
+    return ASSURANCE_BADGE[assurance];
+  }
+  return UNKNOWN_ASSURANCE_BADGE;
+}
 
 function ruleSourceLabel(rule: Rule): string {
   if (rule.source !== "device") return "Added on this page";
-  const assurance: ApprovalAssurance = rule.approval_assurance ?? "touch-id";
-  return `Approved with ${ASSURANCE_BADGE[assurance].label}`;
+  return `Approved with ${assuranceBadge(rule.approval_assurance).label}`;
 }
+
+const LIVE_POLL_MS = 10_000;
 
 const BTN_BASE =
   "inline-flex min-h-[36px] max-sm:min-h-[44px] items-center justify-center rounded-(--radius-s) border px-3.5 py-1.5 text-[14px] font-medium transition-[color,background-color,border-color,opacity] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--focus) disabled:cursor-not-allowed disabled:opacity-50";
@@ -97,6 +106,9 @@ function released(answer: unknown): string {
 function failure(status: number, code: unknown, writing: boolean): Failure {
   if (status === 401) return { message: "Sign in to open your teammate inbox.", signIn: "required" };
   if (status === 403 && code === "reauth_required") return { message: "Sign in again first. Your change was not saved.", signIn: "again" };
+  if (status === 403 && (code === "read_only" || code === "viewer_read_only")) {
+    return { message: "Viewers have read-only access and cannot use Teammate Inbox. Ask a workspace owner to change your role to Member." };
+  }
   if (status === 503) return { message: "Requests between people are not available on this server yet." };
   if (writing) return { message: "Align couldn't apply that. The list below shows the current state." };
   if (status === 404) return { message: "This inbox is not available. Check that you are a member of this workspace." };
@@ -121,16 +133,20 @@ export default function RelayInbox({
 }) {
   const [selectedWs, setSelectedWs] = useState<string | undefined>(initialWorkspace);
   const [workspaces, setWorkspaces] = useState<WsSummary[] | null>(null);
-  const [wsLoaded, setWsLoaded] = useState(Boolean(initialWorkspace));
+  const [wsLoaded, setWsLoaded] = useState(Boolean(initialWorkspace) && !me);
   const [data, setData] = useState<Inbox>();
   const [error, setError] = useState<Failure>();
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [refresh, setRefresh] = useState(0);
+  const [ruleDirection, setRuleDirection] = useState<"receive" | "send">("receive");
+  const [ruleDraft, setRuleDraft] = useState(false);
+  const [formFocused, setFormFocused] = useState(false);
+  const [formDirty, setFormDirty] = useState(false);
   const lock = useRef(false);
 
   useEffect(() => {
-    if (initialWorkspace) return;
+    if (initialWorkspace && !me) return;
     const abort = new AbortController();
     void (async () => {
       try {
@@ -139,23 +155,25 @@ export default function RelayInbox({
         if (abort.signal.aborted) return;
         if (res.ok && Array.isArray(body?.workspaces)) {
           setWorkspaces(body.workspaces);
-          if (body.workspaces.length > 0) setSelectedWs(body.workspaces[0]!.id);
-        } else {
+          if (!initialWorkspace && body.workspaces.length > 0) setSelectedWs(body.workspaces[0]!.id);
+        } else if (!initialWorkspace) {
           setError(failure(res.status, body?.error, false));
         }
       } catch {
-        if (!abort.signal.aborted) setError({ message: "Align didn't answer." });
+        if (!abort.signal.aborted && !initialWorkspace) setError({ message: "Align didn't answer." });
       } finally {
         if (!abort.signal.aborted) setWsLoaded(true);
       }
     })();
     return () => abort.abort();
-  }, [initialWorkspace]);
+  }, [initialWorkspace, me]);
 
   const workspace = initialWorkspace ?? selectedWs;
+  const activeWsSummary = workspaces?.find((w) => w.id === workspace) ?? null;
+  const isViewer = activeWsSummary?.role === "viewer";
 
   useEffect(() => {
-    if (!workspace) return;
+    if (!workspace || !wsLoaded || isViewer) return;
     const abort = new AbortController();
     void (async () => {
       try {
@@ -176,7 +194,29 @@ export default function RelayInbox({
       }
     })();
     return () => abort.abort();
-  }, [workspace, refresh]);
+  }, [workspace, wsLoaded, isViewer, refresh]);
+
+  const pauseLive = busy || formFocused || formDirty || !workspace || !wsLoaded || isViewer || Boolean(error?.signIn);
+
+  useEffect(() => {
+    if (pauseLive) return;
+    const triggerRefresh = () => {
+      if (document.visibilityState === "visible") {
+        setRefresh((n) => n + 1);
+      }
+    };
+    const timer = window.setInterval(triggerRefresh, LIVE_POLL_MS);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        setRefresh((n) => n + 1);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [pauseLive]);
 
   const reload = () => {
     setError(undefined);
@@ -212,7 +252,8 @@ export default function RelayInbox({
   function addRule(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
-    const direction = String(form.get("direction"));
+    const direction = ruleDirection;
+    setFormDirty(false);
     void write(
       "rules",
       "POST",
@@ -220,7 +261,7 @@ export default function RelayInbox({
         person_id: String(form.get("person") ?? ""),
         direction,
         actions: ACTIONS,
-        draft_branch: direction === "receive" && form.get("draft") === "on",
+        draft_branch: direction === "receive" && ruleDraft,
       },
       "Always-allowed rule saved.",
     );
@@ -255,6 +296,9 @@ export default function RelayInbox({
                 setData(undefined);
                 setError(undefined);
                 setNotice("");
+                setFormDirty(false);
+                setRuleDirection("receive");
+                setRuleDraft(false);
                 setSelectedWs(e.target.value);
               }}
             >
@@ -278,7 +322,7 @@ export default function RelayInbox({
         </p>
       )}
 
-      {error && (
+      {error && !isViewer && (
         <div className="space-y-3 rounded-(--radius-m) border border-(--st-declined)/40 bg-(--st-declined-soft) p-4">
           <p role="alert" className="text-[14px] font-medium text-(--text-1)">
             {error.message}
@@ -296,6 +340,21 @@ export default function RelayInbox({
         </div>
       )}
 
+      {isViewer && workspace && (
+        <Panel eyebrow="Read-only access" title="Teammate inbox is not available for viewers">
+          <div className="space-y-3">
+            <p className="text-[15px] text-(--text-2)">
+              You are a viewer in <strong className="text-(--text-1)">{activeWsSummary.name}</strong>. Viewers have read-only workspace access and cannot send, receive, or approve teammate inbox requests. Ask a workspace owner to change your role to Member if you need access.
+            </p>
+            <div>
+              <Link href={`/app/w/${encodeURIComponent(activeWsSummary.id)}`} className={BTN_SECONDARY}>
+                Back to workspace
+              </Link>
+            </div>
+          </div>
+        </Panel>
+      )}
+
       {wsLoaded && !workspace && !error && (
         <Panel>
           <p className="text-[15px] text-(--text-2)">
@@ -308,13 +367,13 @@ export default function RelayInbox({
         </Panel>
       )}
 
-      {workspace && !data && !error && (
+      {workspace && !isViewer && !data && !error && (
         <p role="status" className="text-[15px] text-(--text-3)">
           Loading…
         </p>
       )}
 
-      {data && (
+      {data && !isViewer && (
         <div className="space-y-5" aria-busy={busy}>
           <Panel
             eyebrow="Settings"
@@ -379,7 +438,7 @@ export default function RelayInbox({
                   <p className="text-[13px] text-(--text-3)">Verified approval keys:</p>
                   <ul className="flex flex-wrap gap-2">
                     {data.computers.map((c) => {
-                      const badge = ASSURANCE_BADGE[c.assurance ?? "touch-id"];
+                      const badge = assuranceBadge(c.assurance);
                       return (
                         <li
                           key={c.key_id}
@@ -564,8 +623,8 @@ export default function RelayInbox({
                           <p className="text-[12px] text-(--text-3)">{ruleSourceLabel(rule)}</p>
                           {rule.source === "device" && (
                             <StatusPill
-                              kind={ASSURANCE_BADGE[rule.approval_assurance ?? "touch-id"].kind}
-                              label={ASSURANCE_BADGE[rule.approval_assurance ?? "touch-id"].label}
+                              kind={assuranceBadge(rule.approval_assurance).kind}
+                              label={assuranceBadge(rule.approval_assurance).label}
                               size="s"
                             />
                           )}
@@ -587,11 +646,20 @@ export default function RelayInbox({
               )}
 
               {data.people.length > 0 && (
-                <form className="space-y-3 rounded-(--radius-m) border border-(--line) bg-(--bg-inset) p-4" onSubmit={addRule}>
+                <form
+                  className="space-y-3 rounded-(--radius-m) border border-(--line) bg-(--bg-inset) p-4"
+                  onSubmit={addRule}
+                  onFocus={() => setFormFocused(true)}
+                  onBlur={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setFormFocused(false);
+                    }
+                  }}
+                >
                   <div className="grid gap-3 sm:grid-cols-2">
                     <label className="flex min-w-0 flex-col gap-1 text-[13px] font-medium text-(--text-2)">
                       Teammate
-                      <select name="person" className={FIELD_CLASS} required>
+                      <select name="person" className={FIELD_CLASS} required onChange={() => setFormDirty(true)}>
                         {data.people.map((p) => (
                           <option key={p.id} value={p.id}>
                             {p.label}
@@ -601,16 +669,37 @@ export default function RelayInbox({
                     </label>
                     <label className="flex min-w-0 flex-col gap-1 text-[13px] font-medium text-(--text-2)">
                       Direction
-                      <select name="direction" className={FIELD_CLASS}>
+                      <select
+                        name="direction"
+                        className={FIELD_CLASS}
+                        value={ruleDirection}
+                        onChange={(e) => {
+                          const next = e.target.value === "send" ? "send" : "receive";
+                          setRuleDirection(next);
+                          if (next === "send") setRuleDraft(false);
+                          setFormDirty(true);
+                        }}
+                      >
                         <option value="receive">They can send to me</option>
                         <option value="send">I can send to them</option>
                       </select>
                     </label>
                   </div>
-                  <label className="flex min-h-[36px] items-center gap-2.5 text-[14px] text-(--text-2) max-sm:min-h-[44px]">
-                    <input type="checkbox" name="draft" className="size-4 shrink-0 accent-(--accent)" />
-                    <span>Save their edit requests on a new branch (never touches your current files)</span>
-                  </label>
+                  {ruleDirection === "receive" && (
+                    <label className="flex min-h-[36px] items-center gap-2.5 text-[14px] text-(--text-2) max-sm:min-h-[44px]">
+                      <input
+                        type="checkbox"
+                        name="draft"
+                        checked={ruleDraft}
+                        onChange={(e) => {
+                          setRuleDraft(e.target.checked);
+                          setFormDirty(true);
+                        }}
+                        className="size-4 shrink-0 accent-(--accent)"
+                      />
+                      <span>Save their edit requests on a new branch (never touches your current files)</span>
+                    </label>
+                  )}
                   <div>
                     <button type="submit" className={BTN_PRIMARY} disabled={busy}>
                       Always allow

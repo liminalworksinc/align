@@ -176,8 +176,18 @@ export function v2Problems(env: NodeJS.ProcessEnv = process.env): string[] {
   if (env.ALIGN_TEST_NOW) p.push("ALIGN_TEST_NOW is not allowed when hosted (tests only)");
   if (env.ALIGN_TEST_OAUTH_URL) p.push("ALIGN_TEST_OAUTH_URL is not allowed when hosted (tests only)");
   if (env.ALIGN_LOCAL_OWNER_EMAIL) p.push("ALIGN_LOCAL_OWNER_EMAIL is not allowed when hosted (Mode L only)");
+  const ipHeader = (env.ALIGN_TRUSTED_IP_HEADER ?? "").trim().toLowerCase();
+  if (ipHeader && !HEADER_NAME_RE.test(ipHeader)) p.push("ALIGN_TRUSTED_IP_HEADER must be a valid HTTP header name");
   p.push(...gateProblems(env));
   return p;
+}
+
+const HEADER_NAME_RE = /^[a-z0-9-]+$/;
+
+/** Header set by the trusted reverse proxy carrying the client IP (hosted only). Defaults to fly-client-ip. */
+export function trustedIpHeader(env: NodeJS.ProcessEnv = process.env): string {
+  const raw = (env.ALIGN_TRUSTED_IP_HEADER ?? "").trim().toLowerCase();
+  return raw && HEADER_NAME_RE.test(raw) ? raw : "fly-client-ip";
 }
 
 /** The public origin when hosted (validated by v2Problems), else null. */

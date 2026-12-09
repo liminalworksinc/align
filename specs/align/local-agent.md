@@ -6,10 +6,12 @@ kind: area
 
 # Local agent
 
-The local agent is the package `@liminal/align-agent` (version `0.2.0`, Node 24 or later, no runtime
+The local agent is the package `@liminal/align-agent` (version `0.3.0`, Node 24 or later, no runtime
 dependencies; see "Unsupported Node is refused with one message"). Its workspace functions have three jobs:
 
-1. **Meter locally.** It reads Claude Code transcripts and Codex rollouts on the user's machine and keeps one
+1. **Meter locally.** It reads local transcripts and rollouts across supported coding harnesses (Claude Code, Codex,
+   Antigravity, and Gemini CLI, plus plugin-reported counts for OpenCode; cloud-billed harnesses such as Cursor are
+   honestly labelled as unmetered locally) and keeps one
    ledger row per provider request, with token counts, a list-price estimate and a billing basis. This works
    offline and without signing in.
 2. **Share deliberately.** Every session is private until the user shares it, one session at a time or through
@@ -71,7 +73,7 @@ without being stored in the local ledger. This listener SHALL exclude MCP and su
 The authority rules for this path are in [transfer authorization](transfer-authorization.md), December 4 live-path
 amendment. This requirement covers where it runs and what the person types.
 
-`align v3 on` SHALL be the only step that turns the live path on for an Align supervision home. Until then the
+`align on` (compatibility alias `align v3 on`) SHALL be the step that turns the live local coordination path on for an Align supervision home, supporting multi-provider BYOK reviews (OpenAI, Anthropic, or SSRF-hardened OpenAI-compatible/local endpoints), Tier 1 zero-Docker `patch_worktree` or Tier 2 sealed-container sandboxes, local approval keys (macOS Touch ID Secure Enclave P-256 or Linux/SSH Ed25519 TTY software key), and Teammate Inbox (`/app/inbox` and zero-bytes-at-rest `/app/h/<token>` handoff invites). Until then the
 supervisor lists no v3 tool, creates no v3 file or table, and loads no v3 code; it only looks for the switch file, so
 turning v3 on takes effect within 30 seconds without restarting the supervisor. All v3 state lives in the `v3` folder
 of the supervision home: the approval key handle, the provider key (mode 0600), the local store, the exact bytes of
@@ -80,14 +82,15 @@ the supervisor records only the path of the paired agent's home and reads the si
 
 | Command | Does |
 | --- | --- |
-| `align v3 on [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]` | Sets up and turns on, after one approval window |
-| `align v3 off [--forget-keys]` | Ends every rule, stops containers, turns requests off; keeps the record |
-| `align v3 status [--json]` | Model, account label, retention, limit and spend, rules, container, hook state, requests, and how long the last approval window took to come up |
-| `align v3 pause`, `align v3 resume` | Stops everything at once; resume shows the approval window, then allows new work and restarts nothing |
-| `align v3 receipt [--since <Nh\|Nd>] [--conversation <id>] [--show <sha256>] [--json]` | What was sent, with the exact text |
-| `align v3 undo [--cwd <folder>]` | Reverses the most recent applied change in that repository |
-| `align v3 revoke <folder> \| --person <name or email> \| --all` | Ends a repository's rule, a person's rules, or all of them |
-| `align v3 limit <dollars>` | Sets the daily limit; raising it shows the approval window |
+| `align on [--provider <openai\|anthropic\|openai-compatible>] [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]` | Sets up and turns on BYOK provider, approval key, zero-Docker `patch_worktree` or sealed-container sandbox, and Teammate Inbox |
+| `align off [--forget-keys]` | Ends every rule, stops containers, turns requests off; keeps the record |
+| `align status [--json]` | Unified read-only summary across paired workspaces, hooks, BYOK provider, limits, rules, sandbox tier, Teammate Inbox, and approval window latency |
+| `align ask <email> <cwd> <prompt> [--change]` | Sends a redacted review or edit request to a teammate or mints a zero-bytes-at-rest `/app/h/<token>` handoff invite link |
+| `align pause`, `align resume` | Stops everything at once; resume shows the approval window, then allows new work and restarts nothing |
+| `align sent [--since <Nh\|Nd>] [--conversation <id>] [--show <sha256>] [--share-card <id>] [--json]` | What was sent, with exact bytes (`--show`) or zero-code Markdown PR safety receipt (`--share-card`); alias `align receipt` |
+| `align undo [--cwd <folder>]` | Reverses the most recent applied sandbox change in that repository |
+| `align revoke <folder> \| --person <name or email> \| --all` | Ends a repository's rule, a person's rules, or all of them |
+| `align limit <dollars>` | Sets the daily limit; raising it shows the approval window |
 | `align v3 requests [--json]` | Requests received and sent, and the people with a standing rule |
 | `align v3 approve <id>`, `decline <id>`, `withdraw <id>` | Answers a waiting request, or takes back one that was sent |
 | `align v3 drafts <name or email> on\|off` | Lets change requests from one person be drafted as a branch |
@@ -155,8 +158,8 @@ fails when a test fails or was skipped.
 
 | Command | Purpose | Needs sign-in |
 | --- | --- | --- |
-| `align login [--server <url>] [--name <device name>]` | Pair this device (device-code flow, key-bound tokens; approving needs a recent sign-in) | — |
-| `align logout` | Revoke this device on the server (which ends its shared sessions there); wipe tokens and the device key; end this machine's shares | — |
+| `align login [--server <url>] [--name <device name>]` | Pair this device (device-code flow, key-bound tokens; approving needs a recent sign-in) | - |
+| `align logout` | Revoke this device on the server (which ends its shared sessions there); wipe tokens and the device key; end this machine's shares | - |
 | `align status` | Identity, last sync, hook install state and hash, outbox, shares, unpriced rows, latches | no |
 | `align sessions [--all] [--json]` | Local sessions with tokens, basis and list-price estimate | no |
 | `align goals [--workspace <name\|id>] [--refresh] [--json]` | Cached goal feed (`--refresh` refetches) | for `--refresh` |
@@ -178,7 +181,7 @@ fails when a test fails or was skipped.
 | `align steering status [--workspace <name\|id>]` | The steering switch, lines shown this week, lines waiting to be reported | no |
 | `align budget [--team <name>] [--workspace <name\|id>]` | Read the folder team budget and spend estimates | yes |
 | `align budget request --amount <USD> --reason <text> [--goal <ref>] [--team <name>] [--session <ref> ...] [--workspace <name\|id>]` | File a budget request that always waits for a person | yes |
-| `align install [--claude] [--codex] [--dry-run]` | Install hooks (both harnesses when no flag is given) | no |
+| `align install [--claude] [--codex] [--antigravity] [--cursor] [--gemini] [--dry-run]` | Install hooks for detected coding harnesses (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, plus OpenCode adapter) | no |
 | `align uninstall [--purge]` | Remove Align's hooks; `--purge` also deletes `ALIGN_HOME` | no |
 | `align sync [--hook] [--settle <ms>]` | One pass: spool, transcripts, outbox, directives, usage, feeds, activity | uploads need it |
 | `align doctor` | Health checks and hook latency | no |
@@ -234,7 +237,7 @@ workspace token ever reaches the agent.
 
 The `align` CLI SHALL print its help for `align`, `align help`, `--help` or `-h`, and for `align <command> --help`
 (or `-h`, before any `--`) that command's lines of it (plus the `<session>` note when they name one), exit 0, never
-`no session matches "--help"` (cycle 11, section 5), print `0.2.0` for
+`no session matches "--help"` (cycle 11, section 5), print `0.3.0` for
 `align version` or `--version`, report errors on stderr as `align: <message>`, and exit 2 for the usage errors it
 detects itself (such as an unknown command, not being signed in for a command that needs it, a missing, unmatched or ambiguous `<session>`, a missing `--goal`, an unknown
 workspace, a non-bindable goal, `align bind` on a session that was never shared, sharing a session that is already
@@ -859,7 +862,7 @@ whose share ends at a sign-out SHALL expire here ("The developer answers request
 
 ### Requirement: Status, latch and doctor diagnostics
 
-The `align status` command SHALL print, offline, `Align 0.2.0  home <ALIGN_HOME>` followed by exactly one `Identity:`
+The `align status` command SHALL print, offline, `Align 0.3.0  home <ALIGN_HOME>` followed by exactly one `Identity:`
 line (signed in or out, never both; a two-logins note is a `Pairing:` line of its own after it, E2E-AGENT cycle 10
 C10-1) (the name
 and email as the last `GET /api/v2/me` gave them, not as at pairing, and the device as `device <name> (<id>)`; when signed out, why in words, from the refusal's

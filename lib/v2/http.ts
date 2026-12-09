@@ -1,8 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { connection } from "next/server";
 import { config, hostAllowed } from "../config";
-import { clientOf } from "../ratelimit";
+import { clientNet } from "../ratelimit";
 import { getAuth, isRecentSignIn, reauthMessage } from "./auth";
-import { publicOrigin } from "./config";
+import { publicOrigin, trustedIpHeader } from "./config";
 import { deviceFromAccessToken, userById, type DevicePrincipal, type UserRef } from "./devices";
 import { HttpError, V2Error, badRequest } from "./errors";
 import { ready } from "./init";
@@ -24,13 +25,56 @@ export type Principal = DevicePrincipal | WebPrincipal;
 type Params = Record<string, string>;
 type Handler<P extends Params> = (req: Request, params: P) => Promise<unknown>;
 
-/** Hosted logs carry no request data: an error's message can quote a body or a path, so only its name is kept. */
-function logServerError(e: unknown) {
-  if (config().hosted) console.error("Server error:", (e as Error)?.name ?? "unknown");
-  else console.error(e);
+const SAFE_REQ_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const STATIC_ROUTE_SEGMENTS = new Set([
+  "api", "v2", "v3", "oauth", "mcp", "workspaces", "goals", "sessions", "invites", "handoff-invites",
+  "requests", "rules", "poll", "health", "me", "devices", "teams", "pods", "budgets", "spend", "relay",
+  "directory", "account", "approval-key", "confirm", "accept", "upload", "claim", "stream", "activity",
+  "excerpts", "analysis", "findings", "directives", "receipts", "epochs", "steering", "asks", "alignments",
+  "changes", "change-requests", "evidence", "readings", "expectations", "outcomes", "reallocations",
+  "data-sharing", "access-requests", "self", "work-signals", "model-check", "command-reading", "approve",
+  "apps", "members", "audit", "home", "passkeys", "sign-out-everywhere", "restore", "deleted", "token",
+  "authorize", "refresh",
+]);
+
+function safeRoutePath(req?: Request): string | undefined {
+  if (!req) return undefined;
+  try {
+    return new URL(req.url).pathname
+      .split("/")
+      .map((seg) => (!seg || STATIC_ROUTE_SEGMENTS.has(seg) ? seg : ":id"))
+      .join("/");
+  } catch {
+    return undefined;
+  }
 }
 
-/** Wrap a v2 route: waits for the database, maps errors, logs nothing about the request when hosted. */
+function safeRequestId(req?: Request): string {
+  const raw = req?.headers.get("fly-request-id") ?? req?.headers.get("x-request-id");
+  return raw && SAFE_REQ_ID_RE.test(raw) ? raw : randomUUID();
+}
+
+/** Hosted logs carry no secrets or PII: an error's message can quote a body or a token, so only safe metadata is kept. */
+function logServerError(e: unknown, req?: Request) {
+  const err = e as { name?: unknown; code?: unknown; errcode?: unknown } | null;
+  const errorName = typeof err?.name === "string" ? err.name : "unknown";
+  const sqliteCode = typeof err?.errcode === "number"
+    ? err.errcode
+    : typeof err?.code === "string" && /^(?:SQLITE_|ERR_SQLITE)/.test(err.code)
+      ? err.code
+      : undefined;
+  const meta = {
+    requestId: safeRequestId(req),
+    method: req?.method,
+    route: safeRoutePath(req),
+    error: errorName,
+    ...(sqliteCode !== undefined ? { sqliteCode } : {}),
+  };
+  if (config().hosted) console.error("Server error:", JSON.stringify(meta));
+  else console.error("Server error:", JSON.stringify(meta), e);
+}
+
+/** Wrap a v2 route: waits for the database, maps errors, logs safe structured diagnostics on 500s. */
 export function route<P extends Params = Params>(fn: Handler<P>) {
   return async (req: Request, ctx: { params: Promise<P> }): Promise<Response> => {
     await connection();
@@ -45,7 +89,7 @@ export function route<P extends Params = Params>(fn: Handler<P>) {
         return Response.json({ ...(e.extra ?? {}), error: e.code, message: e.message }, { status: e.status, headers: wait });
       }
       if (e instanceof HttpError) return Response.json({ error: "bad_request", message: e.message }, { status: e.status });
-      logServerError(e);
+      logServerError(e, req);
       return Response.json({ error: "server_error", message: "Server error" }, { status: 500 });
     }
   };
@@ -79,10 +123,10 @@ export function rejectBrowser(req: Request) {
 }
 
 /** Device credential. 401 invalid_token for a missing, unknown, expired or revoked token. */
-export function deviceAuth(req: Request): DevicePrincipal {
+export async function deviceAuth(req: Request): Promise<DevicePrincipal> {
   rejectBrowser(req);
   const t = bearerOf(req);
-  const p = t ? deviceFromAccessToken(t) : null;
+  const p = t ? await deviceFromAccessToken(t) : null;
   if (!p) throw new V2Error(401, "invalid_token", "Sign in again with align login");
   return p;
 }
@@ -274,5 +318,7 @@ export function originOf(req: Request): string {
   return `http://${req.headers.get("host") || "127.0.0.1"}`;
 }
 
-/** The client key for limits: Fly-Client-IP when hosted (IPv6 keyed by its /64), else one local key (lib/ratelimit.ts). */
-export const clientKey = clientOf;
+/** The client key for limits: trusted proxy IP header when hosted (default Fly-Client-IP; IPv6 keyed by /64), else one local key. */
+export function clientKey(req: Request): string {
+  return config().hosted ? `ip:${clientNet(req.headers.get(trustedIpHeader()) ?? "unknown")}` : "local";
+}

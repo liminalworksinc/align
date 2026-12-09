@@ -117,26 +117,42 @@ export function presenceFor(pp: PolicyPrincipal, nowMs = Date.now()): GoalPresen
      ORDER BY s.started_at, s.session_key`,
     pp.wsId,
   );
-  const latest = (key: string) => {
-    const d = all<{ kind: string; created_at: string; delivery: string | null }>(
-      `SELECT d.kind, d.created_at,
-         (SELECT r.state FROM v2_receipts r WHERE r.ws_id = t.ws_id AND r.directive_id = d.id AND r.session_key = t.session_key
-          ORDER BY CASE r.state WHEN 'enforced' THEN 3 WHEN 'applied' THEN 2 ELSE 1 END DESC LIMIT 1) AS delivery
-       FROM v2_directive_targets t JOIN v2_directives d ON d.ws_id = t.ws_id AND d.id = t.directive_id
-       WHERE t.ws_id = ? AND t.session_key = ? ORDER BY d.seq DESC LIMIT 1`,
+  const activeRows = rows.filter((r) => readable.has(r.goal_id) && !!r.heard && r.heard >= since);
+  const myKeys = [...new Set(activeRows.filter((r) => r.user_id === pp.userId).map((r) => r.session_key))];
+  const latestBySession = new Map<string, { kind: string; at: string; delivery: Delivery }>();
+  const BATCH = 400;
+  for (let i = 0; i < myKeys.length; i += BATCH) {
+    const slice = myKeys.slice(i, i + BATCH);
+    const marks = slice.map(() => "?").join(",");
+    const dirs = all<{ session_key: string; kind: string; created_at: string; delivery: string | null }>(
+      `SELECT session_key, kind, created_at, delivery FROM (
+         SELECT t.session_key, d.kind, d.created_at,
+           (SELECT r.state FROM v2_receipts r WHERE r.ws_id = t.ws_id AND r.directive_id = d.id AND r.session_key = t.session_key
+            ORDER BY CASE r.state WHEN 'enforced' THEN 3 WHEN 'applied' THEN 2 ELSE 1 END DESC LIMIT 1) AS delivery,
+           ROW_NUMBER() OVER (PARTITION BY t.session_key ORDER BY d.seq DESC) AS rn
+         FROM v2_directive_targets t JOIN v2_directives d ON d.ws_id = t.ws_id AND d.id = t.directive_id
+         WHERE t.ws_id = ? AND t.session_key IN (${marks})
+       ) WHERE rn = 1`,
       pp.wsId,
-      key,
-    )[0];
-    return d ? { kind: d.kind, at: d.created_at, delivery: (d.delivery ?? "sent") as Delivery } : null;
-  };
+      ...slice,
+    );
+    for (const d of dirs) {
+      latestBySession.set(d.session_key, { kind: d.kind, at: d.created_at, delivery: (d.delivery ?? "sent") as Delivery });
+    }
+  }
   const by = new Map<string, GoalPresence>();
-  for (const r of rows) {
-    if (!readable.has(r.goal_id) || !r.heard || r.heard < since) continue;
+  for (const r of activeRows) {
     const paused = !!r.agent_stopped || r.state === "suspended" || held.has(r.goal_id);
     const p = by.get(r.goal_id) ?? { goal_id: r.goal_id, working: 0, paused: 0, mine: [] };
     if (paused) p.paused++;
     else p.working++;
-    if (r.user_id === pp.userId) p.mine.push({ id: sha256hex(`${pp.wsId}\0presence\0${r.session_key}`).slice(0, 12), state: paused ? "paused" : "working", directive: latest(r.session_key) });
+    if (r.user_id === pp.userId) {
+      p.mine.push({
+        id: sha256hex(`${pp.wsId}\0presence\0${r.session_key}`).slice(0, 12),
+        state: paused ? "paused" : "working",
+        directive: latestBySession.get(r.session_key) ?? null,
+      });
+    }
     by.set(r.goal_id, p);
   }
   return goals.filter((g) => by.has(g.id)).map((g) => by.get(g.id)!);

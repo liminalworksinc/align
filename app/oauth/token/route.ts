@@ -1,5 +1,5 @@
 import { config } from "@/lib/config";
-import { clientOf } from "@/lib/ratelimit";
+import { clientKey } from "@/lib/v2/http";
 import { authorityOf, exchange, TokenError } from "@/lib/oauth/server";
 import { takeOAuthCall } from "@/lib/oauth/limits";
 import { ready } from "@/lib/v2/init";
@@ -7,16 +7,34 @@ import { ready } from "@/lib/v2/init";
 // OAuth token endpoint: authorization_code (PKCE) and refresh_token for public clients. Called by the app's servers
 // (Claude, ChatGPT) or its CLI (Claude Code, Codex), never by a page on this site, so there is no cookie and no CSRF.
 const headers = { "cache-control": "no-store", pragma: "no-cache" };
+const MAX_TOKEN_BODY_BYTES = 8 * 1024;
+
+async function readBoundedText(req: Request, max: number): Promise<string> {
+  if (Number(req.headers.get("content-length") || 0) > max) throw new TokenError("invalid_request", "Request too large");
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel().catch(() => undefined);
+      throw new TokenError("invalid_request", "Request too large");
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
 
 export async function POST(req: Request) {
   try {
     const authority = authorityOf(req);
     if (!authority.valid) throw new TokenError("invalid_target", "Use the server’s public address to connect Align.");
-    takeOAuthCall(clientOf(req), "token");
+    takeOAuthCall(clientKey(req), "token");
     const type = (req.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
-    if (Number(req.headers.get("content-length") || 0) > 8 * 1024) throw new TokenError("invalid_request", "Request too large");
-    const text = await req.text();
-    if (text.length > 8 * 1024) throw new TokenError("invalid_request", "Request too large");
+    const text = await readBoundedText(req, MAX_TOKEN_BODY_BYTES);
     let form: URLSearchParams;
     if (type === "application/x-www-form-urlencoded") form = new URLSearchParams(text);
     else if (type === "application/json") {

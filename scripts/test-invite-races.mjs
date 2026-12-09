@@ -34,7 +34,8 @@ registerHooks({
 });
 
 const db = await import("../lib/v2/db.ts");
-const { acceptInvite, memberPrincipal } = await import("../lib/v2/workspaces.ts");
+const { acceptInvite, createInvite, memberPrincipal } = await import("../lib/v2/workspaces.ts");
+const { createGoal } = await import("../lib/v2/goals.ts");
 const { setDataRestriction } = await import("../lib/v2/data-sharing.ts");
 const { sha256hex } = await import("../lib/v2/ids.ts");
 const RealDate = Date;
@@ -261,6 +262,37 @@ await test("LIM-2526: a restriction write checks owner permission after waiting 
   refused(await f.release(result), 403, "owner_only");
   assert.deepEqual(f.effects(), before);
   assert.equal(db.get("SELECT 1 FROM v2_data_restrictions"), undefined);
+});
+
+await test("issue #76: createInvite rechecks the member+pending-invite cap inside the write transaction", async f => {
+  process.env.ALIGN_MAX_MEMBERS = "3";
+  const owner = memberPrincipal("test-ws", "test-owner");
+  const first = f.startWrite(() => createInvite(owner, "new1@example.test", "member"));
+  const second = f.startWrite(() => createInvite(owner, "new2@example.test", "member"));
+  f.holder.exec("COMMIT");
+  const r1 = await f.release(first);
+  assert.equal(r1.error, undefined);
+  const r2 = await f.release(second);
+  refused(r2, 403, "member_cap");
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM v2_invites WHERE ws_id = 'test-ws'").n, 2);
+});
+
+await test("issue #77: createGoal rechecks the 1,000-goal cap inside the write transaction", async f => {
+  const owner = memberPrincipal("test-ws", "test-owner");
+  const at = new Date().toISOString();
+  for (let i = 0; i < 999; i++) {
+    f.holder.prepare(
+      "INSERT INTO v2_goals (id, ws_id, owner_id, pod_id, visibility, version, title, measures_json, anchors_json, status, created_at, updated_at) VALUES (?, 'test-ws', 'test-owner', NULL, 'workspace', 1, ?, '[]', '{}', 'active', ?, ?)",
+    ).run(`g_seed_${i}`, `Goal ${i}`, at, at);
+  }
+  const first = f.startWrite(() => createGoal(owner, { title: "Goal 999" }));
+  const second = f.startWrite(() => createGoal(owner, { title: "Goal 1000" }));
+  f.holder.exec("COMMIT");
+  const r1 = await f.release(first);
+  assert.equal(r1.error, undefined);
+  const r2 = await f.release(second);
+  refused(r2, 409, "too_many_goals");
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM v2_goals WHERE ws_id = 'test-ws'").n, 1000);
 });
 
 console.log(`\ntest-invite-races: ${pass} passed, ${fail} failed`);
