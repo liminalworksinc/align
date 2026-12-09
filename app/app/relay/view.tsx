@@ -347,7 +347,7 @@ export default function RelayInbox({
               You are a viewer in <strong className="text-(--text-1)">{activeWsSummary.name}</strong>. Viewers have read-only workspace access and cannot send, receive, or approve teammate inbox requests. Ask a workspace owner to change your role to Member if you need access.
             </p>
             <div>
-              <Link href={`/app/w/${workspace}`} className={BTN_SECONDARY}>
+              <Link href={`/app/w/${encodeURIComponent(activeWsSummary.id)}`} className={BTN_SECONDARY}>
                 Back to workspace
               </Link>
             </div>
