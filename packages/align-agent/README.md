@@ -6,7 +6,7 @@ The local CLI and coding-app integration for Align (`0.3.0`): the `align` CLI, o
 
 - **Zero runtime dependencies** (Node.js 24+: `node:sqlite`, `node:crypto`, `fetch`).
 - **No daemon required for workspace sync:** hooks read only local files and, at most every 10 to 30 seconds, start a short `align sync` in the background that makes one pass and exits. The optional Align background service (`align supervise`) runs in the foreground or as an opt-in background user service.
-- **Local-first privacy:** provider traffic never passes through Align. Sessions stay private until you share one, and only shared sessions ever reach the server.
+- **Local-first workspace sharing:** only explicitly shared sessions reach the workspace server. Optional local supervision can read transcripts and store prompts, tool arguments, results and evidence in its separate local ledger. Optional provider proxy, decision models and BYOK reviews have their own data paths. See [existing-harness evaluation and cleanup](../../docs/user/evaluate-existing-harness.md#data-and-cleanup).
 
 **Contents:** [Quick start & install](#install) · [Isolated reviews & Teammate inbox](#isolated-code-reviews-sandbox-edits-and-teammate-inbox) · [Commands](#commands) · [How updates reach a session](#how-updates-reach-a-session) · [Local supervision](#align-background-service-local-supervision) · [Session analysis & sharing](#session-analysis) · [Team budgets](#team-budgets) · [State & privacy rules](#privacy-rules-in-code) · [Development](#development)
 
@@ -14,15 +14,18 @@ The local CLI and coding-app integration for Align (`0.3.0`): the `align` CLI, o
 
 ## Install
 
-Requires **Node.js 24 or later**.
+Requires **Node.js 24 or later**. A published tarball or Homebrew install is CLI-only and may lag source changes on `main`; compare the [release commit](https://github.com/liminalworksinc/align/releases) with the docs revision. Inspect the [existing-harness evaluation guide](../../docs/user/evaluate-existing-harness.md) before modifying an existing setup.
 
 ### From a local checkout
 
 ```sh
 cd packages/align-agent
 npm ci && npm run build
-node dist/cli.js install
+node dist/cli.js --version
+node dist/cli.js install --claude --dry-run  # example; inspect the planned changes
+# Optional workspace pairing, after starting a local server:
 node dist/cli.js login --dev      # local server at http://127.0.0.1:3100
+node dist/cli.js install --claude # only after reviewing the preview
 ```
 
 ### From a published release tarball
@@ -32,9 +35,8 @@ Once release `agent-v<version>` is published (and `AGENT_RELEASE` in `lib/paste-
 ```sh
 curl -fsSLO https://github.com/liminalworksinc/align/releases/download/agent-v<version>/liminal-align-agent-<version>.tgz \
   && echo '<sha256>  liminal-align-agent-<version>.tgz' | shasum -a 256 -c \
-  && npm install --global --prefix "$HOME/.local" ./liminal-align-agent-<version>.tgz \
-  && "$HOME/.local/bin/align" install \
-  && "$HOME/.local/bin/align" login
+  && npm install --global --prefix "$HOME/.local" ./liminal-align-agent-<version>.tgz
+"$HOME/.local/bin/align" --version
 ```
 
 ### Pairing (`align login`)
@@ -83,7 +85,7 @@ align drafts <person> on  # save a teammate's edit requests on a new `align/*` d
 align off                 # end all saved permissions and stop every isolated sandbox
 ```
 
-Every transfer and action is confirmed locally via macOS Touch ID (Secure Enclave P-256) or Linux/SSH Ed25519 TTY software key (WebAuthn passkeys are used for browser sign-in) unless covered by a saved permission you created, runs inside an isolated zero-Docker `patch_worktree` or sealed container sandbox, and is logged locally. The older `align v3 <subcommand>` prefix remains available as a compatibility alias for all of these commands.
+Supported review/edit and handoff transfers require local approval or an applicable saved permission. macOS Touch ID uses a Secure Enclave P-256 key; Linux/SSH Ed25519 TTY uses a software key and requires explicit opt-in in current source. WebAuthn passkeys are for browser sign-in. Tier 1 `patch_worktree` is patch-only; Tier 2 is opt-in sealed-container execution. Inspect recorded transfer receipts and the active tier before relying on them. The older `align v3 <subcommand>` prefix remains available as a compatibility alias for all of these commands.
 
 ---
 
@@ -176,7 +178,7 @@ The same `align` build can keep a local execution ledger and show session briefs
 ### Setup and MCP registration
 
 - Run `align install` for shared Claude Code and Codex hooks, then `align supervise install` for the local runtime and MCP registration. Start in the foreground with `align supervise up`, or pass `--start` during installation to activate the background user service. Check health with `align supervise brief` or `align supervise doctor`.
-- Stores its ledger in `~/.align-local` by default (override via `ALIGN_SUPERVISION_HOME`, including when launching your coding app). The CLI and optional stdio MCP command `align supervise mcp-stdio` connect over the user's private Unix socket.
+- Stores its ledger in `~/.align-local` by default (override via `ALIGN_SUPERVISION_HOME`, including when launching your coding app). The CLI and optional stdio MCP command `align supervise mcp-stdio` connect over the user's private Unix socket. Raw execution events use default 7/14/30-day retention classes; daily rollups and selected records are not removed by that expiry. `align supervise retention status` shows coverage. Supervision uninstall retains the ledger; see [data and cleanup](../../docs/user/evaluate-existing-harness.md#data-and-cleanup).
 - Registers local MCP as `align-supervise` in detected Claude Code, Codex, and Antigravity installs alongside any hosted `align` MCP (pass `--no-mcp` to skip). Also registers passive hooks for detected Antigravity and OpenCode installs.
 - Workspace hooks decide stop and hold first, then forward passive observations when the background service is running. Supervision reads supported local transcripts and captures prompts, tool arguments, and results into the local ledger (briefs, execution history, spend, steering provenance, and retention); workspace sync keeps its own sharing rules.
 

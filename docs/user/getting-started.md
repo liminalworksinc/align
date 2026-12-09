@@ -10,6 +10,8 @@ The local `align` CLI (`0.3.0`) pairs your computer, delivers launched goal upda
 
 ## Installation
 
+If you already operate agents, start with the [existing-harness evaluation guide](evaluate-existing-harness.md). It separates source inspection, local observation and optional active controls. Published CLI packages and `main` may differ even when version strings match; use docs for the revision you run.
+
 Align runs from the repository root and requires Node.js 24 or later. See the [root README](../../README.md) for full local mode and hosted mode configuration details. Standalone packaging and service distribution are tracked in [active work](../roadmap/active-work.md).
 
 ### Run the web app in local mode
@@ -27,26 +29,28 @@ For hosted mode deployments (`HOSTED=1`), set `ALIGN_HOSTS`, `ALIGN_PUBLIC_ORIGI
 
 ### Install and pair the `align` CLI
 
-Install the `align` CLI with Homebrew on macOS (`brew install liminalworksinc/tap/align`), the one-line installer (`curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash`), or from a local checkout:
+Homebrew (`brew install liminalworksinc/tap/align`) installs the released CLI only, not a web app. To install both, review the full installer as described in the [root quickstart](../../README.md#quick-start). For source/CLI parity you can build directly from the app checkout:
 
 ```sh
 cd packages/align-agent
 npm ci && npm run build
+node dist/cli.js --version
+node dist/cli.js install --claude --dry-run             # example, preview one adapter
 node dist/cli.js login --server http://127.0.0.1:3100   # approve the code at /app/device
-node dist/cli.js install                                # install hooks for detected harnesses
+node dist/cli.js install --claude                       # install only after reviewing
 ```
 
 To remove hooks and sign out later, run `align uninstall` and `align logout`.
 
 ### Turn on BYOK reviews, zero-Docker or container sandbox edits, and Teammate inbox
 
-Once paired, turn on local coordination with:
+Optional: if you want review, edit and handoff capabilities in addition to workspace coordination, turn them on explicitly after reviewing provider, approval and data boundaries. You do not need this step to inspect the sample workspace or a local supervision brief:
 
 ```sh
 align on
 ```
 
-`align on` walks through local approval setup (macOS Touch ID Secure Enclave P-256 or Linux/SSH Ed25519 TTY software key, confirmed in your browser at `/app/approval-key`), your BYOK provider (Anthropic, OpenAI, or a local OpenAI-compatible endpoint), zero-Docker Tier 1 (`patch_worktree`) or optional Tier 2 sealed-container sandbox setup, and Teammate inbox linking. You can inspect or control it at any time with top-level commands:
+`align on` walks through local approval setup (macOS Touch ID Secure Enclave P-256 or Linux/SSH Ed25519 TTY software key with explicit opt-in in current source, confirmed in your browser at `/app/approval-key`), your BYOK provider (Anthropic, OpenAI, or a local OpenAI-compatible endpoint), zero-Docker Tier 1 (`patch_worktree`) or optional Tier 2 sealed-container sandbox setup, and Teammate inbox linking. You can inspect or control it at any time with top-level commands:
 
 - `align status` to check active settings, limits, saved permissions, and connected hooks.
 - `align doctor` to verify local state stores, harness hook probes, and approval key status.
