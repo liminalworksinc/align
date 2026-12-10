@@ -42,7 +42,7 @@ Already running your own agent harness, rules, or memory? You do not need to rep
 | **Coordinate** | Versioned goals, proposal decisions, launch receipts, team visibility and explicit sharing | [Run the local web app](#quick-start) |
 | **Control (optional)** | Supported goal holds, steering, guardrails, approved reviews and sandboxed edits | [CLI and approval setup](packages/align-agent/README.md) |
 
-**Source versus release.** This README describes the source tree you are viewing. The [published CLI releases](https://github.com/liminalworksinc/align/releases) are immutable snapshots; an installed CLI can lag behind `main` even if the version string is unchanged. Check the release commit and use documentation for that revision. Translated READMEs may lag the English guide. No independent external evaluation has been completed yet.
+**Source versus release.** This README describes the source tree you are viewing. The [published CLI releases](https://github.com/liminalworksinc/align/releases) are immutable snapshots; an installed CLI can lag behind `main` even if the version string is unchanged. Check the release commit and use documentation for that revision. Localized READMEs summarize the same adoption paths and boundaries; use the English guide and revision-matched source for the complete reference. No independent external evaluation has been completed yet.
 
 ## See it in action
 
@@ -79,7 +79,7 @@ Coding agents move fast, and plans change faster. Without a shared control layer
 | Pain point | Without Align | With Align |
 | --- | --- | --- |
 | **Agent drift** | Plan changes sit in Slack or Notion while running sessions keep building the old spec. | Versioned goals, explicit approval sets, goal-read and delivery records, and replan, hold or stop directives on supported hook paths. |
-| **YOLO edits & reviews** | One-off shell runs mutate your working tree with no audit trail or rollback. | Multi-provider BYOK reviews (Anthropic, OpenAI, or local OpenAI-compatible endpoints), patch-worktree edits or opt-in sealed-container execution, local approval or applicable saved permissions, transfer receipts (`align sent --share-card <id>`), and supported undo. |
+| **YOLO edits & reviews** | One-off shell runs mutate your working tree with no audit trail or rollback. | Multi-provider BYOK reviews (Anthropic, OpenAI, or local OpenAI-compatible endpoints), patch-worktree edits or opt-in sealed-container execution, local approval or applicable saved permissions, transfer receipts (`align sent --share-card <sha256>`), and supported undo. |
 | **Invisible spend** | No visibility into which goals burn tokens or when a team crosses its monthly budget. | Local transcript metering at list price (with honest unmetered labels where a harness is cloud-opaque), goal-level agent-time target shares, and monthly team budgets with 80% / 100% notices. |
 | **Slack copy-paste reviews** | Teammates trade patches over chat and step on each other's working files. | Multiplayer **Teammate Inbox** (`/app/inbox`) and zero-bytes-at-rest `/app/h/<token>` handoff invite links to approve once, save permissions, or land incoming edits onto a new draft branch (`align drafts`). |
 
@@ -104,11 +104,11 @@ The following describes implemented paths in this source tree, not a promise tha
   </tr>
   <tr>
     <td><b>Multi-provider BYOK, patch worktrees &amp; cross-OS approval</b></td>
-    <td>Run <code>align on</code> with <b>Anthropic</b>, <b>OpenAI</b>, or <b>local / OpenAI-compatible</b> BYOK endpoints using direct provider connections (or a configured local endpoint). Tier 1 (<code>patch_worktree</code>) supports patch-only draft-branch edits without Docker; Tier 2 sealed-container execution is opt-in (<code>align sandbox setup</code>). Supported transfers require a local approval or an applicable saved permission via <b>macOS Touch ID</b> (Secure Enclave P-256) or Linux/SSH <b>Ed25519 TTY software key</b> (with <b>WebAuthn passkeys</b> for browser sign-in), records transfer receipts in <code>align sent</code>, exports PR-ready Markdown cards via <code>align sent --share-card</code>, supports spend limits with <code>align limit</code>, and can reverse the most recent supported applied change with <code>align undo</code>.</td>
+    <td>Run <code>align on</code> with <b>Anthropic</b>, <b>OpenAI</b>, or <b>local / OpenAI-compatible</b> BYOK endpoints using direct provider connections (or a configured local endpoint). Tier 1 (<code>patch_worktree</code>) supports patch-only draft-branch edits without Docker; Tier 2 sealed-container execution is opt-in (<code>align sandbox setup</code>). Supported transfers use local approval or an applicable saved permission. Local approval uses <b>macOS Touch ID</b> (Secure Enclave P-256) or an explicitly enabled Linux/SSH <b>Ed25519 TTY software key</b>; <b>WebAuthn passkeys</b> are for browser sign-in. Inspect recorded receipts with <code>align sent</code>, export Markdown cards with <code>align sent --share-card</code>, configure spend limits with <code>align limit</code>, and reverse supported applied changes with <code>align undo</code>.</td>
   </tr>
   <tr>
     <td><b>Multiplayer Teammate Inbox &amp; <code>/app/h/&lt;token&gt;</code> handoffs</b></td>
-    <td>Send and receive code reviews and edit requests across teammates with <code>align ask</code>, <code>/app/inbox</code>, or <code>align inbox</code>. Share zero-bytes-at-rest <code>/app/h/&lt;token&gt;</code> handoff invite links with teammates who are not yet in your workspace (no source payload uploaded by the invite alone), approve once, save a repo/teammate permission, decline, or land incoming edits onto a fresh draft branch (<code>align drafts</code>) without touching your working tree.</td>
+    <td>Send and receive code reviews and edit requests across teammates with <code>align ask</code>, <code>/app/inbox</code>, or <code>align inbox</code>. Share zero-bytes-at-rest <code>/app/h/&lt;token&gt;</code> handoff invite links with teammates who are not yet in your workspace (no source payload uploaded by the invite alone; recipient, redacted summary and payload metadata go to the workspace server), approve once, save a repo/teammate permission, decline, or land incoming edits onto a fresh draft branch (<code>align drafts</code>) without touching your working tree.</td>
   </tr>
   <tr>
     <td><b>Agent-time allocation &amp; team budgets</b></td>
@@ -172,19 +172,28 @@ The app binds to `127.0.0.1:3100` by default. On first start, it serves the publ
 
 ### B. CLI only (existing server or local supervision)
 
+Choose **one** CLI-only method.
+
 ```sh
 # macOS: published CLI and optional macOS approval helper
 brew install liminalworksinc/tap/align
+```
 
-# macOS / Linux: use the reviewed installer from above, but only the pinned release assets
+Or use the reviewed installer from path A (macOS / Linux):
+
+```sh
 bash align-install.sh --cli-only --dry-run
 bash align-install.sh --cli-only
+```
 
+After either installation, inspect the installed build and state:
+
+```sh
 align --version
 align doctor
 ```
 
-Choose Homebrew **or** the CLI-only installer. The installer verifies the release checksums it pins; inspect [release metadata](https://github.com/liminalworksinc/align/releases) and verify build provenance when appropriate. These installs do not create `~/.align-app`; use path A or an existing compatible server for workspace features.
+`align doctor` can report missing optional setup on a new account. The installer verifies the release checksums it pins; inspect [release metadata](https://github.com/liminalworksinc/align/releases) and verify build provenance when appropriate. These installs do not create `~/.align-app`; use path A or an existing compatible server for workspace features.
 
 ### Connect one harness when ready
 
@@ -220,8 +229,8 @@ Top-level commands for local coordination, privacy, budgets, and teammate workfl
 | `align supervise brief --window 7d` | Read a seven-day local execution brief from the running supervision service |
 | `align supervise retention status` | Inspect local raw-event retention and coverage |
 | `align on` | Configure cross-OS approval (macOS Touch ID or Linux/SSH Ed25519 TTY), BYOK provider (Anthropic / OpenAI / local), zero-Docker or sealed-container sandbox, and Teammate Inbox |
-| `align ask <email> <cwd> <prompt>` | Send a redacted review or `--change` request to a teammate or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link |
-| `align sent` | Inspect recorded review and coordination transfer receipts (`align sent --show <sha256>` prints recorded bytes; `align sent --share-card <id>` prints a zero-code Markdown PR receipt) |
+| `align ask <email> [--cwd <dir>] [--files <path>] <summary>` | Create a redacted review or `--change` handoff invite; choose attachments with `--files` and the repository with `--cwd` |
+| `align sent` | Inspect recorded review and coordination transfer receipts (`align sent --show <sha256>` prints recorded bytes; `align sent --share-card <sha256>` prints a zero-code Markdown PR receipt) |
 | `align undo` | Reverse the most recent supported applied sandbox change in the current repository |
 | `align inbox` | View incoming and outgoing teammate code reviews and edit requests (mirrors `/app/inbox`) |
 | `align approve <id>` | Approve a teammate request or pending headless TTY challenge (see also `align decline`, `align withdraw`) |

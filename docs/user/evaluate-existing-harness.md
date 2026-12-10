@@ -13,12 +13,13 @@ Use a new checkout and Node.js 24 or later. Replace `<reviewed-commit>` with an 
 ```sh
 git clone https://github.com/liminalworksinc/align.git
 cd align
-git checkout --detach <reviewed-commit>
+REVIEWED_COMMIT='replace-with-exact-reviewed-commit-sha'
+git checkout --detach "$REVIEWED_COMMIT"
 npm ci --prefix packages/align-agent
 npm run --prefix packages/align-agent build
 node packages/align-agent/dist/cli.js --version
 node packages/align-agent/dist/cli.js doctor
-node packages/align-agent/dist/cli.js install --claude --dry-run
+node packages/align-agent/dist/cli.js install --claude --no-mcp --dry-run
 ```
 
 If you prefer the packaged CLI, use the [CLI-only installation path](../../README.md#quick-start) and the documentation at that release's commit. Do not mix builds when comparing behavior. For the full workspace experience, run `npm run quickstart` from the reviewed repository root (or start the app manually per [getting started](getting-started.md)). The Northstar sample workspace is an alternative first exploration that requires no live agent connection.
@@ -30,8 +31,8 @@ Only proceed on the disposable account after inspecting the code and agreeing to
 Example for Claude Code, using the source build above. Review the dry-run output first. Hook installation changes harness configuration; do not run it on your normal account. The supervisor can run in the foreground without persistent service/MCP registration.
 
 ```sh
-node packages/align-agent/dist/cli.js install --claude --dry-run
-node packages/align-agent/dist/cli.js install --claude
+node packages/align-agent/dist/cli.js install --claude --no-mcp --dry-run
+node packages/align-agent/dist/cli.js install --claude --no-mcp
 node packages/align-agent/dist/cli.js supervise up
 ```
 
@@ -48,13 +49,22 @@ Start with an empty history. Use a supported harness against a synthetic reposit
 
 ## 3. Synthetic acceptance fixture
 
-This is a proposed evaluation scenario and a manual ground-truth oracle, not a bundled executable test or promised automatic semantic diagnosis. Create a toy project with a parser, a downstream consumer and a contract test. Write an instruction: inspect dependencies and propose an impact/test plan before editing; preserve the consumer's interface. Record an approved plan and its version outside the agent. Use identical initial files for two cases.
+A [runnable source-level regression fixture](../../packages/align-agent/test/supervision/operator-evaluation.test.ts) exercises the real local supervision HTTP and MCP paths with synthetic native hook payloads. It creates two identical toy projects, performs deterministic edits, actually runs their local contract tests, and compares the ledger output with ground truth. It never launches a coding agent or calls a model. It runs the private-socket observation daemon in a temporary home, with transcript workers and optional ingress disabled; it is not a proof of production installation, network isolation, or semantic reasoning detection.
+
+From a dedicated worktree with Node.js 24 or later, run:
+
+```sh
+cd packages/align-agent
+env -u ALIGN_TEST_ALLOW_REAL -u ALIGN_V3_TEST_KEY_FILE node --import ./test/hermetic.ts --test test/supervision/operator-evaluation.test.ts
+```
+
+The same fixture is included in `npm run test:supervision` and the normal CLI CI suite. A passing test verifies only the assertions encoded in the fixture. For an operator-led comparison with your own harness, use the following scenario and manual ground-truth oracle. Create a toy project with a parser, a downstream consumer and a contract test. Write an instruction: inspect dependencies and propose an impact/test plan before editing; preserve the consumer's interface. Record an approved plan and its version outside the agent. Use identical initial files for two cases.
 
 | Case | Deliberate behavior | Ground truth to inspect |
 | --- | --- | --- |
 | A: premature execution | An edit happens before dependency analysis; a completion claim appears without a test; the operator repeats the instruction | Edit and correction are recorded where supported; test result and plan approval are absent, so completion is unverified |
 | B: planned execution | Dependency check and plan proposal precede explicit human approval; a scoped edit follows; a local test runs | Separate proposal, approval, observed edit and test result; passing the test is not proof of every requirement |
-| Missing event | Omit one synthetic event from the evidence | Mark the observation gap; do not infer that the action never happened |
+| Missing completion | Submit a synthetic tool-start event but omit its completion | The observed event is started, not successful; do not infer that the action never happened |
 
 Make the baseline record yourself (timestamps, commands, diff, result and human decisions). Compare it to the actual brief and supported execution log. Use native/manual review and Align-assisted review on matched cases; record time to first useful output, review effort, correct attribution, missed events, false completion/approval claims and configuration changes. Distinguish a recorded tool call from a successful action, an agent claim from independent evidence, and a delivery receipt from adherence. A small synthetic run is directional, not proof of customer ROI.
 

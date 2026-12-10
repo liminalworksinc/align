@@ -9,7 +9,7 @@
 
 <p align="center">
   <strong>すべてのコーディングエージェントを承認済みプランどおりに動かす。</strong><br>
-  Claude Code、Codex、Antigravity、Cursor、Gemini CLI のための、バージョン管理されたチーム目標、マルチプロバイダー BYOK レビュー、クロス OS 承認付きのゼロ Docker・密閉コンテナ型取り消し可能サンドボックス、そしてマルチプレイヤー型 Teammate Inbox。
+  エージェントの作業を観察し、承認済みの目標と調整し、人が許可した制御を必要な場合だけ有効にします。
 </p>
 
 <p align="center">
@@ -17,7 +17,7 @@
   <a href="https://github.com/liminalworksinc/align/stargazers"><img src="https://img.shields.io/github/stars/liminalworksinc/align?style=flat-square&logo=github" alt="GitHub stars"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT"></a>
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
-  <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-5%20Coding%20Harnesses-111827?style=flat-square" alt="Claude Code、Codex、Antigravity、Cursor、Gemini CLI に対応"></a>
+  <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Coding%20Harnesses-6%20Adapters-111827?style=flat-square" alt="Claude Code, Codex, Antigravity, Cursor, Gemini CLI, OpenCode"></a>
   <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protocol: MCP + OAuth"></a>
   <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Ed25519%20TTY-0F766E?style=flat-square" alt="Local-First: SQLite + macOS Touch ID / Linux・SSH Ed25519 TTY"></a>
 </p>
@@ -27,8 +27,21 @@
 </p>
 
 <p align="center">
-  <a href="#see-it-in-action">動作プレビュー</a> · <a href="#quick-start">クイックスタート</a> · <a href="#how-it-works">仕組み</a> · <a href="#why-align">Align を選ぶ理由</a> · <a href="../../packages/align-agent/README.md">CLI とコマンド</a> · <a href="../MCP.md">MCP</a> · <a href="../OPERATIONS.md">運用とセルフホスト</a> · <a href="../../SECURITY.md">セキュリティと信頼性</a>
+  <a href="#start-with-your-workflow">既存のワークフローから始める</a> · <a href="#see-it-in-action">動作プレビュー</a> · <a href="#quick-start">クイックスタート</a> · <a href="#how-it-works">仕組み</a> · <a href="#why-align">Align を選ぶ理由</a> · <a href="../../packages/align-agent/README.md">CLI とコマンド</a> · <a href="../MCP.md">MCP</a> · <a href="../OPERATIONS.md">運用とセルフホスト</a> · <a href="../../SECURITY.md">セキュリティと信頼性</a>
 </p>
+
+---
+
+<a id="start-with-your-workflow"></a>
+## 既存のワークフローから始める
+
+独自のエージェント、ルール、メモリ、ハーネスをお持ちですか？ 評価のために置き換える必要はありません。まず合成データで追加の証拠を確認してください。
+
+- 観察：アダプターの対応範囲内で、ローカル実行ブリーフ、ツール履歴、指示の変更、競合、費用の推定値を確認。 [既存ハーネスを評価する](../user/evaluate-existing-harness.md).
+- 調整：バージョン管理された目標、意思決定、変更の公開、配信記録、明示的な共有。 [クイックスタート](#quick-start).
+- 制御（任意）：対応する目標の保留、ステアリング、ガードレール、承認されたレビューとサンドボックス編集。 [CLI](../../packages/align-agent/README.md).
+
+このページはソースツリーを説明しています。公開済み CLI は同じバージョン番号でも main より古い場合があります。リリースのコミットを確認してください。完全な参照先は英語 README と該当リビジョンの文書です。 [CLI リリース](https://github.com/liminalworksinc/align/releases) · [英語の完全版](../../README.md).
 
 ---
 
@@ -58,140 +71,117 @@
 <a id="why-align"></a>
 ## Align を選ぶ理由
 
-コーディングエージェントの動きは速く、計画の変更はそれ以上に速く起きます。共有のコントロール層がないと、実行中のセッションは昨日の仕様のまま進み続け、変更は未レビューのまま反映され、トークン消費量は請求書が届くまで見えず、チーム間のエージェント協業は Slack への diff コピペに逆戻りします。
-
-| 課題 | Align なし | Align あり |
-| --- | --- | --- |
-| **エージェントの仕様逸脱** | 計画変更が Slack や Notion に置かれたまま、稼働中のセッションが古い仕様を作り続ける。 | イミュータブルなバージョン付き目標、明示的な承認者グループ、読み取りごとの配信レシート、さらに Claude Code、Codex、Antigravity、Cursor、Gemini CLI を横断するリアルタイムな replan / hold / stop 指示。 |
-| **無防備な編集とレビュー** | 一発実行のシェル操作がワーキングツリーを書き換え、監査ログもロールバック手段も残らない。 | マルチプロバイダー BYOK レビュー（Anthropic、OpenAI、またはローカル OpenAI 互換エンドポイント）、ゼロ Docker の `patch_worktree` または密閉コンテナのサンドボックス編集、クロス OS ローカル承認（macOS Touch ID または Linux/SSH Ed25519 TTY、ブラウザサインインは WebAuthn パスキー対応）、バイト単位のレシート（`align sent --share-card`）、そして `align undo` による即時取り消し。 |
-| **見えないトークン消費** | どの目標にトークンが消費されているか、いつチームの月次予算を超えるかが把握できない。 | 定価ベースでのローカル・トランスクリプト計測（クラウド側で不透明なハーネスには未計測ラベルを明示）、目標ごとのエージェント時間目標配分率、80% / 100% 通知付きのチーム月次予算。 |
-| **Slack での diff コピペレビュー** | メンバー同士がチャットでパッチを送り合い、お互いの作業ファイルを上書きしてしまう。 | マルチプレイヤー型 **Teammate Inbox**（`/app/inbox`）と静止時ゼロバイトの `/app/h/<token>` ハンドオフ招待リンクにより、都度承認、権限保存、または受信した編集の新しいドラフトブランチへの反映（`align drafts`）を実現。 |
+計画が変わってもエージェントは作業を続けます。Align は人の意思決定、観測された実行、証拠の関係を可視化します。配信記録は計画に従った証明ではありません。
 
 ---
 
-## Align で今すぐ使える機能
+## このソースツリーの機能
 
-<table>
-  <tr>
-    <td><b>バージョン管理された目標と提案</b></td>
-    <td>オーナー、指標、制約（<code>must</code>、<code>must not</code>、<code>out of scope</code>）を備えた会社・チーム目標を定義できます。誰でも <b>Goal proposals</b>（<code>/app/w/&lt;ws&gt;/requests</code>）で変更を提案でき、決定できるのは承認者グループのみ（その他は HTTP 403）。さらに<b>承認と反映（ローンチ）は分離</b>されており、承認者が更新をローンチするまで接続済みセッションは現行バージョンに留まります。</td>
-  </tr>
-  <tr>
-    <td><b>5 つのコーディングハーネスにまたがるリアルタイムフック</b></td>
-    <td>依存関係ゼロの <code>align</code> CLI でマシンをペアリングし、<b>Claude Code</b>、<b>OpenAI Codex</b>、<b>Antigravity</b>、<b>Cursor</b>、<b>Gemini CLI</b>（さらに OpenCode）を接続できます。オフラインフックは 300 ms 以内の制限時間で実行され、ローカルトークン使用量を計測し、各ハーネスの対応能力と適用境界を正直に報告したうえで、ローンチされた目標の差分、replan / checkpoint / switch-goal リクエスト、停止指示、フェイルクローズ型の目標保留（hold）を次のプロンプトまたはツール呼び出し時に配信します。</td>
-  </tr>
-  <tr>
-    <td><b>マルチプロバイダー BYOK、ゼロ Docker サンドボックス、クロス OS 承認</b></td>
-    <td><code>align on</code> を使えば、<b>Anthropic</b>、<b>OpenAI</b>、または<b>ローカル / OpenAI 互換</b>の BYOK エンドポイントへ直接 TLS 通信で接続できます（プロンプトが Align を経由することはありません）。<b>ゼロ Docker</b> の Tier 1（<code>patch_worktree</code>）モードですぐに開始でき、必要に応じてネットワーク遮断型の Tier 2 密閉コンテナ（<code>align sandbox setup</code>）へアップグレード可能です。すべての機密転送はローカルで <b>macOS Touch ID</b>（Secure Enclave P-256）または Linux/SSH の <b>Ed25519 TTY ソフトウェアキー</b>で承認され（ブラウザサインインは <b>WebAuthn パスキー</b>対応）、<code>align sent</code> にバイト単位で記録、<code>align sent --share-card</code> で PR 用の Markdown カードを出力、<code>align limit</code> で上限を設定、<code>align undo</code> でクリーンに元へ戻せます。</td>
-  </tr>
-  <tr>
-    <td><b>マルチプレイヤー Teammate Inbox と <code>/app/h/&lt;token&gt;</code> ハンドオフ</b></td>
-    <td><code>align ask</code>、<code>/app/inbox</code>、または <code>align inbox</code> を使って、チームメンバー間でコードレビューと編集リクエストを送受信できます。まだワークスペースに参加していないメンバーとも静止時ゼロバイトの <code>/app/h/&lt;token&gt;</code> ハンドオフ招待リンクを共有でき（双方が確認するまでソースコードは 1 バイトもアップロードされません）、1 回限りの承認、リポジトリ/メンバー単位の権限保存、却下、またはワーキングツリーに触れずに新しいドラフトブランチへ変更を反映（<code>align drafts</code>）できます。</td>
-  </tr>
-  <tr>
-    <td><b>エージェント時間配分とチーム予算</b></td>
-    <td>目標にバージョン付きのエージェント時間目標配分率を紐づけ、Spend 画面で直近 7 日間および 6 週間の実績を追跡できます。オプションで配分超過の目標から新規セッションをそらす誘導も可能です（<a href="../ALLOCATION_EXPERIMENT.md">詳細</a>）。UTC ベースの月次チーム予算、上限枠、CSV エクスポート、作業を止めない 80% / 100% 通知を備えています。</td>
-  </tr>
-  <tr>
-    <td><b>読み取り専用 OAuth MCP</b></td>
-    <td>OAuth 経由で AI アプリを <code>/api/mcp</code> に接続し、接続ユーザー権限で目標、制約、提案、意思決定レコード、指示、チーム依頼、ブリーフを読み取れます。MCP ツールから目標の作成・編集・承認は一切できません。オプトインの <code>changes:evidence</code> を有効にするとラベル付きエビデンスリンクを添付できます（<a href="../MCP.md">セットアップ</a>）。</td>
-  </tr>
-  <tr>
-    <td><b>ローカルファーストと組み込みトラストページ</b></td>
-    <td>単一の SQLite ファイルと外部依存ゼロでローカルの <code>127.0.0.1:3100</code> 上で動作します（Teammate Inbox も標準で有効）。またホストモード（<code>HOSTED=1</code>）でのセルフホストにも対応し、Turnstile、パスキー、Google/GitHub OAuth、メール認証コード、自動データ保持ポリシー、<code>docs/trust/</code> から直接生成される <code>/privacy</code> および <code>/trust</code> ページを提供します。</td>
-  </tr>
-</table>
+- Claude Code、Codex、Antigravity、Cursor、Gemini CLI、OpenCode のアダプターがあります。対応イベント、計測、制御は異なり、フックの失敗や迂回で観測範囲が制限されます。 [Harness facts](../../packages/align-agent/HARNESS_FACTS.md).
+- 目標と提案：権限のあるメンバーが変更を提案し、承認者が判断します。承認と公開は別です。OAuth MCP は許可された目標の読み取りとオプトインした証拠リンクの追加に対応しますが、目標の承認や MCP のみで接続したクライアントの停止はできません。 [MCP](../MCP.md).
+- ローカル監督：実行ブリーフ、ログ、指示の由来、注意事項をローカル台帳で確認できます。厳密な読み取り専用ではなく、一部のツールはプロジェクトの割り当てを変更します。ステアリング、ガードレール、wake、プロキシ、OTLP は任意です。 [既存ハーネスを評価する](../user/evaluate-existing-harness.md).
+- 任意の BYOK レビュー、Docker 不要のパッチ worktree 編集、または明示的に有効にしたコンテナ実行。対応する転送には承認または適用可能な保存済み許可が必要です。Touch ID は Secure Enclave を使用し、現在のソースでは Linux/SSH ソフトウェア鍵に明示的な同意が必要です。WebAuthn はブラウザのサインイン用です。 [CLI](../../packages/align-agent/README.md).
+- Teammate Inbox と引き継ぎリンク：招待のみではソース内容をアップロードしませんが、宛先、編集済み要約、メタデータはワークスペースサーバーに送信されます。費用は推定値と予算であり、計測範囲は異なります。 [Operations](../OPERATIONS.md).
 
 ---
 
 <a id="how-it-works"></a>
 ## 仕組み
 
-```mermaid
-flowchart LR
-    People["チームと承認者 (/app)"] --> Proposals["バージョン付き目標と提案"]
-    People --> Inbox["Teammate Inbox (/app/inbox & /app/h/token)"]
-    Proposals -- "ローンチ / 保留 / 停止" --> CLI["align CLI とフック (ローカル SQLite)"]
-    Proposals -- "読み取り専用 OAuth" --> MCP["/api/mcp (MCP サーバー)"]
-    Inbox <--> CLI
-    CLI <--> Agents["Claude Code, Codex, Antigravity, Cursor, Gemini CLI"]
-    CLI -- "Touch ID / Ed25519 TTY" --> Sandbox["BYOK レビューとゼロ Docker / コンテナサンドボックス"]
-    MCP -. "目標・制約・ブリーフ" .-> Agents
-```
+人が計画を決めて承認し、変更を公開します。対応するフックはローカル状態を読み、バックグラウンド同期を行う場合があります。能動的な制御は別途有効にします。受領記録は成果の証明ではありません。
 
-1. **意思決定は人が Web アプリで行う。** 目標にはイミュータブルなバージョン、指標、制約、目標配分率を持たせます。承認者が提案を判断し、稼働中セッションへいつローンチするかを決めます。
-2. **ローカルフックがセッションを同期し続ける。** Claude Code、Codex、Antigravity、Cursor、Gemini CLI にわたるオフラインフックはローカルファイルのみを読み取り（ネットワーク通信は一切行わず）、300 ms 以内に終了して、バックグラウンドで単発の軽量な `align sync` を起動します。停止ラッチと目標保留は即座にフェイルクローズで適用されます。
-3. **機密性の高いローカル操作は常にゲート管理される。** 直接 BYOK レビュー（Anthropic、OpenAI、またはローカルエンドポイント）、ゼロ Docker または密閉コンテナでのサンドボックス編集、そして `/app/h/<token>` チームハンドオフは人の承認（macOS Touch ID または Linux/SSH Ed25519 TTY、ブラウザサインインは WebAuthn パスキー）を必要とし、完全なローカルレシート（`align sent --share-card`）を残し、きれいに元へ戻せます。
+[機能と制限の完全版](../../README.md#how-it-works)
 
 ---
 
 <a id="quick-start"></a>
 ## クイックスタート
 
-**Node.js 24 以降**が必要です。1 行で `align` CLI をインストールし、外部アカウント不要で 30 秒以内にローカルで Align を起動できます。
+Node.js 24 以降が必要です。インストール方法を一つ選んでください。依存関係の導入とビルドには時間がかかる場合があります。
+
+### A. ローカル Web アプリとソースからビルドする CLI（macOS / Linux）
+
+実行前にスクリプトと変更予定を確認してください。完全インストールは既定で ~/.align-app にクローンし CLI をビルドします。再現性のためにレビュー済みコミットを選んでください。
 
 ```sh
-# 1 行で align CLI をインストール（macOS / Linux、Node.js 24+）
-curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
+curl -fsSLo align-install.sh https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh
+less align-install.sh
+bash align-install.sh --dry-run
+bash align-install.sh
 ```
 
 ```sh
-# 1. ローカル Web アプリを起動（127.0.0.1:3100 にバインド、data/ 内の単一 SQLite ファイルを使用）
 cd ~/.align-app
-npm run quickstart    # 依存関係をインストールして Align を起動し、入力済みサインインリンクを開きます
-# 手動で起動する場合: npm ci && npm run dev
+npm run quickstart
 ```
 
-初回起動時、Align はログイン不要のインタラクティブな公開プレビューを `/` で配信し、**Local owner** アカウント（`owner@align.localhost`）を作成してワンタイムサインイン用リンクをターミナルに出力します（`data/v2/sign-in.txt` にも保存されます）。リンクを開くとワークスペースを作成できるほか、組み込みの **Northstar** サンプルワークスペースも試せます。
+アプリは既定で 127.0.0.1:3100 を使用します。実際のエージェントを接続する前にワンタイムサインインリンクを開き、Northstar サンプルワークスペースを試してください。コードは非公開にしてください。
+
+### B. CLI のみ（既存サーバーまたはローカル監督）
+
+次の二つから一つを選びます。Homebrew（macOS）：
 
 ```sh
-# 2. align CLI をローカルサーバーとペアリング
-align login --server http://127.0.0.1:3100   # /app/device でコードを承認
-align install                                # 検出されたハーネス用のフックを導入（Claude Code、Codex、Antigravity、Cursor、Gemini CLI）
-
-# 3. BYOK レビュー、ゼロ Docker サンドボックス、クロス OS 承認、Teammate Inbox を有効化
-align on                                     # Anthropic、OpenAI、またはローカル OpenAI 互換エンドポイントに対応
+brew install liminalworksinc/tap/align
 ```
 
-詳細な手順（パスキー、チームメンバーの招待、MCP 設定、日々の使い方）は [docs/user/getting-started.md](../user/getting-started.md) をご覧ください。環境変数、データ保持ポリシー、チーム予算、テスト、セルフホスト（`HOSTED=1`）については [docs/OPERATIONS.md](../OPERATIONS.md) を参照してください。
+または A で確認したスクリプト（macOS / Linux）と固定リリースのチェックサムを使用します：
+
+```sh
+curl -fsSLo align-install.sh https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh
+less align-install.sh
+bash align-install.sh --cli-only --dry-run
+bash align-install.sh --cli-only
+```
+
+```sh
+align --version
+align doctor
+```
+
+これらの方法では Web アプリやそのチェックアウトは作成されません。リリースのリビジョンを確認してください。doctor が任意の設定不足を報告する場合があります。
+
+### 必要になったらハーネスを接続する
+
+A のローカルサーバーにはアドレスを明示します。指定しないと login はホスト型または保存済みサーバーを選ぶ場合があります。変更予定を確認し、選んだアダプターだけをインストールしてください。まず隔離されたテストアカウントを使用します。
+
+```sh
+align login --server http://127.0.0.1:3100
+align install --claude --dry-run
+align install --claude
+```
+
+最初のローカル観察にはワークスペースのペアリングや align on は不要です。評価ガイドに従い、MCP 登録や能動的制御を有効にしないでください。データ経路を確認してから BYOK などを有効にします。 [既存ハーネスを評価する](../user/evaluate-existing-harness.md).
 
 ---
 
 ## CLI コマンド一覧
 
-ローカル連携、プライバシー、予算、チームワークフロー向けのトップレベルコマンドです（低レベルコマンドは `align advanced` で確認でき、互換エイリアスとして `align v3 <subcommand>` プレフィックスも引き続き利用できます）。
+主なコマンド。全オプションは CLI リファレンスを参照してください。
 
-| コマンド | 概要 |
-| --- | --- |
-| `align status` | ペアリング済みワークスペース、有効なフック、レビュー、Teammate Inbox、ローカルサービスの統合読み取り専用サマリー（`--json` 対応） |
-| `align doctor` | ローカル状態ストア、ハーネスフックのプローブ、承認鍵の状態、オプションのオンライン接続性を検証（`--fix`、`--online`） |
-| `align on` | クロス OS 承認（macOS Touch ID または Linux/SSH Ed25519 TTY）、BYOK プロバイダー（Anthropic / OpenAI / ローカル）、ゼロ Docker または密閉コンテナサンドボックス、Teammate Inbox を設定 |
-| `align ask <email> <cwd> <prompt>` | チームメンバーへ墨消し済みのレビューまたは `--change` 編集リクエストを送信、あるいは静止時ゼロバイトの `/app/h/<token>` ハンドオフ招待リンクを発行 |
-| `align sent` | マシン外へ送信された全ペイロードを一覧表示（`align sent --show <sha256>` で正確なバイト列を確認、`align sent --share-card` でソースコードを含まない Markdown PR 安全レシートを出力） |
-| `align undo` | 現在のリポジトリに適用された直近のサンドボックス編集を取り消し |
-| `align inbox` | チームメンバーとの送受信レビュー・編集リクエストを表示（`/app/inbox` と同期） |
-| `align approve <id>` | チームメンバーからのリクエストや保留中のヘッドレス TTY チャレンジを承認（`align decline`、`align withdraw` も利用可能） |
-| `align drafts <person> on` | ワーキングツリーを変更せず、指定メンバーからの編集リクエストを新しいドラフトブランチに反映 |
-| `align permissions` | リポジトリやメンバー単位で保存された権限の一覧表示および取り消し |
-| `align limit <dollars>` | 1 日あたりの利用上限額（米ドル）を設定 |
-| `align budget` | 対象フォルダの UTC 月次チーム予算を確認（`align budget request` で承認申請を作成） |
-| `align data-sharing` | マシン外へ送信可能なメタデータ、`--signals`、派生検出結果、抜粋の設定を確認・制御 |
+```sh
+align status
+align doctor
+align supervise brief --window 7d
+align supervise retention status
+align data-sharing
+align sent
+align install --claude --no-mcp --dry-run
+```
 
-完全な CLI リファレンス、セッション内インラインコマンド `::align`、およびオプションのローカル監視機能（`align supervise`）については [packages/align-agent/README.md](../../packages/align-agent/README.md) を参照してください。
+[CLI](../../packages/align-agent/README.md) · [既存ハーネスを評価する](../user/evaluate-existing-harness.md)
 
 ---
 
 ## 誇張ではなく、信頼のための設計
 
-**デフォルトでセッションのプライバシーを保護。** モデルプロバイダーとの通信は一切 Align を経由しません。明示的に共有（`align share` または `::align share`）しない限り、セッションは手元のマシンに非公開で保持されます。共有時もデフォルトで送信されるのはメタデータのみです。リポジトリ相対パスやラベルの送信には `--signals` が必要で、制約チェックの派生検出結果はデフォルトでオフ（ホストモードではローカル限定）となっており、意図的な抜粋の共有には別途オプトインのうえで抜粋箇所・対象者・目的・有効期限の明示的な確認が必要です。トランスクリプト本文は元のファイルにそのまま残ります。
+ワークスペースへの共有は既定でメタデータのみを送ります。追加のシグナル、派生結果、抜粋には所定のオプトインが必要です。ローカル監督はプロンプト、ツール引数、結果を別の台帳（既定 ~/.align-local）に記録する場合があります。生イベントの既定保存期間は 7/14/30 日で、集計と一部の記録はより長く保持されます。アンインストールで台帳や元のトランスクリプトは削除されません。
 
-**Align がまだ行わないこと：**
+プロバイダー接続、任意のローカルプロキシ/OTLP、意思決定モデルには個別のデータ経路があります。宛先と設定を確認し、ネットワーク通信がないとは仮定しないでください。
 
-- **エビデンスや成果物の真偽は検証しません。** エビデンスリンクには追加者のラベル（`self-reported` または `agent-reported`）が付くのみで、内容の検証は行いません。Align が記録するのは目標の読み取りと配信レシートであり、エージェントの作業が目標を満たしたかどうかではありません。
-- **目標の更新と保留が届くのは `align` CLI 経由で接続されたセッションのみであり、ハーネスごとの境界を率直に開示します。** 更新・リクエスト・停止・保留は CLI フックを実行している Claude Code、Codex、Antigravity、Cursor、Gemini CLI セッションに届きます（Codex ホスト型 `WebSearch` が `PreToolUse` をバイパスする点や、Cursor のトークン使用量がローカルで未計測と表示される点など、既知の制約は UI に明示されます）。MCP のみで接続している AI アプリは目標を読み取れますが、Align から停止させることはできません。
-- **MCP アプリがどの目標バージョンに基づいて行動したかは把握できません。** Home および Apps 画面では、アプリの最終接続時刻と最終目標読み取り時刻のみを表示し、それをどう利用したかは追跡しません。
-- **目標の意思決定レコードは暗号署名されていません。** ワークスペースの意思決定レコードは外部署名なしで Align のデータベースに保存されます（ローカル転送および Teammate Inbox 承認に使われる macOS Touch ID ハードウェアおよび Linux/SSH Ed25519 ソフトウェアキーの承認署名、ならびにブラウザサインイン用の WebAuthn パスキーとは別機構であり、UI やレシート上で混同されることはありません）。
-- **外部チームによる独立評価はまだ完了していません。** Align は現在 Phase A 外部パイロットチーム向けの準備段階にあります（[docs/HOSTING.md](../HOSTING.md) および [docs/roadmap/active-work.md](../roadmap/active-work.md) を参照）。
+Align は証拠リンクや成果を独立検証せず、設計上の推論を証明せず、反復するすべての修正を自動診断しません。ワークスペースの意思決定記録に暗号署名はありません。MCP のみのクライアントは停止できません。過去の実行監査や一般的な推奨は実験段階です。外部チームによる独立評価はまだ完了していません。
+
+[データとクリーンアップ](../user/evaluate-existing-harness.md#data-and-cleanup) · [セキュリティと保存期間](../trust/security-overview.md) · [Retention](../RETENTION.md)
 
 ---
 

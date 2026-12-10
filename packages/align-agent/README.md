@@ -71,10 +71,10 @@ Turn on local coordination on macOS or Linux with `align on` to run multi-provid
 align on                  # set up macOS Touch ID or Linux/SSH Ed25519 TTY approval (/app/approval-key), BYOK provider, zero-Docker or container sandbox, and Teammate inbox
 align status              # check identity, sync, hooks, limits, and saved permissions
 align doctor              # check local stores, harness hook probes, and approval key status
-align ask <email> <cwd> <prompt>  # send a redacted review or --change request or mint a /app/h/<token> handoff invite
+align ask <email> [--cwd <dir>] [--files <path>] <summary>  # send a redacted review or --change request or mint a /app/h/<token> handoff invite
 align sent                # list everything sent off your computer (alias: align receipt)
 align sent --show <sha>   # inspect the exact bytes of one transfer
-align sent --share-card <id>  # print a zero-code Markdown PR safety receipt
+align sent --share-card <sha256>  # print a zero-code Markdown PR safety receipt
 align undo --cwd <dir>    # reverse the most recent sandbox edit applied in a repository
 align permissions         # list saved permissions (`align permissions remove` or `align revoke` to end one)
 align limit 25            # set the daily spending limit in USD
@@ -98,10 +98,10 @@ Supported review/edit and handoff transfers require local approval or an applica
 | `align on [--provider <openai\|anthropic\|openai-compatible>] [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]` | Turn on macOS Touch ID or Linux/SSH Ed25519 TTY approval, BYOK provider, zero-Docker or sealed-container sandbox, and Teammate inbox |
 | `align off [--forget-keys]` | End every saved permission and stop running sandboxes |
 | `align pause` / `align resume` | Immediately pause or resume new requests and sandboxes |
-| `align ask <email> <cwd> <prompt> [--change]` | Send a redacted review or edit request to a teammate or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link |
+| `align ask <email> [--cwd <dir>] [--files <path>] <summary> [--change]` | Send a redacted review or edit request to a teammate or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link |
 | `align sent [--since <hours>h\|<days>d] [--conversation <id>] [--json]` | List everything sent off your computer (alias: `align receipt`) |
 | `align sent --show <sha256>` | Print the exact bytes of one transfer |
-| `align sent --share-card <id>` | Print a zero-code Markdown PR safety receipt for a transfer |
+| `align sent --share-card <sha256>` | Print a zero-code Markdown PR safety receipt for a transfer |
 | `align undo [--cwd <dir>]` | Reverse the most recent sandbox edit applied in a repository |
 | `align permissions` | List saved permissions (`align permissions remove` or `align revoke` to end one) |
 | `align limit <dollars>` | Set the daily spending limit in USD |
@@ -173,13 +173,15 @@ A goal change, request, stop, or hold issued from the web lands within one sync 
 
 ## Align background service (local supervision)
 
+For a runnable synthetic acceptance test and isolated first evaluation, see the [existing-harness guide](../../docs/user/evaluate-existing-harness.md). Observation is not strictly read-only: project mutations and existing pause/hold state are distinct from optional steering and guardrails.
+
 The same `align` build can keep a local execution ledger and show session briefs through the optional Align background service (`align supervise`).
 
 ### Setup and MCP registration
 
 - Run `align install` for shared Claude Code and Codex hooks, then `align supervise install` for the local runtime and MCP registration. Start in the foreground with `align supervise up`, or pass `--start` during installation to activate the background user service. Check health with `align supervise brief` or `align supervise doctor`.
 - Stores its ledger in `~/.align-local` by default (override via `ALIGN_SUPERVISION_HOME`, including when launching your coding app). The CLI and optional stdio MCP command `align supervise mcp-stdio` connect over the user's private Unix socket. Raw execution events use default 7/14/30-day retention classes; daily rollups and selected records are not removed by that expiry. `align supervise retention status` shows coverage. Supervision uninstall retains the ledger; see [data and cleanup](../../docs/user/evaluate-existing-harness.md#data-and-cleanup).
-- Registers local MCP as `align-supervise` in detected Claude Code, Codex, and Antigravity installs alongside any hosted `align` MCP (pass `--no-mcp` to skip). Also registers passive hooks for detected Antigravity and OpenCode installs.
+- Registers local MCP as `align-supervise` in supported detected harnesses (pass `--no-mcp` to skip). Also registers passive hooks for detected Antigravity and OpenCode installs. For an initial synthetic exercise, use only the targeted workspace hooks with `--no-mcp` and the foreground supervisor; no persistent service or agent MCP registration is needed.
 - Workspace hooks decide stop and hold first, then forward passive observations when the background service is running. Supervision reads supported local transcripts and captures prompts, tool arguments, and results into the local ledger (briefs, execution history, spend, steering provenance, and retention); workspace sync keeps its own sharing rules.
 
 ### Guardrails, steering, pause, and wake

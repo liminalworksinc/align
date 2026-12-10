@@ -54,8 +54,8 @@ align on
 
 - `align status` to check active settings, limits, saved permissions, and connected hooks.
 - `align doctor` to verify local state stores, harness hook probes, and approval key status.
-- `align ask <email> <cwd> <prompt>` to send a redacted review or `--change` request or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link.
-- `align sent` to inspect every payload sent off your computer (`align sent --show <sha256>` prints exact bytes; `align sent --share-card <id>` prints a zero-code Markdown PR safety receipt).
+- `align ask <email> [--cwd <dir>] [--files <path>] <summary>` to send a redacted review or `--change` request or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link.
+- `align sent` to inspect recorded transfer receipts (`align sent --show <sha256>` prints exact bytes; `align sent --share-card <sha256>` prints a zero-code Markdown PR safety receipt).
 - `align undo --cwd <dir>` to reverse the most recent sandbox edit applied to a repository.
 - `align inbox` to view code reviews and edit requests between teammates (or open `/app/inbox` in the web app).
 - `align permissions` to review or remove saved permissions for a repository or teammate.
