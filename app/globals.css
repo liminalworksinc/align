@@ -71,9 +71,9 @@
   --edge: #6e6e78; /* control borders, 3:1 or more on every surface */
   --focus: #b48cff;
 
-  --accent: #bf0078; /* wholeness-600: founder ruling 2026-11-05 (option c), white labels at 6:1 */
-  --accent-hover: #94005c; /* wholeness-700 */
-  --accent-soft: rgb(233 0 149 / 0.14);
+  --accent: #aa027b; /* wholeness-600 of Liminal Pink #CF0396 (founder rulings 2026-12-01, 2026-12-02); stop chosen by the 2026-11-05 ruling (option c); white labels at 7:1 */
+  --accent-hover: #83025f; /* wholeness-700 */
+  --accent-soft: rgb(207 3 150 / 0.14);
   --accent-text: #ff3db4; /* pink as text on dark surfaces (accent itself is under 4.5:1 on charcoal) */
   --between: #d975ff; /* orchid, lifted for charcoal */
   --between-soft: rgb(204 36 245 / 0.14);
@@ -129,10 +129,10 @@
   --edge: #8a877f;
   --focus: #6f4dda; /* clarity-600 */
 
-  --accent: #bf0078; /* wholeness-600: white labels on it are 6:1 */
-  --accent-hover: #94005c; /* wholeness-700 */
-  --accent-soft: rgb(233 0 149 / 0.09);
-  --accent-text: #bf0078;
+  --accent: #aa027b; /* wholeness-600: white labels on it are 7:1 */
+  --accent-hover: #83025f; /* wholeness-700 */
+  --accent-soft: rgb(207 3 150 / 0.09);
+  --accent-text: #aa027b;
   --between: #9312b8;
   --between-soft: rgb(204 36 245 / 0.1);
 

@@ -21,14 +21,14 @@
   --focus: #b48cff;
 
   /* Brand-4 semantic registers: one color, one meaning */
-  --pink-raw: #e90095;
+  --pink-raw: #cf0396;
   --violet-raw: #8e66fb;
   --cerulean-raw: #197eeb;
   --green-raw: #31e682;
 
-  --accent: #bf0078;
-  --accent-hover: #94005c;
-  --accent-soft: rgb(233 0 149 / 0.14);
+  --accent: #aa027b;
+  --accent-hover: #83025f;
+  --accent-soft: rgb(207 3 150 / 0.14);
   --accent-text: #ff47ba;
 
   --between: #d975ff;
@@ -81,9 +81,9 @@
     --edge: #838077;
     --focus: #6f4dda;
 
-    --accent: #bf0078;
-    --accent-hover: #94005c;
-    --accent-soft: rgb(233 0 149 / 0.09);
+    --accent: #aa027b;
+    --accent-hover: #83025f;
+    --accent-soft: rgb(207 3 150 / 0.09);
     --accent-text: #b80073;
 
     --between: #8d14b3;
@@ -128,9 +128,9 @@
   --edge: #838077;
   --focus: #6f4dda;
 
-  --accent: #bf0078;
-  --accent-hover: #94005c;
-  --accent-soft: rgb(233 0 149 / 0.09);
+  --accent: #aa027b;
+  --accent-hover: #83025f;
+  --accent-soft: rgb(207 3 150 / 0.09);
   --accent-text: #b80073;
 
   --between: #8d14b3;
@@ -224,7 +224,7 @@ kbd {
   z-index: 60;
   background: linear-gradient(
     90deg,
-    #e90095 0%,
+    #cf0396 0%,
     #8e66fb 35%,
     #197eeb 68%,
     #31e682 100%
