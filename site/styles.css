@@ -27,6 +27,7 @@
   --green-raw: #31e682;
 
   --accent: #aa027b;
+  --logo: #f0ebdd;
   --accent-hover: #83025f;
   --accent-soft: rgb(207 3 150 / 0.14);
   --accent-text: #ff47ba;
@@ -82,6 +83,7 @@
     --focus: #6f4dda;
 
     --accent: #aa027b;
+    --logo: #2e2b28;
     --accent-hover: #83025f;
     --accent-soft: rgb(207 3 150 / 0.09);
     --accent-text: #b80073;
@@ -129,6 +131,7 @@
   --focus: #6f4dda;
 
   --accent: #aa027b;
+  --logo: #2e2b28;
   --accent-hover: #83025f;
   --accent-soft: rgb(207 3 150 / 0.09);
   --accent-text: #b80073;
@@ -302,6 +305,8 @@ kbd {
   width: 23px;
   height: 23px;
   flex-shrink: 0;
+  /* Liminal mark: ink on light grounds, cream on dark. Never pink at rest. */
+  color: var(--logo);
 }
 
 .brand-pill {
