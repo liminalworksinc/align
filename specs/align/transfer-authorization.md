@@ -371,15 +371,16 @@ Settled (founder, Dec 7, 2026):
      `claude -p` is routing. So: the default runs automatically only when the person's agent authenticates with an API key
      or a third-party inference provider credential. On a subscription login, Align shows the exact check command for the
      person to run themselves on their machine, or offers BYOK. Anthropic is asked in parallel; automatic subscription use
-     waits for its answer. OpenAI's terms for Codex are not yet checked and gate Codex the same way.
+     waits for its answer. OpenAI's terms for Codex (checked Dec 11) do not clearly address this case either, so Codex
+     is gated the same way.
 
    *Superseded Dec 11. Recorded Dec 7 as "Vendor provider accounts (BYOK-only for Free and Team). Vendor sends SHALL NOT
    use Liminal's own provider account for Free or Team tiers; Align does not relay redacted prompts through a server LLM
-   proxy. Any managed enterprise proxy is deferred to post-Series A Enterprise if demanded." No founder source for that
-   text was found; it contradicted her Dec 4 answer and ADR 0007.*
+   proxy. Any managed enterprise proxy is deferred to post-Series A Enterprise if demanded." It differed from her Dec 4
+   answer and ADR 0007; its source has been asked about (Dec 11).*
 7. **Open: conflicts with the founder's Dec 4 answer, needs her ruling.** On Dec 4 she chose "Store outside backups" for
-   a server-held excerpt preview. The text below (recorded Dec 7, no founder source found) says previews never live on the
-   server. Until she rules, no server-held preview is built, which satisfies both.
+   a server-held excerpt preview. The text below (recorded Dec 7; its source has been asked about) says previews never
+   live on the server. Until she rules, no server-held preview is built, which satisfies both.
    **Server-held author previews and volume snapshots.** Align SHALL NOT store unencrypted author previews on the server
    volume (including the 7-day Fly volume snapshot window). Previews stay strictly local on the author's computer (as
    migration 38 live relay does for `v3_handoffs`); if cross-device author preview is ever enabled later, each preview
