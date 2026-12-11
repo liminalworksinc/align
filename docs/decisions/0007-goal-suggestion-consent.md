@@ -70,8 +70,8 @@ the same model family (this keeps the Nov 25 rule against an agent grading itsel
 authenticates with an API key or third-party inference credential. On a Pro/Max subscription login, Align shows the exact
 check command for the person to run themselves, or offers the Upgrade tier, until Anthropic confirms that a tool starting
 the user's own unmodified CLI is not "routing requests through ... plan credentials on behalf of their users"
-(legal-and-compliance page, read Dec 11; it does not address this case). OpenAI's terms for Codex gate the same way and
-are not yet checked.
+(legal-and-compliance page, read Dec 11; it does not address this case). OpenAI's terms for Codex, checked Dec 11, do
+not clearly address it either, so Codex is gated the same way.
 
 Unchanged: secrets removed on the machine first, mostly-redacted payloads refused, the recipient named on every grant,
 every send on the receipt, the author's consent or own goal rule, the owner's veto, no training without opt-in.
