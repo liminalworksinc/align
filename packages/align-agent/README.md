@@ -150,6 +150,7 @@ Every transfer and action is confirmed locally via macOS Touch ID (Secure Enclav
 | `align data-sharing` | Inspect and manage local analysis, decision model, and excerpt opt-ins |
 | `align analysis show\|delete <session> [--json]` | Inspect or delete local turn analysis and limit findings |
 | `align doctor` | Health checks plus hook latency |
+| `align audit [--last <n> \| --days <n>] [--show-text] [--json]` | Read your own recent sessions locally and print what you keep correcting, with one change to try |
 
 ### Inline session commands
 
@@ -204,6 +205,32 @@ The same `align` build can keep a local execution ledger and show session briefs
 3. To roll back, stop the Align background service, run `align supervise uninstall` (and `align uninstall` if workspace hooks were installed as part of cutover; pairing key is kept), then `align supervise rollback-legacy`. Rollback refuses registrations modified since cutover.
 
 ---
+
+## Local audit (`align audit`)
+
+`align audit` reads the Claude Code and Codex session logs already on your machine and prints what you keep correcting. It needs no workspace, no pairing and no background service.
+
+```bash
+align audit               # your 10 most recent sessions with a person in them
+align audit --last 25     # the 25 most recent
+align audit --days 14     # every session with activity in the last 14 days
+align audit --show-text   # also show your own repeated instructions and project folder names
+align audit --json        # the same counts as JSON on stdout
+```
+
+What it reports, all computed in code:
+
+- Sessions read and skipped (subagent and automated runs are skipped; nested subagent logs are never opened).
+- Corrections by kind, and an estimate of active minutes spent after them.
+- Rules you restated in 3 or more sessions, and how often you corrected the agent on the same rule afterwards.
+- Whether that rule is already written in your instruction files (`CLAUDE.md`, `AGENTS.md`), as a count of lines and files.
+- One change to try, chosen from a fixed table. No model is asked.
+
+Boundaries:
+
+- **Nothing leaves the machine and nothing is written.** The command opens no network connection, starts no child process and creates no file, including `ALIGN_HOME`. A test runs it with networking and child processes blocked.
+- **Counts and code-written labels by default.** A rule in your own words is counted, not quoted, unless you pass `--show-text`, which prints it to your terminal only. `--json` never contains your words; the command checks its own output and stops if it finds any.
+- **Limits.** Rule discovery was tuned on very few people's logs and may miss rules you state in your own way. A break is counted only when you corrected the agent on the same rule later, so breaks are undercounted. It reads coding sessions only, and it does not read git history.
 
 ## Session analysis
 
