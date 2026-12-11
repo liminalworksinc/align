@@ -31,7 +31,7 @@ A **register** identifies *what kind of evidence or authority* produced an eleme
 | Cerulean / `#197EEB` | `--synthesis` draft, sources and versioned app-read facts | Proposed target / source details; material transitions with approvals |
 | Clarity / `#8E66FB` | `--diligence` AI analysis | AI answer wash; source inspection stain; never authoritative goal approval |
 | Orchid / `#CC24F5` | `--liminal` queue/hold/deliberation | Pending lifecycle without severity warning |
-| Wholeness / `#E90095` | `--judgment` human decision | Human action panel engages pink; settled judgment becomes a quieter dry mark |
+| Wholeness / `#CF0396` | `--judgment` human decision | Human action panel engages pink; settled judgment becomes a quieter dry mark |
 
 No color should appear merely because a surface needs decoration. An unused wheel entry is a design-system capability, **not a fabricated product state**.
 
