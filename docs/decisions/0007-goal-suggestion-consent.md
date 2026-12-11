@@ -1,6 +1,7 @@
 # ADR 0007: Consent for goal suggestions
 
 - Status: Accepted 2026-11-30. Founder sign-off ("sign it off"), after the ChatGPT review on PR #123 and her Nov 30 rulings.
+  **Amended 2026-12-11** (founder ruling): the independent-model row below changes; see "Amendment, Dec 11" at the end.
 - Packet: LIM-2527. Rewritten under LIM-2529.
 - Builds on [ADR 0006](0006-session-data-boundary.md) and the grant model in `specs/align/transfer-authorization.md` (originally introduced on PR #117).
 
@@ -49,3 +50,28 @@ The founder's words: "yes send that ordering".
 > train or tune a model unless you opt in.
 
 Tier 2, deliberate excerpts and central transcripts stay under ADR 0006 and ADR 0008.
+
+## Amendment, Dec 11, 2026 (founder ruling): who runs a model check
+
+Why: the founder asked for less setup friction and better activation without weakening security. The Nov 30 row
+("Liminal's account by default") required Align's server to relay prompts; a Dec 7 spec note required every team to bring
+a key. Both add friction or exposure up front.
+
+| Tier | What runs the check | Setup | Who sees the words |
+| --- | --- | --- | --- |
+| **Default** | A fresh, separate session of the person's own coding agent (Claude Code or Codex), started on their machine; the other provider when both are installed | None | Only the provider they already use; never Align's server |
+| Upgrade | The person's own API key, pasted once, kept in the OS keychain, sent directly from the device | One paste | The chosen provider; never Align's server |
+| Managed | Liminal's account, relayed by Align (her Dec 4 answer, "Align relays, disclosed") | Owner turns it on | Align, in transit, disclosed on the preview and every receipt; off under Regulated |
+
+A same-provider check is labelled "independent session", never "independent model": it has no shared context, but it is
+the same model family (this keeps the Nov 25 rule against an agent grading itself honest).
+
+**Terms gate (founder ruling, Dec 11, "Safe split").** The default runs automatically only when the person's agent
+authenticates with an API key or third-party inference credential. On a Pro/Max subscription login, Align shows the exact
+check command for the person to run themselves, or offers the Upgrade tier, until Anthropic confirms that a tool starting
+the user's own unmodified CLI is not "routing requests through ... plan credentials on behalf of their users"
+(legal-and-compliance page, read Dec 11; it does not address this case). OpenAI's terms for Codex, checked Dec 11, do
+not clearly address it either, so Codex is gated the same way.
+
+Unchanged: secrets removed on the machine first, mostly-redacted payloads refused, the recipient named on every grant,
+every send on the receipt, the author's consent or own goal rule, the owner's veto, no training without opt-in.
