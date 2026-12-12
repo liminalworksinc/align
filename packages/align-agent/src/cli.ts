@@ -105,6 +105,13 @@ export async function main(argv: string[]): Promise<void> {
     if (code) process.exitCode = code;
     return;
   }
+  // `align audit` reads session logs in place and prints counts: no workspace, no network, nothing written.
+  if (cmd === "audit") {
+    const { auditCommand } = await import("./audit/cli.ts");
+    const code = await auditCommand(rest, process.env);
+    if (code) process.exitCode = code;
+    return;
+  }
   // `align start` locates and launches the local Align web app without creating ALIGN_HOME.
   if (cmd === "start") return await cmdStart(rest, process.env);
   // `align doctor` inspects all 3 local state stores read-only unless `--fix` is passed.

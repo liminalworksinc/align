@@ -150,6 +150,7 @@ Every transfer and action is confirmed locally via macOS Touch ID (Secure Enclav
 | `align data-sharing` | Inspect and manage local analysis, decision model, and excerpt opt-ins |
 | `align analysis show\|delete <session> [--json]` | Inspect or delete local turn analysis and limit findings |
 | `align doctor` | Health checks plus hook latency |
+| `align audit [--last <n> \| --days <n>] [--show-text] [--json]` | Read your own recent sessions locally and print what you keep correcting, with one change to try |
 
 ### Inline session commands
 
@@ -204,6 +205,33 @@ The same `align` build can keep a local execution ledger and show session briefs
 3. To roll back, stop the Align background service, run `align supervise uninstall` (and `align uninstall` if workspace hooks were installed as part of cutover; pairing key is kept), then `align supervise rollback-legacy`. Rollback refuses registrations modified since cutover.
 
 ---
+
+## Local audit (`align audit`)
+
+`align audit` reads the Claude Code and Codex session logs already on your machine and prints what you keep correcting. It needs no workspace, no pairing and no background service.
+
+```bash
+align audit               # your 10 most recent sessions with a person in them
+align audit --last 25     # the 25 most recent (1 to 200)
+align audit --days 14     # every session with a turn of yours in the last 14 days (1 to 365)
+align audit --show-text   # also print your own repeated instructions and project folder names
+align audit --json        # counts, code-written labels and the change to try, as JSON on stdout
+```
+
+What it reports, all computed in code:
+
+- Sessions read, the dates your turns in them span, and logs skipped with the reason: subagent, automated, forked replay, no human turn, outside the window, unreadable, or no timestamps. Claude Code's nested subagent logs are never opened, and symbolic links under the Codex sessions folder are not followed. With `--last`, each session is read whole, however long it ran.
+- Corrections by kind, and an estimate of active minutes spent after them.
+- Rules you restated in 3 or more sessions, and how often you corrected the agent on the same rule afterwards.
+- For the one rule it points at, whether lines matching that rule's keywords are already in your instruction files, as a count of lines and files out of the files it checked. It checks the global Claude Code `CLAUDE.md` and the global Codex `AGENTS.md`; then, for each folder a session ran in, `CLAUDE.md` and `AGENTS.md` in that folder and in each folder above it up to one level above the project root, plus `CLAUDE.local.md` and `.claude/CLAUDE.md` at the project root. Instruction files in folders below the one a session ran in are not checked. Session folders on a mounted volume (which may be a network share), and any beyond the first 50, are not looked in; the report says how many.
+- One change to try, chosen from a fixed table. No model is asked.
+
+Boundaries:
+
+- **Nothing leaves the machine and nothing is written.** The command opens no network connection, starts no child process and creates or changes no file, including `ALIGN_HOME`. Tests load and run the audit module with network and child-process modules blocked, and compare a content hash of every file before and after a run.
+- **Counts and code-written labels by default.** A rule in your own words is counted, not quoted, unless you pass `--show-text`. Output goes to stdout only, so it stays on your screen unless you redirect it. `--json` never contains your words or folder names; the command checks its own output and stops if it finds any.
+- **A log it cannot read does not stop it.** Logs are read a line at a time, so size is not a limit. Unreadable logs and folders, unreadable lines (including any single line over 32 MB) and turns without a usable timestamp are counted and shown in the report and in `--json`, so a thin result can be told from a real one. On an unexpected error it prints only the kind of error; run it again with `ALIGN_DEBUG=1` for the details, which can include file paths.
+- **Limits.** Rule discovery was tuned on very few people's logs and may miss rules you state in your own way. A break is counted only when you corrected the agent on the same rule later, so breaks are undercounted. The instruction-file check is a keyword match, not proof a file states the rule. It reads coding session logs and the instruction files listed above, nothing else, and it does not read git history.
 
 ## Session analysis
 

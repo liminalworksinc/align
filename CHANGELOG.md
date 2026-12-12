@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-11: Local audit
+
+- Added `align audit`: reads your own recent Claude Code and Codex sessions on your machine and prints corrections, the rules you keep restating, whether the rule it points at already matches lines in your instruction files, and one change to try from a fixed table. No network connection, no model, no child process, and nothing written. Output is counts and code-written labels on stdout by default; `--show-text` adds your own repeated instructions, and `--json` never contains your words. Logs it cannot read are counted, not fatal.
+
 ## 2026-12-06: Human-first CLI, Teammate inbox, and codebase cleanup
 
 - Promoted local coordination commands to top-level `align` verbs (`align on`, `align off`, `align status`, `align pause`, `align resume`, `align sent`, `align undo`, `align inbox`, `align approve`, `align decline`, `align withdraw`, `align drafts`, `align permissions`, and `align limit`), while keeping `align v3 <subcommand>` as a compatibility alias.
