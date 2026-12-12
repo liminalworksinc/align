@@ -1,5 +1,5 @@
 // Discovering the rules a person keeps restating, from their own words:
-// a fixed rule list only finds rules it already knows. Short directive sentences from human turns (the ported
+// a fixed rule list only finds rules it already knows. Short directive sentences from human turns (the
 // DIRECTIVE gate isolates them) are normalized and grouped by token overlap across sessions; a group seen in three or
 // more sessions is a restated rule, whatever its topic. The fixed list in rules.ts only labels groups it recognizes.
 // Used only by `align audit`.
@@ -44,7 +44,7 @@ export const BREAK_OVERLAP = 0.6;
 const SENTENCES = (t: string) => t.split(/(?<=[.!?])\s+|\n+|;\s+/).map((s) => s.replace(/^[-*•\d.)\s]+/, "").trim()).filter(Boolean);
 
 /** A standing rule, not a one-off task: a prohibition, or an always / never / make sure / before / only / until
- *  clause. "Check my emails" is a task and does not count; "don't edit .literate" and "verify before merging" do. */
+ *  clause. "Check my emails" is a task and does not count; "don't edit the lockfile" and "verify before merging" do. */
 const RULE_SHAPED = /^(?:always|never|make sure|ensure|only|until|before\b)|\bbefore (?:any|anything|you|merging|sending|claiming|acting|editing|you act)\b|\b(?:don'?t|dont|do not|never|no)\b/i;
 
 /** Generic working-habit families: the same discipline asked for about different objects, which word overlap cannot
@@ -63,8 +63,8 @@ export const FAMILIES: { label: string; re: RegExp; breakRe: RegExp }[] = [
   },
 ];
 
-/** Directive sentences of a turn worth grouping: 3 to 20 words, rule-shaped (or in a habit family), with at least two
- *  content tokens besides NOT. */
+/** Directive sentences of a turn worth grouping: 3 to 20 words, and either in a habit family or rule-shaped with at
+ *  least two content tokens besides NOT. */
 export function directives(text: string): { sentence: string; tokens: Set<string>; family: string | null }[] {
   const out: { sentence: string; tokens: Set<string>; family: string | null }[] = [];
   for (const s of SENTENCES(stripPasteBlocks(text))) {
@@ -83,12 +83,13 @@ export const SIMILAR = 0.5;
 export const MIN_SESSIONS = 3;
 
 export interface DiscoveredRule {
-  /** A short label: a known rule's label when the group matches one, else the group's shortest sentence, clipped. */
+  /** A short label: the habit family's or a known rule's label when the group matches one, else the group's shortest
+   *  sentence, clipped (the person's own words). */
   label: string;
   known: boolean;
   sessions: number;
   statements: number;
-  /** Corrections (turns that open by rejecting or redirecting) matching the rule after its first statement. */
+  /** Corrections (see corrections() in measures.ts) matching the rule after its first statement. */
   laterBreaks: number;
   breakSessions: string[];
 }

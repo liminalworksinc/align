@@ -11,7 +11,7 @@ import { detectRules, stripPasteBlocks } from "../src/audit/rules.ts";
 const T0 = Date.parse("2026-11-20T10:00:00Z");
 const min = (m: number) => T0 + m * 60_000;
 const turn = (m: number, text: string, long = false) => ({ text, detectText: text, ts: new Date(min(m)).toISOString(), long, at: min(m) });
-const session = (id: string, project: string, turns: Session["turns"], activity: number[] = turns.map((t) => t.at), usage: Session["usage"] = []): Session => ({ id, tool: "claude", project, cwd: null, touched: [], ownCommits: [], turns, activity, usage });
+const session = (id: string, project: string, turns: Session["turns"], activity: number[] = turns.map((t) => t.at)): Session => ({ id, tool: "claude", project, cwd: null, turns, activity });
 
 test("active minutes drop idle gaps over five minutes", () => {
   assert.equal(activeMinutes([min(1), min(3), min(20), min(22)], min(0), min(23)), 6); // 1 + 2, the 17 dropped, 2 + 1
@@ -33,14 +33,6 @@ test("consecutive corrections share one cost window, counted once", () => {
   const m = measure([s]);
   assert.equal(m.corrections, 2);
   assert.equal(m.cost.minutes, 5); // 10 -> 15, all gaps under five minutes
-});
-
-test("usage in the window is counted once and priced at list rates", () => {
-  const usage = [{ at: min(11), model: "claude-opus-5-5", input: 1_000_000, output: 100_000, cacheRead: 0, cacheWrite: 0 }];
-  const s = session("s1", "align", [turn(0, "start"), turn(10, "no, wrong file"), turn(15, "ok, next")], [min(0), min(10), min(11), min(15)], usage);
-  const m = measure([s]);
-  assert.deepEqual(m.cost.tokens, { input: 1_000_000, output: 100_000, cacheRead: 0, cacheWrite: 0 });
-  assert.equal(m.cost.newWorkDollarsAtList, 6); // 1M * $4 + 0.1M * $20; cache reads never priced in
 });
 
 test("a rule stated in three or more sessions, with breaks after its first statement", () => {
@@ -71,27 +63,12 @@ test("pasted blocks are not the person's words, even when the closing tag carrie
   assert.deepEqual(detectRules("no send, just draft"), ["no-unapproved-outbound"]);
 });
 
-test("where the rework lives, by project and by week", () => {
+test("where the rework lives, by project", () => {
   const m = measure([
     session("a", "align", [turn(0, "go"), turn(1, "no, wrong one")]),
     session("b", "notes", [turn(0, "go"), turn(1, "no, redo it"), turn(2, "fix it again")]),
   ]);
   assert.deepEqual(m.byProject.map((p) => [p.project, p.corrections, p.perSession]), [["notes", 2, 2], ["align", 1, 1]]);
-  assert.deepEqual(m.byWeek.map((w) => [w.week, w.corrections]), [["2026-11-16", 3]]);
-});
-
-test("outcomes roll up per session when an outcome reader is supplied", () => {
-  const sessions = [
-    session("a", "align", [turn(0, "go"), turn(1, "no, wrong one")]),
-    session("b", "align", [turn(0, "go"), turn(1, "ok")]),
-    session("c", "liminal", [turn(0, "go"), turn(1, "fix it again"), turn(2, "no, redo")]),
-  ];
-  const m = measure(sessions, (s) => (s.id === "c" ? "unknown" : "merged"));
-  assert.deepEqual(m.outcomes, [
-    { outcome: "merged", sessions: 2, corrections: 1, perSession: 0.5 },
-    { outcome: "unknown", sessions: 1, corrections: 2, perSession: 2 },
-  ]);
-  assert.equal(measure(sessions).outcomes, null);
 });
 
 test("the reader keeps human turns, skips subagent logs and SDK runs, and measures only the window", () => {
@@ -115,7 +92,6 @@ test("the reader keeps human turns, skips subagent logs and SDK runs, and measur
     assert.equal(sessions.length, 1);
     assert.deepEqual(sessions[0].turns.map((t) => t.text), ["start the audit", "no, wrong file"]);
     assert.equal(sessions[0].project, "align");
-    assert.equal(sessions[0].usage.length, 1); // one message, two content-block lines
     assert.equal(diagnostics.skipped.automated, 1);
     assert.equal(diagnostics.partiallyRead, 1);
     assert.equal(diagnostics.malformedLines, 1);

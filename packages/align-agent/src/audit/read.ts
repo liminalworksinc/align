@@ -1,149 +1,180 @@
 // Reading the person's own Claude Code and Codex session records for `align audit`.
-// Files only: no network, no child process. Nested subagent logs (<session>/subagents/) are never opened.
+// Files only: no network, no child process. Nested subagent logs (<session>/subagents/) are never opened, and
+// symbolic links are not followed. Each log is read a line at a time and only its timestamps, working folder and
+// human turns are kept, so a very large log costs time, not memory. A file or folder that cannot be read is counted
+// in the diagnostics and skipped; it never stops the run.
 
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, openSync, readdirSync, readSync, statSync, type Dirent } from "node:fs";
 import { basename, join } from "node:path";
-import { classifyClaudeLine, classifyCodexLine, codexSessionMeta, type HumanTurn } from "./human-turns.ts";
-
-export interface Usage { at: number; model: string; input: number; output: number; cacheRead: number; cacheWrite: number }
+import { StringDecoder } from "node:string_decoder";
+import { classifyClaudeLine, classifyCodexLine, codexSessionMeta, type HumanTurn, type LineClass } from "./human-turns.ts";
 
 export interface Session {
   /** sha256 of the file path, first 12 hex: never the path itself. */
   id: string;
   tool: "claude" | "codex";
-  /** The repo or folder the session ran in (basename of its cwd), for "where the rework lives". */
+  /** The repo or folder the session ran in (basename of its cwd). Shown only with --show-text. */
   project: string;
-  /** Absolute cwd when the log records one; never sent anywhere. */
+  /** Absolute cwd when the log records one; used to locate that project's instruction files. */
   cwd: string | null;
-  /** Absolute folders the agent's own shell commands worked in (`git -C <path>`, `cd <path>`),
-   *  when the session itself ran outside a repo. Local only; never sent anywhere. */
-  touched: string[];
-  /** Commit hashes git printed in this session's own tool output (`[branch abc1234] subject`): the session's own
-   *  commits, attributed exactly rather than by time. */
-  ownCommits: string[];
-  turns: (HumanTurn & { at: number })[];
-  /** Every timestamp in the file, ascending: the activity timeline the cost window is measured on. */
+  /** `borrowed` marks a turn whose own timestamp was missing or invalid and took a neighbour's. */
+  turns: (HumanTurn & { at: number; borrowed?: true })[];
+  /** Every valid timestamp in the file, ascending: the activity timeline the cost window is measured on. */
   activity: number[];
-  usage: Usage[];
 }
 
 export interface ReadDiagnostics {
+  /** Logs opened, or found but not openable. */
   filesSeen: number;
   sessionsRead: number;
+  /** Why a log was not counted as a session, by reason: automated, subagent, forked_replay, no_human_turns,
+   *  outside_window, unreadable, no_timestamps. */
   skipped: Record<string, number>;
   partiallyRead: number;
+  /** Lines that were not a JSON object, or were too long to parse. */
   malformedLines: number;
+  /** Human turns, in the sessions that were kept, whose own timestamp was missing or invalid. */
+  untimedTurns: number;
+  /** Log folders that exist but could not be listed (for example permission denied). */
+  unreadableFolders: number;
 }
 
-const hashId = (p: string) => createHash("sha256").update(p).digest("hex").slice(0, 12);
+/** A single line longer than this is not parsed: it is counted as unreadable and the rest of the log is still read. */
+export const MAX_LINE_CHARS = 32 * 1024 * 1024;
+const DAY = 86_400_000;
 
-function jsonLines(path: string, diag: ReadDiagnostics): Record<string, unknown>[] {
-  const out: Record<string, unknown>[] = [];
+const hashId = (p: string) => createHash("sha256").update(p).digest("hex").slice(0, 12);
+const skip = (diag: ReadDiagnostics, why: string) => { diag.skipped[why] = (diag.skipped[why] ?? 0) + 1; };
+const absent = (e: unknown) => ["ENOENT", "ENOTDIR"].includes((e as NodeJS.ErrnoException)?.code ?? "");
+
+/** Call `onLine` for each line of a file without holding the file in memory. `onLine` returns false to stop early.
+ *  Returns false when the file cannot be opened or read to the point it was needed. */
+function eachLine(path: string, onLine: (line: string) => boolean | void): boolean {
+  let fd: number;
+  try { fd = openSync(path, "r"); } catch { return false; }
+  try {
+    const buf = Buffer.allocUnsafe(1 << 20);
+    const decoder = new StringDecoder("utf8");
+    let carry = "";
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      const parts = (carry + decoder.write(buf.subarray(0, n))).split("\n");
+      carry = parts.pop() ?? "";
+      for (const p of parts) if (onLine(p) === false) return true;
+    }
+    carry += decoder.end();
+    if (carry) onLine(carry);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try { closeSync(fd); } catch { /* nothing to do */ }
+  }
+}
+
+type RawTurn = HumanTurn & { at: number; line: number; borrowed?: true };
+interface Scan { turns: RawTurn[]; lineTimes: number[]; automated: number; cwd: string | null; stopped: string | null }
+
+/** One pass over a log: classify each object line and keep only timestamps, the working folder and human turns.
+ *  `onFirst` sees the first object line and may return a reason to stop reading (a Codex rollout to skip). */
+function scan(path: string, classify: (l: Record<string, unknown>) => LineClass, latest: number, diag: ReadDiagnostics, onFirst?: (l: Record<string, unknown>) => string | null): Scan | null {
+  const out: Scan = { turns: [], lineTimes: [], automated: 0, cwd: null, stopped: null };
+  let payloadCwd: string | null = null;
   let bad = 0;
-  for (const line of readFileSync(path, "utf8").split("\n")) {
-    if (!line.trim()) continue;
+  const time = (v: unknown) => { const n = typeof v === "string" ? Date.parse(v) : NaN; return Number.isFinite(n) && n <= latest ? n : NaN; };
+  const ok = eachLine(path, (line) => {
+    if (!line.trim()) return;
+    if (line.length > MAX_LINE_CHARS) { bad++; return; }
+    let l: Record<string, unknown>;
     try {
       const v = JSON.parse(line);
-      if (v && typeof v === "object" && !Array.isArray(v)) out.push(v);
-    } catch {
-      bad++;
-    }
-  }
+      if (!v || typeof v !== "object" || Array.isArray(v)) { bad++; return; }
+      l = v;
+    } catch { bad++; return; }
+    const i = out.lineTimes.length;
+    if (i === 0 && onFirst) { out.stopped = onFirst(l); if (out.stopped) return false; }
+    out.lineTimes.push(time(l.timestamp));
+    if (out.cwd === null && typeof l.cwd === "string") out.cwd = l.cwd;
+    const pc = (l.payload as Record<string, unknown> | undefined)?.cwd;
+    if (payloadCwd === null && typeof pc === "string") payloadCwd = pc;
+    const k = classify(l);
+    if (k.kind === "turn") out.turns.push({ ...k.turn, at: time(k.turn.ts), line: i });
+    if (k.kind === "automated") out.automated++;
+  });
+  if (!ok) return null;
   if (bad) { diag.partiallyRead++; diag.malformedLines += bad; }
+  out.cwd ??= payloadCwd;
   return out;
 }
 
-const ts = (v: unknown) => (typeof v === "string" ? Date.parse(v) : NaN);
+/** Give a turn with no valid timestamp the nearest valid one before it in the log, else the first one after it, a
+ *  millisecond later for each such turn so it still sorts after the line it borrowed from. Returns false when the log
+ *  has no valid timestamp at all, so nothing in it can be placed in time. */
+function placeTurns(s: Scan): boolean {
+  if (!s.lineTimes.some(Number.isFinite)) return false;
+  let bump = 0;
+  for (const t of s.turns) {
+    if (Number.isFinite(t.at)) continue;
+    let at = NaN;
+    for (let i = t.line; i >= 0 && !Number.isFinite(at); i--) at = s.lineTimes[i];
+    for (let i = t.line + 1; i < s.lineTimes.length && !Number.isFinite(at); i++) at = s.lineTimes[i];
+    t.at = at + ++bump;
+    t.borrowed = true;
+  }
+  return true;
+}
 
-function finish(id: string, tool: Session["tool"], lines: Record<string, unknown>[], turns: Session["turns"], usage: Usage[], fallbackProject: string): Session {
-  const activity = lines.map((l) => ts(l.timestamp)).filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
-  const cwdLine = lines.find((l) => typeof l.cwd === "string") ?? lines.find((l) => typeof (l.payload as Record<string, unknown> | undefined)?.cwd === "string");
-  const cwd = (typeof cwdLine?.cwd === "string" ? cwdLine.cwd : (cwdLine?.payload as Record<string, unknown> | undefined)?.cwd as string | undefined) ?? null;
+function finish(id: string, tool: Session["tool"], s: Scan, fallbackProject: string): Session {
   // A worktree's folder name says little; name the repo above .claude/worktrees or .worktrees when present.
-  const project = cwd ? basename(cwd.replace(/\/\.(?:claude\/)?worktrees\/[^/]+.*$/, "")) : fallbackProject;
-  return { id, tool, project, cwd, touched: touchedFolders(lines), ownCommits: printedCommits(lines), turns, activity, usage };
+  const project = s.cwd ? basename(s.cwd.replace(/\/\.(?:claude\/)?worktrees\/[^/]+.*$/, "")) : fallbackProject;
+  return {
+    id, tool, project, cwd: s.cwd,
+    turns: s.turns.map(({ line: _line, ...t }) => t),
+    activity: s.lineTimes.filter(Number.isFinite).sort((a, b) => a - b),
+  };
 }
 
-/** Commit hashes from `git commit` output in tool results: `[main 9a08f5f] subject` or `[branch (root-commit) 9a08f5f]`. */
-function printedCommits(lines: Record<string, unknown>[]): string[] {
-  const out = new Set<string>();
-  for (const l of lines) {
-    const content = (l.message as Record<string, unknown> | undefined)?.content;
-    if (l.type !== "user" || !Array.isArray(content)) continue;
-    for (const b of content as Record<string, unknown>[]) {
-      if (b?.type !== "tool_result") continue;
-      const parts = Array.isArray(b.content) ? (b.content as Record<string, unknown>[]).map((x) => (typeof x?.text === "string" ? x.text : "")) : [String(b.content ?? "")];
-      for (const text of parts) for (const m of text.matchAll(/^\[[\w./-]+(?: \(root-commit\))? ([0-9a-f]{7,40})\] /gm)) out.add(m[1]);
-    }
+function readClaude(path: string, projectDir: string, latest: number, diag: ReadDiagnostics): Session | null {
+  const s = scan(path, (l) => classifyClaudeLine(l), latest, diag);
+  if (!s) { skip(diag, "unreadable"); return null; }
+  if (!s.turns.length) { skip(diag, s.automated ? "automated" : "no_human_turns"); return null; }
+  if (!placeTurns(s)) { skip(diag, "no_timestamps"); return null; }
+  return finish(hashId(path), "claude", s, projectDir.replace(/^-Users-[^-]+-/, ""));
+}
+
+function readCodex(path: string, latest: number, diag: ReadDiagnostics): Session | null {
+  const s = scan(path, classifyCodexLine, latest, diag, (first) => codexSessionMeta(first)?.skip ?? null);
+  if (!s) { skip(diag, "unreadable"); return null; }
+  if (s.stopped) { skip(diag, s.stopped); return null; }
+  if (!s.turns.length) { skip(diag, "no_human_turns"); return null; }
+  if (!placeTurns(s)) { skip(diag, "no_timestamps"); return null; }
+  return finish(hashId(path), "codex", s, "codex");
+}
+
+interface Candidate { path: string; mtime: number; tool: Session["tool"]; project: string }
+
+/** Entries of a folder; an absent folder is empty, any other failure is counted as a folder that could not be read. */
+function list(dir: string, diag: ReadDiagnostics): Dirent[] {
+  try { return readdirSync(dir, { withFileTypes: true }); } catch (e) { if (!absent(e)) diag.unreadableFolders++; return []; }
+}
+
+/** A log file's modification time. A file that vanished is ignored; any other failure is a log seen but unreadable. */
+function addLog(path: string, tool: Session["tool"], project: string, out: Candidate[], diag: ReadDiagnostics): void {
+  try {
+    out.push({ path, mtime: statSync(path).mtimeMs, tool, project });
+  } catch (e) {
+    if (!absent(e)) { diag.filesSeen++; skip(diag, "unreadable"); }
   }
-  return [...out];
 }
 
-/** Absolute folders named by the agent's Bash tool calls: `git -C <path>` and `cd <path>`. */
-function touchedFolders(lines: Record<string, unknown>[]): string[] {
-  const out = new Set<string>();
-  for (const l of lines) {
-    const content = (l.message as Record<string, unknown> | undefined)?.content;
-    if (l.type !== "assistant" || !Array.isArray(content)) continue;
-    for (const b of content as Record<string, unknown>[]) {
-      const cmd = b?.type === "tool_use" && b.name === "Bash" ? (b.input as Record<string, unknown> | undefined)?.command : undefined;
-      if (typeof cmd !== "string") continue;
-      for (const m of cmd.matchAll(/(?:git\s+-C|(?:^|[;&|]\s*)cd)\s+("[^"]+"|'[^']+'|\/[^\s;&|]+)/g)) {
-        const p = m[1].replace(/^["']|["']$/g, "");
-        if (p.startsWith("/")) out.add(p);
-      }
-    }
-  }
-  return [...out];
-}
-
-function readClaude(path: string, projectDir: string, diag: ReadDiagnostics): Session | null {
-  const lines = jsonLines(path, diag);
-  const turns: Session["turns"] = [];
-  const usage: Usage[] = [];
-  const seen = new Set<string>();
-  let automated = 0;
-  for (const l of lines) {
-    const k = classifyClaudeLine(l);
-    if (k.kind === "turn") turns.push({ ...k.turn, at: ts(k.turn.ts) });
-    if (k.kind === "automated") automated++;
-    const m = l.message as Record<string, unknown> | undefined;
-    if (l.type === "assistant" && m && typeof m.usage === "object" && m.usage) {
-      // Claude Code writes one line per content block with the same message id and usage: count each message once.
-      const mid = typeof m.id === "string" ? m.id : "";
-      if (mid && seen.has(mid)) continue;
-      seen.add(mid);
-      const u = m.usage as Record<string, number>;
-      usage.push({ at: ts(l.timestamp), model: String(m.model ?? ""), input: u.input_tokens ?? 0, output: u.output_tokens ?? 0, cacheRead: u.cache_read_input_tokens ?? 0, cacheWrite: u.cache_creation_input_tokens ?? 0 });
-    }
-  }
-  if (!turns.length) { diag.skipped[automated ? "automated" : "no_human_turns"] = (diag.skipped[automated ? "automated" : "no_human_turns"] ?? 0) + 1; return null; }
-  return finish(hashId(path), "claude", lines, turns, usage, projectDir.replace(/^-Users-[^-]+-/, ""));
-}
-
-function readCodex(path: string, diag: ReadDiagnostics): Session | null {
-  const lines = jsonLines(path, diag);
-  const meta = lines[0] ? codexSessionMeta(lines[0]) : null;
-  if (meta?.skip) { diag.skipped[meta.skip] = (diag.skipped[meta.skip] ?? 0) + 1; return null; }
-  const turns: Session["turns"] = [];
-  for (const l of lines) {
-    const k = classifyCodexLine(l);
-    if (k.kind === "turn") turns.push({ ...k.turn, at: ts(k.turn.ts) });
-  }
-  if (!turns.length) { diag.skipped.no_human_turns = (diag.skipped.no_human_turns ?? 0) + 1; return null; }
-  return finish(hashId(path), "codex", lines, turns, [], "codex");
-}
-
-function walk(dir: string, pick: (name: string) => boolean, out: string[]) {
-  let names: string[] = [];
-  try { names = readdirSync(dir); } catch { return; }
-  for (const n of names) {
-    const p = join(dir, n);
-    let s;
-    try { s = statSync(p); } catch { continue; }
-    if (s.isDirectory()) walk(p, pick, out);
-    else if (pick(n)) out.push(p);
+/** Rollouts under the Codex sessions folder. Symbolic links are not followed, so a link cannot make a session count twice. */
+function walkCodex(dir: string, out: Candidate[], diag: ReadDiagnostics, depth = 0): void {
+  if (depth > 8) return;
+  for (const e of list(dir, diag)) {
+    if (e.isDirectory()) walkCodex(join(dir, e.name), out, diag, depth + 1);
+    else if (e.isFile() && e.name.startsWith("rollout-") && e.name.endsWith(".jsonl")) addLog(join(dir, e.name), "codex", "codex", out, diag);
   }
 }
 
@@ -158,27 +189,20 @@ export interface ReadOptions {
 }
 
 /** Sessions from Claude Code (top level of each project only: nested subagent logs are never opened) and Codex.
- *  With `days`, the ones with human turns inside the window. With `last`, the most recent ones by file time. */
+ *  With `days`, the ones with human turns inside the window. With `last`, the most recent ones by file time, each
+ *  read whole. Timestamps more than a day ahead of `now` are treated as invalid. */
 export function readSessions(opts: ReadOptions): { sessions: Session[]; diagnostics: ReadDiagnostics } {
-  const since = opts.days ? (opts.now ?? Date.now()) - opts.days * 86_400_000 : 0;
-  const diag: ReadDiagnostics = { filesSeen: 0, sessionsRead: 0, skipped: {}, partiallyRead: 0, malformedLines: 0 };
-  const files: { path: string; mtime: number; tool: Session["tool"]; project: string }[] = [];
-  let projects: string[] = [];
-  try { projects = readdirSync(opts.claudeProjects); } catch {}
-  for (const proj of projects) {
-    const dir = join(opts.claudeProjects, proj);
-    let names: string[] = [];
-    try { names = readdirSync(dir).filter((f) => f.endsWith(".jsonl")); } catch { continue; }
-    for (const f of names) {
-      const p = join(dir, f);
-      try { files.push({ path: p, mtime: statSync(p).mtimeMs, tool: "claude", project: proj }); } catch {}
-    }
+  const now = opts.now ?? Date.now();
+  const since = opts.days ? now - opts.days * DAY : 0;
+  const latest = now + DAY;
+  const diag: ReadDiagnostics = { filesSeen: 0, sessionsRead: 0, skipped: {}, partiallyRead: 0, malformedLines: 0, untimedTurns: 0, unreadableFolders: 0 };
+  const files: Candidate[] = [];
+  for (const proj of list(opts.claudeProjects, diag)) {
+    if (!proj.isDirectory()) continue;
+    const dir = join(opts.claudeProjects, proj.name);
+    for (const f of list(dir, diag)) if (f.isFile() && f.name.endsWith(".jsonl")) addLog(join(dir, f.name), "claude", proj.name, files, diag);
   }
-  const codex: string[] = [];
-  walk(opts.codexSessions, (n) => n.startsWith("rollout-") && n.endsWith(".jsonl"), codex);
-  for (const p of codex) {
-    try { files.push({ path: p, mtime: statSync(p).mtimeMs, tool: "codex", project: "codex" }); } catch {}
-  }
+  walkCodex(opts.codexSessions, files, diag);
   files.sort((a, b) => b.mtime - a.mtime);
 
   const sessions: Session[] = [];
@@ -186,13 +210,16 @@ export function readSessions(opts: ReadOptions): { sessions: Session[]; diagnost
     if (f.mtime < since) break;
     if (opts.last && sessions.length >= opts.last) break;
     diag.filesSeen++;
-    const s = f.tool === "claude" ? readClaude(f.path, f.project, diag) : readCodex(f.path, diag);
+    let s = f.tool === "claude" ? readClaude(f.path, f.project, latest, diag) : readCodex(f.path, latest, diag);
     if (!s) continue;
-    if (!opts.days) { sessions.push(s); continue; }
-    // Measure only the window: a long-lived session keeps turns from before it, which would leak older weeks in.
-    const turns = s.turns.filter((t) => t.at >= since);
-    if (!turns.length) { diag.skipped.outside_window = (diag.skipped.outside_window ?? 0) + 1; continue; }
-    sessions.push({ ...s, turns, activity: s.activity.filter((t) => t >= since), usage: s.usage.filter((u) => u.at >= since) });
+    if (opts.days) {
+      // Measure only the window: a long-lived session keeps turns from before it, which would leak older weeks in.
+      const turns = s.turns.filter((t) => t.at >= since);
+      if (!turns.length) { skip(diag, "outside_window"); continue; }
+      s = { ...s, turns, activity: s.activity.filter((t) => t >= since) };
+    }
+    diag.untimedTurns += s.turns.filter((t) => t.borrowed).length;
+    sessions.push(s);
   }
   diag.sessionsRead = sessions.length;
   return { sessions, diagnostics: diag };

@@ -1,26 +1,8 @@
-// Human-turn extraction for the local audit. What counts as one operator turn in Claude Code
-// session logs and Codex rollouts.
-//
-// Ported verbatim from Liminal's desktop parser (agent-corrections.ts) lines 183 to 556, at commit
-// 41af8850 (main, Nov 24, 2026); not imported across repos. That file is itself a line-for-line port of the desktop
-// goal-source parser (src-tauri/src/goal_sources/{parser,codex,claude_code}.rs). The shared golden fixtures from
-// the same commit (tests/fixtures/human-turns/, synthetic text) are copied into test/fixtures/human-turns/ and pin
-// the agreement: test/human-turns.test.ts must return exactly their expected turns.
-//
-// Used only by `align audit`; nothing here is reachable from a hosted path.
+// Human-turn extraction for `align audit`: what counts as one turn typed by a person in Claude Code session logs and
+// Codex rollouts. Pure, one line at a time. The golden fixtures in test/fixtures/audit-human-turns/ (synthetic text)
+// pin the behaviour: test/audit-human-turns.test.ts must return exactly their expected turns.
 
-// ---------------------------------------------------------------------------
-// Human-turn extraction (pure, per line)
-// ---------------------------------------------------------------------------
-//
-// These rules are a line-for-line port of the desktop goal-source parser
-// (src-tauri/src/goal_sources/{parser,codex,claude_code}.rs), so the
-// correction stream and the Goal Brief agree on what one human turn is. The
-// shared golden fixtures in tests/fixtures/human-turns/ pin the agreement:
-// each fixture lists the operator turns both parsers must return.
-
-/** Wrapper prefixes that mark injected, non-human content. The same list, in
- * the same order, as `synthetic_wrapper` in goal_sources/parser.rs. */
+/** Wrapper prefixes that mark injected, non-human content. */
 export const SYNTHETIC_PREFIXES = [
   "<environment_context",
   "<ENVIRONMENT",
@@ -75,8 +57,7 @@ const OPENER_ROLES = new Set([
 const ALPHANUMERIC = /[\p{Alphabetic}\p{N}]/u;
 
 /** The first 160 bytes of `value` when that is a UTF-8 boundary, else its
- * first 160 characters (Rust `str::get(..160)` with a `chars().take(160)`
- * fallback). */
+ * first 160 characters. */
 function openerHead(value: string): string {
   const bytes = Buffer.from(value, "utf8");
   if (bytes.length <= 160) return value;
@@ -86,8 +67,7 @@ function openerHead(value: string): string {
 }
 
 /** Openers of machine-written prompts that arrive in the human slot:
- * dispatched reviewer / agent prompts and resume summaries. A port of
- * `automated_opener` in goal_sources/parser.rs. */
+ * dispatched reviewer / agent prompts and resume summaries. */
 export function automatedOpener(value: string): boolean {
   const head = openerHead(value).replace(/[A-Z]/g, (c) => c.toLowerCase()); // ASCII only, as Rust
   const firstLine = (head.split("\n")[0] ?? "").replace(/\r$/, "");
@@ -122,14 +102,14 @@ export function automatedOpener(value: string): boolean {
 }
 
 /** True when a trimmed text fragment is injected or machine-written content
- * rather than something the operator typed (`synthetic_wrapper`). */
+ * rather than something the operator typed. */
 export function syntheticWrapper(value: string): boolean {
   return SYNTHETIC_PREFIXES.some((prefix) => value.startsWith(prefix)) || automatedOpener(value);
 }
 
 /** Human turns longer than this are long dispatched prompts or pastes. A
  * short turn is a correction typed at the agent; a long one can only be a
- * standing rule restated by hand (`restated_rule` evidence). */
+ * standing rule restated by hand. */
 export const MAX_HUMAN_TURN_CHARS = 1500;
 
 /** Lines that are pasted material, not the operator's instruction: quoted
@@ -279,7 +259,7 @@ export interface ClassifyOptions {
   readonly includeAutomated?: boolean;
 }
 
-/** Classify one Claude Code session line (`ClaudeCodeAdapter::classify`). */
+/** Classify one Claude Code session line. */
 export function classifyClaudeLine(line: Record<string, unknown>, options: ClassifyOptions = {}): LineClass {
   if (line.isSidechain === true) return { kind: "sidechain" };
   if (line.type !== "user") return OTHER;
@@ -315,7 +295,7 @@ export interface CodexSessionMeta {
 }
 
 /** Classify a Codex rollout from its `session_meta` payload
- * (`codex_session_disposition`). Only interactive originators (CLI TUI, IDE,
+ *. Only interactive originators (CLI TUI, IDE,
  * Desktop) are operator input. */
 export function codexSessionDisposition(payload: Record<string, unknown>, options: ClassifyOptions = {}): CodexSkip | null {
   const automated = options.includeAutomated === true ? null : "automated";
@@ -356,7 +336,7 @@ export function codexOperatorRequest(text: string): string | null {
   return request === "" ? null : request;
 }
 
-/** Classify one Codex rollout line (`CodexAdapter::classify_response_item`).
+/** Classify one Codex rollout line.
  * Only `response_item` user messages count (`event_msg` echoes and
  * compaction `replacement_history` replays would double-count). */
 export function classifyCodexLine(line: Record<string, unknown>): LineClass {

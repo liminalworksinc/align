@@ -6,7 +6,7 @@ import type { Session } from "../src/audit/read.ts";
 
 const T0 = Date.parse("2026-11-20T10:00:00Z");
 const turn = (m: number, text: string) => ({ text, detectText: text, ts: "", long: false, at: T0 + m * 60_000 });
-const s = (id: string, ...texts: string[]): Session => ({ id, tool: "claude", project: "p", cwd: null, touched: [], ownCommits: [], turns: texts.map((t, i) => turn(Number(id.slice(1)) * 100 + i, t)), activity: [], usage: [] });
+const s = (id: string, ...texts: string[]): Session => ({ id, tool: "claude", project: "p", cwd: null, turns: texts.map((t, i) => turn(Number(id.slice(1)) * 100 + i, t)), activity: [] });
 
 test("a recurring task is not a rule; a recurring prohibition is", () => {
   assert.equal(directives("check my emails please").length, 0);

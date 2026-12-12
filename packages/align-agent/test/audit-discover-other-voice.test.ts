@@ -8,9 +8,9 @@ import type { Session } from "../src/audit/read.ts";
 
 const T0 = Date.parse("2026-11-20T10:00:00Z");
 const s = (n: number, ...texts: string[]): Session => ({
-  id: `v${n}`, tool: "claude", project: "support", cwd: null, touched: [], ownCommits: [],
+  id: `v${n}`, tool: "claude", project: "support", cwd: null,
   turns: texts.map((t, i) => ({ text: t, detectText: t, ts: "", long: false, at: T0 + (n * 100 + i) * 60_000 })),
-  activity: [], usage: [],
+  activity: [],
 });
 
 // Terse operator of a customer-support reply agent: no coding words, no "verify", lots of shorthand.

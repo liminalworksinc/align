@@ -1,13 +1,6 @@
-// Standing-rule detection for the local audit: which of a known set of operator rules a turn
-// states or enforces.
-//
-// Ported verbatim from Liminal's desktop parser (agent-corrections.ts) at commit 41af8850: lines 48 to 55 (the
-// rule list and its type) and 94 to 181 (the DIRECTIVE gate, corrective cues, the rule patterns and the sentence-level detector).
-// Not imported across repos. The five rules began as one operator's observed corrections; they are generic enough
-// to name across operators (attribution, outbound without a go, em dashes, ground on supplied sources, plan means
-// plan). The labels people see are in RULE_LABELS below, not in the ported block.
-//
-// Used only by `align audit`.
+// Standing-rule detection for `align audit`: which of a fixed set of operator rules a turn states or enforces.
+// The five rules are common enough to name across operators: attribution, outbound actions without a go, em dashes,
+// working from supplied sources, and a plan meaning a plan. The labels people see are in RULE_LABELS below.
 
 export const CORRECTION_THEMES = [
   "no-ai-attribution",
@@ -21,8 +14,7 @@ export type CorrectionTheme = (typeof CORRECTION_THEMES)[number];
 // Detection (pure)
 // ---------------------------------------------------------------------------
 
-// ADAPTED FROM: liminal-agents-v1/lib/operator/judgment-bar.ts (DIRECTIVE):
-// the WIDE "operator is correcting or directing" opener, verbatim pattern.
+// DIRECTIVE: the wide "operator is correcting or directing" opener.
 // Here it gates the softer theme patterns (those flagged `gated`) so a bare
 // mention ("the doc I pasted earlier has the numbers") does not count unless
 // the sentence reads as a directive or a pushback.
@@ -108,12 +100,12 @@ export function detectCorrectionThemes(text: string): ThemeHit[] {
 }
 
 // ---------------------------------------------------------------------------
-// Additions for the audit (new here, not ported)
+// Paste handling and short phrasings
 // ---------------------------------------------------------------------------
 
-/** Pasted blocks whose closing tag carries an id (`</pasted_content id="…">`), which the ported
- *  stripPastedMaterial (`<\/pasted_content>`) misses, and unclosed ones. Found Nov 24 on real logs:
- *  pasted status reports were read as restated rules. */
+/** Pasted blocks whose closing tag carries an id (`</pasted_content id="…">`), which
+ *  stripPastedMaterial (`<\/pasted_content>`) misses, and unclosed ones. Without this, a pasted status report
+ *  is read as the person restating rules. */
 export function stripPasteBlocks(text: string): string {
   return text
     .replace(/<pasted_content\b[^>]*>[\s\S]*?<\/pasted_content\b[^>]*>/gi, " ")
@@ -121,10 +113,10 @@ export function stripPasteBlocks(text: string): string {
     .trim();
 }
 
-/** Short phrasings of the outbound rule the ported patterns miss ("no send", "just draft", "draft only"). */
+/** Short phrasings of the outbound rule the patterns above miss ("no send", "just draft", "draft only"). */
 const OUTBOUND_SHORT = /\b(?:no send|don'?t send|dont send|just (?:a )?draft|draft only|only (?:a )?draft|did (?:u|you) send)\b/i;
 
-/** The rules a turn states or enforces: the ported detector over the turn with paste blocks removed, plus the
+/** The rules a turn states or enforces: the detector over the turn with paste blocks removed, plus the
  *  short outbound phrasings above. */
 export function detectRules(text: string): CorrectionTheme[] {
   const clean = stripPasteBlocks(text);
@@ -133,7 +125,7 @@ export function detectRules(text: string): CorrectionTheme[] {
   return CORRECTION_THEMES.filter((t) => themes.has(t));
 }
 
-/** Short, plain labels for the report and the preview (rule labels, never the person's raw words). */
+/** Short, plain labels for audit output (rule labels, never the person's raw words). */
 export const RULE_LABELS: Readonly<Record<CorrectionTheme, string>> = {
   "no-ai-attribution": "keep AI attribution out of commits and PRs",
   "no-unapproved-outbound": "don't send, post or push without a go",
