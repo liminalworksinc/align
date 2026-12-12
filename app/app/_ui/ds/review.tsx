@@ -976,7 +976,7 @@ export function ReviewActions({
               </div>
             </dl>
           )}
-          {FORESIGHT_CHOICES.includes(choice) && <ForesightPanel path={crPath(ws, cr)} choice={choice as ForesightChoice} body={foresightBody(cr, choice, reason)} />}
+          {FORESIGHT_CHOICES.includes(choice) && <ForesightPanel ws={ws} path={crPath(ws, cr)} choice={choice as ForesightChoice} body={foresightBody(cr, choice, reason)} />}
           {!oneRow && <p className="text-[13px] text-(--text-3)">Align reads the request again before sending. If it changed meanwhile, nothing is sent.</p>}
           <div className={`flex gap-2 ${oneRow ? "flex-nowrap [&>button]:min-w-0 [&>button:first-child]:flex-1" : "flex-wrap"}`}>
             <button type="button" className={PRIMARY} disabled={sending} onClick={() => void send()}>
