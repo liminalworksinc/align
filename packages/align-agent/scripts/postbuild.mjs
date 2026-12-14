@@ -5,7 +5,9 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-const dist = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "dist");
+import { fileURLToPath } from "node:url";
+// fileURLToPath, not URL.pathname: a path with spaces arrives percent-encoded (%20) in the URL and the build then fails.
+const dist = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "dist");
 for (const f of ["cli.js", "hook.js"]) fs.chmodSync(path.join(dist, f), 0o755);
 const helperSrc = path.join(dist, "..", "native", "align-confirm-helper", ".build", "release", "align-confirm-helper");
 if (fs.existsSync(helperSrc)) {

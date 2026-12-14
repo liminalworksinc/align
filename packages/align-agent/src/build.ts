@@ -3,6 +3,7 @@
 // there can write notices or word denies this one never would (E2E-AGENT cycle 13 C13-1).
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { readJson } from "./shared/fsx.ts";
 import { layout } from "./shared/layout.ts";
 import { VERSION } from "./version.ts";
@@ -76,7 +77,7 @@ export interface BuildMark extends BuildId {
 
 /** This running build: `build.json` beside this file (dist), or the source's version when run from source. */
 export function selfBuild(): BuildId & { gen: number } {
-  const here = path.dirname(new URL(import.meta.url).pathname);
+  const here = path.dirname(fileURLToPath(import.meta.url));
   return { ...(buildOf(here) ?? { version: VERSION, build: "source" }), gen: WRITER_GEN };
 }
 
