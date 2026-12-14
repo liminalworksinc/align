@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
+import { useLiveReload } from "./live";
 import { api, Btn, Err, Field, Input, Loading, Note, Pill, scrollToLinkedSection, Select, SignInAgain, TextArea, useAction, useApi, when } from "./kit";
 import { Panel } from "./ds";
 import type { Me } from "./server";
@@ -287,6 +288,12 @@ function RequestRow({ ws, r, me, onDone }: { ws: string; r: RequestView; me: str
  *  screen and anything typed meanwhile: never a remount and its "Loading…" (C3-4, as the change-request list, C2 N3). */
 export function AgentsOnGoalCard({ ws, goal, me, onHoldChanged }: { ws: string; goal: Goal; me: Me; onHoldChanged: () => void }) {
   const d = useApi<RequestsData>(`/api/v2/workspaces/${ws}/goals/${goal.id}/requests`);
+  // Live (LIM-2516): the card reads again when this person's sessions, goals or presence move. That covers a hold or
+  // release (presence counts the goal's sessions paused), a stop or resume, a new version, and a request reaching one
+  // of this person's own sessions. An answer on someone else's session moves none of this person's views, so it
+  // still shows at the next read. In place, like every other reload of this card: a half-written request stays in
+  // its box.
+  useLiveReload(ws, ["sessions", "goals", "presence"], d.reload);
   const data = d.data;
   const { reload: reloadList } = d;
   const seenVersion = useRef(goal.version);

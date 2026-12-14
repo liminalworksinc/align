@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, Btn, Card, Err, Field, Input, Loading, Note, Pill, scrollToLinkedSection, Select, Shell, TextArea, useAction, useApi, when } from "../../../../_ui/kit";
 import { AnchorsEditor, LimitEditor, MeasuresEditor, TargetShareField, VISIBILITY_LABEL, anchorsDraft, anchorsOut, hasUnlabelledSource, limitsDraft, limitsOut, measuresDraft, measuresOut, takenBy, targetOut, type LimitDraft } from "../../../../_ui/goalform";
 import type { Me } from "../../../../_ui/server";
+import { useLiveReload } from "../../../../_ui/live";
 import { ReviewActions, ReviewBody } from "../../../../_ui/ds";
 import { useGoalTitles } from "../../../../_ui/goal-titles";
 import { ProposeChange } from "../../../../_ui/propose-change";
@@ -118,7 +119,28 @@ function EditThisGoal() {
   );
 }
 
-function NewVersion({ ws, goal, hiddenDeps, loops, onDone }: { ws: string; goal: Goal; hiddenDeps: number; loops: string[] | null; onDone: () => void }) {
+function NewVersion({
+  ws,
+  goal,
+  hiddenDeps,
+  loops,
+  onDone,
+  latest,
+  onDirty,
+  onRestart,
+}: {
+  ws: string;
+  goal: Goal;
+  hiddenDeps: number;
+  loops: string[] | null;
+  onDone: () => void;
+  /** The goal's version now: above `goal.version` when someone saved one while this form held an edit. */
+  latest: number;
+  /** Whether the form holds an edit (LIM-2516): the page keeps an edited form on the version it started from. */
+  onDirty: (dirty: boolean) => void;
+  /** Throw the edit away and start again from the goal as it is now. */
+  onRestart: () => void;
+}) {
   const [title, setTitle] = useState(goal.title);
   const [status, setStatus] = useState(goal.status);
   const [measures, setMeasures] = useState(measuresDraft(goal));
@@ -137,6 +159,14 @@ function NewVersion({ ws, goal, hiddenDeps, loops, onDone }: { ws: string; goal:
   // At most 5 dependencies, the ones the owner can't see included: the rest can't be ticked (W4).
   const full = dependsOnFull(deps.length, hiddenDeps);
   const act = useAction();
+  // An edit is anything that differs from what the form opened with.
+  const draft = JSON.stringify([title, status, measures, anchors, deps, limits, target]);
+  const [opened] = useState(draft);
+  const dirty = draft !== opened;
+  useEffect(() => {
+    onDirty(dirty);
+  }, [dirty, onDirty]);
+  const behind = latest > goal.version;
   // Arriving by …#new-version (the Propose drawer's Edit link), the form renders after the goal is read, too late for
   // the browser's own jump: move here and focus the first field once it exists.
   const here = useRef<HTMLElement>(null);
@@ -149,6 +179,16 @@ function NewVersion({ ws, goal, hiddenDeps, loops, onDone }: { ws: string; goal:
     <section id="new-version" ref={here}>
       <Card title="New version">
         <Note>Each change is a new version. Saving sends it to every session bound to this goal, for its agent to pick up at its next turn.</Note>
+        {behind && (
+          <div role="status" data-version-behind className="mb-3 rounded-(--radius-s) border border-(--st-retry)/50 bg-(--st-retry-soft) px-3 py-2 text-[14px] text-(--text-1)">
+            <p>
+              This goal is now version {latest}. Your edit started from version {goal.version}, so Align won&apos;t save it over the newer one. Your text stays here to copy.
+            </p>
+            <button type="button" onClick={onRestart} className="mt-1 inline-flex min-h-[44px] items-center font-medium text-(--accent-text) underline underline-offset-4 sm:min-h-0">
+              Start again from version {latest}
+            </button>
+          </div>
+        )}
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -207,14 +247,14 @@ function NewVersion({ ws, goal, hiddenDeps, loops, onDone }: { ws: string; goal:
               )}
             </div>
           )}
-          <Btn type="submit" disabled={act.busy}>
+          <Btn type="submit" disabled={act.busy || behind}>
             Save version {goal.version + 1}
           </Btn>
           <Err>{act.error}</Err>
         </form>
         {/* Dropping is a version too, so it lives with the other way to make one, after Save, never above the goal's
             content (LIM-2513 journey pass: it was the first control under the title). */}
-        {goal.status === "active" && (
+        {goal.status === "active" && !behind && (
           <div className="mt-5 border-t border-(--line) pt-4">
             <p className="mb-2 text-[14px] text-(--text-2)">Or end this goal</p>
             <DropGoal ws={ws} goal={goal} onDone={onDone} />
@@ -389,6 +429,9 @@ function ChangeRequests({
   onGoalChanged: () => void;
 }) {
   const list = useApi<{ change_requests: ChangeRequest[] }>(`/api/v2/workspaces/${ws}/goals/${goal.id}/change-requests`);
+  // Live (LIM-2516): a request sent, answered or decided elsewhere shows here without a reload. Each request keeps
+  // its place (keyed by its id), so the read changes it where it is.
+  useLiveReload(ws, ["changes"], list.reload);
   const titles = useGoalTitles(ws);
   const { reload } = list;
   // After a decision: the list first, then the goal, once the list has answered.
@@ -467,6 +510,31 @@ export default function GoalPage({ me, ws, goal }: { me: Me; ws: string; goal: s
   const ws0 = useApi<{ role: string }>(`/api/v2/workspaces/${ws}`);
   const hold = useApi<HoldState>(`/api/v2/workspaces/${ws}/goals/${goal}/hold`);
   const g = d.data?.goal;
+  // Live (LIM-2516): the goal and its hold read again when the workspace's stream says they moved (a hold shows as
+  // presence: the goal's sessions count as paused). The reads keep what is on screen until they land, so nothing
+  // blanks.
+  const { reload: reloadHold } = hold;
+  const reloadLive = useCallback(() => {
+    reloadDetail();
+    reloadHold();
+  }, [reloadDetail, reloadHold]);
+  useLiveReload(ws, ["goals", "changes", "sessions", "presence"], reloadLive);
+  // The New version form, once it holds an edit, stays on the version it opened on (`pinned`). A version saved
+  // meanwhile, here by a launch or elsewhere by anyone, would otherwise mount the form again and throw the edit away,
+  // or slip under it and let the edit be saved over the newer version. The form says so and offers to start again.
+  // An untouched form simply follows the goal.
+  const [pinned, setPinned] = useState<Goal | null>(null);
+  const gNow = useRef(g);
+  useEffect(() => {
+    gNow.current = g;
+  });
+  const formDirty = useCallback((dirty: boolean) => setPinned((p) => (dirty ? (p ?? gNow.current ?? null) : null)), []);
+  const formRestart = useCallback(() => setPinned(null), []);
+  const formDone = useCallback(() => {
+    setPinned(null);
+    reloadDetail();
+  }, [reloadDetail]);
+  const formGoal = pinned && g && pinned.id === g.id ? pinned : g;
   return (
     <Shell me={me} ws={ws} tab="Goals">
       {d.loading && <Loading />}
@@ -530,7 +598,19 @@ export default function GoalPage({ me, ws, goal }: { me: Me; ws: string; goal: s
               the New version form below, and a launch left a second card beside the first. */}
           <AgentsOnGoalCard ws={ws} goal={g} me={me} onHoldChanged={hold.reload} />
           {ws0.data && ws0.data.role !== "viewer" && g.owner.id !== me.id && <RequestAlignment ws={ws} goal={g} me={me} />}
-          {d.data!.can_edit && <NewVersion key={g.version} ws={ws} goal={g} hiddenDeps={d.data!.hidden_depends_on ?? 0} loops={d.data!.version_loops ?? null} onDone={d.reload} />}
+          {d.data!.can_edit && formGoal && (
+            <NewVersion
+              key={formGoal.version}
+              ws={ws}
+              goal={formGoal}
+              hiddenDeps={d.data!.hidden_depends_on ?? 0}
+              loops={d.data!.version_loops ?? null}
+              onDone={formDone}
+              latest={g.version}
+              onDirty={formDirty}
+              onRestart={formRestart}
+            />
+          )}
           <Card title="Versions">
             <ul className="text-[14px] text-zinc-600">
               {d.data!.versions.map((v) => (

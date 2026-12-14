@@ -8,6 +8,7 @@ import { OutcomeForm } from "../expectations";
 import type { DueExpectation } from "@/lib/v2/expectations";
 import { api, useApi } from "../kit";
 import { readValue } from "./value-cache";
+import { freshSentence, useFresh } from "../fresh";
 import type { Alignment, ChangeRequest, Goal } from "../types";
 import { buildNeeds, inPhase, type Unknown, KIND_WORDS, latestLaunches, ORDER_LINE, ORDER_WHY, rankNote, REQ_GOALS_MAX, SENT_GOALS_MAX, type AppLite, type AskLite, type EvidenceCounts, type Need, type NeedPhase, type NeedsInput, type RequestLite } from "./needs";
 
@@ -190,6 +191,7 @@ export function NeedsList({
   onItems,
   decided,
   onOutcomeReported,
+  liveToken = 0,
 }: {
   ws: string;
   me: string;
@@ -209,6 +211,9 @@ export function NeedsList({
   /** Rows decided on this page (keys): when one leaves Needs you it stays in place, greyed, until the filter changes. */
   decided?: ReadonlySet<string>;
   onOutcomeReported: () => void;
+  /** Bumped together with `reloadToken` when the read is for a move on the workspace's live stream: the rows that read
+   *  adds or changes are marked "New" or "Changed just now" for a moment (LIM-2516). */
+  liveToken?: number;
 }) {
   const W = `/api/v2/workspaces/${ws}`;
   const cr = useApi<Groups<ChangeRequest>>(`${W}/change-requests`);
@@ -319,6 +324,26 @@ export function NeedsList({
     if (unknown.length || cr.error) return null;
     return needsNow.map((n) => ({ key: n.key, kind: n.word, title: n.goal?.title ?? n.cause, waited: n.since ? waited(n.since.at) : undefined, href: needHref(ws, n, reviewBase), review: !!n.review, actionable: !!n.action }));
   }, [loading, reread, reqs.loading, sent.loading, unknown.length, cr.error, needsNow, ws, reviewBase]);
+  // What a live re-read added or changed. The rows are handed over only once every read has landed, and useFresh keeps
+  // comparing while the list's reads arrive one after another, so a half-read list marks nothing wrongly.
+  const settled = !loading && reread && !reqs.loading && !sent.loading;
+  const fresh = useFresh(settled ? rows : undefined, (n) => n.key, (n) => `${n.phase}|${n.word}|${n.action?.label ?? ""}`);
+  const { arm } = fresh;
+  useEffect(() => {
+    if (liveToken) arm();
+  }, [liveToken, arm]);
+  // One sentence per live re-read: what newly needs this person first, then the rest by count.
+  const freshSaid = useMemo(() => {
+    if (!fresh.said) return "";
+    const needs = new Map([...fresh.said.marks].filter(([k, v]) => v === "new" && rows.some((r) => r.key === k && r.phase === "needs_you")));
+    const rest = new Map([...fresh.said.marks].filter(([k]) => !needs.has(k)));
+    return [
+      freshSentence(needs, (n) => `${n} new ${n === 1 ? "thing needs" : "things need"} you.`, () => ""),
+      freshSentence(rest, (n) => `${n} new ${n === 1 ? "item" : "items"} in this list.`, (n) => `${n} ${n === 1 ? "item" : "items"} changed just now.`),
+    ]
+      .filter(Boolean)
+      .join(" ");
+  }, [fresh.said, rows]);
   const itemsCb = useRef(onItems);
   useEffect(() => {
     itemsCb.current = onItems;
@@ -349,6 +374,10 @@ export function NeedsList({
           Needs you
         </h2>
       )}
+      {/* Keyed by the re-read, so two re-reads that say the same words are both announced. */}
+      <p className="sr-only" aria-live="polite" data-needs-fresh>
+        {fresh.said && freshSaid && <span key={fresh.said.id}>{freshSaid}</span>}
+      </p>
       <div className="flex min-w-0 flex-wrap items-end gap-2">
         <Segmented
           label="Show"
@@ -430,6 +459,7 @@ export function NeedsList({
             <NeedRow
               key={n.key}
               kind={n.word}
+              fresh={fresh.marks.get(n.key)}
               tone={n.tone}
               title={n.goal?.title ?? n.cause}
               sub={n.goal ? (n.who ? `${n.cause} · ${n.who}` : n.cause) : (n.who ?? undefined)}

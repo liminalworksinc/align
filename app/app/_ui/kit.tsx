@@ -39,15 +39,31 @@ export function labelledFieldError(message: string | null, field: string, label:
 /** Reads and writes in flight through api(), and when the last one settled: the live stream (_ui/live.ts) opens once
  *  the page's own reads have gone quiet, so it never competes with them. `inApiFetch` prevents live.ts's window.fetch
  *  wrapper from double-counting requests already tracked here. */
-export const apiActivity = { inflight: 0, settledAt: 0, inApiFetch: 0 };
+export const apiActivity = { inflight: 0, settledAt: 0, inApiFetch: 0, writing: 0, wroteAt: 0 };
+
+/** How long after one of the page's own writes a move on the live stream is taken as that write's echo. */
+const OWN_WRITE_MS = 3000;
+
+/** True while the page is writing through api(), and for a moment after: the workspace's stream reports the person's
+ *  own writes like anyone else's, and a list that marks what others changed (_ui/fresh.ts) must not mark those. A
+ *  forecast (…/preview) is a POST that records nothing, so it doesn't count. */
+export function ownWriteRecent(): boolean {
+  return apiActivity.writing > 0 || Date.now() - apiActivity.wroteAt < OWN_WRITE_MS;
+}
 
 export async function api<T = unknown>(path: string, init?: { method?: string; body?: unknown; headers?: Record<string, string> }): Promise<T> {
+  const write = (init?.method ?? (init?.body !== undefined ? "POST" : "GET")) !== "GET" && !path.endsWith("/preview");
   apiActivity.inflight++;
+  if (write) apiActivity.writing++;
   try {
     return await apiCall<T>(path, init);
   } finally {
     apiActivity.inflight = Math.max(0, apiActivity.inflight - 1);
     apiActivity.settledAt = Date.now();
+    if (write) {
+      apiActivity.writing = Math.max(0, apiActivity.writing - 1);
+      apiActivity.wroteAt = Date.now();
+    }
   }
 }
 

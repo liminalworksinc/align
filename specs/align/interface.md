@@ -813,8 +813,8 @@ Server-Sent Events stream per workspace and tab, `GET /api/v2/workspaces/<ws>/st
 viewers; a non-member `404`, an `Authorization` header `403 bearer_not_allowed`; at most 4 streams of one person on one
 workspace, and a cap per workspace and per server well under what the server takes in all, so streams never crowd out
 ordinary requests; one more is `429 too_many_streams`). The stream SHALL carry no content of its own: after a write to the workspace
-it reads the person's own views again (the Home, the change requests, the goals feed, the sessions, the alignments and
-presence) and names the ones that moved for that person (`change`), and the page reads those again through the reads it
+it reads the person's own views again (the Home, the change requests, the goals feed, the sessions, the alignments, the
+asks and presence) and names the ones that moved for that person (`change`), and the page reads those again through the reads it
 already makes, so the stream shows nobody anything their reads would not. A write to another workspace, or one the
 person can't read, SHALL send them nothing, and no event id SHALL let them count such writes: an id is an opaque token
 of their own stream, never a counter. A browser that reconnects with `Last-Event-ID` SHALL be told what moved meanwhile,
@@ -822,6 +822,24 @@ or to read everything again when the id is unknown (a restart). A keep-alive com
 15 seconds keeps proxies from closing it; every 30 seconds the stream checks the sign-in and membership again and ends
 with `gone` when either is lost. A page whose stream can't be opened or keeps failing SHALL say so in its header
 ("Updates when you act or reload") and keep its reads as before; one with a stream says "Live".
+
+The Requests tab, the goal page (the goal, its hold, its change requests, its Agents on this goal card and its Agent
+activity card) and the Asks tab SHALL read again when their views move, as the Home does (LIM-2516). A live read SHALL
+never blank what is on screen or take away what the person is doing: a filter, a search, an open form and its text
+stay. On the Asks tab a half-written "Came up again" note stays in its form when someone else decides or adds to that
+ask. On the goal page, a New version form holding an edit SHALL stay on the version it opened on when a newer version
+lands: it says "This goal is now version <n>. Your edit started from version <m>, so Align won't save it over the newer
+one. Your text stays here to copy.", its Save is off, and **Start again from version <n>** opens it on the newer
+version; an untouched form simply follows the goal. An answer to a request on someone else's agent session moves none
+of the reader's views, so the Agents on this goal card shows it at its next read.
+
+On Home's Needs list and the Requests tab, a row that a live read added or changed SHALL be marked "New" or "Changed
+just now" for about 8 seconds, each mark for its own 8 seconds, and the list SHALL say it once politely to a screen
+reader ("1 new decision waits on you.", "1 request changed just now.", "1 new thing needs you."). Nothing is marked on
+the first read, on a reload, without a stream, or for what the person did on that page: a read that follows the page's
+own write within 3 seconds marks nothing, even if someone else's change arrived with it. With reduced motion the mark
+appears without its fade. On the Requests tab every row on screen when a live read is asked for stays in view, in its
+new state, and the filter stays where it was, until the person changes the filter or the search.
 
 An approval SHALL be seen travelling: on the review's lane map, the card the request moved to lights and the line it came
 along draws itself; on Home's goal lines and the Work page's sessions panel, the live presence line shows a member or
@@ -848,6 +866,21 @@ Presence names no person, key or title. With reduced motion the states show with
 
 - **WHEN** a stream drops and the browser reconnects with the last event id after a change it missed
 - **THEN** the new stream's `hello` names the views that moved; with an id the server doesn't know, `resync: true`
+
+#### Scenario: Changed in another window (`scripts/test-v2.mjs` "live surfaces (LIM-2516, Requests): ...")
+
+- **WHEN** an approver has the Requests tab open on "Waiting on me", a request on it is withdrawn in another window, and another request is sent
+- **THEN** the withdrawn request's row stays in view in its new state, marked "Changed just now", until the filter changes; the new request arrives marked "New" and the tab says "1 new decision waits on you."; each mark is gone after about 8 seconds; a request the approver approves from the row itself is never marked
+
+#### Scenario: An edit and a newer version (`scripts/test-v2.mjs` "live surfaces (LIM-2516, goal page): ...")
+
+- **WHEN** a goal's owner has the goal page open and a version of the goal is saved in another window, first with the New version form untouched, then while typing in it
+- **THEN** the untouched form follows the new version; the edited form keeps the typed text, says the goal is now the newer version, won't save over it, and **Start again** opens it on the newer version; the heading follows both times
+
+#### Scenario: An ask recorded elsewhere (`scripts/test-v2.mjs` "live surfaces (LIM-2516, Asks): ...")
+
+- **WHEN** a workspace owner has the Asks tab open, a member records an ask in another window, and the ask is accepted elsewhere while the owner is writing "Came up again" on it
+- **THEN** the ask shows without a reload, then shows as accepted, and the half-written note is still in its form
 
 #### Scenario: A paused session
 

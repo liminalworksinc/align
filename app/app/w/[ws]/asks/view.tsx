@@ -1,7 +1,8 @@
 "use client";
 import { PAGE_H1 } from "@/app/app/_ui/page-title";
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { useLiveReload } from "../../../_ui/live";
 import { api, ApiError, Btn, Err, Field, Input, Loading, Note, Pill, Select, sentence, Shell, TextArea, useAction, useApi } from "../../../_ui/kit";
 import { Panel } from "../../../_ui/ds";
 import { NoticeBox, useNotice } from "../../../_ui/notice";
@@ -46,10 +47,20 @@ function askSubline(a: Pick<Ask, "source" | "mentions">): string {
   return `${where} · came up again ${a.mentions.length === 1 ? "once" : `${a.mentions.length} times`}, last on ${last.date} (${last.source_title})`;
 }
 
+/** A "Came up again" note with words in it, per ask, held outside the card (LIM-2516). The tab reads again when someone
+ *  else moves an ask, and an ask that changes section (a co-lead accepted it) mounts its card again: the words typed so
+ *  far must still be in the form. Closing the form, saving it or emptying it forgets them. */
+const mentionDrafts = new Map<string, { date: string; text: string; where: string }>();
+
 function MentionForm({ ws, a, onDone }: { ws: string; a: Ask; onDone: () => void }) {
-  const [date, setDate] = useState(today());
-  const [text, setText] = useState("");
-  const [where, setWhere] = useState("");
+  const kept = mentionDrafts.get(a.id);
+  const [date, setDate] = useState(kept?.date ?? today());
+  const [text, setText] = useState(kept?.text ?? "");
+  const [where, setWhere] = useState(kept?.where ?? "");
+  useEffect(() => {
+    if (text || where) mentionDrafts.set(a.id, { date, text, where });
+    else mentionDrafts.delete(a.id);
+  }, [a.id, date, text, where]);
   const act = useAction();
   return (
     <div className="mt-3 rounded-(--radius-m) border border-(--edge) p-3">
@@ -76,8 +87,9 @@ const said = (p: Person, me: string) => (p.id === me ? "you" : p.name);
 
 function AskCard({ ws, a, me, onDone }: { ws: string; a: Ask; me: string; onDone: () => void }) {
   const act = useAction();
-  const [mentioning, setMentioning] = useState(false);
-  // The card is keyed by its state, so a decision remounts it: the notice outlives that.
+  // Open again when the card mounts with a note half-written (it moved section under a live re-read).
+  const [mentioning, setMentioning] = useState(() => mentionDrafts.has(a.id));
+  // A decision can move the card to another section, which mounts it again: the notice outlives that.
   const [notice, setNotice] = useNotice(`ask:${a.id}`);
   /** An action, refused like a decision on a change request (c9 W4): a 409 (the ask was decided meanwhile, in another
    *  tab) is the card's focused "Not recorded. <the server's words>", and the card reloads to show the ask as it is. */
@@ -145,7 +157,14 @@ function AskCard({ ws, a, me, onDone }: { ws: string; a: Ask; me: string; onDone
           </Btn>
         )}
         {a.can.mention && (
-          <Btn kind="secondary" disabled={act.busy} onClick={() => setMentioning((m) => !m)}>
+          <Btn
+            kind="secondary"
+            disabled={act.busy}
+            onClick={() => {
+              if (mentioning) mentionDrafts.delete(a.id);
+              setMentioning(!mentioning);
+            }}
+          >
             Came up again
           </Btn>
         )}
@@ -155,7 +174,17 @@ function AskCard({ ws, a, me, onDone }: { ws: string; a: Ask; me: string; onDone
           </Btn>
         )}
       </div>
-      {mentioning && <MentionForm ws={ws} a={a} onDone={onDone} />}
+      {mentioning && a.can.mention && (
+        <MentionForm
+          ws={ws}
+          a={a}
+          onDone={() => {
+            mentionDrafts.delete(a.id);
+            setMentioning(false);
+            onDone();
+          }}
+        />
+      )}
       <Err>{act.error}</Err>
     </div>
   );
@@ -279,6 +308,10 @@ function ImportAsks({ ws, teams, onDone }: { ws: string; teams: { id: string; na
 
 export default function Asks({ me, ws }: { me: Me; ws: string }) {
   const d = useApi<{ asks: Ask[] }>(`/api/v2/workspaces/${ws}/asks`);
+  // Live (LIM-2516): the asks read again when the workspace's stream says this person's asks moved. The read keeps
+  // the cards on screen until it lands, and a card is keyed by its ask alone, so an ask that someone else decides or
+  // adds to changes in place under an open "Came up again" form instead of mounting again and emptying it.
+  useLiveReload(ws, ["asks"], d.reload);
   const w = useApi<WsDetail>(`/api/v2/workspaces/${ws}`);
   const goals = useApi<{ goals: Goal[] }>(`/api/v2/workspaces/${ws}/goals`);
   const role = w.data?.role;
@@ -292,7 +325,7 @@ export default function Asks({ me, ws }: { me: Me; ws: string }) {
     <>
       {asks.length === 0 && <p className="text-[15px] text-(--text-2)">{empty}</p>}
       {asks.map((a) => (
-        <AskCard key={`${a.id}:${a.state}:${a.mentions.length}`} ws={ws} a={a} me={me.id} onDone={d.reload} />
+        <AskCard key={a.id} ws={ws} a={a} me={me.id} onDone={d.reload} />
       ))}
     </>
   );
