@@ -9,7 +9,7 @@
 
 <p align="center">
   <strong>Mantén a cada agente de código alineado con el plan aprobado.</strong><br>
-  Objetivos de equipo versionados, revisiones BYOK multiproveedor, sandboxes reversibles sin Docker o en contenedor sellado con aprobación multiplataforma y una bandeja colaborativa entre compañeros (Teammate Inbox) para Claude Code, Codex, Antigravity, Cursor y Gemini CLI.
+  Inspecciona el trabajo de los agentes, coordínalo con los objetivos aprobados y decide cuándo activar controles autorizados por personas.
 </p>
 
 <p align="center">
@@ -17,7 +17,7 @@
   <a href="https://github.com/liminalworksinc/align/stargazers"><img src="https://img.shields.io/github/stars/liminalworksinc/align?style=flat-square&logo=github" alt="Estrellas en GitHub"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT"></a>
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
-  <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-5%20Coding%20Harnesses-111827?style=flat-square" alt="Funciona con Claude Code, Codex, Antigravity, Cursor y Gemini CLI"></a>
+  <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Coding%20Harnesses-6%20Adapters-111827?style=flat-square" alt="Claude Code, Codex, Antigravity, Cursor, Gemini CLI, OpenCode"></a>
   <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protocolo: MCP + OAuth"></a>
   <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Ed25519%20TTY-0F766E?style=flat-square" alt="Local-First: SQLite + macOS Touch ID y Linux/SSH Ed25519 TTY"></a>
 </p>
@@ -27,8 +27,21 @@
 </p>
 
 <p align="center">
-  <a href="#see-it-in-action">Ver en acción</a> · <a href="#quick-start">Inicio rápido</a> · <a href="#how-it-works">Cómo funciona</a> · <a href="#why-align">Por qué Align</a> · <a href="../../packages/align-agent/README.md">CLI y comandos</a> · <a href="../MCP.md">MCP</a> · <a href="../OPERATIONS.md">Operaciones y autoalojamiento</a> · <a href="../../SECURITY.md">Seguridad y confianza</a>
+  <a href="#start-with-your-workflow">Empieza con tu flujo de trabajo</a> · <a href="#see-it-in-action">Ver en acción</a> · <a href="#quick-start">Inicio rápido</a> · <a href="#how-it-works">Cómo funciona</a> · <a href="#why-align">Por qué Align</a> · <a href="../../packages/align-agent/README.md">CLI y comandos</a> · <a href="../MCP.md">MCP</a> · <a href="../OPERATIONS.md">Operaciones y autoalojamiento</a> · <a href="../../SECURITY.md">Seguridad y confianza</a>
 </p>
+
+---
+
+<a id="start-with-your-workflow"></a>
+## Empieza con tu flujo de trabajo
+
+¿Ya tienes agentes, reglas, memoria o un harness propio? No necesitas sustituirlos para evaluar Align. Empieza con datos sintéticos y comprueba qué evidencia adicional aporta.
+
+- Observar: informes locales de ejecución, historial de herramientas, cambios de instrucciones, colisiones y estimaciones de gasto según la cobertura del adaptador. [Evaluar un harness existente](../user/evaluate-existing-harness.md).
+- Coordinar: objetivos versionados, decisiones, publicación de cambios, acuses de entrega y uso compartido explícito. [Inicio rápido](#quick-start).
+- Controlar (opcional): pausas de objetivos compatibles, orientación, guardrails, revisiones autorizadas y ediciones en sandbox. [CLI](../../packages/align-agent/README.md).
+
+Esta página describe el código fuente. Una CLI publicada puede ir por detrás de main incluso con el mismo número de versión. Comprueba el commit de la publicación. La README en inglés y la documentación de esa revisión son la referencia completa. [Versiones publicadas de la CLI](https://github.com/liminalworksinc/align/releases) · [Referencia en inglés](../../README.md).
 
 ---
 
@@ -58,140 +71,117 @@
 <a id="why-align"></a>
 ## ¿Por qué Align?
 
-Los agentes de código avanzan rápido, y los planes cambian todavía más rápido. Sin una capa de control compartida, las sesiones se desvían hacia la especificación de ayer, las ediciones aterrizan sin revisión, el consumo de tokens permanece invisible hasta que llega la factura y la colaboración entre agentes de distintos compañeros acaba en copiar y pegar diffs por Slack.
-
-| Problema | Sin Align | Con Align |
-| --- | --- | --- |
-| **Desviación de agentes** | Los cambios de plan se quedan en Slack o Notion mientras las sesiones activas siguen implementando la especificación anterior. | Objetivos versionados e inmutables, grupos explícitos de aprobadores, acuses de entrega en cada lectura y directivas en vivo de replanificación, pausa o detención en Claude Code, Codex, Antigravity, Cursor y Gemini CLI. |
-| **Ediciones y revisiones sin control** | Ejecuciones puntuales de shell modifican tu árbol de trabajo sin trazabilidad ni vuelta atrás. | Revisiones BYOK multiproveedor (Anthropic, OpenAI o endpoints locales compatibles con OpenAI), ediciones en sandbox `patch_worktree` sin Docker o en contenedor sellado con aprobación local multiplataforma (macOS Touch ID o Linux/SSH Ed25519 TTY; passkeys WebAuthn para inicio de sesión en el navegador), recibos byte a byte (`align sent --share-card`) y `align undo` instantáneo. |
-| **Gasto invisible** | Sin visibilidad sobre qué objetivos queman tokens ni cuándo el equipo supera su presupuesto mensual. | Medición local de transcripciones a precio de lista (con etiquetas honestas de uso no medido cuando el harness es opaco en la nube), cuotas objetivo de tiempo de agente por meta y presupuestos mensuales de equipo con avisos al 80% y al 100%. |
-| **Revisiones pegando parches en Slack** | Los compañeros intercambian parches por chat y se pisan mutuamente los archivos de trabajo. | **Teammate Inbox** colaborativo (`/app/inbox`) y enlaces de invitación de entrega `/app/h/<token>` sin bytes en reposo para aprobar una vez, guardar permisos o aterrizar ediciones entrantes en una nueva rama de borrador (`align drafts`). |
+Los agentes producen trabajo mientras los planes cambian. Align ayuda a relacionar decisiones humanas, ejecución observada y evidencia. Un acuse de entrega no demuestra que se haya seguido el plan.
 
 ---
 
-## Qué incluye Align hoy
+## Capacidades en este código fuente
 
-<table>
-  <tr>
-    <td><b>Objetivos y propuestas versionados</b></td>
-    <td>Define objetivos de empresa y de equipo con responsables claros, métricas y límites (<code>must</code>, <code>must not</code>, <code>out of scope</code>). Cualquiera puede proponer cambios en <b>Goal proposals</b> (<code>/app/w/&lt;ws&gt;/requests</code>), solo el grupo de aprobadores decide (HTTP 403 para el resto) y <b>aprobar no equivale a desplegar</b>: las sesiones conectadas siguen en la versión actual hasta que un aprobador lanza la actualización.</td>
-  </tr>
-  <tr>
-    <td><b>Hooks en vivo en 5 harnesses de código</b></td>
-    <td>Vincula tu equipo con el CLI <code>align</code> sin dependencias externas para conectar <b>Claude Code</b>, <b>OpenAI Codex</b>, <b>Antigravity</b>, <b>Cursor</b> y <b>Gemini CLI</b> (además de OpenCode). Los hooks locales se ejecutan por debajo de un límite de 300 ms para medir el consumo local de tokens, informar de forma honesta las capacidades y el nivel de cumplimiento, y entregar deltas de objetivos lanzados, solicitudes de replanificación, checkpoint o cambio de objetivo, detenciones y bloqueos fail-closed en el siguiente prompt o llamada de herramienta.</td>
-  </tr>
-  <tr>
-    <td><b>BYOK multiproveedor, sandbox sin Docker y aprobación multiplataforma</b></td>
-    <td>Ejecuta <code>align on</code> con endpoints BYOK de <b>Anthropic</b>, <b>OpenAI</b> o <b>locales / compatibles con OpenAI</b> mediante TLS directo (los prompts nunca pasan por Align). Empieza al instante en modo Tier 1 <b>sin Docker</b> (<code>patch_worktree</code>) o escala a un contenedor sellado Tier 2 sin acceso a red (<code>align sandbox setup</code>). Cada transferencia sensible se confirma localmente mediante <b>macOS Touch ID</b> (Secure Enclave P-256) o <b>clave de software TTY Ed25519</b> en Linux/SSH (con <b>passkeys WebAuthn</b> para el inicio de sesión en el navegador), se registra byte a byte en <code>align sent</code>, exporta tarjetas Markdown listas para PR con <code>align sent --share-card</code>, limita el gasto con <code>align limit</code> y se revierte limpiamente con <code>align undo</code>.</td>
-  </tr>
-  <tr>
-    <td><b>Teammate Inbox colaborativo y entregas <code>/app/h/&lt;token&gt;</code></b></td>
-    <td>Envía y recibe revisiones de código y solicitudes de edición entre compañeros con <code>align ask</code>, <code>/app/inbox</code> o <code>align inbox</code>. Comparte enlaces de invitación de entrega <code>/app/h/&lt;token&gt;</code> sin bytes en reposo con compañeros que aún no están en tu workspace (no se sube ningún byte de código fuente hasta que ambas partes confirman), aprueba una vez, guarda un permiso por repositorio o compañero, rechaza o aterriza las ediciones entrantes en una nueva rama de borrador (<code>align drafts</code>) sin tocar tu árbol de trabajo.</td>
-  </tr>
-  <tr>
-    <td><b>Asignación de tiempo de agente y presupuestos de equipo</b></td>
-    <td>Asocia cuotas objetivo versionadas de tiempo de agente a cada meta, consulta los datos reales acumulados de 7 días y 6 semanas en Spend y, opcionalmente, desvía sesiones nuevas de objetivos que ya superaron su cuota (<a href="../ALLOCATION_EXPERIMENT.md">detalles</a>). Configura presupuestos mensuales de equipo en UTC, asignaciones, exportaciones CSV y avisos no bloqueantes al 80% y 100%.</td>
-  </tr>
-  <tr>
-    <td><b>MCP de solo lectura sobre OAuth</b></td>
-    <td>Conecta aplicaciones de IA mediante OAuth a <code>/api/mcp</code> para leer objetivos, límites, propuestas, registros de decisión, directivas, peticiones del equipo y resúmenes actuando como el usuario conectado. Ninguna herramienta MCP puede crear, editar ni aprobar objetivos; el permiso opcional <code>changes:evidence</code> permite adjuntar enlaces de evidencia etiquetados (<a href="../MCP.md">configuración</a>).</td>
-  </tr>
-  <tr>
-    <td><b>Local-first y páginas de confianza integradas</b></td>
-    <td>Funciona localmente en <code>127.0.0.1:3100</code> con un único archivo SQLite y cero dependencias externas (con Teammate Inbox habilitado de fábrica), o autoalojado en modo servidor (<code>HOSTED=1</code>) con Turnstile, passkeys, OAuth de Google/GitHub, códigos por correo, retención automatizada y páginas vivas en <code>/privacy</code> y <code>/trust</code> generadas desde <code>docs/trust/</code>.</td>
-  </tr>
-</table>
+- Adaptadores para Claude Code, Codex, Antigravity, Cursor, Gemini CLI y OpenCode; varían los eventos, la medición y los controles compatibles. Un hook que falla o se omite puede limitar la cobertura. [Harness facts](../../packages/align-agent/HARNESS_FACTS.md).
+- Objetivos y propuestas: los miembros habilitados proponen cambios, los aprobadores deciden y la aprobación no equivale al lanzamiento. OAuth MCP lee objetivos autorizados y puede adjuntar enlaces de evidencia con opt-in; no puede aprobar objetivos ni detener clientes conectados solo mediante MCP. [MCP](../MCP.md).
+- Supervisión local: informes, registro de ejecución, procedencia de instrucciones y señales de atención en el ledger local. No es estrictamente de solo lectura; algunas herramientas cambian asignaciones de proyectos. Steering, guardrails, wake, proxy y OTLP son opcionales. [Evaluar un harness existente](../user/evaluate-existing-harness.md).
+- Revisiones BYOK opcionales, ediciones de parches en worktrees sin Docker o ejecución en contenedor activada expresamente. Las transferencias compatibles requieren autorización o un permiso guardado aplicable. Touch ID utiliza Secure Enclave; las claves de software Linux/SSH requieren opt-in explícito en el código actual. WebAuthn es para iniciar sesión en el navegador. [CLI](../../packages/align-agent/README.md).
+- Teammate Inbox y enlaces de traspaso: la invitación por sí sola no sube el contenido fuente; el destinatario, resumen redactado y metadatos llegan al servidor del workspace. Las vistas de gasto ofrecen estimaciones y presupuestos con cobertura variable. [Operations](../OPERATIONS.md).
 
 ---
 
 <a id="how-it-works"></a>
 ## Cómo funciona
 
-```mermaid
-flowchart LR
-    People["Equipo y aprobadores (/app)"] --> Proposals["Objetivos y propuestas versionados"]
-    People --> Inbox["Teammate Inbox (/app/inbox & /app/h/token)"]
-    Proposals -- "Lanzar / pausar / detener" --> CLI["CLI align y hooks (SQLite local)"]
-    Proposals -- "OAuth solo lectura" --> MCP["/api/mcp (Servidor MCP)"]
-    Inbox <--> CLI
-    CLI <--> Agents["Claude Code, Codex, Antigravity, Cursor, Gemini CLI"]
-    CLI -- "Touch ID / Ed25519 TTY" --> Sandbox["Revisiones BYOK y sandbox sin Docker / contenedor"]
-    MCP -. "Objetivos, límites, briefs" .-> Agents
-```
+Las personas definen y aprueban un plan y publican los cambios. Los hooks compatibles usan estado local y pueden sincronizar en segundo plano. Los controles activos se habilitan aparte; los acuses no prueban los resultados.
 
-1. **Las personas deciden en la app web.** Los objetivos incluyen versiones inmutables, métricas, límites y cuotas objetivo. Los aprobadores deciden las propuestas y eligen cuándo lanzarlas a las sesiones activas.
-2. **Los hooks locales mantienen las sesiones sincronizadas.** Los hooks locales en Claude Code, Codex, Antigravity, Cursor y Gemini CLI leen únicamente archivos locales (nunca la red), terminan en menos de 300 ms y disparan en segundo plano una pasada breve de `align sync`. Los cerrojos de detención y las pausas de objetivo fallan en modo cerrado (fail-closed) de inmediato.
-3. **Las acciones locales sensibles siguen protegidas.** Las revisiones BYOK directas (Anthropic, OpenAI o endpoints locales), las ediciones en sandbox sin Docker o en contenedor sellado y las entregas entre compañeros `/app/h/<token>` requieren aprobación humana (macOS Touch ID o Linux/SSH Ed25519 TTY; los passkeys WebAuthn se usan para iniciar sesión en el navegador), registran recibos locales completos (`align sent --share-card`) y se deshacen de forma limpia.
+[Capacidades y límites completos](../../README.md#how-it-works)
 
 ---
 
 <a id="quick-start"></a>
 ## Inicio rápido
 
-Requiere **Node.js 24 o superior**. Instala el CLI `align` en una sola línea y arranca Align en local en 30 segundos sin cuentas externas:
+Requiere Node.js 24 o posterior. Elige una vía; instalar dependencias y compilar puede llevar tiempo.
+
+### A. Aplicación web local y CLI compilada desde el código (macOS / Linux)
+
+Revisa el script y la vista previa antes de ejecutarlo. La instalación completa clona el repositorio en ~/.align-app de forma predeterminada y compila la CLI. Usa un commit revisado para una evaluación reproducible.
 
 ```sh
-# Instalación rápida del CLI en una línea (macOS / Linux, Node.js 24+)
-curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
+curl -fsSLo align-install.sh https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh
+less align-install.sh
+bash align-install.sh --dry-run
+bash align-install.sh
 ```
 
 ```sh
-# 1. Inicia la app web local (escucha en 127.0.0.1:3100, un solo archivo SQLite en data/)
 cd ~/.align-app
-npm run quickstart    # instala dependencias, inicia Align y abre el enlace de inicio de sesión prellenado
-# o manualmente: npm ci && npm run dev
+npm run quickstart
 ```
 
-En el primer arranque, Align sirve la vista previa pública interactiva en `/` (sin inicio de sesión), crea una cuenta **Local owner** (`owner@align.localhost`) e imprime un enlace de inicio de sesión de un solo uso en la terminal (también guardado en `data/v2/sign-in.txt`). Ábrelo para crear un workspace o explorar el workspace de ejemplo **Northstar** incluido.
+La aplicación escucha en 127.0.0.1:3100 de forma predeterminada. Abre el enlace de inicio de sesión de un solo uso y prueba el workspace Northstar antes de conectar agentes reales. Mantén el código privado.
+
+### B. Solo CLI (servidor existente o supervisión local)
+
+Elige una sola de estas dos opciones. Homebrew (macOS):
 
 ```sh
-# 2. Vincula el CLI align con tu servidor local
-align login --server http://127.0.0.1:3100   # aprueba el código en /app/device
-align install                                # instala hooks para los harnesses detectados (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
-
-# 3. Activa revisiones BYOK, sandbox sin Docker, aprobación multiplataforma y Teammate Inbox
-align on                                     # admite Anthropic, OpenAI o endpoints locales compatibles con OpenAI
+brew install liminalworksinc/tap/align
 ```
 
-Para la guía completa (passkeys, invitación a compañeros, configuración de MCP y uso diario), consulta [docs/user/getting-started.md](../user/getting-started.md). Para variables de entorno, retención, presupuestos de equipo, pruebas y autoalojamiento (`HOSTED=1`), consulta [docs/OPERATIONS.md](../OPERATIONS.md).
+O usa el script revisado de A (macOS / Linux), con las sumas de comprobación de la publicación fijada:
+
+```sh
+curl -fsSLo align-install.sh https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh
+less align-install.sh
+bash align-install.sh --cli-only --dry-run
+bash align-install.sh --cli-only
+```
+
+```sh
+align --version
+align doctor
+```
+
+Estas instalaciones no crean la aplicación web ni su checkout. Comprueba la revisión publicada; doctor puede indicar que faltan opciones de configuración.
+
+### Conectar un harness cuando sea necesario
+
+Para el servidor local de A, especifica su dirección. Sin ella, login puede elegir un servidor alojado o guardado. Revisa los cambios de hooks antes de instalar solo el adaptador deseado. Empieza en una cuenta aislada.
+
+```sh
+align login --server http://127.0.0.1:3100
+align install --claude --dry-run
+align install --claude
+```
+
+No necesitas vincular un workspace ni ejecutar align on para observar localmente por primera vez. Sigue la guía de evaluación, sin registrar MCP ni activar controles. Habilita BYOK y otros controles solo tras revisar los flujos de datos. [Evaluar un harness existente](../user/evaluate-existing-harness.md).
 
 ---
 
 ## El CLI de un vistazo
 
-Comandos principales para coordinación local, privacidad, presupuestos y flujos entre compañeros (ejecuta `align advanced` para comandos de bajo nivel; el prefijo `align v3 <subcommand>` sigue disponible como alias de compatibilidad):
+Comandos seleccionados; consulta la referencia CLI para todas las opciones.
 
-| Comando | Qué hace |
-| --- | --- |
-| `align status` | Resumen unificado de solo lectura con workspaces vinculados, hooks activos, revisiones, Teammate Inbox y servicio local (compatible con `--json`) |
-| `align doctor` | Verifica almacenes de estado locales, sondas de hooks de harnesses, estado de la clave de aprobación y conectividad opcional en línea (`--fix`, `--online`) |
-| `align on` | Configura la aprobación multiplataforma (macOS Touch ID o Linux/SSH Ed25519 TTY), proveedor BYOK (Anthropic / OpenAI / local), sandbox sin Docker o en contenedor sellado y Teammate Inbox |
-| `align ask <email> <cwd> <prompt>` | Envía una revisión redactada o una solicitud `--change` a un compañero, o genera un enlace de invitación de entrega `/app/h/<token>` sin bytes en reposo |
-| `align sent` | Lista cada payload enviado fuera de tu equipo (`align sent --show <sha256>` imprime los bytes exactos; `align sent --share-card` genera una tarjeta de seguridad Markdown sin código lista para PR) |
-| `align undo` | Revierte la edición de sandbox más reciente aplicada en el repositorio actual |
-| `align inbox` | Muestra revisiones de código y solicitudes de edición entrantes y salientes entre compañeros (espejo de `/app/inbox`) |
-| `align approve <id>` | Aprueba una solicitud de un compañero o un reto TTY pendiente en entornos sin interfaz gráfica (ver también `align decline`, `align withdraw`) |
-| `align drafts <person> on` | Aterriza las solicitudes de edición entrantes de un compañero en una rama de borrador nueva sin tocar tus archivos de trabajo |
-| `align permissions` | Lista o revoca permisos guardados para un repositorio o compañero |
-| `align limit <dollars>` | Define tu límite de gasto diario en USD |
-| `align budget` | Inspecciona el presupuesto mensual UTC del equipo en tu carpeta (`align budget request` envía una solicitud de aprobación) |
-| `align data-sharing` | Revisa y controla qué metadatos, `--signals`, hallazgos derivados o extractos pueden salir de tu máquina |
+```sh
+align status
+align doctor
+align supervise brief --window 7d
+align supervise retention status
+align data-sharing
+align sent
+align install --claude --no-mcp --dry-run
+```
 
-Consulta [packages/align-agent/README.md](../../packages/align-agent/README.md) para la referencia completa del CLI, los comandos en línea `::align` dentro de sesiones y la supervisión local opcional (`align supervise`).
+[CLI](../../packages/align-agent/README.md) · [Evaluar un harness existente](../user/evaluate-existing-harness.md)
 
 ---
 
 ## Diseñado para la confianza, no para el hype
 
-**Privacidad de sesiones por defecto.** El tráfico hacia los proveedores nunca pasa por Align. Las sesiones permanecen privadas en tu máquina hasta que compartes una explícitamente (`align share` o `::align share`). Al compartir se envían solo metadatos por defecto; las rutas relativas al repositorio y etiquetas requieren `--signals`, los hallazgos derivados de límites permanecen desactivados por defecto (y solo en local en modo autoalojado), y los extractos deliberados requieren opt-in independiente y confirmación explícita del pasaje, audiencia, propósito y caducidad. El contenido de las transcripciones permanece en sus archivos originales.
+Compartir un workspace envía metadatos de forma predeterminada; las señales, hallazgos y extractos adicionales requieren los opt-ins correspondientes. La supervisión puede guardar prompts, argumentos de herramientas y resultados en un ledger local separado (~/.align-local). Los eventos brutos tienen plazos predeterminados de 7/14/30 días; los agregados y registros seleccionados se conservan más tiempo. Desinstalar no borra el ledger ni las transcripciones originales.
 
-**Lo que Align todavía no hace:**
+Las conexiones a proveedores, el proxy local/OTLP opcional y las llamadas a modelos de decisión tienen flujos distintos. Revisa destinos y configuración; no presupongas ausencia de tráfico de red.
 
-- **No verifica evidencias ni resultados.** Los enlaces de evidencia se etiquetan según quién los añadió (`self-reported` o `agent-reported`) y nunca se validan automáticamente. Align registra lecturas de objetivos y acuses de entrega, no si el trabajo de un agente cumplió el objetivo.
-- **Las actualizaciones y pausas de objetivos solo llegan a sesiones conectadas por el CLI `align`, con límites honestos por harness.** Las actualizaciones, solicitudes, detenciones y bloqueos llegan a sesiones de Claude Code, Codex, Antigravity, Cursor y Gemini CLI que ejecutan hooks del CLI (con las salvedades conocidas indicadas en la interfaz, como `WebSearch` alojado de Codex que omite `PreToolUse` y el uso de tokens de Cursor marcado como no medido localmente). Una app de IA conectada únicamente por MCP puede leer objetivos, pero Align no puede detenerla.
-- **No sabe sobre qué versión del objetivo actuó una app MCP.** Home y Apps muestran cuándo se conectó por última vez una app y cuándo leyó objetivos por última vez, no cómo los utilizó.
-- **Los registros de decisión de objetivos no están firmados criptográficamente.** Los registros de decisión del workspace residen en la base de datos de Align sin firmas externas (independientes de las firmas locales de hardware macOS Touch ID y de clave de software Linux/SSH Ed25519 usadas para transferencias y aprobaciones del Teammate Inbox, y de los passkeys WebAuthn para el inicio de sesión en el navegador, que nunca se mezclan en la interfaz ni en los recibos).
-- **Ningún equipo externo ha completado todavía una evaluación independiente.** Align se está preparando para equipos piloto externos de la Fase A (consulta [docs/HOSTING.md](../HOSTING.md) y [docs/roadmap/active-work.md](../roadmap/active-work.md)).
+Align no verifica independientemente enlaces de evidencia ni resultados, no demuestra razonamiento arquitectónico ni detecta automáticamente todas las correcciones recurrentes. Los registros de decisión del workspace no llevan firmas criptográficas. Un cliente conectado solo por MCP no puede ser detenido. La auditoría de ejecuciones históricas y las recomendaciones generales son experimentales. Ningún equipo externo ha completado una evaluación independiente.
+
+[Datos y limpieza](../user/evaluate-existing-harness.md#data-and-cleanup) · [Seguridad y retención](../trust/security-overview.md) · [Retention](../RETENTION.md)
 
 ---
 
