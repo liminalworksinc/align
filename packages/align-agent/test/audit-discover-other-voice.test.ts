@@ -30,7 +30,7 @@ test("a terse non-coding operator: what discovery finds", () => {
   const refund = rules.find((r) => /refund/i.test(r.label));
   assert.ok(refund, `expected the refund rule, found: ${Object.keys(byLabel).join(" | ") || "nothing"}`);
   assert.equal(refund.sessions, 3);
-  assert.equal(refund.laterBreaks, 1);
+  assert.equal(refund.laterCorrections, 1);
   // Known limit, recorded: "always cc ops on billing" (3 sessions) is found only if its wording overlaps enough;
   // "no emojis pls" (2 sessions, two words) is below the bar and is not found.
   const cc = rules.find((r) => /\bcc\b|ops/i.test(r.label));

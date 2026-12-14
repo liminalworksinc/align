@@ -150,7 +150,7 @@ Every transfer and action is confirmed locally via macOS Touch ID (Secure Enclav
 | `align data-sharing` | Inspect and manage local analysis, decision model, and excerpt opt-ins |
 | `align analysis show\|delete <session> [--json]` | Inspect or delete local turn analysis and limit findings |
 | `align doctor` | Health checks plus hook latency |
-| `align audit [--last <n> \| --days <n>] [--show-text] [--json]` | Read your own recent sessions locally and print what you keep correcting, with one change to try |
+| `align audit [--last <n> \| --days <n>] [--show-text] [--json]` | Read your own recent sessions locally and print what you keep repeating and where you may have corrected the agent, with one change to try |
 
 ### Inline session commands
 
@@ -208,30 +208,39 @@ The same `align` build can keep a local execution ledger and show session briefs
 
 ## Local audit (`align audit`)
 
-`align audit` reads the Claude Code and Codex session logs already on your machine and prints what you keep correcting. It needs no workspace, no pairing and no background service.
+`align audit` reads the Claude Code and Codex session logs already on your machine and prints the instructions you keep repeating and the turns where you may have corrected the agent. It needs no workspace, no pairing and no background service.
 
 ```bash
-align audit               # your 10 most recent sessions with a person in them
+align audit               # the 10 sessions you spoke in most recently
 align audit --last 25     # the 25 most recent (1 to 200)
 align audit --days 14     # every session with a turn of yours in the last 14 days (1 to 365)
 align audit --show-text   # also print your own repeated instructions and project folder names
 align audit --json        # counts, code-written labels and the change to try, as JSON on stdout
 ```
 
+It reads your turns, not what the agent did. It keeps two things apart and reports no third:
+
+- **Repeated instruction:** you stated the same instruction in 3 or more sessions.
+- **Possible correction:** a short turn of yours that comes after the agent produced something and opens by rejecting or redirecting ("no, undo that change"). A question ("did you run the tests?"), an acknowledgement ("no problem, thanks") and an instruction for the future ("do not push without approval") are not counted. This is a pattern match on the opening words of your turn, so it is wrong in both directions: a plain "no" that answers the agent's own question is counted, and a correction phrased another way ("that broke the build, put it back") is missed. Treat the count as a prompt to look, not a measurement.
+- It never reports that a rule was broken. Nothing in your turns can establish that.
+
 What it reports, all computed in code:
 
-- Sessions read, the dates your turns in them span, and logs skipped with the reason: subagent, automated, forked replay, no human turn, outside the window, unreadable, or no timestamps. Claude Code's nested subagent logs are never opened, and symbolic links under the Codex sessions folder are not followed. With `--last`, each session is read whole, however long it ran.
-- Corrections by kind, and an estimate of active minutes spent after them.
-- Rules you restated in 3 or more sessions, and how often you corrected the agent on the same rule afterwards.
-- For the one rule it points at, whether lines matching that rule's keywords are already in your instruction files, as a count of lines and files out of the files it checked. It checks the global Claude Code `CLAUDE.md` and the global Codex `AGENTS.md`; then, for each folder a session ran in, `CLAUDE.md` and `AGENTS.md` in that folder and in each folder above it up to one level above the project root, plus `CLAUDE.local.md` and `.claude/CLAUDE.md` at the project root. Instruction files in folders below the one a session ran in are not checked. Session folders on a mounted volume (which may be a network share), and any beyond the first 50, are not looked in; the report says how many.
-- One change to try, chosen from a fixed table. No model is asked.
+- Sessions read, the dates your turns in them span, and logs not counted, with the reason: subagent, automated, forked replay, no human turn, outside the window, older than requested, duplicate, unreadable, or no timestamps. Claude Code's nested subagent logs are never opened, and symbolic links under the Codex sessions folder are not followed.
+- Which sessions are recent is decided by your own turns recorded inside each log, never by file times, which a copy or a restore changes. Every log is read on every run for that reason. With `--last`, each session kept is read whole, however long it ran.
+- Copies of one session count once. Two files are copies only when they carry the same tool and session id and the turns of one are the start of the other's. Files that share an id and then differ, such as two forks of one session, are separate sessions, and their shared opening turns are counted in each.
+- Possible corrections by kind, and an estimate of session activity after them in minutes. That figure includes time the agent worked on its own, and sessions that ran at the same time are each counted. It is not your time and not a cost.
+- Instructions you repeated in 3 or more sessions, and how many later turns may have been corrections about each.
+- For the one instruction it points at, whether lines matching its keywords are in your instruction files, as a count of lines and files out of the files it checked. It looks only at the sessions you stated that instruction in. It checks the global Claude Code `CLAUDE.md` and the global Codex `AGENTS.md`; then, for each folder one of those sessions ran in, `CLAUDE.md` and `AGENTS.md` in that folder and in each folder above it up to one level above the project root, plus `CLAUDE.local.md` and `.claude/CLAUDE.md` at the project root. Instruction files in folders below the one a session ran in are not checked.
+- One change to try, chosen from a fixed table and worded as something to test. No model is asked.
 
 Boundaries:
 
 - **Nothing leaves the machine and nothing is written.** The command opens no network connection, starts no child process and creates or changes no file, including `ALIGN_HOME`. Tests load and run the audit module with network and child-process modules blocked, and compare a content hash of every file before and after a run.
-- **Counts and code-written labels by default.** A rule in your own words is counted, not quoted, unless you pass `--show-text`. Output goes to stdout only, so it stays on your screen unless you redirect it. `--json` never contains your words or folder names; the command checks its own output and stops if it finds any.
-- **A log it cannot read does not stop it.** Logs are read a line at a time, so size is not a limit. Unreadable logs and folders, unreadable lines (including any single line over 32 MB) and turns without a usable timestamp are counted and shown in the report and in `--json`, so a thin result can be told from a real one. On an unexpected error it prints only the kind of error; run it again with `ALIGN_DEBUG=1` for the details, which can include file paths.
-- **Limits.** Rule discovery was tuned on very few people's logs and may miss rules you state in your own way. A break is counted only when you corrected the agent on the same rule later, so breaks are undercounted. The instruction-file check is a keyword match, not proof a file states the rule. It reads coding session logs and the instruction files listed above, nothing else, and it does not read git history.
+- **Counts and code-written labels by default.** A rule in your own words is counted, not quoted, unless you pass `--show-text`. Output goes to stdout only, so it stays on your screen unless you redirect it. `--json` never contains your words or folder names. Before printing, the command checks its own JSON three ways and stops if any fails: every key is on a fixed list, every text value is a code-written label, and no sentence of yours appears in any value. The change to try can carry only a label from a fixed list and numbers.
+- **Which instruction files it reads.** Only the working folder a session itself recorded is used, never a folder named inside the agent's commands. A working folder whose real location is on a mounted volume (which may be a network share) is not looked in, nor are folders beyond the first 50. A project's instruction file that is a link is read only when it leads to a regular file inside the folder it was found in; a link that leads anywhere else is left unread. The two global files are your own configuration and may be links to any regular file that is not on a mounted volume, as when they live in a dotfiles folder. A session run in a worktree under `.claude/worktrees/` or `.worktrees/` also checks the repository it belongs to. Anything that is not a regular file, or is over 1 MB, is left unread. The report says how many files and folders were left out. Working out where a folder really is reads link targets along its path, so this keeps instruction files on a mount from being read; it is not a promise that a mount is never touched.
+- **A log it cannot read does not stop it.** Logs are read a line at a time, so a large log costs time, not memory; every log is parsed on every run, with no progress shown (about 7 seconds for 3.4 GB on the machine it was built on). A single line over 32 million characters is dropped as it is read and counted. Unreadable logs and folders, unreadable lines and turns without a usable timestamp are counted and shown in the report and in `--json`, so a thin result can be told from a real one. On an unexpected error it prints only the kind of error; run it again with `ALIGN_DEBUG=1` for the details, which can include file paths.
+- **Limits.** Rule discovery and the correction patterns were tuned on very few people's logs: they may miss instructions you state in your own way, and may count a turn that was not a correction. The instruction-file check is a keyword match: it does not show that a file states the rule the same way, that it applied to those sessions, or that the agent loaded it. Automated and subagent sessions are not read, so the audit describes your own exchanges with an agent, not a whole agent hierarchy. It reads coding session logs and the instruction files listed above, nothing else, and it does not read git history.
 
 ## Session analysis
 

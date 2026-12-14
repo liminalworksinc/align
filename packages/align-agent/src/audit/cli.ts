@@ -1,8 +1,8 @@
 // `align audit`: read the person's own recent coding-agent sessions on this machine and print what they keep
-// correcting. Everything is computed here. No network connection, no model, no child process, and nothing is written:
+// repeating and where they may have corrected the agent. Everything is computed here. No network connection, no model, no child process, and nothing is written:
 // the result is printed to stdout and nowhere else.
 //
-//   align audit                  the 10 most recent sessions with a person in them
+//   align audit                  the 10 sessions you spoke in most recently
 //   align audit --last 25        the 25 most recent (1 to 200)
 //   align audit --days 14        every session with a person's turn in the last 14 days (1 to 365)
 //   align audit --show-text      also print your own repeated instructions and project folder names
@@ -16,7 +16,7 @@ import { corrections, measure } from "./measures.ts";
 import { readSessions, type ReadDiagnostics } from "./read.ts";
 import { RULE_LABELS } from "./rules.ts";
 import { standingFor } from "./standing.ts";
-import { DISCOVERY_CAVEAT, changeToTry, freeTextFindings, pickTarget, type Standing } from "./target.ts";
+import { CHANGE_SENTENCES, DISCOVERY_CAVEAT, STANDING_LABELS, changeToTry, freeTextFindings, pickTarget, type Standing } from "./target.ts";
 
 export const AUDIT_USAGE = "usage: align audit [--last <n> | --days <n>] [--show-text] [--json]";
 
@@ -41,6 +41,18 @@ const diagnosticsJson = (d: ReadDiagnostics) => ({
   turns_without_a_timestamp: d.untimedTurns,
   log_folders_not_readable: d.unreadableFolders,
 });
+
+/** Every key `--json` can print, at any depth. The JSON check refuses a key that is not here. */
+const JSON_KEYS: ReadonlySet<string> = new Set([
+  "format", "window", "days", "last", "sessions", "sessions_by_tool", "claude", "codex", "earliest_turn", "latest_turn",
+  "log_files_looked_at", "skipped", "logs_with_unreadable_lines", "unreadable_lines", "turns_without_a_timestamp", "log_folders_not_readable",
+  // reasons a log was not counted
+  "automated", "subagent", "forked_replay", "no_human_turns", "outside_window", "older_than_requested", "duplicate", "unreadable", "no_timestamps",
+  "possible_corrections", "possible_corrections_by_kind", "style", "facts", "redo", "scope", "other",
+  "session_activity_minutes_after_possible_corrections", "rules_restated", "rule", "statements", "later_possible_corrections", "other_restated_rules",
+  "target", "instruction_files_checked", "instruction_files_not_readable", "instruction_files_left_unread", "session_folders_not_checked",
+  "instruction_files_matching", "instruction_lines_matching", "change_to_try", "possible_corrections_per_session_by_project", "project", "per_session",
+]);
 
 /** A local calendar date, as the person would name it. */
 const day = (t: number) => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
@@ -97,8 +109,8 @@ function run(window: { days: number } | { last: number }, showText: boolean, jso
   const corr = new Set<string>();
   for (const s of sessions) for (const c of corrections(s)) corr.add(`${s.id}:${c.index}`);
   const discovered = discoverRules(sessions, (id, i) => corr.has(`${id}:${i}`));
-  const target = pickTarget(discovered, m.rules);
-  const standing: Standing = target ? standingFor(target, sessions, paths) : { files: 0, mentions: 0, checked: 0, unreadable: 0, foldersSkipped: 0 };
+  const target = pickTarget(discovered);
+  const standing: Standing = target ? standingFor(target, sessions, paths) : { files: 0, mentions: 0, checked: 0, unreadable: 0, notRead: 0, foldersSkipped: 0 };
   const turnTimes = sessions.flatMap((s) => s.turns.map((t) => t.at));
   const span = { earliest: day(Math.min(...turnTimes)), latest: day(Math.max(...turnTimes)) };
   const change = changeToTry(target, standing);
@@ -115,28 +127,29 @@ function run(window: { days: number } | { last: number }, showText: boolean, jso
       earliest_turn: span.earliest,
       latest_turn: span.latest,
       ...diagnosticsJson(diagnostics),
-      corrections: m.corrections,
-      corrections_by_kind: m.byCategory,
-      active_minutes_after_corrections: m.cost.minutes,
-      rules_restated: discovered.filter((r) => r.known).map((r) => ({ rule: r.label, sessions: r.sessions, statements: r.statements, later_breaks_at_least: r.laterBreaks })),
+      possible_corrections: m.corrections,
+      possible_corrections_by_kind: m.byCategory,
+      session_activity_minutes_after_possible_corrections: m.cost.minutes,
+      rules_restated: discovered.filter((r) => r.known).map((r) => ({ rule: r.label, sessions: r.sessions, statements: r.statements, later_possible_corrections: r.laterCorrections })),
       other_restated_rules: ownWords.length,
-      rules_known_broken: m.rules.filter((r) => r.laterBreaks > 0).map((r) => ({ rule: r.label, sessions: r.sessions, later_breaks: r.laterBreaks })),
-      target: target ? { rule: target.label, why: target.why, sessions: target.sessions, statements: target.statements, later_breaks_at_least: target.laterBreaks, instruction_files_checked: standing.checked, instruction_files_not_readable: standing.unreadable, session_folders_not_checked: standing.foldersSkipped, instruction_files_matching: standing.files, instruction_lines_matching: standing.mentions } : null,
+      target: target ? { rule: target.label, sessions: target.sessions, statements: target.statements, later_possible_corrections: target.laterCorrections, instruction_files_checked: standing.checked, instruction_files_not_readable: standing.unreadable, instruction_files_left_unread: standing.notRead, session_folders_not_checked: standing.foldersSkipped, instruction_files_matching: standing.files, instruction_lines_matching: standing.mentions } : null,
       change_to_try: change,
-      corrections_per_session_by_project: m.byProject.map((p, i) => ({ project: `project ${i + 1}`, sessions: p.sessions, per_session: p.perSession })),
+      possible_corrections_per_session_by_project: m.byProject.map((p, i) => ({ project: `project ${i + 1}`, sessions: p.sessions, per_session: p.perSession })),
     };
-    const serialized = JSON.stringify(result, null, 2);
-    const codeStrings = [...Object.values(RULE_LABELS), ...FAMILIES.map((f) => f.label), "align-audit/1", "restated", "broken_external", "broken", change, span.earliest, span.latest];
-    const labels = new Set<string>(codeStrings);
-    const findings = freeTextFindings(serialized, (s) => labels.has(s) || /^project \d+$/.test(s), {
+    // Fixed vocabulary: the labels the code can print. The change to try is allowed as a value because changeToTry
+    // builds it from these labels and numbers only; it is still scanned for the person's text like any other value.
+    const fixedLabels = [...new Set([...Object.values(RULE_LABELS), ...FAMILIES.map((f) => f.label), ...STANDING_LABELS])];
+    const vocabulary = new Set<string>([...fixedLabels, "align-audit/1", change, span.earliest, span.latest]);
+    const findings = freeTextFindings(result, { keys: JSON_KEYS, allowed: (v) => vocabulary.has(v) || /^project \d+$/.test(v), fixedLabels: [...fixedLabels, ...CHANGE_SENTENCES] }, {
       discoveredLabels: ownWords.map((r) => r.label),
       turnTexts: sessions.flatMap((s) => s.turns.map((t) => t.text)),
-    }, codeStrings);
+    });
     if (findings.length) {
       process.stderr.write("align audit: stopped, because the JSON would contain text from you. Nothing was printed.\n");
       for (const f of findings) process.stderr.write(`- ${f}\n`);
       return 2;
     }
+    const serialized = JSON.stringify(result, null, 2);
     print(serialized);
     return 0;
   }
@@ -145,37 +158,36 @@ function run(window: { days: number } | { last: number }, showText: boolean, jso
   print(`Read on this computer only. ${NOTHING_LEFT}`);
   print();
   print(`Sessions read: ${m.sessions} (${byTool.claude} Claude Code, ${byTool.codex} Codex) from ${plural(diagnostics.filesSeen, "log file")}.${notes ? ` ${notes}` : ""}`);
-  print(`Your turns in them run from ${span.earliest} to ${span.latest}${"last" in window ? " (each session is read whole, however long it ran)" : ""}.`);
+  print(`Your turns in them run from ${span.earliest} to ${span.latest}${"last" in window ? " (the sessions you spoke in most recently, each read whole)" : ""}.`);
   const kinds = Object.entries(m.byCategory).filter(([, n]) => n > 0).map(([k, n]) => `${n} ${k}`);
-  print(`Corrections: ${m.corrections}${kinds.length ? ` (${kinds.join(", ")})` : ""}, about ${plural(m.cost.minutes, "active minute")} after them (an estimate: idle gaps over five minutes dropped).`);
+  print(`Possible corrections: ${m.corrections}${kinds.length ? ` (${kinds.join(", ")})` : ""}. These are your turns that open by rejecting or redirecting after the agent did something. It is a pattern match on the opening words: some are ordinary replies, and corrections phrased another way are missed.`);
+  print(`Session activity after them: about ${plural(m.cost.minutes, "minute")} (an estimate: idle gaps over five minutes dropped). It includes time the agent worked on its own, and sessions that ran at the same time are each counted, so it is not your time.`);
   print();
 
   const restated = discovered.filter((r) => r.known);
-  const broken = m.rules.filter((r) => r.laterBreaks > 0);
-  if (restated.length || ownWords.length || broken.length) {
-    print("Rules you keep stating:");
-    for (const r of restated) print(`- "${r.label}": stated ${plural(r.statements, "time")} across ${plural(r.sessions, "session")}; corrected on it at least ${plural(r.laterBreaks, "time")} afterwards.`);
-    for (const r of broken.filter((b) => !restated.some((x) => x.label === b.label))) print(`- "${r.label}": stated in ${plural(r.sessions, "session")}; broken ${plural(r.laterBreaks, "time")} after the first statement.`);
+  if (restated.length || ownWords.length) {
+    print("Instructions you keep repeating:");
+    for (const r of restated) print(`- "${r.label}": stated ${plural(r.statements, "time")} across ${plural(r.sessions, "session")}${r.laterCorrections ? `; ${plural(r.laterCorrections, "later turn")} may have been ${r.laterCorrections === 1 ? "a correction" : "corrections"} about it` : ""}.`);
     if (showText) for (const r of ownWords) print(`- In your words, "${r.label}": ${plural(r.statements, "time")} across ${plural(r.sessions, "session")}.`);
     else if (ownWords.length) print(`- ${plural(ownWords.length, "more instruction")} in your own words, each repeated in 3 or more sessions. Add --show-text to see ${ownWords.length === 1 ? "it" : "them"}.`);
   } else {
-    print("Rules you keep stating: none found in 3 or more sessions.");
+    print("Instructions you keep repeating: none found in 3 or more sessions.");
   }
   if (target) {
-    const scope = `the ${plural(standing.checked, "instruction file")} checked (global ones, and CLAUDE.md and AGENTS.md from each session's folder up to its project)`;
-    const unread = `${standing.unreadable ? ` ${plural(standing.unreadable, "more file")} could not be read.` : ""}${standing.foldersSkipped ? ` ${plural(standing.foldersSkipped, "session folder")} on a mounted volume or beyond the limit ${standing.foldersSkipped === 1 ? "was" : "were"} not looked in.` : ""}`;
+    const scope = `the ${plural(standing.checked, "instruction file")} checked (global ones, and CLAUDE.md and AGENTS.md from the folder of each session you stated it in, up to its project)`;
+    const unread = `${standing.unreadable ? ` ${plural(standing.unreadable, "more file")} could not be read.` : ""}${standing.notRead ? ` ${plural(standing.notRead, "more file")} ${standing.notRead === 1 ? "was" : "were"} left unread (a link that leads outside its folder, not a regular file, or over 1 MB).` : ""}${standing.foldersSkipped ? ` ${plural(standing.foldersSkipped, "session folder")} on a mounted volume or beyond the limit ${standing.foldersSkipped === 1 ? "was" : "were"} not looked in.` : ""}`;
     print();
     if (!standing.checked) print(`Already written down: no instruction files were found to check.${unread}`);
-    else if (standing.mentions) print(`Already written down: "${target.label}" matches ${plural(standing.mentions, "line")} in ${standing.files} of ${scope}.${unread}`);
-    else print(`Already written down: "${target.label}" was not found in ${scope}.${unread}`);
+    else if (standing.mentions) print(`Already written down: wording like "${target.label}" is on ${plural(standing.mentions, "line")} in ${standing.files} of ${scope}. This is a keyword match: it does not show that the agent loaded those files.${unread}`);
+    else print(`Already written down: wording like "${target.label}" was not found in ${scope}.${unread}`);
   }
   print();
   print(`One change to try: ${change}`);
   print();
-  if (showText) print(`Corrections per session: ${m.byProject.map((p) => `${p.project} ${p.perSession} (${plural(p.sessions, "session")})`).join(", ")}.`);
-  else print(`Where: ${plural(m.byProject.length, "project")}; the highest averages ${m.byProject.reduce((x, p) => Math.max(x, p.perSession), 0)} corrections per session. Add --show-text for folder names.`);
+  if (showText) print(`Possible corrections per session: ${m.byProject.map((p) => `${p.project} ${p.perSession} (${plural(p.sessions, "session")})`).join(", ")}.`);
+  else print(`Where: ${plural(m.byProject.length, "project folder")}; the highest averages ${m.byProject.reduce((x, p) => Math.max(x, p.perSession), 0)} possible corrections per session. Add --show-text for folder names.`);
   print();
   print(DISCOVERY_CAVEAT);
-  print("A break is counted only when you corrected the agent on the same rule later, so breaks are undercounted.");
+  print("This audit reads your turns, not what the agent did, so it cannot show that a rule was broken. Automated and subagent sessions are not read.");
   return 0;
 }

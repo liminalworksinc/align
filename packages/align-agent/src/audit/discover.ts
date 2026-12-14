@@ -89,15 +89,17 @@ export interface DiscoveredRule {
   known: boolean;
   sessions: number;
   statements: number;
-  /** Corrections (see corrections() in measures.ts) matching the rule after its first statement. */
-  laterBreaks: number;
-  breakSessions: string[];
+  /** Possible corrections (see corrections() in measures.ts) that touch the rule after its first statement. A
+   *  possible correction is the person's reaction, not proof the agent broke the rule. */
+  laterCorrections: number;
+  /** Ids of the sessions the rule was stated in, so the instruction-file check can keep to those sessions' folders. */
+  sessionIds: string[];
 }
 
 interface Group { tokens: Set<string>; family: string | null; sentences: string[]; sessions: Map<string, number>; statements: number }
 
-/** Group directive sentences across sessions. `isCorrection(sessionId, turnIndex)` marks the turns that count as
- *  breaks (from measures.ts), so a rule's later corrections are counted separately from its statements. */
+/** Group directive sentences across sessions. `isCorrection(sessionId, turnIndex)` marks the turns that are possible
+ *  corrections (from measures.ts), so they are counted separately from the rule's statements. */
 export function discoverRules(sessions: Session[], isCorrection: (sessionId: string, index: number) => boolean): DiscoveredRule[] {
   const groups: Group[] = [];
   const hits: { group: Group; session: string; at: number; correction: boolean }[] = [];
@@ -115,7 +117,7 @@ export function discoverRules(sessions: Session[], isCorrection: (sessionId: str
       }
     });
   }
-  // Breaks: a correction that touches a rule, whether or not it restates it. Family rules by the family's break
+  // A possible correction that touches a rule, whether or not it restates it. Family rules by the family's
   // words anywhere in the correction; other rules by token overlap with any sentence of the correction.
   for (const s of sessions) {
     s.turns.forEach((t, i) => {
@@ -142,9 +144,9 @@ export function discoverRules(sessions: Session[], isCorrection: (sessionId: str
       known: !!g.family || known.length > 0,
       sessions: g.sessions.size,
       statements: g.statements,
-      laterBreaks: breaks.length,
-      breakSessions: [...new Set(breaks.map((b) => b.session))],
+      laterCorrections: breaks.length,
+      sessionIds: [...g.sessions.keys()],
     });
   }
-  return out.sort((a, b) => b.laterBreaks - a.laterBreaks || b.sessions - a.sessions);
+  return out.sort((a, b) => b.statements - a.statements || b.sessions - a.sessions);
 }

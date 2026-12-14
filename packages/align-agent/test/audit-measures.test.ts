@@ -4,14 +4,16 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { activeMinutes, corrections, measure } from "../src/audit/measures.ts";
+import { activeMinutes, corrections, measure, opensAsCorrection } from "../src/audit/measures.ts";
 import { readSessions, type Session } from "../src/audit/read.ts";
 import { detectRules, stripPasteBlocks } from "../src/audit/rules.ts";
 
 const T0 = Date.parse("2026-11-20T10:00:00Z");
 const min = (m: number) => T0 + m * 60_000;
-const turn = (m: number, text: string, long = false) => ({ text, detectText: text, ts: new Date(min(m)).toISOString(), long, at: min(m) });
-const session = (id: string, project: string, turns: Session["turns"], activity: number[] = turns.map((t) => t.at)): Session => ({ id, tool: "claude", project, cwd: null, turns, activity });
+/** A turn after the agent produced something, unless `afterAgent` is passed as false. */
+const turn = (m: number, text: string, afterAgent = true) => ({ text, detectText: text, ts: new Date(min(m)).toISOString(), long: false, at: min(m), first: false, afterAgent });
+const session = (id: string, project: string, turns: Session["turns"], activity: number[] = turns.map((t) => t.at), cwd: string | null = null): Session =>
+  ({ id, tool: "claude", project, cwd, turns: turns.map((t, i) => (i === 0 ? { ...t, first: true, afterAgent: false } : t)), activity });
 
 test("active minutes drop idle gaps over five minutes", () => {
   assert.equal(activeMinutes([min(1), min(3), min(20), min(22)], min(0), min(23)), 6); // 1 + 2, the 17 dropped, 2 + 1
@@ -35,25 +37,33 @@ test("consecutive corrections share one cost window, counted once", () => {
   assert.equal(m.cost.minutes, 5); // 10 -> 15, all gaps under five minutes
 });
 
-test("a rule stated in three or more sessions, with breaks after its first statement", () => {
-  const rule = "don't send anything without asking me first";
-  const sessions = [
-    session("a", "liminal", [turn(0, rule), turn(2, "draft the email")]),
-    session("b", "liminal", [turn(30, "write it up"), turn(32, "no send, did u send?? just draft")]),
-    session("c", "liminal", [turn(60, rule), turn(62, "ok")]),
-    session("d", "liminal", [turn(90, "next task"), turn(92, "stop, don't send it yet")]),
-  ];
-  const m = measure(sessions);
-  const r = m.rules.find((x) => x.rule === "no-unapproved-outbound");
-  assert.ok(r);
-  assert.equal(r.sessions, 4);
-  assert.equal(r.laterBreaks, 2);
-  assert.deepEqual(r.breakSessions.sort(), ["b", "d"]);
+test("what opens as a possible correction: a rejection, not thanks, a question or an instruction for the future", () => {
+  const yes = ["No, undo that change.", "no, that's the wrong file", "Don't do that again.", "stop", "Don't.", "Stop doing that, it broke the build.", "wait, that is not right", "never do that again",
+    "Hmm. No, that's wrong.", "Please revert that", "Please don't do that", "That's wrong", "This is wrong.", "That is not what I asked for", "Not quite", "You broke the build", "I told you not to push", "It's still failing", "fix it again", "redo"];
+  const no = ["No problem, thanks.", "no worries, carry on", "Nope, all good.", "Never mind, it works now", "Did you run the tests?", "did u check that?", "Why did the test fail?", "Wait, what does this function do?",
+    "Do not push without approval.", "Do not push this without my approval.", "Don't send anything without asking me first.", "Don't forget to run it", "Never commit secrets.", "Stop when the tests pass.", "Wait for my go before merging.",
+    "Verify that the tests pass before you say done.", "I need a summary of the PR", "Fix the typo in the README", "Actually, can you also add tests?", "Actually that looks great"];
+  for (const t of yes) assert.equal(opensAsCorrection(t), true, t);
+  for (const t of no) assert.equal(opensAsCorrection(t), false, t);
 });
 
-test("a rule in fewer than three sessions is not reported as restated", () => {
-  const m = measure([session("a", "x", [turn(0, "don't push without asking me first"), turn(1, "ok")]), session("b", "x", [turn(5, "go"), turn(6, "no, don't push it yet")])]);
-  assert.equal(m.rules.length, 0);
+test("a rejection counts only after the agent produced something, and never as the log's first turn", () => {
+  const s = session("s1", "align", [turn(0, "no, start over"), turn(1, "no, wrong file", false), turn(2, "no, wrong file")]);
+  assert.deepEqual(corrections(s).map((c) => c.index), [2]);
+  // Each condition on its own: the log's first turn is never one, even when marked as following the agent.
+  assert.deepEqual(corrections({ ...s, turns: s.turns.map((t) => ({ ...t, afterAgent: true })) }).map((c) => c.index), [1, 2]);
+  // Cut to a window, the first kept turn is still judged on the whole log: it is not the log's first turn.
+  const cut: Session = { ...s, turns: s.turns.slice(2) };
+  assert.deepEqual(corrections(cut).map((c) => c.index), [0]);
+});
+
+test("repeated instructions with no agent activity are not corrections and nothing is called broken", () => {
+  const sessions = ["a", "b", "c"].map((id, n) => session(id, "liminal", [turn(n * 30, "Please start"), turn(n * 30 + 1, "Do not push without approval.", false), turn(n * 30 + 2, "Verify that the tests pass before you say done.", false)]));
+  const m = measure(sessions);
+  assert.equal(m.corrections, 0);
+  assert.equal(JSON.stringify(m).includes("reak"), false, "no break or broken field in the measures");
+  // The same messages after agent output are still instructions for the future, not corrections.
+  assert.equal(measure(sessions.map((x) => ({ ...x, turns: x.turns.map((t) => ({ ...t, afterAgent: !t.first })) }))).corrections, 0);
 });
 
 test("pasted blocks are not the person's words, even when the closing tag carries an id", () => {
@@ -63,7 +73,21 @@ test("pasted blocks are not the person's words, even when the closing tag carrie
   assert.deepEqual(detectRules("no send, just draft"), ["no-unapproved-outbound"]);
 });
 
-test("where the rework lives, by project", () => {
+test("two folders with the same name stay separate", () => {
+  const m = measure([
+    session("a", "api", [turn(0, "go"), turn(1, "no, wrong one")], undefined, "/work/client-one/api"),
+    session("b", "api", [turn(0, "go"), turn(1, "ok")], undefined, "/work/client-two/api"),
+  ]);
+  assert.deepEqual(m.byProject.map((p) => [p.project, p.sessions, p.corrections]), [["api", 1, 1], ["api", 1, 0]]);
+});
+
+test("sessions that ran at the same time are each counted: the minutes are session activity, not a person's time", () => {
+  const one = (id: string) => session(id, "align", [turn(0, "go"), turn(1, "no, wrong file")], [min(0), min(1), min(2), min(3)]);
+  assert.equal(measure([one("a")]).cost.minutes, 2);
+  assert.equal(measure([one("a"), one("b")]).cost.minutes, 4);
+});
+
+test("where the possible corrections cluster, by project", () => {
   const m = measure([
     session("a", "align", [turn(0, "go"), turn(1, "no, wrong one")]),
     session("b", "notes", [turn(0, "go"), turn(1, "no, redo it"), turn(2, "fix it again")]),
@@ -91,6 +115,9 @@ test("the reader keeps human turns, skips subagent logs and SDK runs, and measur
     const { sessions, diagnostics } = readSessions({ days: 30, claudeProjects: join(home, ".claude/projects"), codexSessions: join(home, ".codex/sessions"), now: Date.parse("2026-11-24T00:00:00Z") });
     assert.equal(sessions.length, 1);
     assert.deepEqual(sessions[0].turns.map((t) => t.text), ["start the audit", "no, wrong file"]);
+    // Judged on the whole log before the window: neither kept turn is the log's first; only the second follows the agent.
+    assert.deepEqual(sessions[0].turns.map((t) => [t.first, t.afterAgent]), [[false, false], [false, true]]);
+    assert.equal(corrections(sessions[0]).length, 1);
     assert.equal(sessions[0].project, "align");
     assert.equal(diagnostics.skipped.automated, 1);
     assert.equal(diagnostics.partiallyRead, 1);

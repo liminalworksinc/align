@@ -1,34 +1,30 @@
-// Which rule `align audit` points at, whether it is already written in the person's instruction files, and the check
-// that keeps their own words out of the JSON output. No network, no model: types and string work only.
+// Which rule `align audit` points at, what the instruction-file check found for it, the one change to try, and the
+// check that keeps the person's own words out of the JSON output. No network, no model: types and string work only.
 
 import type { DiscoveredRule } from "./discover.ts";
-import type { Measures } from "./measures.ts";
-
-const EXTERNAL = /\b(?:send|post|push|publish|deploy|delete|pay|merge|email|submit)\b/i;
 
 export interface Target {
   /** Always a label the code wrote (a habit family or the fixed rule list), never the person's sentence. */
   label: string;
-  why: "restated" | "broken_external" | "broken";
   sessions: number;
-  statements: number | null;
-  laterBreaks: number;
+  statements: number;
+  /** Possible corrections touching the rule after its first statement: the person's reactions, not proven breaks. */
+  laterCorrections: number;
+  /** The sessions the rule was stated in. */
+  sessionIds: string[];
 }
 
-/** A rule the person keeps restating ranks first, by how often they state it (the restating is the cost); with none,
- *  a known rule that was broken after it was stated, actions that leave the machine first. Null when nothing stands out. */
-export function pickTarget(discovered: DiscoveredRule[], known: Measures["rules"]): Target | null {
-  const restated = discovered.filter((r) => r.known).sort((a, b) => b.statements - a.statements || b.sessions - a.sessions)[0];
-  if (restated) return { label: restated.label, why: "restated", sessions: restated.sessions, statements: restated.statements, laterBreaks: restated.laterBreaks };
-  const broken = known.filter((r) => r.laterBreaks > 0).sort((a, b) => Number(EXTERNAL.test(b.label)) - Number(EXTERNAL.test(a.label)) || b.laterBreaks - a.laterBreaks)[0];
-  if (broken) return { label: broken.label, why: EXTERNAL.test(broken.label) ? "broken_external" : "broken", sessions: broken.sessions, statements: null, laterBreaks: broken.laterBreaks };
-  return null;
+/** The rule the person restates most, from the ones with a code-written label. Null when nothing stands out. */
+export function pickTarget(discovered: DiscoveredRule[]): Target | null {
+  const r = discovered.filter((d) => d.known).sort((a, b) => b.statements - a.statements || b.sessions - a.sessions)[0];
+  return r ? { label: r.label, sessions: r.sessions, statements: r.statements, laterCorrections: r.laterCorrections, sessionIds: r.sessionIds } : null;
 }
 
 /** What the instruction-file check found: how many files were read, how many of them have a line matching the target
- *  rule's keywords, how many such lines, how many files exist but could not be read, and how many session folders
- *  were not looked in at all (on a mounted volume, or beyond the limit). */
-export interface Standing { files: number; mentions: number; checked: number; unreadable: number; foldersSkipped: number }
+ *  rule's keywords, how many such lines, how many files exist but could not be read, how many were left unread on
+ *  purpose (a link that leads outside the folder it was found in, not a regular file, or over the size limit), and
+ *  how many session folders were not looked in at all (on a mounted volume, or beyond the limit). */
+export interface Standing { files: number; mentions: number; checked: number; unreadable: number; notRead: number; foldersSkipped: number }
 
 /** Keywords for each label the code can pick as a target. One pattern per label, matched line by line against
  *  instruction-file text. A keyword match, not proof the file states the rule the same way. */
@@ -56,39 +52,53 @@ export const DISCOVERY_CAVEAT = "Rule discovery was tuned on very few people's l
 
 const times = (n: number) => `${n} ${n === 1 ? "time" : "times"}`;
 
-/** The one change to try, from this fixed table. Written in code; no model is asked. */
+/** The one change to try, from this fixed table. Written in code; no model is asked. The only variable text is a
+ *  label from STANDING_LABELS and numbers: a label from anywhere else is replaced with a generic phrase, so the
+ *  sentence can never carry the person's words. It is a hypothesis to test, worded as one: a keyword match in an
+ *  instruction file does not show that the file applied to those sessions or that the agent loaded it. */
+const NOTHING_STANDS_OUT = ["No rule stands out in these sessions, so there is nothing to change yet.", "Run it again over a longer window with --days 30."];
+const CHECK_AND_ENFORCE = ["Check whether those files apply to the agents doing this work.", "If they do, try enforcing it at the point of action: a hook that checks it before the agent stops, or a guardrail (see `align supervise --help`)."];
+const RUN_AGAIN = "Run this audit again after ten new sessions to see whether you repeat it less.";
+const NOT_READ = "Some instruction files were not read, so look there first.";
+const WRITE_ONCE = "If it is not written down anywhere, try writing it once in CLAUDE.md or AGENTS.md.";
+/** The fixed sentences of the change to try. The JSON check sets these aside with the labels, so a person who pasted
+ *  this audit's own advice into a session is not mistaken for a leak. */
+export const CHANGE_SENTENCES: readonly string[] = [...NOTHING_STANDS_OUT, ...CHECK_AND_ENFORCE, RUN_AGAIN, NOT_READ, WRITE_ONCE];
+
 export function changeToTry(target: Target | null, standing: Standing): string {
-  if (!target) return "No rule stands out in these sessions, so there is nothing to change yet. Run it again over a longer window with --days 30.";
-  const q = `"${target.label}"`;
-  if (target.why === "restated" && standing.mentions > 0) {
-    return `${q} already matches ${standing.mentions} ${standing.mentions === 1 ? "line" : "lines"} in ${standing.files} of your instruction files, and you still restated it ${times(target.statements ?? 0)}. Another line will not hold. Make it a mechanism: a hook that checks it before the agent stops, or a guardrail (see \`align supervise --help\`).`;
+  if (!target) return NOTHING_STANDS_OUT.join(" ");
+  const q = STANDING_LABELS.includes(target.label) ? `"${target.label}"` : "one instruction";
+  const said = `You repeated ${q} ${times(target.statements)} across ${target.sessions} ${target.sessions === 1 ? "session" : "sessions"}`;
+  if (standing.mentions > 0) {
+    return `${said}, and similar wording is on ${standing.mentions} ${standing.mentions === 1 ? "line" : "lines"} in ${standing.files} of your instruction files. ${CHECK_AND_ENFORCE.join(" ")} ${RUN_AGAIN}`;
   }
-  if (target.why === "restated") {
-    const gaps = standing.unreadable || standing.foldersSkipped ? " Some instruction files could not be checked, so look there first." : "";
-    return `You restated ${q} ${times(target.statements ?? 0)} and it was not found in the ${standing.checked} instruction ${standing.checked === 1 ? "file" : "files"} checked.${gaps} If it is not written down anywhere, write it once in CLAUDE.md or AGENTS.md, then run this audit again in two weeks. If you are still restating it, make it a hook.`;
-  }
-  if (target.why === "broken_external") {
-    return `${q} was broken at least ${times(target.laterBreaks)} after you stated it, and it covers actions that leave your machine. Put a block on it: a guardrail can refuse the tool call (see \`align supervise --help\`).`;
-  }
-  return `${q} was broken at least ${times(target.laterBreaks)} after you stated it. Make it a check the agent has to pass, not a sentence it can skip.`;
+  const gaps = standing.unreadable || standing.notRead || standing.foldersSkipped ? ` ${NOT_READ}` : "";
+  return `${said}, and it was not found in the ${standing.checked} instruction ${standing.checked === 1 ? "file" : "files"} checked.${gaps} ${WRITE_ONCE} ${RUN_AGAIN}`;
 }
 
-/** Where the person's own text appears in a serialized result; empty means nowhere. Findings name the place and the
- *  kind, never the text. Two independent checks:
- *  1. every string value is allowed vocabulary;
- *  2. with the code's own strings removed first (so a person who typed a sentence equal to a code label is not a
- *     false alarm), no rule in their own words and no 20+ character sentence of any of their turns appears. */
-export function freeTextFindings(serialized: string, allowed: (s: string) => boolean, theirWords: { discoveredLabels: string[]; turnTexts: string[] }, codeStrings: string[] = []): string[] {
+/** Where the person's own text appears in a result that is about to be printed as JSON; empty means nowhere.
+ *  Findings name the place and the kind, never the text. Three independent checks:
+ *  1. every key is one the schema lists, so the person's text cannot arrive as a key;
+ *  2. every string value is allowed vocabulary;
+ *  3. in the string values only (keys are fixed by check 1, so a person who typed a key's name is not a false alarm),
+ *     with the code's fixed labels and fixed sentences removed first, no rule in their own words and no 20+ character
+ *     sentence of any of their turns appears. Only the fixed parts of the change to try are removed: whatever else it
+ *     holds is scanned like any other value. */
+export function freeTextFindings(result: unknown, schema: { keys: ReadonlySet<string>; allowed: (s: string) => boolean; fixedLabels: readonly string[] }, theirWords: { discoveredLabels: string[]; turnTexts: string[] }): string[] {
   const f: string[] = [];
+  const values: string[] = [];
   const walk = (v: unknown, path: string) => {
-    if (typeof v === "string") { if (!allowed(v)) f.push(`${path} holds text that is not a code label`); }
+    if (typeof v === "string") { values.push(v); if (!schema.allowed(v)) f.push(`${path} holds text that is not a code label`); }
     else if (Array.isArray(v)) v.forEach((x, i) => walk(x, `${path}[${i}]`));
-    else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) walk(x, path ? `${path}.${k}` : k);
+    else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) {
+      const at = path ? `${path}.${k}` : k;
+      if (!schema.keys.has(k)) f.push(`a key under ${path || "the top level"} is not in the schema`);
+      else walk(x, at);
+    }
   };
-  walk(JSON.parse(serialized), "");
-  let lower = serialized.toLowerCase();
-  // JSON-escape each code string the way it appears in the serialized text, longest first.
-  for (const s of [...codeStrings].sort((a, b) => b.length - a.length)) lower = lower.split(JSON.stringify(s).slice(1, -1).toLowerCase()).join(" ");
+  walk(result, "");
+  let lower = values.join("\n").toLowerCase();
+  for (const s of [...schema.fixedLabels].sort((a, b) => b.length - a.length)) lower = lower.split(s.toLowerCase()).join(" ");
   if (theirWords.discoveredLabels.some((l) => { const core = l.replace(/\.\.\.$/, "").trim().toLowerCase(); return core.length >= 6 && lower.includes(core); })) {
     f.push("a rule in the person's own words is present");
   }

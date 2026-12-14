@@ -33,7 +33,7 @@ test("near-identical rules group across sessions; fewer than three sessions is n
   assert.equal(discoverRules(three.slice(0, 2), () => false).length, 0);
 });
 
-test("a later correction that touches the rule is a break, counted separately from statements", () => {
+test("a later possible correction that touches the rule is counted separately from statements", () => {
   const sessions = [
     s("s1", "go", "Verify the numbers in the deck."),
     s("s2", "go", "Verify the release first."),
@@ -41,6 +41,6 @@ test("a later correction that touches the rule is a break, counted separately fr
   ];
   const rules = discoverRules(sessions, (id, i) => id === "s3" && i === 2);
   assert.equal(rules[0].statements, 3);
-  assert.equal(rules[0].laterBreaks, 1);
-  assert.deepEqual(rules[0].breakSessions, ["s3"]);
+  assert.equal(rules[0].laterCorrections, 1);
+  assert.deepEqual(rules[0].sessionIds.sort(), ["s1", "s2", "s3"]);
 });

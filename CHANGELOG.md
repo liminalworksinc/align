@@ -2,7 +2,7 @@
 
 ## 2026-12-11: Local audit
 
-- Added `align audit`: reads your own recent Claude Code and Codex sessions on your machine and prints corrections, the rules you keep restating, whether the rule it points at already matches lines in your instruction files, and one change to try from a fixed table. No network connection, no model, no child process, and nothing written. Output is counts and code-written labels on stdout by default; `--show-text` adds your own repeated instructions, and `--json` never contains your words. Logs it cannot read are counted, not fatal.
+- Added `align audit`: reads your own recent Claude Code and Codex sessions on your machine and prints the instructions you keep repeating, the turns where you may have corrected the agent, whether wording like the instruction it points at is already in your instruction files, and one change to try from a fixed table. It reads your turns, not what the agent did, so it never reports that a rule was broken. Recent sessions are chosen by your recorded turns, not file times, and copies of one session count once. No network connection, no model, no child process, and nothing written. Output is counts and code-written labels on stdout by default; `--show-text` adds your own repeated instructions, and `--json` never contains your words. Logs it cannot read are counted, not fatal.
 
 ## 2026-12-06: Human-first CLI, Teammate inbox, and codebase cleanup
 

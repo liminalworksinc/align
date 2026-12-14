@@ -1,13 +1,25 @@
-// The audit's measures: corrections, the active time after them, rules that did not stick, and where the rework
-// lives. Pure over sessions from read.ts. Every number is an estimate and carries the count it rests on.
-// Used only by `align audit`.
+// The audit's measures: possible corrections, the session activity after them, and where they cluster. Pure over
+// sessions from read.ts. Every number is an estimate from the person's own turns: nothing here establishes that the
+// agent broke a rule. Used only by `align audit`.
 
 import type { Session } from "./read.ts";
-import { DIRECTIVE, RULE_LABELS, detectRules, stripPasteBlocks, type CorrectionTheme } from "./rules.ts";
+import { detectRules, stripPasteBlocks, type CorrectionTheme } from "./rules.ts";
 
-/** A correction opens by rejecting or redirecting what the agent just did. The wider DIRECTIVE gate in rules.ts also
- *  matches new requests ("I need", "use the"), which are not corrections, so it is not used on its own here. */
-const REJECTS = /^(?:no\b|nope\b|wait\b|don'?t\b|dont\b|do not\b|stop\b|actually\b|instead\b|not (?:that|what|the|like|yet)\b|that'?s not\b|thats not\b|that doesn'?t\b|why (?:are|did|is|would|didn'?t)\b|you (?:missed|forgot|ignored|skipped|didn'?t)\b|wrong\b|fix\b|redo\b|again\b|undo\b|revert\b|did (?:u|you)\b)/i;
+/** A possible correction opens by rejecting or redirecting what the agent just did. */
+const REJECTS = /^(?:no\b|nope\b|wait\b|don'?t\b|dont\b|do not\b|stop\b|never\b|instead\b|not (?:that|what|the|like|yet|quite)\b|that'?s (?:not|wrong)\b|thats (?:not|wrong)\b|(?:that|this) is (?:not|wrong)\b|that doesn'?t\b|you (?:missed|forgot|ignored|skipped|didn'?t|broke)\b|i told you\b|it'?s still\b|still (?:failing|broken|wrong)\b|wrong\b|fix\b|redo\b|again\b|undo\b|revert\b)/i;
+/** A filler word or a "please" before the point: "Hmm. No, that's wrong." opens with "No". */
+const LEAD_IN = /^(?:(?:hmm+|um+|uh+|oh|ok|okay|well|so|please|sorry)\b[\s,.!]*)+/i;
+/** Openers that look like a rejection and are not one: thanks and reassurance. */
+const ACKNOWLEDGES = /^(?:(?:no|nope)[,.!]?\s+(?:problem|problems|worries|worry|rush|need|thanks|thank you|biggie|big deal|issue|issues|stress|pressure|sweat|that'?s (?:fine|ok|okay|good|great|perfect)|all good|it'?s (?:fine|ok|okay|good))|never ?mind)\b/i;
+/** A negative instruction ("do not push without approval") is a correction only when it points back at something the
+ *  agent did; on its own it is an instruction for the future. "wait for ..." and "wait until ..." are instructions too. */
+const NEGATIVE_INSTRUCTION = /^(?:don'?t|dont|do not|stop|never)\b/i;
+const POINTS_BACK = /\b(?:that|again|anymore|any more|still|already|keep|kept|just did|you did|you were|you are|you're)\b/i;
+/** "fix", "redo" and "again" open a new request as often as a correction ("fix the typo in the README"), so they
+ *  count only when the sentence says the work is being repeated. */
+const REPEAT_REQUEST = /^(?:fix|redo|again)\b/i;
+const REPEATED = /\b(?:again|still|redo|re-?do|properly|this time)\b/i;
+const WAIT_FOR = /^wait[,]?\s+(?:for|until|till|on)\b/i;
 
 export type CorrectionCategory = "style" | "facts" | "redo" | "scope" | "other";
 const CATEGORY: [CorrectionCategory, RegExp][] = [
@@ -19,20 +31,31 @@ const CATEGORY: [CorrectionCategory, RegExp][] = [
 
 const firstSentence = (t: string) => (t.split(/(?<=[.!?])\s+|\n+/)[0] ?? "").trim();
 
+/** Whether a turn's opening reads as rejecting or redirecting earlier work. Exported for the tests. */
+export function opensAsCorrection(text: string): boolean {
+  const stripped = stripPasteBlocks(text).trim().replace(LEAD_IN, "");
+  const first = firstSentence(stripped);
+  // A question is not counted ("wait, what does this do?"), unless it opens with a plain no ("no, did you check that?").
+  if (first.endsWith("?") && !/^(?:no|nope)\b/i.test(first)) return false;
+  if (!REJECTS.test(first) || ACKNOWLEDGES.test(first) || WAIT_FOR.test(first)) return false;
+  if (NEGATIVE_INSTRUCTION.test(first)) return /^(?:stop|don'?t|dont)[.!]*$/i.test(first) || POINTS_BACK.test(first);
+  if (REPEAT_REQUEST.test(first)) return /^(?:redo|again)[.!]*$/i.test(first) || REPEATED.test(first.replace(REPEAT_REQUEST, ""));
+  return true;
+}
+
 export interface Correction { session: string; at: number; category: CorrectionCategory; rules: CorrectionTheme[] }
 
-/** Corrections in a session: a short typed turn, not the first, that opens by rejecting or redirecting, or that
- *  enforces a known rule under the DIRECTIVE gate. */
+/** Possible corrections in a session: a short typed turn that is not the log's first, comes after the agent produced
+ *  something, and opens by rejecting or redirecting. A repeated instruction, a question and an acknowledgement such
+ *  as "no problem, thanks" are not counted. These are patterns over the opening words: a "no" that answers the
+ *  agent's own question still counts, and a correction phrased another way is missed. `index` is into `s.turns`. */
 export function corrections(s: Session): (Correction & { index: number })[] {
   const out: (Correction & { index: number })[] = [];
   s.turns.forEach((t, i) => {
     const text = stripPasteBlocks(t.detectText);
-    if (i === 0 || t.long || !text) return;
-    const rules = detectRules(text);
-    const opens = REJECTS.test(firstSentence(text));
-    if (!opens && !(rules.length && DIRECTIVE.test(firstSentence(text)))) return;
+    if (t.first || !t.afterAgent || t.long || !text || !opensAsCorrection(text)) return;
     const category = CATEGORY.find(([, re]) => re.test(text))?.[0] ?? "other";
-    out.push({ session: s.id, at: t.at, category, rules, index: i });
+    out.push({ session: s.id, at: t.at, category, rules: detectRules(text), index: i });
   });
   return out;
 }
@@ -57,12 +80,13 @@ export function activeMinutes(activity: number[], from: number, to: number): num
 
 export interface Measures {
   sessions: number;
+  /** Possible corrections: see corrections(). */
   corrections: number;
   byCategory: Record<CorrectionCategory, number>;
-  /** Active minutes after corrections, with the count of corrections it rests on. */
+  /** Session activity after possible corrections, in minutes, summed per session. It includes time the agent spent
+   *  working on its own, and sessions that ran at the same time are each counted, so it is not a person's time. */
   cost: { minutes: number; correctionsCounted: number };
-  /** Rules from the fixed list stated in 3 or more sessions, with corrections on the same rule after its first statement. */
-  rules: { rule: CorrectionTheme; label: string; sessions: number; laterBreaks: number; breakSessions: string[] }[];
+  /** One entry per working folder: two folders with the same name stay separate. */
   byProject: { project: string; sessions: number; corrections: number; perSession: number }[];
 }
 
@@ -72,21 +96,13 @@ const r1 = (x: number) => Math.round(x * 10) / 10;
 export function measure(sessions: Session[]): Measures {
   const byCategory = zero();
   let total = 0, minutes = 0;
-  const ruleSessions = new Map<CorrectionTheme, Map<string, number>>(); // rule -> session -> first time stated there
-  const ruleCorrections: { rule: CorrectionTheme; session: string; at: number }[] = [];
-  const proj = new Map<string, { sessions: number; corrections: number }>();
+  const proj = new Map<string, { project: string; sessions: number; corrections: number }>();
 
   for (const s of sessions) {
-    const p = proj.get(s.project) ?? { sessions: 0, corrections: 0 };
+    const key = s.cwd ?? `name:${s.project}`;
+    const p = proj.get(key) ?? { project: s.project, sessions: 0, corrections: 0 };
     p.sessions++;
-    proj.set(s.project, p);
-
-    // Every statement of a known rule, in any human turn (long dispatched prompts included).
-    for (const t of s.turns) for (const theme of detectRules(t.detectText)) {
-      const m = ruleSessions.get(theme) ?? new Map();
-      if (!m.has(s.id) || m.get(s.id)! > t.at) m.set(s.id, t.at);
-      ruleSessions.set(theme, m);
-    }
+    proj.set(key, p);
 
     const cs = corrections(s);
     const isCorr = new Set(cs.map((c) => c.index));
@@ -97,25 +113,14 @@ export function measure(sessions: Session[]): Measures {
       const end = j < s.turns.length ? s.turns[j].at : (s.activity.at(-1) ?? c.at);
       // Consecutive corrections share one window: count it once, at the first of them.
       if (!isCorr.has(c.index - 1)) minutes += activeMinutes(s.activity, c.at, end);
-      for (const rule of c.rules) ruleCorrections.push({ rule, session: s.id, at: c.at });
     }
   }
-
-  const rules: Measures["rules"] = [];
-  for (const [rule, m] of ruleSessions) {
-    if (m.size < 3) continue;
-    const first = Math.min(...m.values());
-    const breaks = ruleCorrections.filter((c) => c.rule === rule && c.at > first && !(m.get(c.session) === c.at && c.at === first));
-    rules.push({ rule, label: RULE_LABELS[rule], sessions: m.size, laterBreaks: breaks.length, breakSessions: [...new Set(breaks.map((b) => b.session))] });
-  }
-  rules.sort((a, b) => b.laterBreaks - a.laterBreaks || b.sessions - a.sessions);
 
   return {
     sessions: sessions.length,
     corrections: total,
     byCategory,
     cost: { minutes: Math.round(minutes), correctionsCounted: total },
-    rules,
-    byProject: [...proj].map(([project, v]) => ({ project, ...v, perSession: r1(v.corrections / v.sessions) })).sort((a, b) => b.corrections - a.corrections),
+    byProject: [...proj.values()].map((v) => ({ ...v, perSession: r1(v.corrections / v.sessions) })).sort((a, b) => b.corrections - a.corrections),
   };
 }

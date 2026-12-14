@@ -68,7 +68,8 @@ export const HELP = `align ${VERSION}: Align local agent
                                end a saved permission (alias: align revoke)
   align audit [--last <n> | --days <n>] [--show-text] [--json]
                                read your own recent coding sessions on this machine and print what you keep
-                               correcting, with one change to try (nothing is sent or written)
+                               repeating and where you may have corrected the agent, with one change to try
+                               (nothing is sent or written)
 
   align advanced               workspace sharing, goals, budgets, data-sharing, excerpts, and supervision commands`;
 
