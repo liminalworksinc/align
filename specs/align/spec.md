@@ -62,6 +62,6 @@ agent hooks and screens), not the framework, hosting, or language choices.
 - `workspaces`: identity and sign-in, workspaces, members, teams, invites, devices, shared sessions, usage and spend, activity, and hosted mode
 - `budgets`: monthly team budgets, estimated team spend and recorded requests for more
 - `metrics`: content-free product events, operator-recorded LOIs and the operator's metrics report
-- `local-agent`: the `align` CLI (`0.3.0`), its hooks across six coding harnesses (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, and OpenCode), the one-pass sync, local metering, multi-provider BYOK reviews, and zero-Docker `patch_worktree` / sealed-container sandboxes
+- `local-agent`: the `align` CLI (`0.4.0`), its hooks across six coding harnesses (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, and OpenCode), the one-pass sync, local metering, multi-provider BYOK reviews, and zero-Docker `patch_worktree` / sealed-container sandboxes
 - `transfer-authorization`: server-issued single-use grants bound to exact redacted digests, browser and native consent boundaries, standing rules, author outbox, owner ceiling presets, zero-bytes-at-rest `/app/h/<token>` handoff invites, and weekly receipts
 - `interface`: the public `/` landing preview, the web app under `/app` (including `/app/inbox`, `/app/h/<token>`, and `/app/approval-key`), and the OAuth consent page
