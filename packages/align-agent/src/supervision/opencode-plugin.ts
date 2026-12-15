@@ -11,13 +11,14 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { safeWakeUrl } from "./endpoint.ts";
 import { localPauseReason } from "./pause.ts";
 import { gateArmed, recordedSupervisionHome } from "./v3/armed.ts";
 import { gateCall } from "./v3/gate-local.ts";
 import { acknowledgeSteering, observeHook, type SteeringOffer } from "./workspace-hook.ts";
 
-const SELF = /^(.*)[\\/]bin[\\/]current[\\/](?:supervision[\\/])?opencode-plugin\.js$/.exec(new URL(import.meta.url).pathname);
+const SELF = /^(.*)[\\/]bin[\\/]current[\\/](?:supervision[\\/])?opencode-plugin\.js$/.exec(fileURLToPath(import.meta.url));
 const USER_HOME = process.env.HOME || os.homedir();
 const HOME = process.env.ALIGN_HOME || (SELF ? SELF[1] : path.join(USER_HOME, ".align"));
 
