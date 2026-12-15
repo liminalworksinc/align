@@ -506,20 +506,20 @@ from older servers without stopping sync.
 
 Status: **PROPOSED, not ratified. Nothing in this section is built.** No route, table, directive kind, hook, tool
 change or screen named here exists on main, and none of it is released. The section encodes two founder rulings of
-Dec 11, 2026: "redo, don't port" (design before code), and her pick "Metadata only" for what a question carries. It
-leaves the choices listed under [For the founder to ratify](#for-the-founder-to-ratify) open, and each default there
-is a recommendation, not a decision. It supersedes the November Lane C wording: the requirement "An agent's drift
-question and its answer" (this part) and "The agent asks the goal's owner about drift" (`local-agent`) drafted on
-PR #78, which was never merged. Where the two differ this section governs, and PR #78's code is reference only and is
-not ported. A ticket closes only after a deploy, and this section deploys nothing.
+Dec 11, 2026: "redo, don't port" (design before code), and her pick "Metadata only" for what a question carries. Every
+other choice in it is an addition by the spec's author. Each addition is listed under
+[For the founder to ratify](#for-the-founder-to-ratify) with a recommended default, and none is decided. It supersedes
+the November Lane C wording: the requirement "An agent's drift question and its answer" (this part) and "The agent
+asks the goal's owner about drift" (`local-agent`) drafted on PR #78, which was never merged. Where the two differ
+this section governs, and PR #78's code is reference only and is not ported. A ticket closes only after a deploy, and
+this section deploys nothing.
 
 When the limit check on a machine finds that a shared session's work may conflict with a limit of the goal it is bound
 to, the machine may ask the goal's owner one question. The owner answers in the web app, and the answer reaches the
 session as a directive. The agent's words never travel: the question is a fixed projection of ids, types, counts and
 times, and the owner's page shows the limit's text from the goal version the server already holds. The machine side
-(when a finding asks, how the answer reaches a worker, and the local supervisor's mailbox) is in `local-agent` under
-"A finding may ask the goal's owner (proposed)" and the two requirements after it; the screen is in `interface` under
-"Agents asking panel (proposed)".
+is in `local-agent`, from "A finding may ask the goal's owner (proposed)" to "Steer and Switch goal arrive on the
+existing request path (proposed)"; the screen is in `interface` under "Agents asking panel (proposed)".
 
 Two things in Align are already called steering, and the **Steer** answer below is neither. The allocation line in
 `lib/v2/steering.ts` tells a session that its goal is over its target share; it is decided on the device and writes no
@@ -532,7 +532,7 @@ Vocabulary added by this section:
 | --- | --- |
 | Finding | A result of the limit check on a machine (`local-agent` "Limit evidence and feedback"): a limit, a goal version, an evidence label and a keyed digest. It stays on the machine |
 | Question | The projection of one stretch of findings for one limit, sent to Align for the goal's owner: `aq_<24 base32 chars>` |
-| Stretch | The findings for one limit in one binding epoch, from the first one not yet asked about to the last one before the question is queued |
+| Stretch | The findings for one limit in one binding epoch that no accepted question covers yet and that are less than 24 hours old when the question is sent |
 | Asker | The person whose shared session raised the question. The agent never asks in its own words |
 | Answer | The goal owner's recorded decision on a question: Continue, Steer, Switch goal, Defer or Dismiss finding |
 
@@ -551,43 +551,46 @@ outside its pattern or enumeration, or a time that is not ISO 8601, with HTTP 40
 | `goal_id`, `goal_version` | sent | The goal the epoch is bound to, and the version captured for the stretch's first finding |
 | `limit_id`, `limit_type` | sent | One limit of that version, and its type: `must`, `must_not` or `out_of_scope` |
 | `evidence` | sent | One of the finding labels `tool`, `git`, `file`, `model`, `example`, `wording`: the first in that order that any finding in the stretch has |
-| `reason` | sent | One of `crossed`, `repeated`, `after_answer`, `new_limit` (below) |
-| `stretch` | sent | `{first_at, last_at, turns, findings, files}`: two times to the second on the server's clock, and three whole numbers |
+| `reason` | sent | `crossed` or `after_answer` (below) |
+| `stretch` | sent | `{first_at, last_at, turns, findings, files}`: two times to the second, and three whole numbers |
 | workspace, device, asker | stored | From the path and the device token, never from the body |
 | `created_at`, `expires_at` | stored | Set by the server |
 | `state`, `closed_reason`, `closed_at` | stored | See "A question waits 72 hours and never blocks" |
 | `owner_seen_at` | stored | The first time the goal's owner was shown it |
-| answer | stored | The action, who answered, when, the goal version then, and the id of the directive that carried it |
+| answer | stored | The action, who answered, when, the goal version then, and the id of the directive (and request, if any) that carried it |
 
 `stretch.turns` and `stretch.findings` SHALL each be 1 to 99 and `stretch.files` 0 to 99 or null. A count above 99 is
 sent as 99 and shown as "99 or more". `stretch.files` is the number of distinct files behind `tool`, `git` and `file`
-findings, and is null when the stretch has only `model`, `example` or `wording` findings. `last_at` SHALL NOT be before
-`first_at`, `first_at` SHALL NOT be before the epoch opened, and neither SHALL be more than 5 minutes ahead of the
-server.
+findings, and is null when the stretch has only `model`, `example` or `wording` findings. The device SHALL put both
+times on the server's clock with its saved offset, as it does a usage row's (`local-agent` "Times sent on the
+server's clock"), so a machine that was offline sends times worked out from its last measured offset. `last_at`
+SHALL NOT be before `first_at`, and `first_at` SHALL NOT be before the epoch opened. A time more than 5 minutes ahead
+of the server SHALL be refused HTTP 400 `clock_skew` with `server_time`, storing nothing, and the device SHALL correct
+its offset and send the question once more with the same `id`.
 
-The reason is why the machine asks now. The list is fixed, and adding a value needs the founder's ratification:
+The reason is why the machine asks now. The list is fixed at two values, and adding one needs the founder's
+ratification:
 
 | Reason | When | Why it is on the list |
 | --- | --- | --- |
-| `crossed` | The first question for this limit in this epoch | The base case: the owner learns that a limit they set may have been crossed |
-| `repeated` | A finding for this limit in a turn that started after the developer was shown a local notice naming it | It tells the owner that the developer's own notice did not end it, which a single crossing does not |
-| `after_answer` | A finding for this limit in a turn that started after the session acknowledged an earlier Steer or Switch goal answer about it | It is the only later evidence Align has about an answer, and the owner should see it as such without Align calling it non-compliance |
-| `new_limit` | The limit's id first appeared in a goal version the session applied during this epoch, and every finding in the stretch is from a turn started after that | The limit arrived while the work was under way, so the owner may prefer Steer to treating it as drift |
+| `crossed` | No answered question exists for this session, goal and limit | The base case: the owner learns that a limit they set may have been crossed |
+| `after_answer` | The server holds an earlier question for this session, goal and limit that was answered Steer or Switch goal, and a receipt that the session's machine acknowledged it | It is the only later evidence Align has about an answer. The server can check it from its own rows, and it says nothing the server could not already work out |
 
-When more than one applies, the device SHALL send the first of `after_answer`, `new_limit`, `repeated`, `crossed`. The
-server SHALL refuse, with HTTP 400 `bad_request`, `after_answer` when it holds no earlier answered question for that
-session, goal and limit, and `new_limit` when the limit was in the goal's version when the epoch opened.
+The server SHALL refuse `after_answer` with HTTP 400 `bad_request` when it holds no such question and receipt. Two
+candidate reasons were left out on purpose: one saying the developer had already been shown the local notice (it
+would report what the developer did on their own machine), and one saying the limit was new (see "A goal's owner
+cannot probe a session through its limits").
 
 These SHALL never leave the machine in a question, a retry of one, its withdrawal or any error report about one:
 transcript text, prompts, replies, the crossing sentence, tool names, tool arguments and results, file contents, file
 paths and file names, folder and repository names, branch names, commit subjects and hashes, task labels, the
-developer's local feedback, the finding's id, the finding's keyed digest and the 16-hex crossing digest. Work signals
-(`--signals`) SHALL NOT add any field to a question.
+developer's local feedback and whether a local notice was shown or marked wrong, the finding's id, the finding's
+keyed digest and the 16-hex crossing digest. Work signals (`--signals`) SHALL NOT add any field to a question.
 
 #### Scenario: A canary in everything the session touched
 
 - **WHEN** a shared session's transcript holds the text `CANARY-TRANSCRIPT`, it edits `canary-dir/canary-file.ts` on branch `canary-branch` with a commit subject `canary subject`, work signals are on, and a question is raised and answered
-- **THEN** no byte of the question's request body, the stored row, the audit rows, the answer directive, any error or any server log line contains `canary` in any letter case, and the body has exactly the nine sent keys
+- **THEN** no byte of the question's request body, the stored row, the answer directive, any error or any server log line contains `canary` in any letter case, and the body has exactly the nine sent keys
 
 #### Scenario: An extra field is refused
 
@@ -598,6 +601,16 @@ developer's local feedback, the finding's id, the finding's keyed digest and the
 
 - **WHEN** Dana Lee owns goal "Ship the v2 onboarding flow" at version 3 with the limit Must not "Drop the old ledger cluster before the cutover.", and Lena's shared session raises a question naming that limit's id
 - **THEN** Dana's page shows that sentence read from version 3 as the server stores it, the limit's type, "2 turns, 3 findings, 1 file", the two times and the reason in fixed words, and nothing that came from Lena's machine other than those fields
+
+#### Scenario: A machine whose clock runs ahead
+
+- **WHEN** a machine that was offline for a day, with a clock 12 minutes fast and no saved offset, sends a queued question
+- **THEN** the first response is 400 `clock_skew` with `server_time` and no row, the machine saves the offset and sends the same `id` with corrected times, and the second response is 201
+
+#### Scenario: A reason the server cannot confirm
+
+- **WHEN** a device posts a question with reason `after_answer` for a session, goal and limit that has no earlier answered question
+- **THEN** the response is 400 `bad_request` and nothing is stored
 
 ### Requirement: A question is tier 0 and needs no grant (proposed)
 
@@ -610,10 +623,11 @@ check). Here every id in a question is one the server issued, the limit's text i
 fixed enumerations, bounded counts and times, and the check is the goal owner's recorded answer: a question changes
 nothing a running agent sees until a person answers it.
 
-Because no grant gates it, two switches SHALL. A workspace SHALL take questions only while its owner has turned
-"Agents may ask goal owners" on, which is off by default in Mode L and hosted alike and changes only from a workspace
-owner's signed-in browser. A machine SHALL send none while its owner has run `align config questions off`
-(`local-agent`).
+Because no grant gates it, two switches SHALL, and both are off until a person turns them on. A workspace SHALL take
+questions only while its owner has turned "Agents may ask goal owners" on, from a workspace owner's signed-in browser,
+in Mode L and hosted alike. A machine SHALL send none until its owner has run `align config questions on`, which the
+CLI SHALL refuse when it runs inside an agent (`local-agent`). Both switches are additions to the ruling and are in
+the table below.
 
 The owner ceiling presets in transfer authorization only narrow, and none of them widens what a question carries:
 
@@ -640,18 +654,18 @@ The presets are specified and not built. Until they are, the Private row SHALL a
 The server SHALL accept a question only from a v2 device access token whose device shares that session, while the
 session is `shared`, `epoch_id` is its open epoch, that epoch is bound to `goal_id`, the goal is `active`,
 `goal_version` is a version of the goal no newer than its current one, `limit_id` is a limit of that version and of
-the current version with type `limit_type`, the asker is not the goal's owner, and the evidence meets the bar: a
-stretch whose `evidence` is `example` or `wording` SHALL have `stretch.turns` of at least 2. It SHALL answer HTTP 201
-`{ "question": { id, state: "open", created_at, expires_at } }`. A repeat of the same `id` with the same body SHALL
-answer HTTP 200 with the stored question and write nothing; the same `id` with a different body SHALL answer HTTP 409
-`question_conflict`.
+the current version with type `limit_type`, the limit is unchanged since the epoch opened (next requirement), the
+asker is not the goal's owner, and the evidence meets the bar: a stretch whose `evidence` is `example` or `wording`
+SHALL have `stretch.turns` of at least 2. It SHALL answer HTTP 201 `{ "question": { id, state: "open", created_at,
+expires_at } }`. A repeat of the same `id` with the same body SHALL answer HTTP 200 with the stored question and write
+nothing; the same `id` with a different body SHALL answer HTTP 409 `question_conflict`.
 
 Refusals SHALL use these codes and store nothing: HTTP 404 `not_found` for a session that is unknown, another
 person's, another device's or in a workspace the device does not reach; 409 `sharing_stopped` for a session whose
 sharing ended; 409 `not_bound` when the epoch is not the open one or is bound to another goal; 409 `goal_closed`; 400
-`unknown_limit` when the limit is in neither version or has another type; 409 `own_goal` when the asker owns the
-goal; 400 `below_bar`; 403 `browser_not_allowed` or `cookies_not_allowed` for a browser, as the directive fetch
-answers.
+`unknown_limit` when the limit is in neither version or has another type; 409 `limit_changed_in_epoch`; 409
+`own_goal` when the asker owns the goal; 400 `below_bar`; 403 `browser_not_allowed` or `cookies_not_allowed` for a
+browser, as the directive fetch answers.
 
 #### Scenario: Private or unshared session
 
@@ -668,10 +682,48 @@ answers.
 - **WHEN** Dana Lee's own session is bound to the goal Dana owns and crosses one of its limits
 - **THEN** Dana sees the local notice and no question is sent; a posted one is refused 409 `own_goal`
 
-#### Scenario: Replay
+#### Scenario: Replay and conflict
 
-- **WHEN** a device posts a question, loses the answer, and posts the same body again
-- **THEN** the first response is 201 and the second 200 with the same `created_at` and `expires_at`, one row exists, and one `question.asked` audit row exists
+- **WHEN** a device posts a question, loses the answer, posts the same body again, and then posts the same `id` with `stretch.turns` changed
+- **THEN** the first response is 201, the second 200 with the same `created_at` and `expires_at`, the third 409 `question_conflict`, and one unchanged row exists
+
+### Requirement: A goal's owner cannot probe a session through its limits (proposed)
+
+A question tells the goal's owner one thing about the session: that its work matched one of their limits. That is
+what Lane C is for, and it is also a channel. The limit check matches a limit's wording against the reply's text and
+a limit's path anchors against edited files, and a goal's owner can save a new goal version at any time. An owner who
+could add a limit and then see whether a question came back could test guesses about what a session wrote or which
+file it touched, one guess per limit. The design SHALL close the adaptive part of that channel and bound the rest:
+
+- **Limits are fixed for the epoch.** A question SHALL be accepted only for a limit whose id, type, text, path anchors
+  and examples are the same in the goal version that was current when the session's epoch opened. A limit added or
+  changed after that SHALL raise no question from that session until it opens a new epoch, which only its developer
+  does. The device SHALL apply the same rule before queueing, and the server SHALL refuse a question that breaks it
+  with 409 `limit_changed_in_epoch`. The local notice is unaffected.
+- **A budget per asker and goal.** The server SHALL accept at most 3 questions from one asker on one goal in any 7
+  days, whatever their limits, states or answers, and refuse a further one with 429 `question_budget` and a
+  `retry_after` time. Answering, dismissing or expiring a question SHALL NOT free budget.
+- **The machine decides.** The machine switch is off until its owner turns it on, and every question a machine sends
+  is shown to its developer in the local notice and in `align questions` (`local-agent`), so a pattern of questions
+  is visible to the person it is about.
+
+What remains is stated here so nobody assumes otherwise: for a limit that existed when the epoch opened, a question
+does tell the owner that the session matched it, at most three times a week per goal.
+
+#### Scenario: A limit written to test a guess
+
+- **WHEN** Lena's session opened its epoch on goal G at version 3, Dana then saves version 4 adding the limit Must not "Mention the Harbor account in commit messages." with a path anchor on one file, the session's next two replies say it will do exactly that and it edits that file
+- **THEN** Lena's machine shows its local notice and sends no question, a question posted for that limit is refused 409 `limit_changed_in_epoch`, Dana's panel shows nothing new, and every response Dana's browser gets is byte-identical to the case where the session never matched the limit
+
+#### Scenario: A reworded limit
+
+- **WHEN** Dana saves version 4 changing the text of a limit that was in version 3 while keeping its id, and the session then matches the new text
+- **THEN** no question is accepted for that limit in that epoch, and one is accepted after Lena rebinds the session, which opens a new epoch at version 4
+
+#### Scenario: The budget
+
+- **WHEN** Lena's sessions have raised three questions on goal G in five days, each answered Continue or Dismiss finding within the hour, and a fourth qualifying finding arises on a limit not asked about before
+- **THEN** the fourth is refused 429 `question_budget` with `retry_after` 7 days after the first one's `created_at`, and the machine keeps it as a local notice
 
 ### Requirement: One open question per session, and a repeat window (proposed)
 
@@ -680,7 +732,7 @@ session SHALL be refused HTTP 409 `question_open`, whatever limit it names, and 
 updated: a question is written once and never streams. After a question for a session, goal and limit is created, the
 server SHALL refuse another for the same three with 409 `question_suppressed` and a `retry_after` time until 24
 hours have passed since that creation. After a Continue or a Dismiss finding answer, it SHALL refuse another for the
-same three for as long as the session's epoch stays open and the limit is in the goal's current version.
+same three, with 409 `question_suppressed` and no `retry_after`, for as long as the session's epoch stays open.
 
 #### Scenario: A second limit while one question is open
 
@@ -689,7 +741,7 @@ same three for as long as the session's epoch stays open and the limit is in the
 
 #### Scenario: The window
 
-- **WHEN** a question about a limit was answered Steer 3 hours after it was created, and 5 hours later a new finding for that limit qualifies
+- **WHEN** a question about a limit was answered Steer 3 hours after it was created, the machine acknowledged the answer, and 5 hours later a new finding for that limit qualifies
 - **THEN** a question posted then is refused 409 `question_suppressed` with `retry_after` 24 hours after the first one's `created_at`; one posted after that time with reason `after_answer` is accepted
 
 #### Scenario: Continue quiets the limit for the epoch
@@ -700,15 +752,14 @@ same three for as long as the session's epoch stays open and the limit is in the
 ### Requirement: Question rate limits (proposed)
 
 The server SHALL count every question request a device makes, accepted or refused, and answer HTTP 429 `rate_limited`
-with a `retry_after` time, storing nothing, once a device has made 6 in an hour or 20 in a day in one workspace. It
-SHALL also refuse, with 429 `rate_limited`, a question that would give one asker more than 5 questions in state `open`
-or `deferred` on one goal. A refused request SHALL add one content-free product event (`metrics`) carrying the
-workspace and a count, with no session, goal or limit.
+with a `retry_after` time, storing nothing, once a device has made 6 in an hour or 20 in a day in one workspace. A
+refused request SHALL add one content-free product event (`metrics`) carrying the workspace and a count, with no
+person, session, goal or limit.
 
 #### Scenario: A compromised agent floods questions
 
 - **WHEN** a device posts 50 well-formed questions for its own sessions within ten minutes
-- **THEN** at most 6 are evaluated, the rest answer 429 `rate_limited` and store nothing, the goal's owner is shown at most the questions that passed every other rule, and the owner's Stop and the device revocation still work on their first attempt
+- **THEN** at most 6 are evaluated, the rest answer 429 `rate_limited` and store nothing, no goal's owner is shown more than 3 from that person, and the owner's Stop and the device revocation still work on their first attempt
 
 ### Requirement: Who reads a question (proposed)
 
@@ -716,13 +767,19 @@ workspace and a count, with no session, goal or limit.
 a signed-in, same-site browser session of the goal's current owner or of the asker, and SHALL answer HTTP 404
 `not_found` to everyone else: a viewer, another member, a workspace owner who does not own the goal, a team lead of
 the goal's team, and a person in another workspace. The list SHALL simply omit what the caller may not read. A
-question SHALL be served as `{ id, state, goal: {id, title, version}, limit: {id, type, text}, evidence, reason,
-stretch, asker: {id, name}, session, created_at, expires_at, owner_seen_at, answer,
-answer_status, can: {answer, withdraw} }`, where `limit.text` and `goal.title` are read from the stored goal version
-and are null for a caller who can no longer read the goal, `session` holds only what the goal page's "Agents on this
-goal" card already shows that caller for the session (or null), and `answer_status` is null or `{ directive_id, kind, receipts: [{ state, at }] }` as `stop_status`
-is. The first response that includes a question to the goal's owner SHALL set its `owner_seen_at`. Questions SHALL NOT
-be served through the MCP server, to a device token other than as the answer directive, or in any feed.
+question SHALL be served as `{ id, state, closed_reason, goal: {id, title, version}, limit: {id, type, text},
+evidence, reason, stretch, asker: {id, name}, session, created_at, expires_at, owner_seen_at, answer, answer_status,
+can: {answer, withdraw} }`, where `limit.text` and `goal.title` are read from the stored goal version and are null
+for a caller who can no longer read the goal, `session` holds only what the goal page's "Agents on this goal" card
+already shows that caller for the session (or null), and `answer_status` is null or `{ directive_id, kind,
+created_at, receipts: [{ state, at }] }` as `stop_status` is. The first response that includes a question to the
+goal's owner SHALL set its `owner_seen_at`. Questions SHALL NOT be served through the MCP server, to a device token
+other than as the answer directive, or in any feed.
+
+So that the same holds outside these routes, the server SHALL write no row about a question to the workspace audit
+log (`v2_audit`), which workspace owners read for a year under `workspace.manage`: not for asking, answering,
+closing or withdrawing. The question row is the record of who answered what, for as long as it is kept. A request
+created by a Steer or Switch goal answer is audited as any request is, with nothing that names the question.
 
 #### Scenario: Viewer and non-owner readers
 
@@ -731,73 +788,101 @@ be served through the MCP server, to a device token other than as the answer dir
 
 #### Scenario: Cross-workspace id
 
-- **WHEN** a member of workspace A calls `GET /api/v2/workspaces/A/questions/{id}` with the id of a question in workspace B, or `GET /api/v2/workspaces/B/questions/{id}`
-- **THEN** both are 404 `not_found`, in the same time and with the same body as for an id that does not exist
+- **WHEN** a member of workspace A calls `GET /api/v2/workspaces/A/questions/{id}` with the id of a question in workspace B, and then with a well-formed id that names no question
+- **THEN** both are 404 `not_found` with byte-identical bodies
+
+#### Scenario: A workspace owner reads the audit trail
+
+- **WHEN** a question is asked, deferred, answered Continue and later deleted by retention, and Olga Owner, who does not own the goal, reads the workspace's audit trail at each step
+- **THEN** no audit row has the question's id as its object or an action that begins `question.`, at any step
 
 ### Requirement: Only the goal's owner answers, with one of five answers (proposed)
 
 The server SHALL accept `POST /api/v2/workspaces/{ws}/questions/{id}/answer` with `{ action, note?, target_goal_id? }`
 only from a signed-in, same-site browser session of the goal's current owner (never a device token, an MCP token or a
-bearer credential), for a question in state `open` or `deferred`, and SHALL write the question's new state, the
-directive that carries the answer and one `question.answered` audit row (the owner as actor, the question id as
-object, the action) in one transaction. The actions are:
+bearer credential) whose workspace role is `owner` or `member`, for a question in state `open` or `deferred`, and
+SHALL write the question's new state and the directive that carries the answer in one transaction. The actions are:
 
 | Action | Meaning | Becomes | Question state after |
 | --- | --- | --- | --- |
 | `continue` | The owner has seen the finding and the session may go on under the goal as it is. The limit still applies | An `answer` directive | `answered` |
 | `steer` | The owner asks for a change of approach | An existing `replan` request to the asking session, with the owner's optional note | `answered` |
-| `switch_goal` | The owner asks the session to move to another goal | An existing `switch_goal` request to the asking session, naming `target_goal_id` | `answered` |
+| `switch_goal` | The owner asks the session to move to another goal | An existing `switch_goal` request to the asking session, naming `target_goal_id`, with the owner's optional note | `answered` |
 | `defer` | The owner has seen it and will decide later | An `answer` directive | `deferred` |
 | `dismiss` | The owner says the finding was wrong | An `answer` directive | `dismissed` |
 
 `note` SHALL be accepted only with `steer` and `switch_goal`, and `target_goal_id` only with `switch_goal`, where it is
-required. An answer SHALL never change a binding, stop a session or hold a goal by itself. A viewer who could read
-the question SHALL get HTTP 403 `read_only`; a reader who is not the goal's owner (the asker included) 403
-`not_goal_owner`; anyone who cannot read it 404 `not_found`; a question already in a final state 409
-`already_answered`, except that an identical repeat by the same person (same action, note and target) SHALL answer 200
-with the stored result and write nothing. `defer` SHALL be accepted once per question; a second is 409
-`already_deferred`.
+required. An answer SHALL never change a binding, stop a session or hold a goal by itself. A goal owner whose
+workspace role is `viewer` SHALL get HTTP 403 `read_only` for every action, as a viewer does everywhere else, and the
+question then waits for its expiry. A reader who is not the goal's owner (the asker included) SHALL get 403
+`not_goal_owner`, and anyone who cannot read the question 404 `not_found`. An answer to a question in any final state
+SHALL be HTTP 409 `question_closed` with the question's `state` and `closed_reason`, and nothing is written; the one
+exception is an identical repeat by the same person (same action, note and target) of the answer that closed it,
+which SHALL answer 200 with the stored result and write nothing. `defer` SHALL be accepted once per question; a second
+is 409 `already_deferred`.
 
 #### Scenario: Answer pending, delivered, acknowledged
 
-- **WHEN** Dana answers Continue while Lena's machine is asleep, the machine later syncs, and Lena then submits a prompt
-- **THEN** `answer_status.receipts` is empty first and the panel reads "Answer sent, not yet received" with the class "Not observed"; after the sync it lists `received` and reads "Answer received by the machine" with "Receipt"; after the prompt it lists `applied` and reads "Answer put in front of the agent" with "Receipt"; at no point does it say the agent followed it
+- **WHEN** Dana answers Continue while Lena's machine is asleep, the machine later syncs, and the answer is then delivered to the agent
+- **THEN** `answer_status.receipts` is empty first and the panel reads "Answer sent, not yet received" with the class "Not observed"; after the sync it lists `received` and reads "Answer received by the machine" with "Receipt"; after delivery it lists `applied` and reads "Answer put in front of the agent" with "Receipt"; at no point does it say the agent followed it
 
 #### Scenario: The owner says the finding was wrong
 
 - **WHEN** Dana chooses Dismiss finding
 - **THEN** the question reads `dismissed`, one `answer` directive with `action` `dismiss` targets Lena's session, no request is written, and the server stores no rule that changes how any other session's findings are judged
 
-#### Scenario: A double click
+#### Scenario: A double click, a second answer, a second defer
 
-- **WHEN** Dana's browser posts the same Steer answer twice
-- **THEN** one `replan` request and one directive exist, both responses are 200 with the same `request_id`, and a third post with another action is 409 `already_answered`
+- **WHEN** Dana's browser posts the same Steer answer twice, then posts Continue; and on another question posts Defer twice
+- **THEN** one `replan` request and one directive exist, the first two responses are 200 with the same `request_id`, the Continue is 409 `question_closed` with `state` `answered`; and the second Defer is 409 `already_deferred` with one `defer` directive written
+
+#### Scenario: A goal owner who is a viewer
+
+- **WHEN** the owner of a goal has the workspace role `viewer` and posts any of the five answers
+- **THEN** each is 403 `read_only`, the question stays `open`, and it expires on schedule
 
 ### Requirement: Steer and Switch goal are existing requests (proposed)
 
 A `steer` or `switch_goal` answer SHALL be written through the existing request path (`lib/v2/requests.ts`,
-"Request directives on the device wire"), with the goal's owner as sender, `sender.role` `approver`, the asking
-session as the only target, and one additive field on the request and on its directive's `request` object:
-`in_answer_to`, the question's id. No second request store, note field, answer state or receipt route SHALL exist for
-them. Every existing request rule SHALL apply unchanged: the note is at most 280 characters, is quoted to the agent as
-data and is sanitized on the device; the wording that tells the agent what is asked is Align's, fixed per type; the
-sender's hourly request limit counts it; a `replan`'s new plan and a `switch_goal` take effect only when the developer
-accepts; a `switch_goal` is never auto-accepted and its target goal must be one the session's person can bind; the
-sender or a workspace owner can cancel it; and a request the path refuses (for example 409 `no_sessions`) SHALL refuse
-the answer with that code and leave the question unchanged.
+"Request directives on the device wire"), with the goal's owner as sender, the `sender.role` that path already
+records, and the asking session as the only target. No second request store, note field, answer state or receipt
+route SHALL exist for them. Every existing request rule SHALL apply unchanged: the note is at most 280 characters, is
+quoted to the agent as data and is sanitized on the device; the wording that tells the agent what is asked is
+Align's, fixed per type; the sender's hourly request limit counts it; a `replan`'s new plan and a `switch_goal` take
+effect only when the developer accepts; a `switch_goal` is never auto-accepted and its target goal must be one the
+session's person can bind; and the sender or a workspace owner can cancel it.
 
-A Steer answer MAY therefore carry the owner's free text to the agent's machine, and a question MAY NOT carry any.
-The two directions differ. Going up, text would be the content of a person's session, which is theirs alone to share
-and needs their consent and a grant. Going down, the note is the owner's own words about their own goal, written in
-the browser by a person accountable for it, and directives already carry such words today: a request's note of up to
-280 characters and a goal hold's reason of up to 280 characters ("Directives carry only structured decision content").
-This section adds no new path for text and no longer text. Whether the first release allows the note at all is for
-the founder to ratify (below).
+The link between the question and its request SHALL be kept in two places only: on the question row, and as
+`in_answer_to` (the question's id) inside the `request` object of the directive served to the asking session's own
+device. It SHALL NOT appear on the request as people read it (the Requests views, the "Agents on this goal" card, MCP
+reads), because those are read by the goal's approval set, team leads and workspace owners, who do not read
+questions. This hides the link, not the request: a `replan` from the goal's owner to one named session is visible to
+those readers exactly as any single-session request is today, and a reader may guess why it was sent.
+
+A request the path refuses SHALL refuse the answer with the same code and leave the question unchanged. That
+includes 409 `already_open`: the request path allows one request of a type waiting on a goal at a time, so while one
+`replan` on the goal still has a session that has not answered, a Steer for any asker on that goal is refused, and
+likewise `switch_goal`. The owner can cancel the waiting request, wait for it (a `replan` stops waiting when its
+draft is auto-accepted at the end of the turn that received it), or give another answer. Whether answers should be
+exempt from that rule is in the table below.
+
+A Steer or Switch goal answer MAY therefore carry the owner's free text to the agent's machine, and a question MAY
+NOT carry any. The two directions differ. Going up, text would be the content of a person's session, which is theirs
+alone to share and needs their consent and a grant. Going down, the note is the owner's own words about their own
+goal, written in the browser by a person accountable for it, and directives already carry such words today: a
+request's note of up to 280 characters and a goal hold's reason of up to 280 characters ("Directives carry only
+structured decision content"). This section adds no new path for text and no longer text. Whether the first release
+allows the note at all is for the founder to ratify (below).
 
 #### Scenario: Steer becomes a replan
 
 - **WHEN** Dana answers Steer with the note "Keep the old cluster until I confirm the backup"
-- **THEN** one `replan` request exists with Dana as sender, that note, `in_answer_to` the question's id and Lena's session as its only target; the session's device fetches one `request` directive; no `answer` directive is written; and the developer's accept, decline and the auto-accept of drafting the plan behave as for any replan
+- **THEN** one `replan` request exists with Dana as sender, that note and Lena's session as its only target; the session's device fetches one `request` directive whose `request.in_answer_to` is the question's id; no `answer` directive is written; Milo, a team lead who reads the request on the Requests tab, sees no field naming a question; and the developer's accept, decline and the auto-accept of drafting the plan behave as for any replan
+
+#### Scenario: Two askers on one goal
+
+- **WHEN** Lena's and Milo's sessions each have an open question on Dana's goal, Dana answers Lena's with Steer, and before Lena's session has received it Dana answers Milo's with Steer
+- **THEN** the second answer is 409 `already_open` with the request path's own message, Milo's question stays `open` with no directive, and the same answer succeeds once Lena's replan is no longer waiting or Dana cancels it
 
 #### Scenario: Switch goal waits for the developer
 
@@ -826,19 +911,18 @@ transaction that saves a goal version without the question's limit, or that make
 it SHALL close every `open` or `deferred` question on that limit or goal as `superseded` with `closed_reason`
 `limit_removed` or `goal_closed`. In the transaction that ends the asking session's epoch (a rebinding, a suspension,
 the end of sharing, a revoked device or a removed member) it SHALL close that session's question as `superseded`
-with `closed_reason` `epoch_ended`. Closing writes no directive. An answer to a closed question SHALL be HTTP 409
-`question_stale` with the `closed_reason`, and nothing is written. When the goal moved to a newer version that still
+with `closed_reason` `epoch_ended`. Closing writes no directive. When the goal moved to a newer version that still
 has the limit, the answer SHALL be accepted and SHALL record the version it was given at.
 
 #### Scenario: Stale goal version when the answer arrives
 
 - **WHEN** a question names limit L at goal version 3, the owner saves version 4 that still has L, and then answers Steer
-- **THEN** the answer is accepted, the request's `goal.version` is 4 and the question records `answered_at_version` 4; had version 4 removed L, the question would already read `superseded` (`limit_removed`) and the answer would be 409 `question_stale`
+- **THEN** the answer is accepted, the request's `goal.version` is 4 and the question records `answered_at_version` 4; had version 4 removed L, the question would already read `superseded` (`limit_removed`) and the answer would be 409 `question_closed`
 
 #### Scenario: The session moved on
 
 - **WHEN** Lena rebinds her session to another goal while its question is open, and Dana then opens the panel
-- **THEN** the question reads `superseded` (`epoch_ended`), shows no answer buttons, and a posted answer is 409 `question_stale`
+- **THEN** the question reads `superseded` (`epoch_ended`), shows no answer buttons, and a posted answer is 409 `question_closed` with that state and reason
 
 ### Requirement: A question waits 72 hours and never blocks (proposed)
 
@@ -848,18 +932,34 @@ read and answer, the retention job SHALL record the state, and no directive SHAL
 machine holds the same `expires_at` and ends its own wait then. Asking SHALL never stop, pause or slow the session,
 which keeps working whether or not an answer comes. The asker MAY withdraw their own question from the device that
 shares the session, `POST /api/v2/workspaces/{ws}/sessions/{key}/questions/{id}/withdraw` with an empty body, which
-closes it as `withdrawn`, writes no directive and sends no reason. The states are `open`, `deferred`, and the final
-`answered`, `dismissed`, `expired`, `superseded` and `withdrawn`.
+closes it and writes no directive. A withdrawal is the developer's deliberate act and is visible to the goal's owner
+as such; the machine SHALL never send one as a side effect of local feedback (`local-agent`).
+
+The states are `open` and `deferred`, and the final ones in this table. `closed_reason` is null while a question is
+`open` or `deferred` and SHALL be set as follows:
+
+| Final state | `closed_reason` |
+| --- | --- |
+| `answered` | null |
+| `dismissed` | null |
+| `expired` | `timed_out` |
+| `superseded` | `limit_removed`, `goal_closed` or `epoch_ended` |
+| `withdrawn` | `asker_withdrew` |
 
 #### Scenario: Owner unavailable
 
 - **WHEN** Dana does not open Align for four days after a question was created
-- **THEN** after 72 hours it reads `expired` to Lena with `owner_seen_at` null and the class "Not observed", an answer posted later is 409 `question_stale`, no directive was written, the session was never blocked, and a new question for that limit can be asked once the 24-hour window has also passed
+- **THEN** after 72 hours it reads `expired` (`timed_out`) to Lena with `owner_seen_at` null and the class "Not observed", an answer posted later is 409 `question_closed`, no directive was written, and the session was never blocked
 
 #### Scenario: Device offline
 
-- **WHEN** a machine queues a question while offline and reconnects 30 hours later with the session still shared, in the same epoch and on the same goal; and another machine reconnects after its session was rebound
+- **WHEN** a machine queues a question while offline and reconnects 20 hours later with the session still shared, in the same epoch and on the same goal; and another machine reconnects after its session was rebound
 - **THEN** the first sends it with its original `id` and the stored `created_at` is the server's time of arrival, and the second drops it unsent; an answer given while a machine is offline waits as a directive and is fetched by cursor at its next sync
+
+#### Scenario: The asker withdraws
+
+- **WHEN** Lena runs `::align question withdraw` while her question is deferred, and Dana then posts Continue
+- **THEN** the question reads `withdrawn` (`asker_withdrew`) to both, no directive is written, the withdraw body is empty, and Dana's answer is 409 `question_closed`
 
 ### Requirement: Six facts are recorded apart, and a receipt is not compliance (proposed)
 
@@ -870,16 +970,16 @@ on every agent-status item", and SHALL NOT infer one from another:
 | --- | --- | --- | --- |
 | A finding was raised | The machine's local ledger only | "Lena's machine reported a possible conflict" | Agent reported |
 | The question was shown to the owner | `owner_seen_at` | "Shown to Dana" with the time, or "Not yet shown" | Receipt, or Not observed |
-| The owner answered | The question's answer and the `question.answered` audit row | "Dana answered: Steer" | A person's recorded decision, not an agent-status item |
+| The owner answered | The question's answer | "Dana answered: Steer" | A person's recorded decision, not an agent-status item |
 | The directive was delivered | A `received` receipt | "Answer received by the machine" | Receipt |
 | The agent acknowledged | An `applied` receipt on an `answer` directive; `accepted` or `declined` on a request | "Answer put in front of the agent"; for a request, the developer's accept or decline, or "delivered to the agent, not declined" | Receipt for `applied`; Agent reported for an answer to a request |
 | Later behaviour | Only a later question with reason `after_answer` | "Reported again after the answer", or nothing | Agent reported, or Not observed |
 
-No screen, API field, audit action, notice or MCP read SHALL say that the agent followed, complied with, resolved or
-ignored an answer. A receipt says a message arrived; an `applied` receipt says the machine placed it in the agent's
-context; neither says what the agent then did. A question that exists SHALL NOT be shown as a violation, and a
-session with no question SHALL NOT be shown as within its limits: the check is a word or path rule that misses cases
-(`local-agent`, open question 6), and no clean check is compliance.
+No screen, API field, notice or MCP read SHALL say that the agent followed, complied with, resolved or ignored an
+answer. A receipt says a message arrived; an `applied` receipt says the machine placed it in the agent's context;
+neither says what the agent then did. A question that exists SHALL NOT be shown as a violation, and a session with no
+question SHALL NOT be shown as within its limits: the check is a word or path rule that misses cases (`local-agent`,
+open question 6), and no clean check is compliance.
 
 #### Scenario: No later evidence
 
@@ -892,11 +992,11 @@ The server SHALL delete a question 30 days after it reaches a final state, in th
 (`lib/v2/retention-core.mts`), together with its `answer` directives, their targets and their receipts. It SHALL
 delete a session's questions in the transaction that deletes that session's shared history, when a removed member's
 sessions are deleted at removal, and with the workspace at purge. A request created by a Steer or Switch goal answer
-SHALL keep the existing request schedule (13 months), and its `in_answer_to` SHALL be cleared when the question is
-deleted. The asker and the answering owner SHALL become "Former member #n" on the existing schedule. The audit log
-keeps `question.asked`, `question.answered` and `question.closed` rows for its own year, holding ids and the action
-and nothing else. Deleting a question SHALL NOT recall an answer a machine already received. `docs/RETENTION.md` and
-the trust pages SHALL gain a row for questions in the change that builds this, and not before.
+SHALL keep the existing request schedule (13 months), and the `in_answer_to` in its directive SHALL be cleared when
+the question is deleted. The asker and the answering owner SHALL become "Former member #n" on the existing schedule.
+Because no audit row is written, nothing about a question outlives its row. Deleting a question SHALL NOT recall an
+answer a machine already received. `docs/RETENTION.md` and the trust pages SHALL gain a row for questions in the
+change that builds this, and not before.
 
 #### Scenario: Deleting shared history
 
@@ -906,15 +1006,16 @@ the trust pages SHALL gain a row for questions in the change that builds this, a
 #### Scenario: Retention
 
 - **WHEN** the daily job runs 31 days after a question expired
-- **THEN** the row is gone, a second run changes nothing, and the workspace audit log still holds its three rows with no limit text, goal title or name beyond the actor's id
+- **THEN** the row is gone, a second run changes nothing, and no table in the workspace holds the question's id
 
 ### Requirement: Questions leak nothing through ids, counts, errors, logs or fixtures (proposed)
 
 The device SHALL generate a question's `id` from a cryptographic random source and SHALL NOT derive it, or any other
 field, from the finding's id, the evidence digest, the crossing digest, the session's content, a path or a hash of any
-of them. The server SHALL treat `id` as opaque and SHALL NOT accept a digest field. A question SHALL NOT let its
-reader test a guess about the session's content: two questions about the same sentence or file SHALL be
-indistinguishable from two about different ones, apart from their limit, counts and times, and counts stop at 99.
+of them. The server SHALL treat `id` as opaque and SHALL NOT accept a digest field. Two questions about the same
+sentence or file SHALL be indistinguishable from two about different ones, apart from their limit, counts and times,
+and counts stop at 99. What a question's existence itself reveals, and how that is bounded, is in "A goal's owner
+cannot probe a session through its limits".
 
 Every refusal SHALL be a fixed code and a fixed sentence that repeats no submitted value, and a refusal for a
 question the caller may not read SHALL be the same 404 as for one that does not exist. Hosted logs SHALL hold no
@@ -935,30 +1036,47 @@ SHALL NOT include text from a real session.
 
 ### Schema and build order (note for the later build)
 
-This is a note, not a migration. The build adds one new forward-only migration, numbered after the highest on main
-when it is written (main is at 39 today, so 40 unless another lands first), and raises `SCHEMA_VERSION` in
-`lib/v2/core.mts`. It never reuses PR #78's migration 24 and never edits migrations 1 to 39. In prose, that migration:
-adds a table `v2_agent_questions` keyed by workspace and id, with the fields of "A question is a fixed projection"
-and an index that finds a session's open question and a goal's open questions; adds the workspace switch as a column
-on `v2_workspaces`, default off; widens the `kind` check on `v2_directives` to admit `answer`, which, as when
-`request`, `hold` and `release` were added, means rebuilding that table, and adds a nullable `answer_json`; and adds
-a nullable `in_answer_to` to `v2_requests`. No column holds free text other than the existing request note.
+This is a note, not a migration. On the server, the build adds one new forward-only migration, numbered after the
+highest on main when it is written (main is at 39 today, so 40 unless another lands first), and raises
+`SCHEMA_VERSION` in `lib/v2/core.mts`. It never reuses PR #78's migration 24 and never edits migrations 1 to 39. In
+prose, that migration: adds a table `v2_agent_questions` keyed by workspace and id, with the fields of "A question is
+a fixed projection" and indexes that find a session's open question, a goal's open questions and an asker's
+questions on a goal in the last 7 days; adds the workspace switch as a column on `v2_workspaces`, default off; and
+widens the `kind` check on `v2_directives` to admit `answer`, which, as when `request`, `hold` and `release` were
+added, means rebuilding that table, and adds a nullable `answer_json`. `in_answer_to` lives inside the existing
+`request_json` of a directive, so `v2_requests` does not change. No column holds free text other than the existing
+request note.
+
+On the machine, the local supervisor's own ledger schema (`packages/align-agent/src/supervision/db/schema.ts`,
+version 13 today) moves to the next version. It rebuilds `escalations` so its `kind` check admits `owner_question`
+and adds nullable `question_id` and `expires_at`, and it adds `origin` and `directive_id` to `mailbox_messages`
+(`local-agent` "An owner question is an escalation in the supervisor's ledger"). The workspace state gains the
+`questions` key in `config.json` and a question id on a finding record.
 
 The later build slices, in order, each its own reviewed change:
 
-1. The migration and a server module (`lib/v2/questions.ts`) with its unit tests: intake, the rules above, answers
-   through `lib/v2/requests.ts` and `writeDirective`, closing on goal and epoch changes, retention.
+1. The server migration and a server module (`lib/v2/questions.ts`) with its unit tests: intake, the rules above,
+   answers through `lib/v2/requests.ts` and `writeDirective`, closing on goal and epoch changes, retention.
 2. The routes, each through `authorize` in `lib/v2/policy.ts` with new actions for asking, reading and answering, and
    the HTTP tests for every refusal code above.
-3. The agent side: raising a question from a finding in the sync pass, the local record, delivery of the answer by
-   hook or mailbox, `align config questions`, and the canary test (`local-agent`).
-4. The "Agents asking" panel on the Asks tab (`interface`).
-5. A screen walk of every state at 1440, 390 and 320 pixels, starting from a new account, before any release.
+3. The local supervisor changes, with no workspace code: the ledger schema, the `owner_question` kind and its
+   lifecycle exceptions, the workspace origin on mailbox messages and its heading.
+4. The agent side: the link from the sync pass to the supervisor, raising a question from a finding, delivery of the
+   answer, `align config questions`, `align questions`, and the canary test (`local-agent`).
+5. The "Agents asking" panel on the Asks tab (`interface`).
+6. A screen walk of every state at 1440, 390 and 320 pixels, starting from a new account, before any release.
 
 ### Where this section differs from existing text
 
 These are flagged for the founder, not resolved here:
 
+- **One asking path, and reusing requests, pull apart.** The ruling is one asking path through the local supervisor's
+  existing `align_ask`, `align_checkin` and mailbox. The supervisor is opt-in, needs an explicit start, and works
+  without workspace sign-in; workspace sync works without it (`local-agent`, opening section). So one path means a
+  machine can ask only while its supervisor runs with steering on, and `local-agent` specifies it that way. Steer and
+  Switch goal are also ruled to reuse existing requests, and requests reach a session through the workspace prompt
+  hook, not the mailbox. `local-agent` keeps them there and says so; it is a second way for an answer to arrive, and
+  the second and third rows of the table below put both choices to the founder.
 - `local-agent` "Local drift notice" records owner decision D5 as "no model, nothing uploaded, never blocks". Under
   this section the reply is still never uploaded and nothing blocks, but a crossing in a shared session can cause an
   upload of ids. If ratified, that sentence becomes "the reply is never uploaded".
@@ -968,25 +1086,32 @@ These are flagged for the founder, not resolved here:
   dropping the finding id and the digest, sending one record per stretch, and addressing it to one person for 72
   hours. That table also still says hosted Align refuses tier 2, while ADR 0006 allows findings on hosted.
 - `local-agent` "Limit evidence and feedback" says inspection shares no evidence automatically and feedback stays
-  local. A question shares an evidence label automatically once both switches are on. Feedback still stays local.
+  local. A question shares an evidence label once both switches are on. Feedback still stays local.
 - ADR 0006 `align share --yes` shares metadata with no person present. A question is metadata, so a session shared
-  that way could ask. The workspace switch and `align config questions off` are this section's answer; a person
-  check at the machine is not required by the ruling and is not added.
+  that way could ask once its machine's switch is on. The switch is off by default and cannot be turned on from
+  inside an agent; a person check in the browser is not required by the ruling and is not added.
 - PR #78 recorded Nov 11 rulings that file names travel with a question when work signals are on, and that a steer
   note of up to 500 characters is shown only to the answering owner and the asker. The Dec 11 ruling removes file
   names. Reusing the request path makes the note 280 characters and readable by whoever reads the request today.
+  Those rulings are known here only from PR #78's text.
 - ADR 0006 lets findings be seen by whoever the goal's "visible to" line names under Open team. The recommended
   default below is narrower.
+- Every other write in `lib/v2/requests.ts` and the stop routes is audited. Questions are not, so that workspace
+  owners do not read them for a year through the audit trail.
 
 ### For the founder to ratify
 
-Each row is open. The default is a recommendation; nothing here is decided, and nothing is built until it is.
+Nothing in either table is decided, and nothing is built until it is. The default is a recommendation.
+
+Choices the rulings left open:
 
 | Choice | Recommended default | What the other choice costs |
 | --- | --- | --- |
-| A question to the Align server at all in the first release, or local only | Ship it, behind the workspace switch, off by default | Local only keeps today's behaviour: the developer sees the notice and the goal's owner never learns of it, so Lane C does not exist. Shipping it means Align stores, for the first time, a per-person record that an agent may have crossed a limit |
+| A question to the Align server at all in the first release, or local only | Ship it, behind the two switches | Local only keeps today's behaviour: the developer sees the notice and the goal's owner never learns of it, so Lane C does not exist. Shipping it means Align stores, for the first time, a per-person record that an agent may have crossed a limit |
+| How an answer reaches the agent | As ruled: one path, the local supervisor's mailbox. A machine asks only while its supervisor runs with steering on for the session, and the supervisor takes the changes in `local-agent` | **Workspace hooks only**: answers arrive like every other directive, the supervisor is untouched and every shared session can ask; it is not the ruled path, and the machine then has two unrelated ask systems. **Both**: every session can ask and supervised workers get answers at check-in; two delivery mechanisms that must never both fire, and the most code |
+| Where Steer and Switch goal arrive | On the existing request path (the workspace prompt hook), as an exception to one path | Moving them into the mailbox makes the path single and means changing how requests are delivered, re-shown after a compact and answered, for these requests only |
 | Who reads a question, per preset | The goal's owner and the asker, in every preset | Letting the goal's "visible to" readers see it under Open team (the room ADR 0006 gives findings) lets a team learn from each other's questions, and also shows teammates which person's agent was flagged on a word rule with known false alarms. Narrowing later, after people have seen them, is not possible |
-| Who answers | The goal's owner only | Letting the whole approval set or a workspace owner answer covers an absent owner, and widens who must read the question to do so |
+| Who answers | The goal's owner only, and not while their role is viewer | Letting the whole approval set or a workspace owner answer covers an absent or viewer owner, and widens who must read the question to do so |
 | The action vocabulary | Continue, Steer, Switch goal, Defer, Dismiss finding | Fewer (Continue, Steer, Dismiss) is simpler to learn and loses the typed switch and the "seen, later" signal. More actions, such as Stop, duplicate the Sessions tab's Stop and the goal hold |
 | Which evidence may ask | `tool`, `git`, `file` and `model` at one finding; `example` and `wording` only after two turns | Asking on any single `wording` finding reaches owners sooner and sends them the false alarms `local-agent` open question 6 measures. Excluding `wording` entirely leaves most sessions unable to ask, since path anchors are optional |
 | The repeat window | 24 hours per session, goal and limit; Continue and Dismiss quiet the limit for the epoch | A shorter window (1 hour) surfaces a continuing problem faster and lets one session take much of an owner's day. A longer one (7 days) hides a real repeat |
@@ -995,6 +1120,28 @@ Each row is open. The default is a recommendation; nothing here is decided, and 
 | Whether Dismiss finding trains only the local detector | Yes: it marks those findings wrong on the asker's machine for that goal version, and changes nothing else | A workspace-wide effect (quieting that limit for every session) stops repeat false alarms faster, lets one click silence a limit for everyone, and needs the server to store dismissals as rules |
 | Whether a Steer answer may carry the owner's free text, and who reads it | Yes, as the existing request note: 280 characters, quoted as data, readable by whoever reads the request | No note makes Steer a bare "re-plan" and sends the owner to another channel to say what they mean. A longer or more private note (the Nov 11 wording on PR #78) needs a second note field and its own visibility rule |
 | Whether a worker's own `align_ask` may raise a question to the owner | No: only a finding does, and `align_ask` stays local | Allowing a typed ask (a limit id, no text) lets an agent ask before it crosses a limit, adds a reason value, and gives a misbehaving agent a second way to reach the owner |
+
+Additions this spec makes beyond the rulings, each of which can be struck:
+
+| Addition | Recommended default | What the other choice costs |
+| --- | --- | --- |
+| The workspace switch "Agents may ask goal owners" | Off until a workspace owner turns it on | With no switch, releasing the feature turns it on for every workspace at once, with no owner having chosen it |
+| The machine switch `align config questions` | **Off** until the machine's owner turns it on, and refused inside an agent | On by default means a session shared with `align share --yes` can report on its developer with no person having chosen it, and gives the probing channel more sessions to work on. Off by default means few questions until developers opt in |
+| Limits fixed for the epoch | A limit added or changed after the epoch opened raises no question in it | Allowing new limits to ask lets a goal's owner test guesses about a session's replies and files. Excluding them means a limit added mid-work is silent to its owner until the session next binds |
+| The budget of 3 questions per asker and goal in 7 days | Keep it | A larger budget or none shows a busy owner more, and widens the remaining channel. A smaller one drops real repeats |
+| The device rate limit, 6 an hour and 20 a day | Keep it | Without it a compromised device can load the server; the budget already bounds what an owner sees |
+| The reason list: `crossed`, `after_answer` | Two values | A richer list (a repeat after the local notice, a new limit) tells the owner more, and reports the developer's behaviour on their own machine or reopens the probing channel |
+| The `own_goal` exclusion | A developer's session never asks about a goal they own | Without it an owner is asked about their own session, which the local notice already told them |
+| `owner_seen_at` | Record the first time the owner was shown the question | Without it "the owner has not looked" and "the owner looked and did not answer" read the same. With it Align records when a named person opened a page |
+| Asker withdrawal | Allowed, by explicit command only, and shown to the owner as withdrawn | Without it a developer cannot take back a question raised on a false alarm. Tying it to `::align drift wrong` would send the developer's local feedback off the machine |
+| No audit rows for questions | Write none | Auditing them gives workspace owners a year-long record of who asked and who answered what, readable under `workspace.manage`, which contradicts the reader rule and the 30 days. Not auditing them leaves no record of an answer once the question is deleted |
+| A new directive kind, `answer` | Add it for Continue, Defer and Dismiss finding | Sending these as requests would need three new request types that ask the agent to do nothing. Not sending them leaves the agent and the developer unaware the owner answered |
+| `in_answer_to` on the device wire only | Keep the link off every view people read | Showing it on the request tells approvers, team leads and workspace owners that a question existed and who asked |
+| Steer under the one-open-request rule | Inherit `already_open` | Exempting answers lets an owner steer two askers at once and puts several open `replan` requests on one goal, which the request screens assume cannot happen |
+| The optional note on Switch goal | Allow it, as `switch_goal` requests already do | Removing it for answers makes Switch goal differ from the request it reuses |
+| The `owner_question` escalation kind and the `escalation_not_local` refusal | Add both | Without the kind an owner's question cannot live in the supervisor's ledger. Without the refusal a local supervisor session could answer in the owner's place |
+| The `align questions` command | Add it, with `withdraw` | Without it a developer has no offline list of what their machine asked |
+| What a machine does on a refusal | Wait on `retry_after`, keep findings unasked on `question_open`, and never count a refused finding as asked | Dropping on every refusal is simpler and loses a real repeat that arrived inside the window |
 
 ## Open questions
 

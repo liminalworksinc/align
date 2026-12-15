@@ -1788,13 +1788,16 @@ The Asks tab SHALL show an "Agents asking" panel above the asks, from `GET /api/
 a person who has at least one question to read (the owner of a goal a question is about, or the person whose session
 asked), and SHALL show nothing, not an empty panel, to anyone else. Each card SHALL show the goal's title, the limit's
 type and text as the server holds them for the question's goal version, the asker's name, the evidence label and the
-reason in fixed words, the stretch as counts and two times, the state, and for each of the facts in `directives` "Six
-facts are recorded apart" one line with its evidence class label (`app/app/_ui/ds/evidence-label.tsx`). It SHALL show
-no file name, path, branch, commit, excerpt or text from the session, because the server holds none. To the goal's
-owner a card in state `open` or `deferred` SHALL offer **Continue**, **Steer**, **Switch goal**, **Defer** and
-**Dismiss finding**, with a note field of at most 280 characters on Steer and Switch goal and a goal picker on Switch
-goal; to the asker it SHALL offer no answer button. No card SHALL say that an agent followed, complied with or ignored
-an answer, and the panel SHALL fit a 390 pixel wide screen.
+reason in fixed words, the stretch as counts and two times, the state with its closed reason in fixed words, and for
+each of the facts in `directives` "Six facts are recorded apart" one line with its evidence class label
+(`app/app/_ui/ds/evidence-label.tsx`). It SHALL show no file name, path, branch, commit, excerpt or text from the
+session, because the server holds none. To the goal's owner a card in state `open` or `deferred` SHALL offer
+**Continue**, **Steer**, **Switch goal**, **Defer** and **Dismiss finding**, with a note field of at most 280
+characters on Steer and Switch goal and a goal picker on Switch goal; to the asker, and to a goal owner whose role is
+viewer, it SHALL offer no answer button. When a Steer or Switch goal is refused because a request of that type is
+already waiting on the goal, the card SHALL say so in the request path's own words and keep the question open. No
+card SHALL say that an agent followed, complied with or ignored an answer, and the panel SHALL fit a 390 pixel wide
+screen.
 
 #### Scenario: The owner and the asker see the same question differently
 
