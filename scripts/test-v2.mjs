@@ -15372,6 +15372,26 @@ try {
           await page.waitForSelector(`[data-goal-review-question="${g.id}"]`, { visible: true });
         };
         await signIn(owner);
+        // The link sits under Home's Needs list. It must first appear with the list already read, so it never drops
+        // by the list's height under a pointer (a click on it used to land on a row now and then). Recorded by the
+        // page itself at the moment the link first exists.
+        {
+          const probe = await page.evaluateOnNewDocument(() => {
+            const seen = () => {
+              if (window.__linkFirst || !document.body) return;
+              if (![...document.querySelectorAll("a")].some((a) => a.textContent.trim() === "Review the goal list")) return;
+              window.__linkFirst = { reading: !!document.querySelector("[data-needs-loading]"), rows: document.querySelectorAll("[data-needs] ol > li").length };
+            };
+            new MutationObserver(seen).observe(document, { childList: true, subtree: true });
+          });
+          await page.setViewport({ width: 1280, height: 844 });
+          await page.goto(app, { waitUntil: "domcontentloaded" });
+          await find("a", "Review the goal list");
+          const first = await page.evaluate(() => window.__linkFirst ?? null);
+          await page.removeScriptToEvaluateOnNewDocument(probe.identifier);
+          check("LIM-2525 (Home): Review the goal list first appears once the Needs list above it has been read, with its rows in place, so it does not move under a click",
+            !!first && first.reading === false && first.rows > 0, JSON.stringify(first));
+        }
         for (const width of [1280, 390]) {
           await page.setViewport({ width, height: 844 });
           await page.goto(app, { waitUntil: "domcontentloaded" });
