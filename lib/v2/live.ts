@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { listAlignments } from "./alignments";
+import { listAsks } from "./asks";
 import { listChangeRequests } from "./changes";
 import { all, onWsChange } from "./db";
 import { V2Error } from "./errors";
@@ -16,7 +17,7 @@ import { enter } from "./workspaces";
 //
 // What a stream says is computed from the reader's own reads, never from the write that caused it: after a write to the
 // workspace (lib/v2/db.ts touchWs, at COMMIT), each open stream reads its reader's views again (the Home, the change
-// requests, the goals feed, the sessions, the alignments, and presence below) and sends `change` with the names of the
+// requests, the goals feed, the sessions, the alignments, the asks, and presence below) and sends `change` with the names of the
 // views that differ for that reader. So a stream carries no content of its own and tells a reader only what their own
 // reads would show them a moment later: a change they can't read moves none of their views and sends nothing. Another
 // workspace's writes never reach the stream at all (the listeners are per workspace).
@@ -52,7 +53,7 @@ export const streamsTotal = () => envInt("ALIGN_LIVE_STREAMS_TOTAL", 200);
 /** An event id: random, opaque, never derived from a counter. */
 const newEventId = () => randomBytes(12).toString("base64url");
 
-export const LIVE_VIEWS = ["home", "changes", "goals", "sessions", "alignments", "presence"] as const;
+export const LIVE_VIEWS = ["home", "changes", "goals", "sessions", "alignments", "asks", "presence"] as const;
 export type LiveView = (typeof LIVE_VIEWS)[number];
 
 interface LiveState {
@@ -174,6 +175,8 @@ function views(pp: PolicyPrincipal): { hashes: Record<LiveView, string>; presenc
     goals: h(() => goalsFeed(pp).version),
     sessions: h(() => listSessions(pp)),
     alignments: h(() => listAlignments(pp)),
+    // Every ask the reader can read, as the Asks tab lists them (LIM-2516): the Home counts only the ones waiting on them.
+    asks: h(() => listAsks(pp)),
     presence: h(() => (presence = presenceFor(pp))),
   };
   return { hashes, presence };

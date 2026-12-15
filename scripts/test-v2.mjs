@@ -9276,6 +9276,20 @@ try {
       `${cr.status} ${ap.status} lag=${lag} ${JSON.stringify(sM.events.slice(mark)).slice(0, 400)}`,
     );
 
+    // -- LIM-2516: asks are a live view. An ask recorded names "asks" on the owner's stream; a goal no ask names doesn't --
+    const LT = (await la(LO, "POST", "/teams", { name: "Floor team" })).json?.id;
+    const askMark = sO.events.length;
+    const askNew = await la(LM, "POST", "/asks", { team_id: LT, text: "Live: check the floor plan", source: { kind: "manual", date: "2026-11-13" } });
+    const oAsk = await sO.next((e) => e.event === "change" && e.data.views.includes("asks"), 3000, askMark);
+    const goalMark = sO.events.length;
+    const askFree = await la(LO, "POST", "/goals", { title: "A goal no ask names", visibility: "workspace" });
+    const oGoal = await sO.next((e) => e.event === "change" && e.data.views.includes("goals"), 3000, goalMark);
+    check(
+      "live (LIM-2516): asks are one of the stream's views: a member recording an ask names \"asks\" on the owner's stream (never the ask's words), and a new goal no ask names moves \"goals\" without \"asks\"",
+      !!LT && askNew.status === 201 && !!oAsk && !JSON.stringify(sO.events).includes("check the floor plan") && askFree.status === 201 && !!oGoal && !oGoal.data.views.includes("asks"),
+      `${LT} ${askNew.status} ${askNew.text?.slice(0, 160)} ${JSON.stringify(oAsk)} ${askFree.status} ${JSON.stringify(oGoal)}`,
+    );
+
     // -- another workspace's events never arrive; nor does a change the reader can't read --
     const s2 = await stream(LX, LW2);
     await s2.next((e) => e.event === "hello");
@@ -9474,6 +9488,226 @@ try {
           cr2.status === 201 && ap2.status === 200 && liveAll.every(Boolean) && !!deciding && arrivedA !== null && arrivedA < 2000 && !!drawn && !!rowBefore && seenC !== null && seenC < 2000 && rowAfter !== rowBefore && presenceB === "1 agent session is working toward this goal now (yours)",
           `${cr2.status} ${ap2.status} live=${liveAll} deciding=${!!deciding} A=${arrivedA} drawn=${!!drawn} C=${seenC} [${rowBefore?.slice(0, 80)}] -> [${rowAfter?.slice(0, 80)}] presence=${presenceB}`,
         );
+
+        // ==== live:surfaces (LIM-2516) ====
+        // The goal page, the Requests tab, the Asks tab and Home's Needs list while someone else changes the workspace.
+        // "Another window" is the API with that person's cookie: a write the page under test did not make itself.
+        // Every step waits on what the page shows or on a response, never on a fixed time. A (Lia, the owner) reads the
+        // goal page; B (Leo) his own goal's page; C (Lia) the Requests tab, the Asks tab, then Home; D is Lia's Home in
+        // a window whose stream can't be had.
+        {
+          const ok = (pr) => pr.then(() => true).catch(() => false);
+          const fine = (r) => r.status >= 200 && r.status < 300;
+          // Go to a workspace page and wait for its stream: once GET …/stream has answered 200 the server is
+          // subscribed to the workspace's writes, so a write after that reaches the page.
+          const openLive = async (pg, url) => {
+            const opened = ok(pg.waitForResponse((r) => new URL(r.url()).pathname === `/api/v2/workspaces/${LW}/stream` && r.status() === 200, { timeout: 25000 }));
+            await pg.goto(url, { waitUntil: "networkidle0" });
+            return opened;
+          };
+          const versionOf = async (g) => (await la(LO, "GET", `/goals/${g}`)).json?.goal?.version;
+          const propose = async (g, title, reason) => la(LM, "POST", `/goals/${g}/change-requests`, { base_version: await versionOf(g), changes: { title }, reason });
+          const crDo = (u, g, id, action, body = {}) => la(u, "POST", `/goals/${g}/change-requests/${id}/${action}`, body);
+          const G2 = v2.json?.id; // "Measure the live floor", Lia's, readable by the workspace
+
+          // -- the goal page: a version saved elsewhere, an untouched form, a half-typed one, a request, a hold --
+          const liveA = await openLive(pA, `${BASE}/app/w/${LW}/goals/${LG.id}`);
+          await pA.waitForSelector("#new-version input", { timeout: 15000 });
+          const formTitle = () => pA.$eval("#new-version input", (el) => el.value).catch(() => null);
+          const v0 = await versionOf(LG.id);
+          const savedA = await la(LO, "POST", `/goals/${LG.id}/versions`, { version: v0, title: "Saved in another window" });
+          const followed = await ok(pA.waitForFunction(() => document.querySelector("h1")?.textContent === "Saved in another window" && document.querySelector("#new-version input")?.value === "Saved in another window", { timeout: 8000 }));
+          const quietFollow = !(await pA.$("[data-version-behind]"));
+          const typed = " (my half-typed edit)";
+          await pA.click("#new-version input");
+          await pA.keyboard.press("End");
+          await pA.keyboard.type(typed);
+          await pA.waitForFunction((t) => document.querySelector("#new-version input")?.value.endsWith(t), { timeout: 5000 }, typed);
+          const savedB = await la(LO, "POST", `/goals/${LG.id}/versions`, { version: v0 + 1, title: "Saved again elsewhere" });
+          const behind = await ok(pA.waitForFunction(() => !!document.querySelector("[data-version-behind]") && document.querySelector("h1")?.textContent === "Saved again elsewhere", { timeout: 8000 }));
+          const kept = await formTitle();
+          const stillTyping = await pA.evaluate(() => document.activeElement === document.querySelector("#new-version input"));
+          const behindSaid = await pA.$eval("[data-version-behind] p", (el) => el.textContent.trim()).catch(() => null);
+          const saveOff = await pA.evaluate(() => [...document.querySelectorAll("#new-version button[type=submit]")].filter((b) => b.textContent.startsWith("Save version")).every((b) => b.disabled));
+          await pA.evaluate(() => document.querySelector("[data-version-behind] button")?.click());
+          const restarted = await ok(pA.waitForFunction(() => document.querySelector("#new-version input")?.value === "Saved again elsewhere" && !document.querySelector("[data-version-behind]"), { timeout: 5000 }));
+          const saveOn = await pA.evaluate(() => [...document.querySelectorAll("#new-version button[type=submit]")].some((b) => b.textContent.startsWith("Save version") && !b.disabled));
+          check(
+            "live surfaces (LIM-2516, goal page): a version saved in another window shows within moments without a reload. An untouched New version form follows it and says nothing. A half-typed one keeps its text and the cursor, says the goal is now the newer version and won't save over it (Save off), and Start again opens it on the newer version",
+            liveA && fine(savedA) && followed && quietFollow && fine(savedB) && behind && kept === `Saved in another window${typed}` && stillTyping &&
+              behindSaid === `This goal is now version ${v0 + 2}. Your edit started from version ${v0 + 1}, so Align won't save it over the newer one. Your text stays here to copy.` && saveOff && restarted && saveOn,
+            `live=${liveA} ${savedA.status} followed=${followed} quiet=${quietFollow} ${savedB.status} ${savedB.text?.slice(0, 120)} behind=${behind} kept=${kept} typing=${stillTyping} said=${behindSaid} saveOff=${saveOff} restarted=${restarted} saveOn=${saveOn}`,
+          );
+
+          const crG = await propose(LG.id, "Ship the live floor, seen on its page", "Goal page: arrive without a reload");
+          const crShown = await ok(pA.waitForSelector(`[data-cr="${crG.json?.id}"][data-cr-view="open"]`, { timeout: 8000 }));
+          const crGone = await crDo(LM, LG.id, crG.json?.id, "withdraw", { revision: 1 });
+          const crClosed = await ok(pA.waitForSelector(`[data-cr="${crG.json?.id}"][data-cr-view="record"]`, { timeout: 8000 }));
+          const liveB = await openLive(pB, `${BASE}/app/w/${LW}/goals/${LMG?.id}`);
+          await pB.waitForFunction((t) => document.querySelector("h1")?.textContent === t, { timeout: 15000 }, LMG?.title);
+          const bannerFirst = !!(await pB.$("[data-hold-banner]"));
+          const held = await la(LO, "PUT", `/goals/${LMG?.id}/hold`, { reason: "Live: held from another window" });
+          const bannerOn = await ok(pB.waitForFunction(() => document.querySelector("[data-hold-banner]")?.textContent.includes("held from another window"), { timeout: 8000 }));
+          const released = await la(LO, "DELETE", `/goals/${LMG?.id}/hold`);
+          const bannerOff = await ok(pB.waitForFunction(() => !document.querySelector("[data-hold-banner]"), { timeout: 8000 }));
+          check(
+            "live surfaces (LIM-2516, goal page): a change request sent in another window appears in the goal's list and, withdrawn there, turns into its record in place; a hold placed by the owner shows on the goal's page in its owner's window, and goes when it is released",
+            crG.status === 201 && crShown && fine(crGone) && crClosed && liveB && !bannerFirst && fine(held) && bannerOn && fine(released) && bannerOff,
+            `${crG.status} shown=${crShown} ${crGone.status} closed=${crClosed} live=${liveB} first=${bannerFirst} ${held.status} ${held.text?.slice(0, 120)} on=${bannerOn} ${released.status} off=${bannerOff}`,
+          );
+
+          // -- the Requests tab: changed elsewhere, new, two inside 8 seconds, the person's own approval, the filter --
+          const cr3 = await propose(LG.id, "Ship the live floor, desk edition", "Desk: withdrawn elsewhere");
+          const crE = await propose(G2, "Measure the live floor, with a link", "Desk: approved from the row");
+          const crEev = await la(LM, "POST", `/goals/${G2}/change-requests/${crE.json?.id}/evidence`, { kind: "doc", url: "https://docs.example.com/live-surfaces", label: "The plan" });
+          const liveC = await openLive(pC, `${BASE}/app/w/${LW}/requests`);
+          await pC.waitForSelector(`[data-row="${cr3.json?.id}"]`, { timeout: 15000 });
+          await pC.waitForSelector(`[data-row="${crE.json?.id}"]`, { timeout: 15000 });
+          const caption = () => pC.$eval("[data-desk] caption", (el) => el.textContent).catch(() => null);
+          const deskSaid = () => pC.$eval("[data-desk-fresh]", (el) => el.textContent.trim()).catch(() => null);
+          const firstMarks = await pC.$$eval("[data-desk] [data-fresh]", (els) => els.length);
+          const captionFirst = await caption();
+          // How long each row's mark showed, and every row that was ever marked.
+          await pC.evaluate(() => {
+            window.__marks = { ever: [], lasted: {} };
+            const since = new Map();
+            const scan = () => {
+              const now = new Set([...document.querySelectorAll("[data-desk] [data-row]")].filter((r) => r.querySelector("[data-fresh]")).map((r) => r.getAttribute("data-row")));
+              for (const id of now)
+                if (!since.has(id)) {
+                  since.set(id, performance.now());
+                  window.__marks.ever.push(id);
+                }
+              for (const [id, t] of since)
+                if (!now.has(id)) {
+                  window.__marks.lasted[id] = performance.now() - t;
+                  since.delete(id);
+                }
+            };
+            new MutationObserver(scan).observe(document.body, { childList: true, subtree: true });
+          });
+          const wd3 = await crDo(LM, LG.id, cr3.json?.id, "withdraw", { revision: 1 });
+          const marked3 = await ok(pC.waitForSelector(`[data-row="${cr3.json?.id}"] [data-fresh="changed"]`, { timeout: 8000 }));
+          const row3 = await pC.$eval(`[data-row="${cr3.json?.id}"]`, (el) => el.closest("tr")?.innerText ?? "").catch(() => null);
+          const said3 = await deskSaid();
+          const fade = await pC.$eval(`[data-row="${cr3.json?.id}"] [data-fresh]`, (el) => getComputedStyle(el).animationName).catch(() => null);
+          const cr4 = await propose(LG.id, "Ship the live floor, another ask", "Desk: a new one arrives");
+          const marked4 = await ok(pC.waitForSelector(`[data-row="${cr4.json?.id}"] [data-fresh="new"]`, { timeout: 8000 }));
+          const said4 = await deskSaid();
+          const captionHeld = await caption();
+          // Lia's own approval, from the row: recorded, and never marked as someone else's change.
+          const clicked = await pC.evaluate((id) => {
+            const b = [...(document.querySelector(`[data-row="${id}"]`)?.closest("tr")?.querySelectorAll("button") ?? [])].find((x) => x.textContent === "Approve only");
+            b?.click();
+            return !!b;
+          }, crE.json?.id);
+          const recorded = await ok(pC.waitForSelector(`[data-row="${crE.json?.id}"] [data-row-notice="done"]`, { timeout: 8000 }));
+          // Approved: the row no longer offers Approve only.
+          const approvedShown = await ok(pC.waitForFunction((id) => ![...(document.querySelector(`[data-row="${id}"]`)?.closest("tr")?.querySelectorAll("button") ?? [])].some((x) => /^Approv/.test(x.textContent)), { timeout: 8000 }, crE.json?.id));
+          // Until the desk's reads after that approval are done (its own, and the one its echo on the stream asks for):
+          // the open stream is the one request left.
+          await pC.waitForNetworkIdle({ idleTime: 600, concurrency: 1, timeout: 10000 }).catch(() => undefined);
+          const gone = await ok(pC.waitForFunction(() => !document.querySelector("[data-desk] [data-fresh]"), { timeout: 20000 }));
+          const marks = await pC.evaluate(() => window.__marks);
+          const about8 = (ms) => typeof ms === "number" && ms > 7000 && ms < 11000;
+          const kept3 = !!(await pC.$(`[data-row="${cr3.json?.id}"]`));
+          const pick = (label) => pC.evaluate((l) => [...document.querySelectorAll("[data-desk] [role=radio]")].find((b) => b.textContent.startsWith(l))?.click(), label);
+          await pick("All");
+          await pC.waitForFunction(() => document.querySelector("[data-desk] caption")?.textContent.includes("All"), { timeout: 5000 });
+          await pick("Waiting on me");
+          const left3 = await ok(pC.waitForFunction((gone3, here4) => !document.querySelector(`[data-row="${gone3}"]`) && !!document.querySelector(`[data-row="${here4}"]`), { timeout: 5000 }, cr3.json?.id, cr4.json?.id));
+          check(
+            "live surfaces (LIM-2516, Requests): nothing is marked on the first read. A request withdrawn in another window stays in view under Waiting on me, in its new state, marked \"Changed just now\" and said once (\"1 request changed just now.\"); a request sent meanwhile arrives marked \"New\" (\"1 new decision waits on you.\") and the filter stays put; each mark lasts about 8 seconds on its own clock; the withdrawn row leaves once the filter is changed",
+            cr3.status === 201 && liveC && firstMarks === 0 && /Waiting on me/.test(captionFirst ?? "") && fine(wd3) && marked3 && /Withdrawn/i.test(row3 ?? "") && /Changed just now/i.test(row3 ?? "") && said3 === "1 request changed just now." && fade === "al-fresh" &&
+              cr4.status === 201 && marked4 && said4 === "1 new decision waits on you." && /Waiting on me/.test(captionHeld ?? "") && gone && about8(marks?.lasted?.[cr3.json?.id]) && about8(marks?.lasted?.[cr4.json?.id]) && kept3 && left3,
+            `${cr3.status} live=${liveC} first=${firstMarks} [${captionFirst}] ${wd3.status} marked3=${marked3} row3=[${row3?.replace(/\n/g, " | ").slice(0, 200)}] said3=${said3} fade=${fade} ${cr4.status} marked4=${marked4} said4=${said4} held=[${captionHeld}] gone=${gone} marks=${JSON.stringify(marks)} kept3=${kept3} left3=${left3}`,
+          );
+          check(
+            "live surfaces (LIM-2516, Requests): a request the approver approves from its own row (Approve only) is recorded and shown approved, and is never marked as changed by someone else, though the stream reports that write too",
+            crE.status === 201 && fine(crEev) && clicked && recorded && approvedShown && Array.isArray(marks?.ever) && !marks.ever.includes(crE.json?.id),
+            `${crE.status} ${crEev.status} ${crEev.text?.slice(0, 120)} clicked=${clicked} recorded=${recorded} approved=${approvedShown} ever=${JSON.stringify(marks?.ever)}`,
+          );
+
+          // -- the Asks tab: an ask recorded elsewhere, and one accepted elsewhere under a half-written note --
+          const liveAsks = await openLive(pC, `${BASE}/app/w/${LW}/asks`);
+          await pC.waitForSelector(`[data-ask="${askNew.json?.id}"]`, { timeout: 15000 });
+          const askLive = await la(LM, "POST", "/asks", { team_id: LT, text: "Live: the asks tab hears this", source: { kind: "manual", date: "2026-11-13" } });
+          const askCard = `[data-ask="${askLive.json?.id}"]`;
+          const askSeen = await ok(pC.waitForSelector(askCard, { timeout: 8000 }));
+          await pC.evaluate((sel) => [...document.querySelectorAll(`${sel} button`)].find((b) => b.textContent === "Came up again")?.click(), askCard);
+          const noteOpen = await ok(pC.waitForSelector(`${askCard} textarea`, { timeout: 5000 }));
+          const note = "It came up again at the floor review";
+          if (noteOpen) await pC.type(`${askCard} textarea`, note);
+          const askAccepted = await la(LO, "POST", `/asks/${askLive.json?.id}/accept`, {});
+          const acceptedShown = await ok(pC.waitForFunction((sel) => /accepted/.test(document.querySelector(sel)?.textContent ?? ""), { timeout: 8000 }, askCard));
+          const noteKept = await pC.$eval(`${askCard} textarea`, (el) => el.value).catch(() => null);
+          const noteFocused = await pC.evaluate((sel) => document.activeElement === document.querySelector(`${sel} textarea`), askCard);
+          check(
+            "live surfaces (LIM-2516, Asks): an ask a member records in another window shows on the owner's open Asks tab without a reload; when it is accepted elsewhere while the owner is writing \"Came up again\" on it, the card says accepted and the half-written note and the cursor are still in its form",
+            liveAsks && askLive.status === 201 && askSeen && noteOpen && fine(askAccepted) && acceptedShown && noteKept === note && noteFocused,
+            `live=${liveAsks} ${askLive.status} seen=${askSeen} open=${noteOpen} ${askAccepted.status} ${askAccepted.text?.slice(0, 120)} accepted=${acceptedShown} kept=${noteKept} focused=${noteFocused}`,
+          );
+
+          // -- Home: new in Needs you (reduced motion), a row that leaves while marked, and a window with no stream --
+          await pC.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+          const liveHome = await openLive(pC, `${BASE}/app/w/${LW}`);
+          await pC.waitForSelector("[data-needs] li", { timeout: 15000 });
+          // Its own context, so its own window: a second tab in C's window would put C in the background, where Chrome
+          // stops the animation frames these waits poll on.
+          const cD = await browser.createBrowserContext();
+          const pD = await cD.newPage();
+          await pD.setCookie(...asCookies(LO));
+          await pD.setViewport({ width: 1440, height: 900 });
+          await pD.setRequestInterception(true);
+          let streamsRefused = 0;
+          pD.on("request", (r) => {
+            if (new URL(r.url()).pathname.endsWith("/stream")) {
+              streamsRefused++;
+              void r.abort();
+            } else void r.continue();
+          });
+          await pD.goto(`${BASE}/app/w/${LW}`, { waitUntil: "networkidle0" });
+          await pD.waitForSelector("[data-needs] li", { timeout: 15000 });
+          // The page asks for its stream about a second after its reads go quiet: wait for that attempt to be refused.
+          const refused = await ok(pD.waitForFunction(() => document.querySelector("[data-live-status]")?.getAttribute("data-live-status") !== "connecting", { timeout: 20000 }));
+          const homeFirst = await pC.$$eval("[data-needs] [data-fresh]", (els) => els.length);
+          const cr5 = await propose(G2, "Measure the live floor, Home edition", "Home: mark me new");
+          // The request's row: the list's own row that links to its review.
+          const needRow = (id) => [...document.querySelectorAll("[data-needs] ol > li")].some((li) => li.querySelector(`a[href*=".${id}"]`));
+          const needRows = () => [...document.querySelectorAll("[data-needs] ol > li")].map((li) => `${li.querySelector("[data-fresh]")?.getAttribute("data-fresh") ?? "-"} ${li.querySelector("a")?.getAttribute("href")?.split(".").pop()?.slice(-6)} ${li.innerText.replace(/\n/g, " ").slice(0, 50)}`);
+          const tHome = Date.now();
+          const homeMarked = await ok(pC.waitForFunction((id) => !![...document.querySelectorAll("[data-needs] ol > li")].find((li) => li.querySelector(`a[href*=".${id}"]`))?.querySelector('[data-fresh="new"]'), { timeout: 15000 }, cr5.json?.id));
+          const homeMs = Date.now() - tHome;
+          const homeRows = await pC.evaluate(needRows);
+          const homeSaid = await pC.$eval("[data-needs-fresh]", (el) => el.textContent.trim()).catch(() => null);
+          const still = await pC.$eval("[data-needs] [data-fresh]", (el) => getComputedStyle(el).animationName).catch(() => null);
+          // The window with no stream hasn't heard; it reads when the person comes back to it, and marks nothing.
+          const offBefore = await pD.evaluate(needRow, cr5.json?.id);
+          await pD.evaluate(() => window.dispatchEvent(new Event("focus")));
+          const offSeen = await ok(pD.waitForFunction(needRow, { timeout: 8000 }, cr5.json?.id));
+          const offMarks = await pD.$$eval("[data-needs] [data-fresh]", (els) => els.length);
+          // Withdrawn while its mark still shows: the row leaves Needs you and takes the mark with it.
+          const wd5 = await crDo(LM, G2, cr5.json?.id, "withdraw", { revision: 1 });
+          const tLeft = Date.now();
+          const left5 = await ok(pC.waitForFunction((id) => ![...document.querySelectorAll("[data-needs] ol > li")].some((li) => li.querySelector(`a[href*=".${id}"]`)), { timeout: 15000 }, cr5.json?.id));
+          const leftMs = Date.now() - tLeft;
+          const leftRows = await pC.evaluate(needRows);
+          const strays = await pC.$$eval("[data-needs] [data-fresh]", (els) => els.length);
+          const heading = await pC.$eval("h1", (el) => el.textContent).catch(() => null);
+          await pD.close();
+          await pC.emulateMediaFeatures([]);
+          check(
+            "live surfaces (LIM-2516, Home): nothing is marked on the first read; a change request sent in another window arrives in Needs you marked \"New\" and the list says \"1 new thing needs you.\"; with reduced motion the mark shows without its fade; withdrawn while still marked, the row leaves and no mark is left behind",
+            liveHome && homeFirst === 0 && cr5.status === 201 && homeMarked && homeSaid === "1 new thing needs you." && still === "none" && fine(wd5) && left5 && strays === 0 && /need/.test(heading ?? ""),
+            `live=${liveHome} first=${homeFirst} ${cr5.status} ${cr5.json?.id?.slice(-6)} marked=${homeMarked} in ${homeMs}ms rows=${JSON.stringify(homeRows)} said=${homeSaid} anim=${still} ${wd5.status} left=${left5} in ${leftMs}ms rows=${JSON.stringify(leftRows)} strays=${strays} h1=${heading}`,
+          );
+          check(
+            "live surfaces (LIM-2516, Home with no stream): a window whose stream is refused keeps working as before: it doesn't hear of the new request, reads it when the person comes back to the window, and marks nothing",
+            refused && streamsRefused > 0 && offBefore === false && offSeen && offMarks === 0,
+            `refused=${refused} streams=${streamsRefused} before=${offBefore} seen=${offSeen} marks=${offMarks}`,
+          );
+        }
+        // ==== end live:surfaces ====
       } finally {
         await browser.close();
       }
@@ -15372,6 +15606,26 @@ try {
           await page.waitForSelector(`[data-goal-review-question="${g.id}"]`, { visible: true });
         };
         await signIn(owner);
+        // The link sits under Home's Needs list. It must first appear with the list already read, so it never drops
+        // by the list's height under a pointer (a click on it used to land on a row now and then). Recorded by the
+        // page itself at the moment the link first exists.
+        {
+          const probe = await page.evaluateOnNewDocument(() => {
+            const seen = () => {
+              if (window.__linkFirst || !document.body) return;
+              if (![...document.querySelectorAll("a")].some((a) => a.textContent.trim() === "Review the goal list")) return;
+              window.__linkFirst = { reading: !!document.querySelector("[data-needs-loading]"), rows: document.querySelectorAll("[data-needs] ol > li").length };
+            };
+            new MutationObserver(seen).observe(document, { childList: true, subtree: true });
+          });
+          await page.setViewport({ width: 1280, height: 844 });
+          await page.goto(app, { waitUntil: "domcontentloaded" });
+          await find("a", "Review the goal list");
+          const first = await page.evaluate(() => window.__linkFirst ?? null);
+          await page.removeScriptToEvaluateOnNewDocument(probe.identifier);
+          check("LIM-2525 (Home): Review the goal list first appears once the Needs list above it has been read, with its rows in place, so it does not move under a click",
+            !!first && first.reading === false && first.rows > 0, JSON.stringify(first));
+        }
         for (const width of [1280, 390]) {
           await page.setViewport({ width, height: 844 });
           await page.goto(app, { waitUntil: "domcontentloaded" });

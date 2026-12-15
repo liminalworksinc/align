@@ -366,6 +366,25 @@ body {
   .al-reach {
     animation: al-reach 0.7s ease-out both;
   }
+  /* A row a live re-read added or changed (LIM-2516, _ui/fresh.ts): its "New" or "Changed just now" tag fades in and
+     the row warms for a moment. The page removes the tag after 8 seconds, so there is no fade out to keep in step
+     with a timer. Reduced motion: the tag simply appears and the row keeps its own background. */
+  @keyframes al-fresh {
+    from {
+      opacity: 0;
+    }
+  }
+  .al-fresh {
+    animation: al-fresh 0.4s ease-out;
+  }
+  @keyframes al-fresh-row {
+    from {
+      background-color: var(--accent-soft);
+    }
+  }
+  .al-fresh-row {
+    animation: al-fresh-row 3s ease-out;
+  }
   /* The live dot breathes while the stream is open. */
   @keyframes al-breathe {
     50% {
