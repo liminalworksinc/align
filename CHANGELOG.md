@@ -3,6 +3,7 @@
 ## 2026-12-14: align CLI 0.4.0
 
 - Bumped the `align` CLI to `0.4.0`. It adds `align audit` (below). The published release, the Homebrew formula, the pinned installer version and the site's release links still point at `agent-v0.3.0` until `agent-v0.4.0` is published with its checksums.
+- Fixed building and running the CLI from a folder whose path has spaces.
 
 ## 2026-12-11: Local audit
 
