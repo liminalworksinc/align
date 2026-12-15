@@ -1,8 +1,9 @@
 // `align ask`: modular CLI helper for creating zero-bytes-at-rest shareable handoff invites (/app/h/<token>).
 //
 // Builds a local redacted bundle, hashes it with SHA-256, stores the exact redacted bytes locally under
-// <v3Home>/blobs/<sha256> (never uploading code bytes to the server), and posts metadata ONLY to
-// POST /api/v2/v3/relay/handoff-invites.
+// <v3Home>/blobs/<sha256>, and posts metadata ONLY to POST /api/v2/v3/relay/handoff-invites. The background service
+// uploads the bundle once the recipient accepts, so the person at this computer approves the invite in the Align
+// window first. Until they do, nothing is stored and nothing about the request is sent.
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -11,12 +12,17 @@ import { api, loadCredentials } from "../api.ts";
 import type { Ctx } from "../context.ts";
 import { loadMe, resolveWorkspace } from "../goals.ts";
 import { supervisionEnv } from "../supervision/cli.ts";
-import { v3Home } from "../supervision/v3/config.ts";
 import { redactForEgress } from "../supervision/v3/redact.ts";
 import { storeExactBlob } from "../supervision/v3/receipts.ts";
-import { BROWSER_RULE } from "../supervision/v3/relay/wire.ts";
+import { openPairedRelay, readRelayLink } from "../supervision/v3/relay-host.ts";
+import type { Relay } from "../supervision/v3/relay.ts";
+import { approveInvite } from "../supervision/v3/relay/invites.ts";
+import { createRuntime } from "../supervision/v3/runtime.ts";
+import { v3Home } from "../supervision/v3/config.ts";
 import { isBinary, isDenyListed } from "../supervision/v3/snapshot.ts";
-import { ensureRelayTables, openV3Store, v3Tx } from "../supervision/v3/store.ts";
+import { ensureRelayTables, v3Tx } from "../supervision/v3/store.ts";
+import { V3Refusal } from "../supervision/v3/types.ts";
+import type { SignedDecision } from "../supervision/v3/types.ts";
 import { needLogin, out, unknownWorkspace, UsageError } from "./common.ts";
 
 export type HandoffInviteAction = "review" | "change" | "message";
@@ -44,6 +50,7 @@ export interface LocalPreparedHandoff {
   readonly redactedSummary: string;
   readonly redactions: number;
   readonly fileCount: number;
+  readonly files: readonly string[];
 }
 
 export interface HandoffInviteCreated {
@@ -63,7 +70,8 @@ export interface HandoffInviteCreated {
 
 export interface AskCommandDeps {
   readonly now?: () => number;
-  readonly v3Dir?: string;
+  /** The relay of this computer, for tests. */
+  readonly relay?: Relay;
   readonly writeOut?: (line: string) => void;
   readonly postInvite?: (
     workspaceId: string,
@@ -76,6 +84,7 @@ export interface AskCommandDeps {
       payload_bytes: number;
       expires_at: number;
       correlation_id: string;
+      signed: SignedDecision;
     },
   ) => Promise<{ status: number; json: unknown; serverOrigin?: string }>;
 }
@@ -141,7 +150,7 @@ export function parseAskArgs(argv: string[], defaultCwd = process.cwd()): Parsed
 export function prepareLocalHandoffBundle(parsed: Pick<ParsedAskArgs, "action" | "summary" | "files" | "cwd">): LocalPreparedHandoff {
   const sections: string[] = [];
   let redactions = 0;
-  let fileCount = 0;
+  const files: string[] = [];
 
   const redactedSummary = redactForEgress(parsed.summary);
   redactions += redactedSummary.count;
@@ -188,7 +197,7 @@ export function prepareLocalHandoffBundle(parsed: Pick<ParsedAskArgs, "action" |
     const raw = rawBytes.toString("utf8");
     const clean = redactForEgress(raw);
     redactions += clean.count;
-    fileCount += 1;
+    files.push(relPosix);
     sections.push(`\n--- file: ${relPosix} ---\n${clean.text}`);
   }
 
@@ -199,7 +208,7 @@ export function prepareLocalHandoffBundle(parsed: Pick<ParsedAskArgs, "action" |
   }
 
   const payloadDigest = createHash("sha256").update(payloadBytes).digest("hex");
-  return { payloadBytes, payloadDigest, redactedSummary: redactedSummary.text, redactions, fileCount };
+  return { payloadBytes, payloadDigest, redactedSummary: redactedSummary.text, redactions, fileCount: files.length, files };
 }
 
 function resolveTargetWorkspace(ctx: Ctx, ref: string | undefined): { id: string; name: string } {
@@ -216,6 +225,16 @@ function resolveTargetWorkspace(ctx: Ctx, ref: string | undefined): { id: string
   return { id: found.id, name: found.name };
 }
 
+/** The relay of this computer, where the approval window and the record of what was sent are. */
+function pairedRelay(): Relay {
+  const env = supervisionEnv(process.env);
+  const home = v3Home(env);
+  const link = fs.existsSync(path.join(home, "state.db")) ? readRelayLink(home) : null;
+  const relay = link ? openPairedRelay(createRuntime({ env, notify: () => {} }), link) : null;
+  if (!relay) throw new UsageError("Requests between people are not set up on this computer. Run `align on`, then ask again.");
+  return relay;
+}
+
 /**
  * Create a zero-bytes-at-rest shareable handoff invite (/app/h/<token>).
  * Only metadata (summary, action, SHA-256 digest, byte count, expiry) is transmitted to the server.
@@ -228,14 +247,27 @@ export async function cmdAsk(ctx: Ctx, argv: string[], deps: AskCommandDeps = {}
   const ws = resolveTargetWorkspace(ctx, parsed.workspace);
   const bundle = prepareLocalHandoffBundle(parsed);
 
+  const expiresAt = now + parsed.hours * 3_600_000;
+  const correlationId = randomBytes(18).toString("base64url");
+  if (!deps.postInvite) await needLogin(ctx);
+
+  const relay = deps.relay ?? pairedRelay();
+  let approval: Awaited<ReturnType<typeof approveInvite>>;
+  try {
+    approval = await approveInvite(relay, {
+      workspace: ws.id, email: parsed.recipientEmail, id: correlationId, action: parsed.action,
+      digest: bundle.payloadDigest, bytes: bundle.payloadBytes.byteLength, files: bundle.files,
+    });
+  } catch (error) {
+    if (error instanceof V3Refusal) throw new Error(`${error.message} ${error.next}`);
+    throw error;
+  }
+
   // Store exact redacted bytes strictly on this machine under supervision v3 home, keyed by SHA-256.
-  const localV3Home = deps.v3Dir ?? v3Home(supervisionEnv(process.env));
-  if (!storeExactBlob(localV3Home, bundle.payloadDigest, bundle.payloadBytes)) {
+  if (!storeExactBlob(relay.rt.cfg.home, bundle.payloadDigest, bundle.payloadBytes)) {
     throw new Error("Could not store local redacted handoff bundle.");
   }
 
-  const expiresAt = now + parsed.hours * 3_600_000;
-  const correlationId = randomBytes(18).toString("base64url");
   const metadataBody = {
     workspace_id: ws.id,
     recipient_email: parsed.recipientEmail,
@@ -245,6 +277,7 @@ export async function cmdAsk(ctx: Ctx, argv: string[], deps: AskCommandDeps = {}
     payload_bytes: bundle.payloadBytes.byteLength,
     expires_at: expiresAt,
     correlation_id: correlationId,
+    signed: approval.signed,
   };
 
   let status: number;
@@ -257,7 +290,6 @@ export async function cmdAsk(ctx: Ctx, argv: string[], deps: AskCommandDeps = {}
     json = res.json;
     serverOrigin = res.serverOrigin ?? "";
   } else {
-    await needLogin(ctx);
     const creds = loadCredentials(ctx.home);
     serverOrigin = creds?.server_url?.replace(/\/$/, "") ?? "";
     const res = await api(ctx, "POST", "/api/v2/v3/relay/handoff-invites", { body: metadataBody });
@@ -276,51 +308,48 @@ export async function cmdAsk(ctx: Ctx, argv: string[], deps: AskCommandDeps = {}
   // Record the pending handoff in the supervision v3 SQLite store keyed by correlation_id so the
   // daemon poller (`relay/handoffs.ts` noteSent + upload) uploads the verified redacted blob
   // automatically once the recipient accepts /app/h/<token>, and retention sweeps preserve the blob.
-  const db = openV3Store(localV3Home);
-  try {
-    ensureRelayTables(db);
-    const createdAt = Number.isSafeInteger(created.created_at) ? created.created_at : now;
-    const recorded = v3Tx(
-      db,
-      () => {
-        db.prepare(
-          `INSERT INTO v3_outbox(id, workspace, recipient, action, summary, sha256, byte_length, reply_to, remote_id, state, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'pending_consent', ?, ?)
-           ON CONFLICT(id) DO NOTHING`,
-        ).run(
-          created.correlation_id,
-          created.workspace_id,
-          `invite:${parsed.recipientEmail}`,
-          created.action,
-          created.summary,
-          created.payload_digest,
-          created.payload_bytes,
-          createdAt,
-          createdAt,
-        );
-        db.prepare(
-          `INSERT INTO v3_relay_out(id, rule_id, harness, session, recipient_label, workspace_label, redactions, expires_at, note)
-           VALUES (?, ?, 'cli', ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(id) DO NOTHING`,
-        ).run(
-          created.correlation_id,
-          BROWSER_RULE,
-          created.id,
-          parsed.recipientEmail,
-          `${ws.name} [${ws.id}]`,
-          bundle.redactions,
-          created.expires_at,
-          "Invite link created. Waiting for recipient to accept.",
-        );
-        return true;
-      },
-      false,
-    );
-    if (!recorded) {
-      throw new Error("Handoff invite was created on the server, but Align could not record it locally in the supervision store.");
-    }
-  } finally {
-    db.close();
+  // What is recorded is what was approved here, not what the server answered.
+  const db = relay.rt.db;
+  ensureRelayTables(db);
+  const createdAt = Number.isSafeInteger(created.created_at) ? created.created_at : now;
+  const recorded = v3Tx(
+    db,
+    () => {
+      db.prepare(
+        `INSERT INTO v3_outbox(id, workspace, recipient, action, summary, sha256, byte_length, reply_to, remote_id, state, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'pending_consent', ?, ?)
+         ON CONFLICT(id) DO NOTHING`,
+      ).run(
+        correlationId,
+        ws.id,
+        `invite:${parsed.recipientEmail}`,
+        parsed.action,
+        bundle.redactedSummary,
+        bundle.payloadDigest,
+        bundle.payloadBytes.byteLength,
+        createdAt,
+        createdAt,
+      );
+      db.prepare(
+        `INSERT INTO v3_relay_out(id, rule_id, harness, session, recipient_label, workspace_label, redactions, expires_at, note)
+         VALUES (?, ?, 'cli', ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO NOTHING`,
+      ).run(
+        correlationId,
+        approval.ruleId,
+        created.id,
+        parsed.recipientEmail,
+        `${ws.name} [${ws.id}]`,
+        bundle.redactions,
+        expiresAt,
+        "Invite link created. Waiting for recipient to accept.",
+      );
+      return true;
+    },
+    false,
+  );
+  if (!recorded) {
+    throw new Error("Handoff invite was created on the server, but Align could not record it locally in the supervision store.");
   }
 
   if (parsed.json) {

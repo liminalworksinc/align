@@ -10,7 +10,7 @@
 // Run after `next build`:  node --test scripts/test-v3-live-relay-agents.mjs
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -262,5 +262,48 @@ test("requests between two people: real sign-in, the agent's own client, a produ
 
     await relay.turnOff(ann.relay);
     assert.equal(account(annUser).opted_in, 0);
+  });
+
+  await t.test("align ask: an outsider's yes uploads only what the sender approved in the window", async () => {
+    const { cmdAsk } = await import(`${AGENT}/src/commands/ask.ts`);
+    const cyUser = await signup("cy");
+    const repo = mkdtempSync(path.join(scratch, "repo-"));
+    writeFileSync(path.join(repo, "sync.ts"), `export const retries = 3;\nexport const token = "${PLANTED_TOKEN}";\n`);
+    const ctx = { home: ann.workspaceHome, log: () => {} };
+    const argv = [cyUser.email, "--workspace", ws, "--files", "sync.ts", "--cwd", repo, "Check the retry count"];
+    const ask = () => cmdAsk(ctx, argv, { relay: ann.relay, writeOut: () => {} });
+    const count = () => read("SELECT COUNT(*) AS n FROM v3_handoff_invites")[0].n;
+    const blobs = storedBlobs(ann.s.home).length;
+
+    ann.s.helper.script("cancel");
+    const before = windows(ann);
+    await assert.rejects(ask());
+    assert.equal(windows(ann), before + 1);
+    assert.equal(count(), 0, "no invite without the sender's yes");
+    assert.equal(storedBlobs(ann.s.home).length, blobs, "and nothing kept to upload");
+
+    const made = await ask();
+    const shown = ann.s.helper.calls.at(-1);
+    assert.deepEqual([...shown.choices], ["once"], "each invite is its own decision");
+    assert.equal(shown.statement, `You may send requests to ${cyUser.email}, by invite link (accepting adds them to the workspace) in the workspace Relay [${ws}].\n` +
+      "Kinds of request: review.\nA request may not create a draft branch.");
+    assert.match(shown.detail, /Files in it \(1\): sync\.ts\./);
+    assert.equal(count(), 1);
+
+    expect(await post(`/api/v2/v3/relay/handoff-invites/${made.token}`, { decision: "accept" }, cyUser), 200);
+    assert.equal((await relay.pollOnce(ann.relay)).uploaded, 1);
+    const row = handoffs().at(-1);
+    assert.equal(row.state, "deliverable");
+    assert.ok(row.payload.includes("retries = 3") && !row.payload.includes(PLANTED_TOKEN));
+    assert.equal(windows(ann), before + 2, "the upload went out under that one approval");
+
+    // A request queued by an earlier build, which asked no one, is withdrawn instead of uploaded.
+    const dee = await signup("dee");
+    argv[0] = dee.email;
+    const old = await ask();
+    ann.s.rt.db.prepare("UPDATE v3_relay_out SET rule_id = 'browser' WHERE id = ?").run(old.correlation_id);
+    expect(await post(`/api/v2/v3/relay/handoff-invites/${old.token}`, { decision: "accept" }, dee), 200);
+    assert.equal((await relay.pollOnce(ann.relay)).uploaded, 0);
+    assert.deepEqual([handoffs().at(-1).state, handoffs().at(-1).payload], ["withdrawn", null]);
   });
 });

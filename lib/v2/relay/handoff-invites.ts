@@ -8,13 +8,13 @@ import { newId, nowIso, secretToken, sha256hex } from "../ids";
 import { take } from "../limits";
 import type { WsRole } from "../policy";
 import { cancelDeparture, scheduleOptionalSessionExpiry } from "../retention";
-import type { RelayAction } from "../v3-approval.mts";
+import { inviteeLabel, inviteePerson, personRuleStatement, personSubject, workspaceLabel, type RelayAction } from "../v3-approval.mts";
 import { HANDOFF_MAX_MS } from "../v3-relay-retention.mts";
 import { memberPrincipal } from "../workspaces";
 import { newCorrelationId } from "./handoffs";
 import {
   HANDOFF_COLUMNS, MAX_PAYLOAD_BYTES, MAX_SUMMARY_CHARS, MIN_LIFETIME_MS, OPEN, OUTSTANDING_PER_SENDER,
-  PROPOSALS_PER_DAY, account, device, ensureAccount, heldRefusal, issueGrant, liveRule, member,
+  PROPOSALS_PER_DAY, account, consumeSigned, device, ensureAccount, heldRefusal, issueGrant, itemOf, liveRule, member,
   needLiveRelay, nextSeq, ref, revokeRuleRow, userRow, type Handoff,
 } from "./shared";
 import { notifyRelayChange } from "./wakeup";
@@ -25,6 +25,10 @@ import { notifyRelayChange } from "./wakeup";
 // stored on the server) bound 1:1 to a v2_invites row. When the invited recipient authenticates and consents in a
 // browser, one atomic SQLite transaction accepts the workspace invite, opts them into v3_relay_accounts, materializes
 // the v3_handoffs row, and issues the single-use v3_delivery_grants row bound to the exact payload_digest.
+//
+// Accepting is all it takes for the sender's computer to upload, and it adds the recipient to the workspace. So a
+// computer's token is not enough to make an invite: an agent working there holds it too. The sender signs a one-time
+// approval that names the address, the workspace, the kind of request, the exact bytes and this request id.
 
 const HANDOFF_INVITES_SCHEMA = 39;
 const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
@@ -47,6 +51,8 @@ export interface CreateHandoffInviteInput {
   expiresAt?: number;
   correlationId?: string;
   senderDeviceId?: string;
+  /** What the sender signed in the approval window on their computer. Required when a computer makes the invite. */
+  signed?: unknown;
 }
 
 export interface HandoffInvitePreview {
@@ -215,6 +221,11 @@ export async function createHandoffInvite(caller: HandoffInviteCaller, input: Cr
       senderDeviceId = input.senderDeviceId;
     }
 
+    // The approval names the request by the id the computer gave it, so a computer has to give one.
+    if (caller.device && (input.signed === undefined || input.correlationId === undefined)) {
+      throw forbidden("relay_send_not_approved",
+        "The sender must approve this invite on their computer. Update Align there, then run `align ask` again.");
+    }
     const correlationId = input.correlationId ?? newCorrelationId();
     if (
       get("SELECT 1 AS x FROM v3_handoff_invites WHERE ws_id = ? AND sender_id = ? AND correlation_id = ?", ws, senderId, correlationId) ||
@@ -247,6 +258,14 @@ export async function createHandoffInvite(caller: HandoffInviteCaller, input: Cr
     const token = secretToken(32);
     const inviteId = newId("inv");
     const handoffInviteId = ref("hi");
+    if (caller.device) {
+      const shown = personRuleStatement({
+        person: inviteeLabel(recipientEmail), workspace: workspaceLabel(workspace), direction: "send", actions: [input.action], draftBranch: false,
+      });
+      consumeSigned(caller.device, input.signed, [shown], personSubject(ws, inviteePerson(recipientEmail), "send"),
+        itemOf("send", correlationId, { action: input.action, digest: input.payloadDigest, bytes: input.payloadBytes }),
+        "once", `invite:${handoffInviteId}`, now);
+    }
     const at = nowIso();
     const expiresIso = new Date(expiresAt).toISOString();
 

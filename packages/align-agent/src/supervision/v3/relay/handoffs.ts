@@ -270,7 +270,10 @@ export async function upload(relay: Relay, id: string): Promise<"sent" | "refuse
       setOut(relay, id, "withdrawn", { note, grant: null });
       return "refused";
     };
-    const ruleId = !row.rule_id ? null
+    // An invite by email address is approved on this computer, never in a browser. Builds before 0.4.0 queued them as
+    // if a browser had allowed them, with no one asked: those never go out. Only `align ask` records "cli".
+    const unasked = row.rule_id === BROWSER_RULE && row.harness === "cli";
+    const ruleId = !row.rule_id || unasked ? null
       : row.rule_id === BROWSER_RULE ? BROWSER_RULE
       : authorityFor(relay, row.rule_id, row.workspace, row.recipient, "send", row.action);
     if (!ruleId) {

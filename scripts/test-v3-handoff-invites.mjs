@@ -4,13 +4,38 @@
 // live relay upload & claim, expired/duplicate/decline refusals, workspace policy enforcement,
 // and zero code bytes stored in v3_handoff_invites.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import {
+  approvalKeyId, canonicalJson, challengeIdFor, inviteeLabel, inviteePerson, personRuleStatement, personSubject, relayItem, ruleScope, sha256Hex,
+} from "../lib/v2/v3-approval.mts";
 import { createCoordinationFixture } from "./fixtures/coordination.mjs";
 
 const sha = (text) => createHash("sha256").update(text, "utf8").digest("hex");
+
+/** A software approval key. `approve` signs one invite the way the window on the sender's computer does. */
+function approver() {
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const jwk = publicKey.export({ format: "jwk" });
+  const x963 = Buffer.concat([Buffer.from([4]), Buffer.from(jwk.x, "base64url"), Buffer.from(jwk.y, "base64url")]).toString("base64");
+  const keyId = approvalKeyId(x963);
+  return {
+    publicKey: x963,
+    approve(body, decision = "once") {
+      const { statement, binding } = personRuleStatement({
+        person: inviteeLabel(body.recipient_email), workspace: `Acme Eng [${body.workspace_id}]`, direction: "send", actions: [body.action], draftBranch: false,
+      });
+      const item = relayItem({ purpose: "send", id: body.correlation_id, action: body.action, digest: body.payload_digest, bytes: body.payload_bytes });
+      const nonce = randomBytes(16).toString("hex");
+      const scope = ruleScope("person", personSubject(body.workspace_id, inviteePerson(body.recipient_email), "send"), binding);
+      const payload = canonicalJson({ v: 1, kind: "person_rule", challenge_id: challengeIdFor(nonce, sha256Hex(scope), sha256Hex(item)), nonce,
+        statement_sha256: sha256Hex(statement), decision, device_id: keyId, policy_rev: 1, decided_at: Date.now(), helper_version: "software-test-double" });
+      return { payload, signature: sign("sha256", Buffer.from(payload, "utf8"), { key: privateKey, dsaEncoding: "der" }).toString("base64") };
+    },
+  };
+}
 
 test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, async (t) => {
   const fixture = await createCoordinationFixture({ production: true });
@@ -194,27 +219,56 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     );
     assert.equal(mismatchedDev.status, 400);
 
-    // Create valid metadata-only handoff invite via paired device.
+    // A computer's token alone never makes an invite: an agent working there holds it too.
+    const invites = () => read("SELECT (SELECT COUNT(*) FROM v3_handoff_invites) AS h, (SELECT COUNT(*) FROM v2_invites) AS i")[0];
+    const none = invites();
     const corrId = key();
-    const createRes = await post(
-      "/api/v2/v3/relay/handoff-invites",
-      {
-        workspace_id: ws,
-        recipient_email: bob.email,
-        action: "change",
-        summary: "Add rate limit to /auth",
-        payload_digest: digest,
-        payload_bytes: bytes,
-        correlation_id: corrId,
-      },
-      deviceAlice,
-    );
+    const wanted = {
+      workspace_id: ws,
+      recipient_email: bob.email,
+      action: "change",
+      summary: "Add rate limit to /auth",
+      payload_digest: digest,
+      payload_bytes: bytes,
+      correlation_id: corrId,
+    };
+    const create = (body, auth = deviceAlice) => post("/api/v2/v3/relay/handoff-invites", body, auth);
+    async function refused(body, code) {
+      const r = await create(body);
+      assert.ok(r.status === 403 || r.status === 409, `${r.status} ${r.text}`);
+      assert.equal(r.json?.error, code);
+      assert.deepEqual(invites(), none, "a refused invite leaves nothing behind");
+      return r.json;
+    }
+    const bare = await refused(wanted, "relay_send_not_approved");
+    assert.match(bare.message, /approve this invite on their computer/);
+
+    const aliceKey = approver(), strangerKey = approver();
+    await refused({ ...wanted, signed: aliceKey.approve(wanted) }, "approval_key_required");
+    setSignedInAt(alice, Date.now());
+    const asked = expect(await post("/api/v2/v3/relay/approval-key", { public_key: aliceKey.publicKey }, deviceAlice), 200);
+    expect(await post("/api/v2/v3/relay/approval-key/confirm", { code: asked.code }, alice), 200);
+
+    // The approval is good for what the window showed and nothing else.
+    const signed = aliceKey.approve(wanted);
+    await refused({ ...wanted, correlation_id: undefined, signed }, "relay_send_not_approved");
+    for (const changed of [
+      { recipient_email: carol.email }, { action: "review" }, { payload_digest: sha("other") }, { payload_bytes: bytes + 1 }, { correlation_id: key() },
+    ]) await refused({ ...wanted, ...changed, signed }, "decision_invalid");
+    await refused({ ...wanted, signed: strangerKey.approve(wanted) }, "decision_invalid");
+    await refused({ ...wanted, signed: aliceKey.approve(wanted, "always") }, "decision_invalid");
+
+    // Create valid metadata-only handoff invite via paired device, with the sender's approval.
+    const createRes = await create({ ...wanted, signed });
     const created = expect(createRes, 201);
     assert.equal(createRes.headers.get("cache-control"), "no-store");
     assert.equal(created.path, `/app/h/${created.token}`);
     assert.equal(created.payload_digest, digest);
     assert.equal(created.payload_bytes, bytes);
     assert.equal(created.action, "change");
+    assert.equal(read("SELECT used_for FROM v3_relay_decisions")[0].used_for, `invite:${created.id}`);
+    const replayed = await create({ ...wanted, signed });
+    assert.equal(replayed.status, 409, "one approval makes one invite");
 
     // Standard /api/v2/invites/<token> routes refuse handoff-invite tokens so /app/invite/[token] cannot bypass consent.
     assert.equal((await request("GET", `/api/v2/invites/${created.token}`, undefined, bob)).status, 404);
