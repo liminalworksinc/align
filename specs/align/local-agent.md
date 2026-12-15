@@ -4034,6 +4034,153 @@ next to a session shared in the same folder in the last 24 hours, `Align: this f
 - **WHEN** an unshared session starts twice in a repo whose remote matches a goal anchor (test `hooks` "anchor suggestion is user-only, for unshared sessions")
 - **THEN** the first start returns a `systemMessage` with `matches goal "Ship the v2 onboarding flow"` and no `hookSpecificOutput`, and the second prints nothing
 
+### Requirement: A finding may ask the goal's owner (proposed)
+
+Status: **PROPOSED, not ratified, and not built** (LIM-2505; founder rulings of Dec 11, 2026, "redo, don't port" and
+"Metadata only"). It supersedes "The agent asks the goal's owner about drift" drafted on PR #78, which was never
+merged. The server side, the question's fields, the answers and the choices still open are in `directives` under
+"Proposed: an agent's question to the goal's owner". Until it is ratified and built, "Local drift notice" and "Limit
+evidence and feedback" above describe everything a finding does.
+
+After the local analysis (or the reply-only check) records findings, the `align sync` pass MAY queue one question to
+the goal's owner for a session, and SHALL do so only while all of these hold: the session is shared and its open epoch
+is bound to the finding's goal; the device is signed in and the cached goals feed says the workspace lets agents ask goal owners (it
+carries that switch as it carries the steering switch); `align config questions off` has not set `"questions": false` in `config.json`; `align config drift off` is
+not set (with the check off there is no finding, so there is nothing to ask); the session's person does not own the
+goal; the stretch meets the evidence bar (an `example` or `wording` stretch spans at least two turns); the session has
+no question waiting; and no question for the same goal and limit is inside its repeat window. Otherwise the finding
+stays what it is today, a local notice, and the machine SHALL make no request about it. No finding SHALL produce no
+request of any kind: the machine never reports that a turn was checked and found clean.
+
+The question SHALL be built from the local finding records only as the projection `directives` specifies: a fresh
+random id, the epoch, goal, goal version, limit id and type, one evidence label, one reason, and the stretch's two
+times and three counts. The sync pass SHALL serialize nothing else, whatever the session's work-signal choice is, and
+SHALL NOT read the transcript, the reply, a path or a digest while building it. It SHALL keep the question in the
+existing offline queue, send it with its original id, and before each send or retry check again that the session is
+still shared, in the same epoch and on the same goal, dropping it otherwise. A `409` or `400` refusal SHALL drop it
+without a retry; a `429` SHALL wait for the `retry_after` time; an unknown outcome SHALL be retried with the same id.
+
+The machine SHALL keep one local record per question (its id, the finding ids behind it, the limit, the server's
+`expires_at`, and its state) and SHALL end its own wait at `expires_at` without a directive. `align questions` SHALL
+list them offline. `::align question withdraw` and `align questions withdraw <id>` SHALL withdraw the session's waiting
+question, and `::align drift wrong` on a finding behind a waiting question SHALL withdraw that question too; the
+feedback itself stays on the machine and only the withdrawal is sent. Asking SHALL never deny, delay or slow a tool
+call or a turn.
+
+When a question was sent, the local drift notice at the next prompt SHALL add one fixed sentence, shown to the user
+only: `Align asked <owner's first name>, who owns the goal, whether to go on. It sent which limit and when, and
+nothing the agent wrote, no file names and no paths. \`align config questions off\` turns asking off.` The limit check
+itself, its word rule, its caps and its feedback commands are unchanged.
+
+#### Scenario: Private or unshared session
+
+- **WHEN** an unshared session, and a session whose sharing was stopped, each end a turn whose reply crosses a limit of a cached goal
+- **THEN** neither produces a finding upload or a question, and the machine makes zero requests about either session
+
+#### Scenario: Analysis off
+
+- **WHEN** `align config drift off` is set and a shared, bound session's reply crosses a limit twice
+- **THEN** no finding is recorded, no notice is shown and no question is queued; with drift on and `align config questions off`, the notice is shown and no question is queued
+
+#### Scenario: No finding
+
+- **WHEN** a shared, bound session with questions on ends ten turns that cross no limit
+- **THEN** no request about questions leaves the machine, and nothing on the server says those turns were checked
+
+#### Scenario: One question, then quiet
+
+- **WHEN** a shared session bound to a goal with the limit Must not "Drop the old ledger cluster before the cutover." edits a file under that limit's path anchor (a `tool` finding), then crosses the same limit and a second limit in later turns before any answer
+- **THEN** one question is sent after the first turn with evidence `tool` and reason `crossed`; the later findings show their local notices and send nothing; the request body holds no path, file name, reply text or digest
+
+#### Scenario: The session changed before the send
+
+- **WHEN** a question is queued while offline and the developer rebinds the session to another goal before the machine reconnects
+- **THEN** the sync pass drops it unsent and marks the local record `dropped`
+
+### Requirement: One asking path on the machine (proposed)
+
+Status: **PROPOSED, not ratified, and not built** (LIM-2505).
+
+A machine SHALL have one place where a session's open questions live. When the local supervisor is running, the sync
+pass SHALL hand it each question over its private socket, and the supervisor SHALL record it as an escalation for
+that session of a new kind `owner_question`, next to the escalations a worker opens with `align_ask`. Its text is
+written on the machine by Align from the limit and stays in the local ledger. When no supervisor is installed or it is
+not running, the workspace state's local record is the only one, and nothing else changes.
+
+The worker's `align_ask` SHALL stay local: its `question`, `options` and `cwd` are free text, SHALL remain in the
+supervisor's ledger, and SHALL never create or add to a question to a goal's owner. A local supervisor SHALL NOT
+answer for the owner: `align_steer` with `reply_to_escalation_id` naming an `owner_question` escalation SHALL be
+refused with `escalation_not_local`, and only the workspace's answer directive resolves it. A local supervisor MAY
+still send that session its own messages, which are labelled as the supervisor's and are never reported to the
+workspace as an answer.
+
+#### Scenario: Two kinds of open question in one list
+
+- **WHEN** a worker has called `align_ask` with a clarification, and the sync pass has sent a question to the goal's owner for the same session
+- **THEN** `align supervise` lists two open escalations for the session, one `clarification` and one `owner_question`; the server holds one question with no text; and an `align_steer` reply to the `owner_question` is refused `escalation_not_local`
+
+### Requirement: The owner's answer reaches the worker through the mailbox and check-in (proposed)
+
+Status: **PROPOSED, not ratified, and not built** (LIM-2505).
+
+An answer arrives as a directive (`directives`): kind `answer` for Continue, Defer and Dismiss finding, or kind
+`request` with `request.in_answer_to` for Steer and Switch goal. The sync pass SHALL store it once and queue `received`
+as for any directive, and SHALL then choose one delivery channel for that session and never use both:
+
+- **Mailbox.** When the local supervisor is running, knows the session and has steering turned on for it, the sync
+  pass SHALL hand the supervisor one mailbox message for the session (mode `next_turn`, expiring at the question's
+  `expires_at` or, for a request, when the request closes), replying to the session's `owner_question` escalation. The
+  worker receives it where it already receives supervisor messages: in `pending_steering` at its next `align_checkin`,
+  or at its next prompt hook's drain, whichever comes first, and the mailbox's single delivery transition keeps it
+  from arriving twice. The message SHALL be headed as the goal owner's answer from the workspace, with the owner's
+  name, and never as a message from the local supervisor.
+- **Hooks only.** When no supervisor is installed, it is not running, it does not know the session, or steering is not
+  turned on, the `align` hook SHALL deliver the answer once at the session's next `UserPromptSubmit`, never at
+  `PreToolUse`, as "Requests reach a running session at its next prompt" delivers a request.
+
+In both channels the text the model sees SHALL be Align's fixed wording per action, built on the machine from the
+directive's typed fields and the limit text of the goal version the machine holds (the limit is named by type only
+when the machine no longer holds it): for `continue`, that the goal's owner has seen the question and the session may
+carry on under the goal, whose limit still applies; for `defer`, that the owner has seen it and will answer later and
+nothing changes until then; for `dismiss`, that the owner marked the finding as wrong and nothing changes. A Steer or
+Switch goal answer SHALL use the existing request wording for `replan` or `switch_goal`, with one added clause naming
+the limit the question was about, and the owner's note quoted as data after the existing sanitizer. The user SHALL
+always be told, by a `systemMessage` at the next prompt naming who answered and what, whichever channel carried the
+answer to the model.
+
+The machine SHALL queue `applied` for an `answer` directive when the message was drained by `align_checkin` or written
+into a hook response, and not before. For a request the existing receipts apply: the developer's `accepted` or
+`declined`, or the auto-accept of a safe request, and a `switch_goal` never auto-accepted. An answer about a goal the
+session is no longer bound to, or about a limit no longer in the goal version it holds, SHALL reach the user only and
+never the model. A `dismiss` SHALL record the same local feedback as `::align drift wrong` for the findings behind the
+question, for that goal version, and SHALL upload nothing about it. A workspace stop or goal hold SHALL still be
+applied before any answer is delivered, as "Local supervision runs through the existing CLI" requires.
+
+#### Scenario: A headless worker gets the answer at its next check-in
+
+- **WHEN** a worker driven only through MCP has an open `owner_question` escalation, the supervisor has steering on for it, Dana answers Continue on the web, and the machine syncs
+- **THEN** the worker's next `align_checkin` returns one `pending_steering` message headed as Dana's answer from the workspace with `reply_to_escalation_id` set, the escalation reads `answered`, one `applied` receipt is queued after the drain, and a second check-in returns nothing
+
+#### Scenario: Hooks only
+
+- **WHEN** no supervisor is installed, Dana answers Steer with a note, the machine syncs mid-turn, a tool is called and the user then submits two prompts
+- **THEN** `PreToolUse` prints nothing, the first prompt returns a `systemMessage` naming Dana and the replan and one context block with the replan wording, the limit clause and the note quoted as data, the second prompt prints nothing, and the request waits for the developer's accept as any replan does
+
+#### Scenario: Both channels available
+
+- **WHEN** a mailbox message for an answer is pending and the session's prompt hook fires before the worker checks in
+- **THEN** the hook's drain delivers it and marks it delivered, the workspace hook adds only the user's `systemMessage`, and the model sees the answer once
+
+#### Scenario: The answer is about a goal the session left
+
+- **WHEN** Dana answers Continue seconds before Lena rebinds the session to another goal, and the directive arrives after the rebinding
+- **THEN** Lena sees a `systemMessage` that Dana answered a question about the earlier goal, nothing is added to the model's context, and `received` is queued without `applied`
+
+#### Scenario: Dismiss marks the finding wrong on this machine only
+
+- **WHEN** Dana chooses Dismiss finding for a question raised from two `wording` findings
+- **THEN** `align analysis show` lists both findings with wrong feedback for that goal version, a repeat of the same evidence shows no notice, a different crossing sentence for the same limit is still told, and no request carries the feedback
+
 ## Open questions
 
 3. **Latency budget.** The harness `timeout` is 5 s, the internal deadline is 300 ms, and `align doctor` and the
@@ -4159,6 +4306,8 @@ a retry. A reply that arrives after the local permission changes SHALL not be re
 - `packages/align-agent/src/shared/anchors.ts`
 - `packages/align-agent/src/shared/asks.ts`
 - `packages/align-agent/src/shared/drift.ts`
+- `packages/align-agent/src/supervision/engine/mailbox.ts`
+- `packages/align-agent/src/supervision/mcp/tools.ts`
 - `packages/align-agent/src/shared/envelope.ts`
 - `packages/align-agent/src/shared/fsx.ts`
 - `packages/align-agent/src/shared/goaltree.ts`
