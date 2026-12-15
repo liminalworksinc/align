@@ -838,7 +838,13 @@ try {
   const localRun = await mustStart({ ALIGN_DATA_DIR: localDir, ALIGN_LOCAL_CODES_PER_HOUR: String(LOCAL_CEILING) });
   dbFile = path.join(localDir, "v2", "align.sqlite");
   const routes = v2Routes();
-  const probes = await Promise.all(routes.flatMap((r) => [call("anon", "GET", r), call("anon", "POST", r, { body: {} })]));
+  // 20 routes at a time (40 connections). call() sends `connection: close`, so every probe is a new TCP connection; all
+  // routes at once (288 connections for 144 routes) overflows macOS's accept queue (kern.ipc.somaxconn, 128) and the run
+  // dies here with `fetch failed` (ECONNRESET on connect) while the server is healthy. The order of `probes` is unchanged.
+  const probes = [];
+  for (let i = 0; i < routes.length; i += 20) {
+    probes.push(...await Promise.all(routes.slice(i, i + 20).flatMap((r) => [call("anon", "GET", r), call("anon", "POST", r, { body: {} })])));
+  }
   // The old flag answered {"error":"Not found"} from proxy.ts; a route's own 404 is {"error":"not_found"} (or Better Auth's).
   const closed = routes.filter((_, i) => [probes[2 * i], probes[2 * i + 1]].some((r) => r.status === 404 && r.json?.error === "Not found"));
   check(`local: all ${routes.length} v2 paths (/app pages and /api/v2 routes) are served with no flag set`, routes.length >= 40 && closed.length === 0, `closed: ${closed.join(" ")}`);
