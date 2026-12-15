@@ -177,7 +177,10 @@ export default function Home({ me, ws, creation }: { me: Me; ws: string; creatio
         <div className={quietList ? "hidden" : "contents"}>
           <NeedsList ws={ws} me={me.id} selected={review ? `cr:${review.id}` : null} heading={false} onCount={onCount} reloadToken={reloadToken} onItems={setItems} decided={decided} onOutcomeReported={reloadAll} />
         </div>
-        {h?.goal_list_review_due && (
+        {/* Shown once the Needs list above it has been read (its count is known). The Home read lands a moment before
+            the list's own reads, and the link used to appear under the one-line "Reading what needs you…", then drop by
+            the height of the list: a click aimed at it could land on a row that had just taken its place. */}
+        {h?.goal_list_review_due && count.n !== null && (
           <Link href={`/app/w/${ws}/goals?review=1#goal-list-review`} className="inline-flex min-h-[44px] w-fit items-center text-[15px] font-medium text-(--accent-text) underline underline-offset-2">
             Review the goal list
           </Link>
