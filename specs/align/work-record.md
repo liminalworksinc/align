@@ -79,7 +79,6 @@ the period opened, and SHALL NOT be used as the version of work done later in it
 | Names of commands, and their arguments and output | No tier allows it | Never. They stay on the machine |
 | Reply text, diffs, file contents, summaries | No tier allows an automatic send | Never. A person can share a chosen excerpt under tier 4 |
 | Content hash of a file | No tier allows it | Never. File lookup stays on the machine (R8) |
-| The repo a stamp belongs to | Not sent with a stamp | No. It stays in the local stamp; nothing on the server needs it |
 | SHA of a squashed commit, the stamped commits it came from, and how many commits its pull request had | 0, metadata | No. Only where the person turned on pull request linking for that repo (R1) |
 | Pull request number, title, URL and text | No tier allows it | Never. They are used on the machine to find the commits |
 
@@ -94,9 +93,9 @@ that a commit ID can show who wrote the commit to anyone with access to the code
 ### Requirement: The agent records a stamp for each commit a shared session makes
 
 When the align CLI confirms that a shared, bound session made a commit (`local-agent` "Edits seen through tools, the
-shell and git"), it SHALL keep one local stamp: the commit SHA, a stable patch id, the repo id, the spending period id,
-the goal id, the version in context when the commit was made, and the model of the session's last metered request
-before it. A value it can't establish SHALL be stored as unknown, never filled from the goal's current version or from
+shell and git"), it SHALL keep one local stamp: the commit SHA, a stable patch id, the spending period id, the goal id,
+the version in context when the commit was made, and the model of the session's last metered request before it. A value
+it can't establish SHALL be stored as unknown, never filled from the goal's current version or from
 `goal_version_at_start`. It SHALL keep no stamp for a private session, and none where the commit can't be attributed to
 one shared session; it records "ambiguous" locally instead. Computing a patch id reads the diff on the machine, SHALL
 run outside the hooks, and SHALL never delay or block the agent.
