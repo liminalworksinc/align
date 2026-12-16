@@ -81,6 +81,8 @@ export default function Home({ me, ws, creation }: { me: Me; ws: string; creatio
   // NeedsList holds its own reads: a new token reads them again after a decision in the drawer.
   const [reloadToken, setReloadToken] = useState(0);
   const [count, setCount] = useState<{ n: number | null; partial: boolean }>({ n: null, partial: false });
+  const [firstRunSettled, setFirstRunSettled] = useState(false);
+  const onFirstRunSettled = useCallback(() => setFirstRunSettled(true), []);
   const onCount = useCallback((n: number | null, partial: boolean) => setCount({ n, partial }), []);
   const h = d.data ?? (d.status ? UNREAD : null);
   // Read only for the empty state, the one place Home needs the role.
@@ -172,15 +174,16 @@ export default function Home({ me, ws, creation }: { me: Me; ws: string; creatio
         </header>
 
         {/* Only on what was read: an unread Home says nothing about goals or apps, so it can't choose a first-run card. */}
-        {h?.goals && h.apps && <FirstRun ws={ws} onSeen={reloadAll} me={me.id} hasGoals={h.goals.length > 0} creation={creation} />}
+        {h?.goals && h.apps && <FirstRun ws={ws} onSeen={reloadAll} onSettled={onFirstRunSettled} me={me.id} hasGoals={h.goals.length > 0} creation={creation} />}
 
         <div className={quietList ? "hidden" : "contents"}>
           <NeedsList ws={ws} me={me.id} selected={review ? `cr:${review.id}` : null} heading={false} onCount={onCount} reloadToken={reloadToken} onItems={setItems} decided={decided} onOutcomeReported={reloadAll} />
         </div>
         {/* Shown once the Needs list above it has been read (its count is known). The Home read lands a moment before
             the list's own reads, and the link used to appear under the one-line "Reading what needs you…", then drop by
-            the height of the list: a click aimed at it could land on a row that had just taken its place. */}
-        {h?.goal_list_review_due && count.n !== null && (
+            the height of the list: a click aimed at it could land on a row that had just taken its place. The first-run
+            card above both has reads of its own, so the link waits for it as well. */}
+        {h?.goal_list_review_due && count.n !== null && (!h.apps || firstRunSettled) && (
           <Link href={`/app/w/${ws}/goals?review=1#goal-list-review`} className="inline-flex min-h-[44px] w-fit items-center text-[15px] font-medium text-(--accent-text) underline underline-offset-2">
             Review the goal list
           </Link>
