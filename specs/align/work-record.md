@@ -1,6 +1,6 @@
 ---
 name: Work record
-summary: Stamps that tie each commit and PR a shared agent session made to the goal version in its context, and the work record of each shared session per goal version, with a person's review of it and how often work is accepted the first time. Specified, not built.
+summary: Stamps that tie each commit and PR a shared agent session made to the goal version in its context, and the work record of each shared session per goal version, with a person's review of it and the corrections that carry forward into the plan. Specified, not built.
 kind: area
 ---
 
@@ -11,10 +11,9 @@ work. Two features build it, in this order: stamps (LIM-2510), which tie each co
 session had when it was made; then the work record and its review (LIM-2508), which show the work against that version
 and let a person accept it, reject it or ask for changes.
 
-Status: specified, not built, and not authorized to build. Building needs the founder's answers in
-[Ratification register](#ratification-register), a privacy and security review, and a separate go. Where a
-requirement depends on an open answer it says "Proposed" with the register number; the text is the recommendation, not
-a ruling. R5 and R9 were ruled on 2026-12-16; the rest are open. LIM-2508 stays blocked until LIM-2510 is ratified.
+Status: specified, not built, and not authorized to build. The founder ruled all nine questions in
+[Rulings](#rulings) on 2026-12-16. Building still needs a privacy and security review and a separate go. LIM-2508 is
+built after LIM-2510.
 
 This part adds to the existing contracts and overrides none of them. If it conflicts with one, the other part wins:
 `local-agent` "Nothing private leaves the machine" (what may be sent), `transfer-authorization` (how anything above
@@ -32,13 +31,14 @@ The journey the screens below support, in the person's words:
 
 1. **"What did our agents do since I last looked?"** Home's Needs list holds one row per piece of agent work waiting
    on them, ranked with their decisions.
-2. **"Is this safe to accept?"** The row opens a work review over Home: the goal version the work was done under, what
+2. **"Is this what I wanted?"** The row opens a work review over Home: the goal version the work was done under, what
    was reported, what wasn't shared, and the commits it made, each item saying where Align got it.
-3. **"Decide and move on."** Accept, Needs changes or Reject, with an optional note.
+3. **"Fix it once."** Accept, Needs changes or Reject. A note on Needs changes goes to the agent, and a note worth
+   keeping becomes a limit in the plan, so the same correction isn't needed twice.
 4. **"Which agents were on the old plan?"** The Work page groups a session's work by goal version and marks work done
    on a version older than the goal's current one.
-5. **"Are my agents getting better?"** The goal page shows how often work was accepted the first time, with the median
-   review time under it, each with the count behind it.
+5. **"Are my corrections sticking?"** The goal page leads with what was corrected and which corrections became limits.
+   How often work was accepted the first time, and the median review time, sit under it.
 
 What it never says: that work is correct, verified, compliant, or that it followed the plan. A stamp records which
 goal version was in the session's context. It does not show that the agent read, understood or followed it. A decision
@@ -51,9 +51,12 @@ is a person's judgment, recorded.
 | Version in context | The goal version the align CLI had last put in the session's context, which can be older than the goal's current version while a launch is on its way |
 | Stamp | A record that a shared, bound session made a commit while a given goal version was in context, with the model of the request before it |
 | Work item | One shared session's work in one spending period while one goal version was in context (the unit a person reviews) |
-| Ready | A work item that no more work will be added to, or whose developer marked it ready |
+| Ready | A work item that is waiting for a person's review because its version changed, its period ended, it went quiet or its developer marked it |
 | Review | One person's decision on a work item: `accepted`, `needs_changes` or `rejected`, with an optional note |
 | Reviewed by owner | The state of a work item whose current review was recorded by the session's own person. It is never shown as "Accepted" |
+| Correction | A `needs_changes` or `rejected` review |
+| Carried forward | A correction that a person turned into a limit, once a goal version holding that limit is current |
+| Kept judgment | What remains of a review after its session's shared history is deleted |
 | Accepted the first time | A work item whose first review was `accepted` |
 | Review time | For an accepted work item, the time from its latest Ready to the `accepted` review that followed |
 
@@ -71,7 +74,9 @@ the period opened, and SHALL NOT be used as the version of work done later in it
 | Limit findings (finding id, limit id, evidence label, keyed digest) | 2, derived results | No. Only under the rules for derived results |
 | Names of commands, and their arguments and output | No tier allows it | Never. They stay on the machine |
 | Reply text, diffs, file contents, summaries | No tier allows an automatic send | Never. A person can share a chosen excerpt under tier 4 |
-| Content hash of a file | Not settled (R8) | No |
+| Content hash of a file | No tier allows it | Never. File lookup stays on the machine (R8) |
+| SHA of a squashed commit and the stamped commits it came from | 0, metadata | No. Only where the person turned on pull request linking for that repo (R1) |
+| Pull request number, title, URL and text | No tier allows it | Never. They are used on the machine to find the commits |
 
 This table corrects the founder decision of 2026-11-12, which listed file paths and command names as metadata, to the
 tiers on LIM-2510 (2026-12-15). Commit SHAs and patch ids are new kinds of metadata: the build SHALL add them to the
@@ -136,9 +141,9 @@ stamp SHALL answer "no record", never a guess.
 - **WHEN** a stamped commit is rebased, its SHA changes and its patch stays the same
 - **THEN** a lookup by the new SHA answers "no record" and a lookup by patch id finds the stamp
 
-#### Scenario: After a squash merge (Proposed, R1)
+#### Scenario: A squash nobody linked
 
-- **WHEN** three stamped commits are squashed into one whose patch matches none of them
+- **WHEN** three stamped commits are squashed into one and no link was recorded for it
 - **THEN** the squashed commit answers "no record"; the three original commits still look up
 
 #### Scenario: A goal the person can't read
@@ -146,19 +151,42 @@ stamp SHALL answer "no record", never a guess.
 - **WHEN** a member looks up a commit stamped toward a private goal they can't read
 - **THEN** the answer is the same 404 as for a commit with no stamp
 
+### Requirement: Linking a squashed commit through its pull request
+
+A person SHALL be able to turn on pull request linking for a repo on their machine, off by default. While it is on, the
+sync pass SHALL find, for a merged pull request whose commits this machine stamped, the commit it was squashed into,
+using the access to the git host that person already has on that machine. Align SHALL ask for no GitHub access, install
+no GitHub App, and receive no host token. The sync SHALL upload only the squashed commit's SHA and the stamped commits it
+came from, for shared sessions.
+
+A lookup of the squashed commit SHALL return each version in context with how many of the pull request's commits were
+stamped under it and how many have no record, and say "linked through a pull request". Where the host doesn't confirm
+which commits were squashed, no link SHALL be kept; a matching title, time or file is not confirmation. A link follows
+the retention of its stamps. Before this is turned on, the CLI SHALL name the host it will contact.
+
+#### Scenario: A squash that mixes versions and people
+
+- **WHEN** a pull request with two commits stamped under version 3, one under version 4 and one made by hand is squash-merged, with linking on
+- **THEN** a lookup of the squashed commit says version 3 for 2 of 4 commits, version 4 for 1 and no record for 1
+
+#### Scenario: The host can't be reached
+
+- **WHEN** linking is on and the person's access to the host has expired
+- **THEN** no link is recorded, the lookup answers "no record", the agent is not delayed, and `align doctor` says why
+
 ### Requirement: A line for a pull request
 
 `align stamp pr` SHALL print one line built from the local stamps of the commits on the current branch: the goal
 versions in context and how many of the branch's commits have no record. It SHALL print the line for a person to paste,
 post nothing itself, and leave out the goal's title unless the person asks for it, since a pull request can be public.
-Align SHALL add nothing to commits (Proposed, R2).
+Align SHALL add nothing to commits and offer no commit trailer.
 
 #### Scenario: A branch with a gap
 
 - **WHEN** a branch has four commits, three stamped under version 3 and one made by hand
 - **THEN** the line says version 3 was in context for 3 of 4 commits and 1 has no record
 
-### Requirement: Looking up a file stays on the machine (Proposed, R8)
+### Requirement: Looking up a file stays on the machine
 
 `align stamp file <path>` SHALL compare the file's current content with what the CLI recorded locally and answer with
 the version in context when a shared session wrote exactly that content, or "no record". Neither the path nor the
@@ -169,16 +197,26 @@ content hash SHALL be uploaded, and the server SHALL offer no file lookup.
 - **WHEN** a person changes a file after a stamped session wrote it
 - **THEN** `align stamp file` answers "no record" for the new content
 
-### Requirement: How long stamps are kept (Proposed, R3)
+### Requirement: Activity is deleted with its session, and the judgment is kept
 
-Server stamps SHALL live as long as their shared session's history: deleted with it when its person deletes it, and by
-the retention job 13 months after the session ended (`workspaces` "Data retention"). They SHALL NOT use the 24-hour
-activity store.
+Stamps, links and work items SHALL live as long as their session's shared history: deleted with it when its person
+deletes it, and by the retention job 13 months after the session ended (`workspaces` "Data retention"). They SHALL NOT
+use the 24-hour activity store.
+
+A review SHALL then be reduced, in the same transaction, to a kept judgment: the goal and its version, the decision,
+the note, the reviewer, whether it was "Reviewed by owner", the limit it became if any, and the day. The work item,
+session, commits, counts, paths, harness, model and exact time SHALL be gone, and nothing SHALL link back to them.
+Kept judgments SHALL live as long as their goal, readable by the people who may review its work, and follow the
+workspace's rules for former members and purges.
+
+The share previews and the confirmation for deleting shared history SHALL say that reviewers' decisions and notes stay.
+The note field SHALL say "Your note is kept with the goal, even if this session's history is deleted.", since a note can
+repeat what a reviewer saw. The reviewer and workspace owners SHALL be able to delete a note.
 
 #### Scenario: Deleting shared history
 
-- **WHEN** a person deletes a session's shared history
-- **THEN** its stamps, work items and reviews are gone from the server in the same transaction, and a lookup answers as for an unknown commit
+- **WHEN** a person deletes the shared history of a session whose work a lead corrected with a note
+- **THEN** its stamps, links and work items are gone and a lookup answers as for an unknown commit; the goal keeps the lead's decision, note, version and day, and no row ties them to the session or its person
 
 ## Requirements: the work record and its review (LIM-2508)
 
@@ -212,18 +250,26 @@ work item SHALL say findings were not shared. Nothing here SHALL be a reason to 
 - **WHEN** the same session has work signals on and no ban applies
 - **THEN** the path `src/billing.ts` is sent too, and the command's name still is not
 
-### Requirement: Marking work ready (Proposed, R4)
+### Requirement: Marking work ready
 
 A work item SHALL become Ready when a newer version reaches the session's context, when its spending period or sharing
-ends, or when its developer types `::align ready`. The server SHALL record when. If a work item its developer marked
-ready gets more work, it SHALL go back to In progress, keep its earlier reviews marked "before later work", and need
-marking or ending again. A work item that ended SHALL never reopen. One with no files changed and no commits SHALL
-never become something to review.
+ends, when its developer types `::align ready`, or when the server has received nothing new for it for 24 hours. The
+server SHALL record when and which of these it was. The review SHALL show the reason in words, such as "Quiet for a
+day", and never say the agent finished.
 
-#### Scenario: More work after ready
+More work on an item that went quiet or was marked ready SHALL put it back to In progress, keep its earlier reviews
+marked "before later work", and need a new Ready. An item whose version changed or whose period ended SHALL never
+reopen. One with no files changed and no commits SHALL never become something to review.
 
-- **WHEN** a developer types `::align ready`, a reviewer accepts, and the session then commits again under the same version
-- **THEN** the work item reads "In progress", the acceptance is kept as "before later work", and it is not shown as accepted
+#### Scenario: An agent that never stops for good
+
+- **WHEN** a session stays open for three weeks and reports nothing for 24 hours after its last commit
+- **THEN** its work item becomes Ready with the reason "Quiet for a day", with no action from the developer
+
+#### Scenario: More work after a review
+
+- **WHEN** a quiet work item is accepted and the session then commits again under the same version
+- **THEN** it reads "In progress", the acceptance is kept as "before later work", and it is not shown as accepted
 
 ### Requirement: Who may review
 
@@ -257,7 +303,7 @@ token, an agent or a connected app SHALL NOT record a review, whoever it belongs
 - **WHEN** a request to record a review carries a device token, including the only member's own
 - **THEN** it is refused and nothing is recorded
 
-### Requirement: Recording a review (Proposed, R6 and R7)
+### Requirement: Recording a review
 
 `POST /api/v2/workspaces/<ws>/work/<work_item>/reviews` (browser session) with `{decision, note?, revision}` SHALL
 store one review: the reviewer, the time, the decision, the note (at most 280 characters under the rules for people's
@@ -265,7 +311,7 @@ text, shown quoted), the work item and its goal version. `revision` names the st
 changed since, the answer SHALL be 409 `work_changed` and nothing is stored. One review SHALL close the work item. A
 later review by anyone eligible SHALL become its current state, and every earlier one is kept. Leaving without deciding
 SHALL record nothing. A review SHALL write an audit row and a content-free product event, and SHALL NOT change the
-goal, launch or approve a version, merge code, or send anything to the agent.
+goal, launch or approve a version, or merge code. Only a note on Needs changes can reach an agent, as below.
 
 #### Scenario: Accept
 
@@ -277,12 +323,69 @@ goal, launch or approve a version, merge code, or send anything to the agent.
 - **WHEN** a session adds a commit while a reviewer has the work item open, and the reviewer presses Accept
 - **THEN** 409 `work_changed`, nothing is recorded, and the review shows the new state
 
+### Requirement: A correction reaches the agent
+
+When a reviewer records Needs changes with a note, Align SHALL send the note to that work item's session as a request
+(`goals-and-proposals` "Sending a request to a goal's agents"), through a new type, `revise`, that targets exactly one
+session. The button SHALL read **Send changes**, so the person sees it will be sent. The note SHALL arrive at the session's
+next prompt, quoted as data, inside wording Align writes, under the rules requests already follow. One open `revise` per
+session SHALL be allowed, and one session's SHALL NOT block another's on the same goal.
+
+For the reviewer's own session, sending it is the developer's agreement. For someone else's, the agent SHALL act on it
+only after that session's developer accepts, and a decline SHALL show in the review. If the session has ended, is
+stopped or held, or no longer counts toward the goal, the review SHALL still be recorded, say the note was not sent and
+why, and offer **Copy note**. A note on Accept or Reject SHALL be recorded and never sent.
+
+The review SHALL show "Sent, not yet received", "Received by the session" (a receipt) or "Declined by the developer",
+and SHALL never say the agent made the change. This extends the existing request path with one type and its one-per-session rule, and doesn't depend on LIM-2505.
+
+#### Scenario: Own session
+
+- **WHEN** a person working alone records Needs changes with "Keep the old export format" on a session that is still shared
+- **THEN** the review is stored, that session gets the note at its next prompt, and the review reads "Received by the session" once its receipt arrives
+
+#### Scenario: A teammate's session
+
+- **WHEN** a lead sends changes to a teammate's session
+- **THEN** the teammate is told who asked and what for, and the agent doesn't act on it until the teammate accepts
+
+#### Scenario: The session is gone
+
+- **WHEN** the work item's session ended before the review
+- **THEN** the review is stored, nothing is sent, and it says "This session has ended, so your note wasn't sent" with **Copy note**
+
+#### Scenario: Many agents on one goal
+
+- **WHEN** a person sends changes to ten sessions on the same goal in a row
+- **THEN** all ten are sent, none refused because another is waiting
+
+### Requirement: A correction can become a limit
+
+Every correction with a note SHALL offer **Make this a limit**, now and later. It SHALL open the goal's current limits
+plus a new one, with the note as text to edit and its type left to choose, through the paths that exist: the New version
+form for a person who can edit the goal, and a change request for anyone else (`interface` "Limits from pasted meeting
+notes"). Align SHALL write no limit by itself, and the limit SHALL reach agents only in a saved or launched version.
+
+The correction SHALL read "Carried forward in v<n>" only once a version holding that limit is current, and "Proposed as
+a limit" before then. If a later version drops the limit it SHALL read "No longer in the plan". It SHALL never say that
+agents now follow it.
+
+#### Scenario: From a note to every agent
+
+- **WHEN** a goal's owner turns "Keep the old export format" into a `must` limit and saves version 5
+- **THEN** every session on the goal gets version 5 through its usual `goal_version` directive, and the correction reads "Carried forward in v5"
+
+#### Scenario: Proposed but not launched
+
+- **WHEN** a reviewer who doesn't own the goal proposes the limit and nobody has launched it
+- **THEN** the correction reads "Proposed as a limit", and it isn't counted as carried forward
+
 ### Requirement: Agent work in the Needs list
 
 Home's Needs list (`interface` "Workspace Home") SHALL gain the kind "Agent work": one row per Ready work item without
 a review since it last became Ready, for the people who may review it. The row SHALL show the goal's title,
-"<person>'s <harness> session, v<n>" ("Your <harness> session, v<n>" for their own), how long it has waited since Ready, "Agent reported", "On an older version" when
-its version is older than the goal's current one, and one action, **Review work**. Rows SHALL rank after decisions and
+"<person>'s <harness> session, v<n>" ("Your <harness> session, v<n>" for their own), how long it has waited since Ready, "Agent reported", "On an older version" when its
+version is older than the goal's current one, and one action, **Review work**. Rows SHALL rank after decisions and
 budget requests, longest wait first. Limit findings SHALL NOT appear in the row or affect its rank, since Home infers
 nothing about what an agent is doing. When the work items can't be read, Home SHALL name the source and show a partial
 count, as for its other sources.
@@ -300,7 +403,7 @@ The work review SHALL show, in this order:
 2. "What the agent worked on": files changed (the count, and paths when shared), the number of commands, and commits with their stamps;
 3. "Possible limit crossings": each shared finding's limit and evidence label; "Not shared" when findings didn't leave the machine; "None reported" only when findings were shared and empty;
 4. earlier reviews;
-5. **Accept**, **Needs changes** and **Reject**, with an optional note.
+5. **Accept**, **Needs changes** and **Reject**, with an optional note. With a note, Needs changes reads **Send changes**.
 
 Paths SHALL be shown only to people who may see a goal's activity detail (`workspaces` "Goal activity counts").
 Each item SHALL carry one evidence class from `interface`, and missing information SHALL read "Not observed" or "Not
@@ -326,52 +429,57 @@ goal SHALL see only counts per version and state, with no person, session or rev
 - **WHEN** a member who can read the goal but isn't an approver opens the Work page
 - **THEN** they see how many work items each version has in each state, and no one else's session
 
-### Requirement: Accepted the first time, on the goal page
+### Requirement: Corrections that carry forward, on the goal page
 
-The goal page's Agent activity card SHALL add "Agent work reviewed, last 14 days", leading with "Accepted the first
-time: <a> of <n>", where n is the work items whose first review falls in those 14 days and a is those whose first review
-was `accepted`. A later review SHALL NOT change which side a work item counts on. Under it, the card SHALL show "Median
-review time <duration> (<n> accepted)" and how many work items are waiting.
+The goal page's Agent activity card SHALL add "Agent work reviewed, last 14 days", leading with "You corrected <c> of
+<n>. <k> became limits." ("<c> of <n> corrected" when others reviewed too): n is the work items reviewed in those 14
+days, c those with a correction in them, and k those corrections carried forward. Under it, the card SHALL list those
+corrections with their notes, newest first, each with **Make this a limit** or what became of it. Notes SHALL be shown
+only to people who may review the goal's work; other readers see the counts.
 
-Reviews by the session's own person SHALL be counted on their own line, "Reviewed by owner", and never added to other
-people's reviews. A line with nothing in it SHALL be left out, so a person working alone sees one line. Below 5 work
-items a line SHALL show the counts, with no percentage and no median.
+Below the list, smaller, it SHALL show "Accepted the first time: <a> of <m>", where m is the work items whose first
+review falls in those 14 days, then "Median review time <duration> (<n> accepted)" and how many are waiting. A later
+review SHALL NOT change which side of "first time" an item counts on. Reviews by the session's own person SHALL be
+counted on their own line, "Reviewed by owner", and never added to other people's. Below 5 work items a line SHALL show
+counts, with no percentage and no median.
 
-Both numbers describe what reviewers decided, not whether the work was good: accepting without looking raises the first
-and lowers the second. The card SHALL say "Counts what reviewers decided.", SHALL call the unit a piece of agent work,
-not a PR, and SHALL never say "better" or "faster" or compare with anything unless a person recorded a baseline.
+With no corrections it SHALL say "Nothing corrected in the last 14 days.", never that the work was good. These numbers
+describe what reviewers did, and the card SHALL say "Counts what reviewers decided." It SHALL call the unit a piece of
+agent work, not a PR, and never say "better", "faster" or that agents learned.
 
 #### Scenario: A person working alone
 
-- **WHEN** the only reviewer first accepted 9 of their own 12 reviewed work items and asked for changes on 3
-- **THEN** the card shows one line, "Reviewed by owner", with "Accepted the first time: 9 of 12"
+- **WHEN** the only reviewer reviewed 12 of their own work items, first accepted 9, corrected 3 and turned 2 of those notes into limits that are now current
+- **THEN** the card leads with "You corrected 3 of 12. 2 became limits.", lists the three notes with **Make this a limit** on the third, and shows "Reviewed by owner" with "Accepted the first time: 9 of 12" below
 
 #### Scenario: Changes, then accepted
 
-- **WHEN** a work item's first review is Needs changes and a later review of it is Accept
-- **THEN** it counts among the reviewed and not among those accepted the first time
+- **WHEN** a work item's first review is Needs changes and a later one is Accept
+- **THEN** it counts as corrected, and not as accepted the first time
 
-#### Scenario: Too few to summarize
+#### Scenario: Everything accepted
 
-- **WHEN** 4 work items were reviewed in the last 14 days
-- **THEN** the card shows the counts, with no percentage and no median
+- **WHEN** 12 work items were accepted with no correction
+- **THEN** the card says "Nothing corrected in the last 14 days." and "Accepted the first time: 12 of 12", with no praise
 
-## Ratification register
+## Rulings
 
-R5 and R9 are ruled. Each of the others needs the founder's answer before the requirement that depends on it is built;
-the recommendation is what the text above assumes.
+Founder rulings of 2026-12-16. The first version is for a person running many agents alone.
 
-| # | Question | Ruling or recommendation | Trade-off |
+| # | Question | Ruling | Known cost |
 | --- | --- | --- | --- |
-| R1 | What should a squashed commit answer? | "No record". Match by SHA and patch id only, and use the PR line to cover the branch before the squash | Linking a squash to its commits needs GitHub access or a guess |
-| R2 | Should Align offer a commit trailer? | No. Offer only the PR line, pasted by a person | A trailer survives outside Align, but marks every commit and can be forged |
-| R3 | How long are stamps, work items and reviews kept? | As long as the session's shared history, at most 13 months after the session ends; deleting the history deletes all three | Keeping reviews after a deletion gives a longer audit trail, but the person can no longer remove their history |
-| R4 | When is work Ready, and can it reopen? | When the version changes, the period ends or the developer says so. Only work the developer marked by hand reopens | Never reopening is simpler, but an acceptance could then cover work nobody saw |
-| R5 | Who may review, and what if nobody else can? | **Ruled 2026-12-16.** The goal's approvers and workspace owners. A person may review their own work when nobody else can, shown as "Reviewed by owner" | Someone working alone can finish the loop, and their review is never mistaken for a second person's |
-| R6 | Does one review close the work? | Yes. A later review replaces the state and the history is kept | Requiring several reviews belongs to Feature E (LIM-2512) and slows the first version |
-| R7 | Which decisions are there? | Accept, Needs changes and Reject. Leaving it undecided records nothing, and no decision messages the agent | A Defer button adds a state to track; messaging the agent needs the Lane C path (LIM-2505) |
-| R8 | Can a file be looked up without sending its path? | Only on the machine that made it | A server lookup needs content hashes, which let anyone holding a copy test whether a file exists |
-| R9 | What is the headline measure? | **Ruled 2026-12-16.** How often agent work is accepted the first time, with review time under it, per piece of agent work | Work redone in a new work item after Needs changes counts as a new piece, so the number can read higher than a person's sense of it |
+| R1 | What should a squashed commit answer? | Link it through its pull request, from the developer's own machine | Works only where a person turned it on and has access to the host. Otherwise it answers "no record" |
+| R2 | Should Align offer a commit trailer? | No. A person can paste a PR line | The link to the plan doesn't travel inside git |
+| R3 | How long are records kept? | Activity goes with the session's shared history. The reviewer's judgment stays with the goal | A note can repeat something a deleted session showed, so people are told before they write or share |
+| R4 | When is work Ready, and can it reopen? | When the version changes, the period ends, the developer says so, or after a quiet day. Quiet or marked work reopens | A day can pass before finished work shows up |
+| R5 | Who may review? | The goal's approvers and workspace owners. Your own work only when nobody else can, shown as "Reviewed by owner" | A solo review is never evidence of a second person's check |
+| R6 | Does one review close the work? | Yes. A later one replaces the state and the history is kept | Requiring several reviewers is left to Feature E (LIM-2512) |
+| R7 | Which decisions are there, and where does the note go? | Accept, Needs changes and Reject. A Needs changes note is sent to the agent | A new request type to build. An ended session can't receive it |
+| R8 | Can a file be looked up? | Only on the machine that made it | A teammate can't look it up from theirs |
+| R9 | What does the goal page lead with? | Corrections, and which became limits. First-time acceptance and review time sit under it | It asks more of the reader than one score. It replaces the same day's earlier ruling |
+
+Still open for the privacy and security review: whether notes may be kept after a deletion in every sharing preset,
+which hosts pull request linking may contact, and whether a `revise` note needs a recent sign-in to send.
 
 ## Limits this spec doesn't change
 
