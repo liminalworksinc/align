@@ -218,7 +218,7 @@ export default function People({ me, ws }: { me: Me; ws: string }) {
   const del = useAction();
   const wsName = d.data?.workspace.name ?? "this workspace";
   const membersMaySendHandoffInvites =
-    d.data?.members_may_send_handoff_invites ?? d.data?.workspace.members_may_send_handoff_invites ?? true;
+    d.data?.members_may_send_handoff_invites ?? d.data?.workspace.members_may_send_handoff_invites ?? false;
   const teamsOf = (userId: string) => d.data?.teams.filter((t) => t.members.some((m) => m.id === userId)) ?? [];
 
   return (
@@ -237,9 +237,9 @@ export default function People({ me, ws }: { me: Me; ws: string }) {
         <div className="flex flex-col gap-4">
           {owner && <SharingRestrictions ws={ws} />}
           {owner && (
-            <Panel title="Teammate Inbox handoff invites">
+            <Panel title="Inviting people from outside">
               <p className="mb-2 text-[14px] text-(--text-2)">
-                Allow workspace members to generate shareable Teammate Inbox handoff invite links. Workspace owners can always send handoff invites.
+                Only owners can invite people who are not in this workspace. If you let members do it too, a member&apos;s <code>align ask</code> link can add someone new. Members can always send requests to people already here.
               </p>
               <label className="flex min-h-[44px] items-center gap-2 text-[14px] text-(--text-1)">
                 <input
@@ -256,7 +256,7 @@ export default function People({ me, ws }: { me: Me; ws: string }) {
                     );
                   }}
                 />
-                <span>Members may send Teammate Inbox handoff invites</span>
+                <span>Members may invite people from outside</span>
               </label>
               {handoffPolicy.reauth && (
                 <SignInAgain me={me} next={`/app/w/${ws}/people`}>

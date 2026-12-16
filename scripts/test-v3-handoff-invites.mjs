@@ -118,7 +118,7 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     await stop();
 
     await start(false, { relay: false });
-    assert.equal(read("PRAGMA user_version")[0].user_version, 39);
+    assert.equal(read("PRAGMA user_version")[0].user_version, 40);
     const r404Api = await request("GET", `/api/v2/v3/relay/handoff-invites/${"A".repeat(43)}`);
     assert.equal(r404Api.status, 404);
     const r404Page = await request("GET", `/app/h/${"A".repeat(43)}`);
@@ -128,7 +128,7 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
 
   await t.test("create -> metadata GET -> atomic accept -> upload & claim, with zero bytes at rest", async () => {
     await start(false, { relay: true });
-    assert.equal(read("PRAGMA user_version")[0].user_version, 39);
+    assert.equal(read("PRAGMA user_version")[0].user_version, 40);
 
     const codePayload = "diff --git a/src/auth.ts b/src/auth.ts\n+export const rateLimit = 60;\n";
     const digest = sha(codePayload);
@@ -482,20 +482,23 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
       });
     assert.equal(viewerAttempt.status, 404);
 
-    // 4. Workspace policy: default members_may_send_handoff_invites = true allows member Bob to invite Eve.
+    // 4. Only owners invite people from outside, unless an owner lets members do it too.
     const detailBefore = expect(await request("GET", `/api/v2/workspaces/${ws}`, undefined, alice), 200);
-    assert.equal(detailBefore.workspace.members_may_send_handoff_invites, true);
+    assert.equal(detailBefore.workspace.members_may_send_handoff_invites, false);
+    const fromBob = { action: "review", summary: "Review API routes", payload_digest: digest, payload_bytes: bytes };
+    const joined = (who) => read("SELECT COUNT(*) AS n FROM v2_members WHERE ws_id = ? AND user_id = ?", ws, who.id)[0].n;
+    const refused = await invite(deviceBob, bobKey, { ...fromBob, recipient_email: eve.email });
+    assert.deepEqual([refused.status, refused.json?.error], [403, "handoff_invites_disabled"]);
+    assert.equal(read("SELECT COUNT(*) AS n FROM v2_invites WHERE ws_id = ? AND email = ?", ws, eve.email)[0].n, 0);
 
-    const bobInvite = expect(
-      await invite(deviceBob, bobKey, {
-          recipient_email: eve.email,
-          action: "review",
-          summary: "Review API routes",
-          payload_digest: digest,
-          payload_bytes: bytes,
-        }),
-      201,
-    );
+    // Someone already in the workspace is not an outsider: a member's request reaches them either way.
+    const toAlice = expect(await invite(deviceBob, bobKey, { ...fromBob, recipient_email: alice.email }), 201);
+    assert.equal(expect(await request("GET", `/api/v2/v3/relay/handoff-invites/${toAlice.token}`), 200).state, "pending");
+    expect(await post(`/api/v2/v3/relay/handoff-invites/${toAlice.token}`, { decision: "accept" }, alice), 200);
+
+    expect(await request("PATCH", `/api/v2/workspaces/${ws}`, { members_may_send_handoff_invites: true }, alice), 200);
+    const bobInvite = expect(await invite(deviceBob, bobKey, { ...fromBob, recipient_email: eve.email }), 201);
+    assert.equal(expect(await request("GET", `/api/v2/v3/relay/handoff-invites/${bobInvite.token}`), 200).state, "pending");
 
     // Non-owner cannot toggle members_may_send_handoff_invites (403); owner updates via PATCH /api/v2/workspaces/:ws.
     const memberToggle = await request("PATCH", `/api/v2/workspaces/${ws}`, { members_may_send_handoff_invites: false }, bob);
@@ -521,6 +524,13 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     assert.equal(blockedAccept.status, 403);
     assert.equal(blockedAccept.json?.error, "handoff_invites_disabled");
     assert.equal(read("SELECT COUNT(*) AS n FROM v2_members WHERE ws_id = ? AND user_id = ?", ws, eve.id)[0].n, 0);
+
+    // A waiting invite works again if an owner lets members invite, until it runs out.
+    const setting = (on) => request("PATCH", `/api/v2/workspaces/${ws}`, { members_may_send_handoff_invites: on }, alice);
+    expect(await setting(true), 200);
+    assert.equal(expect(await request("GET", `/api/v2/v3/relay/handoff-invites/${bobInvite.token}`), 200).state, "pending");
+    expect(await setting(false), 200);
+    assert.equal(joined(eve), 0);
 
     const ownerStillAllowed = expect(
       await invite(deviceAlice, aliceKey, {
