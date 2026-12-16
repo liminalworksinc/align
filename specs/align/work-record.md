@@ -30,10 +30,10 @@ review, and nothing else.
 The journey the screens below support, in the person's words:
 
 1. **"What did our agents do since I last looked?"** Home's Needs list holds one row per piece of agent work waiting
-   on them, ranked with their decisions.
-2. **"Is this what I wanted?"** The row opens a work review over Home: the goal version the work was done under, what
-   was reported, what wasn't shared, and the commits it made, each item saying where Align got it.
-3. **"Fix it once."** Accept, Needs changes or Reject. A note on Needs changes goes to the agent, and a note worth
+   on them, ranked with their decisions, each naming the session so two agents on one goal can be told apart.
+2. **"Is this what I wanted?"** The row opens a work review over Home: the limits the agent had, how to
+   see the code on their own machine, what was reported, and what wasn't shared, each item saying where Align got it.
+3. **"Fix it once."** Accept, Needs changes or Reject. Needs changes takes a note, which goes to the agent, and a note worth
    keeping becomes a limit in the plan, so the same correction isn't needed twice.
 4. **"Which agents were on the old plan?"** The Work page groups a session's work by goal version and marks work done
    on a version older than the goal's current one.
@@ -52,7 +52,7 @@ is a person's judgment, recorded.
 | Stamp | A record that a shared, bound session made a commit while a given goal version was in context, with the model of the request before it |
 | Work item | One shared session's work in one spending period while one goal version was in context (the unit a person reviews) |
 | Ready | A work item that is waiting for a person's review because its version changed, its period ended, it went quiet or its developer marked it |
-| Review | One person's decision on a work item: `accepted`, `needs_changes` or `rejected`, with an optional note |
+| Review | One person's decision on a work item: `accepted`, `needs_changes` with a note, or `accepted` or `rejected` with an optional one |
 | Reviewed by owner | The state of a work item whose current review was recorded by the session's own person. It is never shown as "Accepted" |
 | Correction | A `needs_changes` or `rejected` review |
 | Carried forward | A correction that a person turned into a limit, once a goal version holding that limit is current |
@@ -307,7 +307,8 @@ token, an agent or a connected app SHALL NOT record a review, whoever it belongs
 
 `POST /api/v2/workspaces/<ws>/work/<work_item>/reviews` (browser session) with `{decision, note?, revision}` SHALL
 store one review: the reviewer, the time, the decision, the note (at most 280 characters under the rules for people's
-text, shown quoted), the work item and its goal version. `revision` names the state the reviewer saw; if the work item
+text, shown quoted), the work item and its goal version. `needs_changes` without a note that has text in it SHALL be
+400 `note_required` and store nothing, since an agent can't act on it; `accepted` and `rejected` need none. `revision` names the state the reviewer saw; if the work item
 changed since, the answer SHALL be 409 `work_changed` and nothing is stored. One review SHALL close the work item. A
 later review by anyone eligible SHALL become its current state, and every earlier one is kept. Leaving without deciding
 SHALL record nothing. A review SHALL write an audit row and a content-free product event, and SHALL NOT change the
@@ -318,6 +319,11 @@ goal, launch or approve a version, or merge code. Only a note on Needs changes c
 - **WHEN** a goal's lead accepts a Ready work item of a teammate's session
 - **THEN** the review is stored with the lead, the time and `accepted`, its review time runs from its latest Ready to that review, and it no longer waits on anyone
 
+#### Scenario: Needs changes with nothing to say
+
+- **WHEN** a reviewer presses Needs changes with an empty note
+- **THEN** nothing is recorded, the note field gets the focus, and it says "Say what needs to change. The agent gets this note."
+
 #### Scenario: The work moved while it was open
 
 - **WHEN** a session adds a commit while a reviewer has the work item open, and the reviewer presses Accept
@@ -325,16 +331,17 @@ goal, launch or approve a version, or merge code. Only a note on Needs changes c
 
 ### Requirement: A correction reaches the agent
 
-When a reviewer records Needs changes with a note, Align SHALL send the note to that work item's session as a request
+When a reviewer records Needs changes, Align SHALL send the note to that work item's session as a request
 (`goals-and-proposals` "Sending a request to a goal's agents"), through a new type, `revise`, that targets exactly one
-session. The button SHALL read **Send changes**, so the person sees it will be sent. The note SHALL arrive at the session's
+session. Once there is a note the button SHALL read **Send changes**, so the person sees it will be sent. The note SHALL arrive at the session's
 next prompt, quoted as data, inside wording Align writes, under the rules requests already follow. One open `revise` per
 session SHALL be allowed, and one session's SHALL NOT block another's on the same goal.
 
 For the reviewer's own session, sending it is the developer's agreement. For someone else's, the agent SHALL act on it
 only after that session's developer accepts, and a decline SHALL show in the review. If the session has ended, is
 stopped or held, or no longer counts toward the goal, the review SHALL still be recorded, say the note was not sent and
-why, and offer **Copy note**. A note on Accept or Reject SHALL be recorded and never sent.
+why, and offer **Copy note**. When that is already known, the review SHALL say so above the note field before the person
+writes, and the button SHALL read **Save changes**. A note on Accept or Reject SHALL be recorded and never sent.
 
 The review SHALL show "Sent, not yet received", "Received by the session" (a receipt) or "Declined by the developer",
 and SHALL never say the agent made the change. This extends the existing request path with one type and its one-per-session rule, and doesn't depend on LIM-2505.
@@ -354,10 +361,53 @@ and SHALL never say the agent made the change. This extends the existing request
 - **WHEN** the work item's session ended before the review
 - **THEN** the review is stored, nothing is sent, and it says "This session has ended, so your note wasn't sent" with **Copy note**
 
+#### Scenario: Known before writing
+
+- **WHEN** a reviewer opens work whose session has ended
+- **THEN** the review says "This session has ended, so it can't get your note. You can copy it after you save." and the button never reads Send changes
+
 #### Scenario: Many agents on one goal
 
 - **WHEN** a person sends changes to ten sessions on the same goal in a row
 - **THEN** all ten are sent, none refused because another is waiting
+
+### Requirement: Changing a decision takes the note back
+
+While a `revise` request is open, a later review of the same work item SHALL cancel it in the same transaction
+(`goals-and-proposals`, cancelling a request), and a later Needs changes SHALL send its own note after that, so a
+session never holds two. Before the person decides again, the review SHALL show the note already sent and its state.
+
+Afterwards it SHALL say what happened to the earlier note: "Your note was taken back before the agent got it." only
+when no receipt had arrived, otherwise "The agent already had your note. It's being told you took it back, but it may
+have acted on it." It SHALL never say that any work was undone. Both reviews and both notes SHALL be kept.
+
+#### Scenario: Accepted after all
+
+- **WHEN** a person sends changes, the session receives the note, and the person then accepts the work
+- **THEN** the session gets a cancellation at its next prompt, the review says the agent already had the note, and the first correction stays in the record
+
+### Requirement: Seeing the code
+
+The review SHALL offer **See the code** with one command to copy, `align work show <work_item>`. On the machine that did
+the work it SHALL print the folder, the commits and their diffs from the local git repository, offline, and upload
+nothing. The review SHALL also give `git show <commit> …` for anyone with a clone of the repository. Every commit in a
+command SHALL be checked to be 7 to 64 hexadecimal characters first, and one that isn't SHALL be left out, so nothing a
+device reports can add to what a person runs. Align SHALL show no diff in the web app.
+
+No decision SHALL be emphasized before the person has copied a command or written a note:
+See the code is the screen's one primary action, then Accept once a command was copied, and Send changes
+or Save changes whenever there is a note. Every decision SHALL stay available throughout. Align SHALL NOT record
+whether a command was copied, show it to anyone, or treat it as proof that the code was read.
+
+#### Scenario: Counts only
+
+- **WHEN** a reviewer opens work with no paths and no commit subjects shared
+- **THEN** the command is there to copy, and running it on the machine that did the work shows the diffs there
+
+#### Scenario: Another machine
+
+- **WHEN** `align work show` runs where that work isn't recorded
+- **THEN** it says so, exits with an error, and suggests the `git show` command in a clone
 
 ### Requirement: A correction can become a limit
 
@@ -365,6 +415,9 @@ Every correction with a note SHALL offer **Make this a limit**, now and later. I
 plus a new one, with the note as text to edit and its type left to choose, through the paths that exist: the New version
 form for a person who can edit the goal, and a change request for anyone else (`interface` "Limits from pasted meeting
 notes"). Align SHALL write no limit by itself, and the limit SHALL reach agents only in a saved or launched version.
+
+After saving, the page SHALL say "Version <n> is saved. Sessions on this goal get it at their next turn." or that the
+change was proposed and to whom, and offer **Review the next one** when work is waiting.
 
 The correction SHALL read "Carried forward in v<n>" only once a version holding that limit is current, and "Proposed as
 a limit" before then. If a later version drops the limit it SHALL read "No longer in the plan". It SHALL never say that
@@ -383,12 +436,18 @@ agents now follow it.
 ### Requirement: Agent work in the Needs list
 
 Home's Needs list (`interface` "Workspace Home") SHALL gain the kind "Agent work": one row per Ready work item without
-a review since it last became Ready, for the people who may review it. The row SHALL show the goal's title,
-"<person>'s <harness> session, v<n>" ("Your <harness> session, v<n>" for their own), how long it has waited since Ready, "Agent reported", "On an older version" when its
+a review since it last became Ready, for the people who may review it. The row SHALL lead with the session, so rows on
+one goal differ: its title when that was shared, otherwise "<person>'s <harness> session" ("Your <harness> session" for
+their own), always with when it started. Then it SHALL show the goal's title and "v<n>", how long it has waited since Ready, "Agent reported", "On an older version" when its
 version is older than the goal's current one, and one action, **Review work**. Rows SHALL rank after decisions and
 budget requests, longest wait first. Limit findings SHALL NOT appear in the row or affect its rank, since Home infers
 nothing about what an agent is doing. When the work items can't be read, Home SHALL name the source and show a partial
 count, as for its other sources.
+
+#### Scenario: Three sessions on one goal
+
+- **WHEN** three sessions on "Customers can export their invoices" are Ready and only one shares its title
+- **THEN** that row leads with its title and the others with their harness, and each says when its session started
 
 #### Scenario: The read fails
 
@@ -399,11 +458,20 @@ count, as for its other sources.
 
 The work review SHALL show, in this order:
 
-1. the goal and the version in context, with "Newer version v<m> since <time>" when there is one;
-2. "What the agent worked on": files changed (the count, and paths when shared), the number of commands, and commits with their stamps;
-3. "Possible limit crossings": each shared finding's limit and evidence label; "Not shared" when findings didn't leave the machine; "None reported" only when findings were shared and empty;
-4. earlier reviews;
-5. **Accept**, **Needs changes** and **Reject**, with an optional note. With a note, Needs changes reads **Send changes**.
+1. the session, named as in the Needs list, the goal and the version in context, and whether the session has ended;
+2. "Limits the agent had": the limits of that version, then under "Added since, so the agent didn't have these" any limit
+   a newer version added, with its version, and any it dropped. When the limits are the same it SHALL say "Newer version
+   v<m>. Its limits are the same.";
+3. **See the code**;
+4. "What the agent worked on": files changed (the count, and paths when shared), the number of commands, and commits with
+   their stamps;
+5. "Possible limit crossings": each shared finding's limit and evidence label; "Not shared" when findings didn't leave the
+   machine; "None reported" only when findings were shared and empty;
+6. earlier reviews, with any note already sent and its state;
+7. the note and **Accept**, **Needs changes** and **Reject**, which SHALL stay in reach without scrolling.
+
+Listing limits SHALL NOT suggest the work was checked against them. A newer version is not a fault in the work, and the
+review SHALL NOT call it one.
 
 Paths SHALL be shown only to people who may see a goal's activity detail (`workspaces` "Goal activity counts").
 Each item SHALL carry one evidence class from `interface`, and missing information SHALL read "Not observed" or "Not
@@ -415,6 +483,11 @@ says, and it SHALL work at 390 px and by keyboard.
 
 - **WHEN** a reviewer opens the work of a session with work signals off and no findings shared
 - **THEN** they see counts and commits, "paths aren't shared" and "Possible limit crossings: Not shared", and can still decide
+
+#### Scenario: A limit added after the work
+
+- **WHEN** a person saves version 4 with a new limit while work done under version 3 waits
+- **THEN** that work reads "On an older version", and its review names the new limit under "Added since, so the agent didn't have these"
 
 ### Requirement: Work on the Work page
 
@@ -433,8 +506,10 @@ goal SHALL see only counts per version and state, with no person, session or rev
 
 The goal page's Agent activity card SHALL add "Agent work reviewed, last 14 days", leading with "You corrected <c> of
 <n>. <k> became limits." ("<c> of <n> corrected" when others reviewed too): n is the work items reviewed in those 14
-days, c those with a correction in them, and k those corrections carried forward. Under it, the card SHALL list those
-corrections with their notes, newest first, each with **Make this a limit** or what became of it. Notes SHALL be shown
+days, c those with a correction in them, and k those of the c with a correction carried forward. Under it, the card SHALL list
+those c work items, newest first, one entry each, so the list always matches the count. An entry SHALL show its
+corrections' notes, each with **Make this a limit** or what became of it, or "Rejected without a note". An item accepted
+later SHALL stay, marked "accepted later". Notes SHALL be shown
 only to people who may review the goal's work; other readers see the counts.
 
 Below the list, smaller, it SHALL show "Accepted the first time: <a> of <m>", where m is the work items whose first
@@ -455,7 +530,12 @@ agent work, not a PR, and never say "better", "faster" or that agents learned.
 #### Scenario: Changes, then accepted
 
 - **WHEN** a work item's first review is Needs changes and a later one is Accept
-- **THEN** it counts as corrected, and not as accepted the first time
+- **THEN** it counts as corrected, stays in the list marked "accepted later", and doesn't count as accepted the first time
+
+#### Scenario: Rejected without a note
+
+- **WHEN** one of three corrected work items was rejected with no note
+- **THEN** the headline says 3 and the list has three entries, that one reading "Rejected without a note"
 
 #### Scenario: Everything accepted
 
@@ -474,7 +554,7 @@ Founder rulings of 2026-12-16. The first version is for a person running many ag
 | R4 | When is work Ready, and can it reopen? | When the version changes, the period ends, the developer says so, or after a quiet day. Quiet or marked work reopens | A day can pass before finished work shows up |
 | R5 | Who may review? | The goal's approvers and workspace owners. Your own work only when nobody else can, shown as "Reviewed by owner" | A solo review is never evidence of a second person's check |
 | R6 | Does one review close the work? | Yes. A later one replaces the state and the history is kept | Requiring several reviewers is left to Feature E (LIM-2512) |
-| R7 | Which decisions are there, and where does the note go? | Accept, Needs changes and Reject. A Needs changes note is sent to the agent | A new request type to build. An ended session can't receive it |
+| R7 | Which decisions are there, and where does the note go? | Accept, Needs changes and Reject. Needs changes requires a note, which is sent to the agent, and a later decision takes it back | A new request type to build. An ended session can't receive it, and an agent may act before a note is taken back |
 | R8 | Can a file be looked up? | Only on the machine that made it | A teammate can't look it up from theirs |
 | R9 | What does the goal page lead with? | Corrections, and which became limits. First-time acceptance and review time sit under it | It asks more of the reader than one score. It replaces the same day's earlier ruling |
 
