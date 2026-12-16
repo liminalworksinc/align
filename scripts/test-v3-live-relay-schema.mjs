@@ -985,9 +985,10 @@ test("relay registration persists key_alg and assurance, rejects ed25519 claimin
 
 test("an email code makes an account for an outsider only on an invite that can be accepted", async () => {
   const { createJiti } = await import(createRequire(import.meta.url).resolve("jiti"));
-  const { mayCreateByEmailCode } = await createJiti(import.meta.url, { alias: { "@/": new URL("../", import.meta.url).pathname } })
-    .import(new URL("../lib/v2/auth.ts", import.meta.url).pathname);
-  const before = { HOSTED: process.env.HOSTED, ALIGN_CREATION: process.env.ALIGN_CREATION };
+  const jiti = createJiti(import.meta.url, { alias: { "@/": new URL("../", import.meta.url).pathname } });
+  const { mayCreateByEmailCode } = await jiti.import(new URL("../lib/v2/auth.ts", import.meta.url).pathname);
+  const { checkMemberCap } = await jiti.import(new URL("../lib/v2/creation.ts", import.meta.url).pathname);
+  const before = { HOSTED: process.env.HOSTED, ALIGN_CREATION: process.env.ALIGN_CREATION, ALIGN_MAX_MEMBERS: process.env.ALIGN_MAX_MEMBERS };
   process.env.HOSTED = "1";
   process.env.ALIGN_CREATION = "codes";
   const [now, later] = [Date.now(), Date.now() + 3_600_000];
@@ -1011,9 +1012,13 @@ test("an email code makes an account for an outsider only on an invite that can 
     handoffInvite("owner", "ann", "fromowner@example.test");
     assert.equal(mayCreateByEmailCode("fromowner@example.test"), true);
 
+    // Two members and two waiting invites: a member's invite takes a place only while it can be accepted.
+    process.env.ALIGN_MAX_MEMBERS = "5";
     handoffInvite("member", "bo", "frommember@example.test");
     assert.equal(mayCreateByEmailCode("frommember@example.test"), false);
+    assert.doesNotThrow(() => checkMemberCap("ws_one", true));
     setting(1);
+    assert.throws(() => checkMemberCap("ws_one", true), /limit of 5 members/);
     assert.equal(mayCreateByEmailCode("frommember@example.test"), true);
     // Before migration 40 the setting is not read: owners only.
     db.exec("PRAGMA user_version = 39");

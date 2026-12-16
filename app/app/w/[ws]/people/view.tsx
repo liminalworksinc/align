@@ -239,7 +239,7 @@ export default function People({ me, ws }: { me: Me; ws: string }) {
           {owner && (
             <Panel title="Inviting people from outside">
               <p className="mb-2 text-[14px] text-(--text-2)">
-                Only owners can invite people who are not in this workspace. If you let members do it too, a member&apos;s <code>align ask</code> link can add someone new. Members can always send requests to people already here.
+                Only owners can invite people who are not in this workspace. If you let members do it too, the people they invite with <code>align ask</code> can create an account and join this workspace as members. Members can always send requests to people already here.
               </p>
               <label className="flex min-h-[44px] items-center gap-2 text-[14px] text-(--text-1)">
                 <input
