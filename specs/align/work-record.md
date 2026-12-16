@@ -1,6 +1,6 @@
 ---
 name: Work record
-summary: Stamps that tie each commit and PR a shared agent session made to the goal version in its context, and the work record of each shared session per goal version, with a review by the goal's approvers and the review time it measures. Specified, not built.
+summary: Stamps that tie each commit and PR a shared agent session made to the goal version in its context, and the work record of each shared session per goal version, with a person's review of it and how often work is accepted the first time. Specified, not built.
 kind: area
 ---
 
@@ -9,12 +9,12 @@ kind: area
 What each shared agent session did while a given goal version was in its context, and a person's decision on that
 work. Two features build it, in this order: stamps (LIM-2510), which tie each commit and PR to the goal version the
 session had when it was made; then the work record and its review (LIM-2508), which show the work against that version
-and let the goal's approvers accept it, reject it or ask for changes.
+and let a person accept it, reject it or ask for changes.
 
 Status: specified, not built, and not authorized to build. Building needs the founder's answers in
 [Ratification register](#ratification-register), a privacy and security review, and a separate go. Where a
 requirement depends on an open answer it says "Proposed" with the register number; the text is the recommendation, not
-a ruling. LIM-2508 stays blocked until LIM-2510 is ratified.
+a ruling. R5 and R9 were ruled on 2026-12-16; the rest are open. LIM-2508 stays blocked until LIM-2510 is ratified.
 
 This part adds to the existing contracts and overrides none of them. If it conflicts with one, the other part wins:
 `local-agent` "Nothing private leaves the machine" (what may be sent), `transfer-authorization` (how anything above
@@ -22,8 +22,13 @@ metadata is authorized), `workspaces` (sessions, spending periods, retention) an
 
 ## Who it is for and the journey
 
-The first buyer is the engineering lead of a small AI-native team (5 to 50 people, three or more coding agents). The
-journey the screens below support, in the person's words:
+The first user is a person running many coding agents alone, who today checks their work by hand (founder ruling of
+2026-12-16; it replaces the engineering lead as the first user in the ruling of 2026-11-12). They are the goal's owner,
+the sessions' owner and the only reviewer, so the record has to be complete for one person. A lead reviewing a team's
+agents comes next and uses the same work items, reviews and screens: adding a second eligible person changes who may
+review, and nothing else.
+
+The journey the screens below support, in the person's words:
 
 1. **"What did our agents do since I last looked?"** Home's Needs list holds one row per piece of agent work waiting
    on them, ranked with their decisions.
@@ -32,7 +37,8 @@ journey the screens below support, in the person's words:
 3. **"Decide and move on."** Accept, Needs changes or Reject, with an optional note.
 4. **"Which agents were on the old plan?"** The Work page groups a session's work by goal version and marks work done
    on a version older than the goal's current one.
-5. **"Is this paying off?"** The goal page shows the median review time with the count behind it.
+5. **"Are my agents getting better?"** The goal page shows how often work was accepted the first time, with the median
+   review time under it, each with the count behind it.
 
 What it never says: that work is correct, verified, compliant, or that it followed the plan. A stamp records which
 goal version was in the session's context. It does not show that the agent read, understood or followed it. A decision
@@ -47,6 +53,8 @@ is a person's judgment, recorded.
 | Work item | One shared session's work in one spending period while one goal version was in context (the unit a person reviews) |
 | Ready | A work item that no more work will be added to, or whose developer marked it ready |
 | Review | One person's decision on a work item: `accepted`, `needs_changes` or `rejected`, with an optional note |
+| Reviewed by owner | The state of a work item whose current review was recorded by the session's own person. It is never shown as "Accepted" |
+| Accepted the first time | A work item whose first review was `accepted` |
 | Review time | For an accepted work item, the time from its latest Ready to the `accepted` review that followed |
 
 A spending period (its wire name is an epoch) follows a binding, not a goal version. Launching a version does not open
@@ -217,23 +225,36 @@ never become something to review.
 - **WHEN** a developer types `::align ready`, a reviewer accepts, and the session then commits again under the same version
 - **THEN** the work item reads "In progress", the acceptance is kept as "before later work", and it is not shown as accepted
 
-### Requirement: Who may review (Proposed, R5)
+### Requirement: Who may review
 
 A review SHALL be recorded only by someone in the goal's approval set or a workspace owner, who can also read the goal
-(founder decision of 2026-11-12). Nobody SHALL review their own session's work, the goal's owner included. With nobody
-else eligible, the work item SHALL stay Ready and say "Nobody else can review this yet", and SHALL never count as
-accepted. A viewer SHALL get 403 `read_only`, another member 403 `not_approver`, the session's person 403 `own_work`,
-and a person who can't read the goal 404. Every route SHALL go through `lib/v2/policy.ts`. A device token, an agent or
-a connected app SHALL NOT record a review.
+(founder decision of 2026-11-12). The session's own person MAY review their work only when they are one of those people
+and nobody else is (founder ruling of 2026-12-16). Their review SHALL be stored as their own and shown as "Reviewed by
+owner" with the decision, never as "Accepted". The server SHALL decide this when the review is recorded. If someone
+else becomes eligible later, earlier reviews SHALL keep their label and work still waiting SHALL wait for that person.
 
-#### Scenario: Own session
+A viewer SHALL get 403 `read_only`, another member 403 `not_approver`, the session's person 403 `own_work` when someone
+else may review, and a person who can't read the goal 404. Every route SHALL go through `lib/v2/policy.ts`. A device
+token, an agent or a connected app SHALL NOT record a review, whoever it belongs to.
 
-- **WHEN** the goal's owner tries to review a work item of their own session
-- **THEN** 403 `own_work`
+#### Scenario: Working alone
+
+- **WHEN** the only member of a workspace accepts the work of their own session from the web
+- **THEN** the review is stored as their own, the work item reads "Reviewed by owner: accepted", and it no longer waits on anyone
+
+#### Scenario: Own session on a team
+
+- **WHEN** a goal's owner tries to review their own session's work and the goal's team has another lead who can read the goal
+- **THEN** 403 `own_work`, and the work waits for the lead
+
+#### Scenario: A second person joins
+
+- **WHEN** a person has reviewed their own work alone, and another workspace owner then joins
+- **THEN** the earlier work still reads "Reviewed by owner", and the next Ready work item waits for the new owner
 
 #### Scenario: An agent tries to accept its own work
 
-- **WHEN** a request to record a review carries a device token
+- **WHEN** a request to record a review carries a device token, including the only member's own
 - **THEN** it is refused and nothing is recorded
 
 ### Requirement: Recording a review (Proposed, R6 and R7)
@@ -260,7 +281,7 @@ goal, launch or approve a version, merge code, or send anything to the agent.
 
 Home's Needs list (`interface` "Workspace Home") SHALL gain the kind "Agent work": one row per Ready work item without
 a review since it last became Ready, for the people who may review it. The row SHALL show the goal's title,
-"<person>'s <harness> session, v<n>", how long it has waited since Ready, "Agent reported", "On an older version" when
+"<person>'s <harness> session, v<n>" ("Your <harness> session, v<n>" for their own), how long it has waited since Ready, "Agent reported", "On an older version" when
 its version is older than the goal's current one, and one action, **Review work**. Rows SHALL rank after decisions and
 budget requests, longest wait first. Limit findings SHALL NOT appear in the row or affect its rank, since Home infers
 nothing about what an agent is doing. When the work items can't be read, Home SHALL name the source and show a partial
@@ -295,7 +316,8 @@ says, and it SHALL work at 390 px and by keyboard.
 ### Requirement: Work on the Work page
 
 The Work page SHALL list a goal's work items grouped by goal version, newest first, each with its state: "In progress",
-"Waiting for review", "Accepted", "Needs changes" or "Rejected" (with the reviewer and time), and "On an older version"
+"Waiting for review", "Accepted", "Needs changes", "Rejected" (with the reviewer and time) or "Reviewed by owner" (with
+the decision and time), and "On an older version"
 where it applies. A person SHALL see rows for their own sessions and for work they may review. Any other reader of the
 goal SHALL see only counts per version and state, with no person, session or reviewer named.
 
@@ -304,34 +326,52 @@ goal SHALL see only counts per version and state, with no person, session or rev
 - **WHEN** a member who can read the goal but isn't an approver opens the Work page
 - **THEN** they see how many work items each version has in each state, and no one else's session
 
-### Requirement: Review time on the goal page (Proposed, R9)
+### Requirement: Accepted the first time, on the goal page
 
-The goal page's Agent activity card SHALL add "Agent work reviewed, last 14 days": "<a> accepted, <w> waiting, <r>
-needs changes or rejected" and "Median review time <duration> (<n> accepted)". Below 5 accepted work items it SHALL show
-the counts and no median. It SHALL call the number review time per piece of agent work, not per PR, and never say
-"faster" or compare it with anything unless a person recorded a baseline.
+The goal page's Agent activity card SHALL add "Agent work reviewed, last 14 days", leading with "Accepted the first
+time: <a> of <n>", where n is the work items whose first review falls in those 14 days and a is those whose first review
+was `accepted`. A later review SHALL NOT change which side a work item counts on. Under it, the card SHALL show "Median
+review time <duration> (<n> accepted)" and how many work items are waiting.
+
+Reviews by the session's own person SHALL be counted on their own line, "Reviewed by owner", and never added to other
+people's reviews. A line with nothing in it SHALL be left out, so a person working alone sees one line. Below 5 work
+items a line SHALL show the counts, with no percentage and no median.
+
+Both numbers describe what reviewers decided, not whether the work was good: accepting without looking raises the first
+and lowers the second. The card SHALL say "Counts what reviewers decided.", SHALL call the unit a piece of agent work,
+not a PR, and SHALL never say "better" or "faster" or compare with anything unless a person recorded a baseline.
+
+#### Scenario: A person working alone
+
+- **WHEN** the only reviewer first accepted 9 of their own 12 reviewed work items and asked for changes on 3
+- **THEN** the card shows one line, "Reviewed by owner", with "Accepted the first time: 9 of 12"
+
+#### Scenario: Changes, then accepted
+
+- **WHEN** a work item's first review is Needs changes and a later review of it is Accept
+- **THEN** it counts among the reviewed and not among those accepted the first time
 
 #### Scenario: Too few to summarize
 
-- **WHEN** 4 work items were accepted in the last 14 days
-- **THEN** the card shows the counts and no median
+- **WHEN** 4 work items were reviewed in the last 14 days
+- **THEN** the card shows the counts, with no percentage and no median
 
 ## Ratification register
 
-Each needs the founder's answer before the requirement that depends on it is built. The recommendation is what the
-text above assumes.
+R5 and R9 are ruled. Each of the others needs the founder's answer before the requirement that depends on it is built;
+the recommendation is what the text above assumes.
 
-| # | Question | Recommendation | What the other choice costs |
+| # | Question | Ruling or recommendation | Trade-off |
 | --- | --- | --- | --- |
 | R1 | What should a squashed commit answer? | "No record". Match by SHA and patch id only, and use the PR line to cover the branch before the squash | Linking a squash to its commits needs GitHub access or a guess |
 | R2 | Should Align offer a commit trailer? | No. Offer only the PR line, pasted by a person | A trailer survives outside Align, but marks every commit and can be forged |
 | R3 | How long are stamps, work items and reviews kept? | As long as the session's shared history, at most 13 months after the session ends; deleting the history deletes all three | Keeping reviews after a deletion gives a longer audit trail, but the person can no longer remove their history |
 | R4 | When is work Ready, and can it reopen? | When the version changes, the period ends or the developer says so. Only work the developer marked by hand reopens | Never reopening is simpler, but an acceptance could then cover work nobody saw |
-| R5 | Who may review, and what if nobody else can? | The goal's approvers and workspace owners, never your own work. With nobody else, it stays waiting | Letting a solo owner accept their own work makes solo use complete, but acceptance then means less |
+| R5 | Who may review, and what if nobody else can? | **Ruled 2026-12-16.** The goal's approvers and workspace owners. A person may review their own work when nobody else can, shown as "Reviewed by owner" | Someone working alone can finish the loop, and their review is never mistaken for a second person's |
 | R6 | Does one review close the work? | Yes. A later review replaces the state and the history is kept | Requiring several reviews belongs to Feature E (LIM-2512) and slows the first version |
 | R7 | Which decisions are there? | Accept, Needs changes and Reject. Leaving it undecided records nothing, and no decision messages the agent | A Defer button adds a state to track; messaging the agent needs the Lane C path (LIM-2505) |
 | R8 | Can a file be looked up without sending its path? | Only on the machine that made it | A server lookup needs content hashes, which let anyone holding a copy test whether a file exists |
-| R9 | What does review time measure? | One piece of agent work, from its latest Ready to acceptance | Per PR matches the 2026-11-12 wording, but needs a reliable link from PR to work, which squashing breaks |
+| R9 | What is the headline measure? | **Ruled 2026-12-16.** How often agent work is accepted the first time, with review time under it, per piece of agent work | Work redone in a new work item after Needs changes counts as a new piece, so the number can read higher than a person's sense of it |
 
 ## Limits this spec doesn't change
 
