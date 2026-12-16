@@ -11,11 +11,11 @@ work. Two features build it, in this order: stamps (LIM-2510), which tie each co
 session had when it was made; then the work record and its review (LIM-2508), which show the work against that version
 and let a person accept it, reject it or ask for changes.
 
-Status: specified, not built. The founder ruled on all twelve questions in [Rulings](#rulings) on 2026-12-16, the last
-three after an independent privacy and security review of this spec the same day. On the same day the founder approved
+Status: specified, not built. The founder ruled on all thirteen questions in [Rulings](#rulings) on 2026-12-16, the last
+four after an independent privacy and security review of this spec the same day. On the same day the founder approved
 building the stamps (LIM-2510) as a draft PR; merging, deploying and publishing it each need a separate go, and so does
-building the review (LIM-2508). The founder approved the privacy policy wording the same day; each part is published
-with the feature it describes, not before. LIM-2508 is built after LIM-2510.
+building the review (LIM-2508). The privacy policy wording is on LIM-2508; each part is published with the feature it
+describes, after the founder approves its final text. LIM-2508 is built after LIM-2510.
 
 This part adds to the existing contracts and overrides none of them. If it conflicts with one, the other part wins:
 `local-agent` "Nothing private leaves the machine" (what may be sent), `transfer-authorization` (how anything above
@@ -72,20 +72,22 @@ the period opened, and SHALL NOT be used as the version of work done later in it
 
 | Data | Tier (`local-agent`) | Sent by default for a shared session |
 | --- | --- | --- |
-| Commit SHA, patch id (the server stores only a keyed form), repo id, spending period id, goal id, goal version, model, times | 0, metadata | Yes |
+| Commit SHA, a fingerprint of the change (git patch id; the server stores only a keyed form), spending period id, goal id, goal version, model, times | 0, metadata | Yes |
 | Counts of files changed, commands run and commits made | 0, metadata | Yes |
 | Repo-relative paths, commit subjects, task labels, branch name | 1, work signals | No. Only with work signals on for that session and no workspace ban |
 | Limit findings (finding id, limit id, evidence label, keyed digest) | 2, derived results | No. Only under the rules for derived results |
 | Names of commands, and their arguments and output | No tier allows it | Never. They stay on the machine |
 | Reply text, diffs, file contents, summaries | No tier allows an automatic send | Never. A person can share a chosen excerpt under tier 4 |
 | Content hash of a file | No tier allows it | Never. File lookup stays on the machine (R8) |
+| The repo a stamp belongs to | Not sent with a stamp | No. It stays in the local stamp; nothing on the server needs it |
 | SHA of a squashed commit, the stamped commits it came from, and how many commits its pull request had | 0, metadata | No. Only where the person turned on pull request linking for that repo (R1) |
 | Pull request number, title, URL and text | No tier allows it | Never. They are used on the machine to find the commits |
 
 This table corrects the founder decision of 2026-11-12, which listed file paths and command names as metadata, to the
 tiers on LIM-2510 (2026-12-15). Commit SHAs and patch ids are new kinds of metadata: the build SHALL add them to the
-tier table, the share previews, `docs/RETENTION.md` and the trust documents before any is sent. A commit SHA
-identifies a commit to anyone who can read the repository, so previews SHALL say so.
+tier table, the share previews, `docs/RETENTION.md` and the trust documents before any is sent. The notice and the
+previews SHALL say "a fingerprint of the change (git patch id)" and "the goal version the agent had in context", and
+that a commit ID can show who wrote the commit to anyone with access to the code.
 
 ## Requirements: stamps (LIM-2510)
 
@@ -118,6 +120,45 @@ run outside the hooks, and SHALL never delay or block the agent.
 
 - **WHEN** a commit could belong to either of two shared sessions working in the same folder
 - **THEN** no stamp is kept or sent, and a local lookup says the commit's session is ambiguous
+
+### Requirement: Nothing new is recorded until the person accepts the notice that describes it
+
+Sharing a session or a folder was agreed to under a notice that didn't mention commits. So a share or folder rule made
+under an older notice SHALL record no stamps, not even locally, and SHALL read no diff for a patch id, until the person
+accepts the notice that describes them (founder decision of 2026-12-16). Only commits made after that count. Earlier ones
+are never filled in, and a lookup of one answers "no record".
+
+The CLI SHALL keep, on each machine and for each workspace, which notice the person accepted and when. Until they answer,
+new sessions under an old share or rule SHALL say at their start, in one line the developer sees and the agent doesn't,
+that Align can now record commits and how to read the notice. Everything they already share SHALL go on as before. "No"
+SHALL be remembered and not asked again until a later notice describes something more; the person can still accept later.
+
+Only the person can accept: typed in the session as `::align`, which never reaches the model, or at a prompt in their own
+terminal. The CLI SHALL refuse it when it runs without a terminal or inside an agent's shell (`local-agent` lists how that
+is recognized), with or without `--yes`. Nobody else can accept for them, a workspace owner included.
+
+The same holds for the rest of this part's new data: work items SHALL NOT be kept or sent before the person accepts a
+notice that describes them. A notice for stamps alone SHALL NOT cover them. Pull request linking keeps its own setting.
+
+#### Scenario: Upgrading with an old share
+
+- **WHEN** a person with a folder rule from before stamps existed updates the CLI, and a session in that folder makes two commits, then the person accepts the notice and the session makes a third
+- **THEN** usage is shared throughout, no local or server row exists for the first two commits, and the third has a stamp
+
+#### Scenario: Declining
+
+- **WHEN** that person answers no
+- **THEN** no stamp is kept or sent, no diff is read, their sessions stay shared as before, and later sessions don't ask again
+
+#### Scenario: An agent tries to accept
+
+- **WHEN** an agent runs the accept command in its shell with `--yes`
+- **THEN** it is refused, the notice stays unanswered, and commits still get no stamp
+
+#### Scenario: A notice that describes only stamps
+
+- **WHEN** a person accepted the notice for stamps and then updates to a version that keeps work items
+- **THEN** stamps go on, and no work item is kept or sent until they accept the notice that describes those
 
 ### Requirement: Stamps leave the machine as metadata only
 
@@ -214,8 +255,8 @@ Which host it may contact:
   moved, `align doctor` SHALL say so and tell the person to update the remote.
 
 The server SHALL accept a link only from a device whose own shared sessions stamped every commit the link names, in the
-same workspace and repo. A link SHALL add to other devices' links for that commit and never replace them or a stamp.
-It is `agent_reported`, like a stamp.
+same workspace. A link SHALL add to other devices' links for that commit and never replace them or a stamp. It is
+`agent_reported`, like a stamp.
 
 A lookup of the squashed commit SHALL return each version in context with how many of the pull request's commits were
 stamped under it and how many have no record, and say "linked through a pull request". When devices report different
@@ -297,7 +338,7 @@ under Regulated "Your note is deleted if this session's history is deleted. Your
 goal's owner and workspace owners SHALL be able to delete a note.
 
 Before any stamp or review is stored, the build SHALL add these to `docs/RETENTION.md`, the privacy policy in
-`docs/trust/` (in the wording the founder approved on LIM-2508), and the `workspaces` requirements "Data retention" and
+`docs/trust/` (in the wording the founder approves on LIM-2508), and the `workspaces` requirements "Data retention" and
 "Account deletion":
 
 | Data | Kept | Then |
@@ -742,6 +783,7 @@ Founder rulings of 2026-12-16. The first version is for a person running many ag
 | R10 | Is a reviewer's note kept after the session is deleted? | Yes, except under the Regulated preset, where the note's text is deleted and the decision stays | Under Regulated, a correction that never became a limit is lost with its session |
 | R11 | Does sending a Needs changes note need a recent sign-in? | Yes, from the last 15 minutes | A long review session asks for a sign-in again |
 | R12 | Is a reviewer told when someone replaces their Reject or Needs changes? | Yes, including that their note was taken back | One more line on their Home |
+| R13 | Must people who already share accept a new notice before Align records their commits? | Yes. Nothing is recorded, even locally, until they do | Stamps start later for existing users, and some will never turn them on |
 
 ## What is new to build
 
@@ -751,7 +793,7 @@ None of this exists today. Everything else named in this part does.
 | --- | --- |
 | Routes | `GET …/stamps`, `POST …/work/<work_item>/reviews`, uploads for stamps, links and work items, and reads for work items, reviews and kept judgments |
 | Tables | Stamps, links, work items, reviews and kept judgments, in a new migration |
-| Commands | `align stamp <sha>`, `align stamp pr`, `align stamp file <path>`, `align work show <work_item>`, the setting for pull request linking, and `::align ready` |
+| Commands | `align stamp <sha>`, `align stamp pr`, `align stamp file <path>`, `align work show <work_item>`, the setting for pull request linking, accepting or declining the notice, and `::align ready` |
 | Request type | `revise`, with its own limit, one open per session, who can see it and who can cancel it |
 | Server key | The per-workspace key for patch ids |
 
