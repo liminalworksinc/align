@@ -4,7 +4,8 @@
 //
 // Forwards stdin to align-d and prints what it returns. If align-d is unreachable the hook fails open, except that a
 // pause latch mirrored to ~/.align/latches still denies tool calls and prompts (fail closed), and the v3 gate, which
-// is decided in this process, still stops the few tool calls it is about.
+// is decided in this process, still stops the few tool calls it is about. With --observe, a call that a block rule could
+// cover is also not run when the service gives no usable answer.
 // Imports only Node built-ins so it starts fast. The gate's own modules are loaded for a tool call only, and only
 // once v3 has a directory in this Align home.
 import crypto from "node:crypto";
@@ -12,10 +13,13 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, blockRuleWaitMs, inputFolders } from "./block-rules.ts";
 import { localPauseReason } from "./pause.ts";
 import { gateArmed } from "./v3/armed.ts";
 
 const [harness = "", event = "", mode, observationHome] = process.argv.slice(2);
+const DEADLINE_MS = Number(process.env.ALIGN_HOOK_DEADLINE_MS || 300);
+const startedAt = performance.now();
 const PORT = Number(process.env.ALIGN_PORT) || 4199;
 const TIMEOUT = Number(process.env.ALIGN_HOOK_TIMEOUT_MS) || 2500;
 // ALIGN_HOME, else the home this installed hook lives in (<home>/bin/current/hook.js), else ~/.align.
@@ -70,6 +74,14 @@ function sessionOf(body: Buffer): string | null {
   return null;
 }
 
+function foldersOf(body: Buffer): string[] {
+  try {
+    return inputFolders(JSON.parse(body.toString("utf8")));
+  } catch {
+    return [];
+  }
+}
+
 function pausedReason(session: string | null): string | null {
   if (!session) return null;
   const f = path.join(HOME, "latches", `${crypto.createHash("sha256").update(session).digest("hex").slice(0, 32)}.json`);
@@ -122,20 +134,22 @@ if (mode === "--observe" && harness === "antigravity" && observationHome) {
   let paused = localPauseReason(observationHome, sessionId);
   // Decided before the collector is asked anything, so it holds when the collector is down or slow.
   const gate = await gateReason(observationHome, body);
+  const preTool = event === "PreToolUse";
+  const mustCheck = preTool && !paused && !gate && blockRuleMayApply(observationHome, sessionId, foldersOf(body));
   let reply;
   try {
     const { observeHook, acknowledgeSteering } = await import("./workspace-hook.ts");
-    const preTool = event === "PreToolUse";
     const steerable = preTool || event === "PreInvocation" || event === "Stop";
-    reply = await observeHook(socketPath, harness, event, body.length ? body.toString("utf8") : "{}", paused ? "pause" : gate ? "gate" : null, true, preTool, steerable && !paused && !gate);
+    reply = await observeHook(socketPath, harness, event, body.length ? body.toString("utf8") : "{}", paused ? "pause" : gate ? "gate" : null, true, preTool, steerable && !paused && !gate,
+      mustCheck ? blockRuleWaitMs(DEADLINE_MS, performance.now() - startedAt) : undefined);
     if (reply?.offer) confirm = acknowledgeSteering.bind(null, socketPath, reply.offer.token);
   } catch {
-    /* The agent keeps working if its collector is down. */
+    /* The agent keeps working if its collector is down, unless a block rule was left unchecked. */
   }
   paused ||= localPauseReason(observationHome, sessionId);
-  const preTool = event === "PreToolUse";
   const offer = !paused && !gate && reply?.offer && reply.offer.text.length <= 9000 ? reply.offer : null;
-  const reason = paused || gate || reply?.denial || (preTool && offer?.mode === "mid_turn_interrupt" ? offer.text : null);
+  const unchecked = mustCheck && !reply?.checked ? UNCHECKED_BLOCK_RULE : null;
+  const reason = paused || gate || reply?.denial || unchecked || (preTool && offer?.mode === "mid_turn_interrupt" ? offer.text : null);
   if (preTool && reason) output = { decision: "deny", reason };
   const context = paused || (offer?.mode !== "stop_gate" ? offer?.text : null);
   if (event === "PreInvocation" && context) output = { injectSteps: [{ systemMessage: { systemMessage: context } }] };

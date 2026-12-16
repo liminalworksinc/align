@@ -3,11 +3,15 @@ import { loadManifests } from "./manifest.ts";
 import { layout } from "../paths.ts";
 import { acknowledgeSteering, observeHook } from "../workspace-hook.ts";
 import { parseHookInput } from "../hooks/handler.ts";
+import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, blockRuleWaitMs } from "../block-rules.ts";
 import { localPauseReason } from "../pause.ts";
 import { gateArmed } from "../v3/armed.ts";
 import { gateCall } from "../v3/gate-local.ts";
 
+const DEADLINE_MS = Number(process.env.ALIGN_HOOK_DEADLINE_MS || 300);
+
 export async function adapterHook(home: string, operatorHome: string, args: string[]): Promise<void> {
+  const startedAt = performance.now();
   if (args.length !== 2) throw new Error("Usage: align supervise adapter-hook <adapter-id> <event>");
   const [id, event] = args;
   const state = layout(home);
@@ -32,15 +36,18 @@ export async function adapterHook(home: string, operatorHome: string, args: stri
   // The v3 gate is decided here, so it holds while the supervisor is offline.
   const gate = preTool && gateArmed(home)
     ? gateCall(home, { tool_name: normalized.tool_name ?? null, tool_input: normalized.tool_input, cwd: normalized.cwd ?? process.cwd() }) : null;
+  const mustCheck = preTool && !paused && !gate && blockRuleMayApply(home, normalized.session_id, normalized.cwd ? [normalized.cwd] : []);
   let reply;
   try {
-    reply = await observeHook(state.socket, id, event, raw, paused ? "pause" : gate ? "gate" : null, recordsCompletion, preTool, !paused && !gate);
+    reply = await observeHook(state.socket, id, event, raw, paused ? "pause" : gate ? "gate" : null, recordsCompletion, preTool, !paused && !gate,
+      mustCheck ? blockRuleWaitMs(DEADLINE_MS, performance.now() - startedAt) : undefined);
   } catch {
     /* An offline supervisor cannot add context to the hook. */
   }
   paused ||= localPauseReason(home, normalized.session_id);
-  const offer = paused || gate || reply?.denial ? undefined : reply?.offer;
-  const denial = gate || reply?.denial || ((preTool || normalized.event === "prompt") ? paused : null)
+  const unchecked = mustCheck && !reply?.checked ? UNCHECKED_BLOCK_RULE : null;
+  const offer = paused || gate || reply?.denial || unchecked ? undefined : reply?.offer;
+  const denial = gate || reply?.denial || ((preTool || normalized.event === "prompt") ? paused : null) || unchecked
     || (preTool && offer?.mode === "mid_turn_interrupt" ? offer.text : null);
   const context = (normalized.event === "pre_invocation" ? paused : null) || offer?.text;
   if (denial) output = { decision: "deny", deny: true, reason: denial };

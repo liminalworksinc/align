@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { copyDir, jsonText, readJsonObject, writeAtomic } from "./fsx.ts";
 import { detectHarnesses, harnessPaths, hooksObject, stripHooks } from "./install.ts";
 import { layout } from "../paths.ts";
+import { removeBlockRecord } from "../engine/block-record.ts";
 import { installService, launchdPlist, serviceFile, systemdUnit, UNIFIED_LABEL, uninstallService } from "./service.ts";
 import { withWakePath } from "../engine/wake.ts";
 import { detected, loadManifests, renderMcpEntry, type Manifest } from "../adapters/manifest.ts";
@@ -549,6 +550,7 @@ export async function uninstallUnified(home: string, env: NodeJS.ProcessEnv): Pr
   }
   if (pluginBytes) fs.unlinkSync(plugin);
   if (bridge) fs.unlinkSync(bridgeFile(home));
+  removeBlockRecord(home);
   if (overrides) fs.unlinkSync(ingressOverridesFile(home));
   if (unit && regular(unit.file)) {
     uninstallService(expected.kind, unit.file, { unload: env.ALIGN_NO_SERVICE !== "1", label: UNIFIED_LABEL });

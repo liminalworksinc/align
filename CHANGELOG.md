@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-16: Block rules when the service does not answer
+
+- `align supervise` block rules now stop an action when Align could not check it: the hook waits longer for the local service, inside its 300 ms deadline, and if there is still no usable answer the action is not run and the agent is told why. Rules that only warn, and sessions no block rule names, behave as before. Cursor now follows block rules too. Restart the Align background service after upgrading for this to take effect.
+
 ## 2026-12-14: align CLI 0.4.0
 
 - Bumped the `align` CLI to `0.4.0`. It adds `align audit` (below). The published release, the Homebrew formula, the pinned installer version and the site's release links still point at `agent-v0.3.0` until `agent-v0.4.0` is published with its checksums.
