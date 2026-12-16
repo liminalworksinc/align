@@ -1,197 +1,355 @@
 ---
 name: Work record
-summary: Stamps that tie each commit, PR and file a shared agent session made to the plan version in force, and the work record of each shared session per plan version, with a review by the goal's approvers and the review time it measures. Specified, not built.
+summary: Stamps that tie each commit and PR a shared agent session made to the goal version in its context, and the work record of each shared session per goal version, with a review by the goal's approvers and the review time it measures. Specified, not built.
 kind: area
 ---
 
 # Work record
 
-What each shared agent session did under each approved plan version, and a person's decision on that work. Two
-features build it, in this order: stamps (LIM-2510), which tie each commit, PR and file an agent made to the plan
-version in force when it made it; then the work record and its review (LIM-2508), which show the work against that
-version and let the goal's approvers accept, reject or ask for changes.
+What each shared agent session did while a given goal version was in its context, and a person's decision on that
+work. Two features build it, in this order: stamps (LIM-2510), which tie each commit and PR to the goal version the
+session had when it was made; then the work record and its review (LIM-2508), which show the work against that version
+and let the goal's approvers accept it, reject it or ask for changes.
 
-Status: specified, not built. Founder decisions of 2026-11-12 (recorded on LIM-2508) govern the buyer, the privacy
-default and who decides. Building starts after v2 is live for testers.
+Status: specified, not built, and not authorized to build. Building needs the founder's answers in
+[Ratification register](#ratification-register), a privacy and security review, and a separate go. Where a
+requirement depends on an open answer it says "Proposed" with the register number; the text is the recommendation, not
+a ruling. LIM-2508 stays blocked until LIM-2510 is ratified.
+
+This part adds to the existing contracts and overrides none of them. If it conflicts with one, the other part wins:
+`local-agent` "Nothing private leaves the machine" (what may be sent), `transfer-authorization` (how anything above
+metadata is authorized), `workspaces` (sessions, spending periods, retention) and `interface` (evidence classes, Home).
 
 ## Who it is for and the journey
 
 The first buyer is the engineering lead of a small AI-native team (5 to 50 people, three or more coding agents). The
-promise this part serves: "See what every agent on your team did, across Claude Code and Codex, against the plan you
-approved." Its measure of value is review time per agent PR: from the moment an agent's work is ready to the moment a
-person accepts it.
-
-The journey the screens below support, in the person's words:
+journey the screens below support, in the person's words:
 
 1. **"What did our agents do since I last looked?"** Home's Needs list holds one row per piece of agent work waiting
-   on them, ranked with their decisions. Nothing new to learn: it is the list they already work from.
-2. **"Is this safe to accept?"** The row opens a work review drawer over Home, built like the change request review
-   drawer: the plan version the work was done under, what the agent worked on, what may have drifted from that plan,
-   and the commits and PRs it made, each item saying where Align got it.
-3. **"Decide and move on."** Accept, Needs changes or Reject, with an optional note, in the drawer. The row greys
-   out in place, like a decided change request.
-4. **"Which agents are on the old plan?"** The Work page's sessions panel shows each session's work grouped by plan
-   version, with work done on a version older than the goal's current one marked as such.
-5. **"Is this paying off?"** The goal page shows the median review time over the last 14 days, as a count-backed
-   number, so the person can see whether review is getting faster.
+   on them, ranked with their decisions.
+2. **"Is this safe to accept?"** The row opens a work review over Home: the goal version the work was done under, what
+   was reported, what wasn't shared, and the commits it made, each item saying where Align got it.
+3. **"Decide and move on."** Accept, Needs changes or Reject, with an optional note.
+4. **"Which agents were on the old plan?"** The Work page groups a session's work by goal version and marks work done
+   on a version older than the goal's current one.
+5. **"Is this paying off?"** The goal page shows the median review time with the count behind it.
 
-What it never says: that an agent's work is correct, verified, compliant or that it followed the plan. A stamp
-records which plan version was in force. A drift flag says the work may have drifted. A decision is a person's
-judgment, recorded.
+What it never says: that work is correct, verified, compliant, or that it followed the plan. A stamp records which
+goal version was in the session's context. It does not show that the agent read, understood or followed it. A decision
+is a person's judgment, recorded.
 
 ## Vocabulary
 
 | Term | Meaning |
 | --- | --- |
-| Stamp | A record that a commit, PR or file was made by a shared session while a given plan version (goal version) was in its context, and with which model |
-| Work item | One shared session's work under one binding epoch, so under one plan version of one goal (the unit a person reviews) |
-| Ready | A work item whose epoch ended (the session switched goal, its goal got a new launched version and the session moved on, it was stopped or ended) or whose developer marked it ready with `::align ready` |
-| Drift flag | A stretch of a work item that the align CLI's word rules found may cross one of the goal version's limits (the local drift notice, `local-agent`) |
+| Version in context | The goal version the align CLI had last put in the session's context, which can be older than the goal's current version while a launch is on its way |
+| Stamp | A record that a shared, bound session made a commit while a given goal version was in context, with the model of the request before it |
+| Work item | One shared session's work in one spending period while one goal version was in context (the unit a person reviews) |
+| Ready | A work item that no more work will be added to, or whose developer marked it ready |
 | Review | One person's decision on a work item: `accepted`, `needs_changes` or `rejected`, with an optional note |
-| Review time | For a work item that was accepted, the time from Ready to the first `accepted` review |
+| Review time | For an accepted work item, the time from its latest Ready to the `accepted` review that followed |
+
+A spending period (its wire name is an epoch) follows a binding, not a goal version. Launching a version does not open
+a new one, so one spending period can hold work under several versions. `goal_version_at_start` is the version when
+the period opened, and SHALL NOT be used as the version of work done later in it.
+
+## What leaves the machine
+
+| Data | Tier (`local-agent`) | Sent by default for a shared session |
+| --- | --- | --- |
+| Commit SHA, patch id, repo id, spending period id, goal id, goal version, model, times | 0, metadata | Yes |
+| Counts of files changed, commands run and commits made | 0, metadata | Yes |
+| Repo-relative paths, commit subjects, task labels, branch name | 1, work signals | No. Only with work signals on for that session and no workspace ban |
+| Limit findings (finding id, limit id, evidence label, keyed digest) | 2, derived results | No. Only under the rules for derived results |
+| Names of commands, and their arguments and output | No tier allows it | Never. They stay on the machine |
+| Reply text, diffs, file contents, summaries | No tier allows an automatic send | Never. A person can share a chosen excerpt under tier 4 |
+| Content hash of a file | Not settled (R8) | No |
+
+This table corrects the founder decision of 2026-11-12, which listed file paths and command names as metadata, to the
+tiers on LIM-2510 (2026-12-15). Commit SHAs and patch ids are new kinds of metadata: the build SHALL add them to the
+tier table, the share previews, `docs/RETENTION.md` and the trust documents before any is sent. A commit SHA
+identifies a commit to anyone who can read the repository, so previews SHALL say so.
 
 ## Requirements: stamps (LIM-2510)
 
 ### Requirement: The agent records a stamp for each commit a shared session makes
 
-When the align CLI confirms that a shared, bound session made a commit (it already reads HEAD's reflog to confirm one),
-it SHALL keep one local stamp: the commit SHA, a patch id that survives a rebase, the repository's id, the epoch id,
-the goal id, the goal version the session had in its context at that moment (which can be older than the server's
-current version while a launch is on its way), and the model of the session's last request before the commit. It
-SHALL keep no stamp for a private or unshared session, and none when two shared sessions are bound in the same folder
-(the stamp would be ambiguous; it records "ambiguous" locally instead).
+When the align CLI confirms that a shared, bound session made a commit (`local-agent` "Edits seen through tools, the
+shell and git"), it SHALL keep one local stamp: the commit SHA, a stable patch id, the repo id, the spending period id,
+the goal id, the version in context when the commit was made, and the model of the session's last metered request
+before it. A value it can't establish SHALL be stored as unknown, never filled from the goal's current version or from
+`goal_version_at_start`. It SHALL keep no stamp for a private session, and none where the commit can't be attributed to
+one shared session; it records "ambiguous" locally instead. Computing a patch id reads the diff on the machine, SHALL
+run outside the hooks, and SHALL never delay or block the agent.
 
 #### Scenario: A commit under version 3
 
-- **WHEN** a shared Claude Code session bound to "Ship v2 to testers" at version 3 runs `git commit`
-- **THEN** the CLI keeps a stamp with that commit's SHA and patch id, the epoch, the goal, version 3 and the model; an unshared session in another folder keeps none
+- **WHEN** a shared Claude Code session bound to "Ship v2 to testers" with version 3 in context runs `git commit`
+- **THEN** the CLI keeps a stamp with that commit's SHA and patch id, the spending period, the goal, version 3 and the model; an unshared session in another folder keeps none
 
 #### Scenario: A launch on its way
 
-- **WHEN** version 4 of the goal is launched but the session has not yet received it when it commits
-- **THEN** the stamp records version 3, the version the session had in context
+- **WHEN** version 4 is launched but the session has not yet received it when it commits
+- **THEN** the stamp records version 3
 
-### Requirement: Stamps leave the machine as ids and hashes only
+#### Scenario: Two versions in one spending period
 
-The one-pass sync SHALL upload a shared session's stamps with ids and hashes only: no commit subject, file path, file
-content or goal title. The server SHALL keep them as long as the shared session exists (not the 24-hour activity
-window) and delete them with the session's shared history.
+- **WHEN** a session commits under version 3, receives version 4 at its next prompt without changing its binding, and commits again
+- **THEN** the two stamps name the same spending period and versions 3 and 4
+
+#### Scenario: Two shared sessions in one folder
+
+- **WHEN** a commit could belong to either of two shared sessions working in the same folder
+- **THEN** no stamp is kept or sent, and a local lookup says the commit's session is ambiguous
+
+### Requirement: Stamps leave the machine as metadata only
+
+The one-pass sync SHALL upload a shared session's stamps with the tier 0 fields in "What leaves the machine" and
+nothing else, whether or not work signals are on. The server SHALL accept a stamp only from the device sharing that
+session, for a spending period of that session and a version of that period's goal, and SHALL treat a repeated upload
+as the same stamp. Once sharing stops, stamps not yet sent SHALL stay on the machine.
 
 #### Scenario: Canary
 
-- **WHEN** a commit's subject, a file's path and the goal's title each contain a canary string
-- **THEN** none of the three appears in the server's stamp table or in the upload
+- **WHEN** a commit's subject, a file's path, the branch name and the goal's title each contain a canary string, with work signals on
+- **THEN** none of the four appears in the stamp upload or the server's stamp table
 
-### Requirement: Looking up which plan version a commit was made under
+### Requirement: Looking up which goal version a commit was made under
 
-`GET /api/v2/workspaces/<ws>/stamps?commit=<sha>` (also `?patch_id=` and `?file_hash=`) SHALL return, for a person who
-can read the goal, the goal, the version in the session's context, when that version was launched, the model or models,
-the session's harness, and the source label "recorded by Align at commit time". A person who can't read the goal, or
-another workspace, SHALL get 404. `align stamp <sha>`, `align stamp pr` (the stamps for the commits on the current
-branch, as one line to paste into a PR) and `align stamp file <path>` SHALL answer the same from the local record,
-offline. A commit with no stamp SHALL answer "no record", never a guess.
+`GET /api/v2/workspaces/<ws>/stamps?commit=<sha>` (or `?patch_id=`) SHALL return, to a person who can read the goal,
+every matching stamp, newest first: the goal, the version in context, when that version became current, the model, the
+harness, and `evidence_class` `agent_reported`, because the align CLI on a developer's machine reported it. It SHALL
+name no person and no session key. A person who can't read the goal, or anyone outside the workspace, SHALL get the
+same 404 as for an unknown commit. `align stamp <sha>` SHALL answer from the local record, offline. A commit with no
+stamp SHALL answer "no record", never a guess.
 
 #### Scenario: After a rebase
 
-- **WHEN** a stamped commit is rebased and its SHA changes
-- **THEN** a lookup by its patch id still finds the stamp; after a squash merge, the squashed commit answers "no record"
+- **WHEN** a stamped commit is rebased, its SHA changes and its patch stays the same
+- **THEN** a lookup by the new SHA answers "no record" and a lookup by patch id finds the stamp
+
+#### Scenario: After a squash merge (Proposed, R1)
+
+- **WHEN** three stamped commits are squashed into one whose patch matches none of them
+- **THEN** the squashed commit answers "no record"; the three original commits still look up
+
+#### Scenario: A goal the person can't read
+
+- **WHEN** a member looks up a commit stamped toward a private goal they can't read
+- **THEN** the answer is the same 404 as for a commit with no stamp
+
+### Requirement: A line for a pull request
+
+`align stamp pr` SHALL print one line built from the local stamps of the commits on the current branch: the goal
+versions in context and how many of the branch's commits have no record. It SHALL print the line for a person to paste,
+post nothing itself, and leave out the goal's title unless the person asks for it, since a pull request can be public.
+Align SHALL add nothing to commits (Proposed, R2).
+
+#### Scenario: A branch with a gap
+
+- **WHEN** a branch has four commits, three stamped under version 3 and one made by hand
+- **THEN** the line says version 3 was in context for 3 of 4 commits and 1 has no record
+
+### Requirement: Looking up a file stays on the machine (Proposed, R8)
+
+`align stamp file <path>` SHALL compare the file's current content with what the CLI recorded locally and answer with
+the version in context when a shared session wrote exactly that content, or "no record". Neither the path nor the
+content hash SHALL be uploaded, and the server SHALL offer no file lookup.
+
+#### Scenario: An edited file
+
+- **WHEN** a person changes a file after a stamped session wrote it
+- **THEN** `align stamp file` answers "no record" for the new content
+
+### Requirement: How long stamps are kept (Proposed, R3)
+
+Server stamps SHALL live as long as their shared session's history: deleted with it when its person deletes it, and by
+the retention job 13 months after the session ended (`workspaces` "Data retention"). They SHALL NOT use the 24-hour
+activity store.
+
+#### Scenario: Deleting shared history
+
+- **WHEN** a person deletes a session's shared history
+- **THEN** its stamps, work items and reviews are gone from the server in the same transaction, and a lookup answers as for an unknown commit
 
 ## Requirements: the work record and its review (LIM-2508)
 
-### Requirement: The agent records what a shared session worked on, per plan version
+### Requirement: The agent records what a shared session worked on, per goal version
 
-For a shared, bound session, the align CLI SHALL keep, per epoch, what its hooks and tailer already observe: the
-number of files changed and their paths, the commands run (the command name only, no arguments), the commits made
-(through stamps), and drift flags from the local drift notice. It SHALL keep nothing for a private or unshared session.
+For a shared, bound session, the align CLI SHALL keep one work item per spending period and version in context: counts
+of files changed and commands run, the commits made (through stamps), and when the work started and last changed. A new
+version reaching the session's context SHALL close the work item and start the next one at the following turn, without
+opening a spending period. It SHALL keep nothing for a private session, and no work item where the version in context
+is unknown or no goal is bound.
+
+#### Scenario: A launch in the middle of a session
+
+- **WHEN** a session works under version 3, receives version 4, and keeps working in the same spending period
+- **THEN** there are two work items, one per version, and the first becomes Ready
 
 ### Requirement: Metadata only leaves the machine by default
 
-The sync SHALL upload a work item's paths, command names, counts, commit stamps, drift flags (the limit's id and the
-crossing sentence's digest) and plan version ids. Reply text, command arguments, diffs and summaries SHALL leave the
-machine only when the person turned on "share work signals" for that session (`local-agent`). Founder decision of
-2026-11-12; a security review precedes the build.
+The sync SHALL upload a work item's ids, version, counts, times and stamps. Paths SHALL follow the session's
+work-signal choice and any workspace ban, and limit findings the rules for derived results, at each send. Each SHALL be
+authorized as `transfer-authorization` requires when that is in force. Where hosted Align refuses derived results, the
+work item SHALL say findings were not shared. Nothing here SHALL be a reason to ask a person to turn a higher tier on.
 
 #### Scenario: Signals off
 
-- **WHEN** a shared session with "share work signals" off runs `npm test -- --grep secret` and writes a reply
-- **THEN** the upload carries the command name `npm` and a count, never the arguments or the reply
+- **WHEN** a shared session with work signals off edits `src/billing.ts`, runs `npm test -- --grep secret` and writes a reply
+- **THEN** the upload carries one file changed and one command run; no path, command name, argument or reply leaves the machine
 
-### Requirement: Marking work ready
+#### Scenario: Signals on
 
-A work item SHALL become Ready when its epoch ends (the session switches goal, moves to a newer launched version, is
-stopped, or ends) or when its developer runs `::align ready` in the session. The server SHALL record the time it became
-Ready. A work item that is not Ready SHALL read "In progress" and SHALL not appear as something to review.
+- **WHEN** the same session has work signals on and no ban applies
+- **THEN** the path `src/billing.ts` is sent too, and the command's name still is not
 
-### Requirement: Who may review
+### Requirement: Marking work ready (Proposed, R4)
 
-A review SHALL be recorded only by someone in the goal's approval set or a workspace owner (founder decision of
-2026-11-12). Nobody SHALL review a work item of their own session. A viewer SHALL get 403 `read_only`, another member
-403 `not_approver`, and a person who can't read the goal or another workspace 404. Every route SHALL go through
-`lib/v2/policy.ts`.
+A work item SHALL become Ready when a newer version reaches the session's context, when its spending period or sharing
+ends, or when its developer types `::align ready`. The server SHALL record when. If a work item its developer marked
+ready gets more work, it SHALL go back to In progress, keep its earlier reviews marked "before later work", and need
+marking or ending again. A work item that ended SHALL never reopen. One with no files changed and no commits SHALL
+never become something to review.
 
-### Requirement: Recording a review
+#### Scenario: More work after ready
 
-`POST /api/v2/workspaces/<ws>/work/<session_key>.<epoch_id>/reviews` with `{decision, note?}` (`decision` one of
-`accepted`, `needs_changes`, `rejected`; `note` at most 280 characters, shown quoted) SHALL store one review row: the
-reviewer, the time, the decision, the note, the work item and its plan version. Reviews SHALL be append-only: a changed
-mind is a new review that supersedes the reviewer's earlier one, and both are kept. Feature E (LIM-2512) adds more
-reviewers to the same rows, so this is the only decision record. A review SHALL write a `v2_audit` row and a
-content-free product event.
+- **WHEN** a developer types `::align ready`, a reviewer accepts, and the session then commits again under the same version
+- **THEN** the work item reads "In progress", the acceptance is kept as "before later work", and it is not shown as accepted
 
-#### Scenario: Accept
+### Requirement: Who may review (Proposed, R5)
 
-- **WHEN** a goal's lead accepts a Ready work item of a teammate's session
-- **THEN** the review is stored with the lead, the time and `accepted`, the work item's review time is from its Ready time to now, and its Needs row leaves the lead's list
+A review SHALL be recorded only by someone in the goal's approval set or a workspace owner, who can also read the goal
+(founder decision of 2026-11-12). Nobody SHALL review their own session's work, the goal's owner included. With nobody
+else eligible, the work item SHALL stay Ready and say "Nobody else can review this yet", and SHALL never count as
+accepted. A viewer SHALL get 403 `read_only`, another member 403 `not_approver`, the session's person 403 `own_work`,
+and a person who can't read the goal 404. Every route SHALL go through `lib/v2/policy.ts`. A device token, an agent or
+a connected app SHALL NOT record a review.
 
 #### Scenario: Own session
 
 - **WHEN** the goal's owner tries to review a work item of their own session
 - **THEN** 403 `own_work`
 
+#### Scenario: An agent tries to accept its own work
+
+- **WHEN** a request to record a review carries a device token
+- **THEN** it is refused and nothing is recorded
+
+### Requirement: Recording a review (Proposed, R6 and R7)
+
+`POST /api/v2/workspaces/<ws>/work/<work_item>/reviews` (browser session) with `{decision, note?, revision}` SHALL
+store one review: the reviewer, the time, the decision, the note (at most 280 characters under the rules for people's
+text, shown quoted), the work item and its goal version. `revision` names the state the reviewer saw; if the work item
+changed since, the answer SHALL be 409 `work_changed` and nothing is stored. One review SHALL close the work item. A
+later review by anyone eligible SHALL become its current state, and every earlier one is kept. Leaving without deciding
+SHALL record nothing. A review SHALL write an audit row and a content-free product event, and SHALL NOT change the
+goal, launch or approve a version, merge code, or send anything to the agent.
+
+#### Scenario: Accept
+
+- **WHEN** a goal's lead accepts a Ready work item of a teammate's session
+- **THEN** the review is stored with the lead, the time and `accepted`, its review time runs from its latest Ready to that review, and it no longer waits on anyone
+
+#### Scenario: The work moved while it was open
+
+- **WHEN** a session adds a commit while a reviewer has the work item open, and the reviewer presses Accept
+- **THEN** 409 `work_changed`, nothing is recorded, and the review shows the new state
+
 ### Requirement: Agent work in the Needs list
 
-Home's Needs list (`interface` "Workspace Home") SHALL gain the kind "Agent work", one row per Ready work item without
-a review, waiting on the goal's approval set and workspace owners, except the session's own person. The row SHALL show
-the goal's title, "<person>'s <harness> session, v<n>", how long it has waited since Ready, its evidence class ("Agent
-reported", from the align CLI), "May have drifted (<n>)" when it has drift flags, "On an older version" when its version
-is older than the goal's latest launched one, and **Review work**, which opens the work review drawer over the Home
-(`?work=<session_key>.<epoch_id>`). Ranked with decisions: work with drift flags or on an older version first, then by
-how long it has waited.
+Home's Needs list (`interface` "Workspace Home") SHALL gain the kind "Agent work": one row per Ready work item without
+a review since it last became Ready, for the people who may review it. The row SHALL show the goal's title,
+"<person>'s <harness> session, v<n>", how long it has waited since Ready, "Agent reported", "On an older version" when
+its version is older than the goal's current one, and one action, **Review work**. Rows SHALL rank after decisions and
+budget requests, longest wait first. Limit findings SHALL NOT appear in the row or affect its rank, since Home infers
+nothing about what an agent is doing. When the work items can't be read, Home SHALL name the source and show a partial
+count, as for its other sources.
 
-### Requirement: Work review drawer
+#### Scenario: The read fails
 
-The work review drawer SHALL show, in this order: the goal and the plan version the work was done under, with "Newer
-version v<m> launched <time>" when there is one; "What the agent worked on" (files changed with paths when shared,
-otherwise their count; commands by name; commits and PRs from stamps); "May have drifted" (each flagged limit's text and,
-when signals are on, the sentence; "Nothing flagged" otherwise, never "followed the plan"); and the decision buttons
-**Accept**, **Needs changes** and **Reject** with an optional note. Each item SHALL carry one evidence class ("agent
-reported" for what the CLI reported, "not observed" where nothing was reported). After a decision the drawer SHALL say
-what was recorded, and the Needs row SHALL grey out in place as "Reviewed", like a decided change request.
+- **WHEN** Home reads its other sources but the work items fail
+- **THEN** the count says "At least" and Home names agent work as the part it couldn't read
+
+### Requirement: Work review
+
+The work review SHALL show, in this order:
+
+1. the goal and the version in context, with "Newer version v<m> since <time>" when there is one;
+2. "What the agent worked on": files changed (the count, and paths when shared), the number of commands, and commits with their stamps;
+3. "Possible limit crossings": each shared finding's limit and evidence label; "Not shared" when findings didn't leave the machine; "None reported" only when findings were shared and empty;
+4. earlier reviews;
+5. **Accept**, **Needs changes** and **Reject**, with an optional note.
+
+Paths SHALL be shown only to people who may see a goal's activity detail (`workspaces` "Goal activity counts").
+Each item SHALL carry one evidence class from `interface`, and missing information SHALL read "Not observed" or "Not
+shared", never as a clean result. It SHALL never say the work followed the plan. After a decision it SHALL say what was
+recorded. Where the review lives and how it looks follow the design chosen on LIM-2466; this requirement fixes what it
+says, and it SHALL work at 390 px and by keyboard.
+
+#### Scenario: Nothing beyond metadata was shared
+
+- **WHEN** a reviewer opens the work of a session with work signals off and no findings shared
+- **THEN** they see counts and commits, "paths aren't shared" and "Possible limit crossings: Not shared", and can still decide
 
 ### Requirement: Work on the Work page
 
-The Work page's sessions panel (`interface` "Live workspace", `app/app/_ui/ds/work.tsx`) SHALL list, for the goal,
-each shared session's work items grouped by plan version, newest first, each with its state: "In progress", "Waiting
-for review", "Accepted", "Needs changes" or "Rejected" (with the reviewer and time), "May have drifted (<n>)" and "On an
-older version" where they apply, and **Review work** for a person who may review. Other people's sessions show counts
-and states only; their paths only when shared with signals on.
+The Work page SHALL list a goal's work items grouped by goal version, newest first, each with its state: "In progress",
+"Waiting for review", "Accepted", "Needs changes" or "Rejected" (with the reviewer and time), and "On an older version"
+where it applies. A person SHALL see rows for their own sessions and for work they may review. Any other reader of the
+goal SHALL see only counts per version and state, with no person, session or reviewer named.
 
-### Requirement: Review time on the goal page
+#### Scenario: A reader who can't review
+
+- **WHEN** a member who can read the goal but isn't an approver opens the Work page
+- **THEN** they see how many work items each version has in each state, and no one else's session
+
+### Requirement: Review time on the goal page (Proposed, R9)
 
 The goal page's Agent activity card SHALL add "Agent work reviewed, last 14 days": "<a> accepted, <w> waiting, <r>
 needs changes or rejected" and "Median review time <duration> (<n> accepted)". Below 5 accepted work items it SHALL show
-the counts and no median. It SHALL never say "faster" or compare without a baseline the person recorded.
+the counts and no median. It SHALL call the number review time per piece of agent work, not per PR, and never say
+"faster" or compare it with anything unless a person recorded a baseline.
 
-## Open questions
+#### Scenario: Too few to summarize
 
-- Should Reject also send the agent a directive (the Lane C path, LIM-2505), or only record the decision?
-- Should a commit trailer be offered at all (LIM-2510), given the rule against attribution lines in commits?
-- Stamp retention: as long as the session, or a fixed period such as one year?
-- Should a developer be able to mark work ready from the web as well as with `::align ready`?
+- **WHEN** 4 work items were accepted in the last 14 days
+- **THEN** the card shows the counts and no median
+
+## Ratification register
+
+Each needs the founder's answer before the requirement that depends on it is built. The recommendation is what the
+text above assumes.
+
+| # | Question | Recommendation | What the other choice costs |
+| --- | --- | --- | --- |
+| R1 | What should a squashed commit answer? | "No record". Match by SHA and patch id only, and use the PR line to cover the branch before the squash | Linking a squash to its commits needs GitHub access or a guess |
+| R2 | Should Align offer a commit trailer? | No. Offer only the PR line, pasted by a person | A trailer survives outside Align, but marks every commit and can be forged |
+| R3 | How long are stamps, work items and reviews kept? | As long as the session's shared history, at most 13 months after the session ends; deleting the history deletes all three | Keeping reviews after a deletion gives a longer audit trail, but the person can no longer remove their history |
+| R4 | When is work Ready, and can it reopen? | When the version changes, the period ends or the developer says so. Only work the developer marked by hand reopens | Never reopening is simpler, but an acceptance could then cover work nobody saw |
+| R5 | Who may review, and what if nobody else can? | The goal's approvers and workspace owners, never your own work. With nobody else, it stays waiting | Letting a solo owner accept their own work makes solo use complete, but acceptance then means less |
+| R6 | Does one review close the work? | Yes. A later review replaces the state and the history is kept | Requiring several reviews belongs to Feature E (LIM-2512) and slows the first version |
+| R7 | Which decisions are there? | Accept, Needs changes and Reject. Leaving it undecided records nothing, and no decision messages the agent | A Defer button adds a state to track; messaging the agent needs the Lane C path (LIM-2505) |
+| R8 | Can a file be looked up without sending its path? | Only on the machine that made it | A server lookup needs content hashes, which let anyone holding a copy test whether a file exists |
+| R9 | What does review time measure? | One piece of agent work, from its latest Ready to acceptance | Per PR matches the 2026-11-12 wording, but needs a reliable link from PR to work, which squashing breaks |
+
+## Limits this spec doesn't change
+
+- A goal's owner can't file a change request on their own goal (403 `own_goal`), and an expectation
+  attaches only to a launched change request. So a review can't carry an expectation, and Needs changes on an owner's
+  own goal leads to a new version, not a request. LIM-2577 owns any change to that.
+- `align audit` creates nothing in Align, and its results are not work items.
+- `local-agent` and `workspaces` say hosted Align refuses derived results; ADR 0006 and `transfer-authorization` allow
+  them under a grant. Until those agree, limit findings follow the stricter rule.
+- Commit confirmation varies by harness. A harness whose commits the CLI can't confirm gets no stamps, and its work
+  reads "Not observed".
 
 ## Sources
 
-LIM-2508, LIM-2510 (scopes and founder decisions, 2026-11-12); `interface` "Workspace Home", "Live workspace", "Evidence
-class on every agent-status item", "Agent activity on the goal page"; `local-agent` (drift notice, work signals);
-`app/app/_ui/ds/work.tsx`; `packages/align-agent/src/hooks/evidence.ts`, `shared/drift.ts`, `activity.ts`;
-`lib/v2/sessions.ts` (`v2_epochs`).
+LIM-2508 and LIM-2510 (scopes, founder decisions of 2026-11-12, corrections of 2026-12-15); LIM-2466 (evidence
+wording and design); LIM-2521 (binding origins); LIM-2577; ADR 0006; `interface` "Workspace Home", "Live workspace",
+"Evidence class on every agent-status item", "Agent activity on the goal page"; `local-agent` "Nothing private leaves
+the machine", "Edits seen through tools, the shell and git", "Limit evidence and feedback"; `workspaces` "Binding
+spending periods", "Goal activity counts", "Data retention"; `goals-and-proposals` "Approval set of a goal";
+`packages/align-agent/src/hooks/evidence.ts`, `packages/align-agent/src/activity.ts`; `lib/v2/sessions.ts`
+(`v2_epochs`); `lib/v2/changes.ts`.
