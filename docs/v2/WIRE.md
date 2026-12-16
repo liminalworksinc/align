@@ -128,6 +128,7 @@ For workspace owners, `all[]` includes `origin` of the current or most recent cl
 → 200 `{ "accepted": n, "duplicates": n, "refused": [commit] }`. One stamp per session and commit; a repeat changes nothing.
 Any other field in a stamp → 400, and nothing in the batch is stored. `refused` names the commits whose epoch is not this
 session's, whose goal is not that epoch's, whose `at` is before the epoch, at a time the session was not shared or more than 5 minutes in the future, or past 5,000 for one session.
+A commit belongs to the period its turn started in, so `at` may be after that period ended if another period of the session was open then.
 A `goal_version` below the epoch's `goal_version_at_start`, or above both it and the latest version this session has a
 receipt for, is stored as null. The CLI sends stamps only for commits made after the person accepted the notice about them
 on that machine for that workspace; the server can't check that, and treats every stamp alike. `patch_id` is stored only as an HMAC under a key for the workspace.

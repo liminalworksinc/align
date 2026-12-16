@@ -44,7 +44,7 @@ import { feedHold, feedHoldReason } from "../shared/feedhold.ts";
 import { endedWhyWords, latchWayOut, noneTold, SHARE_CHANGED, shareNotice, shareRetell, toldSituation, type ReleaseReaches, type ShareAgain, type ShareFacts, type ShareTold } from "../shared/ended.ts";
 import { contextGoals } from "../shared/goaltree.ts";
 import { randomId, readJson, readJsonStrict, removeFile, writeJsonAtomic } from "../shared/fsx.ts";
-import { COMMITS_ASK, commitsAccepted, commitsUnanswered } from "../shared/commits-notice.ts";
+import { commitCounts, COMMITS_ASK, commitsUnanswered } from "../shared/commits-notice.ts";
 import { layout, localId, spoolWrite } from "../shared/layout.ts";
 import { isShareStateNotice, noticeKind, resumedButHeld } from "../shared/notices.ts";
 import { matchRule, readRules, realDir } from "../shared/rules.ts";
@@ -1232,7 +1232,7 @@ function siblingEdits(home: string, harness: Harness, lid: string, input: HookIn
     const mark = cwd ? reflogMark(cwd) : null;
     // The version this session was last given, read before this call delivers any change that is waiting. Kept only once
     // the person accepted the notice about commits.
-    const vc = commitsAccepted(home, hot.share.workspace_id) !== null && injected?.goal_id === g && Number.isSafeInteger(injected.goal_version) ? { vc: injected.goal_version as number } : {};
+    const vc = commitCounts(home, hot.share.workspace_id, at) && injected?.goal_id === g && Number.isSafeInteger(injected.goal_version) ? { vc: injected.goal_version as number } : {};
     acts.push({ t: "commit", at, s: subject, g, ...vc, ...captured, ...u, ...(post && id ? { c: 1 as const } : {}), ...(cwd ? { d: cwd, ...(mark !== null ? { rl: mark } : {}) } : {}), ...ag });
   }
   // Another person (or a claim) on this file: one note, never a hold, since nothing local gets overwritten.
@@ -1337,7 +1337,7 @@ export function postToolUse(home: string, harness: Harness, input: HookInput, fa
       if (a.t === "edit" && a.sh && a.p) {
         const made = (a.v ? shows(a.p, a.v) : !failed && changedSince(a)) && !(explains ??= explainer(home, lid))(a);
         acts.push({ t: made ? "ran" : "failed", at, u, p: a.p });
-      } else if (a.t === "commit") acts.push(commitMade(a, !failed) ? commitVerdict(a, at) : { t: "failed", at, u, p: COMMIT });
+      } else if (a.t === "commit") acts.push(commitMade(a, !failed) ? commitVerdict(home, lid, a, at) : { t: "failed", at, u, p: COMMIT });
     }
   }
   record(home, lid, acts);

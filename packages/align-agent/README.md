@@ -136,7 +136,7 @@ Every transfer and action is confirmed locally via macOS Touch ID (Secure Enclav
 | `align latch status` | Stop latches and goal holds issued from the web |
 | `align allocation [--workspace W] [--week YYYY-MM-DD] [--refresh] [--json]` | Agent time per goal against its target, plus this machine's local-only unshared share |
 | `align stamp <commit>` | Which goal version an agent had in context when it made a commit, from this computer's record (offline) |
-| `align data-sharing commits [on\|off]` | Read the notice about recording commits, accept it or decline it, for one workspace (`--workspace <name>`). Nothing about a commit is recorded until a person accepts; `::align commits` does the same in a session |
+| `align data-sharing commits [on\|off]` | Read the notice about recording commits, accept it or decline it, for one workspace (`--workspace <name>`). Nothing about a commit is recorded until a person accepts; `::align commits` shows it in a session and `::align commits yes` then accepts it. `off` always works; records already sent stay until 13 months after their session ends or until you delete its shared history |
 | `align stamp pr [--base <branch>] [--title]` | One line about this branch's commits to paste into a pull request. Posts nothing; leaves out goal titles unless asked |
 | `align steering status [--workspace W]` | Steering switch, lines shown this week, and lines waiting to report |
 | `align budget [--team <name>] [--workspace <name\|id>]` | Show this UTC month's team budget, burn, forecast, and allowance left |

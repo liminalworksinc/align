@@ -98,7 +98,9 @@ export async function ingestStamps(pp: PolicyPrincipal, dev: DevicePrincipal, ke
     for (const x of stamps) {
       const e = epochs.find((p) => p.epoch_id === x.epoch_id);
       const t = Date.parse(x.at);
-      // The same time rule as usage: never from before the period, nor from a time the session was not shared.
+      // The same time rule as usage: never from before the period, nor from a time the session was not shared. A commit
+      // late in a turn belongs to the period its turn started in, also when the goal changed during that turn, so its
+      // time can be after that period's end while the session's next period is open.
       if (!e || held + accepted >= MAX_PER_SESSION || t > latest || e.goal_id !== x.goal_id || t < Date.parse(e.starts_at) || (e.ends_at !== null && t >= Date.parse(e.ends_at) && !open(t))) {
         refused.push(x.commit);
         continue;

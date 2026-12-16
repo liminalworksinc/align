@@ -1834,7 +1834,7 @@ delete their devices, pairing requests, Better Auth sessions, linked accounts, p
 their dismissal of the add-a-passkey prompt, codes, access requests, unused creation codes bound to their email, the
 durable rate-limit counters keyed by their email and the user row, clear their email and id from used creation codes
 and their actor hash from product events (`metrics`), and keep the rows other people rely on (goals, change requests
-with the evidence links they added, alignments, sessions and their spend, asks they recorded or decided, the mentions
+with the evidence links they added, alignments, sessions with their spend and stamps, asks they recorded or decided, the mentions
 they added and their value reports) without their name or email.
 
 #### Scenario: Delete my account

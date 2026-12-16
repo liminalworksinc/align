@@ -28,8 +28,11 @@ export interface StampRow {
 const MAX_PER_PASS = 20;
 const MAX_BATCH = 100;
 const GIT_MS = 3_000;
-/** A server that has no stamps yet (an older build, or a database below their schema) is asked again after this. */
+/** A server that has no stamps yet (an older build, or a database below their schema), or that is in trouble, is asked
+ *  again after this. */
 const RETRY_MS = 60 * 60_000;
+/** How far back a pass looks for sessions with commits, beyond the time since the last one that saw them all. */
+const LOOK_BACK_MS = 6 * 60 * 60_000;
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 /** Git's stable patch id of one commit (null: a merge, an empty commit, or a diff too large or slow to read). The flags
@@ -67,7 +70,10 @@ export function collectStamps(ctx: Ctx): number {
     if (commitsDeclined(ctx.home, ws)) ctx.db.prepare("DELETE FROM stamps WHERE workspace_id=? AND uploaded<>1").run(ws);
   }
   const sessions: { lid: string; acts: Act[]; verdicts: Verdicts }[] = [];
-  for (const lid of activityLids(ctx.home)) {
+  // A computer that slept or had no sync for a day still finds the commits made before it.
+  const started = Date.now();
+  const last = Number(kvGet(ctx.db, "stamps_collected_at") || started);
+  for (const lid of activityLids(ctx.home, LOOK_BACK_MS + Math.max(0, started - last))) {
     const acts = rawActs(ctx.home, lid);
     if (acts.some((a) => a.t === "commit")) sessions.push({ lid, acts, verdicts: verdictsOf(acts) });
   }
@@ -97,6 +103,7 @@ export function collectStamps(ctx: Ctx): number {
       n++;
     }
   }
+  kvSet(ctx.db, "stamps_collected_at", String(started));
   return n;
 }
 
@@ -116,16 +123,17 @@ export async function uploadStamps(ctx: Ctx): Promise<number> {
   let sent = 0;
   for (const s of shares) {
     if (commitsAccepted(ctx.home, s.workspace_id) === null) continue;
-    const waitKey = `stamps_wait:${s.workspace_id}`;
-    if (Number(kvGet(ctx.db, waitKey) || 0) > Date.now()) continue;
+    const waits = [`stamps_wait:${s.workspace_id}`, `stamps_wait:${s.workspace_id}:${s.local_id}`];
+    if (waits.some((k) => Number(kvGet(ctx.db, k) || 0) > Date.now())) continue;
     if (ctx.db.prepare("SELECT 1 FROM outbox WHERE local_id=? AND kind IN ('put_session','post_epoch','receipt') LIMIT 1").get(s.local_id)) continue;
+    let size = MAX_BATCH;
     for (;;) {
       const rows = ctx.db
         .prepare(
           `SELECT t.*, e.wire_offset FROM stamps t JOIN epochs e ON e.epoch_id=t.epoch_id
            WHERE t.local_id=? AND t.workspace_id=? AND t.uploaded=0 AND t.ambiguous=0 AND e.synced=1 AND e.ends_at IS NULL ORDER BY t.at LIMIT ?`,
         )
-        .all(s.local_id, s.workspace_id, MAX_BATCH) as unknown as (StampRow & { wire_offset: number | null })[];
+        .all(s.local_id, s.workspace_id, size) as unknown as (StampRow & { wire_offset: number | null })[];
       if (!rows.length) break;
       const stamps = rows.map((r) => ({
         commit: r.commit_sha,
@@ -143,16 +151,27 @@ export async function uploadStamps(ctx: Ctx): Promise<number> {
         if (e instanceof NetworkError) return sent;
         throw e;
       }
+      const mark = ctx.db.prepare("UPDATE stamps SET uploaded=? WHERE local_id=? AND commit_sha=?");
+      if (r.status === 400 || r.status === 413) {
+        // One stamp the server can't take fails its whole batch: halve the batch until that one is alone, then set it
+        // aside, so it never holds back the others.
+        if (rows.length > 1) size = Math.ceil(rows.length / 2);
+        else {
+          ctx.log("stamps: the server can't take one; it stays on this machine");
+          mark.run(2, s.local_id, rows[0].commit_sha);
+        }
+        continue;
+      }
       if (r.status !== 200) {
         ctx.log(`stamps: the server answered ${r.status}; ${rows.length} wait on this machine`);
-        kvSet(ctx.db, waitKey, String(Date.now() + RETRY_MS));
+        // About this session only (stopped, suspended, gone), or about the server: then the workspace's others wait too.
+        const ownOnly = r.status === 404 || (r.status === 409 && r.json?.error !== "stamps_unavailable");
+        kvSet(ctx.db, waits[ownOnly ? 1 : 0], String(Date.now() + RETRY_MS));
         break;
       }
       const refused = new Set(Array.isArray(r.json?.refused) ? (r.json.refused as unknown[]) : []);
-      const mark = ctx.db.prepare("UPDATE stamps SET uploaded=? WHERE local_id=? AND commit_sha=?");
       for (const row of rows) mark.run(refused.has(row.commit_sha) ? 2 : 1, s.local_id, row.commit_sha);
       sent += rows.length - refused.size;
-      if (rows.length < MAX_BATCH) break;
     }
   }
   return sent;

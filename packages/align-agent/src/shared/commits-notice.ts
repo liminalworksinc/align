@@ -9,10 +9,14 @@ import type { MeFile } from "./types.ts";
 export const COMMITS_NOTICE = 1;
 
 export const COMMITS_PREVIEW =
-  "For each commit the session makes: its ID (SHA), a fingerprint of the change (git patch id, which Align stores only in a keyed form), the goal version the agent had in context, the model and the time. A commit ID can show who wrote the commit to anyone with access to the code.";
+  "For each commit the session makes: its ID (SHA), a fingerprint of the change (git patch id, which Align stores only in a keyed form), the goal version the agent had in context, the model and the time. A commit ID can show who wrote the commit to anyone with access to the code. People who can read the goal can look up a commit and see which goal version it was made under; the model and coding tool show only to people who can see the goal's activity.";
 
 interface Answer { notice: number; yes: boolean; at: string; user: string }
-interface AnswersFile { v: 1; workspaces: Record<string, Answer> }
+interface Shown { notice: number; at: string; user: string }
+interface AnswersFile { v: 1; workspaces: Record<string, Answer>; shown?: Record<string, Shown> }
+
+/** How long after reading the notice in a session a typed yes still answers it, as for a share preview. */
+const SHOWN_MS = 10 * 60_000;
 
 const file = (home: string): string => path.join(home, "commits-notice.json");
 const user = (home: string): string | null => readJson<MeFile>(layout.me(home))?.user?.id ?? null;
@@ -30,6 +34,12 @@ export function commitsAccepted(home: string, ws: string): number | null {
   return a?.yes ? Date.parse(a.at) : null;
 }
 
+/** Whether a commit whose call was seen at `at` counts: after the person accepted, not before or while they were asked. */
+export function commitCounts(home: string, ws: string, at: string): boolean {
+  const since = commitsAccepted(home, ws);
+  return since !== null && Date.parse(at) > since;
+}
+
 /** The person said no, which is not the same as having no answer to read (signed out, or someone else signed in). */
 export const commitsDeclined = (home: string, ws: string): boolean => answer(home, ws)?.yes === false;
 
@@ -41,10 +51,35 @@ export function answerCommits(home: string, ws: string, yes: boolean): boolean {
   const who = user(home);
   if (!who) return false;
   if (answer(home, ws)?.yes === yes) return true; // an earlier yes keeps its time
-  const all = readJson<AnswersFile>(file(home))?.workspaces ?? {};
-  writeJsonAtomic(file(home), { v: 1, workspaces: { ...all, [ws]: { notice: COMMITS_NOTICE, yes, at: new Date().toISOString(), user: who } } } satisfies AnswersFile);
+  const all = readJson<AnswersFile>(file(home));
+  const { [ws]: _read, ...shown } = all?.shown ?? {};
+  writeJsonAtomic(file(home), {
+    v: 1,
+    workspaces: { ...all?.workspaces, [ws]: { notice: COMMITS_NOTICE, yes, at: new Date().toISOString(), user: who } },
+    ...(Object.keys(shown).length ? { shown } : {}),
+  } satisfies AnswersFile);
   return true;
 }
+
+/** The notice was just put in front of the signed-in person in a session. */
+export function noteCommitsShown(home: string, ws: string): void {
+  const who = user(home);
+  if (!who) return;
+  const all = readJson<AnswersFile>(file(home));
+  writeJsonAtomic(file(home), { v: 1, workspaces: all?.workspaces ?? {}, shown: { ...all?.shown, [ws]: { notice: COMMITS_NOTICE, at: new Date().toISOString(), user: who } } } satisfies AnswersFile);
+}
+
+/** Whether a typed yes answers a notice this person has just seen. */
+export function commitsJustShown(home: string, ws: string): boolean {
+  const s = readJson<AnswersFile>(file(home))?.shown?.[ws];
+  const age = s ? Date.now() - Date.parse(s.at) : NaN;
+  return !!s && s.notice === COMMITS_NOTICE && s.user === user(home) && age >= 0 && age < SHOWN_MS;
+}
+
+/** A coding agent run by a program, not a person typing: `claude -p` and the Agent SDK set this for their hooks,
+ *  whatever the shell that started them had. A check against accepting by accident, not a security boundary: it does not
+ *  see an agent typing into an interactive session through a terminal of its own, nor (not tested) `codex exec`. */
+export const runByProgram = (env: NodeJS.ProcessEnv = process.env): boolean => /^sdk/.test(env.CLAUDE_CODE_ENTRYPOINT ?? "");
 
 /** What a share preview says about commits. `person`: whether the one who confirms it is a person, so that counts as
  *  accepting; an agent's confirmation never does. */
@@ -61,3 +96,4 @@ export const COMMITS_ASK = "Align: commits can now be recorded with the goal ver
 export const COMMITS_LIMITS = "Only commits made after you accept count. This never includes a commit message, path, branch or code.";
 export const COMMITS_ON = "Commits made from now on are recorded for what this computer shares with";
 export const COMMITS_OFF = "Nothing about commits is recorded for what this computer shares with";
+export const COMMITS_KEPT = "Records already sent stay until 13 months after their session ends, or until you delete its shared history with `align delete-history <session>`.";

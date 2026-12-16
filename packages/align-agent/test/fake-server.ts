@@ -144,6 +144,8 @@ export class FakeServer {
   /** Stamps as received (LIM-2510), each with how many receipts of its session had arrived before it. */
   stamps: any[] = [];
   stampsUnavailable = false;
+  /** When set, a stamp upload it returns a status for is answered that status and stores nothing. */
+  stampsRefuse: ((stamps: any[], key: string) => number | null) | null = null;
   /** The answer to `GET …/allocation` (one week); unset: no shared agent time, every active goal with its target. */
   allocationWeek: unknown = null;
   /** Session keys whose history was deleted (on the web or by a device): a later DELETE gets 410 history_deleted. */
@@ -720,6 +722,8 @@ export class FakeServer {
         }
         if (sub === "stamps") {
           if (this.stampsUnavailable) return send(409, { error: "stamps_unavailable" });
+          const refuse = this.stampsRefuse?.(body.stamps, key);
+          if (refuse) return send(refuse, { error: "refused_by_test" });
           for (const s of body.stamps) this.stamps.push({ ...s, session_key: key, receipts: this.receipts.filter((r) => r.session_key === key).length });
           return send(200, { accepted: body.stamps.length, duplicates: 0, refused: [] });
         }

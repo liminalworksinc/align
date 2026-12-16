@@ -7,7 +7,7 @@ import path from "node:path";
 import { after, describe, test } from "node:test";
 import { sessionKey } from "../src/keys.ts";
 import { localId } from "../src/shared/layout.ts";
-import { patchId, type StampRow } from "../src/stamps.ts";
+import { collectStamps, patchId, uploadStamps, type StampRow } from "../src/stamps.ts";
 import { FakeServer } from "./fake-server.ts";
 import { answerCommits } from "../src/shared/commits-notice.ts";
 import { claudeAssistant, claudeUser, CLI, ctxFor, HOOK, makeEnv, runCli, runCliAsPerson, usage, writeLines, type TestEnv } from "./helpers.ts";
@@ -333,6 +333,11 @@ async function ruled(t: TestEnv, cwd: string): Promise<{ s: S; said: string; mod
   return { s, said: o.systemMessage ?? "", model: o.hookSpecificOutput?.additionalContext ?? "" };
 }
 const typed = (t: TestEnv, s: S, text: string) => hook(t, s, "UserPromptSubmit", { prompt_id: `p${++calls}`, prompt: text });
+const accept = (t: TestEnv, s: S) => {
+  typed(t, s, "::align commits");
+  assert.match(typed(t, s, "::align commits yes"), /Commits made from now on are recorded/);
+};
+const answers = (t: TestEnv) => JSON.parse(fs.readFileSync(path.join(t.home, "commits-notice.json"), "utf8"));
 const acts = (t: TestEnv, s: S) => fs.readdirSync(t.home, { recursive: true, encoding: "utf8" }).filter((f) => f.includes(s.lid) && f.includes("activity")).map((f) => path.join(t.home, f)).filter((f) => fs.statSync(f).isFile()).map((f) => fs.readFileSync(f, "utf8")).join("\n");
 
 describe("the notice about commits", () => {
@@ -350,7 +355,23 @@ describe("the notice about commits", () => {
     assert.equal(fake.usage.size, 1, "usage is shared as before");
     assert.deepEqual([rows(t), fake.stamps], [[], []]);
     assert.match(acts(t, s), /"t":"commit"/);
-    assert.doesNotMatch(acts(t, s), /"vc":/, "nor is the goal version kept with the commit");
+    assert.doesNotMatch(acts(t, s), /"vc":|"k":/, "nor is the goal version or the commit's id kept in the session's activity");
+    // Every file, and every row of the database. The one exception is older than stamps: the sync keeps each shared
+    // repo's current commit (`git_snap:`) to notice files a script changed. It names no session and is never sent.
+    const keeps = (sha: string) => {
+      const found = fs.readdirSync(t.home, { recursive: true, encoding: "utf8" }).filter((f) => !/^align\.db/.test(f) && fs.statSync(path.join(t.home, f)).isFile() && fs.readFileSync(path.join(t.home, f)).includes(sha));
+      const ctx = ctxFor(t);
+      try {
+        for (const { name } of ctx.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]) {
+          const held = (ctx.db.prepare(`SELECT * FROM "${name}"`).all() as Record<string, unknown>[]).filter((r) => JSON.stringify(r).includes(sha) && !(name === "kv" && String(r.key).startsWith("git_snap:")));
+          if (held.length) found.push(`table ${name}`);
+        }
+      } finally {
+        ctx.db.close();
+      }
+      return found;
+    };
+    for (const sha of early) assert.deepEqual(keeps(sha), [], "nothing Align keeps here ties the commit to the session");
     assert.match(typed(t, s, "::align commits"), /fingerprint of the change \(git patch id/);
     await sync(t);
     assert.deepEqual(rows(t), [], "reading it is not accepting it");
@@ -359,7 +380,9 @@ describe("the notice about commits", () => {
     await sync(t);
     assert.deepEqual(rows(t).map((r) => r.commit_sha), [third]);
     assert.deepEqual(fake.stamps.map((x) => x.commit), [third]);
+    assert.ok(keeps(third).includes("table stamps") && keeps(third).length > 1, "the same search finds a recorded commit, in the stamps and in the activity file");
     for (const sha of early) {
+      assert.deepEqual(keeps(sha), [], "nor once the person accepted");
       assert.ok(!fake.raw.some((r) => r.text.includes(sha)));
       assert.match((await runCli(t, ["stamp", sha])).stdout, /no record/);
     }
@@ -382,7 +405,7 @@ describe("the notice about commits", () => {
     commit(t, own, "a.txt", "Still no");
     await sync(t);
     assert.deepEqual([rows(t), fake.stamps], [[], []]);
-    typed(t, own, "::align commits yes");
+    accept(t, own);
     const sha = commit(t, own, "b.txt", "Now yes");
     await sync(t);
     assert.deepEqual(fake.stamps.map((x) => x.commit), [sha]);
@@ -435,5 +458,129 @@ describe("the notice about commits", () => {
     assert.equal((await runCli(t, ["data-sharing", "commits", "off"])).code, 0);
     await sync(t);
     assert.deepEqual(rows(t), []);
+  });
+
+  test("a typed yes counts only for a notice just shown; a no, then a yes, starts again from the new yes", async () => {
+    const { fake, t } = await world();
+    const repo = repoIn(t, "shown");
+    oldRule(t, repo);
+    const { s } = await ruled(t, repo);
+    const first = typed(t, s, "::align commits yes");
+    assert.match(first, /read this first/);
+    assert.match(first, /fingerprint of the change \(git patch id/);
+    assert.match(first, /People who can read the goal can look up a commit/);
+    assert.deepEqual(answers(t).workspaces, {}, "not accepted by showing it");
+    const file = path.join(t.home, "commits-notice.json");
+    const shown = answers(t);
+    shown.shown.ws_acme.at = new Date(Date.now() - 11 * 60_000).toISOString();
+    fs.writeFileSync(file, JSON.stringify(shown));
+    assert.match(typed(t, s, "::align commits yes"), /read this first/, "shown too long ago");
+    assert.match(typed(t, s, "::align commits yes"), /Commits made from now on are recorded/);
+    const one = commit(t, s, "a.txt", "One");
+    await sync(t);
+    const off = typed(t, s, "::align commits no");
+    assert.match(off, /Records already sent stay until 13 months/);
+    const two = commit(t, s, "b.txt", "Two");
+    await sync(t);
+    assert.doesNotMatch(acts(t, s), new RegExp(two), "after a no, its id is not kept here either");
+    accept(t, s);
+    const three = commit(t, s, "c.txt", "Three");
+    await sync(t);
+    assert.deepEqual(fake.stamps.map((x) => x.commit), [one, three]);
+    assert.deepEqual(rows(t).map((r) => r.commit_sha), [one, three]);
+  });
+
+  test("a commit already running when the person accepts is not recorded", async () => {
+    const { fake, t } = await world();
+    const repo = repoIn(t, "in-flight");
+    oldRule(t, repo);
+    const { s } = await ruled(t, repo);
+    const call = { tool_name: "Bash", tool_input: { command: "git commit -m 'Already running'" }, tool_use_id: "toolu_running" };
+    hook(t, s, "PreToolUse", call);
+    accept(t, s);
+    git(repo, "commit", "-q", "--allow-empty", "-m", "Already running");
+    hook(t, s, "PostToolUse", call);
+    await sync(t);
+    assert.deepEqual([rows(t), fake.stamps], [[], []]);
+    assert.ok(!acts(t, s).includes(git(repo, "rev-parse", "HEAD")));
+  });
+
+  test("a coding agent run by a program can't accept, and neither it nor an agent's command leaves a lasting no", async () => {
+    const { t } = await world();
+    const repo = repoIn(t, "program");
+    oldRule(t, repo);
+    const { s } = await ruled(t, repo);
+    const program: TestEnv = { ...t, env: { ...t.env, CLAUDE_CODE_ENTRYPOINT: "sdk-cli" } };
+    assert.match(typed(program, s, "::align commits"), /fingerprint of the change/);
+    assert.match(typed(program, s, "::align commits yes"), /only a person can accept/);
+    assert.match(typed(t, s, "::align commits yes"), /read this first/, "what a program was shown, no person has read");
+    typed(program, s, "::align commits no");
+    const r = await runCli(t, ["data-sharing", "commits", "off"]);
+    assert.equal(r.code, 0);
+    assert.match(r.stdout, /A person has not answered the notice yet/);
+    assert.deepEqual(answers(t).workspaces, {});
+    assert.match((await ruled(t, repo)).said, ASK, "so the person is still asked");
+    accept(t, s);
+    assert.equal((await runCli(t, ["data-sharing", "commits", "off"])).code, 0);
+    assert.equal(answers(t).workspaces.ws_acme.yes, false, "turning off what is on always works");
+  });
+
+  test("stamps waiting when another person signs in are not sent under their answer", async () => {
+    const { fake, t } = await world();
+    const s = await session(t, repoIn(t, "other-person"));
+    fake.stampsUnavailable = true;
+    commit(t, s, "a.txt", "Waiting");
+    await sync(t);
+    fake.stampsUnavailable = false;
+    const ctx = ctxFor(t);
+    try {
+      ctx.db.prepare("DELETE FROM kv WHERE key LIKE 'stamps_wait:%'").run();
+      const me = path.join(t.home, "me.json");
+      const before = fs.readFileSync(me, "utf8");
+      const other = JSON.parse(before);
+      other.user.id = "u_another";
+      fs.writeFileSync(me, JSON.stringify(other));
+      assert.equal(await uploadStamps(ctx), 0);
+      fs.writeFileSync(me, before);
+      assert.equal(await uploadStamps(ctx), 1, "they are still the first person's to send");
+    } finally {
+      ctx.db.close();
+    }
+  });
+});
+
+describe("a queue that can't get stuck", () => {
+  test("one stamp the server can't take is set aside and the rest go up; a refusal of one session doesn't hold another", async () => {
+    const { fake, t } = await world();
+    const a = await session(t, repoIn(t, "bad-one"));
+    const shas = ["a", "b", "c", "d", "e"].map((f) => commit(t, a, `${f}.txt`, `Add ${f}`));
+    fake.stampsRefuse = (stamps) => (stamps.some((x) => x.commit === shas[1]) ? 400 : null);
+    await sync(t);
+    assert.deepEqual(fake.stamps.map((x) => x.commit).sort(), shas.filter((x) => x !== shas[1]).sort());
+    assert.equal(rows(t).find((r) => r.commit_sha === shas[1])!.uploaded, 2);
+    const b = await session(t, repoIn(t, "other"));
+    const aKey = keyOf(t, a);
+    fake.stampsRefuse = (_stamps, key) => (key === aKey ? 409 : null);
+    commit(t, a, "f.txt", "Held");
+    const free = commit(t, b, "a.txt", "Free");
+    await sync(t);
+    assert.ok(fake.stamps.some((x) => x.commit === free));
+    assert.equal(rows(t).filter((r) => r.uploaded === 0).length, 1);
+  });
+
+  test("a commit made before the computer slept for a day is still found", async () => {
+    const { t } = await world();
+    const s = await session(t, repoIn(t, "slept"));
+    await sync(t);
+    commit(t, s, "a.txt", "Before sleep");
+    const day = Date.now() - 24 * 3_600_000;
+    for (const f of fs.readdirSync(t.home, { recursive: true, encoding: "utf8" })) if (f.includes(s.lid) && f.endsWith(".jsonl")) fs.utimesSync(path.join(t.home, f), day / 1000, day / 1000);
+    const ctx = ctxFor(t);
+    try {
+      ctx.db.prepare("UPDATE kv SET value=? WHERE key='stamps_collected_at'").run(String(day - 60_000));
+      assert.equal(collectStamps(ctx), 1);
+    } finally {
+      ctx.db.close();
+    }
   });
 });
