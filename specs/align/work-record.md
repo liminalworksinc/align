@@ -11,10 +11,11 @@ work. Two features build it, in this order: stamps (LIM-2510), which tie each co
 session had when it was made; then the work record and its review (LIM-2508), which show the work against that version
 and let a person accept it, reject it or ask for changes.
 
-Status: specified, not built, and not authorized to build. The founder ruled on all twelve questions in
-[Rulings](#rulings) on 2026-12-16, the last three after an independent privacy and security review of this spec the same
-day. Building needs a separate go. The founder approved the privacy policy wording the same day; it is published with
-the build, not before. LIM-2508 is built after LIM-2510.
+Status: specified, not built. The founder ruled on all twelve questions in [Rulings](#rulings) on 2026-12-16, the last
+three after an independent privacy and security review of this spec the same day. On the same day the founder approved
+building the stamps (LIM-2510) as a draft PR; merging, deploying and publishing it each need a separate go, and so does
+building the review (LIM-2508). The founder approved the privacy policy wording the same day; each part is published
+with the feature it describes, not before. LIM-2508 is built after LIM-2510.
 
 This part adds to the existing contracts and overrides none of them. If it conflicts with one, the other part wins:
 `local-agent` "Nothing private leaves the machine" (what may be sent), `transfer-authorization` (how anything above
