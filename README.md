@@ -170,7 +170,7 @@ Top-level commands for local coordination, privacy, budgets, and teammate workfl
 | --- | --- |
 | `align status` | Unified read-only summary across paired workspaces, active hooks, reviews, Teammate Inbox, and local service (`--json` supported) |
 | `align doctor` | Verify local state stores, harness hook probes, approval key status, and optional online connectivity (`--fix`, `--online`) |
-| `align audit` | Read your own recent coding sessions on this machine and print what you keep repeating and where you may have corrected the agent, with one change to try (`--last <n>`, `--days <n>`, `--show-text`, `--json`). Nothing is sent or written |
+| `align audit` | Read your own recent coding sessions on this machine and print what you keep repeating and where you may have corrected the agent, with one change to try (`--last <n>`, `--days <n>`, `--show-text`, `--json`). `--since <date>` compares the days before and after a change you made. Nothing is sent or written |
 | `align on` | Configure cross-OS approval (macOS Touch ID or Linux/SSH Ed25519 TTY), BYOK provider (Anthropic / OpenAI / local), zero-Docker or sealed-container sandbox, and Teammate Inbox |
 | `align ask <email> <cwd> <prompt>` | Send a redacted review or `--change` request to a teammate or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link |
 | `align sent` | List every payload sent off your computer (`align sent --show <sha256>` prints exact bytes; `align sent --share-card` prints a zero-code Markdown PR safety receipt) |

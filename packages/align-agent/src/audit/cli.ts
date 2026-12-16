@@ -7,10 +7,13 @@
 //   align audit --days 14        every session with a person's turn in the last 14 days (1 to 365)
 //   align audit --show-text      also print your own repeated instructions and project folder names
 //   align audit --json           counts, code-written labels and the change to try, as JSON; never your own words
+//   align audit --since 2026-12-01            compare equal periods before and after the day you changed something
+//   align audit --since 2026-12-01 --days 7   the same, with 7 days on each side
 
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { resolvePaths } from "../paths.ts";
+import { BY_SESSION, NOT_A_CAUSE, PICKED_HIGH, RESULT_SENTENCES, compare, fullDaysSince, parseDay, periodsAround } from "./compare.ts";
 import { FAMILIES, discoverRules } from "./discover.ts";
 import { corrections, measure } from "./measures.ts";
 import { readSessions, type ReadDiagnostics } from "./read.ts";
@@ -18,7 +21,8 @@ import { RULE_LABELS } from "./rules.ts";
 import { standingFor } from "./standing.ts";
 import { CHANGE_SENTENCES, DISCOVERY_CAVEAT, STANDING_LABELS, changeToTry, freeTextFindings, pickTarget, type Standing } from "./target.ts";
 
-export const AUDIT_USAGE = "usage: align audit [--last <n> | --days <n>] [--show-text] [--json]";
+export const AUDIT_USAGE = `usage: align audit [--last <n> | --days <n>] [--show-text] [--json]
+       align audit --since <YYYY-MM-DD> [--days <n>] [--rule "<instruction>"] [--json]`;
 
 const MAX_LAST = 200;
 const MAX_DAYS = 365;
@@ -63,9 +67,9 @@ export async function auditCommand(argv: string[], env: NodeJS.ProcessEnv = proc
   const print = (s = "") => process.stdout.write(s + "\n");
   const fail = (s: string) => { process.stderr.write(`align audit: ${s}\n${AUDIT_USAGE}\n`); return 2; };
 
-  let values: { last?: string; days?: string; "show-text"?: boolean; json?: boolean };
+  let values: { last?: string; days?: string; since?: string; rule?: string; "show-text"?: boolean; json?: boolean };
   try {
-    ({ values } = parseArgs({ args: argv, options: { last: { type: "string" }, days: { type: "string" }, "show-text": { type: "boolean" }, json: { type: "boolean" } }, allowPositionals: false }));
+    ({ values } = parseArgs({ args: argv, options: { last: { type: "string" }, days: { type: "string" }, since: { type: "string" }, rule: { type: "string" }, "show-text": { type: "boolean" }, json: { type: "boolean" } }, allowPositionals: false }));
   } catch (e) {
     return fail((e as Error).message);
   }
@@ -74,9 +78,21 @@ export async function auditCommand(argv: string[], env: NodeJS.ProcessEnv = proc
   const days = positiveInt(values.days, "days", MAX_DAYS);
   if (typeof last === "string") return fail(last);
   if (typeof days === "string") return fail(days);
+  if (values.rule !== undefined && values.since === undefined) return fail("--rule goes with --since");
+  let change: Date | null = null;
+  if (values.since !== undefined) {
+    if (values.last !== undefined || values["show-text"]) return fail("--since does not go with --last or --show-text");
+    change = parseDay(values.since);
+    if (!change) return fail("--since takes the date of your change, written YYYY-MM-DD");
+    if (values.rule !== undefined && !STANDING_LABELS.includes(values.rule)) return fail(`--rule takes one of: ${STANDING_LABELS.map((l) => `"${l}"`).join(", ")}`);
+    const full = fullDaysSince(change, Date.now());
+    if (full < 1) return fail("--since needs at least one full day after the change, not counting today");
+    if (Number.isFinite(days) && days > full) return fail(`only ${plural(full, "full day")} ${full === 1 ? "has" : "have"} passed since the change, so --days can be at most ${Math.min(full, MAX_DAYS)}`);
+  }
   const window: { days: number } | { last: number } = Number.isFinite(days) ? { days } : { last: Number.isFinite(last) ? last : 10 };
 
   try {
+    if (change) return runSince(change, Number.isFinite(days) ? days : Math.min(fullDaysSince(change, Date.now()), MAX_DAYS), values.rule ?? null, !!values.json, env, print);
     return run(window, !!values["show-text"], !!values.json, env, print);
   } catch (e) {
     // An error message can carry a path, and a path carries folder names: print the kind only, unless asked.
@@ -85,6 +101,71 @@ export async function auditCommand(argv: string[], env: NodeJS.ProcessEnv = proc
     if (env.ALIGN_DEBUG === "1") process.stderr.write(`${e instanceof Error ? e.stack : String(e)}\n`);
     return 1;
   }
+}
+
+/** The keys of the comparison's JSON, checked the same way as JSON_KEYS. */
+const COMPARE_KEYS: ReadonlySet<string> = new Set([
+  ...JSON_KEYS, "change_date", "days_in_each_period", "chosen_by", "before", "after", "from", "to", "sessions_stating_it", "possible_corrections_per_session", "result", "result_in_words",
+]);
+
+/** Print `result` as JSON unless it holds the person's text; the exit code either way. */
+function printChecked(result: unknown, schema: Parameters<typeof freeTextFindings>[1], theirWords: Parameters<typeof freeTextFindings>[2], print: (s?: string) => void): number {
+  const findings = freeTextFindings(result, schema, theirWords);
+  if (findings.length) {
+    process.stderr.write("align audit: stopped, because the JSON would contain text from you. Nothing was printed.\n");
+    for (const f of findings) process.stderr.write(`- ${f}\n`);
+    return 2;
+  }
+  print(JSON.stringify(result, null, 2));
+  return 0;
+}
+
+function runSince(change: Date, days: number, named: string | null, json: boolean, env: NodeJS.ProcessEnv, print: (s?: string) => void): number {
+  const paths = resolvePaths(env);
+  const { sessions, diagnostics } = readSessions({ claudeProjects: join(paths.claudeDir, "projects"), codexSessions: join(paths.codexHome, "sessions") });
+  const periods = periodsAround(change, days);
+  const c = compare(sessions, periods, named);
+  // A period ends at the midnight after its last day, so its last day is the one just before that.
+  const dates = { change: day(change.getTime()), before: [day(periods.before.from), day(periods.before.to - 1)], after: [day(periods.after.from), day(periods.after.to - 1)] };
+  const words = RESULT_SENTENCES[c.result];
+
+  if (json) {
+    const side = (p: typeof c.before, [from, to]: string[]) => ({ from, to, sessions: p.sessions, sessions_stating_it: p.sessionsStating, statements: p.statements, possible_corrections_per_session: p.correctionsPerSession });
+    const result = {
+      format: "align-audit-compare/1",
+      change_date: dates.change,
+      days_in_each_period: days,
+      ...diagnosticsJson(diagnostics),
+      rule: c.rule,
+      chosen_by: c.chosenBy,
+      before: side(c.before, dates.before),
+      after: side(c.after, dates.after),
+      result: c.result,
+      result_in_words: words,
+    };
+    const vocabulary = new Set<string>([...STANDING_LABELS, "align-audit-compare/1", "you", "most_repeated_before", c.result, words, dates.change, ...dates.before, ...dates.after]);
+    return printChecked(result, { keys: COMPARE_KEYS, allowed: (v) => vocabulary.has(v), fixedLabels: [...STANDING_LABELS, ...Object.values(RESULT_SENTENCES)] }, { discoveredLabels: [], turnTexts: sessions.flatMap((s) => s.turns.map((t) => t.text)) }, print);
+  }
+
+  print(`Align audit: before and after ${dates.change}`);
+  print(`Read on this computer only. ${NOTHING_LEFT}`);
+  print();
+  if (c.rule) print(`Instruction: "${c.rule}"${c.chosenBy === "you" ? "" : " (your most repeated one in the earlier period)"}`);
+  for (const [name, p, [from, to]] of [["Before", c.before, dates.before], ["After", c.after, dates.after]] as const) {
+    const said = c.rule ? `you said it in ${p.sessionsStating} of ${plural(p.sessions, "session")}, ${plural(p.statements, "time")} in all` : plural(p.sessions, "session");
+    print(`${name}, ${from} to ${to}: ${said}.${p.correctionsPerSession === null ? "" : ` Possible corrections per session: ${p.correctionsPerSession}.`}`);
+  }
+  print(`Each period is ${plural(days, "day")}. The day of the change is left out, because it holds turns from both sides of it.`);
+  const gaps = diagnostics.skipped.unreadable || diagnostics.malformedLines || diagnostics.unreadableFolders;
+  if (gaps) print("Some logs or lines could not be read, so either period may be missing sessions. Run `align audit` for the counts.");
+  print();
+  print(`Result: ${words}`);
+  if (c.result === "less" || c.result === "more" || c.result === "too_close_to_call") print(BY_SESSION);
+  if (c.chosenBy === "most_repeated_before" && c.result === "less") print(PICKED_HIGH);
+  print();
+  print(NOT_A_CAUSE);
+  print("It reads your turns, not what the agent did. Automated and subagent sessions are not read.");
+  return 0;
 }
 
 function run(window: { days: number } | { last: number }, showText: boolean, json: boolean, env: NodeJS.ProcessEnv, print: (s?: string) => void): number {
@@ -140,18 +221,10 @@ function run(window: { days: number } | { last: number }, showText: boolean, jso
     // builds it from these labels and numbers only; it is still scanned for the person's text like any other value.
     const fixedLabels = [...new Set([...Object.values(RULE_LABELS), ...FAMILIES.map((f) => f.label), ...STANDING_LABELS])];
     const vocabulary = new Set<string>([...fixedLabels, "align-audit/1", change, span.earliest, span.latest]);
-    const findings = freeTextFindings(result, { keys: JSON_KEYS, allowed: (v) => vocabulary.has(v) || /^project \d+$/.test(v), fixedLabels: [...fixedLabels, ...CHANGE_SENTENCES] }, {
+    return printChecked(result, { keys: JSON_KEYS, allowed: (v) => vocabulary.has(v) || /^project \d+$/.test(v), fixedLabels: [...fixedLabels, ...CHANGE_SENTENCES] }, {
       discoveredLabels: ownWords.map((r) => r.label),
       turnTexts: sessions.flatMap((s) => s.turns.map((t) => t.text)),
-    });
-    if (findings.length) {
-      process.stderr.write("align audit: stopped, because the JSON would contain text from you. Nothing was printed.\n");
-      for (const f of findings) process.stderr.write(`- ${f}\n`);
-      return 2;
-    }
-    const serialized = JSON.stringify(result, null, 2);
-    print(serialized);
-    return 0;
+    }, print);
   }
 
   print(`Align audit: ${windowLabel}`);
