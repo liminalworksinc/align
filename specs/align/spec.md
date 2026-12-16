@@ -8,16 +8,20 @@ kind: product
 
 Align is a web application, a read-only MCP server and a local agent package. People in an organization sign
 in as themselves, set goals that roll up from team goals to company goals, and change another team's goal
-only with the approval of someone entitled to approve for it. Coding agents (Claude Code and Codex) that
+only with the approval of someone entitled to approve for it. Coding agents (Claude Code, Codex, Antigravity,
+Cursor, Gemini CLI, and OpenCode) that
 people choose to share count toward a goal: they receive its current version and any change to it at the
-next turn, their usage is metered locally and reported per goal, and their owner or a workspace owner can
+next turn, their usage is metered locally (or marked unmetered where cloud-billed) and reported per goal, and their owner or a workspace owner can
 stop them. Connected AI apps read the same goals and decision records through MCP, as the person who
-connected them.
+connected them. People can also exchange redacted code reviews and edit requests through Teammate Inbox
+(`/app/inbox` and zero-bytes-at-rest `/app/h/<token>` handoff invites) and run multi-provider BYOK reviews
+or undoable sandbox edits (`patch_worktree` zero-Docker or sealed container) confirmed locally with macOS
+Touch ID or Linux/SSH Ed25519 TTY keys.
 
 ## Scope
 
-This corpus specifies the target behavior of the implementation in
-`components/legacy-project-wrapper/implementation/` after the owner's decisions of 2026-10-30: every feature
+This corpus specifies the target behavior of the implementation at the
+repository root (`app/`, `lib/`, `packages/`) after the owner's decisions of 2026-10-30: every feature
 works for any organization, everyone signs in as a person (no shared passcodes), and the goal-sessions model
 (formerly "v2") is the only model. The earlier Northstar demo, custom `w_` workspaces and their passcode,
 proposal, directive and capture flows are retired; the corpus at commit `0933523` records that earlier
@@ -34,8 +38,17 @@ agent hooks and screens), not the framework, hosting, or language choices.
 | Goal | An objective with immutable versions, owned by one person and optionally by one team; a `company` goal belongs to the workspace owners |
 | Approval set | The people any one of whom may approve on a goal's behalf: its owner, its team's leads, and for a company goal the workspace owners |
 | Alignment | A consented link that makes a goal contribute to another goal, or makes chosen sessions work toward a goal |
+| Team budget | A monthly planning amount in estimated list-price US dollars for a team; reaching it never stops work or grants authority |
+| Home team | The person's one current team chosen for future spending periods in no goal, defaulting to their earliest joined team |
+| Spending period | The portion of a shared session from one goal binding or no-goal binding until its next binding or sharing ends; its captured team determines where usage counts |
+| Allowance | The amount a browser request may receive under a team's recorded budget rule without an individual approver, subject to its monthly ceiling |
+| Monthly allowance ceiling | The total that can be granted under a team's allowance in that UTC month, including grants that later expire |
+| Effective budget | The month's base budget including applicable grants; an absent base means no effective budget |
+| Second look | One referral of a declined budget request for a decision by a different eligible workspace owner |
+| Known priced subtotal | The sum of requests with list-price estimates; incomplete pricing or attribution can make it only a lower bound |
+| Budget request | A recorded request for more team budget; a device request always waits for a person |
 | Change request | A proposed new version of someone else's goal, approved or rejected by the goal's approval set |
-| Session | A coding-agent session (Claude Code or Codex) that its owner shared toward a goal, identified by a keyed `session_key` |
+| Session | A coding-agent session (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, or OpenCode) that its owner shared toward a goal, identified by a keyed `session_key` |
 | Directive | A sequence-numbered message Align delivers to a person's running sessions: `goal_version`, `binding_changed`, `binding_suspended`, `stop` or `resume` |
 | Mode L | The default local mode: the server answers only loopback requests on one machine, with a local owner account |
 | Hosted | The internet-facing mode (`HOSTED=1`) |
@@ -43,11 +56,13 @@ agent hooks and screens), not the framework, hosting, or language choices.
 
 ## Parts
 
-- `goals-and-proposals` — goals and their versions, approval sets, alignments, change requests and their evidence, and the sample workspace
-- `directives` — directives to running agents, receipts, and stopping and resuming an agent
-- `mcp` — the read-only MCP server (with an opt-in scope for adding evidence links), its OAuth authorization server and the `align-connect` stdio relay
-- `workspaces` — identity and sign-in, workspaces, members, teams, invites, devices, shared sessions, usage and spend, activity, and hosted mode
-- `metrics` — content-free product events, operator-recorded LOIs and the operator's metrics report
-- `local-agent` — the `align` CLI, its Claude Code and Codex hooks, the one-pass sync and local metering
-- `interface` — the web app under `/app` and the OAuth consent page
-- `work-record` — stamps tying agent commits, PRs and files to the plan version in force, and the work record of each shared session per plan version with its review (specified, not built)
+- `goals-and-proposals`: goals and their versions, approval sets, alignments, change requests and their evidence, and the sample workspace
+- `directives`: directives to running agents, receipts, and stopping and resuming an agent
+- `mcp`: the read-only MCP server (with an opt-in scope for adding evidence links), its OAuth authorization server and the `align-connect` stdio relay
+- `workspaces`: identity and sign-in, workspaces, members, teams, invites, devices, shared sessions, usage and spend, activity, and hosted mode
+- `budgets`: monthly team budgets, estimated team spend and recorded requests for more
+- `metrics`: content-free product events, operator-recorded LOIs and the operator's metrics report
+- `local-agent`: the `align` CLI (`0.4.0`), its hooks across six coding harnesses (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, and OpenCode), the one-pass sync, local metering, multi-provider BYOK reviews, and zero-Docker `patch_worktree` / sealed-container sandboxes
+- `transfer-authorization`: server-issued single-use grants bound to exact redacted digests, browser and native consent boundaries, standing rules, author outbox, owner ceiling presets, zero-bytes-at-rest `/app/h/<token>` handoff invites, and weekly receipts
+- `interface`: the public `/` landing preview, the web app under `/app` (including `/app/inbox`, `/app/h/<token>`, and `/app/approval-key`), and the OAuth consent page
+- `work-record`: stamps that tie agent commits and PRs to the goal version in context, and the work record of each shared session per goal version with its review (specified, not built)

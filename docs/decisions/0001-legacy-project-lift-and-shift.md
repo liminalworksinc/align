@@ -9,8 +9,8 @@
 ## Context
 
 Phase 1 proved the original project end-to-end. Phase 1.1 proved that Literate AI can
-drive the same build, test, package, and CI stages through first-class wrapper
-source-to-specification transfer has occurred.
+drive the same build, test, package, and CI stages through first-class wrapper shims
+before any source-to-specification transfer has occurred.
 
 ## Decision
 

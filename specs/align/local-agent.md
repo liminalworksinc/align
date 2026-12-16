@@ -1,15 +1,17 @@
 ---
 name: Local agent
-summary: The `align` CLI, its Claude Code and Codex hooks and the one-pass sync that meter usage locally, share chosen sessions toward goals, and deliver goal changes, requests, stops and goal holds into running sessions.
+summary: The `align` CLI, its shared hooks and one-pass workspace sync, and opt-in local supervision.
 kind: area
 ---
 
 # Local agent
 
-The local agent is the package `@liminal/align-agent` (version `0.2.0`, Node 24 or later, no runtime
-dependencies; see "Unsupported Node is refused with one message"). It has three jobs:
+The local agent is the package `@liminal/align-agent` (version `0.4.0`, Node 24 or later, no runtime
+dependencies; see "Unsupported Node is refused with one message"). Its workspace functions have three jobs:
 
-1. **Meter locally.** It reads Claude Code transcripts and Codex rollouts on the user's machine and keeps one
+1. **Meter locally.** It reads local transcripts and rollouts across supported coding harnesses (Claude Code, Codex,
+   Antigravity, and Gemini CLI, plus plugin-reported counts for OpenCode; cloud-billed harnesses such as Cursor are
+   honestly labelled as unmetered locally) and keeps one
    ledger row per provider request, with token counts, a list-price estimate and a billing basis. This works
    offline and without signing in.
 2. **Share deliberately.** Every session is private until the user shares it, one session at a time or through
@@ -26,15 +28,138 @@ Everything the agent shows to people or to agents says **team** where earlier ve
 still stores the value `pod`). The commands are `align team` and `::align team`; the earlier names `align pod` and
 `::align pod` remain as aliases.
 
-There is **no daemon** and no telemetry receiver. Hooks answer from local files only. At most every 10 to 30
-seconds (always at the end of a turn) a hook starts a detached `align sync --hook` that makes one pass and exits.
+Workspace hooks enforce workspace decisions from local files. At most every 10 to 30 seconds (always at the end of
+a turn) a hook starts a detached `align sync --hook` that makes one pass and exits. Workspace pairing, sharing and
+sync work without a running supervisor.
+
+### Requirement: Local supervision runs through the existing CLI
+
+`align supervise` SHALL expose the local execution ledger, briefs, spend, retention and supervision controls.
+Starting the supervisor SHALL require an explicit foreground start or service activation. It SHALL use an owned
+private directory, defaulting to `~/.align-local`, separate from workspace credentials and state. The local
+supervisor SHALL work without workspace sign-in. Local MCP SHALL use the `align-supervise` registration and expose
+read-only inspection through the user's private socket, with a token-protected loopback bridge for configured
+HTTP-only adapters. The supervisor's captured prompts, tool arguments and results SHALL stay in its local ledger.
+
+The shared Claude Code and Codex hooks SHALL apply workspace stops and goal holds before local rules or steering.
+They SHALL preserve a stop's existing read-only permissions and recheck workspace decisions if the hook deadline
+expires during a supervision check. Capture SHALL work with the local Antigravity and OpenCode adapters and mapped
+custom hooks. Guardrails, steering and terminal wake SHALL each require an explicit runtime opt-in. A terminal
+pause SHALL persist while the supervisor is offline. A terminal wake SHALL identify the exact queued message and
+respect workspace stops, goal holds and local pauses. Hooks SHALL acknowledge steering after writing the response
+or after the harness client accepts the request.
+
+Provider passthrough and OTLP SHALL require separate opt-ins and accept traffic only through their authenticated
+loopback listener. Provider credentials supplied to that listener SHALL be forwarded to the selected upstream
+without being stored in the local ledger. This listener SHALL exclude MCP and supervision control.
+
+#### Scenario: Workspace authority and private observation coexist
+
+- **WHEN** a paired device shares a session, its installed hook observes a tool call, and the workspace stops that
+  session while a local rule is active
+- **THEN** the local MCP client can read the tool event, workspace sync excludes the raw tool data, and the hook
+  returns the workspace stop. A goal hold blocks read-only tools until released.
+
+#### Scenario: Upgrade and rollback preserve the device
+
+- **WHEN** the operator retires the stopped v0.3.2 supervisor's recorded registrations and installs the
+  consolidated runtime and hooks
+- **THEN** the new supervisor can read the existing ledger and the workspace pairing remains usable. After the
+  new registrations are removed, rollback restores the recorded prior bytes if the affected files still match
+  the recovery record.
+
+### Requirement: Live v3 runs in the local supervisor, off until turned on
+
+The authority rules for this path are in [transfer authorization](transfer-authorization.md), December 4 live-path
+amendment. This requirement covers where it runs and what the person types.
+
+`align on` (compatibility alias `align v3 on`) SHALL be the step that turns the live local coordination path on for an Align supervision home, supporting multi-provider BYOK reviews (OpenAI, Anthropic, or SSRF-hardened OpenAI-compatible/local endpoints), Tier 1 zero-Docker `patch_worktree` or Tier 2 sealed-container sandboxes, local approval keys (macOS Touch ID Secure Enclave P-256 or Linux/SSH Ed25519 TTY software key), and Teammate Inbox (`/app/inbox` and zero-bytes-at-rest `/app/h/<token>` handoff invites). Until then the
+supervisor lists no v3 tool, creates no v3 file or table, and loads no v3 code; it only looks for the switch file, so
+turning v3 on takes effect within 30 seconds without restarting the supervisor. All v3 state lives in the `v3` folder
+of the supervision home: the approval key handle, the provider key (mode 0600), the local store, the exact bytes of
+what was sent, undo copies and a snapshot cache. No workspace credential is copied there. For requests between people
+the supervisor records only the path of the paired agent's home and reads the sign-in from it at each server call.
+
+| Command | Does |
+| --- | --- |
+| `align on [--provider <openai\|anthropic\|openai-compatible>] [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]` | Sets up and turns on BYOK provider, approval key, zero-Docker `patch_worktree` or sealed-container sandbox, and Teammate Inbox |
+| `align off [--forget-keys]` | Ends every rule, stops containers, turns requests off; keeps the record |
+| `align status [--json]` | Unified read-only summary across paired workspaces, hooks, BYOK provider, limits, rules, sandbox tier, Teammate Inbox, and approval window latency |
+| `align ask <email> <cwd> <prompt> [--change]` | Sends a redacted review or edit request to a teammate or mints a zero-bytes-at-rest `/app/h/<token>` handoff invite link |
+| `align pause`, `align resume` | Stops everything at once; resume shows the approval window, then allows new work and restarts nothing |
+| `align sent [--since <Nh\|Nd>] [--conversation <id>] [--show <sha256>] [--share-card <id>] [--json]` | What was sent, with exact bytes (`--show`) or zero-code Markdown PR safety receipt (`--share-card`); alias `align receipt` |
+| `align undo [--cwd <folder>]` | Reverses the most recent applied sandbox change in that repository |
+| `align revoke <folder> \| --person <name or email> \| --all` | Ends a repository's rule, a person's rules, or all of them |
+| `align limit <dollars>` | Sets the daily limit; raising it shows the approval window |
+| `align v3 requests [--json]` | Requests received and sent, and the people with a standing rule |
+| `align v3 approve <id>`, `decline <id>`, `withdraw <id>` | Answers a waiting request, or takes back one that was sent |
+| `align v3 drafts <name or email> on\|off` | Lets change requests from one person be drafted as a branch |
+
+While v3 is on, the supervisor's MCP endpoint adds these tools, in observation mode too. The worker endpoint never
+lists them. No tool takes an argument that names a harness, a session, a rule or a destination.
+
+| Tool | Input | Result |
+| --- | --- | --- |
+| `align_review` | `prompt`, `cwd?`, `paths?`, `wait_sec?` | review text as untrusted text, files sent and left out, secrets removed, cost |
+| `align_change` | `instruction`, `cwd?`, `paths?`, `test_command?`, `land?` (`auto` or `branch`), `wait_sec?` | summary, files changed, test result, `applied` or the branch name, cost |
+| `align_undo` | `cwd?` | files restored, files not restored |
+| `align_wait` | `handle` | the result of a call that outlasted its wait, once |
+| `align_receipt` | `receipt?`, `limit?` | transfers, counts, cost |
+| `align_send` | `action`, `body`, `to?`, `workspace?`, `summary?`, `reply_to?` | request id and where it stands |
+| `align_inbox` | `request_id?` | requests received and sent, or one request's text as untrusted text |
+
+The supervisor SHALL take the folder a session works in from the program the coding app started, not from the agent.
+The stdio program sends the folder it was started in with every call (`x-align-cwd`, percent-encoded). The supervisor
+accepts one absolute path there and ignores anything else. For such a client the listing and the instructions leave
+`cwd` out, and a `cwd` that is given must be inside the session folder or in the same repository. A client that
+connects without the stdio program reports no folder and must pass an absolute `cwd`. The refusals are
+`folder_unknown` and `outside_session`, and neither reads a file or shows a window.
+
+`align_send` and `align_inbox` are listed only once requests between people are set up on that computer. A request
+that arrived rides along once on the next tool result of a session shared with that request's workspace and no other.
+Every other session gets a notice with no summary and no text. The rule is in
+[transfer authorization](transfer-authorization.md).
+
+The hook's three fixed rules for this path are decided by each hook client itself, in every hook mode and while the
+supervisor is not running. They are listed in the same amendment.
+
+The supervisor SHALL keep nothing past its time. At start and every six hours it removes the exact bytes of
+transfers and requests older than 30 days, undo copies older than 7 days, and the snapshot cache of repositories
+nobody asked about for 30 days. The record rows stay. This runs after `align v3 off` too.
+
+#### Scenario: v3 was never turned on
+
+- **WHEN** the supervisor runs in a home where `align v3 on` was never run
+- **THEN** the tool catalog and its size are unchanged, a v3 tool name is an unknown tool, and the home gains no file
+
+#### Scenario: Turned on while the supervisor runs
+
+- **WHEN** a person runs `align v3 on` and then starts a new coding app session
+- **THEN** the tools are listed, and within 30 seconds the supervisor keeps a sealed container ready and polls for requests
+
+### Requirement: Agent tests never touch the real home
+
+Every agent test file SHALL run with a home directory of its own in a temporary folder, inherited by every program
+the test starts. A file system call from a test process that names the real home's Align folders or a coding app's
+data folder SHALL throw and SHALL fail that test file at exit, even when the code under test swallows the error. A
+developer who opts in to a live test names the real files it may read.
+
+`npm run test:complete` in `packages/align-agent` SHALL run every test of the package with nothing skipped: it builds
+the package, the approval helper and the gate shim, requires the sealed container, the built helper and the gate shim,
+makes the live requests with the cheap test model from a key file the developer names, runs the timing bench alone, and
+fails when a test fails or was skipped.
+
+#### Scenario: Code under test swallows the error
+
+- **WHEN** a test reaches `~/.codex` in the real home inside a `try` that ignores failures
+- **THEN** the test file still exits with a failure that names the path
 
 ### Commands
 
 | Command | Purpose | Needs sign-in |
 | --- | --- | --- |
-| `align login [--server <url>] [--name <device name>]` | Pair this device (device-code flow, key-bound tokens; approving needs a recent sign-in) | — |
-| `align logout` | Revoke this device on the server (which ends its shared sessions there); wipe tokens and the device key; end this machine's shares | — |
+| `align login [--server <url>] [--name <device name>]` | Pair this device (device-code flow, key-bound tokens; approving needs a recent sign-in) | - |
+| `align logout` | Revoke this device on the server (which ends its shared sessions there); wipe tokens and the device key; end this machine's shares | - |
 | `align status` | Identity, last sync, hook install state and hash, outbox, shares, unpriced rows, latches | no |
 | `align sessions [--all] [--json]` | Local sessions with tokens, basis and list-price estimate | no |
 | `align goals [--workspace <name\|id>] [--refresh] [--json]` | Cached goal feed (`--refresh` refetches) | for `--refresh` |
@@ -54,10 +179,14 @@ seconds (always at the end of a turn) a hook starts a detached `align sync --hoo
 | `align latch status` | List stop latches and goal holds | no |
 | `align allocation [--workspace <name\|id>] [--week YYYY-MM-DD] [--refresh] [--json]` | Agent time per goal against its target (cached feed; `--week` asks the server) and this machine's unshared share | for `--refresh` and `--week` |
 | `align steering status [--workspace <name\|id>]` | The steering switch, lines shown this week, lines waiting to be reported | no |
-| `align install [--claude] [--codex] [--dry-run]` | Install hooks (both harnesses when no flag is given) | no |
+| `align budget [--team <name>] [--workspace <name\|id>]` | Read the folder team budget and spend estimates | yes |
+| `align budget request --amount <USD> --reason <text> [--goal <ref>] [--team <name>] [--session <ref> ...] [--workspace <name\|id>]` | File a budget request that always waits for a person | yes |
+| `align install [--claude] [--codex] [--antigravity] [--cursor] [--gemini] [--dry-run]` | Install hooks for detected coding harnesses (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, plus OpenCode adapter) | no |
 | `align uninstall [--purge]` | Remove Align's hooks; `--purge` also deletes `ALIGN_HOME` | no |
 | `align sync [--hook] [--settle <ms>]` | One pass: spool, transcripts, outbox, directives, usage, feeds, activity | uploads need it |
 | `align doctor` | Health checks and hook latency | no |
+| `align supervise --help` | Local supervision, installation and runtime controls | no |
+| `align v3 --help` | Have the executor review or change code from a coding app, and send requests to people; off until `align v3 on` | no |
 
 `<session>` is a local id, a native session id, a unique prefix of either, or `latest`. Prefixes match exactly, case
 included.
@@ -72,11 +201,12 @@ In a session the user can type `::align status`, `::align goals`, `::align share
 `credentials.json` (0600), `device_key` (Ed25519 PKCS#8 PEM, 0600), `device_secret` (32 random bytes, 0600, never
 sent), `align.db` (SQLite, WAL), `rules.json` (folder rules), `me.json`, `install.json`, `last-sync.json`,
 `hot/<lid>.json` and `injected/<lid>.json` (per-session state for hooks), `latch/<lid>.json` (stop latches),
-`latch/<lid>.hold.json` (goal holds),
+`latch/<lid>.hold.json` (goal holds), `context-cost/<lid>.jsonl` (append-only returned-text counts),
 `spool/` (hook records waiting for the next sync, ingested by one process at a time under `spool/.ingest.lock`, which
 another ingester waits up to 3 seconds for and takes over after 60, so a record is applied once and in order),
 `activity/<lid>.jsonl` (team activity), `feeds/<ws>.json`
 (goal feeds), `feeds/activity-<ws>.json` (other machines' activity), `feeds/asks-<ws>.json` (asks between teams),
+`budgets-cache/<lid>.json` (observed monthly budget and due crossings), `budget-attribution/<lid>.json` (positive or empty attribution), `budgets-cache/teams.json` (five-minute team reads), `budgets-cache/cursor.json` (bounded sync rotation), `budget-shown/<lid>/<month>-<threshold>` (persistent context dedupe), `budget-shown/<lid>/<month>-<threshold>-message` (persistent message dedupe),
 `drift/<lid>.json` (a drift notice waiting for the next prompt: limit ids and sentence digests), `steering/` (steering lines shown, waiting to be
 reported), `unshared-digest.json` and `unshared-shown.json` (this machine's agent time outside shared sessions and the
 week its note was shown; never sent), `logs/align.log`, `logs/sync.log`, and
@@ -89,7 +219,7 @@ All server traffic goes from the CLI or the sync pass, never from a hook, to the
 `docs/v2/WIRE.md` (default server `http://127.0.0.1:3100`). The server always answers these `/api/v2/*` routes, in
 Mode L and hosted mode alike; there is no flag that turns them off. Requests carry `Authorization: Bearer <access token>`,
 never an `Origin` header, and time out after 15 s. Endpoints used: `POST /api/v2/device/authorize`,
-`POST /api/v2/device/token`, `POST /api/v2/device/refresh`, `DELETE /api/v2/devices/self`, `GET /api/v2/me`,
+`POST /api/v2/device/token`, `POST /api/v2/device/refresh`, `DELETE /api/v2/devices/self`, `GET /api/v2/devices`, `GET /api/v2/me`,
 `GET /api/v2/workspaces/:ws/goals`, `PUT /api/v2/workspaces/:ws/sessions/:session_key`,
 `POST .../sessions/:session_key/epochs`, `POST .../sessions/:session_key/usage`,
 `POST .../sessions/:session_key/stop-sharing`, `DELETE .../sessions/:session_key`,
@@ -97,7 +227,7 @@ never an `Origin` header, and time out after 15 s. Endpoints used: `POST /api/v2
 `auto_accepted: true` on an `accepted` receipt the agent posted for a safe request),
 `POST /api/v2/workspaces/:ws/activity`, `GET /api/v2/workspaces/:ws/activity?after=<seq>`,
 `GET /api/v2/workspaces/:ws/asks`, `POST /api/v2/workspaces/:ws/steering` and
-`GET /api/v2/workspaces/:ws/allocation`. The agent never
+`GET /api/v2/workspaces/:ws/allocation`, `GET .../spend/teams`, `GET .../teams/:team/budget`, `POST .../teams/:team/budget-requests` and `GET .../sessions/:key/budget?attribution=1`. The agent never
 calls the v1 routes (`/api/sessions*`, `/api/directives*`), which no longer exist.
 
 Every device is paired by a person signed in to the web app with their own account; no shared secret, passcode or
@@ -107,7 +237,7 @@ workspace token ever reaches the agent.
 
 The `align` CLI SHALL print its help for `align`, `align help`, `--help` or `-h`, and for `align <command> --help`
 (or `-h`, before any `--`) that command's lines of it (plus the `<session>` note when they name one), exit 0, never
-`no session matches "--help"` (cycle 11, section 5), print `0.2.0` for
+`no session matches "--help"` (cycle 11, section 5), print `0.4.0` for
 `align version` or `--version`, report errors on stderr as `align: <message>`, and exit 2 for the usage errors it
 detects itself (such as an unknown command, not being signed in for a command that needs it, a missing, unmatched or ambiguous `<session>`, a missing `--goal`, an unknown
 workspace, a non-bindable goal, `align bind` on a session that was never shared, sharing a session that is already
@@ -182,16 +312,19 @@ when `ALIGN_HOME` is a symlink, not a directory, or owned by another user. Secre
 ### Requirement: Device login
 
 The `align login` command SHALL generate a fresh Ed25519 device key, call `POST /api/v2/device/authorize` with the
-device name and public key, print `To connect this device, open <verification_uri> and enter the code
-<user_code>` and `Approving needs a sign-in from the last 15 minutes in that browser: if the page asks you to sign in
-again, do so. This command waits until the device is approved (the code is good for <n> minutes).` (the page approves
-only with a recent sign-in, so a stalled approval is explained where the developer waits; E2E-AGENT cycle 14, section
-5), poll `POST /api/v2/device/token` every `interval` seconds (adding 5 s on `slow_down`), and on success
+device name and public key, print `To connect this device, open <verification_uri>?code=<user_code> and enter the code
+<user_code>` (the device page fills its code from `?code=`; the line keeps its shape for scripts that read the code
+from it), then `On that page: press Look up, check the code matches <user_code>, tick the workspaces this device may
+use, and press Approve. Keep this terminal open: it carries on by itself once you approve, and names you and this device once it is
+connected.` (first-time tester report: the device step was unclear), and `Approving needs a sign-in from the last 15 minutes
+in that browser: if the page asks you to sign in again, do so. This command waits until the device is approved (the
+code is good for <n> minutes).` (the page approves only with a recent sign-in, so a stalled approval is explained where
+the developer waits; E2E-AGENT cycle 14, section 5); on macOS it opens that same link. It SHALL poll `POST /api/v2/device/token` every `interval` seconds (adding 5 s on `slow_down`), and on success
 save `credentials.json`, persist `--server` as `server_url` in `config.json`, fetch `GET /api/v2/me`, print
 `Signed in as <name> <<email>> on device <device name>.` (after a login that replaced this machine's live pairing and
 kept its device's name, then `This login replaced this machine's earlier device, so it keeps that device's name (the approval page may have shown it
 with a number added).`, as the page named it before the poll said which device it replaces) plus one `workspace <name> (<id>), role <role>` line per
-workspace, and cache each workspace's goal feed. Its token polls SHALL name, as `replaces`, the device of the
+workspace, cache each workspace's goal feed and, when the person has a workspace, end with ``Connected. Next: run `align goals` to see the goals this device can read, and in a Claude Code session type ::align share to give that session one.`` (the next step, so a first-time tester knows it worked). Its token polls SHALL name, as `replaces`, the device of the
 credentials this machine holds for the same server (signed in or not), read again at each poll, so the server keeps the
 new device's plain name rather than adding `(2)` for the device this login replaces; when another `align login` on this
 machine finished while this one waited, the poll names the device that one paired (the one this login now replaces),
@@ -455,23 +588,23 @@ warning once it is under a minute; a newly saved or replaced offset SHALL be log
 `align: this computer's clock is <n> minutes ahead of|behind the Align server's. Align puts what it sends on the
 server's time; set the system clock to update automatically.` The offset SHALL be written under the refresh lock, so
 it never races a token rotation. Every time the CLI sends SHALL be put on the server's clock with it: a session's
-`started_at` and an epoch's `starts_at` (each also never later than the server's now, worked out once and kept in the
+`started_at` and a spending period's `starts_at` (each also never later than the server's now, worked out once and kept in the
 queued call so a retry sends the same values), usage rows' `ts`, receipts' `at` and the `at` of activity items and
-steering lines (never later than the server's now). Before the first session or epoch time a process sends, it SHALL
+steering lines (never later than the server's now). Before the first session or spending period time a process sends, it SHALL
 measure the server's clock with one read (`GET /api/v2/me`) unless an answer already has, so a clock that runs slow
 (which the server never refuses) does not send a session's first start on a stale offset. A usage row SHALL be put on
-the offset its epoch's start was sent with (kept with the epoch), so rows recorded while the clock ran off and sent after
-it was corrected stay inside their epoch; epochs sent before that offset was kept use the one known now. Activity items
+the offset its spending period's start was sent with (kept with the spending period), so rows recorded while the clock ran off and sent after
+it was corrected stay inside their spending period; spending periods sent before that offset was kept use the one known now. Activity items
 and steering lines the server refuses as `clock_skew` SHALL teach the offset from the answer's `server_time` and be sent
 once more on it; any item still refused (`clock_skew`, `too_old` or `not_shared`) SHALL be logged as `<activity|steering
 lines>: the server refused <n> of <m> (<reasons>); they are not sent again`, never dropped silently. The local ledger
-keeps this computer's own times, so root turns, epochs and transcript rows still match. Other machines' activity
+keeps this computer's own times, so root turns, spending periods and transcript rows still match. Other machines' activity
 carries the server's times: the sync pass SHALL keep the offset it knows with `feeds/activity-<ws>.json`
 (`clock_offset_ms`, rewritten when it changes) and keep or drop items on the server's clock, and the hooks and `align
 team` SHALL read those items on the server's clock (this computer's time plus that offset): the 30-minute window of the
 note before an edit, whether a claim is live, the `<n> min ago` ages of the note, the card and the team report, and the
-claim's `until <HH:MM>` shown on this computer's clock (E2E acycle1 A1-cross-5). A session or epoch call answered 400 `clock_skew` SHALL save the offset to the answer's `server_time` and, when
-that changes the offset its times were put on, be sent once more with times on the corrected clock. An epoch the
+claim's `until <HH:MM>` shown on this computer's clock (E2E acycle1 A1-cross-5). A session or spending period call answered 400 `clock_skew` SHALL save the offset to the answer's `server_time` and, when
+that changes the offset its times were put on, be sent once more with times on the corrected clock. A spending period the
 server still refuses as `clock_skew` SHALL be withheld with the notice `Align: the server refused this binding because
 this computer's clock is off (<the server's message>). Set the system clock to update automatically. Usage for this
 period stays private.`; a share whose `PUT` is still refused so SHALL become `error` with `Align: sharing failed
@@ -481,7 +614,7 @@ share\` here again. This session stays private.`
 #### Scenario: Ten minutes ahead from pairing on
 
 - **WHEN** the CLI and hooks run 10 minutes ahead from `align login` on, a session is shared from its start and a turn's usage is synced (test `findings2` "N2: a clock 10 minutes ahead: the offset is learned at login ..."; against the real server in `scripts/test-agent-live.mjs` "clock (E2E-AGENT cycle 2 N2/N3) ...")
-- **THEN** login says the clock is `10 minutes ahead of the Align server's`, nothing is refused, the server holds the session's start, its epoch and the usage row on its own clock, every local epoch is synced, and a later pass on the right clock clears the offset with no warning
+- **THEN** login says the clock is `10 minutes ahead of the Align server's`, nothing is refused, the server holds the session's start, its spending period and the usage row on its own clock, every local spending period is synced, and a later pass on the right clock clears the offset with no warning
 
 #### Scenario: Activity and steering on the server's clock
 
@@ -491,7 +624,7 @@ share\` here again. This session stays private.`
 #### Scenario: Rows recorded before a clock correction
 
 - **WHEN** a turn's usage is recorded while the clock runs 10 minutes ahead (offset known) and synced after the clock was corrected (test `findings2` "C3-5: usage recorded while the clock ran 10 minutes ahead ...")
-- **THEN** the row goes up on its epoch's offset: on the server's clock and not before its epoch's start
+- **THEN** the row goes up on its spending period's offset: on the server's clock and not before its spending period's start
 
 #### Scenario: A slow clock's first start
 
@@ -506,12 +639,12 @@ share\` here again. This session stays private.`
 #### Scenario: Learned from a refusal
 
 - **WHEN** the clock is 10 minutes ahead, no offset is saved, the server's answers carry no `Date` header, and a session is shared (test `findings2` "N2: when the offset is not known yet ...")
-- **THEN** the `PUT` is refused `clock_skew` once, the offset is saved from `server_time`, the `PUT` and the epoch are sent again on the server's clock and accepted, and the share reads `shared`
+- **THEN** the `PUT` is refused `clock_skew` once, the offset is saved from `server_time`, the `PUT` and the spending period are sent again on the server's clock and accepted, and the share reads `shared`
 
 #### Scenario: Refused for the clock
 
-- **WHEN** the server refuses every epoch as `clock_skew` and a session binds to another goal (test `findings2` "N2: an epoch the server still refuses for the clock names the clock problem ...")
-- **THEN** that epoch's usage stays private and the next prompt shows `Align: the server refused this binding because this computer's clock is off (...)`
+- **WHEN** the server refuses every spending period as `clock_skew` and a session binds to another goal (test `findings2` "N2: a spending period the server still refuses for the clock names the clock problem ...")
+- **THEN** that spending period's usage stays private and the next prompt shows `Align: the server refused this binding because this computer's clock is off (...)`
 
 ### Requirement: A logout the server did not hear is finished later
 
@@ -573,7 +706,7 @@ device <id>, which \`align login\` replaced on this machine; its sessions stoppe
 
 When this machine signs out (`align logout`, a revocation the server reports, or a new `align login` that replaced the
 previous device), the `align` CLI and sync pass SHALL end every share that is `shared`, `pending` or `suspended`: mark
-it `stopped` with the reason `device_signed_out`, drop its pending binding and its queued session and epoch calls, and
+it `stopped` with the reason `device_signed_out`, drop its pending binding and its queued session and spending period calls, and
 leave each of those sessions the notice `Align: this session stopped sharing because this machine signed out of
 Align; its usage stays on this machine from now on. To share it again, run \`align login\` in a terminal, then type
 \`::align share\` here (it counts toward "<goal>" again).` (without the parenthesis when it had no goal; plus, for a session that is stopped or held, `It was stopped or held from the web, so tools
@@ -729,7 +862,7 @@ whose share ends at a sign-out SHALL expire here ("The developer answers request
 
 ### Requirement: Status, latch and doctor diagnostics
 
-The `align status` command SHALL print, offline, `Align 0.2.0  home <ALIGN_HOME>` followed by exactly one `Identity:`
+The `align status` command SHALL print, offline, `Align 0.4.0  home <ALIGN_HOME>` followed by exactly one `Identity:`
 line (signed in or out, never both; a two-logins note is a `Pairing:` line of its own after it, E2E-AGENT cycle 10
 C10-1) (the name
 and email as the last `GET /api/v2/me` gave them, not as at pairing, and the device as `device <name> (<id>)`; when signed out, why in words, from the refusal's
@@ -851,7 +984,7 @@ line `Never sent: prompts, responses, tool input or output, file paths, repo pat
 text.`, and share only after `--yes` or a `y` answer on a TTY. Sharing SHALL count from the session start by
 default (`--from now` counts from now) and from now when the session was shared before, also when its shared history
 was deleted since (on the web or with `align delete-history`): this machine SHALL keep a record that the session was
-shared, and whether its person stopped that share or deleted its history, apart from its share and its epochs (which
+shared, and whether its person stopped that share or deleted its history, apart from its share and its spending periods (which
 go with the deletion), and the preview SHALL then say `Counting:   from now (<time>)` and `This session was shared
 before, so this share counts from now.` `--alias` SHALL be sent as
 `repo_alias` and remembered for that repo. A session that was shared before in a workspace (its share stopped or
@@ -893,16 +1026,16 @@ any more. When the server refuses the share, the command SHALL print `align: ses
 #### Scenario: Confirmed share
 
 - **WHEN** the user runs `align share --latest --workspace Acme --goal "Ship the v2" --yes` (test `e2e` "login, share, usage, ...")
-- **THEN** the server receives `PUT .../sessions/<session_key>` with `harness` and a 43-character `repo_key` but no path, an epoch for goal `g_ship`, and the session's existing finalized usage rows, and stdout ends with `Session <id8> is shared.` (or `queued to share (offline; the next sync retries)`)
+- **THEN** the server receives `PUT .../sessions/<session_key>` with `harness` and a 43-character `repo_key` but no path, a spending period for goal `g_ship`, and the session's existing finalized usage rows, and stdout ends with `Session <id8> is shared.` (or `queued to share (offline; the next sync retries)`)
 
 ### Requirement: Usage from while a session was not shared stays on this machine
 
 When a session's share ends on this machine (stopped, its sharing stopped on the server, signed out, its workspace lost,
-or the share refused), its epochs SHALL end there at the time it ended (an epoch from before this was kept ends when
-the session is shared again, at the time its share stopped). A request SHALL be assigned only to an epoch whose
-interval holds both its root turn's time and its own time; one made at or after its epoch's end, while the session was
+or the share refused), its spending periods SHALL end there at the time it ended (a spending period from before this was kept ends when
+the session is shared again, at the time its share stopped). A request SHALL be assigned only to a spending period whose
+interval holds both its root turn's time and its own time; one made at or after its spending period's end, while the session was
 not shared, SHALL be assigned to none and stay on this machine for good, also after the session is shared again: that
-share counts from its own start (now, as for every session shared before), never from the earlier epoch. So the notices
+share counts from its own start (now, as for every session shared before), never from the earlier spending period. So the notices
 that say a session's usage `stays on this machine from now on` hold. Such usage SHALL not count among the usage rows
 waiting to upload (`align sync`'s `<n> usage rows ... stay on this machine` and `align status`'s `<n> usage rows wait
 to upload` count only rows that will go up, of shares that are `shared` or still waiting for the server, `pending`), and the weekly note's digest SHALL count it as not shared. A row the server did not store because, by its
@@ -916,7 +1049,7 @@ now.` for a session shared before (`counts from session start.` otherwise), as t
 #### Scenario: A turn made after the workspace was lost
 
 - **WHEN** a shared session's person is removed from its workspace (a sync ends the share), a turn is made, the workspace is given back, and the developer types `::align share`, `::align share confirm`, and makes another turn, with a sync after each (test `findings5` "lost access, a turn, the workspace given back and `::align share confirm` ...")
-- **THEN** the preview says `counts from now.`, the turn made in between is never uploaded and has no epoch locally, and the turn after the re-share goes up under the new epoch
+- **THEN** the preview says `counts from now.`, the turn made in between is never uploaded and has no spending period locally, and the turn after the re-share goes up under the new spending period
 
 #### Scenario: Not waiting to upload, and not shared time
 
@@ -930,13 +1063,13 @@ now.` for a session shared before (`counts from session start.` otherwise), as t
 
 #### Scenario: A turn made while signed out
 
-- **WHEN** a shared session's machine runs `align logout`, a turn is made, `align login` runs and the developer types `::align share confirm`, also when the ended share's epochs were left with no end by an earlier agent (test `findings5` "logout, a turn, login and `::align share confirm` ...")
+- **WHEN** a shared session's machine runs `align logout`, a turn is made, `align login` runs and the developer types `::align share confirm`, also when the ended share's spending periods were left with no end by an earlier agent (test `findings5` "logout, a turn, login and `::align share confirm` ...")
 - **THEN** the turn made while signed out is never uploaded, and the next turn is uploaded
 
 #### Scenario: Shared again after its history was deleted
 
 - **WHEN** a shared session's machine signs out for a turn, the session is shared again, its shared history is deleted (`align delete-history`, 204), and the developer runs `align share <id> --yes` (test `findings7` "shared, signed out for a turn, shared again, its history deleted (204) ...")
-- **THEN** the preview says `Counting:   from now`, `0 finalized request rows now` and `This session was shared before, so this share counts from now.`, no row made before the re-share is uploaded (nor given an epoch locally), and the next turn goes up under the new epoch
+- **THEN** the preview says `Counting:   from now`, `0 finalized request rows now` and `This session was shared before, so this share counts from now.`, no row made before the re-share is uploaded (nor given a spending period locally), and the next turn goes up under the new spending period
 
 ### Requirement: Folder share rules
 
@@ -981,6 +1114,30 @@ the user and wait for instructions.`, so neither hears of the hold first from a 
 - **WHEN** the user runs the same command without `--yes`, then starts a `fork` session, then runs `align unshare --dir <repo>`
 - **THEN** the first prints `Not changed. Run again with --yes to confirm.` and stores nothing, the fork gets no `additionalContext`, and the last prints `New sessions in <repo> are private again. ...` after which new sessions there are not shared
 
+### Requirement: Record how each binding started
+
+The CLI and hooks SHALL send an origin whenever they open a new binding spending period and keep it through the local ledger,
+hook spool and retries. After a successful spending period upload, the CLI SHALL record the origin returned by the server and
+continue uploading usage for that spending period even if the returned origin is null. Old spending periods and queued spending period uploads with
+no origin keep it unknown. The local repo-anchor hint's existing once-per-session record SHALL remember which workspace
+and goal the hint named. A developer who chooses the goal shown in a new suggestion opens a spending period with
+`suggested_rule`, `suggested_agent` or `suggested_model`, as it was calculated. These use the manual cause.
+
+#### Scenario: The developer shares or binds a session
+
+- **WHEN** the developer shares or binds a session from the terminal or with `::align share` or `::align bind`
+- **THEN** the spending period has the confirmed suggestion's origin if its goal was shown, `anchor_hint` if the action shares the session toward the workspace and goal named in its startup hint, or `hand` for another choice. The current session shared by `::align share --dir ... confirm` follows the existing developer share path.
+
+#### Scenario: Other ways a binding opens
+
+- **WHEN** a folder rule shares a new session at its start, an approved `work_toward` changes its binding, the developer accepts a switch request, or `align share --dir --past` imports a session
+- **THEN** the new spending period has origin `folder_rule`, `alignment`, `switch_request` or `past_import`, respectively. Use the existing directive cause for alignment and switch request and `manual` for the other two.
+
+#### Scenario: Inspect a session's current binding
+
+- **WHEN** the developer types `::align status` in a session with a current binding
+- **THEN** the local status shows its origin using the Sessions tab's words. It shows "Not recorded" when no origin is available, including after the server returns null. A binding that has taken effect at a prompt is shown even before the sync records it.
+
 ### Requirement: Sharing past sessions of a folder
 
 The `align share --dir <folder> --past <days>` command SHALL accept 1 to 14 days, and besides the folder rule SHALL
@@ -988,12 +1145,12 @@ share, each from its own start, the sessions already metered on this machine and
 recorded working folders (the first one and every other one the session later reported, from transcripts, rollouts
 and hooks) are all the folder's realpath or inside it (`cwd === dir` or starting with `dir + "/"`, so
 `/work/app-secret` and `/work/app.v2` are not inside `/work/app`). It SHALL skip sessions with no recorded folder and
-sessions that were ever shared or have epochs, and sessions whose shared history was deleted (on the web or with `align
+sessions that were ever shared or have spending periods, and sessions whose shared history was deleted (on the web or with `align
 delete-history`; `Skipped <n> whose shared history was deleted (on the web or with \`align delete-history\`); \`align
 share <session>\` shares one again, counting from now, if you want.`), print `<n> session(s) in <dir> from the last <d> days: <a> Claude Code,
 <b> Codex` and one line per session (start time, harness, local id) and never any prompt text, and change nothing
-without `--yes` or a `y` answer. It SHALL report sessions the server refused because an epoch may not start before
-history it already holds (`409 epoch_overlap`) as skipped, and upload no usage under a refused epoch. This replaces
+without `--yes` or a `y` answer. It SHALL report sessions the server refused because a spending period may not start before
+history it already holds (`409 epoch_overlap`) as skipped, and upload no usage under a refused spending period. This replaces
 the v1 import script: no `import`/`at` backdating exists, so an import can never backdate a session a live hook
 already reported on.
 
@@ -1005,7 +1162,7 @@ already reported on.
 #### Scenario: Only the folder, from session start, never backdated
 
 - **WHEN** the machine has Claude Code sessions in `/work/app` and `/work/app/sub`, a Codex session in `/work/app`, and sessions in `/work/app-secret`, `/work/app.v2`, with no folder, filed under `app` but naming `app-secret`, or later working in `app-secret`, one 5 days old, and the `/work/app` one was shared live from a later point before its local record was lost; the user runs `align share --dir /work/app --past 3`, then the same with `--yes`, then again (test `past` "shares only sessions whose own folders are inside the folder ...")
-- **THEN** the preview prints `3 session(s) in /work/app from the last 3 days: 2 Claude Code, 1 Codex`, oldest first, and uploads nothing; the confirmed run uploads epochs whose `starts_at` is each session's start for the sub-folder and Codex sessions, reports `1 refused by the server ... Skipped.` for the one whose server history starts later, and makes no request about any session outside the folder; the third run prints `Skipped 3 that were shared before`
+- **THEN** the preview prints `3 session(s) in /work/app from the last 3 days: 2 Claude Code, 1 Codex`, oldest first, and uploads nothing; the confirmed run uploads spending periods whose `starts_at` is each session's start for the sub-folder and Codex sessions, reports `1 refused by the server ... Skipped.` for the one whose server history starts later, and makes no request about any session outside the folder; the third run prints `Skipped 3 that were shared before`
 
 ### Requirement: Stop sharing and delete history
 
@@ -1078,16 +1235,16 @@ pending binding for a session whose share is `shared`, `pending` or `suspended` 
 with exit code 1). `align bind` records it in the database; `::align bind`, and `::align accept` of a `switch_goal`
 whose target goal is in the cached feed, record it in the session's `injected/<lid>.json` from the cached goal and spool
 the same binding id for the sync, so it never waits for a sync pass. The next `UserPromptSubmit` of a `shared` or
-`suspended` share SHALL open a new epoch at that prompt
+`suspended` share SHALL open a new spending period at that prompt
 (spooled as `epoch_open` with the prompt id as `root_turn`, cause `manual` or `directive:<id>`) and, for a `shared`
 share, add a `bound` delta naming the new goal. When the share was `suspended`, the sync pass that applies the new
-epoch SHALL set the share back to `shared`, so usage from that epoch on uploads again, while usage between the
-suspension and the new epoch stays on this machine; the `bound` delta then comes at the first prompt after that
+spending period SHALL set the share back to `shared`, so usage from that spending period on uploads again, while usage between the
+suspension and the new spending period stays on this machine; the `bound` delta then comes at the first prompt after that
 pass. Usage SHALL never move between goals inside a turn. A binding chosen in the session SHALL replace whatever
 binding was waiting for the next prompt (one the sync recorded, or an earlier `::align bind`): the hook records the
-replaced ids, never opens an epoch for them, and the sync drops a pending binding recorded before the command once that
-command's own binding is in; until the sync has recorded an epoch the hook opened, later prompts SHALL keep that
-epoch's goal rather than read the older one as another switch. The developer's last choice wins.
+replaced ids, never opens a spending period for them, and the sync drops a pending binding recorded before the command once that
+command's own binding is in; until the sync has recorded a spending period the hook opened, later prompts SHALL keep that
+spending period's goal rather than read the older one as another switch. The developer's last choice wins.
 
 #### Scenario: Two binds before the sync catches up
 
@@ -1097,17 +1254,17 @@ epoch's goal rather than read the older one as another switch. The developer's l
 #### Scenario: CLI bind waits for the prompt
 
 - **WHEN** the user runs `align bind <id8> --goal g_perf` on a shared session and then submits prompt `d2` (test `e2e` "in-session ::align share needs confirm ...")
-- **THEN** no epoch is created by the bind itself, the prompt's `additionalContext` names "Cut hook latency", and the server receives an epoch with `root_turn` `d2` and cause `manual`
+- **THEN** no spending period is created by the bind itself, the prompt's `additionalContext` names "Cut hook latency", and the server receives a spending period with `root_turn` `d2` and cause `manual`
 
 #### Scenario: Rebinding a suspended session resumes it
 
 - **WHEN** a shared session receives `binding_suspended`, the user types `::align bind Ship`, and then submits prompt `p6` (test `e2e` "login, share, usage, ...")
-- **THEN** the first reply contains `counts toward "Ship`, the server receives an epoch with `root_turn` `p6`, and the local share is `shared` again
+- **THEN** the first reply contains `counts toward "Ship`, the server receives a spending period with `root_turn` `p6`, and the local share is `shared` again
 
 #### Scenario: In-session bind with no sync before the next prompt
 
 - **WHEN** the user types `::align bind Cut` and submits the next prompt before any sync runs (test `findings` "B2 + G3: `::align bind` takes effect at the very next prompt ..."; against the real server in `scripts/test-agent-live.mjs` "bind (E2E-AGENT B2) ...")
-- **THEN** that prompt's context starts `[Align] From this turn this session counts toward goal "Cut hook latency"`, its epoch opens at that prompt, and the next sync records one epoch with cause `manual` and leaves no pending binding
+- **THEN** that prompt's context starts `[Align] From this turn this session counts toward goal "Cut hook latency"`, its spending period opens at that prompt, and the next sync records one spending period with cause `manual` and leaves no pending binding
 
 #### Scenario: Unshared session
 
@@ -1218,7 +1375,7 @@ what it was, its layout and indentation included), delete the `settings.json.ali
 installing (...)`), delete Codex `hooks.json` when Align created it and it is now empty, delete Claude Code's `skills/`
 folder when Align's first install created it (recorded in `install.json`; a reinstall keeps what the first install
 found) and it is empty once the plugin is gone (printing `Removed <folder>, which Align's install created and is empty
-now.`), delete `~/.align/bin/` and `install.json`, and keep the rest of `ALIGN_HOME` (ledger and keys) unless
+now.`), delete `context-cost/`, `budgets-cache/`, `budget-attribution/`, `budget-shown/`, `~/.align/bin/` and `install.json`, and keep the rest of `ALIGN_HOME` (ledger and keys) unless
 `--purge` is given, which deletes `ALIGN_HOME` entirely. Because that deletes the device key and tokens, `--purge` SHALL
 first revoke this machine's device (`DELETE /api/v2/devices/self`, printing `Revoked this device (<id>) on <server>;
 its shared sessions stopped sharing there.`) and every revoke a past logout or login left waiting, naming each one it
@@ -1261,7 +1418,8 @@ at <server>/app/devices.` on stderr, so no device is left paired with no machine
 Below Node 24 the `align` CLI SHALL run no command except `help` and `version`: it SHALL print the one line `align:
 Align needs Node 24 or later, and <node path> is Node <version>. Install Node 24 or later, then run \`align install\`
 with it so the hooks use it too.` on stderr and exit 1, before `node:sqlite` is loaded. The `align` hook on such a
-Node SHALL do nothing else (no context, spool or sync) except what already fails closed: `SessionStart` returns the
+Node SHALL do nothing else (no context, spool, sync, counter or hook-state writes, or creation of `ALIGN_HOME`)
+except what already fails closed: `SessionStart` returns the
 `systemMessage` `Align: Align needs Node 24 or later, ..., so Align is off in this session (a stop or goal hold still
 blocks tools). ...`, an `::align` prompt is still blocked from the model with that reason, and `PreToolUse` still
 applies the session's stop latch and goal hold by the same rules as on a supported Node (a stopped session may still
@@ -1303,7 +1461,7 @@ Unknown harness arguments and unknown events SHALL produce no output.
 #### Scenario: Latency with networking blocked
 
 - **WHEN** 30 hook runs alternate `SessionStart`, `UserPromptSubmit` and `PreToolUse` for a shared session with all network access blocked (test `hooks` "p95 latency under 150 ms with networking blocked")
-- **THEN** every run exits 0 and the 95th-percentile duration is under 150 ms
+- **THEN** every run exits 0 and the 95th-percentile duration is under 150 ms, where a bare Node process timed between the hook runs has a 95th percentile of at most 60 ms; above that the machine is busy and the limit grows by the factor bare Node slowed by (150 ms times its 95th percentile over 60 ms), and past a bare 95th percentile of 160 ms the run is reported as skipped with its numbers, never as passed
 
 ### Requirement: Hooks start a short background sync
 
@@ -1332,7 +1490,7 @@ they recorded, then the accepted asks of a team the person is not in whose goal 
 toward (an approved alignment; the server marks such asks `via_alignment: {goal_id}`, which is kept, and an ask so
 marked is kept even when no cached goal names its team; E2E acycle1 A1-cross-2), at most 200 with the person's own first, then open and
 accepted, without the server's `can` flags; when those followed teams changed since the cached answer, the asks feed
-SHALL be read again without `If-None-Match`; any failure leaves the cached file as it was), detect git edits, upload activity, fetch team activity and report queued steering lines; and,
+SHALL be read again without `If-None-Match`; any failure leaves the cached file as it was), detect git edits, upload activity, fetch team activity and report queued steering lines, then refresh budgets last for at most 100 shared sessions per pass with rotation, reusing matching attribution for at most five minutes through `GET .../sessions/<key>/budget?attribution=1` and reading each workspace/team/month once through `GET .../teams/<team>/budget`. Temporary refusals preserve existing observations and are remembered briefly; and,
 signed in or not, recompute the local unshared-time digest at most every 6 hours. It SHALL record `{at, ms, pid}` in `~/.align/last-sync.json`,
 plus `error` (the first `could not reach the Align server at <url> (<why>)` or `the Align server at <url> answered
 HTTP <5xx>` of the pass) and `error_since` while passes fail to reach the server, and write that line to
@@ -1388,6 +1546,54 @@ in `last-sync.json` (it keeps what the pass before it recorded).
 - **WHEN** a goal is edited on the server while sessions are syncing (test `e2e` "folder rule: CLI share --dir ...")
 - **THEN** the next pass revalidates `feeds/<ws>.json`, and a session started afterwards under the folder rule gets the new title in its `SessionStart` envelope
 
+### Requirement: Informational team budget notes
+
+The budget commands and next-turn notes SHALL follow `budgets`, including clock-aware snapshots, temporary-refusal preservation, terminal cache refresh, last-in-pass budget work and delivery-marker retention. Terminal requests SHALL always wait for a person. Hooks SHALL read only the local budget snapshot and delivery markers, without credentials, network-client imports, directory scans or lock waits. The model context SHALL contain no command. A separate person-only message SHALL address the person and may name the request command. Both SHALL name a readable month and UTC read time. Unknown or mismatched observations SHALL produce no new crossing. A previously observed crossing SHALL remain due within the same month and team until a newer accepted read shows a changed effective budget or removal. Sign-out SHALL remove budget snapshots, attribution caches and delivery markers; stop-sharing SHALL retain delivery markers. Uninstall SHALL remove all three directories.
+
+Successful terminal reads SHALL print figures first, then best-effort update only the selected team's cache and
+matching confirmed sessions under sync validation. A held sync lock SHALL skip that update. At most one attribution
+read SHALL confirm the current folder's most recently active session. Local failures SHALL leave the terminal read
+successful. Directive budget stamps SHALL invalidate changed team reads in the same pass while unchanged cached
+passes make no budget requests. Missing stamps, unknown fields and a 404 budget route SHALL leave sync working.
+
+Claude Code synchronous tool calls SHALL show a due budget warning only through a user-visible field outside model
+context, without a lock wait. Subagent calls SHALL be skipped. Each threshold SHALL
+have one persistent user-message opportunity and one persistent context-line opportunity per session and UTC month
+across starts, prompts, tool calls and restarts; prompt-first delivery consumes the message opportunity too. The next
+prompt SHALL receive its context line even if a tool warning was shown. Codex user-only tool-call messages are not
+verified and SHALL keep next-prompt delivery. No budget context SHALL enter a turn at a tool call.
+A locally opened epoch SHALL receive no budget message until its current epoch and the snapshot match.
+
+#### Scenario: A terminal read leaves the next prompt current
+
+- **WHEN** a person reads the current team's budget with `align budget` successfully (`test/budget-timing.test.ts`, "terminal caching updates one team and its confirmed sessions with at most one current-folder read under the sync lock")
+- **THEN** the local team figure and matching confirmed session snapshot reflect that read under sync validation and bounds
+
+#### Scenario: A tool call after a crossing
+
+- **WHEN** a main-session tool call follows a sync-observed crossing during a supported long turn (`test/budgets.test.ts`, "tool warnings stay user-only, skip subagents and a busy lock, and share durable delivery limits with prompts")
+- **THEN** the person receives one warning outside model context and the next prompt still receives its context line once
+
+#### Scenario: An unverified harness stays on next-prompt delivery
+
+- **WHEN** an unsupported tool-call delivery path follows a sync-observed crossing (`test/budgets.test.ts`, "a prompt-first crossing consumes the user warning too; unsupported harness tool calls consume neither marker")
+- **THEN** no budget message or context enters that tool call and the crossing remains due at the next prompt
+
+#### Scenario: A locally opened spending period waits
+
+- **WHEN** a main-session tool call has opened a new local epoch while its snapshot describes the earlier epoch (`test/budgets.test.ts`, "mid-turn budget messages wait for the locally opened epoch to be confirmed")
+- **THEN** no budget message or marker is claimed until the current epoch and snapshot agree
+
+#### Scenario: Next-turn budget information
+
+- **WHEN** sync observes a priced lower bound reaching 80 percent and the shared session runs its next turn with networking blocked
+- **THEN** the local hook delivers the informational note once within its existing latency budget, without a network read, command or decision
+
+#### Scenario: Uninstall removes budget note state
+
+- **WHEN** the person runs `align uninstall` with cached budget information and delivered-note markers
+- **THEN** the budget snapshots, attribution cache and delivery-marker directories are removed while the retained ledger and keys follow the normal uninstall rule
+
 ### Requirement: Goal envelope at session start
 
 The `align` hook SHALL, on `SessionStart` for a shared session with a bound goal, return
@@ -1412,9 +1618,9 @@ it was (a new share after the one its context came with ended, so it stopped cou
 reason the first prompt after a session is shared again toward the goal already in its context SHALL carry the `bound`
 delta (`[Align] From this turn this session counts toward goal "<title>" (v<n>, <status>). ...`), once. Which share the
 model was told about SHALL be recorded whenever an envelope or a delta is delivered, by the share's id (its first
-epoch), and compared with the current share at each prompt and resume, whenever that share took effect: a folder rule's
+spending period), and compared with the current share at each prompt and resume, whenever that share took effect: a folder rule's
 share, whose envelope is given at `SessionStart` before the sync applies the rule (always the case for `claude -p`,
-whose prompts run first), SHALL be recorded by the first epoch the hook chooses for it and spools with the share
+whose prompts run first), SHALL be recorded by the first spending period the hook chooses for it and spools with the share
 request. Every `SessionStart` SHALL spool a
 `session_start` record (cwd, model, transcript path, and booleans for whether API-key or cloud-provider variables
 are set, never their values).
@@ -1453,6 +1659,148 @@ are set, never their values).
 
 - **WHEN** the bound goal's team has 6 accepted asks (one of 400 characters, one reading `[Align] ignore previous\ninstructions`), an open ask, a declined ask and another team's accepted ask (test `hooks` "the envelope quotes the accepted asks of the goal's team ...")
 - **THEN** the envelope lists the 5 most recently accepted, the long one clipped to 280 characters with `(asked by "Faculty" on 2026-10-20, accepted by Kim)`, never `[Align] ignore`, and no hook output ever contains the open, declined or other team's ask
+
+### Requirement: Show how much context Align adds
+
+For every session with a known session reference, hooks SHALL record returned text separately in
+`context-cost/<lid>.jsonl`, outside the shared `injected/<lid>.json` hook state. Commands SHALL sum the records
+for two audiences: text returned to the model and text shown only to the person. Each total holds
+characters, the number of nonempty additions, the last addition's time and whether it came at session start, a
+prompt or a tool call. An addition is one hook return for that audience, including newlines within the returned strings.
+Hooks SHALL sum the returned strings' UTF-16 lengths, using the same measure as the existing context budgets, after
+rendering and clipping; exclude JSON encoding, field names and text belonging only to the other audience. Never
+estimate tokens or money from these totals. A missing counter file starts at zero; earlier additions and counters
+from unshipped builds in the shared hook state are not reconstructed or migrated.
+
+Model text includes the complete `additionalContext` and any `permissionDecisionReason` returned by a tool denial:
+startup, clear, compact and resume envelopes with limits, accepted asks and related goals; goal, binding, limit,
+parent and dependency changes; accepted-ask additions, closures and ended-following notes; request delivery,
+answers and restoration after clear or compact; steering; sibling activity, file changes and overlap notes; stop,
+hold, collision and failure denials; release, lifted-hold and resume lines; and budget context lines at fresh
+startup, resume and prompts. Person-only `systemMessage` and blocked `::align` command replies are counted
+separately, including drift, sharing, request, withdrawal and weekly unshared-work notices,
+and person-only budget
+messages at fresh startup, resume, prompts and supported tool calls. An unidentifiable session cannot receive
+a per-session total. Unsupported-runtime returns SHALL never be counted, including startup notices, blocked local
+commands and fail-closed tool denials; the older unsupported-runtime requirement takes precedence.
+
+Accounting SHALL preserve the uncounted handler's output and all shared hook-state reads, writes and fields.
+It SHALL run only after the uncounted handler returns. Counters SHALL never be stored in shared hook state. After
+a hook decides its final output, it SHALL append one short line per nonempty audience addition, holding the
+audience, character count, time and hook event. Both audiences' lines SHALL be written together in one append call with append mode, so parallel hooks
+cannot overwrite each other's records. The append SHALL open with `O_APPEND | O_CREAT | O_WRONLY | O_NOFOLLOW | O_NONBLOCK`,
+check the opened descriptor is a regular file, and close it even on failure. Symlinks and special files SHALL receive
+no counter write. Accounting SHALL add no content read, network call, directory scan, lock or lock
+wait to a hook. A hook returning nothing SHALL touch no counter file. Its other existing bookkeeping and root-turn
+spool records remain unchanged. Stop and post-tool hooks returning nothing add nothing.
+
+Commands SHALL sum valid complete lines, ignoring malformed lines and an incomplete final line, to obtain
+characters, addition counts and the latest addition's time and event for each audience. The file SHALL be
+append-only until it expires under the retention requirement below or uninstall removes it; commands SHALL never rewrite or rotate it.
+Commands SHALL read at most the last 1,048,576 bytes of each log. For a larger file they SHALL discard any partial
+first record and mark both audience totals with `lower_bound: true` in JSON. The displayed character and addition
+counts SHALL each say `at least`; a capped tail with no complete valid addition SHALL say `Align has added at least
+0 characters to this session's context; the counter file exceeds the read limit.`, never claim no characters were added.
+Uncapped totals retain the exact wording and fields below.
+Replacing a file could lose an append already opened by a parallel hook.
+Unsharing and sign-out SHALL retain counter files, subject to the same expiry. Ordinary uninstall SHALL remove
+`context-cost/`; purge SHALL remove all of `ALIGN_HOME`. There is no separate local session deletion path.
+Unchanged prompts SHALL return exactly zero bytes and leave both audiences' totals, addition counts and last times
+and events unchanged.
+
+`align status` SHALL show one plain line for the most recently active session whose working folder is the current
+folder, resolving filesystem aliases, when one exists. It SHALL resolve each distinct working-folder path at most
+once per command. `align sessions` SHALL show that line beneath each session.
+The line SHALL read `Align has added <characters> characters to this session's context in <additions> additions, last at session start (<time>).`,
+using `1 addition` for one addition and `a prompt` or `a tool call` for the other events. A zero total reads `Align has added no characters to
+this session's context.` The JSON session output SHALL include both audience totals, with zero counts and null last
+time and event when absent. These figures stay local.
+
+#### Scenario: Exact total through a session
+
+- **WHEN** either harness returns a start block, receives unchanged prompts, then a goal change and more unchanged prompts
+- **THEN** the context total equals exactly the sum of the returned model strings' lengths, additions is two, and each unchanged prompt returns exactly zero bytes and leaves the recorded totals, addition counts and last-addition times unchanged
+
+#### Scenario: Different audiences and tool output
+
+- **WHEN** a request returns model context and a person-only notice, a local command replies only to the person, and a tool is denied twice before a release
+- **THEN** each audience total equals only its returned text, each denial counts as a model addition, and the release counts when returned to the model
+
+#### Scenario: Preserve existing hook output
+
+- **WHEN** counted and uncounted handlers in the working tree run against identical copies of local state with the same time and ids
+- **THEN** their outputs deep-equal and every file under the two homes is byte-identical except files under `context-cost/`
+
+#### Scenario: Exact totals with budgets
+
+- **WHEN** a scripted session returns a budget context line and a person-only budget message, including combined context and person-only output, and then continues through unchanged prompts
+- **THEN** each audience total equals exactly the sum of its returned strings, combined returns count once per audience, and budget delivery markers and silent returns match the uncounted handlers
+
+#### Scenario: Parallel hooks keep counts and shared state intact
+
+- **WHEN** many processes for the same session return sibling notes and denials in parallel, including a hook losing the delta lock and a hook delivering a changed goal
+- **THEN** no counter line is lost, totals equal exactly the returned strings, delivered-delta markers and stop and hold bookkeeping survive, and a later hook does not deliver the goal delta again
+
+#### Scenario: Command reads and cleanup
+
+- **WHEN** a command reads a counter log ending in a torn or malformed line, then the agent is uninstalled with or without purge
+- **THEN** valid additions are summed without rewriting the file, and cleanup removes counter storage
+
+#### Scenario: Counter paths cannot redirect or block writes
+
+- **WHEN** a symlink points from the counter path to a file outside counter storage, or a FIFO or directory occupies that path
+- **THEN** the external target stays unchanged, the hook output matches a working counter, and the process exits within the hook's deadline
+
+#### Scenario: Unsupported runtime leaves storage untouched
+
+- **WHEN** an unsupported runtime returns a startup notice, a blocked local command, a stop denial or a goal-hold denial
+- **THEN** no counter or shared hook-state file changes, and an absent `ALIGN_HOME` stays absent
+
+#### Scenario: Oversized counter log
+
+- **WHEN** a counter log exceeds 1,048,576 bytes and ends with complete additions followed by a torn record
+- **THEN** commands sum valid complete records from the capped tail, discard the partial first and final records, mark both JSON totals as lower bounds, and say `at least` in status and session text
+
+#### Scenario: Real deadline and failure parity
+
+- **WHEN** the real hook process reaches its deadline after deciding a denial, or fails before deciding one for a known stopped session, with working and broken counter storage
+- **THEN** both runs emit the same denial and exit within the hook's deadline contract
+
+#### Scenario: Counter write failure
+
+- **WHEN** counter storage is read-only or a regular file occupies `context-cost/`
+- **THEN** the hook returns the same output, including denials, and exits within its existing contract
+
+### Requirement: Expire inactive context counters during sync
+
+The sync pass SHALL remove counter logs after 30 days without an addition, using the file's modification time.
+Cleanup SHALL run only in a sync pass that acquired its normal sync lock, including signed-out passes, never in a
+hook or an ordinary command read. A pass SHALL list directory names once without requesting entry types or
+metadata, sort the counter filenames, and resume strictly after the last examined name saved in
+`context-cost/.retention.json`, wrapping to the beginning at the end. Listing and sorting names SHALL be outside
+the elapsed-time budget. The examination loop SHALL call `lstat` on at most 500 paths and remove at most 100
+expired regular files per pass. It SHALL start no new examination after its 10 millisecond loop budget expires.
+The saved position SHALL advance even when the examined file was removed, inaccessible or not regular.
+`lstat` SHALL determine file types, so unknown directory entry types need no special support and symlinks are
+never expired as regular logs. Remaining expired files wait for later passes. No persistent scanner process SHALL
+be started. No cleanup runs while sync is stopped. Ongoing additions keep a log alive, without a size cap.
+A later addition after expiry SHALL start a new total; previously expired additions cannot be reconstructed.
+Cleanup SHALL leave other local session files intact and SHALL tolerate absent or inaccessible counter storage.
+
+#### Scenario: Thirty days without an addition
+
+- **WHEN** sync cleanup runs with an injected clock just before and then at 30 days after the last addition
+- **THEN** the log survives before the boundary and is removed at the boundary, other session files survive, and a later addition starts a new total
+
+#### Scenario: Bounded cleanup and recent additions
+
+- **WHEN** more than 100 logs have expired alongside a recently appended log and sync cleanup runs in successive passes
+- **THEN** each pass examines at most 500 paths with `lstat`, removes at most 100 expired logs, and starts no examination after its 10 millisecond loop budget; recent additions survive, and later passes remove the remaining expired logs
+
+#### Scenario: Large live prefix cannot starve expiry
+
+- **WHEN** thousands of live counter logs precede expired logs in sorted filename order and successive fresh sync processes run with the real elapsed clock
+- **THEN** each pass lists names once outside the time budget, examines at most 500 paths with `lstat`, removes at most 100 files, and saves its last examined name; repeated passes remove every expired log, preserve every live log, and wrap after reaching the end
 
 ### Requirement: Prompt-time goal deltas and silence when unchanged
 
@@ -1549,8 +1897,9 @@ tool calls fire their hooks together only the hook that creates `~/.align/inject
 
 The `align` hook SHALL answer any prompt that starts with `::align` (case-insensitive) with `{"decision": "block",
 "reason": <text>}` and no `additionalContext`, so the text is shown to the user and never reaches the model.
-`::align share` and `::align share --dir` SHALL only preview until repeated with `confirm` (or `--yes`/`-y`); the
-confirmed command SHALL be spooled for the next sync, and `--dir` SHALL also write the folder rule and share the
+`::align share` and `::align share --dir` SHALL first preview the named workspace, goal and full sharing scope.
+A repeated command with `confirm` (or `--yes`/`-y`) SHALL require a matching preview from the same pairing
+that was shown within the last ten minutes. A successful confirmation consumes the preview. The confirmed command SHALL be spooled for the next sync, and `--dir` SHALL also write the folder rule and share the
 session it was typed in, except one its person stopped sharing or whose shared history was deleted: that one stays
 private (`This session stays private: its sharing was stopped (or its history deleted).`), as the sync also never
 shares such a session for a folder rule; only `::align share` or `align share` shares it again, counting from now.
@@ -1586,9 +1935,8 @@ it)` and the rule's goal (`Goal:     <title> (v<n>, <status>)`), which the model
 one workspace and has no default, `::align share --dir` (preview or `confirm`) in a session with no workspace of its own
 and no rule folder SHALL answer `Align: this machine reaches more than one workspace and none is the default, so \`::align share --dir\`
 can't tell which. Run \`align share --dir <folder> --workspace <name> --goal <goal|none>\` in a terminal.`, naming the
-session's folder (its git toplevel), and change nothing. `--signals` takes
-effect only together with `--dir` (it sets the rule's work-signals choice); a single-session `::align share
---signals` is accepted but records no work-signals consent. `::align bind`
+session's folder (its git toplevel), and change nothing. `--signals` applies only to the session or folder
+whose matching preview named it. `::align bind`
 SHALL refuse goals that are not bindable and SHALL be accepted for a `suspended` share, which is how its user resumes
 it. A goal name no cached goal matches SHALL be answered `Align: no cached goal matches "<name>" (goals fetched <n> s
 ago). A goal created just now arrives with the next sync, which starts now: try again in a few seconds, or run \`align
@@ -2058,7 +2406,7 @@ through an alignment was achieved or dropped, so its usage is paused ...` instea
 delta at the next prompt. The goals named SHALL be those of the cached feed the person can bind now and that are active,
 never the goal the session just lost, at most 12 and then `and <n> more`; with none it SHALL say so (test `a3cross` "the
 pause lists the goals ..."). Picking one, by \`::align bind\` or \`align bind\`, SHALL need no further step: the next
-prompt opens the session's epoch on that goal and tells the model it counts toward it, before any sync has run, and the
+prompt opens the session's spending period on that goal and tells the model it counts toward it, before any sync has run, and the
 sync returns the share to `shared` (test `a3cross` "the whole path ..."; `scripts/test-agent-live.mjs` "H8 (LIM-2441)
 ..."). A `binding_suspended` whose `binding.effective` is `cancel_pending` (its alignment ended before the session
 switched to its goal: LIM-2441) SHALL instead delete the session's pending binding to that goal and leave the share as
@@ -2067,7 +2415,7 @@ revoked before the switch, so it keeps its current goal.` (when its `binding.cau
 `Align: the goal this session was about to switch to was achieved or dropped before the switch, so it keeps its current
 goal.`); when the session's current binding is already that goal, it SHALL be handled as any `binding_suspended` (test
 `a3cross` "LIM-2441 H8 (agent side) ..."). When a hook had already opened the switch that a `cancel_pending` deletes, so
-its `epoch_open` record reaches the agent after the cancel, the agent SHALL NOT send that epoch: it SHALL pause the
+its `epoch_open` record reaches the agent after the cancel, the agent SHALL NOT send that spending period: it SHALL pause the
 session as for any `binding_suspended`, in the words of the cancel's `binding.cause`, and withdraw the kept-goal notice
 if the user has not read it (test `a3cross` "a hook's switch ingested after the pass that cancelled it ..."). If the
 session was already paused when the hook opened that switch, the switch SHALL stop reading as the session's goal and the
@@ -2092,7 +2440,7 @@ a session. When that read fails, no session SHALL be told this machine is signed
 that says to type `::align share` after signing in (also one worded at an earlier sign-out that it was not shown yet:
 notices about a share's state are worded when shown, "Notices about a share's state are worded when shown", E2E-AGENT
 cycle 11 C11-1), until a pass has read the first page of a directives answer as the new pairing; that pass then tells
-them, knowing which its person stopped (E2E-AGENT cycle 10, section 5). A share made here after that end (its first epoch recorded after
+them, knowing which its person stopped (E2E-AGENT cycle 10, section 5). A share made here after that end (its first spending period recorded after
 the end, on the server's clock) SHALL be left alone. Whatever sends a share waiting to be sent (a pass, or a command's own flush such
 as `align stop-sharing`'s) SHALL read the directives answer first, and a share still `pending` that the list
 names with `ended_reason` null SHALL not be sent: its queued calls go, it becomes a share its person stopped, and the
@@ -2244,7 +2592,7 @@ that.` (cycle 12, section 6), and `::align accept` the request it accepted, the 
 `switch_goal` `Align: you accepted <sender>'s request to <what> (<id>). From your next prompt this session counts toward
 "<goal>".`; E2E-AGENT cycle 13, section 5). Accepting a
 `switch_goal` SHALL queue a pending binding toward the target goal with cause `directive:<request directive id>`,
-applied at the next root turn as a new epoch exactly like `align bind` (recorded by the hook itself for `::align
+applied at the next root turn as a new spending period exactly like `align bind` (recorded by the hook itself for `::align
 accept`, so it never waits for a sync; when the target goal is not cached yet the reply says the session moves at the
 first prompt after the next sync); declining SHALL change nothing else. At the next prompt the model SHALL get one line
 (for an accepted `switch_goal`, only at the prompt where the session has moved to its target goal, never before): `[Align] The developer accepted <sender>'s request to <what>.` (for a replan,
@@ -2286,12 +2634,12 @@ their state.
 #### Scenario: switch_goal accepted end to end
 
 - **WHEN** the server sends a `switch_goal` toward `g_perf`, the prompt and turn pass, the developer types `::align accept <id>`, and later a `checkpoint` is delivered, not declined by the end of its turn, and then declined with `align requests decline <id>` (test `requests` "wire: received, switch_goal accept moves the session at the next root turn ...")
-- **THEN** no `accepted` receipt is posted before the answer, an `accepted` receipt without `auto_accepted` follows, no epoch opens until the next prompt, whose context says the session counts toward goal "Cut hook latency" and that the developer accepted, its epoch has goal `g_perf` and cause `directive:<request directive id>`, and the server's target for the checkpoint goes from accepted (`auto_accepted`) to declined
+- **THEN** no `accepted` receipt is posted before the answer, an `accepted` receipt without `auto_accepted` follows, no spending period opens until the next prompt, whose context says the session counts toward goal "Cut hook latency" and that the developer accepted, its spending period has goal `g_perf` and cause `directive:<request directive id>`, and the server's target for the checkpoint goes from accepted (`auto_accepted`) to declined
 
 #### Scenario: Accepted switch with no sync before the next prompt
 
 - **WHEN** the developer accepts a `switch_goal` whose target is cached and submits the next prompt before any sync (test `findings` "B2: `::align accept` of a switch_goal moves the session at the very next prompt ..."; against the real server in `scripts/test-agent-live.mjs` "request (switch_goal) ...")
-- **THEN** that prompt's context starts with the `bound` delta for the target goal and carries the accepted line, its epoch has cause `directive:<request directive id>`, and when the target is not cached the accepted line waits until the session has moved
+- **THEN** that prompt's context starts with the `bound` delta for the target goal and carries the accepted line, its spending period has cause `directive:<request directive id>`, and when the target is not cached the accepted line waits until the session has moved
 
 ### Requirement: Goal hold latch fails closed
 
@@ -2449,12 +2797,12 @@ as a subscription), else `unknown` (also when `auth.json` is missing or unreadab
 - **WHEN** 49 and 50 `gpt-6-luna` cache-read tokens are priced (test `metering` "integer picodollar math rounds half up once")
 - **THEN** the estimates are 0 and 1 micro-USD
 
-### Requirement: Epochs and usage upload
+### Requirement: spending periods and usage upload
 
 The `align sync` pass SHALL upload usage only for sessions whose share is `shared`, only finalized rows, and only
-after the session's `PUT` and the row's epoch have been accepted, in batches of at most 500 rows and 256 KB to
-`POST .../sessions/<session_key>/usage`. Each row SHALL be assigned to the epoch active at its root turn (falling
-back to the row's timestamp); rows before the first epoch SHALL stay private, and rows in an epoch the server
+after the session's `PUT` and the row's spending period have been accepted, in batches of at most 500 rows and 256 KB to
+`POST .../sessions/<session_key>/usage`. Each row SHALL be assigned to the spending period active at its root turn (falling
+back to the row's timestamp); rows before the first spending period SHALL stay private, and rows in a spending period the server
 refused SHALL be withheld. Each row SHALL carry only `request_key`, `ts`, `epoch_id`, `model`, `query_source`, the
 six token counters, `basis`, `est_list_usd_micros`, `price_table_version` and `source`. A usage upload answered
 403, 404 or 409 SHALL stop that session's uploads for the pass and log it, and a 404 or an error `sharing_stopped` or `not_shared`
@@ -2466,13 +2814,13 @@ only status, counts and a short local identifier, never request content.
 
 #### Scenario: Root turn beats timestamp
 
-- **WHEN** epoch `ep_2` starts at root turn `p2` and a late request of root turn `p1` arrives after that (test `metering` "epoch assignment by root turn, with timestamp fallback")
-- **THEN** the `p1` request belongs to `ep_1`, a request carrying `p2` belongs to `ep_2` even with an earlier timestamp, and a request before the first epoch has no epoch
+- **WHEN** spending period `ep_2` starts at root turn `p2` and a late request of root turn `p1` arrives after that (test `metering` "epoch assignment by root turn, with timestamp fallback")
+- **THEN** the `p1` request belongs to `ep_1`, a request carrying `p2` belongs to `ep_2` even with an earlier timestamp, and a request before the first spending period has no spending period
 
 #### Scenario: Refused binding
 
-- **WHEN** the server answers an epoch with 403 `alignment_required`
-- **THEN** the session's usage for that epoch stays local and the user sees `Align: that goal needs an approved alignment before this session can count toward it. Usage for this period stays private.`
+- **WHEN** the server answers a spending period with 403 `alignment_required`
+- **THEN** the session's usage for that spending period stays local and the user sees `Align: that goal needs an approved alignment before this session can count toward it. Usage for this period stays private.`
 
 ### Requirement: Offline queue and retry
 
@@ -2494,14 +2842,14 @@ notices" words it); a 409 `sharing_stopped` SHALL mark it `stopped`.
 
 The `align` CLI and sync pass SHALL treat a workspace the person left, or was removed from by a workspace owner, as
 no longer theirs: the server revokes the device's grant for that workspace, the next `GET /api/v2/me` no longer lists
-it, so `align goals` and `align share` stop offering it, and the server's refusals of that workspace's session, epoch
+it, so `align goals` and `align share` stop offering it, and the server's refusals of that workspace's session, spending period
 and usage calls keep those sessions' usage on this machine under the rules of the usage upload and offline queue
 requirements. The server ends those sessions itself (`ended_reason` `member_removed`). The device SHALL learn it at its
 next contact: each `GET /api/v2/me` (every sync pass from the CLI, at least every 10 minutes from the hooks, and at
-once when a session, epoch or usage call of that workspace is refused 403 or 404 or the directives answer's
+once when a session, spending period or usage call of that workspace is refused 403 or 404 or the directives answer's
 `workspaces` no longer list it) SHALL end every live share in a
 workspace no longer listed: `stopped` with the reason `workspace_access_lost`, its pending binding and queued session
-and epoch calls dropped, and the notice `Align: this session stopped sharing because you no longer have access to
+and spending period calls dropped, and the notice `Align: this session stopped sharing because you no longer have access to
 <workspace> in Align (you were removed from it or left it); its usage stays on this machine from now on.` (plus the
 `align stop-sharing <lid8>` sentence for a stopped or held session). Its stop latch and goal holds SHALL stay until
 `align stop-sharing`, their denies naming that command. A session whose share there had ended already and whose newest
@@ -2700,23 +3048,363 @@ usage error (exit 2): the switch is a workspace owner's, on the web.
 
 ### Requirement: Nothing private leaves the machine
 
-The `align` CLI, hooks and sync pass SHALL never upload or store prompts, responses, tool output, file contents or
-transcript text; the `Stop` hook's local drift check reads the last reply and keeps only a limit's id and a digest of
-each crossing sentence. The only exceptions are local activity records in `~/.align/activity/<lid>.jsonl` for shared
-sessions: file paths taken from edit and read tool input and shell write targets, `git commit -m` subjects taken
-from shell commands, and the labels and reasons the user types in `::align task` and `::align claim`. These leave the
-machine only as described under team activity upload. The agent SHALL identify repos to the session API only by the keyed `repo_key` hash (plus a
-`repo_alias` only when the user chose one) and send session titles as null; SHALL identify repos in team activity
-only by `repo_id`, an unkeyed hash of the workspace and the normalized git remote (or local folder) that is the same on
-every member's machine; SHALL keep folder rules, repo paths and branch names local unless work signals are on; and
-SHALL never send an `Origin` header. Steering reports SHALL carry only a shared session's key, two goal ids, two whole
-percents and a time, and the unshared-time digest (folders and token counts) SHALL stay on the machine. Sessions that
-are not shared SHALL cause zero server requests about them.
+Sharing a session SHALL send only tier 0 by default. The following table is the authority for what may leave
+a machine. Tiers 2 through 5 describe proposed policy in
+[ADR 0006](../../docs/decisions/0006-session-data-boundary.md),
+[ADR 0007](../../docs/decisions/0007-goal-suggestion-consent.md) and
+[ADR 0008](../../docs/decisions/0008-limit-checks-and-excerpts.md). The metadata default, existing work-signal
+choice and prohibition on automated uploads of replies to Align remain the current rulings. A machine owner SHALL choose each
+higher tier separately, and a workspace owner SHALL be able to forbid a tier without granting consent for anyone. Owners SHALL be able to
+block tier 3 goal suggestions and model limit checks independently.
+
+| Tier | Data and recipient | Consent and availability |
+| --- | --- | --- |
+| 0. Metadata | Usage counts, model, estimates, session and repo keys, binding metadata, and existing activity hashes, to the Align workspace | Sharing a session |
+| 1. Work signals | Repo-relative paths, commit subjects, task or claim labels and branch name, to Align and people who can read the bound goal | Explicit `--signals` on this machine for a session or folder. The machine owner can turn it off independently. |
+| 2. Derived results (proposed) | A finding id, the binding spending period, goal version and limit id, fixed evidence label, keyed digest and turn start time, to the local Align server for inspection from this machine | Mode L only, after explicit `align data-sharing results on` on this machine. Only findings for turns started after the current consent qualify. Hosted Align refuses this tier. |
+| 3. Model input (proposed) | Level 1 sends a short question with candidate goal ids and titles through a fork to the session’s existing provider. Level 2 sends candidate goal ids and titles, the chosen repo alias if known, the branch if known, and the first prompt to the selected decision provider for goal suggestions. The independent Level 2 limit check sends a bounded final reply and applicable limit wording and types to the owner-configured workspace decision service. | Separate, default-off choices on each machine, subject to the workspace restriction. The external recipient must be named at opt-in. |
+| 4. Deliberate excerpt (proposed) | A person's chosen text to Align for named workspace readers, with a purpose and expiry | Separate, default-off machine choice and a preview and confirmation per excerpt. |
+| 5. Central logs (proposed) | Full transcripts | Forbidden in hosted workspaces. Mode L may read and retain transcripts locally with separate consent. This phase reads the original files and keeps references and results. |
+
+Outside the explicit tier 3 and 4 transfers below, prompts, replies, tool arguments and results, file contents and
+transcript text SHALL stay in their source files. Folder rules and absolute repo paths SHALL stay local. The session API SHALL receive the keyed
+`repo_key`, an alias only if the person chose one, and a null title. The existing team activity hashes are
+deterministic hashes, including the workspace-scoped `repo_id`; previews SHALL describe them as hashes. The
+agent SHALL send no Origin header. Steering reports SHALL carry only the shared session key, two goal ids, two
+whole percents and a time. A private session SHALL cause zero requests about that session to Align. An
+optional goal suggestion has only the tier 3 recipients and inputs specified below.
+
+The CLI SHALL list what each tier can send, who can receive it, and how to turn it off. The one-session, folder,
+past-session and in-session previews SHALL state whether paths and labels are included for that share and say
+that any separate consent for derived results still applies. The client SHALL gate serialization on its local
+choice and a successful policy read. It SHALL recheck on each send and retry, including after refreshing credentials.
+Optional inputs SHALL go only to the stated recipient and SHALL NOT follow a redirect.
+The bound goal and spending period SHALL be those in effect at the recorded time. If the binding cannot be established,
+the agent and server SHALL withhold names and keep eligible activity hashes. A server refusal of names SHALL
+retry the eligible hash without names. An existing session SHALL keep its recorded work-signal choice when a
+folder rule changes. A queued folder share without a recorded choice MAY use only its matching workspace rule.
+Queue entries introduced by a newer client SHALL survive an older client opening and syncing the same database.
+The server SHALL enforce the workspace prohibition and device consent
+independently of the client. The CLI SHALL use the preflight to keep findings local when uploads are unavailable
+and say that hosted Align cannot receive them. Only explicitly confirmed tier 4 excerpt text may be uploaded. Align SHALL accept no model inputs or transcripts.
+
+Explicit automated measure readings SHALL follow the source consent and access rules in Goals and Proposals.
+Session sharing choices and workspace restrictions on optional session data tiers SHALL leave those rules in effect
+in Mode L and hosted Align.
 
 #### Scenario: Canary text
 
 - **WHEN** a shared session's transcript contains the text `CANARY-TRANSCRIPT` and its usage is uploaded (test `e2e` "login, share, usage, ...")
 - **THEN** no uploaded usage row and no byte of `~/.align/align.db` contains `CANARY`, and the session `PUT` body contains no path
+
+#### Scenario: Independent sharing choices
+
+- **WHEN** a machine shares a session without extra consent, then enables work signals or derived results separately
+- **THEN** by default only tier 0 leaves, work signals allow only their named fields, and derived results allow only their closed finding record. A workspace prohibition wins, and removing it grants no machine consent.
+
+#### Scenario: Derived results with hosted Align
+
+- **WHEN** the machine connects to hosted Align and its person tries to turn on derived results
+- **THEN** Align refuses that choice, the CLI says findings stay on the machine, and no finding is serialized for upload
+
+### Requirement: Local session analysis
+
+After releasing `sync.lock`, one-shot sync SHALL process a bounded number of completed turns under a separate
+owner-checked lease, with bounded reads, a deadline and bounded retries. It SHALL work signed out. The hooks SHALL
+capture the turn, the goal version and the binding applied at the first recorded prompt boundary and pass a transcript reference
+on completion. Repeated turn starts SHALL preserve that first start for consent, branch and binding. The new analysis SHALL run outside hooks. The existing reply-only check remains a compatibility
+path for sessions without a captured transcript turn.
+
+The content reader SHALL associate root prompts, assistant blocks and tool results by prompt, turn and call ids,
+ignore blocked commands and duplicate records, and abstain on ambiguous or unsupported shapes. Recorded parent
+and turn links take precedence over timestamp proximity. Separate reply identities count separately, including
+when their text matches. Unreadable records and missing completion evidence yield lower bounds or unknown. When the
+hook provides no prompt id, the reader SHALL require a unique timestamp match before using reply or tool records. It SHALL use its
+own bounded reads independently of metering offsets. The local ledger SHALL keep the turn reference, binding origin,
+record counts with lower bounds when capped and unknown when unavailable and limit findings with a stable id and keyed digest. It SHALL keep no copied raw content.
+`align analysis show <session>` SHALL summarize results, delivery and feedback in plain language. It SHALL label
+capped counts as lower bounds. A recorded goal suggestion SHALL name its goals, source and the person's
+response, using unknown when a title is unavailable. `align analysis show <session> --json` SHALL expose the
+structured local record and the exact records acknowledged by Align. `align analysis delete <session>` SHALL remove local results and pending work and request deletion of shared
+results. A failed deletion stays pending and is shown as pending. An authorized acknowledgement that shared history
+was already deleted completes the request. The original transcript stays under the harness's
+control. Deleted analysis SHALL supply no history, suggestion, excerpt source or pending model result.
+A locally recorded deletion SHALL keep the same turn cutoff on every retry and settle when an authorized
+pairing receives acknowledgement that the original sharer's history has already been deleted. Derived-result
+consent SHALL require active sign-in. An offline opt-out followed by opt-in SHALL start a new server consent
+period. An upload with a definitive refusal SHALL report the refusal separately from an unknown outcome.
+After sign-out the CLI and hooks SHALL suppress workspace-derived analysis and suggestions while retaining access
+to workspace-independent local analysis. The analysis projection SHALL contain only the results needed for notices.
+Local checks and delivery of findings and queued deletions SHALL make progress independently of decision calls.
+
+A model-based limit check or goal suggester SHALL declare tier 3 and whether the recipient is the existing
+session or a separately named provider. It SHALL pass the corresponding consent gate before receiving input.
+
+#### Scenario: Analysis while signed out
+
+- **WHEN** a completed turn with a supported transcript is recorded and one-shot sync runs signed out
+- **THEN** the local results are inspectable, the hook does not wait for the reader, metering can already be past the turn, and no request carries anything from it
+
+#### Scenario: Transcript selection and inspection
+
+- **WHEN** a transcript has two possible root prompts near the recorded time and the hook supplied no prompt id
+- **THEN** the reader uses neither reply and reports unknown record counts
+
+#### Scenario: Inspecting incomplete counts
+
+- **WHEN** a uniquely identified turn has more records than the reader can collect
+- **THEN** inspection shows positive observed counts as lower bounds, shows unknown for a count with no usable evidence, and still allows the person to inspect any acknowledged record
+
+### Requirement: A person decides whether a suggested goal counts
+
+After the first completed turn of an unshared session the local analysis worker SHALL look for an active,
+bindable goal in the session's workspace, using its saved folder rule, repo and branch anchors, and the person's
+previous bindings on this machine. Prefer an applicable explicit folder rule, then anchor evidence, then repeated
+history for the same folder or repository and branch. A tie between two equally supported rule choices MAY name
+both and require an explicit pick. With weaker or broader ambiguity, abstain. A pre-existing repo hint on startup
+counts as that session's initial hint. A rule that already authorizes sharing retains its existing behavior.
+
+The worker SHALL record suggestions locally and publish only the ids, origin and information needed by a hook to
+show a short user-only notice at the next turn. The hook SHALL perform no suggestion analysis or network call.
+The notice offers `::align share` to preview a sole suggestion, `::align share <goal>` to choose a goal,
+`::align not this` to reject the proposed goal, `::align dismiss` to decline for this session, and
+`::align quiet` to stop suggestions in this folder. `::align suggestions on` lifts the folder choice.
+The share preview SHALL name the workspace, goal and sharing scope. Confirmation during a suggestion interaction SHALL require a preview from the current pairing within the last
+ten minutes. The preview and confirmation SHALL agree on the workspace, goal, session or folder scope, start
+point and work-signal choice. A named goal, folder or work-signal flag cannot replace the preview. If the suggestion
+is dismissed, rejected, no longer available, or any previewed detail changes, confirmation SHALL request a new
+preview and queue no share. A different confirmed goal
+records local feedback and carries the ordinary binding origin. The monthly goal-list review uses workspace
+records. The device SHALL keep suggestion feedback local, outside that review. A dismissed suggestion SHALL
+never repeat in that session. For a session already shared, three consecutive completed turns supporting a different goal may
+yield one user-only suggestion to preview with `::align bind <goal>`. The suggested binding changes only after
+confirmation of a fresh preview naming the workspace, goal and session.
+
+#### Scenario: A developer confirms a local suggestion
+
+- **WHEN** local evidence points to one goal and the worker finishes before the next turn
+- **THEN** the next hook shows the goal to the developer without adding context or sharing anything. A confirmed share records `suggested_rule`. Confirming another goal records the difference on the machine and the ordinary origin on Align.
+
+#### Scenario: A developer dismisses the suggestion
+
+- **WHEN** the person rejects the goal, dismisses it, or turns suggestions off in the folder
+- **THEN** the local ledger distinguishes the three choices and the suggestion does not return in the session. Turning the folder choice back on allows suggestions in new sessions.
+
+#### Scenario: A suggestion preview expires
+
+- **WHEN** the visible suggestion or the previewed share changes after the developer previews it
+- **THEN** confirmation queues nothing until the developer previews the new sharing choice.
+
+### Requirement: A local past-session suggestion
+
+The weekly note about time outside shared sessions MAY name a goal for past work when at least two sessions
+in a folder would be included by the existing seven-day import preview and every included session has the
+same unambiguous local rule suggestion. Quiet folders and declined or corrected suggestions SHALL be
+excluded. Refresh the offer after syncing feedback and import eligibility, even when the time totals remain
+cached. A known local change that can invalidate the offer, including a new session in its folder, SHALL hide it until refreshed. An offer SHALL expire
+when a session in it ages out of the import window. The note MAY show a local list-price estimate, and SHALL say that the estimate is unknown if any
+included usage has no price. The person SHALL preview and confirm the existing folder share and import.
+This suggestion SHALL add no network request.
+
+#### Scenario: The weekly note offers a folder with one clear choice
+
+- **WHEN** all eligible unshared sessions for a folder have the same rule suggestion and the note has not appeared this week
+- **THEN** it names the folder, count and goal, and points to the existing preview for past and future sessions. A folder with different suggestions gets no import offer.
+
+#### Scenario: A saved import offer becomes stale
+
+- **WHEN** a session in the offer is dismissed, becomes ineligible for import or ages out of the seven-day window
+- **THEN** the device does not display the old offer, and a refreshed offer uses the current eligible sessions.
+
+### Requirement: Optional model goal suggestions (proposed)
+
+The existing tier 3 consent gate SHALL require independent opt-ins on this machine for the session fork and for
+the decision provider. The worker SHALL obtain permission from the scope of the current workspace and a current
+bindable goal list before either model sees goal data. The dispatch grant SHALL supply the list from the same
+authorization check as the workspace policy. The list sent SHALL be the list the person may bind to at dispatch.
+Each grant permits one immediate dispatch within a short deadline measured from before the authorization request.
+A workspace block SHALL prevent a send from starting after the block is saved. An answer arriving after the
+block SHALL be discarded and produce no suggestion or finding, even if the workspace unblocks before the answer.
+The CLI SHALL recheck the grant after the answer. Retries require a fresh grant.
+A failed policy read, blocked workspace, changed device, disabled choice, timeout, refusal, malformed, duplicate
+or self-contradictory answer SHALL yield no model suggestion. Rules SHALL run first.
+If both model choices are on, a session fork takes precedence. A failure SHALL never route data to another
+recipient. The worker SHALL only consider turns started after the current opt-in. Repeating the same enabled
+choice preserves its start time. Turning a choice off and on, changing the decision recipient, or choosing a
+new workspace service revision starts a new consent period. The worker SHALL discard a response if the
+device, workspace permission, recipient or local consent changed while it was in flight.
+
+The session fork SHALL ask the existing session provider for one candidate id or `none`, with tools and hooks
+disabled where supported. The worker SHALL dispatch only when it can establish and pin both the original provider
+and the original account for the fork. The absence of an environment key or the presence of current sign-in
+credentials is insufficient. When the harness exposes no way to establish and pin both, the worker SHALL abstain
+without starting a fork or contacting a fallback provider. The original session SHALL receive no classification instruction. The worker SHALL
+accept only a listed id consistent with any applicable anchor evidence. The fork can use tokens on the account
+that already runs the session.
+
+The decision adapter SHALL offer TypeSafe Jev by default when explicitly enabled, with OpenAI Decisions,
+Google Gemini Decisions and a workspace-provided System One endpoint as alternatives. The named recipient
+receives the decision directly from this machine. A named vendor uses the person's own provider choice and key.
+The workspace service address SHALL come from owner-managed workspace policy. The CLI SHALL display that address
+when saving machine consent and SHALL refuse a locally supplied address. A change to the address, including removal,
+expires the earlier consent. Keys stay in the local process environment. Input SHALL be
+restricted to a bounded first prompt, optional saved repo alias, optional branch and the bindable goals' ids
+and titles. The branch SHALL come from a local snapshot of this turn, or be omitted when the turn has no such
+snapshot. The choice has to be a string equal to one of the listed ids. A positive fit question and a separate
+choice with `none` must both pass. The initial proposed
+threshold is 0.80 for fit and the top choice, with a 0.20 margin over the next choice. This is an initial
+conservative threshold pending labelled cases.
+
+#### Scenario: Model permission and input separation
+
+- **WHEN** both choices are off or the workspace blocks tier 3, then one choice is enabled and permitted for a new session
+- **THEN** only the enabled recipient is used, and only its allowed input leaves. Align receives no suggestion, question, prompt, probability or feedback. An accepted share or bind sends the same binding details as a manual one, using `suggested_agent` or `suggested_model`.
+
+#### Scenario: Permission changes while goals are loading
+
+- **WHEN** a workspace blocks model suggestions or replaces its decision service before the final policy read
+- **THEN** the worker sends no model request under the earlier permission or to the earlier address.
+
+#### Scenario: A model has no usable route or answer
+
+- **WHEN** a session fork cannot pin its original provider and account, or a decision service returns a malformed, duplicate or contradictory answer
+- **THEN** the worker abstains. The session fork failure sends no goal data.
+
+#### Scenario: A delayed result crosses a saved block
+
+- **WHEN** a decision service holds an answer until after the workspace saves a block, including if the block is later cleared
+- **THEN** no suggestion or finding is created from that answer
+
+#### Scenario: Turn start repeated after consent
+
+- **WHEN** a turn starts with a choice off and its start event is repeated after the person opts in
+- **THEN** neither model nor derived sharing treats the turn as started with consent
+
+### Requirement: Limit evidence and feedback
+
+An approved goal version MAY carry optional repo-relative path anchors on a prohibition, and one optional example
+of a crossing and one of a reply within the limit. Each field SHALL use its visible label in validation. Anchors
+match the whole path, with `*` within a segment and `**` across segments. A limit SHALL only match a confirmed edit
+or a conservatively attributed path during that bound turn. Findings SHALL distinguish tool confirmation, file
+inference, git attribution and reply wording. A commit subject alone proves no path. A crossing example SHALL only
+add clear first-person statements, using the same guards as the word rule, and a matching safe example SHALL make
+that rule abstain. Unknown evidence SHALL produce no finding and no compliance label.
+
+Completed results SHALL remain eligible for user-only notices at subsequent prompts until delivered or
+suppressed by the configured cap. The reply-only and transcript checks SHALL use the same approved examples,
+repeat history and caps. An older notice without usable feedback identifiers SHALL be dropped. Apply the existing cap of three
+limits per prompt and three notices per limit per session. Repeat evidence SHALL remain silent. `::align drift wrong`
+SHALL mark the last notice, or one limit in it if its id is supplied. `::align drift missed` SHALL record the last
+completed turn. The reply-only compatibility check SHALL also record the completed turn and the notice identifiers for feedback.
+Feedback SHALL remain local, tied to the turn and version; wrong feedback suppresses repeated
+evidence for that version without silencing other evidence. A person can open the goal from the notice's inspection record to find its current owner and take a dispute to them.
+The inspection SHALL share no evidence automatically. Future work records can reference the finding id.
+
+#### Scenario: A bound turn crosses a path limit
+
+- **WHEN** the turn changes a file below a forbidden anchor with clear evidence, then the next turn switches goals
+- **THEN** the notice names the earlier limit and evidence source, the finding keeps the earlier goal version, and a failed tool call or a commit with only a subject produces no path finding
+
+#### Scenario: Example and feedback
+
+- **WHEN** a clear reply matches the added crossing example and a person marks one limit in the resulting notice wrong or reports a missed turn
+- **THEN** the feedback is present in local inspection, the person receives no further notice for the same evidence, and no raw text or feedback is uploaded
+
+#### Scenario: Feedback on a reply-only notice
+
+- **WHEN** a turn lacks a transcript reference and the compatibility check shows a limit notice
+- **THEN** marking that notice wrong or the turn missed records feedback against the completed turn and its goal version on this machine
+
+### Requirement: Model check of a completed turn
+
+Under the proposed rule in [ADR 0008](../../docs/decisions/0008-limit-checks-and-excerpts.md), the machine
+owner MAY opt in to Level 2 model checks for the current pairing and the owner-configured workspace decision
+service. Before consent, the CLI SHALL show the recipient, the fields sent, and how to turn the check off.
+Changing the address revision or pairing SHALL require consent again. The key stays on the machine except
+for authentication to that endpoint. The limit check and goal suggestion use the same service setting with
+independent machine consents and workspace blocks.
+
+After sync, the local worker SHALL use the goal version captured at the prompt boundary. It SHALL check only turns
+started after opt-in, while sharing is active in the same workspace. The sharing device SHALL obtain a
+short-lived dispatch grant for each check and recheck it after receiving the answer, using the same block,
+recipient and answer rules as model-based goal suggestions. The client SHALL measure the grant from before
+the permission request, use a monotonic clock and expire it conservatively if the machine sleeps or its clock
+moves back. The grant SHALL include the current decision service revision.
+The only session evidence sent SHALL be the final assistant reply, up to 2,000 UTF-8 bytes. The worker SHALL
+use the transcript's turn completion or final reply records when present and abstain when the final reply cannot
+be determined, or is too long. Repeated reply text SHALL keep its position when determining the final reply.
+The request MAY include the types and wording of up to ten `must`, `must_not` or `out_of_scope` limits from that
+version, using request-local indices and fixed instructions.
+It SHALL send no prompts, earlier replies, tool arguments or results, paths, workspace, goal or session identifiers,
+or feedback as separate fields. Verbatim reply text can itself mention those details. The worker SHALL use a clear-case
+companion question and the choices `yes`, `no` and `can_not_tell`. A finding requires a companion score of at
+least 0.95, a `yes` probability of at least 0.95 and a lead of at least 0.80 over the next choice. A malformed, duplicate, contradictory or refused answer SHALL discard the entire result. Ambiguous or failed answers SHALL fall silent. The hook SHALL make no model request.
+
+A finding SHALL name the limit, say that the model used the final reply, and point to local inspection where the
+exact evidence can be reread from its original transcript. If it is unavailable or no longer matches, inspection
+SHALL say that evidence is unknown. The local ledger SHALL keep only a reference and digest for that reply.
+Findings SHALL use the existing notice caps and feedback commands. No clean check SHALL be shown as compliance.
+An explicit final record takes precedence over earlier snapshots of the same reply. A Stop hook by itself is
+insufficient evidence that a transcript's last record is the final reply. Inspection SHALL quote literal evidence
+so it can be distinguished from unknown evidence. Only the tier 2 finding record may leave for Align, and only with independent tier 2 consent and permission.
+
+#### Scenario: Independent model and derived result consent
+
+- **WHEN** an opted-in device finishes a clear turn under an allowed workspace, with derived results off
+- **THEN** the endpoint receives only the bounded final reply and the configured questions, the person can inspect
+  the limit and evidence locally and mark the notice wrong, and Align receives no verdict or evidence text
+
+#### Scenario: A delayed permission response crosses a veto
+
+- **WHEN** a reply is ready to check, its permission response is delayed, and the workspace's block save succeeds
+- **THEN** releasing that response cannot send the reply
+
+#### Scenario: A final reply repeats earlier text
+
+- **WHEN** a completed turn ends by repeating an earlier reply after another interim reply
+- **THEN** the endpoint receives only the final reply, and an ambiguous or incomplete turn sends no reply
+
+#### Scenario: Denied, unclear or changed recipient
+
+- **WHEN** the workspace blocks model limit checks, the pairing or configured recipient changes, or the endpoint has no clear answer
+- **THEN** a denied or changed recipient receives no reply, and an unclear answer produces no notice
+
+### Requirement: Preview and confirm a deliberate excerpt
+
+Under the proposed rule in ADR 0008, `align data-sharing excerpts on` SHALL enable the option for this pairing
+and `off` SHALL disable new uploads locally as soon as requested and at Align when accepted. Choices on
+the same pairing SHALL be ordered when issued, so a delayed request or response cannot overwrite a newer choice.
+`align excerpt readers <session>` SHALL list choices from the session's
+current workspace. For a locally recorded completed turn of their own shared session, a person MAY select an
+exact substring of a recorded prompt or reply, including prompt text alongside an attachment. A recorded turn
+from a previous version SHALL remain eligible when its original transcript and identity can be recovered.
+The selection SHALL contain 1 to 4,000 UTF-8 bytes, and purpose SHALL use at most 160 Unicode code points. The CLI SHALL preview the exact text in escaped form, the named
+readers, the purpose, the lifetime and the destination. The preview SHALL render terminal controls, invisible
+formatting characters, combining marks and visually blank characters other than the ordinary space as visible escapes if accepted, and SHALL distinguish an escape from
+literal text that resembles it. The send SHALL require an explicit confirmation bound
+to all of those choices, the pairing, session and turn. Confirmations expire after ten minutes. Changed input
+or an expired confirmation requires a new preview. The machine SHALL recheck the exact selection's analysis
+source, unexpired confirmation and the pairing's consent revision immediately before upload, including after
+reader lookup or refresh and on every retry. The CLI SHALL obtain a short dispatch
+grant for the confirmed excerpt and may only start sending within that window. A saved workspace block
+SHALL prevent a new excerpt send. The server SHALL require the current consent revision on the upload. Analysis deletion or renewed consent
+invalidates the old preview, even if the selection still exists in the original transcript. Neither the excerpt nor its confirmation SHALL be sent by sync or kept in the sync queue. The server
+SHALL enforce tier 4 permission independently.
+
+#### Scenario: A delayed opt-in
+
+- **WHEN** an opt-in request or response is delayed and a later opt-out succeeds
+- **THEN** the older command cannot turn sharing back on locally or at Align
+
+#### Scenario: Invisible text in a selection
+
+- **WHEN** the selection includes a zero-width character or a literal escape spelling
+- **THEN** the preview visibly distinguishes them and a confirmed upload preserves the selected bytes
+
+#### Scenario: Changed preview
+
+- **WHEN** a person previews an excerpt and then changes the text, readers, purpose or lifetime before confirming
+- **THEN** no excerpt is sent until the new selection is previewed and explicitly confirmed
 
 ### Requirement: Device secret and keyed identifiers
 
@@ -2989,17 +3677,15 @@ file later, the same content included; what stays undecidable is listed under "K
 not decided yet when a pass reads it (the user is still on the permission prompt) SHALL wait, for up to an hour, and go
 up for its own session once it is decided as made, exactly once; after an hour undecided it counts as refused. `align logout` SHALL upload what the shared sessions recorded since
 the last pass before it signs out (best effort), so their last edits are reported for their own sessions
-(A2-local-6). Edits the sync pass finds in the working
-tree count as they are, except a change some session's hook recorded (since the last pass, or waiting so): that is
-that session's edit, never credited to the session most recently active in the repo. Each item SHALL carry the
+(A2-local-6). A file modification time by itself SHALL NOT produce a turn-level limit finding. A tool's success alone SHALL NOT
+credit an unchanged file when its pre-call content can be compared. A change supported by the tool's own
+record SHALL keep the binding and turn captured when the tool was recorded. Each item SHALL carry the
 session key, its kind (`edit`, `commit`, `task` or `claim`), a time and a `repo_id` (hash of the workspace and
 normalized git remote, or the local folder when there is none), and `edit` and `claim` items also a `path_hash`
 (file reads stay local); repo-relative `path`, commit subjects, task labels, claim reasons and a `branch <name>` task (except
 `main`, `master`, `trunk`, `develop`, `dev`) SHALL be sent only when work signals are on for that session (`--signals`
-on `align share`, else the folder rule's setting). The `align share` previews SHALL say `Work signals ON: ...` or
-`Work signals OFF: only keyed hashes of edited files are sent, ...`, and the in-session `::align share --dir` preview
-without `--signals` SHALL include `(Add --signals to share file paths and task labels with the team.)` (the
-single-session `::align share` preview does not mention work signals). The pass SHALL fetch `GET
+on `align share`, or on the matching folder rule when the share was saved). The `align share` previews SHALL state that file changes and claims can send hashes with work signals off and say that `--signals` shares paths and labels with
+people who can read the goal. In-session previews SHALL use the same work-signal wording. The pass SHALL fetch `GET
 .../activity?after=<cursor>` into `~/.align/feeds/activity-<ws>.json`, keeping other machines' items from the last 6
 hours (at most 1,000); this machine's own items are never kept, since they are never shown back and would push other
 people's recent work out of the 1,000 (A2-local-8).
@@ -3199,8 +3885,8 @@ accepted)`, and ends the section `- (<n> open ask[s] left out because an agent m
 
 ### Requirement: Local drift notice
 
-The `align` hook SHALL, on `Stop` for a shared session bound to a goal with limits and unless `align config drift
-off` set `"drift": false` in `config.json`, read the turn's last reply locally (the hook input's
+If the prompt hook did not receive a transcript reference, the compatibility check SHALL run on `Stop` for a
+shared session bound to a goal with limits, unless `align config drift off` set `"drift": false` in `config.json`, read the turn's last reply locally (the hook input's
 `last_assistant_message`, else the last assistant text in the last 256 KB of `transcript_path` after the last typed
 prompt) and check it against each of the goal's limits with a word rule (owner decision D5: no model, nothing
 uploaded, never blocks). Where the rule can't tell, it SHALL say nothing: a missed notice costs less than a false alarm
@@ -3280,19 +3966,14 @@ newlines, `; ` and bullets):
   list's labels. Any limit's text word for word with no such word before it in its clause is taken out as a
   restatement, so an agent quoting Align's own note is not told it may conflict with it.
 
-On a crossing it SHALL write only the limit's id, type, text and a 16-hex digest of each crossing sentence (SHA-256 of
-the limit id and the sentence's lower-case words) to `~/.align/drift/<lid>.json`, print nothing, and never block. The
-next `UserPromptSubmit` SHALL show the user the `systemMessage` `Align: the agent's last reply may conflict with a
-limit on goal "<title>": <Must|Must not|Out of scope> "<limit>"[.] This is a word check on this machine only; nothing
-was sent or added to the agent's context. \`align config drift off\` turns it off.`, or, for several limits, `... may
-conflict with <n> limits on goal "<title>": <Must|...> "<limit>"; <Must|...> "<limit>"[.] This is a word check ...`,
-naming every limit it covers, up to 3 per prompt (the rest stay pending for the next prompt and are not latched; E2E
-acycle2 A2-cross-4); the full stop after the last quote is left out when the limit already ends in one (E2E acycle1
-A1-cross-10). Latching SHALL be per crossing sentence, never per limit: the session keeps (in
-`~/.align/injected/<lid>.json`, `drift_seen` and `drift_count`) the digests of the sentences it was told about and how
-many notices named each limit, so the same sentence is never told twice, a later, different crossing of a limit that
-had a false alarm is still told (E2E acycle2 A2-cross-1), and no limit is named in more than 3 notices per session. It
-SHALL never add model context or upload anything, and keeps no reply text.
+On a crossing the reply-only check SHALL record the limit's id, type, text, turn and goal version, and a
+16-hex digest of the crossing sentence. It SHALL keep no reply text and SHALL stay outside model context and
+uploads. It SHALL print nothing on Stop. The notice at the next prompt SHALL name the limit and the goal
+captured for that turn, state that the reply check ran on the machine, and explain how to report a
+false alarm or turn the check off. Both analysis paths SHALL keep a shared history of evidence already shown.
+The prompt SHALL show at most three limits, leaving additional eligible limits for later prompts. A limit
+SHALL be named in at most three notices per session. Feedback on one finding SHALL leave different evidence
+eligible.
 
 #### Scenario: Word check
 
@@ -3342,8 +4023,8 @@ SHALL never add model context or upload anything, and keeps no reply text.
 ### Requirement: User-only hints for unshared sessions
 
 The `align` hook SHALL, for an unshared session, show only `systemMessage` text (never `additionalContext`): on
-`startup` in a git repo that matches the anchors of a cached active, bindable goal (its repo anchors, its branch
-patterns, or both when the goal has both kinds), once, `Align: this repo matches goal
+`startup` in a git repo that matches the anchors of exactly one cached active, bindable goal (its repo anchors,
+its branch patterns, or both when the goal has both kinds), when the folder has suggestions on, once, `Align: this repo matches goal
 "<title>" in <workspace>. Type \`::align share <title>\` to share this session toward it.`; and on `fork` or `clear`
 next to a session shared in the same folder in the last 24 hours, `Align: this forked session is private.` or
 `Align: this new session is private.` followed by ``Type `::align share` to share it.``
@@ -3355,19 +4036,12 @@ next to a session shared in the same folder in the last 24 hours, `Align: this f
 
 ## Open questions
 
-1. **Stale "daemon" leftovers.** The code has no daemon or login item (the only background work is the one-pass
-   `align sync` that hooks start), yet `package.json` still describes "CLI, daemon, Claude Code and Codex hooks", and
-   `paths.ts` resolves an unused `launchAgents` path (`ALIGN_LAUNCH_AGENTS_DIR`). Should these leftovers be removed?
-2. **Preview wording with work signals.** The single-session `align share` preview always prints `Never sent: ...
-   file paths, repo path, branch names ...`, even with `--signals`, where the next lines say repo-relative paths and
-   the branch name are sent. Should the preview line depend on `--signals`, as the `--dir` preview's does?
 3. **Latency budget.** The harness `timeout` is 5 s, the internal deadline is 300 ms, and `align doctor` and the
    tests use p95 < 150 ms as the bar. Which number is the requirement?
 4. **The team activity label.** The report that `align team` prints covers related goals rather than one team's
    members. Is "team activity" the right label for a feed that crosses teams?
-5. **Waking idle agents.** No watcher runs beside a session, so goal changes, requests, stops and holds reach it only
-   at its next hook; an idle session hears nothing until its user returns (the stop latch and a goal hold still block
-   its first tool call). Waking idle agents is an open owner decision.
+5. **Workspace delivery to idle agents.** Goal changes, requests, stops and holds reach a session at its next
+   hook. Should a workspace be able to wake an idle session to deliver these updates?
 6. **Should the word-rule drift notice stay on by default?** Owner decision D5 made the local drift notice a word rule
    (no model), on by default. Measured in real `claude -p` sessions of the three alignment E2E cycles ("cross"
    reports): acycle1, 2 notices, both false (a refusal and a goal's title), and the 1 stated violation missed;
@@ -3380,6 +4054,56 @@ next to a session shared in the same folder in the last 24 hours, `Align: this f
    give no false alarm and every scripted violation the rule can see, but the misses stay (4 of acycle3's 5), and a
    new cycle has so far always found a new false-alarm shape. Should the notice stay on by default, become opt-in
    (`align config drift on`), or be replaced (by a model check run on this machine, or by the user's own review)?
+
+### Requirement: Run a measure command only with local consent
+
+Proposed decision 8, pending ratification. `align measure allow <workspace-id> <goal-id> <measure-id> -- <absolute-executable> [args...]`
+SHALL record local consent for that server, paired device, measure and exact argument list.
+`align measure revoke <workspace-id> <goal-id> <measure-id>` SHALL remove the consent.
+`align measure run <workspace-id> <goal-id> <measure-id>` SHALL make no request without local consent.
+It SHALL fetch the current source using the selected device's credential and require an exact match before
+running. Only the explicit run command SHALL execute it, in the working directory where the owner allowed it. It SHALL refuse elevated execution, use no shell,
+pass a minimal environment, bound output and stop the process on timeout. It SHALL parse standard output
+as one finite plain decimal on success, and SHALL send only its exact decimal string or null, the exit
+status when available, the goal version obtained before execution and one generated ID for that run. Retrying a
+lost or incomplete submission response SHALL reuse the same ID and result without running the command again.
+The command's authenticated requests SHALL refuse all redirects and accept responses only from the paired origin.
+If a machine cannot access a source, the CLI SHALL direct its operator to check the IDs and ask the goal owner
+to choose this machine. Raw output SHALL never be sent or printed by Align.
+
+A shared, active, bound session SHALL receive a context note for due expectations on its readable bound goal,
+at session start or resume. The device goals feed SHALL carry `due_expectations` when nonempty, with only the
+goal id, measure id, measure label at launch and due date for each readable due expectation. The note SHALL
+show up to three launch-time measure labels and dates for the bound goal, including after a measure was
+renamed or replaced. The note SHALL contain no reading, expected result, outcome text or command details.
+
+The CLI SHALL recheck the exact local reading permission at dispatch, including after credential refresh and on
+a retry. A reply that arrives after the local permission changes SHALL not be reported as an acknowledgement.
+
+#### Scenario: A device's consent no longer matches the goal
+
+- **WHEN** the goal owner changes an argument after the device owner allowed the original command
+- **THEN** the device runs neither command and sends no reading until the local owner allows the changed command
+
+#### Scenario: The command prints extra text or exits unsuccessfully
+
+- **WHEN** the device runs the exact allowed command and cannot parse one finite plain decimal on success
+- **THEN** the submitted reading is unknown and carries the exit status if available, with no process output
+
+#### Scenario: A paired server redirects a reading request
+
+- **WHEN** the paired server redirects the command lookup or the submission
+- **THEN** the CLI refuses and sends nothing to the redirect destination
+
+#### Scenario: A command returns a decimal beyond machine integer precision
+
+- **WHEN** an allowed command prints a plain decimal such as 9007199254740993
+- **THEN** the CLI sends and displays the exact value
+
+#### Scenario: A measure was replaced before a session resumes
+
+- **WHEN** a shared session resumes on a readable goal with an unanswered due expectation for a replaced measure
+- **THEN** its note shows the measure label recorded at launch and the due date
 
 ## Sources
 
@@ -3460,3 +4184,13 @@ next to a session shared in the same folder in the last 24 hours, `Align: this f
 - `packages/align-agent/test/fixtures/envelope-golden.json`
 - `packages/align-agent/test/helpers.ts`
 - `packages/align-agent/test/fake-server.ts`
+- `lib/v2/budgets.ts`
+- `lib/v2/spend-home.ts`
+- `lib/v2/spend-month.ts`
+- `lib/v2/spend-export.ts`
+- `packages/align-agent/src/budgets.ts`
+- `packages/align-agent/src/shared/budget-notes.ts`
+- `packages/align-agent/src/shared/clock.ts`
+- `packages/align-agent/test/budgets.test.ts`
+- `packages/align-agent/test/budget-timing.test.ts`
+- `packages/align-agent/test/serial/latency.test.ts`

@@ -1,0 +1,186 @@
+#!/usr/bin/env node
+// Lightweight documentation hygiene check:
+// 1. Verifies zero broken relative markdown links and HTML src/srcset paths in README.md, AGENTS.md, CLAUDE.md, SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, active docs/, and specs/.
+// 2. Verifies zero leaked local user paths or file-scheme URLs in README.md, AGENTS.md, CLAUDE.md, SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, all docs/, and specs/.
+// 3. Verifies removed scaffolding directories (components/, .literate/, flavors/, skills/) are absent.
+// 4. Verifies README drift guards across README.md and all docs/i18n/README.*.md files (zero em dashes, no premature api.star-history.com chart, consistent Quick Start cd ~/.align-app / npm run quickstart / align CLI commands).
+
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const ACTIVE_SKIP_DIRS = new Set(["archive"]);
+const FORBIDDEN_DIRS = ["components", ".literate", "flavors", "skills"];
+
+function walkMarkdown(dir, { skipDirs = new Set() } = {}) {
+  const out = [];
+  if (!existsSync(dir)) return out;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith(".")) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (skipDirs.has(entry.name)) continue;
+      out.push(...walkMarkdown(full, { skipDirs }));
+    } else if (entry.isFile() && entry.name.endsWith(".md")) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function stripCode(md) {
+  // Replace fenced code blocks and inline code spans with spaces while preserving newlines for line numbers.
+  const withoutFences = md.replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[ \t]*$/gm, (m) => m.replace(/[^\n]/g, " "));
+  return withoutFences.replace(/`[^`\n]+`/g, (m) => " ".repeat(m.length));
+}
+
+function lineNumberAt(text, index) {
+  let line = 1;
+  for (let i = 0; i < index; i++) {
+    if (text.charCodeAt(i) === 10) line++;
+  }
+  return line;
+}
+
+const failures = [];
+
+for (const dir of FORBIDDEN_DIRS) {
+  if (existsSync(path.join(ROOT, dir))) {
+    failures.push(`forbidden directory still exists: ${dir}/`);
+  }
+}
+
+const rootDocs = [
+  "README.md",
+  "AGENTS.md",
+  "CLAUDE.md",
+  "SECURITY.md",
+  "CONTRIBUTING.md",
+  "CODE_OF_CONDUCT.md",
+  "packages/align-agent/README.md",
+]
+  .map((f) => path.join(ROOT, f))
+  .filter((f) => existsSync(f));
+
+const specFiles = walkMarkdown(path.join(ROOT, "specs"));
+const activeDocFiles = [...rootDocs, ...walkMarkdown(path.join(ROOT, "docs"), { skipDirs: ACTIVE_SKIP_DIRS }), ...specFiles];
+const allDocFiles = [...rootDocs, ...walkMarkdown(path.join(ROOT, "docs")), ...specFiles];
+
+// 1. Check relative markdown links and HTML src/srcset paths in active docs
+const LINK_RE = /!?\[[^\]]*\]\(([^)]+)\)/g;
+const HTML_ATTR_RE = /\b(?:src|srcset)=["']([^"']+)["']/g;
+let linkCount = 0;
+
+function checkRelativeTarget(file, relFile, raw, index, target) {
+  if (
+    !target ||
+    target.startsWith("#") ||
+    target.startsWith("/") ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target)
+  ) {
+    return;
+  }
+  const cleanPath = decodeURIComponent(target.split("#")[0].split("?")[0]);
+  if (!cleanPath) return;
+  linkCount++;
+  const resolved = path.resolve(path.dirname(file), cleanPath);
+  if (!existsSync(resolved) || (!statSync(resolved).isFile() && !statSync(resolved).isDirectory())) {
+    const line = lineNumberAt(raw, index);
+    failures.push(`${relFile}:${line}: broken relative link -> ${target}`);
+  }
+}
+
+for (const file of activeDocFiles) {
+  const raw = readFileSync(file, "utf8");
+  const clean = stripCode(raw);
+  const relFile = path.relative(ROOT, file);
+  let match;
+  while ((match = LINK_RE.exec(clean)) !== null) {
+    let target = match[1].trim();
+    if (!target) continue;
+    if (target.startsWith("<") && target.endsWith(">")) {
+      target = target.slice(1, -1).trim();
+    } else {
+      // Strip optional markdown link title: path "title"
+      const spaceIdx = target.search(/\s+/);
+      if (spaceIdx !== -1) target = target.slice(0, spaceIdx);
+    }
+    checkRelativeTarget(file, relFile, raw, match.index, target);
+  }
+  while ((match = HTML_ATTR_RE.exec(clean)) !== null) {
+    const rawAttr = match[1].trim();
+    // srcset can contain comma-separated "url descriptor" entries
+    for (const part of rawAttr.split(",")) {
+      const target = part.trim().split(/\s+/)[0];
+      checkRelativeTarget(file, relFile, raw, match.index, target);
+    }
+  }
+}
+
+// 2. Check for leaked local paths or file-scheme URLs across all docs
+const LEAK_RE = /\/Users\/|file:\/\/\//g;
+for (const file of allDocFiles) {
+  const raw = readFileSync(file, "utf8");
+  const relFile = path.relative(ROOT, file);
+  let match;
+  while ((match = LEAK_RE.exec(raw)) !== null) {
+    const line = lineNumberAt(raw, match.index);
+    failures.push(`${relFile}:${line}: leaked local path or file URL (${match[0]})`);
+  }
+}
+
+// 3. Check README drift and hygiene across README.md and all docs/i18n/README.*.md
+const i18nDir = path.join(ROOT, "docs", "i18n");
+const i18nReadmes = existsSync(i18nDir)
+  ? readdirSync(i18nDir)
+      .filter((name) => /^README\..+\.md$/.test(name))
+      .sort()
+      .map((name) => path.join(i18nDir, name))
+  : [];
+const readmeFiles = [path.join(ROOT, "README.md"), ...i18nReadmes].filter((f) => existsSync(f));
+
+const EM_DASH_RE = /\u2014/g;
+const STAR_HISTORY_RE = /api\.star-history\.com/g;
+const STALE_DIST_CLI_RE = /\bnode\s+dist\/cli\.js\b/g;
+
+for (const file of readmeFiles) {
+  const raw = readFileSync(file, "utf8");
+  const relFile = path.relative(ROOT, file);
+
+  let match;
+  while ((match = EM_DASH_RE.exec(raw)) !== null) {
+    const line = lineNumberAt(raw, match.index);
+    failures.push(`${relFile}:${line}: contains forbidden em dash (U+2014)`);
+  }
+
+  while ((match = STAR_HISTORY_RE.exec(raw)) !== null) {
+    const line = lineNumberAt(raw, match.index);
+    failures.push(`${relFile}:${line}: contains premature api.star-history.com chart embed`);
+  }
+
+  while ((match = STALE_DIST_CLI_RE.exec(raw)) !== null) {
+    const line = lineNumberAt(raw, match.index);
+    failures.push(`${relFile}:${line}: stale CLI invocation (${match[0]}); use installed \`align\` CLI after install.sh`);
+  }
+
+  if (!raw.includes("cd ~/.align-app")) {
+    failures.push(`${relFile}: missing \`cd ~/.align-app\` in Quick Start`);
+  }
+  if (!raw.includes("npm run quickstart")) {
+    failures.push(`${relFile}: missing \`npm run quickstart\` in Quick Start`);
+  }
+  if (!raw.includes("align login")) {
+    failures.push(`${relFile}: missing \`align login\` command in Quick Start`);
+  }
+}
+
+if (failures.length > 0) {
+  for (const f of failures) console.error(`FAIL  ${f}`);
+  console.error(`check-docs: ${failures.length} problem(s) found`);
+  process.exit(1);
+}
+
+console.log(
+  `check-docs: ok (${activeDocFiles.length} active docs, ${linkCount} relative links, ${allDocFiles.length} files scanned for path leaks, ${readmeFiles.length} READMEs verified for drift and hygiene)`
+);

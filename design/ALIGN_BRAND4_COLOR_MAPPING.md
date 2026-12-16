@@ -1,6 +1,6 @@
 # Align Intent Studio · Canon-grounded Brand 4 color mapping
 
-**Design artifact only** — [PR #34](https://github.com/liminalworksinc/align/pull/34) · [interactive Intent Studio v3](./prototypes/lim-2449-intent-studio-v3.html). **Not an implemented Align theme.** Source of truth: private `liminalworksinc/liminal-creative` `main`, specifically `canon/DESIGN_SYSTEM.md`, `tokens/design-tokens.css`, `tokens/colors-and-type.css`. Checked 2026-10-29 against `main` commit `96e708ce4c4757cb984a50ceceb200204cd47c91`.
+**Design artifact only** — [PR #34](https://github.com/liminalworksinc/align/pull/34) · [interactive Intent Studio v3](./archive/prototypes/lim-2449-intent-studio-v3.html). **Not an implemented Align theme.** Source of truth: private `liminalworksinc/liminal-creative` `main`, specifically `canon/DESIGN_SYSTEM.md`, `tokens/design-tokens.css`, `tokens/colors-and-type.css`. Checked 2026-10-29 against `main` commit `96e708ce4c4757cb984a50ceceb200204cd47c91`.
 
 **Brand 4 is the latest recorded founder direction, explicitly NOT fully locked.** It supersedes the earlier violet-primary/orange-accent Brand 3. This PR does not lock the brand or introduce a thirteenth hue.
 
@@ -8,7 +8,7 @@
 
 | Lane | Canonical token | Actual pigment | Assigned job in this prototype |
 | --- | --- | --- | --- |
-| Brand primary / judgment | `--wholeness` / `--judgment` | **Liminal Pink `#E90095`** | Brand glyph, deliberate human authorization surface, decision CTA |
+| Brand primary / judgment | `--wholeness` / `--judgment` | **Liminal Pink `#CF0396`** | Brand glyph, deliberate human authorization surface, decision CTA |
 | Brand second / diligence | `--clarity` / `--diligence` | **Ultramarine Violet `#8E66FB`** | AI analysis pane, suggested follow-up, keyboard focus |
 | Brand third / synthesis | `--cerulean` / `--synthesis` | **Cerulean `#197EEB`** | Proposed changes, source-link chips, app read evidence. Small-source text uses canonical lighter cerulean lift for contrast |
 | Brand fourth / connection | `--connection` / `--outreach` | **Connection Green `#31E682`** | Factual human authorization recorded / explicitly confirmed result. No green for unverified AI recommendation or merely connected app |

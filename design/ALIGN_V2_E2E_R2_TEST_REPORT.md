@@ -28,6 +28,6 @@ Rerun the **same baseline**: R1 verdict `8abad2c0` used four flows × six pages 
 
 ### D0 visual comparison still blocked on bytes
 
-Original D0 commit `26402c0` contains 427 WebP capture paths and audit notes, but the GitHub API in this session did not supply renderable binary. Do not claim pixel-diff review; archived private images should be viewed by authorized reviewers. [Original test report](./ALIGN_V2_E2E_R1_TEST_REPORT_AND_RESEARCH.md) remains historical.
+Original D0 commit `26402c0` contains 427 WebP capture paths and audit notes, but the GitHub API in this session did not supply renderable binary. Do not claim pixel-diff review; archived private images should be viewed by authorized reviewers. [Original test report](./archive/ALIGN_V2_E2E_R1_TEST_REPORT_AND_RESEARCH.md) remains historical.
 
 **D2 VERDICT: NOT CLEARED pending new actual Chromium/keyboard, source-truth, founder final launch-authority and user validation gates.** No production code changed or deployment requested.

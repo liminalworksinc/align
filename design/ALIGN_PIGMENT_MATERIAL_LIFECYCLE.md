@@ -1,6 +1,6 @@
 # Align Intent Studio · Pigment physics: wash → stain → dry
 
-**Design / no production changes.** [PR #34](https://github.com/liminalworksinc/align/pull/34) · [interactive standalone concept](./prototypes/lim-2449-intent-studio-v3.html) · [previous Brand 4 color map](./ALIGN_BRAND4_COLOR_MAPPING.md).
+**Design / no production changes.** [PR #34](https://github.com/liminalworksinc/align/pull/34) · [interactive standalone concept](./archive/prototypes/lim-2449-intent-studio-v3.html) · [previous Brand 4 color map](./ALIGN_BRAND4_COLOR_MAPPING.md).
 
 **Upstream visual contract:** private `liminalworksinc/liminal-creative` `main` (checked 2026-10-29), `canon/DESIGN_SYSTEM.md`, `tokens/design-tokens.css`, `tokens/colors-and-type.css`, `color-lab/src/lib/palettes/slate-tokens.ts`. Brand 4 (pink/violet/blue/green) is the latest founder direction, **still fluid**. The twelve-wheel is closed. No new pigments were added.
 
@@ -31,7 +31,7 @@ A **register** identifies *what kind of evidence or authority* produced an eleme
 | Cerulean / `#197EEB` | `--synthesis` draft, sources and versioned app-read facts | Proposed target / source details; material transitions with approvals |
 | Clarity / `#8E66FB` | `--diligence` AI analysis | AI answer wash; source inspection stain; never authoritative goal approval |
 | Orchid / `#CC24F5` | `--liminal` queue/hold/deliberation | Pending lifecycle without severity warning |
-| Wholeness / `#E90095` | `--judgment` human decision | Human action panel engages pink; settled judgment becomes a quieter dry mark |
+| Wholeness / `#CF0396` | `--judgment` human decision | Human action panel engages pink; settled judgment becomes a quieter dry mark |
 
 No color should appear merely because a surface needs decoration. An unused wheel entry is a design-system capability, **not a fabricated product state**.
 

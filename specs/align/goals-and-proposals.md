@@ -398,6 +398,241 @@ The server SHALL serve one goal on `GET /api/v2/workspaces/{ws}/goals/{goal}` (b
 - **WHEN** a member who is not a lead reads an active team goal whose approval set is its owner and one lead, and the owner and a viewer read the same goal
 - **THEN** the member's `deciders` names the owner and the lead, the same people a change request from the member would list as its approvers; the owner and the viewer get `deciders: []`
 
+### Requirement: Measure readings are separate from goal content
+
+`GET` and `POST /api/v2/workspaces/{ws}/goals/{goal}/measures/{measure}/readings` SHALL read history or append
+a reading for a measure on the current goal. A reading SHALL store `value_text` (1 to 80 characters under the
+rules for people's text), a numeric value only when the text is a finite plain decimal, `source` fixed to `self`
+on the hand-entry route, and who recorded it and when. Plain decimals may have a sign and a decimal point.
+Text such as `0x10` or `1e3` SHALL remain text with a null numeric value. New readings SHALL also record the
+goal version current at acceptance. An optional ISO 8601 `observed_at` is the observation time and defaults to the recording
+time. The server SHALL reject an observation more than five minutes ahead of its clock with `400 clock_skew`, a
+message naming `observed_at`, and `server_time`. An observation earlier than the goal's creation SHALL get
+`400 bad_request` with a message explaining the lower bound. The history SHALL return up to 20 readings as
+`readings`, newest observation first, with later recordings first when times tie. Goal detail SHALL return
+`measure_readings` keyed by current measure id, with a null value where there is no reading, separately from
+the measure definition.
+The goal owner, members of the goal's team, and workspace owners for company goals may record a reading. A viewer
+gets `403 read_only` on a visible measure; an unreadable goal or unknown measure gives 404. The server SHALL audit
+each recording. Readings SHALL follow their measure id across versions, stay with the goal, and follow the
+workspace's person pseudonymisation and purge schedule.
+
+Server migration 28 SHALL add measure readings, launch expectations, and outcome history after the binding origin
+migration. Existing goals, change requests, and binding origins SHALL survive the upgrade. Existing records SHALL
+start with no readings or expectations.
+
+#### Scenario: Observation times outside the allowed range are refused
+
+- **WHEN** an eligible member submits one reading dated ten minutes ahead of the server and another dated just before the goal was created
+- **THEN** both requests return 400, the future date with `clock_skew` and `server_time` and the earlier date with `bad_request`, and neither reading is added to history
+
+#### Scenario: A reading keeps the goal's version and hash
+
+- **WHEN** a goal's team member records a reading
+- **THEN** the goal's version, content hash, serialized measures, goals feed ETag and directives stay the same, and the latest reading changes when it is the newest observation
+
+#### Scenario: A goal keeps or replaces a measure
+
+- **WHEN** a goal's new version rewords a measure with the same id or replaces it with a different id
+- **THEN** the first measure keeps its history, and the replacement starts with no readings
+
+### Requirement: A goal owner can opt a measure into an automated source
+
+Proposed decision 8, pending ratification. The goal owner SHALL configure an automated source when creating or
+editing the goal. A change request SHALL keep the source on a retained measure and SHALL refuse a different
+source on that measure or a source on a new measure. Removing a measure stops collection for that measure.
+The configuration SHALL be part of immutable goal content and its hash. Leaving a source out SHALL preserve
+the previous source on a retained measure. A null source SHALL turn collection off. Measures without an
+automated source SHALL retain their existing serialized shape. Hand entry remains available and self-reported.
+
+A CI source SHALL name a repository, branch and check. A command source SHALL name one paired device by id and
+store a fixed absolute executable and an ordered list of arguments. Either source MAY set a whole number of
+days after which its readings are stale, from 1 through 366. A reading SHALL retain the expiry computed when
+it was recorded, and the app SHALL label it stale after that time. Only that device, with a workspace grant
+and a current non-viewer member who can read the goal, SHALL be able to fetch the command configuration or
+submit the reading using its device credential. When creating or changing a command source, the goal owner
+SHALL choose a machine whose current device grant and operator satisfy those same conditions for that goal.
+Existing source settings may be kept when editing other fields. Command routes SHALL check access again on
+each request and return 404 when the target is unavailable to the caller. Goal change requests, the general
+device goals feed, directives and session context SHALL omit command arguments and executable paths. Configuring a source
+SHALL never run it. Machine-owner consent is a separate local action.
+
+Server migration 30 SHALL preserve existing reading history and add source details, the goal version at
+acceptance, command run IDs and hashed CI credentials. Each accepted reading SHALL be audited. Automated readings SHALL store
+only a finite plain decimal or unknown, responsible identity, source details and times. CI details SHALL name
+repository, branch, check, run, and commit. Command details SHALL name the chosen device and its exit status
+when the process exited normally. A failure SHALL stay unknown and SHALL never use zero as a fallback.
+Automated routes SHALL accept values as plain decimal strings of at most 80 characters or null for unknown.
+A reading SHALL preserve the exact decimal for display. Its optional numeric projection is populated only
+when it round-trips as a plain decimal. A command submission SHALL include a version 4 UUID as its run ID. For the same goal,
+measure and current version, an authorized exact retry with the same run ID SHALL return 200 and the original
+reading ID without adding a reading, audit row or event. Changed results under that run ID SHALL return 409.
+New run IDs SHALL record separate readings, including when their values match.
+
+#### Scenario: A new goal or measure has no automated collection
+
+- **WHEN** a goal owner adds a measure without selecting a source
+- **THEN** its serialized shape is unchanged and neither CI nor a device can submit an automated reading
+
+#### Scenario: The source changes while a command is running
+
+- **WHEN** the chosen device submits a reading for an earlier goal version, or has lost access
+- **THEN** the server refuses the submission and creates no reading
+
+#### Scenario: The owner chooses a machine that cannot submit a reading
+
+- **WHEN** the owner creates or changes a command source using a viewer's machine or a machine whose operator cannot read the goal
+- **THEN** the save is refused with a Machine ID message and the source is unchanged
+
+#### Scenario: A command result is resubmitted after a lost reply
+
+- **WHEN** the same authorized device submits the same run ID, decimal and exit status for the same current goal version
+- **THEN** the first request creates one reading and the retry returns its ID, even if the requests overlap
+
+### Requirement: CI credentials only submit readings
+
+Proposed decision 8, pending ratification. A workspace owner SHALL create and revoke credentials at
+`/api/v2/workspaces/{ws}/reading-credentials`. Creation SHALL require a recent sign-in. The server SHALL
+show the secret once, store only its hash and audit creation and revocation. A credential SHALL authorize only
+`POST /api/v2/workspaces/{ws}/goals/{goal}/measures/{measure}/ci-reading`. The route SHALL refuse browser
+credentials and require the configured repository, branch and check to match. Its closed payload SHALL contain
+only the source identifiers, run, commit, and reading. An exact retry SHALL return the original reading ID.
+An unavailable or mismatched target SHALL return 404. A credential SHALL submit no readings after revocation. Align SHALL provide an example CI step using the team
+secret and the named check's parsed result.
+
+#### Scenario: CI opts in for one workspace and measure
+
+- **WHEN** a CI job presents that workspace's active reading credential and matches the measure's CI source
+- **THEN** the reading is appended with its run and commit while other workspaces, non-CI measures and other
+  API routes remain outside the credential's scope
+
+### Requirement: Reported changes show spend during the outcome period
+
+The goal page, change record and Spend by goal SHALL use `GET /api/v2/workspaces/{ws}/outcome-periods`.
+The optional `goal` and `request` parameters scope the read to one goal or change request. A collection SHALL
+show up to 20 reported changes, newest report first. Each change SHALL show up to 20 readings and say when
+more are available. Show readings for the expected measure observed from
+launch through the first outcome report, with estimated list-price spend during that period. Correcting the
+outcome SHALL keep the first report's endpoint. Spend SHALL include usage at or after launch and before
+the first report, using the goal attributed to each usage row. It SHALL include daily roll-ups where their whole UTC day fits in the period. If a retained daily roll-up overlaps only
+part of the period, its spend for that period is unknown. With no recorded usage, or with unpriced requests,
+the total estimate is unknown; the app may identify priced usage as a partial estimate. Display spend and
+readings together without calculating a ratio or attributing spend to the outcome. Existing revision snapshots
+SHALL count daily roll-ups by the same UTC day-start rule as the Spend tab. Access to the period SHALL require
+access to the change record, and spend SHALL further require the workspace spend permission.
+
+#### Scenario: The result is corrected after another week of usage
+
+- **WHEN** the reporter corrects the answer
+- **THEN** the readings and spend window still end at the first report, and the figures describe the period
+  alongside the readings
+
+### Requirement: Workspace owners can review the goal list
+
+`GET /api/v2/workspaces/{ws}/goal-list-review` SHALL return the signed-in owner's review of the previous complete UTC
+calendar month. It SHALL use existing records, without a new upload, alert or scheduled job. Non-owners and callers
+in a sample workspace SHALL receive 404. The review SHALL start from active goals the caller can read. It SHALL
+name no individual contributors and include no per-person, device or session rows. Hidden goals SHALL affect neither results nor
+counts, including denominators. Review state belongs to the current owner.
+
+The review SHALL ask about goals with no fresh tokens in the month, and goals with a target and no fresh tokens in
+the last three weeks of that month, once the goal is at least three weeks old at month end. It SHALL show the date
+of last recorded usage before month end when known. Goal usage includes retained daily roll-ups. A target-gap
+question requires a comparable actual share of all shared agent time in the workspace. This review SHALL omit
+target-gap questions because it cannot establish that denominator while keeping hidden usage and small unbound
+groups out of the response.
+
+The review SHALL use readings from hand entry, CI and commands together in observation order. It SHALL ask
+about each current measure with no reading, an unknown numeric value, an expired latest reading, or no new
+reading for three weeks. It SHALL also ask about values that have stayed the same for at least three weeks
+on the available dated readings. Use the reading's stored expiry and compare exact decimal values when
+available. Where different recordings have the same observation time, use the newest recording. Identify the
+source of the latest reading as self-reported, reported with a CI credential or reported from a machine.
+The review SHALL omit the underlying reading details, including identities, machine names and command details.
+
+The review SHALL identify due unanswered expectations and the latest self-reported `not_met` outcomes for
+visible active goals. A correction replaces the first answer in the review. `cant_tell` and missing
+observations SHALL never be treated as failures.
+
+**Proposed, pending a founder decision.** The unbound share SHALL appear only as one aggregate for the previous
+complete UTC calendar month, when the records establish that at least five distinct people contributed positive
+fresh tokens under shared sessions with no goal. Count distinct existing accounts with contributing records.
+Pseudonyms cannot establish additional distinct people because a former member may have returned. Divide
+retained metered unbound usage with session records by the sum of that usage and metered usage on workspace-visible goals.
+Show only the resulting percentage, to one decimal, or unknown. Exclude usage on team and private goals, even
+when readable. Never report the size of the group, any person's contribution or unshared local usage. A roll-up
+with no contributor identities does not qualify as an unbound observation. The server SHALL remember the first
+release for the workspace and month, shared across owners. Once a figure has been shown, any change observed in
+either usage total or loss of the five-person minimum SHALL make the share unknown for the rest of that review
+period. This conservative rule prevents an update that could be attributed to one person. Deleting shared history
+SHALL still remove the underlying records. Release state SHALL hold no contributor identities or token totals and
+SHALL be removed when the workspace is purged. The review SHALL read neither transcripts nor derived findings
+and SHALL require no additional opt-in. Questions about frequently confused goals depend on suggestion
+history, which is outside this phase.
+
+`POST` to the same path SHALL use the shared same-origin check for cookie writes before validating the action.
+It SHALL accept `{action, period_end, goal_id?}`: `reviewed` marks that month's review done,
+`defer` delays the Home link for seven days, and `snooze` hides one readable active goal's inactivity question
+for seven days. `period_end` SHALL match the current review's end date in UTC (YYYY-MM-DD), otherwise return 409.
+An unreadable or unknown snooze goal SHALL return 404. Repeating a recorded review SHALL be idempotent, and a
+completed review SHALL remain complete. Migration 31 SHALL add the review, snooze and aggregate release records.
+It SHALL identify legacy workspaces from retained creation records. Workspaces without a record establishing that
+they were created blank SHALL be ineligible for goal-list review until their type is known. New workspaces SHALL
+record their type at creation, independent of event retention. The server SHALL
+record each accepted state change in the workspace audit with actor and time, without naming the snoozed goal.
+Review records follow workspace purge and person pseudonymisation. No review action SHALL alter a goal, request,
+reading, binding or directive.
+
+#### Scenario: Privacy applies before the comparison
+
+- **WHEN** an owner reviews a workspace with hidden goals and four people with metered unbound usage
+- **THEN** hidden goals and their usage make no difference to the response and unbound usage is unknown, even if one of the four used many sessions
+
+#### Scenario: Enough people contributed unbound usage
+
+- **WHEN** five people have positive metered unbound usage in the completed month
+- **THEN** the owner sees an aggregate percentage of that usage plus usage on workspace-visible goals, and no contribution or contributor counts
+
+#### Scenario: A former member rejoins
+
+- **WHEN** four people contributed unbound usage, including someone whose earlier records were pseudonymised before they rejoined and contributed again
+- **THEN** the unbound share stays unknown
+
+#### Scenario: Shared history is deleted after a release
+
+- **WHEN** a contributor deletes their history after an owner saw the month's unbound share, and five other contributors remain
+- **THEN** deletion removes the history and every owner sees unknown for that month, including after subsequent uploads
+
+#### Scenario: An observed share uses a different denominator from the target
+
+- **WHEN** a goal has a target and comparing it with all shared agent time would use unbound or hidden usage the review cannot disclose
+- **THEN** the review asks no target-gap question based on a narrower denominator
+
+#### Scenario: Readings come from different sources
+
+- **WHEN** the latest CI reading has expired, a command reports an unknown value, or hand and automated readings report the same exact decimal for three weeks
+- **THEN** the review shows the corresponding question and source label without disclosing the reading details
+
+#### Scenario: A machine has shared a derived finding
+
+- **WHEN** a derived session finding is stored for a goal the owner can read
+- **THEN** the finding has no effect on the goal-list review and the review does not retrieve it
+
+#### Scenario: A cookie write comes from another site
+
+- **WHEN** an owner posts an action from a different origin
+- **THEN** the server returns 403 before checking the action
+
+#### Scenario: A renamed sample outlives its creation event
+
+- **WHEN** a legacy sample has been renamed and retention has removed its creation event before upgrade
+- **THEN** the upgrade preserves its goals and keeps it ineligible for review
+
+#### Scenario: An owner defers, snoozes or finishes the review
+
+- **WHEN** an owner defers the review, snoozes one question or marks the review done
+- **THEN** defer affects only their Home link, snooze hides only their inactivity question for that goal, and completion closes their monthly prompt without changing a goal or another owner's review
+
 ### Requirement: Parents come from approved alignments
 
 The server SHALL derive a goal's parents only from approved alignments whose source is that goal, and SHALL report each readable parent in `contributes_to` as `{id, title, version, reviewed_version, stale}`, where `reviewed_version` is the parent version the child's owner last reviewed the child against (null if never) and `stale` is true while `reviewed_version` is null or below the parent's current version. Approving an alignment with a source goal SHALL record the source as reviewed against the target's version at approval; saving a new version of the child SHALL record it as reviewed against every parent's current version. A parent that is revoked stops being a parent.
@@ -799,6 +1034,53 @@ The server SHALL accept `POST .../change-requests/{id}/launch {revision?}` only 
 - **WHEN** someone launches a request that is already launched
 - **THEN** the response is 409 `wrong_state` and no second version or directive is written
 
+### Requirement: A launch can record one expectation
+
+The server SHALL accept an optional `expectation` on `launch` and `approve_and_launch` with `measure_id` from the
+version being launched, `expected` (1 to 200 characters), `due_on` (a real YYYY-MM-DD date from today through
+366 days ahead, inclusive, in UTC), and optional `evidence` (up to 280 characters). It SHALL apply the rules for
+people's text and write the expectation in the launch transaction, with the request id, launched version, measure
+text as it was at launch, launcher as assignee, and time. The expectation SHALL be immutable and follow request
+visibility. The change request read and decision record SHALL include the expectation or null, and its latest
+outcome or null. Launch without an expectation SHALL remain available with the same launch record as before.
+
+#### Scenario: The launch changes the measures
+
+- **WHEN** a launcher attaches an expectation for a measure added by this launch
+- **THEN** the record names the launched version and preserves the measure text even if that measure is renamed or removed later
+
+#### Scenario: A refused launch
+
+- **WHEN** a launch supplies a measure absent from its version, an invalid date or invalid text, or the approved request is superseded before launch
+- **THEN** no expectation is created, and invalid input also leaves the request and goal as they were before the action
+
+### Requirement: A launch outcome is self-reported
+
+`POST /api/v2/workspaces/{ws}/goals/{goal}/change-requests/{id}/outcome` SHALL accept one answer from the assignee
+before, on, or after the due date, with `outcome` equal to `met`, `not_met` or `cant_tell`, an optional `note`
+(up to 280 characters under the rules for people's text), and an optional `evidence_url` under the same HTTPS URL
+rules as evidence links. If the assignee no longer belongs to the workspace, a member of the goal's current approval
+set who can read the request may answer. The server SHALL record who answered and when, permit that same person
+one explicit correction (`correction: true`) within seven days of the first answer, and retain both answers in
+append-only history. It SHALL audit each answer and correction. The read SHALL distinguish null (unanswered) from
+`cant_tell`. The expectation and its answers SHALL be kept with the decision record and follow the workspace's
+person pseudonymisation and purge schedule.
+
+#### Scenario: An early answer and a correction
+
+- **WHEN** the assignee answers before the due date and corrects the answer within seven days
+- **THEN** readers see the latest answer, both are retained, and a second correction is refused
+
+#### Scenario: Someone else tries to answer
+
+- **WHEN** the assignee is still a workspace member and another approver tries to answer
+- **THEN** it is refused, and someone who cannot read the change request gets the same 404 as for an unknown request
+
+#### Scenario: The launcher leaves
+
+- **WHEN** the expectation is still unanswered and the launcher leaves the workspace
+- **THEN** a member of the current approval set who can read the request may answer
+
 ### Requirement: Not yet keeps agents on the launched version
 
 The server SHALL accept `POST .../change-requests/{id}/not_yet {revision?}` from the launch set (403 `not_a_launcher` otherwise) on an `approved` request whose `launch` is `pending` (409 `wrong_state` otherwise) and, when `revision` is sent, at its current revision (409 `stale_revision`), and SHALL record the decision (`launch: "not_yet"`, `launch_decided_by`, `launch_decided_at`, audit `change_request.not_yet`) and publish nothing: no goal version, no directive. A later `launch` SHALL replace that decision. A `not_yet` on a request already `not_yet` (said in another tab, or by another launcher) would change nothing, so it SHALL be 409 `wrong_state` and not recorded again, saying who decided it: "<name> already decided not yet, so nothing changes: agents stay on version <n> until someone launches version <n+1>." ("You already decided not yet, …" to that person), and `can.not_yet` SHALL be false while `launch` is `not_yet` (`scripts/test-v2.mjs` "launch (D1): ..."; E2E-WEB cycle 11 W2).
@@ -908,12 +1190,17 @@ The server SHALL write an audit row naming its actor for every change request ac
 
 ### Requirement: Reading change requests and decision records
 
-The server SHALL list change requests on `GET /api/v2/workspaces/{ws}/goals/{goal}/change-requests?state=` as `{change_requests}` and across the workspace on `GET /api/v2/workspaces/{ws}/change-requests?state=` as `{waiting_on_me, mine, others}`, each list item being the same object as the single read below, with its `can` flags, including only requests on goals the caller may read (viewers included) and answering 400 for a `state` that is not one of the six states. `waiting_on_me` holds the requests whose `waiting_on_me` is true, `mine` the caller's other requests, and `others` the rest. `GET .../goals/{goal}/change-requests/{id}` SHALL return one request: `id`, `goal:{id, title, version}`, `state`, `revision`, `base_version`, `behind` (true while the request is open and the goal has moved past `base_version`), `requester`, `changes`, `reason` (the requester's), `revisions` (each `{revision, base_version, changes, note, author, created_at, evidence, snapshot}`, with `evidence` and `snapshot` as "Evidence links on change request revisions" and "Align snapshot on each change request revision" describe), a `diff` `{before, after}` of the changed fields (before from the base version, after with the changes applied; once launched, from the resulting version), `approvers` (the effective approval set after the requester rule), `launchers` (the launch set), `approved_by`, `rejected_by`, `decision_note` (the approval note or the rejection reason) also shown as `note` when approved and `rejection_reason` when rejected, `launch` (`pending`, `not_yet`, `launched`, `superseded` or `null`), `launch_decided_by` and `launch_decided_at` (the latest not yet or launch, or `null`), `version` (the goal version the launch created, `null` before it), `condition` (see "Accept if conditions on a counter"), `evidence_count` (the links on the current revision), `approved_without_evidence` (`true` or `false` once approved, else `null`), `can` flags `{approve, approve_and_launch, reject, counter, accept_counter, acknowledge, withdraw, rebase, add_evidence, launch, not_yet}` that are true exactly when the server would accept that action from the caller (`approve` false while `behind`; `approve`, `approve_and_launch` and `launch` false for a decider who can't see a dependency the request adds, see "Nobody approves or launches a dependency they can't see"; all false for a viewer; `approve`, `approve_and_launch` and `launch` false for everyone while the request would close a dependency loop, see "A request that would now close a loop is not approved or launched"), `dependency_not_visible` (that decider's refusal, else `null`), `dependency_loop` (the loop refusal, the same for every reader except that it calls the requester "you", else `null`), `state_note` (what happened to the request in the words a `wrong_state` refusal of an action it no longer allows gives, see "Rejecting and countering a change request": "This request was declined by <name>, so nothing changes.", never "rejected"), `waiting_on_me` (true when the caller's `approve`, `accept_counter` or `launch` flag is, or their `counter` flag on a pending request with `dependency_loop`: an approved request they may launch waits on them whether nobody decided the launch yet or someone said not yet, the same rule as the workspace Home), `created_at`, `updated_at` and `decided_at`. A decided request is its decision record. A request on a goal the caller may not read, or on a goal other than the one in the path, SHALL be 404, and `depends_on` in a diff SHALL list only goals the caller may read (`diff.hidden_depends_on` counts the others, see "Dependencies a decider can't see are refused").
+The server SHALL list change requests on `GET /api/v2/workspaces/{ws}/goals/{goal}/change-requests?state=` as `{change_requests}` and across the workspace on `GET /api/v2/workspaces/{ws}/change-requests?state=` as `{waiting_on_me, mine, others}`, each list item being the same object as the single read below, with its `can` flags, including only requests on goals the caller may read (viewers included) and answering 400 for a `state` that is not one of the six states. `waiting_on_me` holds the requests whose `waiting_on_me` is true, `mine` the caller's other requests, and `others` the rest. `GET .../goals/{goal}/change-requests/{id}` SHALL return one request: `id`, `goal:{id, title, version}`, `state`, `revision`, `base_version`, `behind` (true while the request is open and the goal has moved past `base_version`), `requester`, `changes`, `reason` (the requester's), `revisions` (each `{revision, base_version, changes, note, author, created_at, evidence, snapshot}`, with `evidence` and `snapshot` as "Evidence links on change request revisions" and "Align snapshot on each change request revision" describe), a `diff` `{before, after}` of the changed fields (before from the base version, after with the changes applied; once launched, from the resulting version), `approvers` (the effective approval set after the requester rule), `launchers` (the launch set), `approved_by`, `rejected_by`, `decision_note` (the approval note or the rejection reason) also shown as `note` when approved and `rejection_reason` when rejected (a rejection reason SHALL reach only the requester, the person who declined and the request's approvers: for every other reader, a viewer included, `decision_note` and `rejection_reason` of a rejected request SHALL be `null`, while `rejected_by` and `decided_at` stay), `launch` (`pending`, `not_yet`, `launched`, `superseded` or `null`), `launch_decided_by` and `launch_decided_at` (the latest not yet or launch, or `null`), `version` (the goal version the launch created, `null` before it), `condition` (see "Accept if conditions on a counter"), `evidence_count` (the links on the current revision), `approved_without_evidence` (`true` or `false` once approved, else `null`), `can` flags `{approve, approve_and_launch, reject, counter, accept_counter, acknowledge, withdraw, rebase, add_evidence, launch, not_yet}` that are true exactly when the server would accept that action from the caller (`approve` false while `behind`; `approve`, `approve_and_launch` and `launch` false for a decider who can't see a dependency the request adds, see "Nobody approves or launches a dependency they can't see"; all false for a viewer; `approve`, `approve_and_launch` and `launch` false for everyone while the request would close a dependency loop, see "A request that would now close a loop is not approved or launched"), `dependency_not_visible` (that decider's refusal, else `null`), `dependency_loop` (the loop refusal, the same for every reader except that it calls the requester "you", else `null`), `state_note` (what happened to the request in the words a `wrong_state` refusal of an action it no longer allows gives, see "Rejecting and countering a change request": "This request was declined by <name>, so nothing changes.", never "rejected"), `waiting_on_me` (true when the caller's `approve`, `accept_counter` or `launch` flag is, or their `counter` flag on a pending request with `dependency_loop`: an approved request they may launch waits on them whether nobody decided the launch yet or someone said not yet, the same rule as the workspace Home), `created_at`, `updated_at` and `decided_at`. A decided request is its decision record. A request on a goal the caller may not read, or on a goal other than the one in the path, SHALL be 404, and `depends_on` in a diff SHALL list only goals the caller may read (`diff.hidden_depends_on` counts the others, see "Dependencies a decider can't see are refused").
 
 #### Scenario: Viewer reads but cannot act
 
 - **WHEN** a viewer opens a pending request on a workspace goal
 - **THEN** the response is 200 with every `can` flag false, and a viewer's `approve` is 403 `read_only`
+
+#### Scenario: A decline reason stays with the people in the decision
+
+- **WHEN** an approver declines a request with a reason, and the requester, that approver and a viewer each read it (the single read, and the viewer also on the workspace list)
+- **THEN** the requester and the approver get the reason in `rejection_reason` and `decision_note`, and the viewer gets both as `null` with `rejected_by` and `decided_at` still set (`scripts/test-v2.mjs` "LIM-2515 L1: ..."). The approval set is the effective one at read time, so an approver added after the decision reads the reason and one removed no longer does; the requester and the person who declined always do.
 
 #### Scenario: Waiting on me
 
@@ -924,6 +1211,65 @@ The server SHALL list change requests on `GET /api/v2/workspaces/{ws}/goals/{goa
 
 - **WHEN** an approver approves a request and says not yet, and a workspace owner (a launcher) opens the Requests tab and the Home
 - **THEN** both list it as waiting on them: `waiting_on_me` is true and the Home has it under "Waiting on you" as "Approved, not launched"
+
+### Requirement: Index the items each change request revision changes
+
+The server SHALL store changed element keys by workspace, goal, request and revision in the transaction that writes
+the revision, including creation, counters and rebases. It SHALL compare only the revision's changed fields with its
+stored base version. Each row SHALL record `kind`, `element_key` and `change` (`added`, `removed` or `changed`).
+Use a limit's ID for `limit`, a depended-on goal's ID for `dependency`, a measure's ID for `measure` and the field
+name for `field` (`title`, `status` or `anchors`). Anchors remain editable by goal owners only. Target share is outside
+change requests, and reallocations use a separate record. Reordering a list alone SHALL yield no element keys. A change to a limit's manual source title, path anchors or
+either approved example SHALL index that limit. Repo-relative anchors SHALL accept literal path segments
+including Unicode letters and parentheses.
+Server migration 29 SHALL create the element index after launch expectations, outcome history, and measure
+readings. The migration that creates the index SHALL backfill every stored revision against its own base
+version in the same transaction, regardless of the migration's schema version. It SHALL skip and count
+revisions whose base version is missing. An element row SHALL be deleted with its revision or goal.
+
+#### Scenario: An edited measure keeps its identity when it carries its ID
+
+- **WHEN** a revision edits a measure with its old ID and replaces another by omitting its ID
+- **THEN** the index records one changed measure and a removal and addition for the replacement, even if its text is the same
+
+#### Scenario: A counter and a rebase use their own base versions
+
+- **WHEN** a request receives a counter and is later rebased onto a newer goal version
+- **THEN** each stored revision keeps its own keys, and each key describes the difference from that revision's base
+
+### Requirement: Read earlier decisions on the same goal items
+
+`GET /api/v2/workspaces/{ws}/goals/{goal}/change-requests/{id}/precedents` SHALL return `{precedents}` for that
+request's current revision. `POST /api/v2/workspaces/{ws}/goals/{goal}/change-requests/precedents` SHALL accept
+`{base_version, changes, reason?}` from the proposal form (the reason is unused) and apply the same matching to the
+draft against the current goal version. It SHALL apply the limits suggestion rate limits (20 per minute per person,
+120 per hour per workspace, with its own buckets) and write no request, revision, goal version or audit row.
+Both reads SHALL allow viewers and return 404 for a goal or request the caller cannot read or a request on another goal.
+
+The server SHALL consider at most five earlier requests on the same goal whose state is `approved`, `rejected` or
+`superseded` and whose current revision shares at least one readable pair of `kind` and `element_key`.
+It SHALL rank by shared item count descending, then decision time descending. A request on file before a draft
+is earlier. For stored requests with the same creation time, use insertion order. Unreadable dependencies SHALL be
+excluded from the shared keys and the ranking.
+
+Each item SHALL include `id`, `state`, `launch`, `base_version`, `resulting_version`, `decided_at`, `decided_by`
+(`{id, name}` or null under the existing name and former-member rules), `shared_elements` (each with `kind`,
+`element_key`, the earlier revision's `change` and a readable `label` when applicable), `decision_note`,
+`rejection_reason` and `outcome: "never_assessed"`. Notes and reasons on these results SHALL use the existing
+decline-reason audience: that earlier request's requester, its rejecter and its current effective approvers.
+A superseded request uses its supersession time and the actor from the supersession audit row when still available.
+
+#### Scenario: A newer request shares two items with an earlier decision
+
+- **WHEN** an approved request shares two readable items with the current revision, a more recent decline shares one,
+  and a withdrawn request shares all of them
+- **THEN** the approval comes before the decline, the withdrawn request is absent, and no unreadable dependency
+  makes a request appear or rank higher
+
+#### Scenario: A viewer reads an earlier decline
+
+- **WHEN** the earlier requester and a viewer read precedents that include a decline
+- **THEN** both see its shared items, who declined and when, and only the earlier requester sees the reason
 
 ### Requirement: Proposing a reallocation
 
@@ -1252,6 +1598,9 @@ The server SHALL write audit rows naming the actor for `request.sent`, `request.
 - **THEN** the workspace has exactly one `first_request` event, with props `{"type": "checkpoint"}`
 
 ## Open questions
+
+- Should the current approval set continue to answer an expectation after the launcher leaves the workspace?
+  The current rule lets a reader in that set answer.
 
 - When the requester is the only person who could approve a goal's requirement and no other workspace owner exists, the request stays open indefinitely; should it instead be refused up front?
 - A reallocation is superseded by any newer version of one of its goals, even one that leaves the target alone (a title edit), and the requester proposes again; a change request instead becomes `behind` and is rebased. Should reallocations get a rebase too, or is starting again right for a numbers-only proposal?

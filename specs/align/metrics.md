@@ -52,6 +52,13 @@ The events, where they are recorded and what they may carry:
 | `first_change_request` | the workspace's first change request made through the API or web app | the workspace, the requester | none |
 | `first_approval` | the workspace's first approved change request (launched or not; unchanged by the launch step) | the workspace, the approver | none |
 | `first_launch` | the workspace's first launch of an approved change request (alone or in an approve and launch) | the workspace, the launcher | none |
+| `first_expectation` | the workspace's first expectation recorded at launch | the workspace, the launcher | none |
+| `outcome_reported` | an expectation answer or correction is recorded | the workspace, the reporter | `outcome`: `met`, `not_met` or `cant_tell` |
+| `first_reading` | the workspace's first measure reading | the workspace, the responsible person | none |
+| `measure_source_reading` | an automated measure reading is recorded | the workspace, the responsible person | `source`: `ci` or `command` |
+| `first_precedent_shown` | a precedent read first returns at least one item to the requester or a person who can decide, including a draft read by its proposer | the workspace, the person | none |
+| `goal_list_reviewed` | an owner marks their review for the month complete | the workspace, the owner | none |
+| `session_excerpt_shared` | a deliberate excerpt is accepted for the first time for its share id | the workspace, the sharer | none |
 | `first_directive` | the workspace's first directive that reached a session | the workspace, none | `kind` |
 | `first_mcp_read` | the workspace's first MCP tool call | the workspace, the person | `client`: `app` or `device` |
 | `loi_sent` | the operator records it | the workspace, none | `note_ref` |
@@ -69,8 +76,8 @@ The events, where they are recorded and what they may carry:
 ### Requirement: Product events
 
 The server SHALL append a product event to `v2_events` at each code point in the events table above, inside the
-transaction of the action it records (so an action that fails records nothing), except the first MCP read, which a
-read-only tool call records in its own short transaction without ever failing the read; it SHALL record a first-time
+transaction of the action it records (so an action that fails records nothing), except the first MCP read and first
+precedent shown, which record in their own short transactions without failing the read; it SHALL record a first-time
 event at most once per workspace and a once-per-person event at most once per person in a workspace, enforced by unique
 partial indexes that ignore a row with no actor; it SHALL keep the table append-only (a trigger refuses changing an event's id, name, time or
 props); and it SHALL do the same in Mode L, where the events stay on the person's machine and nothing is sent anywhere.
@@ -84,6 +91,22 @@ props); and it SHALL do the same in Mode L, where the events stay on the person'
 
 - **WHEN** an approver approves a workspace's first change request and nobody launches it
 - **THEN** the workspace has `first_approval` and no `first_launch` (and the approval wrote no directive, so no `first_directive` from it); the launch then records `first_launch`, with no props, once
+
+#### Scenario: Expectations, outcomes and readings
+
+- **WHEN** two launches include expectations, a person reports an outcome and corrects it, and people record two readings
+- **THEN** there is one `first_expectation`, one `first_reading` and one `outcome_reported` for each recorded answer, carrying only its fixed choice. Later expectations and readings do not produce another first event after those events expire
+
+#### Scenario: The first relevant precedent read counts once
+
+- **WHEN** a viewer without a decision role reads matches, a requester reads an empty result, and then a requester
+  or a current approver reads matches several times
+- **THEN** only the first eligible read with matches records `first_precedent_shown`, once in the workspace and without props
+
+#### Scenario: A goal-list review counts once
+
+- **WHEN** an owner opens or defers their review, then marks it reviewed twice for the same month
+- **THEN** only the first completion writes `goal_list_reviewed`, with no question, goal, date range or usage props
 
 #### Scenario: Sample workspace
 

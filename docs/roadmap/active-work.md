@@ -6,6 +6,8 @@ Keep detailed designs in focused roadmap documents and link them here.
 Record release scope in the [release-goal manifest](release-goals.json); the release
 gate cross-checks it against this queue.
 
+Completed October-November 2026 items (including `DEPLOY-001` and all 30 closed v2.0.0/porting/preseed items) and historical `ALIGN-005` rehearsal sub-wave diaries are archived in [2026 Q4 completed items and Align v3 history](../history/roadmap/2026-q4-completed.md).
+
 ## Detailed-roadmap lifecycle
 
 This file is the sole resumable queue. Create a supporting file beneath `docs/roadmap/`
@@ -30,437 +32,215 @@ queue item or let `docs/roadmap/` become a plan archive.
 Check the parent only after every required subtask and evidence item passes. Add the
 release-visible outcome to `CHANGELOG.md`; Git preserves prior queue states.
 
-<a id="adopt-002"></a>
-### [ ] ADOPT-002 — Native Literate AI rewrite
-
-- **Completion prerequisites:** none
-- **Owner:** project architecture / Components / Flavors / skills / assets
-- **Direction:** Execute
-  [ADR 0002](../decisions/0002-native-literate-ai-rewrite.md) through the
-  [native rewrite program](native-rewrite-program.md), preserving retained source
-  authority until each boundary independently qualifies.
-- **Next action:** Produce the evidence-linked boundary inventory for
-  `components/legacy-project-wrapper/implementation`.
-- **Evidence:** Phase 1.2 lift-and-shift identity `sha256:316a4e6b641a46788febb1c21b004ad3c00b6d812c10006deb1d05a48207aa49`.
-
-### [x] PRESEED-001 — Retire the hosted closing date
+### [ ] ALIGN-003: Preserve consent and turn evidence through sync and upgrades
 
 - **Priority:** P0
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation (hosted config)
-- **Direction:** Hosted Align must not require ALIGN_DELETE_BY or shut itself down; it was a demo-era restriction.
-- **Conclusion:** Remove the closing-date check, the 410 close and their tests; data lifetime is governed by PRESEED-004's retention schedule.
+- **Owner:** Align local agent, workspace session sharing and limits
+- **Direction:** Address the independent reviews of data sharing, local analysis, model limit checks and excerpts.
+- **Conclusion:** Use the recorded turn for attribution and recheck current permission at dispatch and response. Preserve choices, deletion scope and supported prior records across upgrades (`ALIGN-002` completed and archived).
 - **Depends on:** none
 - **Completion prerequisites:** none
 - **Implementation:**
-  - [x] Remove ALIGN_DELETE_BY from lib/config.ts, startup, proxy, Dockerfile, fly.toml and docs
-  - [x] Update the hosted startup requirement in specs/align
+  - [x] Compare both reviews with the staged work and update the owning specifications; repair dispatch, attribution, upgrades, grants, counts, cleanup, and reader-facing wording.
+  - [x] Merge integration verified on migration 35 (all 590 listener-free and domain checks passed).
+  - [ ] Exercise a full older-client downgrade, expiry of a second excerpt during a held writer, and stale revoke through the browser (API coverage already passes).
 - **Evidence:**
-  - [x] test-v2 passes with no closing-date checks
-  - [x] litai spec validate passes
+  - [x] Node 24 full suite passed 2,291 checks (0 failures); spec validation passed.
 
-### [x] PRESEED-002 — Hosted workspace creation gate and request access
+### [ ] LIM-2528: Check limits with a decision model and share selected excerpts
 
 - **Priority:** P0
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation (workspaces)
-- **Direction:** Gate hosted workspace creation behind single-use creation codes and a request-access form answered by hand; local mode stays open. Folds in the request-access and follow-up/LOI calls to action from GitHub issue #30.
-- **Conclusion:** Codes are issued by an operator script (the v2 replacement for ws-admin); a global workspace cap and a creation kill switch are environment settings.
-- **Depends on:** PRESEED-001
+- **Owner:** Align local agent, workspace policy and Sessions
+- **Direction:** Add a model check of completed turns and deliberate sharing of selected session text.
+- **Conclusion:** Use existing sharing tiers and turn-bound goals; require separate machine consent, fresh workspace permission, and explicit confirmation of each excerpt (schema 34).
+- **Depends on:** LIM-2526 and LIM-2527
 - **Completion prerequisites:** none
 - **Implementation:**
-  - [x] Creation codes: hashed, single-use, expiring; required to create a hosted workspace
-  - [x] Request-access form under /app with a separate follow-up/LOI interest choice; operator script lists, approves and issues codes
-  - [x] ALIGN_CREATION (codes|open|closed) and ALIGN_MAX_WORKSPACES
+  - [x] Specify and implement local model checks, named-reader excerpts, ADR 0008, and nine independent review fixes (veto boundary, final reply selection, ordered consent, preview escaping, secure deletion, and schema 33-to-34 upgrade).
+  - [ ] Verify live provider authentication, retention, and quiet-machine serial hook latency.
 - **Evidence:**
-  - [x] test-v2 checks: creation refused without a code, code single-use, cap and kill switch, request stored
-  - [x] Spec requirements updated and validated
+  - [x] Node 24 full suite passed 2,251 checks (0 failures); spec validation passed.
 
-### [x] PRESEED-003 — Abuse controls for hosted sign-up
+### [ ] LIM-2527: Suggest a goal for a session
 
 - **Priority:** P0
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation (auth)
-- **Direction:** Add cheap abuse controls before inviting outsiders: bot check, durable rate limits, disposable-domain block, per-account caps.
-- **Conclusion:** Turnstile through Better Auth's captcha plugin when keys are set, including the email-code send route; database-backed rate limits; disposable-domain block at workspace creation and access requests; environment-tunable caps.
-- **Depends on:** PRESEED-002
-- **Completion prerequisites:** none
+- **Owner:** Align local agent, binding provenance and session data boundary
+- **Direction:** Offer a bindable goal from local rules, the existing session, or a decision provider; let the person confirm, choose another goal, or dismiss.
+- **Conclusion:** Keep suggestions and feedback on the machine (schema 33); carry only the confirmed goal and origin through the normal binding path.
+- **Completion prerequisites:** LIM-2526
 - **Implementation:**
-  - [x] Captcha plugin with Turnstile on email-code send, sign-in, access requests and workspace creation
-  - [x] Database-backed rate limits with per-IP and per-email rules for code sends
-  - [x] Disposable-domain list and block
-  - [x] Caps: owned workspaces per account, members per workspace, sessions per device per day
+  - [x] Specify and implement all three suggestion paths, local feedback, provenance, and schema 33 migration.
+  - [ ] Verify live provider / harness fork pinning and quiet-host serial hook latency.
 - **Evidence:**
-  - [x] test-v2 checks with a local captcha verify stub, rate limits, block and caps
-  - [x] Spec requirements updated and validated
+  - [x] Node 24 full suite passed 2,228 checks (0 failures); spec validation passed.
 
-### [x] PRESEED-004 — Account deletion and the retention schedule
+### [ ] ALIGN-001: LIM-2527 review fixes. Protect suggestion inputs and confirmation
 
 - **Priority:** P0
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation (lifecycle)
-- **Direction:** People can delete their account, and data has a published lifetime.
-- **Conclusion:** Session rows 13 months then rolled up without the person; audit log 1 year; removed members shown as Former member after 30 days; deleted workspaces restorable for 30 days then purged; Fly snapshots 7 days.
-- **Depends on:** PRESEED-001
+- **Owner:** Align local agent, workspace sharing restrictions and launch review
+- **Direction:** Resolve all nine findings from the independent packet review and diagnose the intermittent expectations drawer timeout.
+- **Conclusion:** Refresh permission at the point of use, require consent to the owner-configured recipient, and preserve the turn and preview acted on.
 - **Completion prerequisites:** none
 - **Implementation:**
-  - [x] Account deletion with fresh sign-in and last-owner guard
-  - [x] Workspace soft delete, restore and purge
-  - [x] Daily retention job: session roll-up, audit trim, former-member pseudonymisation, purge
-  - [x] Published retention schedule (docs and spec); fly.toml snapshot retention
+  - [x] Specify, test, and fix all nine review findings and the clipped confirmation on 390x600 screens.
+  - [ ] Identify the trigger of the earlier intermittent 390x844 expectations drawer timeout (instrumented runs passed).
 - **Evidence:**
-  - [x] test-v2 checks with a controllable clock for every retention rule
-  - [x] Spec requirements updated and validated
+  - [x] Node 24 suite passed 2,117 checks (0 failures); spec validation passed.
 
-### [x] PRESEED-005 — Passkeys, session cap and sign-out everywhere
+### [ ] LIM-2526: Keep session analysis on the machine by default
 
 - **Priority:** P0
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation (auth)
-- **Direction:** Offer passkeys, cap sessions at 30 days absolute, add sign-out everywhere, and require a fresh sign-in for every sensitive action.
-- **Conclusion:** Use @better-auth/passkey pinned to the better-auth version; keep 7-day rolling sessions.
-- **Depends on:** PRESEED-001
-- **Completion prerequisites:** none
-- **Implementation:**
-  - [x] Passkey add, list, delete and sign-in with autofill
-  - [x] 30-day absolute session cap
-  - [x] Sign out everywhere, optionally unpairing devices and disconnecting apps
-  - [x] Fresh sign-in on device approval, MCP consent, role changes, removal, transfer and deletion
-- **Evidence:**
-  - [x] test-v2 checks including a virtual authenticator passkey sign-in
-  - [x] Spec requirements updated and validated
-
-### [x] PRESEED-006 — Evidence on change requests
-
-- **Priority:** P1
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation (change requests)
-- **Direction:** Evidence is advisory: typed links labelled by who reported them, an Align-attached goal snapshot, and an audited approval without evidence.
-- **Conclusion:** Evidence is frozen per revision; agent-reported evidence is never shown as verified.
-- **Depends on:** PRESEED-001
-- **Completion prerequisites:** none
-- **Implementation:**
-  - [x] Typed evidence links per revision (pr, ci_run, incident, dashboard, doc, other), https only
-  - [x] Server-computed goal snapshot per revision
-  - [x] Approved without evidence recorded in the decision and audit log
-  - [x] Requests tab and MCP show evidence and its source
-- **Evidence:**
-  - [x] test-v2 checks for links, freezing, snapshot and the audited approval
-  - [x] Spec requirements updated and validated
-
-### [x] PRESEED-007 — Funnel events and operator report
-
-- **Priority:** P1
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation (metrics)
-- **Direction:** Measure activation and retention without content, following the funnel convention in GitHub issue #30.
-- **Conclusion:** A content-free events table and an operator report: funnel counts, time to first value, weekly active workspaces, week-1 and week-4 retention, share of sessions and spend bound to goals.
-- **Depends on:** PRESEED-002, PRESEED-004, PRESEED-005, PRESEED-006
-- **Completion prerequisites:** none
-- **Implementation:**
-  - [x] Events table and recording points from access request to first MCP read
-  - [x] Operator-recorded LOI sent and signed events; nothing self-asserted counts as signed
-  - [x] Operator report script
-- **Evidence:**
-  - [x] test-v2 checks that each event is recorded once and holds no content
-  - [x] Spec requirements updated and validated
-
-### [x] PRESEED-008 — Security pack and public trust pages
-
-- **Priority:** P1
-- **Release target:** 2.0.0
-- **Owner:** documentation / components/legacy-project-wrapper/implementation (public pages)
-- **Direction:** Publish what buyers and directories ask for: privacy policy, DPA, subprocessors, retention, security overview and questionnaire answers.
-- **Conclusion:** Drafts marked for counsel review, accurate to the code; public /privacy and /trust pages so the hosted allowlist serves them.
-- **Depends on:** PRESEED-004, PRESEED-007
-- **Completion prerequisites:** none
-- **Implementation:**
-  - [x] docs/trust: privacy policy, DPA note, subprocessors, retention, security overview, questionnaire answers
-  - [x] Public /privacy and /trust pages and allowlist entries
-- **Evidence:**
-  - [x] test-v2 checks the pages are served hosted
-  - [x] Every claim cross-checked against the code
-
-### [x] PORT-001 — Port foundation: schema, stubs and test slots
-
-- **Priority:** P0
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation (v2 schema)
-- **Direction:** Port the LIM-2437 and LIM-2445 / #30 features merged on main (PRs #32, #33, #35, #36) from the retired v1 app onto v2 without losing behaviour; owner decisions D1-D6 of 2026-10-30.
-- **Conclusion:** One additive migration (limits_json, asks, ask mentions, value reports, event indexes), stub modules and empty UI and test slots so the ports build in parallel.
+- **Owner:** Align local agent, workspace sharing policy and trust copy
+- **Direction:** Specify proposed data tiers and build local session analysis and limit checks.
+- **Conclusion:** Retain metadata-only sharing by default (schema 32). Run bounded local analysis after sync releases its lock; require explicit consent and workspace permission before derived findings leave.
 - **Depends on:** none
 - **Completion prerequisites:** none
 - **Implementation:**
-  - [x] Migration 11, SCHEMA_VERSION 11, EVENT_PROPS and PERSON_COLUMNS additions
-  - [x] Stub modules and UI slots; test marker blocks
+  - [x] Specify and implement schema 32, sharing controls, local analysis, previews, privacy tests, and all ten review fixes.
+  - [ ] Connect stable finding IDs to owner-question and work-record routes once those routes land.
 - **Evidence:**
-  - [x] Full npm test passes on the foundation commit
+  - [x] Node 24 full suite passed 2,105 checks (0 failures); spec validation passed.
 
-### [x] PORT-002 — Port limits as goal content and suggestions from notes
+### [ ] LIM-2522: Show earlier decisions on the same goal items
 
 - **Priority:** P0
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation (goals)
-- **Direction:** Port the LIM-2437 and LIM-2445 / #30 features merged on main (PRs #32, #33, #35, #36) from the retired v1 app onto v2 without losing behaviour; owner decisions D1-D6 of 2026-10-30.
-- **Conclusion:** Limits (must / must not / out of scope, at most 5) are part of each goal version, confirmed by the approval set, delivered with goal versions; pasted notes return suggestions and store nothing.
-- **Depends on:** PORT-001
+- **Owner:** Align change requests, their web review controls and decision records
+- **Direction:** Show people earlier decisions on the items they are proposing to change or deciding on.
+- **Conclusion:** Match stored revisions by element ID on the same goal (schema 29) and apply existing request read policy.
 - **Completion prerequisites:** none
 - **Implementation:**
-  - [x] Goal content, hash, change requests and directive snapshot carry limits
-  - [x] Suggest route, Goals tab and goal page UI
+  - [x] Specify, index, and test revision precedent matching, shifted-version migration 29, and 390 px review controls.
+  - [ ] Complete quiet-host serial latency verification.
 - **Evidence:**
-  - [x] test-v2 port:limits checks
-  - [x] Spec requirements updated and validated
+  - [x] Node 24 full suite passed 2,074 checks (0 failures); spec validation passed.
 
-### [x] PORT-003 — Port asks and goal activity
+### [ ] CONTEXT-001: Show the context Align adds to each session
 
 - **Priority:** P0
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation (asks, activity)
-- **Direction:** Port the LIM-2437 and LIM-2445 / #30 features merged on main (PRs #32, #33, #35, #36) from the retired v1 app onto v2 without losing behaviour; owner decisions D1-D6 of 2026-10-30.
-- **Conclusion:** Asks between teams with accept, decline, done, reopen, withdraw and mention; goal activity from bindings, usage and work signals, never prompts; retention for closed asks and value reports.
-- **Depends on:** PORT-001
+- **Owner:** `specs/align/local-agent.md` and the local agent package
+- **Direction:** Record exact returned character totals, addition counts, and last times per session, and show them in status and sessions.
+- **Conclusion:** Keep counter storage outside shared hook state with bounded resumable 30-day retention (at most 500 paths examined and 100 files removed per sync pass) and capped 1 MiB lower-bound reads.
 - **Completion prerequisites:** none
 - **Implementation:**
-  - [x] Asks routes, rules and Asks tab
-  - [x] Goal activity data and card
-  - [x] Retention rules
-- **Evidence:**
-  - [x] test-v2 port:asks, port:activity and port:retention checks
-  - [x] Spec requirements updated and validated
+  - [x] Complete all six review repairs (bounded resumable retention, denial parity, safe counter opens, dead fixture removal, unsupported-runtime silence, and bounded reads) with 393 passing listener-free checks.
+  - [ ] Recheck whole-process serial hook latency on a quiet host and run listener-dependent suites against current state.
 
-### [x] PORT-004 — Port MCP tools, paste lines and the decision value card
+### [ ] SPEND-004: Current budgets and crossing information
 
 - **Priority:** P0
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation (MCP, app surface)
-- **Direction:** Port the LIM-2437 and LIM-2445 / #30 features merged on main (PRs #32, #33, #35, #36) from the retired v1 app onto v2 without losing behaviour; owner decisions D1-D6 of 2026-10-30.
-- **Conclusion:** align_get_asks, align_get_goal_activity, align_get_limits and align_get_brief under the founder's 2026-10-29 read scoping in v2 terms; quoted paste lines; strict Host; the value card with per-decision value reports and notes; funnel reconciliation.
-- **Depends on:** PORT-002, PORT-003
+- **Owner:** `specs/align/budgets.md`, `specs/align/local-agent.md`, `specs/align/interface.md`, `specs/align/directives.md` and retained implementation
+- **Direction:** Refresh changed budgets on the next sync, refresh local figures after terminal reads, warn people during supported long turns, and show crossings on Spend and Home (migration 26).
+- **Conclusion:** Use private change stamps on the existing directive response, keep hook reads local with saved server clock offsets, and compute burn outside write locks.
 - **Completion prerequisites:** none
 - **Implementation:**
-  - [x] Four MCP tools with scoping and instructions
-  - [x] Paste lines and strict Host
-  - [x] Value card, value reports, follow-up link, events and report section
-- **Evidence:**
-  - [x] test-oauth port:mcp and test-v2 port:value checks; paste-line tests
-  - [x] Spec requirements updated and validated
+  - [x] Specify, implement, and verify migration 26, lock-free crossing reads, clock-offset handling, and terminal refresh across budget domain and listener-free agent suites.
+  - [ ] Verify quiet-host whole-hook serial latency and fresh listener-dependent server/browser/live-agent runs.
 
-### [x] PORT-005 — Port agent context: limits, accepted asks, drift notice, past sessions
+### [ ] SPEND-003: Team budgets and budget requests
 
 - **Priority:** P0
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation/packages/align-agent
-- **Direction:** Port the LIM-2437 and LIM-2445 / #30 features merged on main (PRs #32, #33, #35, #36) from the retired v1 app onto v2 without losing behaviour; owner decisions D1-D6 of 2026-10-30.
-- **Conclusion:** The hook envelope carries the bound goal's limits and accepted asks as quoted, attributed data; a local-only drift notice shown to the user; align asks; align share --dir --past replaces the import script.
-- **Depends on:** PORT-001
+- **Owner:** `specs/align/budgets.md` and the retained implementation
+- **Direction:** Let a team set a monthly budget in list-price estimates, see burn and forecasts, and record budget requests with accountable person decisions.
+- **Conclusion:** Budgets are per team and UTC month (schemas 24-25) and never stop work; terminal requests always wait for a person; no-goal spend uses captured home team attribution.
 - **Completion prerequisites:** none
 - **Implementation:**
-  - [x] Limits and accepted asks in the envelope and deltas
-  - [x] Local drift notice with an off switch
-  - [x] align asks and share --dir --past
-- **Evidence:**
-  - [x] align-agent tests for each behaviour
-  - [x] Spec requirements updated and validated
+  - [x] Implement schemas 24-25, routes, Spend/Requests/Sessions/Home screens, `align budget` / `align budget request`, and 80/100 percent local hook notes.
+  - [ ] Verify quiet-host serial hook latency and listener-dependent server/browser/live-agent checks.
 
-### [x] REQ-001 — Requests and goal holds: server, app and spec
+### [x] ADOPT-002: Native Literate AI rewrite (superseded / retired)
+
+- **Priority:** P1 (retired)
+- **Status:** Superseded. The Literate AI scaffolding directories (`components/`, `.literate/`, `flavors/`, `skills/`) were removed and Align continues directly on its native Next.js 16 + SQLite + `@liminal/align-agent` codebase with behavioral contracts in `specs/align/`. Kept here only as a historical breadcrumb for contributors.
+
+### [ ] SPEND-001: AI spend tracking across sessions that need alignment
 
 - **Priority:** P0
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation (directives)
-- **Direction:** Owner decision 2026-10-30: between informing and instructing agents, add typed requests (replan, checkpoint, switch goal) from a goal's approvers and workspace owners, plus an enforced goal hold; safe requests run on their own, anything that changes direction asks the developer first.
-- **Conclusion:** New request, hold and release directives with per-session receipts (accepted, declined, auto-accepted), routes and UI on the goal page, audit, retention and MCP read-out; answers the instruct-or-inform open question.
+- **Owner:** repository root (`app/`, `lib/`, `packages/align-agent`: metering, spend, allocation)
+- **Direction:** Prove with real Claude Code and Codex sessions that every request's tokens and list-price estimate land once under the right goal as sessions move across share, bind, alignment, switch-goal, hold, stop, goal close, re-share, and sign-out.
+- **Conclusion:** Reconcile local ledger per session and epoch against server spend, allocation, MCP, and steering views to the micro-USD; confirm unshared usage never leaves the machine.
 - **Depends on:** none
 - **Completion prerequisites:** none
 - **Implementation:**
-  - [x] Migration 12: directive kinds, requests, request targets, goal holds
-  - [x] Routes, authorization, audit, events and retention
-  - [x] Goal page card and hold banners; MCP directives output
-- **Evidence:**
-  - [x] test-v2 and test-oauth checks for every route, rule and receipt
-  - [x] Spec requirements updated and validated
+  - [ ] Add a spend tester and local-vs-server reconciliation script to the alignment E2E loop and fix any discrepancies with regression tests.
 
-### [x] REQ-002 — Requests and goal holds: local agent
+### [x] VERIFY-002: Investigate retained aggregate test-count reporting (superseded / retired)
 
-- **Priority:** P0
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation/packages/align-agent
-- **Direction:** Owner decision 2026-10-30: between informing and instructing agents, add typed requests (replan, checkpoint, switch goal) from a goal's approvers and workspace owners, plus an enforced goal hold; safe requests run on their own, anything that changes direction asks the developer first.
-- **Conclusion:** The agent tells the developer about every request, does checkpoints and replan drafts on its own, waits for the developer on switch goal, records accept or decline, and enforces goal holds like the stop latch.
-- **Depends on:** REQ-001
-- **Completion prerequisites:** none
-- **Implementation:**
-  - [x] Request intake, notices and Align-written context
-  - [x] ::align accept/decline and align requests
-  - [x] Goal hold latch that fails closed
-- **Evidence:**
-  - [x] align-agent tests for each behaviour; live agent-to-server checks
-  - [x] Spec requirements updated and validated
+- **Priority:** P2 (retired)
+- **Status:** Superseded. The upstream Literate AI collector is no longer used; `npm test` (`scripts/test-all.sh`) and GitHub Actions (`app-tests.yml`) report aggregate pass/fail counts directly.
 
-### [x] LAUNCH-001 — Launch releases an approved change to agents (#39 D1)
+### [ ] ALIGN-004: Consolidate local supervision into the Align CLI
 
 - **Priority:** P0
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation (change requests)
-- **Direction:** Founder ruling LIM-2454 33ad545d and owner answers 2026-10-31: approving records the decision; agents get the new version only at launch; anyone in the goal's approval set or a workspace owner may launch; one-step Approve and launch when the same person may do both; an unlaunched change is superseded if the goal gets a newer version or closes first.
-- **Conclusion:** Split the approve transaction: approve holds the version unlaunched; launch (or not yet, replaceable) publishes through writeGoalVersion with goal_version directives in one transaction; MCP, feed and directives show the launched version only.
+- **Owner:** Align local agent
+- **Direction:** Port the standalone local supervision runtime (`align-local` v0.3.2) into the primary Align checkout and support it through the existing CLI.
+- **Conclusion:** Ship one built agent with opt-in local supervision (`align supervise`), preserving workspace pairing and supervision ledgers independently.
 - **Depends on:** none
 - **Completion prerequisites:** none
 - **Implementation:**
-  - [x] Approve without publishing; launch and not-yet routes; approve-and-launch
-  - [x] Supersede unlaunched changes on a newer version or a closed goal
-  - [x] Record wording, MCP outputs, value-card spans from the launch
-- **Evidence:**
-  - [x] The #39 D1 acceptance test (approve without launching, then launch; not yet; rebase) in test-v2, test-oauth and test-agent-live
-  - [x] Spec requirements updated and validated
+  - [x] Port observation commands, installer lifecycle, local MCP registration, guardrails, steering, pause/resume, wake transports, custom adapters, passthrough/OTLP ingestion, and portable service fixtures.
+  - [x] Verify on macOS (full application gate passed 2,831 checks on Node 24; offline packed CLI verified).
+  - [ ] Rerun and confirm the Linux CI app gate.
 
-### [x] LAUNCH-002 — Accept if conditions on a counter (#39 D2)
+### [ ] ALIGN-005: Rehearse Pilot 1 coordination without activating it
 
 - **Priority:** P0
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation (change requests)
-- **Direction:** Founder ruling LIM-2454 35376283 and owner answer 2026-10-31: a counter may carry a condition; only the requester acknowledges it, as a separate step from accepting the counter; it never gates approval or launch; no verified state.
-- **Conclusion:** A condition field on counter revisions, an acknowledge action for the requester only, shown as Not confirmed yet until acknowledged, exposed through MCP as untrusted text.
+- **Owner:** Local bridge, Align v3 local agent, and workspace control plane
+- **Authority & companion docs:**
+  - [Gate 0 audit](../GATE0_AUDIT.md) and [Pilot 1 content transfer proposal](../PILOT1_CONTENT_TRANSFER_PROPOSAL.md)
+  - [MVP v3 local coordination contract](local-mvp-v3-contract.md) and [Align v3 pinned pre-build decision packet](v3-pinned-review-packet.md)
+  - Align v3 design pack: [harness-native UX](../design/v3-harness-native-ux.md), [conversation walkthroughs](../design/v3-magic-ux-flows.md), [UX-to-contract map](../design/v3-ux-to-contract-map.md), and [ecosystem architecture](../design/v3-ecosystem-architecture.md)
+  - Governing specifications: `specs/align/transfer-authorization.md`, `specs/align/local-agent.md`, and `specs/align/mcp.md`
+  - Historical Waves 1-4 and Dec 3-4 rehearsal receipts: [2026 Q4 completed items and Align v3 history](../history/roadmap/2026-q4-completed.md#historical-align-005-rehearsal-sub-waves-dec-3-4-2026) and archived review packets under `docs/history/v3-review/`
 - **Depends on:** none
 - **Completion prerequisites:** none
-- **Implementation:**
-  - [x] Condition on counter revisions; acknowledge route
-  - [x] Record UI and MCP outputs
-- **Evidence:**
-  - [x] The #39 D2 acceptance test in test-v2 and test-oauth
-  - [x] Spec requirements updated and validated
 
-### [x] PORT2-001 — Port main's Home attention queue, phone layout and README (#41, #42, #40, #22)
+#### Current status: Align v3 live path build & hardening pass (Dec 4-6, 2026)
 
-- **Priority:** P1
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation (app surface) / README
-- **Direction:** main's new v1 work, merged at 5b6d19f with v1 files resolved away, must not be lost on v2.
-- **Conclusion:** A v2 Home that shows what needs you and others, active goals and which apps last read the plan, with one evidence class on every agent-status item (#39 E2); /app fits a 390px phone; the root README describes v2 in #22's structure.
-- **Depends on:** none
-- **Completion prerequisites:** none
-- **Implementation:**
-  - [x] Home attention queue on v2 data with evidence classes
-  - [x] 390px layout checks
-  - [x] Root README for v2
-- **Evidence:**
-  - [x] test-v2 checks for the queue, evidence classes and phone width
-  - [x] Spec requirements updated and validated
+- **Live path implementation (`packages/align-agent/src/supervision/v3/`, `/api/v2/v3/relay/`, migration 38):**
+  - [x] Admin CLI accepts schemas 36 through 38 (`STABLE_SCHEMA_VERSION` through `SCHEMA_VERSION`); runtime Docker image copies all admin CLI transitive imports; agent tests run with hermetic home guards (`test/hermetic.ts`).
+  - [x] M1 (real review over live transport), M2 (real change in sealed container applied and recorded), M3 (two-person cross-owner relay with real `align login` and loopback server), and M4 (`align v3 on` with Secure Enclave helper, live key check, container image, and daemon stdio shim) completed locally.
+  - [x] First-build security and reliability review gaps closed: approval IDs commit to exact scope/request/key fingerprint; `align v3 on` and `align v3 resume` require interactive approval windows; hook clients enforce the three fixed deny rules independently; deny-listed files cannot leak via git diffs or cache; snapshot packing and diffing optimized; plain-clone and Linux portability fixes folded.
+  - [x] Hardening pass and branch unification (`agent/v3-deep-fixes`, commits `f8fd31dc` through `68bd2150`): closed audit findings across snapshot/diff/change/landing/runner/redactor, authority/Swift helper/CLI/gate/MCP/packaging, and relay/server/retention; folded lost-answer and late-arrival relay upload reconciliation (`e16e87b6`); merged remote `main` commit `e8123ae7` cleanly into `specs/align/transfer-authorization.md` (`582b4f86`). Migration 37 and `lib/v2/db.ts` preserved.
+  - [x] December 6 full-build review fixes ported onto unwrapped `main` (from commits `34f21250` and `752d8222`): 86 of 92 findings held across seven areas (81 fixed with regression tests, 1 needed no change, 4 waiting on product decisions plus the replaced-key one-time-answer question, all listed in `specs/align/transfer-authorization.md`). Server/relay fixes cover ending one rule without voiding unrelated grants, revoking open one-time decisions signed by a replaced approval key, workspace soft-delete ending relay rules and accounts, former-member relay pseudonymisation, drained multi-batch retention, six-times escaped upload body sizing, `held_by_other` release clarity in `app/app/relay/view.tsx`, and deadline payload expiry. Live-provider fixes report costs to the millionth of a dollar (never printing a non-zero cost as `$0.00`) and allow five seconds per host address inside the 30-second connect deadline.
+- **Verification evidence (at `582b4f86` / `68bd2150`):**
+  - Swift helper release self-test: 175 passed, 0 failed.
+  - macOS `bash scripts/test-all.sh` (`ALIGN_V3_RUNNER_REQUIRED=1`, Colima Docker): all 17 steps passed (3,500 passed, 0 failed).
+  - Fresh shallow-clone 2-CPU Linux container (`node:24-bookworm-slim`, Node v24.23.0): all build, lint, syntax, server, relay, hosted-coordination, and `align-agent` suites passed.
+- **Open gates:**
+  - [ ] SPEC-001: Decide hosted schema 37/38 rollout and rollback posture (hosted startup currently remains capped at schema 36; relay hard-off on hosted).
+  - [x] SPEC-003 (superseded / retired): `litai` scaffolding was removed; spec and doc validation now runs through `node scripts/check-docs.mjs` and `npm test`.
+  - [ ] Run the full acceptance checks twice from a clean clone.
+  - [ ] Complete live interactive Mac verification: approval window answered in a coding app session, end-to-end latency against the 500 ms target on large repos, Antigravity shell-launch hook denial behavior, per-app tool call timeouts/working directories, and rendered browser relay pages.
+  - [ ] Resolve whether `align v3` opens the approval window before sizing large uncommitted diffs to hold under 500 ms on any repo size, and review the three `test/share-yes-metadata.test.ts` TODO items.
 
-### [x] PORT3-001 — Port main's #29: targets, allocation, steering, reallocation
+### [ ] ONBOARD-001: Wave 1 quickstart, README parity, and product screenshot automation
 
 - **Priority:** P0
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation (allocation, agent)
-- **Direction:** main merged #29 (7099ee1) on its old v2 layout; merged at db2be8c keeping the v2 tree, so its behaviour must be rebuilt on v2 without loss.
-- **Conclusion:** Rebuild per-goal targets, the allocation view, steering and reallocations on v2's approval sets, directive path, launch and holds; agent-side allocation and steering in align-agent.
+- **Owner:** Onboarding scripts, README / i18n docs, and docs hygiene gate
+- **Direction:** Eliminate first-60-seconds local setup friction and keep all 14 READMEs (`README.md` + 13 `docs/i18n/README.*.md` files) accurate and CI-checked.
+- **Conclusion:** Ship a zero-dependency `npm run quickstart` launcher (`scripts/quickstart.mjs`), automated dark/light PNG capture (`scripts/capture-readme-assets.mjs`), synced Quick Start instructions (`cd ~/.align-app`, `npm run quickstart`, and installed `align` CLI commands) across all 14 READMEs, and drift guards in `scripts/check-docs.mjs`.
 - **Depends on:** none
 - **Completion prerequisites:** none
 - **Implementation:**
-  - [x] Server: targets, allocation, steering, reallocations with migration
-  - [x] Agent: allocation and steering in hooks, sync and CLI
-  - [x] UI: allocation on Spend, reallocations
-- **Evidence:**
-  - [x] test-v2 and align-agent tests for each behaviour
-  - [x] Spec requirements updated and validated
+  - [x] Added `npm run quickstart` (`scripts/quickstart.mjs`) to verify Node 24+, ensure dependencies and `packages/align-agent/dist/cli.js` are built, boot local mode, extract the prefilled sign-in URL (`next=/app?sample=1`), and open the browser when interactive.
+  - [x] Added `scripts/capture-readme-assets.mjs` (`puppeteer-core`) to capture 2x dark and light PNG previews of `/`, Northstar proposals, and Teammate Inbox against a running local server.
+  - [x] Fixed missing `cd ~/.align-app`, synced the 7 drifted `docs/i18n/` locales off raw `node dist/cli.js` onto `align login` / `align install` / `align on`, removed the premature `api.star-history.com` chart block from all 14 READMEs, and enforced all guards in `scripts/check-docs.mjs`.
+  - [x] Captured and committed real 2x dark and light `docs/assets/preview-landing-*.png` and `docs/assets/preview-inbox-*.png` product screenshots embedded in `README.md`.
+  - [ ] Consider re-enabling a Star History chart once the repository passes 200 GitHub stars.
 
-### [x] PORT3-002 — Port Shruti's Lanes B and C: first run, understand then decide (#43, #47, #49)
+### [ ] ALIGN-V4-001: Align v4 multiplayer control plane, Phase A Align Cloud, and Phase B traction gate
 
 - **Priority:** P0
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation (app surface)
-- **Direction:** main merged #43, #47 and #49 (v1 UI); v2 must keep their behaviour on its change-request page and Home.
-- **Conclusion:** Change-request review: compare, what would change, one decision from the server's can flags, confirm before sending, freshness check; decline while a counter waits; a first-run card on Home until an app is seen.
+- **Owner:** Align local agent, web app, server schema 39, distribution, and Align Cloud operations
+- **Direction:** Unify Align into one local-first multiplayer control plane across five coding harnesses, ship attested `agent-v0.3.0` distribution and Phase A Align Cloud readiness, and gate Phase B Postgres/billing work on real external team traction.
+- **Conclusion:** Waves 1 through 4A and Phase A Cloud readiness are complete on schema 39 (migrations `1..38` untouched). Phase B multi-machine scaling stays deferred until Align Cloud reaches at least 20 active external teams.
 - **Depends on:** none
 - **Completion prerequisites:** none
 - **Implementation:**
-  - [x] Change-request review and decide flow
-  - [x] Decline while a counter waits
-  - [x] First-run card on Home
-- **Evidence:**
-  - [x] test-v2 checks including 390px and focus
-  - [x] Spec requirements updated and validated
-
-### [x] PORT3-003 — Port #44 cycle-2 layout fixes and audit the LIM-2455 checklist (#39)
-
-- **Priority:** P1
-- **Release target:** 2.0.0
-- **Owner:** components/legacy-project-wrapper/implementation (app surface) / design/acceptance
-- **Direction:** Shruti's draft #44 fixes phone chrome, Goals map stacking, tap targets and app copy on v1; her draft #39 is the founder's v2 acceptance checklist.
-- **Conclusion:** Apply #44's intent where v2 has an equivalent; audit every #39 item to pass, fixed or open with a reason in design/acceptance/LIM-2455.v2-audit.md.
-- **Depends on:** none
-- **Completion prerequisites:** none
-- **Implementation:**
-  - [x] #44 fixes on v2
-  - [x] LIM-2455 audit with fixes
-- **Evidence:**
-  - [x] test-v2 checks for each fix
-  - [x] Audit table committed
-  - [x] Spec requirements updated and validated
-
-### [ ] DEPLOY-001 — Merge #37 and deploy Align v2 hosted
-
-- **Priority:** P0
-- **Owner:** project core / hosting
-- **Direction:** Founder ruling on #37 (2026-10-30): hold off main until after the Mon/Thu tester round on v1; then v2 replaces v1 on the hosted server. Target merge 2026-11-06, deploy the week of 2026-11-09.
-- **Conclusion:** Merge #37 once the tester round and LIM-2454 review are done, tag v2.0.0 through litai release, and deploy only after the legal pages, secrets, image test and a backup and rollback rehearsal pass; v1 workspaces do not carry over.
-- **Depends on:** none
-- **Completion prerequisites:** none
-- **Implementation:**
-  - [ ] Tester round on v1 done (Mon/Thu) and LIM-2454 questions answered
-  - [ ] lib/trust/entity.ts and the [CONFIRM] answers filled in; counsel reviewed the privacy policy and DPA
-  - [ ] Fly secrets set: ALIGN_SECRET, BETTER_AUTH_SECRET, ALIGN_EMAIL_API_KEY, Turnstile keys
-  - [ ] main merged in again, fresh retained receipt, #37 merged
-  - [ ] v2.0.0 planned, prepared, checked and published with litai release
-- **Evidence:**
-  - [ ] scripts/test-image.sh passes on a machine with Docker
-  - [ ] Backup and rollback rehearsed on the hosted volume
-  - [ ] Hosted smoke test after deploy, and fly ssh console shows the secrets set
-
-### [ ] SPEND-001 — AI spend tracking across sessions that need alignment
-
-- **Priority:** P0
-- **Owner:** components/legacy-project-wrapper/implementation (metering, spend, allocation; align-agent)
-- **Direction:** Owner question on #37 (2026-11-03): does Align track AI spend properly? The alignment E2E cycles (acycle1-3) tested how sessions coordinate, but not that every request's tokens and list-price estimate land once, under the right goal, as sessions move between goals.
-- **Conclusion:** Show with real Claude Code sessions (and Codex through its rollouts) that each request is metered once and priced from the price table, uploaded only while shared and under the goal of its epoch through share, bind, alignment approve/revoke, switch_goal, hold, stop, goal close, re-share and sign-out; that the Spend tab (by goal, team, session), the allocation view, align allocation, MCP and the steering line agree with the local ledger; that private or unshared usage never leaves the machine; fix every difference with a regression test.
-- **Depends on:** none
-- **Completion prerequisites:** none
-- **Implementation:**
-  - [ ] Spend tester added to the alignment E2E loop (two people, several sessions, moves between goals)
-  - [ ] A reconciliation script: local ledger per session and epoch against the server's spend and allocation totals
-  - [ ] Fixes for every spend difference found, each with a regression test and spec update
-- **Evidence:**
-  - [ ] An E2E cycle whose spend report finds no bugs, with the reconciliation totals matching to the micro-USD
-  - [ ] test-v2 and align-agent tests for each fix; litai spec validate ok
-  - [ ] Retained test receipt recorded on the commit that closes it
-
-### [x] VERIFY-001 — Repair the retained-test blockers for PR 60
-
-- **Priority:** P1
-- **Owner:** components/legacy-project-wrapper/implementation (agent hooks and retained test harness)
-- **Direction:** Run PR 60 on this machine, investigate failures on main, repair demonstrated defects and refresh the branch receipt without merging or deploying.
-- **Conclusion:** The initial PR run passed 1787 checks and failed two. Clean main reproduces the dead-proxy fetch reset and folder-rule goal loss through a filesystem alias. Normalize folder identity and avoid stale HTTP connections in the live-test client; preserve all assertions and the latency budget.
-- **Depends on:** none
-- **Completion prerequisites:** none
-- **Implementation:**
-  - [x] Reproduce the two failures on clean main and retain diagnostic logs (main `cff1d34`: live 46/1, focused folder rule 0/1; network cause `ECONNRESET`)
-  - [x] Repair canonical folder-rule comparisons with a symlink regression (focused alias and unchanged latency tests 2/0 on macOS arm64 / Node 26.3.0)
-  - [x] Use fresh connections in the live-agent test client
-- **Evidence:**
-  - [x] Focused folder-rule and unchanged latency tests 2/0; repaired live client against unchanged main 62/0, including offline revoke and re-pairing
-  - [x] Full retained suite passes: lint/typecheck/syntax, paste-lines 23/0, v2 937/0, OAuth 187/0, live agent 62/0, CLI 592/0; supported receipt committed in `75420dd` and candidate check matches (the collector's 937 count is tracked in VERIFY-002)
-  - [x] `litai verify` and spec validation pass; `litai-verify` and `rebased-on-main` both pass at `75420dd` ([verification run](https://github.com/liminalworksinc/align/actions/runs/41958037099)); PR remains draft and nothing is deployed
-
-### [ ] VERIFY-002 — Investigate retained aggregate test-count reporting
-
-- **Priority:** P2
-- **Owner:** retained harness reporting (local test-all adapter / upstream Literate AI collector)
-- **Direction:** Investigate why the pinned collector records the v2 summary count rather than the complete test-all aggregate.
-- **Conclusion:** The full run passed all eight steps: 1804 checks by the per-step totals, while the supported candidate records 937 tests. Keep the generated receipt unchanged. Determine the narrow owner and search upstream before any parent implementation; this count discrepancy does not bypass any failing gate.
-- **Depends on:** none
-- **Completion prerequisites:** none
-- **Implementation:**
-  - [ ] Compare collector summary precedence with the Node 26 aggregate footer
-  - [ ] Resolve ownership and record an upstream issue before changing parent authority if applicable
-- **Evidence:**
-  - [ ] A fixture reports the complete aggregate and still rejects a failure in any stage
+  - [x] **Wave 1 (schema 38):** Mode-aware local defaults (`isV3LiveRelayOn`, `defaultSchemaMax`, `mayCreateByEmailCode` under `ALIGN_CREATION=open`), public `/` interactive Northstar landing preview, 4-item daily-loop workspace navigation (`Inbox`, `Live Agents`, `Plan`, `Spend & Audit`), `npm run quickstart`, 14-README parity + drift guards, and unified read-only local CLI topology (`align status`, `align doctor`, `align start`, trimmed `align --help`).
+  - [x] **Wave 2 (local v3 schema 3):** Multi-provider `ReviewProvider` broker (OpenAI, Anthropic, and SSRF-hardened OpenAI-compatible/local endpoints over direct `node:https` preserving post-TLS `beforeWrite` receipts), Tier 1 zero-Docker `patch_worktree` sandbox + `align undo`, and non-blocking multi-provider `align on`.
+  - [x] **Wave 3 (schema 39):** Atomic Migration 39 (`lib/v2/migrations/m39.mts`), 5-harness `HarnessAdapter` hot/cold control plane (Claude Code, Codex, Antigravity, Cursor, Gemini CLI + OpenCode), cross-OS approval helpers (`touch-id`, `passkey`, `software-key` TTY with strict non-conflation), zero-bytes-at-rest `/app/h/<token>` handoff invites + `align ask` + `align sent --share-card`, and honest enforcement/unmetered-spend UI badges.
+  - [x] **Wave 4 Lane 4A (distribution):** Attested `agent-v0.3.0` release packaging (`@liminal/align-agent`, universal macOS Touch ID helper, Homebrew tap formula, and `--cli-only` installer fast path).
+  - [x] **Wave 4 Lane 4B (Phase A Cloud docs & screenshots):** Updated `fly.toml` configuration (`ALIGN_V3_RELAY=1`, `ALIGN_SCHEMA_MAX=39`, `cpus=2`, `memory=4gb`, `soft_limit=700`, `hard_limit=1000`), added the Phase A Align Cloud runbook and Litestream WAL backup guidance to `docs/HOSTING.md`, captured 2x dark/light landing and Teammate Inbox screenshots in `docs/assets/`, and updated `README.md`.
+  - [ ] **Wave 4 Lane 4B live deploy (pending):** Execute the live Fly.io deployment (`fly deploy`) with the updated `fly.toml`, verify live HTTPS health checks, volume snapshots, and Phase A Align Cloud smoke tests in production.
+  - [ ] **Phase B traction gate (>=20 active external teams):** Only after Phase A Align Cloud reaches at least 20 active external teams, start Phase B: async `lib/v2/store/` Postgres driver (`SAVEPOINT` foresight, `LISTEN/NOTIFY` SSE fan-out), Migration 40 (`v2_workspace_plans`, `v2_billing_events`, `v2_oauth_clients`), Stripe Free/Team/Enterprise billing, and the GitHub App PR Receipt Bot (updating `docs/trust/subprocessors.md` in the same PR as any new external host).

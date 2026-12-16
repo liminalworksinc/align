@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local review desk · Align prototype</title>
+  <link rel="stylesheet" href="desk.css">
+  <script defer src="preview.js"></script>
+  <script defer src="desk.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="shell masthead-inner">
+      <span class="wordmark"><span class="mark" aria-hidden="true">A</span> Align <span class="separator">/</span> Prototype lab</span>
+      <span class="badge safe"><span aria-hidden="true">●</span> Offline fixture</span>
+    </div>
+  </header>
+  <main class="shell">
+    <div class="intro">
+      <p class="eyebrow">Coordination preview <span aria-hidden="true">/</span> 03</p>
+      <h1>Local review desk</h1>
+      <p>Review a fictional request, inspect session health, and rehearse owner controls. Nothing is sent and no live session is touched.</p>
+    </div>
+    <section class="toolbar" aria-label="Fixture controls">
+      <div><label for="actor">Preview as</label><select id="actor"></select></div>
+      <div><label for="scenario">Scenario</label><select id="scenario"></select></div>
+      <button type="button" id="reset" class="quiet">Reset preview</button>
+      <p>These selectors change the fictional view, not your identity or permissions.</p>
+    </section>
+    <p id="announcement" class="announcement" role="status" aria-atomic="true">Preview ready. No real consent or transfer authorization is available.</p>
+    <noscript>This local preview requires JavaScript. No actions are available with JavaScript off.</noscript>
+    <div class="layout">
+      <section class="column" aria-labelledby="inbox-heading">
+        <h2 id="inbox-heading"><span aria-hidden="true">01</span> Request inbox</h2>
+        <article class="card primary-card" aria-labelledby="request-heading">
+          <div class="card-header"><div><p class="eyebrow">Example documentation workstream</p><h3 id="request-heading">Review a docs correction</h3></div><span id="request-status" class="badge">Unavailable</span></div>
+          <dl class="details">
+            <div><dt>Author</dt><dd>Ivy</dd></div><div><dt>Recipient on request</dt><dd id="recipient">—</dd></div>
+            <div><dt>Named readers</dt><dd id="readers">—</dd></div><div><dt>Retention</dt><dd id="retention">—</dd></div>
+          </dl>
+          <p id="change-notice" class="callout" hidden></p>
+          <div class="body-preview" id="body-preview" hidden>
+            <div class="preview-label"><h4>Untrusted request text</h4><span id="body-size"></span></div>
+            <pre id="request-body"></pre>
+          </div>
+          <p id="request-note" class="hint"></p>
+          <div class="actions" id="request-actions" hidden>
+            <button type="button" class="primary" id="accept">Accept in preview</button>
+            <button type="button" id="deny">Deny in preview</button>
+          </div>
+        </article>
+        <article class="card" aria-labelledby="rule-heading">
+          <div class="card-header"><div><p class="eyebrow">Author-scoped rule</p><h3 id="rule-heading">Standing rule</h3></div><span id="rule-status" class="badge">Unavailable</span></div>
+          <p id="rule-scope"></p>
+          <p class="hint">This rule never decides for a person, overrides a denial, or serves as transfer authority.</p>
+          <button type="button" class="quiet" id="revoke" hidden>Revoke rule in preview</button>
+        </article>
+      </section>
+      <section class="column" aria-labelledby="controls-heading">
+        <h2 id="controls-heading"><span aria-hidden="true">02</span> Session &amp; budget</h2>
+        <article class="card" aria-labelledby="session-heading">
+          <div class="card-header"><div><p class="eyebrow">Session health</p><h3 id="session-heading">Docs reviewer</h3></div><span id="session-phase" class="badge">—</span></div>
+          <dl class="details compact">
+            <div><dt>Hook health</dt><dd id="hook-health">—</dd></div><div><dt>Session epoch</dt><dd id="session-epoch">—</dd></div>
+            <div class="wide"><dt>STOP status</dt><dd id="stop-result">—</dd></div>
+          </dl>
+          <p class="hint">A STOP request does not prove interruption, process exit, or containment. This preview sends no signal.</p>
+          <button type="button" class="caution" id="stop" hidden>Request STOP in preview</button>
+        </article>
+        <article class="card" aria-labelledby="budget-heading">
+          <div class="card-header"><div><p class="eyebrow">Owner-only control</p><h3 id="budget-heading">Budget top-up</h3></div><span class="badge" id="budget-epoch">—</span></div>
+          <p class="budget" id="budget-limit">—</p>
+          <p class="hint">Fixture limit only. A top-up does not change task permissions or grant transfer authority.</p>
+          <button type="button" class="quiet" id="top-up" hidden>Preview +$2.00</button>
+        </article>
+        <article class="card" aria-labelledby="alerts-heading">
+          <div class="card-header"><h3 id="alerts-heading">Budget alerts</h3><span class="badge" id="alert-count">—</span></div>
+          <ul class="alert-list" id="alerts"></ul>
+          <button type="button" class="quiet" id="replay">Replay same alert observation</button>
+        </article>
+      </section>
+    </div>
+    <footer>Synthetic memory only. Reloading discards all choices. This is not the production outbox.</footer>
+  </main>
+</body>
+</html>

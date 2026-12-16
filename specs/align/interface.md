@@ -6,9 +6,9 @@ kind: area
 
 # Interface
 
-Align's web interface is the web app under `/app`, plus the OAuth consent page that connected AI apps send people
+Align's web interface is the public landing page and interactive Northstar control-loop preview at `/`, the web app under `/app`, plus the OAuth consent page that connected AI apps send people
 to. Everyone signs in as a person (Google, GitHub, an email one-time code or a passkey); nothing is reached with a
-shared passcode. `/` redirects to `/app`. Every path under `/app` is served in Mode L and when hosted.
+shared passcode. `/` renders the public landing and interactive Northstar preview with zero cookies (200) and links to `/app/sign-in`, `/privacy`, and `/trust`. Every path under `/app` is served in Mode L and when hosted (Teammate Inbox relay routes `/app/h/<token>`, `/app/approval-key`, and `/app/relay` require `ALIGN_V3_RELAY=1`).
 
 Each page reads the `/api/v2` endpoints it needs when it loads and reloads them after each of its own actions; pages
 do not poll, except the Home: its first-run card checks the Apps endpoint while it is shown, and while the Home stays
@@ -17,12 +17,20 @@ open it reads again at most once a minute (see "Workspace Home"). A page shows o
 set, and the `can` flags the server returns on alignments and change requests. "Pod" is stored data only: every
 screen says "team".
 
+Budget figures and records use readable UTC dates and read times as specified in `budgets`. Other screen times read the same way, in the person's locale: month, day and minute ("Nov 13, 4:25 PM"), with the
+year only when it is not this year ("Oct 2, 2025, 9:05 AM"), never a numeric date and never seconds (LIM-2513 journey
+pass: the goal page, Requests and the value card said "11/13/2026, 4:25:49 PM" while Home and the review drawer said
+"Nov 13, 4:25 PM"). A duration ("18 seconds") is not a time and keeps its seconds.
+
 | Route | Screen | Who uses it | Purpose |
 | --- | --- | --- | --- |
-| `/` | (redirect) | Anyone | Redirects to `/app` |
+| `/` | Public landing & preview | Anyone, signed in or not | Renders the public Align landing page and interactive Northstar control-loop preview (zero cookies) with links to `/app/sign-in`, `/privacy`, and `/trust` |
 | `/app/sign-in` | Sign in | A signed-out person | Sign in with Google, GitHub, an email code or a passkey |
 | `/app/request-access` | Request access | Anyone, signed in or not | Ask the operator for a creation code (hosted) |
 | `/app` | Your workspaces | A signed-in person | List and create workspaces, restore a deleted one; first run offers the Northstar sample |
+| `/app/inbox` | Teammate Inbox | A signed-in person | View incoming and outgoing teammate code reviews and edit requests, approve once, save standing rules, or decline |
+| `/app/h/<token>` | Shareable handoff invite | Anyone with a link (`ALIGN_V3_RELAY=1`) | Zero-bytes-at-rest handoff invite preview and acceptance page (joins workspace and materializes handoff on consent) |
+| `/app/approval-key` | Approval-key confirmation | A signed-in person (recent sign-in, `ALIGN_V3_RELAY=1`) | Confirm a device's local approval public key (macOS Touch ID Secure Enclave P-256 or Linux/SSH Ed25519 software key) |
 | `/app/account` | Your account | A signed-in person | See the account, link Google or GitHub, manage passkeys, sign out everywhere, delete the account |
 | `/app/device` | Connect a device | A signed-in person (recent sign-in) | Approve the code that `align login` printed |
 | `/app/devices` | Your devices | A signed-in person | List and revoke paired devices, and give one a workspace |
@@ -49,12 +57,12 @@ screen says "team".
 Navigation: every `/app` page except sign-in and the decision page (which has its own frame, below) has, at 1024 px and
 wider, a left rail with the **Align** mark (a link to `/app`) and, at narrower widths, a top bar with the mark, the
 workspace's name and a **Menu** button that opens the same navigation as a sheet (focus moves into it, Escape closes it
-and returns focus to **Menu**). The navigation holds, in order: **Propose a change** inside a workspace for anyone who
-is not a viewer (see "Propose a change from the goal page"); the workspace switcher and "You are an owner", "You are a
-member" or "You are a viewer", once the person has a workspace; inside a workspace, **Home**, then "Plan" (**Goals**,
-**Alignments**, **Requests**, **Asks**), "Agents" (**Sessions**, **Apps**, **Spend**) and "Team" (**People**, and
-**Record** for a workspace owner), the current page marked; and at its foot **Devices**, **Account**, **Sign out**,
-the person's name (email on hover) and the appearance setting. The Work, Dependencies and decision pages are opened
+and returns focus to **Menu**). Inside a workspace, the primary daily-loop navigation groups routes into 4 top-level items
+(**Inbox** for `/app/inbox` and incoming requests, **Live Agents** for **Sessions** and **Apps**, **Plan** for **Home**,
+**Goals**, **Alignments**, **Requests**, and **Asks**, and **Spend & Audit** for **Spend**, **People**, and **Record**
+for workspace owners), alongside **Propose a change** for anyone who is not a viewer, the workspace switcher with role
+label ("You are an owner", "You are a member" or "You are a viewer"), and at the foot **Devices**, **Account**,
+**Sign out**, the person's name (email on hover) and the appearance setting. The Work, Dependencies and decision pages are opened
 from a goal or a decision, not from this navigation. Above the page, a person with no passkey who has not dismissed the
 offer sees the add-a-passkey prompt. The decision page (`/app/w/<ws>/decisions/<goal>/<id>`) has a narrow rail (the
 **A** mark for all workspaces, "Decision desk" (the Home), "Goals", "Work" (the Sessions tab), "Alignments", "Asks", "Apps", "People", "Spend" and the
@@ -62,16 +70,17 @@ person's initials for **Account**), a breadcrumb with the workspace switcher, an
 **Account**, **All workspaces** and **Sign out**. Opening a workspace (from the list, the switcher, a new workspace, the
 sample or an invite) lands on its Home.
 
-### Requirement: Root path redirects to the web app
+### Requirement: Root path renders the public landing and Northstar preview
 
-The server SHALL answer `/` with a redirect to `/app`, and, when hosted, `/new` too, so a v1 invite link leads to sign-in
-and the creation-code field. It SHALL serve no other page outside `/app`, `/oauth/authorize` and the public trust pages
-`/privacy` and `/trust`.
+The server SHALL answer `/` with 200 and zero cookies, rendering the public Align landing page and interactive Northstar
+control-loop preview with links to `/app/sign-in`, `/privacy`, and `/trust`. When hosted, `/new` SHALL redirect to `/app`,
+so a v1 invite link leads to sign-in and the creation-code field. It SHALL serve no other page outside `/`, `/app`,
+`/oauth/authorize`, and the public trust pages `/privacy` and `/trust`.
 
 #### Scenario: Opening the root
 
 - **WHEN** anyone opens `/` in Mode L or hosted
-- **THEN** the response redirects to `/app`, which shows the person's workspaces or sends a signed-out visitor to sign-in
+- **THEN** the response is 200 with zero cookies and renders the public landing page and interactive Northstar preview with links to `/app/sign-in`, `/privacy`, and `/trust`
 
 #### Scenario: Retired pages
 
@@ -362,6 +371,17 @@ document, and fill the placeholders `[LEGAL ENTITY]`, `[ADDRESS]`, `[PRIVACY CON
 `[SECURITY CONTACT EMAIL]` from `lib/trust/entity.ts`; the sign-in and request-access cards SHALL end with links to
 both pages, and the request-access form SHALL link to `/privacy`.
 
+The security overview SHALL identify the additional data tiers as proposed, say that metadata is the default,
+and say that derived findings stay on the machine when using hosted Align.
+The subprocessor list SHALL name only actual recipients in service.
+
+Trust, Privacy and sharing settings SHALL say that metadata is the default in both hosted and local mode.
+They SHALL describe the separate opt-ins and recipients, including a first prompt, branch, saved repository
+alias and eligible goal ids and titles for model suggestions, the final reply and applicable limit types and
+wording for model checks, and exact selected text, readers, purpose and expiry for excerpts. They SHALL explain
+that derived findings can only be shared with a local Align server.
+The public excerpt retention entry SHALL explain deletion and expiry using reader-facing terms.
+
 #### Scenario: Reading the trust page
 
 - **WHEN** anyone opens `/trust`
@@ -376,6 +396,26 @@ both pages, and the request-access form SHALL link to `/privacy`.
 
 - **WHEN** someone opens `/app/sign-in` or `/app/request-access`
 - **THEN** the card ends with **Privacy** (`/privacy`) and **Trust and security** (`/trust`)
+
+### Requirement: Sharing restrictions in the workspace
+
+A workspace owner's People page SHALL offer labelled controls to forbid the optional tiers, explain that people
+choose what to share from their machines, and fit a 390 pixel screen. The limit editor SHALL label optional
+`File path anchors`, `Example that crosses the limit` and `Example within the limit` fields. Validation SHALL
+name those labels and preserve the person's input. The approval comparison SHALL show the approved and proposed
+values of changed limit fields, including path anchors and both examples, with their own labels and a clear empty value
+for a removal.
+
+#### Scenario: Reading restrictions and examples at phone width
+
+- **WHEN** the owner opens People at 390 pixels and an approver edits a limit
+- **THEN** the owner can change each restriction without horizontal scrolling, and the approver can enter and correct each optional field by its own label
+
+
+#### Scenario: Reviewing a limit with changed examples
+
+- **WHEN** a request changes an anchor or an example while keeping the limit text
+- **THEN** before approval, the comparison shows the actual old and proposed values on their respective sides at 390 pixels
 
 ### Requirement: Device approval screen
 
@@ -578,7 +618,7 @@ unknown, never zero, and nothing on the page SHALL infer what an agent is doing 
 versions it sent an app, never which one the app uses; the decision value card names the apps Align sent a launched
 version). The page reads when it opens and again after a decision in the review drawer or a request sent from the
 "Propose a change" drawer, and again when the workspace's live stream says one of the person's views moved (Requirement:
-Live workspace); it does not poll (only its first-run card checks the apps while it is shown, and its "Since you last
+Live workspace). It does not poll (only its first-run card checks the apps while it is shown, and its "Since you last
 looked" section checks for new changes as below, the Needs-you list reading again with it).
 
 The heading SHALL read "<n> things need you" ("1 thing needs you"), or "Nothing needs you"; when a source could not be
@@ -592,14 +632,14 @@ none), and a search field ("Search") when the filter holds more than 8 rows. A r
 pill, the goal's title (a link to what the row opens), a line saying who asked or what caused it and, when it is
 someone else's move, whose (such as "Waiting on <names>" or "<names> can launch it"), how long it has waited ("time not recorded" when Align has no time),
 its evidence, and at most one outlined action. The kinds are "Approved, not launched" (**Launch v<n>**), "Decision"
-(**Review**, its line leading with what the request changes, then "<requester>'s request"), "Your request came back"
+(**Review**, its line leading with what the request changes, then "<requester>'s request"), "Outcome due" (**Report outcome**), "Your request came back"
 (**See the change**, **See the condition** or **Update to v<n>**), "Declined" (**Propose again**), "Agent declined" (a
 request to agents that a session declined, **Open the requests**), "Team ask" (**Accept or decline** or **Mark
-done**), "Alignment" (**Review** or **Accept the change**) and "Launched, not sent" ("Align has not sent v<n> to the
+done**), "Budget request" (**Review budget request** for a decision, **Ask for a second look** for an eligible declined own request), "Alignment" (**Review** or **Accept the change**) and "Launched, not sent" ("Align has not sent v<n> to the
 app <app>.", for a connected app the person can see that has read the goals but was not sent the goal's latest
 launched version, with **See apps** when the person connected it); a row waiting on others or done carries its own
 word ("Change suggested", "Needs an update", "Launched as v<n>", "Declined", "Withdrawn", "Superseded", "Approved",
-"Ask done", and so on). A change request's row opens it in the review drawer over the Home (`?review=<goal>.<id>`),
+"Ask done", "Budget granted", "Budget declined", "Budget withdrawn", "Budget expired", and so on). Done rows SHALL carry no action. Budget requests SHALL rank after decisions and before returned requests in the approver order, and after decisions and before launches in the requester order. A change request's row opens it in the review drawer over the Home (`?review=<goal>.<id>`),
 and closing the drawer returns to the same list; any other row opens the tab that holds it. A row's evidence SHALL be
 its change request's evidence summary (a decision with no links says "No evidence attached", an approval recorded
 without links "Approved without evidence"), or, for other kinds, chips by class ("Receipt", "Agent reported", "Not
@@ -623,17 +663,23 @@ now."
 
 Home's "Since you last looked" SHALL compare against the last time this person left this workspace's Home on this
 device, in any tab; coming back to Home in the same tab, without a reload, compares against when they left it, and a
-reload keeps the comparison the tab had. While
+reload keeps the comparison the tab had. Only a reload of Home keeps it: leaving Home by any other full page load (a
+plain link such as /trust, a typed URL, another site, the browser's back button) is leaving Home, so coming back
+compares against when they left. While
 Home stays open, it SHALL add new changes without a reload, checking at most once a minute, and the Needs-you list
 reads again with it, so its count never trails what Since shows. With no earlier visit on
 the device it SHALL say "First visit on this device, so nothing to compare yet." The time is kept in this browser only
-and is never sent to the server.
+and is never sent to the server. Home SHALL receive `budget_crossings`, null on failure or a bounded list of
+`{team: {id, name}, month, threshold, observed_at, as_of}` for first observed monthly crossings, only for current team
+leads and workspace owners. Since you last looked SHALL apply its existing visit and display rules, naming the team,
+threshold, list-price estimate and computation time. Crossings SHALL NOT enter Needs or its count. An absent budget
+SHALL create no new crossing. Spend SHALL state current crossings with computation time. No polling is added.
 A goal's creation line SHALL name its owner, who created it (Align never reassigns an owner), and a goal the reader
 created gets no line, like their other own actions; a later saved version's line still says "Someone".
 
 The read SHALL return, for a workspace member or viewer (cookie only: an `Authorization` header gets `403
 bearer_not_allowed`, a non-member `404`), `change_requests` (`waiting_on_me`, `waiting_on_others`, `declined`), `asks`
-(`waiting_on_me`), `alignments` (`waiting_on_me`, `waiting_on_others`), `goals` and `apps` (`everyone`, `items`),
+(`waiting_on_me`), `alignments` (`waiting_on_me`, `waiting_on_others`), `outcomes` (`waiting_on_me`), `goals` and `apps` (`everyone`, `items`),
 each `null` when the server could not read it. Every queue item SHALL carry `next` (what it needs) and `waiting_on`
 (the people it waits on). An open change request waits on its approvers to decide (`waiting_on` is the effective
 approval set, and empty when nobody can approve it yet); pending behind the goal's current version, on its requester to
@@ -673,10 +719,22 @@ Every agent-status item SHALL show exactly one evidence class, and the read SHAL
 `delivery_receipt` (a `received`, `applied` or `enforced` receipt, or a goal read Align served), `agent_reported` (the
 agent's own claim or evidence link) or `not_observed` (Align has nothing). Each connected app the read returns carries
 what the Apps tab has: its name, who connected it, when it was approved, `last_used_at` and `last_read_at` (the `mcp`
-part's goal read); only an app with a `last_read_at` is a delivery receipt. The Home lists no apps (the Apps tab does):
+part's goal read); only an app with a `last_read_at` is a receipt. The Home lists no apps (the Apps tab does):
 an app's goal read since the last visit is a line in "Since you last looked" ("<app> read the goals", with its evidence
 class), and an app with no goal read is the muted line under the Needs list. A connection SHALL never be shown or
 counted as a read. A workspace owner's read has every connected app and anyone else's their own, as on the Apps tab.
+
+The existing Needs list SHALL also use `home.budget_requests` (`waiting_on_me`, `mine`, `next_cursor`). It SHALL deduplicate request ids and use the same rows for its heading and filter counts. Requests waiting on the person and their own declined requests for which `can.second_look` is true belong in Needs you; their other declined requests belong in Done; own waiting requests belong in Waiting on others; granted, withdrawn and expired requests belong in Done. It SHALL show no separate budget panel. A null budget source is unknown; a non-null `next_cursor` links to Requests for more. Rows link to their record on Spend.
+
+#### Scenario: Budget requests in the one Needs list
+
+- **WHEN** a budget request waits on the reader and another of their own was declined
+- **THEN** both appear as rows in the existing Needs you filter and count, with links to the Spend record and no separate panel
+
+#### Scenario: A declined budget request no longer needs you
+
+- **WHEN** a person's declined budget request can no longer receive a second look, including after the month closes or after its second decision
+- **THEN** it leaves Needs you and appears in Done without an action
 
 #### Scenario: Needs you and waiting on others
 
@@ -743,6 +801,11 @@ counted as a read. A workspace owner's read has every connected app and anyone e
 - **WHEN** another member creates a goal the person can read after the person's last visit, and later saves its version 2
 - **THEN** "Since you last looked" says "<owner> created the goal" and "Someone saved v2"; a goal the person created themselves gets no line
 
+#### Scenario: Leaving Home by a full page load
+
+- **WHEN** the person reads Home with lines in "Since you last looked", reloads it, then opens /trust in the same tab and comes back to Home by its URL
+- **THEN** the reload shows the same lines, and coming back shows "Nothing changed since your last visit." (it compares against when they left Home, not the tab's earlier comparison); a reload after that keeps the new comparison
+
 ### Requirement: Live workspace
 
 A workspace page SHALL show what others change there within about a second, without a reload, through one
@@ -794,22 +857,45 @@ Presence names no person, key or title. With reduced motion the states show with
 ### Requirement: Evidence class on every agent-status item
 
 Every item in the web app that says what agents or their sessions did, received or reported SHALL carry exactly one
-evidence class, and nothing SHALL be inferred past it (no working, stuck, blocked or diverged state). The Home's Needs
-list, the Apps tab, the Requests list, the review drawer and the Work page show it as a label with an icon: "Receipt",
-"Agent reported", "Self-reported" (a link a person added) or "Not observed" (dashed), `app/app/_ui/ds/evidence-label.tsx`.
-The items below show it as a plain pill in the words of `lib/v2/home-core.mts`, lower case ("delivery receipt", "agent
-reported", "not observed"): the goal page's Agent activity card ("agent reported" from
-the align CLI's bindings, usage and work signals, else "not observed"); each session's answer on the Agents on this goal
-card ("delivery receipt" for a request received and not answered, "agent reported" for an answer, "not observed"
-otherwise); the value card's "Agents on the new version" line ("delivery receipt" once any receipt for the launched
-version arrived, else "not observed") and its "Connected AI apps" row ("delivery receipt" when Align sent the launched
-version to an app the reader can see, else "not observed"); and the Sessions tab's stop or resume progress (the same rule). Where an MCP
+evidence class, and nothing SHALL be inferred past it (no working, stuck, blocked or diverged state). Every screen
+shows it the same way, as one label with an icon, in one set of words: "Receipt" (Align delivered something and
+recorded it), "Agent reported" (the agent's own words), "Self-reported" (a link a person added; Align does not check
+it) or "Not observed" (Align has nothing; dashed), `app/app/_ui/ds/evidence-label.tsx` (founder ruling, LIM-2513, Nov
+13: one evidence wording). That covers the Home's Needs list, the Apps tab, the Requests list, the review drawer, the
+Work page, the goal page's Agent activity card ("Agent reported" from the align CLI's bindings, usage and work signals,
+else "Not observed"), each session's answer on the Agents on this goal card ("Receipt" for a request received and not
+answered, "Agent reported" for an answer, "Not observed" otherwise), the value card's "Agents on the new version" line
+("Receipt" once any receipt for the launched version arrived, else "Not observed") and its "Connected AI apps" row
+("Receipt" when Align sent the launched version to an app the reader can see, else "Not observed"), and the Sessions
+tab's stop or resume progress (the same rule). Running text uses the same words in lower case ("shown as
+self-reported", "labelled agent reported"), never another name for a class. Where an MCP
 read returns the same item (`align_get_goal_activity`), it SHALL carry the same class as `evidence_class`.
 
 #### Scenario: One class per item
 
 - **WHEN** a goal has two bound sessions that reported activity, a checkpoint request one session's developer accepted and another declined, a launched change whose directive a session received, and a resumed session whose machine sent no receipt yet
-- **THEN** the Agent activity card shows "agent reported", each request answer "agent reported", the value card's delivery line "delivery receipt" and the Sessions tab's "Resume sent, not yet received" "not observed", one pill each
+- **THEN** the Agent activity card shows "Agent reported", each request answer "Agent reported", the value card's delivery line "Receipt" and the Sessions tab's "Resume sent, not yet received" "Not observed", one label each, the same label the Home and Apps use
+
+### Requirement: Home shows outcomes due
+
+Outcomes SHALL rank after budget requests in the approver order and after launches in the requester order.
+The Home read SHALL return unanswered expectations
+assigned to the caller with `due_on` no later than today in UTC, provided the caller can still read the request
+and answer. Each row SHALL show the goal title, measure text
+at launch, expected value, time due, "Self-reported", and the three outcome choices, with optional note and
+evidence link. After an answer the row SHALL grey out in place. When the read fails, the count SHALL be partial
+and Home SHALL show its read error. Home SHALL refresh outcomes with its other reads and when the window regains
+focus.
+
+#### Scenario: An expectation is due
+
+- **WHEN** the launcher opens Home on or after the UTC due date with an unanswered expectation
+- **THEN** it appears once under Needs you, below decisions and launches, and answering it greys the row in place
+
+#### Scenario: Outcomes could not be read
+
+- **WHEN** Home reads its other items but the outcomes read fails
+- **THEN** the count is partial and Home identifies the read that failed
 
 ### Requirement: Home first-run card
 
@@ -850,7 +936,7 @@ under "It can read, as you" what a connected agent can read, one line per read t
 `goals:read` token (`lib/mcp/read-tools.ts`, the activity line marked "(agent-reported, not observed by Align)"; in
 the app's words, "Decision records: who approved or declined a change, and why", never "rejected": `scripts/test-v2.mjs`
 "c9 W2: ..."), say that it can't propose, approve, launch or change anything here (and that, if allowed when
-connecting, it can add evidence links to change requests, labelled agent-reported), and link to the Apps tab ("Using
+connecting, it can add evidence links to change requests, labelled agent reported), and link to the Apps tab ("Using
 Codex or another app? See the Apps tab."). Its status line (a polite live region) SHALL say only what Align has seen:
 "No AI app is connected to this workspace yet." (to a workspace owner) or "You haven't connected an AI app to this
 workspace yet.", or for each app the person connected that is approved with no request "<app>: approved <time>, Align
@@ -912,6 +998,13 @@ The Apps tab SHALL read the connected apps once, through `GET .../apps`, and SHA
 through `GET .../home` twice when it opens (its own read and its Needs list's) and again at most once a minute while it
 stays open, and its first-run card checks `GET .../apps` as "Home first-run card" says.
 
+Budget team and month controls, the CSV export month and download, all budget forms and request actions SHALL fit the same 390 pixel rule and have controls at least 44 pixels tall. Each panel SHALL have its own accessible labels so selecting the export month never changes the budget month.
+
+#### Scenario: Two month controls on a phone
+
+- **WHEN** a person uses the budget panel and the export panel at 390 pixels
+- **THEN** each panel fits the page, every action control is at least 44 pixels tall and changing either month leaves the other selected month unchanged
+
 #### Scenario: Compact phone chrome
 
 - **WHEN** a signed-in person with the passkey prompt due opens a workspace's Home on a 390×844 screen
@@ -952,6 +1045,37 @@ and SHALL give everyone but viewers a "New goal" form that posts to `POST /api/v
 - **WHEN** a workspace owner chooses Level "Company goal"
 - **THEN** the Team field is hidden, visibility is fixed to "Everyone in the workspace", and the page posts `{level:"company", visibility:"workspace", …}` with no `team_id`; members and viewers are not offered the Level choice
 
+### Requirement: Goal-list review on Goals and Home
+
+The Goals tab SHALL offer workspace owners a "Review the goal list" section. When a review is due and the owner sees
+an active goal, Home SHALL offer a quiet link outside the Needs you count. The review SHALL send no alert and stay
+available on Goals when deferred or completed. Show the UTC month used for usage. Each question SHALL say why it came up and link to
+the existing flow as appropriate. Use the goal page's **Propose a change** or **Save a new version**, the
+existing **Hold agents** controls, and the **Drop this goal** confirmation for an owner who owns the goal.
+An owner who cannot drop a goal can propose changing its status. An expectation question can link to its decision
+record. A date-only deadline SHALL use the person's readable date format without shifting the UTC calendar date.
+Goals that lack usage or a measure reading SHALL use unknown wording. When creating a goal or saving a version,
+goal authoring SHALL indicate where to add a reading after saving a new measure. The full proposal and counter editors
+SHALL explain that new measures become available after launch. The live goal SHALL offer the reading control to
+eligible readers once the measure exists.
+The review SHALL offer **Remind me in a week**, **Mark reviewed**, and **Snooze for a week** on inactivity questions.
+It SHALL fit at 390 px.
+
+#### Scenario: An owner reviews the list on a phone
+
+- **WHEN** an owner follows the Home link at 390 px and reads the questions or defers the review
+- **THEN** questions and actions fit, each existing action opens its existing flow, and deferring shows the return date and clears the Home link
+
+#### Scenario: The goal page loads after following a review link
+
+- **WHEN** an owner follows **Save a new version**, **Hold agents** or another goal-section link from the review
+- **THEN** the goal page brings the corresponding section into view when it renders
+
+#### Scenario: A proposal adds a measure
+
+- **WHEN** a person proposes a new measure and sends it for approval
+- **THEN** the editor explains that the measure becomes available after launch, and the live goal offers a reading for it only once the change is launched
+
 ### Requirement: Limits from pasted meeting notes
 
 The Goals tab and the goal page's "Limits" card SHALL give everyone but viewers **Paste meeting notes**, which sends
@@ -988,6 +1112,24 @@ bind new sessions to it and people can no longer ask to change it, and that to b
 marked active; **Confirm: drop the goal** saves the next version with status `dropped` and every other field as it is
 (the same write as the New version form's Status), and **Cancel** closes it. The confirmation SHALL go away as soon as
 the drop is recorded, so a second confirm is never offered on the version it replaced.
+
+The goal page SHALL read top to bottom as the plan, then what is being decided about it, then the agents, then the
+editing form: the heading and its pills, **Edit this goal**, "Measures", "Limits", the goal tree, "Change requests"
+(with each approved one's "What this decision gave you"), "Agent activity", "Agents on this goal", then the two forms,
+"Align with this goal" and "New version", and "Versions". A person who comes to a goal to see what was asked or decided finds it right after
+the plan, not below the New version form (LIM-2513 journey pass).
+
+Under the title, a person who can edit an active goal SHALL get **Edit this goal**, which moves to the New version form
+and focuses its first field; nothing that drops or holds sits above the goal's content (founder ruling, Nov 16,
+LIM-2513). **Drop this goal** SHALL sit at the foot of the New version form, after **Save version <n+1>**, under "Or
+end this goal". On the Agents on this goal card, while no shared session is on the goal and it isn't held, the hold
+controls SHALL be folded under a "Hold agents on this goal" disclosure rather than leading the card; once a session is
+on the goal, or the goal is held, they show as before.
+
+#### Scenario: What the goal page leads with
+
+- **WHEN** the owner opens an active goal that no shared session is on
+- **THEN** under the title the only action is **Edit this goal**, which moves to the New version form; the measures come next; the Agents on this goal card shows its hold controls folded under "Hold agents on this goal"; **Drop this goal** is under "Or end this goal" after **Save version <n+1>**
 
 #### Scenario: Reading a goal
 
@@ -1051,7 +1193,11 @@ whose page or `?goal=` they are on is chosen), marking a goal with "· your requ
 such a goal is chosen the drawer SHALL say so before any field, "You already have an open request on this goal." with
 "It is waiting for a decision." (or "An approver suggested a change to it; accept it or withdraw it.") and "Align takes
 one open request per person and goal: open yours to add to it or withdraw it, then ask again.", with **Open your
-request** (its review on the Home) and **Not now**, and SHALL offer no form. Otherwise "What should change" offers the
+request** (its review on the Home) and **Not now**, and SHALL offer no form. When the person owns every active goal they
+can read, there is nothing to propose: the drawer SHALL say "You own every active goal you can see here, so you change
+one directly: save a new version on its page." and list each such goal, linked to its New version form
+(`/app/w/<ws>/goals/<goal>#new-version`, which the goal page moves to and focuses once it is read), with "Edit v<n>"
+(LIM-2513). Otherwise "What should change" offers the
 title, each measure, "Add a measure" (under 10 measures), "Mark the goal achieved" and "Drop the goal", with "It should
 say" or "The new measure" (up to 300 characters) and an optional "Target" for a measure; it links to "the goal page's
 full change form" for limits and dependencies. "Why" is required (up to 2000 characters) and "A link" (an https link)
@@ -1115,7 +1261,7 @@ and a closed "Details" disclosure.
 #### Scenario: Understand an open request
 
 - **WHEN** anyone who can read the goal opens a pending or countered request
-- **THEN** "Approved now · version <base>" (or, when the goal moved on, "Request made against version <base> · goal now at <n>") and "Proposed · revision <r>" show each changed field side by side (stacked below 640 px), with the facts Version ("Goal at version <n>", and the request's base when the goal moved on), Requested by, Decides (who can approve, or "Nobody can approve this yet") and State; "What would change", tagged "the request's own text, not evidence", says field by field what the request would change (a dependency the reader can't read as "a goal you can't see", never left out; after named ones as "<names> and 1 other goal you can't see" ("… and <n> other goals you can't see"), never "<name>, a goal you can't see", which reads as if the named goal were the hidden one; the same on both sides, in "Depends on would be" and in the goal tree), quotes the requester's reason "as written" and the latest counter's note ("Your note on revision <r>" when the reader wrote it, else "<name>'s note …"), and shows any "Accept if…" condition with "Not confirmed yet" until acknowledged; beside it "Evidence for revision <r>" shows Align's snapshot and the links (self-reported or agent-reported, never verified) or "No evidence attached."; "Details", closed, lists the request, goal, requester and approver ids, the state, revision and base version, the evidence ids and the times
+- **THEN** "Approved now · version <base>" (or, when the goal moved on, "Request made against version <base> · goal now at <n>") and "Proposed · revision <r>" show each changed field side by side (stacked below 640 px), with the facts Version ("Goal at version <n>", and the request's base when the goal moved on), Requested by, Decides (who can approve, or "Nobody can approve this yet") and State; "What would change", tagged "the request's own text, not evidence", says field by field what the request would change (a dependency the reader can't read as "a goal you can't see", never left out; after named ones as "<names> and 1 other goal you can't see" ("… and <n> other goals you can't see"), never "<name>, a goal you can't see", which reads as if the named goal were the hidden one; the same on both sides, in "Depends on would be" and in the goal tree), quotes the requester's reason "as written" and the latest counter's note ("Your note on revision <r>" when the reader wrote it, else "<name>'s note …"), and shows any "Accept if…" condition with "Not confirmed yet" until acknowledged; beside it "Evidence for revision <r>" shows Align's snapshot and the links (self-reported or agent reported, never verified) or "No evidence attached."; "Details", closed, lists the request, goal, requester and approver ids, the state, revision and base version, the evidence ids and the times
 
 #### Scenario: Choose a decision
 
@@ -1125,7 +1271,7 @@ and a closed "Details" disclosure.
 #### Scenario: Confirm before sending
 
 - **WHEN** the person presses **Review this decision**
-- **THEN** a focused "Confirm: <decision>" shows Acting as (their name and part), On (the exact revision, whose request on which goal, and its base version), Decision, what they entered (or "Nothing. This decision needs no text."), What happens (the expected state change) and Launch ("Approval is not launch. Agents stay on version <n> until someone who can launch it does.", or for Approve and launch that it does both, or for Decline and Withdraw that nothing goes to launch); **Back** returns with the input kept; **Confirm: <decision>** sends the same body as before (`{revision, note}` to `approve` or `approve_and_launch`; `{revision, changes, note, condition}` to `counter`, Accept if… sending the request's own changes; `{revision, reason}` to `reject`; `{revision}` to `accept_counter` and `withdraw`; `{revision}` of the condition to `acknowledge`) and then shows "Recorded: …" on the reloaded card
+- **THEN** a focused "Confirm: <decision>" shows Acting as (their name and part), On (the exact revision, whose request on which goal, and its base version), Decision, what they entered (or "Nothing. This decision needs no text."), What happens (the expected state change) and Launch ("Approval is not launch. Agents stay on version <n> until someone who can launch it does.", or for Approve and launch that it does both, or for Decline and Withdraw that nothing goes to launch); **Back** returns with the input kept; **Confirm: <decision>** sends the same body as before (`{revision, note}` to `approve`, optionally with `expectation` for `approve_and_launch`; `{revision, changes, note, condition}` to `counter`, Accept if… sending the request's own changes; `{revision, reason}` to `reject`; `{revision}` to `accept_counter` and `withdraw`; `{revision}` of the condition to `acknowledge`) and then shows "Recorded: …" on the reloaded card
 
 #### Scenario: The request changed before sending
 
@@ -1145,7 +1291,7 @@ and a closed "Details" disclosure.
 #### Scenario: Approved, not launched
 
 - **WHEN** a request is approved and not launched
-- **THEN** the card says "Approved, agents still on v<n> until launch" (n its base version), who approved it and when, and after a not yet "Not launched yet: <name> decided not yet, <time>."; never "agents on v<n+1>"; it lists who can launch ("Can launch: …" from `launchers`), and for someone whose `can.launch` is set offers **Launch version <n+1> to agents** (`launch`) and, unless the last decision already was not yet, **Not yet** (`not_yet`), both posting `{revision}` (the revision on screen; the server refuses a stale one with 409 `stale_revision`, shown as "Not recorded. <message>", and a **Not yet** on a card left open while someone said not yet elsewhere with 409 `wrong_state` "<name> already decided not yet, so nothing changes: …", shown the same way: E2E-WEB cycle 11 W2). A "Not recorded. <message>" line keeps the server's message as it was written, adding only a full stop when it has none: a message that opens with a person's name keeps the name as they wrote it ("Not recorded. carol already decided not yet, …" on a card that says "carol decided not yet"), never capitalised (`scripts/test-v2.mjs` "c12 C12-1 (ui, E2E-WEB cycle 12): ..."). Each then shows "Recorded: …" on the reloaded card like every other decision: "Recorded: you launched version <n+1>." (the review drawer's wording) or "Recorded: you decided not yet. Agents stay on version <n> until someone launches version <n+1>." A card names each person one way: the reader is "you" in every line ("Approved by you", "Launched by you", "Declined by you"), anyone else by name
+- **THEN** the card says "Approved, agents still on v<n> until launch" (n its base version), who approved it and when, and after a not yet "Not launched yet: <name> decided not yet, <time>."; never "agents on v<n+1>"; it lists who can launch ("Can launch: …" from `launchers`), and for someone whose `can.launch` is set offers **Launch version <n+1> to agents** (`launch`) and, unless the last decision already was not yet, **Not yet** (`not_yet`), both posting `{revision}` (with optional `expectation` for `launch`; the revision on screen; the server refuses a stale one with 409 `stale_revision`, shown as "Not recorded. <message>", and a **Not yet** on a card left open while someone said not yet elsewhere with 409 `wrong_state` "<name> already decided not yet, so nothing changes: …", shown the same way: E2E-WEB cycle 11 W2). A "Not recorded. <message>" line keeps the server's message as it was written, adding only a full stop when it has none: a message that opens with a person's name keeps the name as they wrote it ("Not recorded. carol already decided not yet, …" on a card that says "carol decided not yet"), never capitalised (`scripts/test-v2.mjs` "c12 C12-1 (ui, E2E-WEB cycle 12): ..."). Each then shows "Recorded: …" on the reloaded card like every other decision: "Recorded: you launched version <n+1>." (the review drawer's wording) or "Recorded: you decided not yet. Agents stay on version <n> until someone launches version <n+1>." A card names each person one way: the reader is "you" in every line ("Approved by you", "Launched by you", "Declined by you"), anyone else by name
 
 #### Scenario: The list after a launch
 
@@ -1223,10 +1369,34 @@ when nothing is.
 - **WHEN** an approver opens the last request waiting on them from the Home and confirms **Approve and launch**
 - **THEN** the drawer says "Recorded: you approved revision <r> and launched version <m>." and then "Nothing else waits on you." with **Back to the list**
 
+### Requirement: Earlier decisions in change proposal and review
+
+The propose drawer and the change request review controls on the goal page and in the Requests drawer SHALL show a
+collapsed section, "Earlier decisions on the same items (<n>)", when their precedent read returns at least one
+item. After a draft edit, the section SHALL reflect the current proposed fields. The section SHALL be absent
+when the result is empty. If the read is unavailable, say that earlier decisions are unknown.
+
+Each row SHALL link to the earlier request's decision record and say "v<base>: <Approved | Declined | Superseded>
+<time ago> by <name>", using "unknown" for missing information. It SHALL describe the shared items and how the
+earlier revision changed them, show the launch state of an approved request, and show the decision note or reason
+only when supplied by the read. Each declined row SHALL say "Circumstances may have changed since." Earlier
+decisions SHALL carry no authority over the proposal or its approval.
+
+#### Scenario: A person checks earlier decisions before sending or deciding
+
+- **WHEN** a person edits a proposal that touches an item from an earlier decline, or opens its later request for review
+- **THEN** the collapsed section names the earlier decision and its shared items when opened, explains that
+  circumstances may have changed, and links to the record. The section fits a 390 px screen.
+
+#### Scenario: Earlier decisions are unavailable
+
+- **WHEN** the review drawer cannot read earlier decisions
+- **THEN** it says "Earlier decisions are unknown." and the review controls remain available
+
 ### Requirement: Evidence on change request cards
 
 Every change request card on the goal page SHALL show (the Requests tab lists requests as one Desk list and opens each in the review drawer, which has its own evidence summary; see "Workspace Requests tab"), under "Evidence for revision <n>"
-(or "No evidence attached." when the current revision has no links), the Align snapshot of the current revision as "Recorded by Align at revision <n>" (the goal's estimated spend in the last 30 days, by the money rule the MCP snapshot line uses (`lib/v2/money.mts`: rounded to four decimals first, then "$0.0010" under one cent, "under $0.0001" for a cost that is not zero but would round to "$0.0000", and two decimals from one cent, so 9,999 micro-dollars reads "$0.01" as 10,000 does; `scripts/test-v2.mjs` "C7-3: ..."), with its request count, "1 request" for one as in the MCP snapshot line (one count-and-noun helper, `lib/v2/plural.mts`, for both: `scripts/test-v2.mjs` "C5-4: ..."), and its models, or "Spend on this goal is hidden from you.", the sessions bound to it and its last activity), and each link on the current revision with its kind ("Pull request", "CI run", "Incident", "Dashboard", "Doc" or "Link"), its label as a link to its URL that opens in a new tab with `rel="noopener noreferrer"`, the URL's host, who added it ("you" for the person) and "self-reported" or "agent-reported". It SHALL never call a link verified. Links on earlier revisions SHALL be listed under "From revision <n>". When `can.add_evidence` is set, **Add evidence** SHALL open a form with a kind, an https link and "What it shows" (at most 120 characters) whose **Add link** posts `{kind, url, label, revision}` to `.../change-requests/<id>/evidence` (a 409, for a request declined, withdrawn, approved or countered meanwhile or a link already there, is refused like any decision: the form closes, the card shows a focused alert "Not recorded. <the server's message>", such as "Not recorded. This request was declined by <name>, so nothing changes.", and reloads to show the request as it is now: `scripts/test-v2.mjs` "C8-1 (ui): ..."); a link whose `can_remove` is set SHALL offer **Remove**, which sends `DELETE .../evidence/<evidence id>` (a 409, for a request declined, withdrawn or countered meanwhile, is refused as **Add link**'s is: a focused alert "Not recorded. <the server's message>", such as "Not recorded. This request was declined by <name>, so nothing changes.", and the card reloads to show the request as it is now: `scripts/test-v2.mjs` "c9 W1 (ui): ..."). Once approved, the card SHALL say "Approved without evidence on the approved revision (<r>)." (links on earlier revisions are still listed under "From revision <n>") or "Approved with <n> evidence link(s), none verified." An **Add link** for a link that can no longer become an `https://` one (`http://…`) SHALL stay disabled with the hint "Use an https:// link: Align keeps only https links."
+(or "No evidence attached." when the current revision has no links), the Align snapshot of the current revision as "Recorded by Align at revision <n>" (the goal's estimated spend in the last 30 days, by the money rule the MCP snapshot line uses (`lib/v2/money.mts`: rounded to four decimals first, then "$0.0010" under one cent, "under $0.0001" for a cost that is not zero but would round to "$0.0000", and two decimals from one cent, so 9,999 micro-dollars reads "$0.01" as 10,000 does; `scripts/test-v2.mjs` "C7-3: ..."), with its request count, "1 request" for one as in the MCP snapshot line (one count-and-noun helper, `lib/v2/plural.mts`, for both: `scripts/test-v2.mjs` "C5-4: ..."), and its models, or "Spend on this goal is hidden from you.", the sessions bound to it and its last activity), and each link on the current revision with its kind ("Pull request", "CI run", "Incident", "Dashboard", "Doc" or "Link"), its label as a link to its URL that opens in a new tab with `rel="noopener noreferrer"`, the URL's host, who added it ("you" for the person) and "Self-reported" or "Agent reported" (the evidence label). It SHALL never call a link verified. Links on earlier revisions SHALL be listed under "From revision <n>". When `can.add_evidence` is set, **Add evidence** SHALL open a form with a kind, an https link and "What it shows" (at most 120 characters) whose **Add link** posts `{kind, url, label, revision}` to `.../change-requests/<id>/evidence` (a 409, for a request declined, withdrawn, approved or countered meanwhile or a link already there, is refused like any decision: the form closes, the card shows a focused alert "Not recorded. <the server's message>", such as "Not recorded. This request was declined by <name>, so nothing changes.", and reloads to show the request as it is now: `scripts/test-v2.mjs` "C8-1 (ui): ..."); a link whose `can_remove` is set SHALL offer **Remove**, which sends `DELETE .../evidence/<evidence id>` (a 409, for a request declined, withdrawn or countered meanwhile, is refused as **Add link**'s is: a focused alert "Not recorded. <the server's message>", such as "Not recorded. This request was declined by <name>, so nothing changes.", and the card reloads to show the request as it is now: `scripts/test-v2.mjs` "c9 W1 (ui): ..."). Once approved, the card SHALL say "Approved without evidence on the approved revision (<r>)." (links on earlier revisions are still listed under "From revision <n>") or "Approved with <n> evidence link(s), none verified." An **Add link** for a link that can no longer become an `https://` one (`http://…`) SHALL stay disabled with the hint "Use an https:// link: Align keeps only https links."
 
 #### Scenario: Approve without evidence
 
@@ -1236,7 +1406,62 @@ Every change request card on the goal page SHALL show (the Requests tab lists re
 #### Scenario: A link is added
 
 - **WHEN** the requester adds a pull request link labelled "Pen-test vendor contract"
-- **THEN** the card lists "Pull request", "Pen-test vendor contract" linking to the URL in a new tab with `rel="noopener noreferrer"`, the URL's host, "by you" and "self-reported", and approving it afterwards shows "Approved with 1 evidence link, none verified."
+- **THEN** the card lists "Pull request", "Pen-test vendor contract" linking to the URL in a new tab with `rel="noopener noreferrer"`, the URL's host, "by you" and "Self-reported", and approving it afterwards shows "Approved with 1 evidence link, none verified."
+
+### Requirement: Launch expectations and outcomes in the app
+
+When the version being launched has measures, the goal page and Requests drawer SHALL offer an optional collapsed
+"What do you expect this to change?" block for Launch or Approve and launch, with labelled fields for the measure from the version being launched,
+expected value, date and evidence. The existing form rules SHALL apply. At phone widths, a review drawer whose
+decision controls exceed the screen height SHALL let the person scroll to the confirmation. The launched request SHALL show
+"Expected: <text> by <date>" and "Not answered yet" or "Reported met", "Reported not met" or "Reported can't tell"
+with who and when, labelled self-reported. The request SHALL offer an early answer and an eligible correction
+using the same outcome form as Home. Validation messages for the optional expectation fields SHALL use their
+visible labels. The outcome form SHALL display validation errors for the note or evidence link next to the
+affected field and associate the message with the input. A non-HTTPS link SHALL show "Use an HTTPS link." and
+leave the outcome unrecorded and the entered values available to edit.
+
+#### Scenario: Launch with or without an expectation
+
+- **WHEN** a launcher opens the launch controls on a request that launches a version with measures
+- **THEN** launching needs no expectation, and opening the optional block lets them choose from the exact version's measures and review what they entered before confirming approval and launch
+
+#### Scenario: A short phone screen shows the expanded launch form
+
+- **WHEN** the expectation form and the decision forecast together exceed the space in the review drawer
+- **THEN** the confirmation remains reachable by scrolling, and approving and launching keeps the expectation entered in the drawer.
+
+#### Scenario: An outcome link uses HTTP
+
+- **WHEN** the launcher enters an HTTP link in Evidence link (HTTPS) and answers from Home or the request
+- **THEN** "Use an HTTPS link." appears beside the field, the answer stays unrecorded, and the launcher can edit or remove the link and answer again
+
+### Requirement: Measure readings on the goal page
+
+Each measure SHALL show its latest reading or "No reading yet". Hand readings SHALL say "self-reported by"
+with the person's name. CI readings SHALL say "reported with a CI credential" and name the repository,
+branch and check, with run and commit in the reading details. Command readings SHALL say "reported from" with the device name and show the exit status when available. Each
+reading SHALL show its observation time, and a failed automated reading SHALL show "Unknown".
+The create and edit forms SHALL offer an explicit source choice, defaulting to hand entry for new measures.
+Selecting an automated source SHALL require a measure label in that row before save. A blank label SHALL
+show a message beside the measure field using its name and preserve the other entries.
+The Apps page SHALL let workspace owners create and revoke CI reading credentials and show a new secret once.
+The goal page, change record and Spend by goal SHALL label each reported period "Spend during the period"
+and identify the measure, launch and first report time.
+Readers SHALL be able to open the last 20 readings on demand. People allowed to record a reading SHALL see a
+labelled input and save control. On a failed read the value or history SHALL show an error, with the value
+unknown. A validation error for the reading value SHALL appear beside the Reading value input and be associated
+with it. The controls SHALL fit a 390 pixel screen.
+
+#### Scenario: A person records a reading
+
+- **WHEN** a goal's team member enters a value for a measure with no reading yet
+- **THEN** the latest reading shows that value, who reported it and when, and opening history includes it
+
+#### Scenario: A configured source has no measure label
+
+- **WHEN** a goal owner enters a CI or command source and tries to save with a blank measure label
+- **THEN** the form asks for that measure's label, keeps the source fields and saves nothing
 
 ### Requirement: Workspace Requests tab
 
@@ -1246,7 +1471,7 @@ see, from one read of `GET /api/v2/workspaces/<ws>/change-requests`, as one list
 "Waiting on me" when anything waits on the person and on "All" otherwise, and a search field ("Search goal, person,
 reason"). A line above it says "<n> decisions waiting on you. <m> waiting on others." ("1 decision …", or "Nothing is
 waiting on you. <m> waiting on others."). Each row SHALL show Request (the goal's title, then what the request changes
-in words, its first change and "and <n> more changes" when there are more, and "your request" or "<requester>'s
+in words, its first change and "and <n> more changes" when there are more, and "your request" ("your request, on your own goal" when the person may also decide it, on a goal they own) or "<requester>'s
 request"), State (the Home's word for it as a status pill), Versions ("Asks for v<n>", "Approved v<n>", "Launched v<n>"
 or "Not approved"), Evidence ("No evidence attached" when the current revision has no link, and the shared evidence
 summary) and Updated (how long ago). A row opens the request in the review drawer (`?review=<goal>.<id>`); its action
@@ -1257,6 +1482,13 @@ evidence on its current revision and the person's `can.approve` is set, never on
 sends the approval through the review's own path, reading the request again first and sending nothing if it changed or
 its evidence was removed meanwhile, and the row then says "Recorded: you approved revision <r>. Not launched yet." (or
 "Not recorded. …"). A row never launches.
+
+Below the existing change-request list, the tab SHALL show a clearly labelled Budget requests section, with a UTC month filter defaulting to this month. It SHALL read `GET .../budget-requests?month=YYYY-MM&limit=50&cursor=<id>`, show only that month's returned records and provide Next page and First page controls when applicable. Each row links to the same record on Spend and names where it was filed. It SHALL never read all months by default.
+
+#### Scenario: Budget requests by month
+
+- **WHEN** a person opens Requests and chooses another month in Budget requests
+- **THEN** the section reads that month only, pages through at most 50 records at a time and opens each record on Spend
 
 #### Scenario: Filters
 
@@ -1290,13 +1522,13 @@ evidence" when so), "Affected goals and
 teams" (the goal and its team, the readable goals it contributes to and the readable goals that depend on or contribute
 to it), "Agents on the new version" (before the launch "Not launched yet: agents stay on v<n> until launch."; after it,
 of the bound sessions the launch's `goal_version` directive reached: how many have it in context, received but not used
-yet, and not reached; "No shared sessions work toward this goal yet." when none; marked "delivery receipt" when any of
-those sessions' machines sent a receipt for it, else "not observed", as in "Evidence class on every agent-status
+yet, and not reached; "No shared sessions work toward this goal yet." when none; marked "Receipt" when any of
+those sessions' machines sent a receipt for it, else "Not observed", as in "Evidence class on every agent-status
 item"), once launched "Connected AI apps" (the apps the reader can see on the Apps tab, a workspace owner every one,
 that Align sent the version the launch made when they read the goals, the `mcp` part's "Goal versions Align sent an
 app are recorded": "<app> (connected by <person>): Align sent it version <n> on <time>", and that Align can't see what
 the app does next; with none, "Align hasn't sent version <n> to a connected app yet" ("an app you connected" for anyone
-but a workspace owner); marked "delivery receipt" when it lists any app, else "not observed"; main #56), "Measured in
+but a workspace owner); marked "Receipt" when it lists any app, else "Not observed"; main #56), "Measured in
 Align" (proposal to
 approval, approval to launch, and approval to the first `applied` receipt of the launch's directive, from server
 timestamps only; "not yet" while there is none), one optional question with a note, "What others said" (other
@@ -1320,7 +1552,7 @@ people's reports, when the read's `sees_all_reports` is set and there are any), 
 #### Scenario: Apps Align sent the launched version
 
 - **WHEN** a workspace owner approves a change that is launched as version 2, one member's app then reads the goals, and the owner's app last read them at version 1
-- **THEN** the owner's card shows "Connected AI apps" marked "delivery receipt" with "<member's app> (connected by <member>): Align sent it version 2 on <time>" and not the owner's own app; before the launch the row is not shown (`apps` is `null`), and once the member disconnects the app it is gone
+- **THEN** the owner's card shows "Connected AI apps" marked "Receipt" with "<member's app> (connected by <member>): Align sent it version 2 on <time>" and not the owner's own app; before the launch the row is not shown (`apps` is `null`), and once the member disconnects the app it is gone
 
 #### Scenario: Follow-up link
 
@@ -1356,6 +1588,25 @@ member's role or remove a member, and let any member leave.
 
 - **WHEN** a role change, removal or leave gets 409 `last_owner`
 - **THEN** the page shows "A workspace needs at least one owner. Make someone else an owner first." and nothing changes
+
+### Requirement: A workspace owner can block model-based goal suggestions
+
+The People tab's sharing restrictions SHALL let a workspace owner block both proposed model choices with
+**Block Model-based goal suggestions (proposed)**. The control SHALL reflect the workspace policy and fit
+at 390 pixels. The device's own consent stays separate. People SHALL display an owner-only
+**Decision service address** field, with a plain validation message beside it. An untouched field SHALL reflect
+the latest retrieved saved address. The CLI SHALL distinguish a current recipient from expired consent and
+state when current policy could not be read.
+
+#### Scenario: Change the workspace choice on a phone
+
+- **WHEN** an owner checks or clears the model suggestions restriction at 390 pixels
+- **THEN** the new setting appears on the checkbox and the page fits the screen.
+
+#### Scenario: An owner saves the decision service address on a phone
+
+- **WHEN** the owner enters or clears the Decision service address at 390 pixels
+- **THEN** the saved address is shown in the field, or the field is empty after removal. Invalid addresses leave the saved value as it was and show how to correct the field.
 
 ### Requirement: Workspace People tab invites
 
@@ -1402,10 +1653,22 @@ teams, and let owners and team leads manage team members, with lead changes rese
 The Sessions tab SHALL list the person's own shared sessions with their usage and controls, and for workspace owners
 everyone's shared sessions with stop and resume, from `GET /api/v2/workspaces/<ws>/sessions`.
 
+Own session rows SHALL include nullable `team_budget_label`: a sentence naming the team budget only while the reader can read that team and it has a budget this UTC month. Other people's rows SHALL omit this field and label. A hidden goal stays unnamed.
+
+#### Scenario: A budget label belongs to the session's person
+
+- **WHEN** a person and a different workspace owner read the same session and its team has a budget this month
+- **THEN** only that person's own row has the budget label, and a month without a budget shows no label
+
 #### Scenario: Own sessions
 
 - **WHEN** a member opens the tab
-- **THEN** each of their sessions shows its title (or repo alias or "<harness> session"), harness, state ("shared", "suspended", "not shared", "ended: device signed out" or "ended: left the workspace", the two ended states with no **Stop agent**, **Resume agent** or **Stop sharing**, only **Stop sharing for good** and **Delete shared history**, and "Stopped; can't be resumed from here" when its agent was stopped), its stop or resume progress ("Stop sent, not yet received", "Stop received by the machine", "Local stop active", "Resume sent, not yet received", "Resumed") marked "delivery receipt" once the machine sent any receipt for it and "not observed" before, the goal it counts under and follows (for a session no longer shared, "Sharing stopped <time>, so nothing more counts" or "Sharing ended <time>, …" for an ended one, never "Counting under: no goal"), and its requests and tokens, with **Stop agent** or **Resume agent**, **Stop sharing** and **Delete shared history**
+- **THEN** each of their sessions shows its title (or repo alias or "<harness> session"), harness, state ("shared", "suspended", "not shared", "ended: device signed out" or "ended: left the workspace", the two ended states with no **Stop agent**, **Resume agent** or **Stop sharing**, only **Stop sharing for good** and **Delete shared history**, and "Stopped; can't be resumed from here" when its agent was stopped), its stop or resume progress ("Stop sent, not yet received", "Stop received by the machine", "Local stop active", "Resume sent, not yet received", "Resumed") marked "Receipt" once the machine sent any receipt for it and "Not observed" before, the goal it counts under and follows (for a session no longer shared, "Sharing stopped <time>, so nothing more counts" or "Sharing ended <time>, …" for an ended one, never "Counting under: no goal"), and its requests and tokens, with **Stop agent** or **Resume agent**, **Stop sharing** and **Delete shared history**
+
+#### Scenario: Earlier bindings
+
+- **WHEN** someone expands "Earlier bindings" for a session they shared
+- **THEN** the list shows closed bindings newest first, with each goal or "No goal", the recorded origin or "Unknown", and when the binding started and ended. A goal they cannot read is unnamed. The workspace owner's list of other people's sessions has no earlier bindings
 
 #### Scenario: A session whose device signed out
 
@@ -1436,6 +1699,11 @@ everyone's shared sessions with stop and resume, from `GET /api/v2/workspaces/<w
 
 - **WHEN** a workspace owner opens the tab
 - **THEN** an "Everyone's shared sessions (workspace owners)" card lists each session's owner, repo alias and harness, and "started <time> · …<the key's last 6 characters>" so two sessions of one person in one repository can be told apart (`scripts/test-v2.mjs` "W3 (ui): each row of the owner's Everyone list ..."), with **Stop agent** or **Resume agent** (`POST .../sessions/<key>/stop` or `/resume`), never titles or usage; a suspended own session shows "The alignment this session counted under was revoked. Pick a goal for it on your machine to resume uploads."
+
+#### Scenario: How the session was bound
+
+- **WHEN** a session is shown in either list
+- **THEN** its current binding reads "Shared by hand", "Folder rule", "After a repo hint", "Alignment", "Switch request accepted", "Past sessions import", "Suggested by an agent", "Suggested by a model" or "Suggested from this machine", as recorded. With no current binding, both lists show "Last binding: <origin label>" for the most recent binding. A binding with null origin reads "Not recorded". A session with no binding history shows no origin label. The owner's list shows the origin label without the binding's goal or directive.
 
 ### Requirement: Workspace Alignments tab
 
@@ -1513,7 +1781,7 @@ form and workspace owners an import.
 ### Requirement: Agent activity on the goal page
 
 The goal page SHALL show an "Agent activity" card from `GET /api/v2/workspaces/<ws>/goals/<goal>/activity`, marked
-with the response's one evidence class ("agent reported", or "not observed" with nothing in the window) and saying
+with the response's one evidence class ("Agent reported", or "Not observed" with nothing in the window) and saying
 "Sessions people shared toward this goal, last 14 days. Counts come from bindings, not from what agents wrote.", with
 Sessions (and how many per harness, as "<n> Claude Code, <n> Codex"), "Reported activity, last 90 min" (what the align
 CLI reported in the last 90 minutes, never "active now") and "Last reported activity" ("None yet" when there is none),
@@ -1526,7 +1794,7 @@ card says what agents are doing: the files are what the sessions' align CLI repo
 #### Scenario: Activity card
 
 - **WHEN** a member of the goal's team opens a goal with two bound sessions, one active, and work signals with paths
-- **THEN** the card is marked "agent reported" and shows "Sessions 2 (1 Claude Code, 1 Codex)", "Reported activity, last 90 min 1", the paths and their own sessions; a reader without the detail sees only the counts, and with no sessions the card is marked "not observed" and says "No shared sessions worked toward this goal in the last 14 days."
+- **THEN** the card is marked "Agent reported" and shows "Sessions 2 (1 Claude Code, 1 Codex)", "Reported activity, last 90 min 1", the paths and their own sessions; a reader without the detail sees only the counts, and with no sessions the card is marked "Not observed" and says "No shared sessions worked toward this goal in the last 14 days."
 
 ### Requirement: Agents on this goal card
 
@@ -1553,9 +1821,9 @@ note, who cancelled it, the counts ("<n> accepted by the developer, <n> delivere
 session its name, "started <time> · …<the key's last 6 characters>" (so two sessions of one person in one repository
 can be told apart) and a pill: pending, accepted by the developer, "delivered, not declined" (an `auto_accepted` accept: the request
 reached the agent and the developer did not decline it by the end of that turn; it never says the agent did it),
-declined, expired, or for a session that ended before it answered "ended: device signed out" or "ended: left the workspace" (its row's `ended_reason`), each with one evidence class: "delivery receipt" for a request the session's machine received and
-has not answered and for one delivered and not declined, "agent reported" for the developer's answer (accepted or
-declined, sent from their machine), "not observed" for one sent with nothing back, expired or ended; with **Cancel** when its
+declined, expired, or for a session that ended before it answered "ended: device signed out" or "ended: left the workspace" (its row's `ended_reason`), each with one evidence class: "Receipt" for a request the session's machine received and
+has not answered and for one delivered and not declined, "Agent reported" for the developer's answer (accepted or
+declined, sent from their machine), "Not observed" for one sent with nothing back, expired or ended; with **Cancel** when its
 `can_cancel` is true.
 
 #### Scenario: A new goal version reloads the card in place
@@ -1576,7 +1844,7 @@ declined, sent from their machine), "not observed" for one sent with nothing bac
 #### Scenario: A checkpoint delivered and not declined
 
 - **WHEN** a checkpoint reached one session's agent and its developer did not decline it by the end of that turn, and another session's developer accepted it
-- **THEN** the request's sessions show "delivered, not declined" marked "delivery receipt" and "accepted by the developer" marked "agent reported"; nothing reads "done by the agent"
+- **THEN** the request's sessions show "delivered, not declined" marked "Receipt" and "accepted by the developer" marked "Agent reported"; nothing reads "done by the agent"
 
 ### Requirement: Hold banner
 
@@ -1598,10 +1866,27 @@ The Spend tab SHALL show token usage and estimated list cost from
 `GET /api/v2/workspaces/<ws>/spend?by=goal|team|session` with a "Group by" choice of By goal, By team and By my
 sessions.
 
+The tab SHALL offer the monthly team CSV export and the team-budget screens specified in `budgets`. The team picker SHALL default to the reader's home team. A budget not set SHALL read "No team budget for this month." The attribution rule SHALL appear once here: goal-bound work counts under the goal's team and work in no goal under the home team recorded when that spending period opened. No shared workspace footer SHALL repeat it. Budget request records, lists and Home rows SHALL show the authenticated filing source specified in `budgets`, including the recorded terminal device and uncertainty about who ran its command, show the full authority sentence and the preserved decisions, and link using `?team=<id>&month=<YYYY-MM>&request=<id>`.
+
+#### Scenario: Budget crossings inform the reader
+
+- **WHEN** a budget reader opens Spend and a team lead returns to Home after a first crossing (`scripts/test-v2.mjs`, "budget screens: Since shows crossings and Needs contains no crossing row")
+- **THEN** Spend states current thresholds and computation time, Home follows Since you last looked's rules, and Needs and its count remain unchanged
+
+#### Scenario: Spend combines budget and export controls
+
+- **WHEN** a person opens Spend with no budget for their default team
+- **THEN** the tab says there is no team budget, offers the selected month's team CSV export and exposes only authorized budget forms
+
 #### Scenario: Usage table
 
 - **WHEN** a member (viewers included) opens the tab
 - **THEN** a table shows, per row, requests, input, output, cache read, cache write and estimated list cost (by the money rule of the change request snapshot, `lib/v2/money.mts`), with the billing basis per row, then "Not bound to a goal" and "Total", the server's note, "Goals you can't see are grouped without names. There is no per-person view.", and a count of unpriced requests when there are any; by my sessions, usage of rolled-up sessions older than 13 months is one "Older sessions (rolled up)" row
+
+#### Scenario: Expand a goal's usage by origin
+
+- **WHEN** a person expands "By sharing source" on a goal row in By goal
+- **THEN** the row shows the number of requests and estimated list cost per origin with the same labels as Sessions. Priced amounts use the goal total's display precision and add up to its rounded value. Round each amount down to that precision, then give one unit each to the largest remainders until they reach the rounded total, in display order when remainders tie. All-unpriced groups and usage rows show "Unknown" for cost and partial estimates say how many requests were unpriced. Rolled-up days have their own "Not recorded (rolled up)" line. Private goals remain grouped without a breakdown. The expanded rows fit at 390 pixels wide.
 
 #### Scenario: Agent time against targets
 
@@ -1632,7 +1917,17 @@ workspace owner sees everyone's.
 #### Scenario: Terminal lines
 
 - **WHEN** a member who is not a viewer opens the tab
-- **THEN** under "Paste into a sh, bash or zsh terminal" it shows a **Claude Code** line, `claude mcp add --transport http --scope user align '<url>'; claude mcp login align`, and a **Codex** line, `codex mcp add align --url '<url>'`, each with its own **Copy**, built by `lib/paste-lines.ts` from the URL alone (single-quoted, never a workspace, team or company name, no hooks and no agent instruction file), and says "For goal context inside Claude Code and Codex sessions, install the align CLI (`align login`, `align install`)."
+- **THEN** under "Paste into a sh, bash or zsh terminal" it shows a **Claude Code** line, `claude mcp add --transport http --scope user align '<url>'; claude mcp login align`, and a **Codex** line, `codex mcp add align --url '<url>'`, each with its own **Copy**, built by `lib/paste-lines.ts` from the URL alone (single-quoted, never a workspace, team or company name, no hooks and no agent instruction file); the align CLI comes after, as "The align CLI without administrator rights" says
+
+#### Scenario: Approve, then check that it worked
+
+- **WHEN** a member who is not a viewer opens the tab
+- **THEN** step 3, "Approve it in Align", says the app opens Align's page "Connect <app> to Align" in the browser, to sign in if it asks, choose this workspace and press **Allow access** (Claude Code asks for `changes:evidence` too; an app that only reads shows **Allow read-only access**), after which the app is listed under Connections; and step 4, "Check that it worked", says to ask Claude Code "Use align to list my goals.", that once Align has served them the connection shows **Last read the goals** with a time, labelled Receipt, and that if it still says "Not seen yet" or the app says Align needs signing in, to run `claude mcp login align` again (first-time tester report: a tester couldn't tell whether the connection worked)
+
+#### Scenario: The align CLI without administrator rights
+
+- **WHEN** `AGENT_RELEASE` names a published release and a member who is not a viewer opens the tab
+- **THEN** step 5 shows the align CLI line: it downloads the pinned tarball, checks its sha256 before anything is installed, installs it with `npm install --global --prefix "$HOME/.local" ./<tarball>` (the person's home folder, so no administrator rights or `sudo`; a plain `npm install -g` fails with EACCES where Node's global folder belongs to root), then runs `"$HOME/.local/bin/align" install` and `"$HOME/.local/bin/align" login` (with `--server '<origin>'` off the hosted server); the step says so, that the device page asks them to press **Look up**, check the code matches the terminal, tick the workspace and press **Approve**, to keep the terminal open until it says "Signed in as" them, and that `align` runs later as `~/.local/bin/align`. Without a release, step 4 ends "For goal context inside Claude Code and Codex sessions, install the align CLI (`align login`, `align install`)."
 
 #### Scenario: A URL Align couldn't have made
 
@@ -1653,7 +1948,7 @@ refuse requests it cannot trust without redirecting.
 #### Scenario: App asks to add evidence
 
 - **WHEN** the request's `scope` names `changes:evidence`
-- **THEN** "What it can do" has the same lines plus "It may also attach links to change requests you can act on, as evidence. Align labels them agent-reported.", and the button reads **Allow access** instead of **Allow read-only access**
+- **THEN** "What it can do" has the same lines plus "It may also attach links to change requests you can act on, as evidence. Align labels them agent reported.", and the button reads **Allow access** instead of **Allow read-only access**
 
 #### Scenario: Choose a workspace and allow
 
@@ -1752,6 +2047,21 @@ pills with their own colors: "accepted by the developer" green, "declined" red a
   "Nobody approves or launches a dependency they can't see" forbids; an unnamed "someone who can see every goal it
   depends on" says the same thing whenever the set is small. No safe wording is chosen yet, so the full set stays.
 
+### Requirement: Deliberate excerpts on Sessions
+
+Sessions SHALL offer a link to shared excerpts and show active excerpts shared by or with the signed-in person.
+Each item SHALL show who shared it, its purpose, and when it expires. Opening the item shows the exact text as
+plain text. Only the sharer sees the revoke action. The workspace sharing controls allow an owner to forbid new
+excerpts and model checks without allowing either on any device. If opening or removing an excerpt from a stale
+list returns 404, Sessions SHALL remove the listing and any open text for that item, refresh the list and explain
+that access ended.
+
+#### Scenario: Read and revoke on a phone
+
+- **WHEN** a named reader opens an excerpt with long text at 390 pixels and the sharer revokes their copy
+- **THEN** the text wraps within the page, the reader has no revoke action, and new reads after revocation cannot
+  return the excerpt. If the reader tries to open it from a stale list, the page removes the item and says access ended
+
 ## Sources
 
 - `proxy.ts`
@@ -1834,3 +2144,22 @@ pills with their own colors: "accepted by the developer" green, "declined" red a
 - `lib/v2/config.ts`
 - `lib/v2/changes.ts`
 - `lib/v2/mail.ts`
+
+
+- `app/app/w/[ws]/spend/budgets.tsx`
+- `app/app/_ui/home/needs.ts`
+- `app/app/_ui/home/since.tsx`
+- `app/app/_ui/home/needs-list.tsx`
+- `scripts/test-budgets.mjs`
+
+### Requirement: Consistent limit changes and sharing disclosures
+
+Both approval views SHALL show before and after values for a changed path anchor, crossing example or safe
+example. The change and counter forms SHALL submit a change to any one of these fields without also editing
+the limit statement. Trust and Privacy SHALL state the same metadata default, recipients, independent settings
+and retention periods. Retention rows SHALL use readable labels.
+
+#### Scenario: An example is the only change
+
+- **WHEN** a person corrects only an example and an approver opens the same request on its goal and in Requests
+- **THEN** both views show the actual example change and are usable on a 390 pixel wide screen
