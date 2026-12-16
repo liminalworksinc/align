@@ -126,9 +126,10 @@ session, for a spending period of that session and a version of that period's go
 as the same stamp. Once sharing stops, stamps not yet sent SHALL stay on the machine.
 
 The server SHALL store the version as unknown when it is older than the period's `goal_version_at_start`, or newer than
-both that version and the latest one the session has a receipt for. The sync SHALL send receipts before stamps. A work item whose version is outside those bounds SHALL be refused. The server can't check that a session really made a commit, so a stamp SHALL
-always read as reported by the developer's machine, and SHALL never replace or hide another session's stamp for that
-commit.
+both that version and the latest one the session has a receipt for. The sync SHALL send receipts before stamps. A work
+item whose version is outside those bounds SHALL be refused. The server can't check that a session really made a commit,
+so a stamp SHALL always read as reported by the developer's machine, and SHALL never replace or hide another session's
+stamp for that commit.
 
 The server SHALL store a patch id only as an HMAC under a key for that workspace, derived from the server secret, which
 is kept outside the database. It SHALL NOT store or log the value it received, and a lookup SHALL compare keyed values.
