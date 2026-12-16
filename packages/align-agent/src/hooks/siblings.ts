@@ -60,6 +60,10 @@ export interface Act {
   d?: string;
   /** commit: HEAD's reflog length when the call was seen; only lines logged after it can confirm the commit. */
   rl?: number;
+  /** commit: the goal version this session had in context when the call was seen (absent: not known). */
+  vc?: number;
+  /** ran, for a commit: the one commit its call made, as HEAD's reflog named it at the verdict (LIM-2510). */
+  k?: string;
   /** Recorded from a Claude Code subagent's tool call (A2-local-3). */
   ag?: 1;
   /** edit, commit: the subagent's id (`agent_id`), so only that agent's next hook takes the call as over (A3-local-5). */

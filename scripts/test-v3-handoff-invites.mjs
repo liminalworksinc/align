@@ -82,7 +82,7 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     await stop();
 
     await start(false, { relay: false });
-    assert.equal(read("PRAGMA user_version")[0].user_version, 39);
+    assert.equal(read("PRAGMA user_version")[0].user_version, 40);
     const r404Api = await request("GET", `/api/v2/v3/relay/handoff-invites/${"A".repeat(43)}`);
     assert.equal(r404Api.status, 404);
     const r404Page = await request("GET", `/app/h/${"A".repeat(43)}`);
@@ -92,7 +92,7 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
 
   await t.test("create -> metadata GET -> atomic accept -> upload & claim, with zero bytes at rest", async () => {
     await start(false, { relay: true });
-    assert.equal(read("PRAGMA user_version")[0].user_version, 39);
+    assert.equal(read("PRAGMA user_version")[0].user_version, 40);
 
     const codePayload = "diff --git a/src/auth.ts b/src/auth.ts\n+export const rateLimit = 60;\n";
     const digest = sha(codePayload);

@@ -1814,6 +1814,21 @@ try {
     check("LIM-2526: an attributable commit uses its changed paths and a reply matching the safe example does not add a finding",
       committed?.root === "commit-paths" && committed.findings?.length === 1 && committed.findings[0].evidence === "git",
       JSON.stringify(committed));
+    // LIM-2510: the same commit's stamp, through the real hook, git, sync, server and lookup.
+    const sha = spawnSync("git", ["-C", cwd, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+    const patch = spawnSync("git", ["-C", cwd, "patch-id", "--stable"], { input: spawnSync("git", ["-C", cwd, "show", sha]).stdout, encoding: "utf8" }).stdout.split(" ")[0];
+    const byCommit = await ws(owner, "GET", `/stamps?commit=${sha}`);
+    const byPatch = await ws(owner, "GET", `/stamps?patch_id=${patch}`);
+    const found = byCommit.json?.stamps?.[0];
+    check("LIM-2510: a commit in a shared session looks up by SHA and by patch id to the goal version the agent had; an unknown one is 404",
+      byCommit.status === 200 && byCommit.json.stamps.length === 1 && found.goal.id === goal.id && found.goal_version === 1 && found.version_current_at
+        && found.harness === "claude-code" && found.evidence_class === "agent_reported" && JSON.stringify(byPatch.json) === JSON.stringify(byCommit.json)
+        && (await ws(owner, "GET", `/stamps?commit=${"0".repeat(40)}`)).status === 404
+        && (await call("GET", `/api/v2/workspaces/${W}/stamps?commit=${sha}`)).status === 401
+        && dbFilesLack(dbFile, patch) && dbFilesLack(dbFile, "Save invoice changes"),
+      `${byCommit.status} ${byCommit.text} ${byPatch.text}`);
+    const local = cli(["stamp", sha]);
+    check("LIM-2510: align stamp answers from this computer", local.code === 0 && local.stdout.includes("version 1"), local.stdout + local.stderr);
     const off = cli(["data-sharing", "results", "off"]);
     const gone = cli(["analysis", "delete", sid]);
     check("LIM-2526: turning sharing off and deleting analysis works under the ban",
@@ -1844,6 +1859,8 @@ try {
       uploaded === 2 && historyGone.status === 204 && serverFindings().length === 0
         && analysisGone.stdout.includes("Analysis deleted.") && !inspect().deletion_pending,
       `${uploaded} ${historyGone.status} ${analysisGone.stdout}`);
+    const afterDelete = await ws(owner, "GET", `/stamps?commit=${sha}`);
+    check("LIM-2510: deleting shared history removes its stamps", afterDelete.status === 404, `${afterDelete.status} ${afterDelete.text}`);
   }
 
   // ======== canaries across everything the agent printed or put into context ========

@@ -46,7 +46,9 @@ step mcp-authority node --test --test-reporter=tap scripts/test-mcp-authority.mj
 step test-admin node scripts/test-admin.mjs
 step invite-races node scripts/test-invite-races.mjs
 step budgets node scripts/test-budgets.mjs
-# The live relay's database rules and approval format against the local agent's own code, and the schema 36 to 37 to 38
+# Stamps against the real domain modules and migrations (no server).
+step stamps node --test --test-reporter=tap scripts/test-stamps.mjs
+# The live relay's database rules and approval format against the local agent's own code, and the schema 36 to 40
 # backup, migrate and restore drill (no server).
 step live-relay-schema node --test --test-reporter=tap scripts/test-v3-live-relay-schema.mjs
 step migration-drill node --test --test-reporter=tap scripts/test-migration-upgrade.mjs
@@ -89,7 +91,7 @@ count "$LOGDIR/test-admin.log" '^test-admin: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/budgets.log" '^test-budgets: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/invite-races.log" '^test-invite-races: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/test-agent-live.log" '^([0-9]+) passed, ([0-9]+) failed$'
-for s in mcp-authority live-relay-schema migration-drill live-relay live-relay-agents handoff-invites; do # node:test steps report "# pass N" and "# fail N"
+for s in mcp-authority stamps live-relay-schema migration-drill live-relay live-relay-agents handoff-invites; do # node:test steps report "# pass N" and "# fail N"
   TAP_PASS="$(sed -nE 's/^# pass ([0-9]+)$/\1/p' "$LOGDIR/$s.log" 2>/dev/null)"
   TAP_FAIL="$(sed -nE 's/^# fail ([0-9]+)$/\1/p' "$LOGDIR/$s.log" 2>/dev/null)"
   if [[ -n "$TAP_PASS" && -n "$TAP_FAIL" ]]; then

@@ -32,6 +32,7 @@ choices and rights you have. "Align", "we" and "us" mean [LEGAL ENTITY]. Write t
 | Connected AI apps | For each app you connect: its name and return address as it gives them, the workspace, when you connected it and last used it, a hash of its refresh token, and the scopes you granted | You and the app <!-- lib/oauth/grants.ts --> |
 | Workspace data (we are processor) | Workspace name, members and their roles, teams, invites (the invitee's email), goals and their versions, alignments, change requests with their notes and decisions, evidence links on change requests, labelled self-reported or agent-reported, and goal snapshots Align computes, directives, and the audit log | People in the workspace <!-- lib/v2/db.ts --> |
 | Shared sessions (we are processor) | For each agent session a person chooses to share: which agent it was (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, or OpenCode), a hashed repository key, an optional repository alias, times, state, the goal it works toward, and token usage with estimated cost | The `align` agent on the person's computer <!-- docs/RETENTION.md --> |
+| Records of agent work (we are processor) | For shared sessions: commit identifiers, a keyed code for each change, a hashed repository id, the goal version the agent had, the model and times. Never code, commands or pull request text | The `align` agent on the person's computer <!-- lib/v2/stamps.ts --> |
 | Work signals (we are processor) | File hashes for edits and claims. Opting in to work signals adds repo-relative file paths, branch names, commit subjects and task or claim labels. People who can read the goal can see those names. Claims expire at one hour and other activity at 24 hours. | The `align` agent <!-- lib/v2/activity.ts --> |
 | Derived findings (proposed, local mode only) | The finding, binding and limit identifiers, goal version, evidence label, keyed digest and turn start time. A separate opt-in sends them to the local server. Only the sharing device can read them, and they expire after 30 days. | The Align agent |
 | Deliberate excerpts (proposed) | The passage, readers, purpose and expiry you confirm. You and the named readers can open it until expiry or revocation, up to seven days. | You, on the machine that shared the session |
@@ -87,6 +88,7 @@ Our full retention schedule is published at [RETENTION.md](../RETENTION.md) and 
 
 - Sign-in sessions: 7 days from last use, never more than 30 days from sign-in. Email codes: 5 minutes.
 - Shared session details: 13 months after the session ends, then only totals with no person attached.
+- Records of agent work: 13 months after the session ends, or until the person who shared it deletes it.
 - Claims expire at one hour and other activity at 24 hours.
 - Derived findings on a local server expire 30 days after the turn started.
 - Shared excerpts expire at the chosen time, up to seven days.

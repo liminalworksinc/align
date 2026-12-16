@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Disposable schema 36 -> 37 -> 38 -> 39, with a WAL-aware backup before each step and a cold restore from each.
+// Disposable schema 36 -> 37 -> 38 -> 39 -> 40, with a WAL-aware backup before each step and a cold restore from each.
 // No server, account, or hosted volume. Each step is the production migrate() under an explicit ALIGN_SCHEMA_MAX.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -15,13 +15,16 @@ const LIB = new URL("../lib/", import.meta.url).href;
 const SOURCE = 36;
 const MID_37 = 37;
 const MID_38 = 38;
-const TARGET = 39;
+const MID_39 = 39;
+const TARGET = 40;
 const RELAY_TABLES = ["v3_relay_requests", "v3_relay_sessions", "v3_standing_rules", "v3_transfer_grants"];
 const LIVE_TABLES = ["v3_approval_key_requests", "v3_approval_keys", "v3_delivery_grants", "v3_handoffs", "v3_person_rules",
   "v3_relay_accounts", "v3_relay_decisions", "v3_relay_seq"];
 const M39_TABLES = ["v3_handoff_invites"];
 // Tables intentionally rebuilt/altered by migration 39 (all other v2_* tables remain byte-for-byte identical).
 const M39_ALTERED_LEGACY = new Set(["v2_sessions", "v2_workspaces"]);
+// Migration 40 only adds this table, so it is left out when comparing everything older.
+const SINCE_39 = new Set([...M39_ALTERED_LEGACY, "v2_stamps"]);
 
 const hook = registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -121,7 +124,7 @@ async function restore(from, dir, version) {
   return file;
 }
 
-test("populated v36 upgrades 36 -> 37 -> 38 -> 39: additive, repeatable, and recoverable from a backup taken before each step", async () => {
+test("populated v36 upgrades 36 -> 37 -> 38 -> 39 -> 40: additive, repeatable, and recoverable from a backup taken before each step", async () => {
   assert.equal(SCHEMA_VERSION, TARGET);
   assert.deepEqual(HARNESSES, CANONICAL_HARNESSES);
   assert.equal(normalizeHarness("claude"), "claude-code");
@@ -179,15 +182,16 @@ test("populated v36 upgrades 36 -> 37 -> 38 -> 39: additive, repeatable, and rec
       migrate();
       const db = openDb().domain;
       verifyDb(db, version);
-      if (version < TARGET) {
+      if (version < MID_39) {
         assert.deepEqual(legacySchema(db), schemaAll);
         assert.deepEqual(snapshot(db), beforeAll);
       } else {
-        assert.deepEqual(legacySchema(db, M39_ALTERED_LEGACY), schemaUnchanged);
-        assert.deepEqual(snapshot(db, M39_ALTERED_LEGACY), beforeUnchanged);
+        assert.deepEqual(legacySchema(db, SINCE_39), schemaUnchanged);
+        assert.deepEqual(snapshot(db, SINCE_39), beforeUnchanged);
+        assert.equal(query(db, "SELECT name FROM sqlite_schema WHERE name='v2_stamps'").length, version >= TARGET ? 1 : 0);
         assert.equal(db.prepare("SELECT members_may_send_handoff_invites FROM v2_workspaces WHERE id='ws_upgrade'").get().members_may_send_handoff_invites, 1);
       }
-      const expected = version >= TARGET
+      const expected = version >= MID_39
         ? [...RELAY_TABLES, ...LIVE_TABLES, ...M39_TABLES].sort()
         : version >= MID_38
           ? [...RELAY_TABLES, ...LIVE_TABLES].sort()
@@ -221,10 +225,12 @@ test("populated v36 upgrades 36 -> 37 -> 38 -> 39: additive, repeatable, and rec
     closeAppDb();
     verifyUpgrade(MID_38); // startup with schema 38 is a no-op
     closeAppDb();
-    // 38 -> 39.
+    // 38 -> 39 -> 40.
+    verifyUpgrade(MID_39);
+    closeAppDb();
     verifyUpgrade(TARGET);
     closeAppDb();
-    verifyUpgrade(TARGET); // startup with schema 39 is a no-op
+    verifyUpgrade(TARGET); // startup with schema 40 is a no-op
     closeAppDb();
     // A lower ceiling refuses the newer file and leaves it as it is.
     process.env.ALIGN_SCHEMA_MAX = String(MID_38);
@@ -279,8 +285,8 @@ test("populated v36 upgrades 36 -> 37 -> 38 -> 39: additive, repeatable, and rec
     migrate();
     const localDefaultDb = openDb().domain;
     verifyDb(localDefaultDb, TARGET);
-    assert.deepEqual(legacySchema(localDefaultDb, M39_ALTERED_LEGACY), schemaUnchanged);
-    assert.deepEqual(snapshot(localDefaultDb, M39_ALTERED_LEGACY), beforeUnchanged);
+    assert.deepEqual(legacySchema(localDefaultDb, SINCE_39), schemaUnchanged);
+    assert.deepEqual(snapshot(localDefaultDb, SINCE_39), beforeUnchanged);
     assert.deepEqual(relayTables(localDefaultDb), [...RELAY_TABLES, ...LIVE_TABLES, ...M39_TABLES].sort());
   } finally {
     closeAppDb();
@@ -352,10 +358,10 @@ test("migration 39 normalizes legacy harnesses, preserves triggers and FKs, enfo
     closeAppDb();
 
     // Upgrade 38 -> 39 via production migrate().
-    process.env.ALIGN_SCHEMA_MAX = String(TARGET);
+    process.env.ALIGN_SCHEMA_MAX = String(MID_39);
     migrate();
     const db = openDb().domain;
-    verifyDb(db, TARGET);
+    verifyDb(db, MID_39);
 
     // 1. v2_sessions rows, indexes, dispatch triggers, 6 harnesses, and capability columns.
     const existingSessions = query(db, "SELECT session_key, harness, enforcement_tier, metering_fidelity, bypasses_pre_tool_json FROM v2_sessions ORDER BY session_key");
@@ -443,7 +449,7 @@ test("migration 39 normalizes legacy harnesses, preserves triggers and FKs, enfo
     db.prepare("DELETE FROM v2_workspaces WHERE id='ws_other'").run();
     assert.equal(db.prepare("SELECT count(*) AS n FROM v3_handoff_invites WHERE id='hi_other'").get().n, 0);
 
-    verifyDb(db, TARGET);
+    verifyDb(db, MID_39);
   } finally {
     closeAppDb();
     for (const [key, value] of Object.entries(env)) {

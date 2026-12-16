@@ -61,6 +61,8 @@ jobs:
         run: node scripts/test-invite-races.mjs
       - name: Budget tests
         run: node scripts/test-budgets.mjs
+      - name: Stamp tests
+        run: node --test --test-reporter=tap scripts/test-stamps.mjs
       - name: Live relay schema tests
         run: node --test --test-reporter=tap scripts/test-v3-live-relay-schema.mjs
       - name: Migration upgrade drill

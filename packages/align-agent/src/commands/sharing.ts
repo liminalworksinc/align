@@ -22,7 +22,7 @@ import {
   stoppedByPerson,
   stopSharing,
 } from "../share.ts";
-import { RESULTS_PREVIEW, signalsPreview } from "../shared/analysis.ts";
+import { COMMITS_PREVIEW, RESULTS_PREVIEW, signalsPreview } from "../shared/analysis.ts";
 import { gitInfo, manualShareOrigin } from "../shared/anchors.ts";
 import { STOP_HOLDS_NO_SHARE } from "../shared/ended.ts";
 import { clean, keptHoldsNote, otherWorkspaceWords, outOfReachWords, stoppedForGoodWords } from "../shared/envelope.ts";
@@ -65,6 +65,7 @@ async function shareDir(ctx: Ctx, folder: string, wsRef: string | undefined, goa
   out(`\`::align unshare\` keeps a single session private. Sessions that are already running are not changed${pastDays === null ? "" : ", apart from the past sessions listed below"}.`);
   out("Sent per session: harness, a keyed repo hash, start time, binding epochs, per-request token counts with model, basis and");
   out(`estimated list cost. Never sent: prompts, responses, tool input or output${signals ? "" : ", paths, branch names"}.`);
+  out(COMMITS_PREVIEW);
   out(signalsPreview(signals));
   out(RESULTS_PREVIEW);
   const prev = matchRule(readRules(ctx.home), dir);

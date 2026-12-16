@@ -51,7 +51,7 @@ import { queueSteering, steeringLine, unsharedNote, type UnsharedDigest } from "
 import { budgetNotes, claimBudgetNotes } from "../shared/budget-notes.ts";
 import type { DriftFile, FeedFile, GoalSnapshot, Harness, HoldLatch, HotRequest, HotState, InjectedState, Latch, MeFile, TeamAsks } from "../shared/types.ts";
 import { collisions, commitSubject, crossOverlap, display, editedPaths, liveGoalId, rawActs, readPaths, record, shellWrites, siblingChanges, siblingNews, activityHot, type Act, type StartingShare } from "./siblings.ts";
-import { changedSince, changedSinceToolStart, COMMIT, commitMade, expectations, explainer, reflogMark, settle, shows, type SettleBy } from "./evidence.ts";
+import { changedSince, changedSinceToolStart, COMMIT, commitMade, commitVerdict, expectations, explainer, reflogMark, settle, shows, type SettleBy } from "./evidence.ts";
 import { markPrivate } from "./private.ts";
 import {
   commandUncounted,
@@ -1188,7 +1188,8 @@ function siblingEdits(home: string, harness: Harness, lid: string, input: HookIn
     markUnshared(home, harness, lid, input);
     return {};
   }
-  const goalId = liveGoalId(hot, readInjected(home, lid));
+  const injected = readInjected(home, lid);
+  const goalId = liveGoalId(hot, injected);
   if (!goalId) return {};
   const cwd = input.cwd || hot.cwd;
   const agent = typeof input.agent_id === "string" && input.agent_id ? input.agent_id.slice(0, 64) : null;
@@ -1226,7 +1227,9 @@ function siblingEdits(home: string, harness: Harness, lid: string, input: HookIn
   // the command's exit status; its PostToolUse (or PostToolUseFailure) checks, else its evidence.
   if (subject) {
     const mark = cwd ? reflogMark(cwd) : null;
-    acts.push({ t: "commit", at, s: subject, g, ...captured, ...u, ...(post && id ? { c: 1 as const } : {}), ...(cwd ? { d: cwd, ...(mark !== null ? { rl: mark } : {}) } : {}), ...ag });
+    // The version this session was last given, read before this call delivers any change that is waiting.
+    const vc = injected?.goal_id === g && Number.isSafeInteger(injected.goal_version) ? { vc: injected.goal_version as number } : {};
+    acts.push({ t: "commit", at, s: subject, g, ...vc, ...captured, ...u, ...(post && id ? { c: 1 as const } : {}), ...(cwd ? { d: cwd, ...(mark !== null ? { rl: mark } : {}) } : {}), ...ag });
   }
   // Another person (or a claim) on this file: one note, never a hold, since nothing local gets overwritten.
   const cross = crossOverlap(home, lid, hot.share.workspace_id, goalId, [...files, ...shell], cwd);
@@ -1330,7 +1333,7 @@ export function postToolUse(home: string, harness: Harness, input: HookInput, fa
       if (a.t === "edit" && a.sh && a.p) {
         const made = (a.v ? shows(a.p, a.v) : !failed && changedSince(a)) && !(explains ??= explainer(home, lid))(a);
         acts.push({ t: made ? "ran" : "failed", at, u, p: a.p });
-      } else if (a.t === "commit") acts.push({ t: commitMade(a, !failed) ? "ran" : "failed", at, u, p: COMMIT });
+      } else if (a.t === "commit") acts.push(commitMade(a, !failed) ? commitVerdict(a, at) : { t: "failed", at, u, p: COMMIT });
     }
   }
   record(home, lid, acts);

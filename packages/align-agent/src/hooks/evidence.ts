@@ -514,10 +514,21 @@ function committed(dir: string, subject: string, at: string, mark?: number): boo
   return matchingCommits(dir, subject, at, mark).length > 0;
 }
 
+/** Every commit `a`'s call could have made, when its reflog mark still says which lines came after it. */
+export function commitCandidates(a: Act): string[] {
+  if (a.t !== "commit" || a.rl === undefined || !a.d || !a.s || (reflogMark(a.d) ?? -1) < a.rl) return [];
+  return matchingCommits(a.d, a.s, a.at, a.rl);
+}
+
+/** The verdict that `a`'s call made its commit, naming the commit when only one can be it. */
+export function commitVerdict(a: Act, at: string): Act {
+  const k = attributedCommit(a);
+  return { t: "ran", at, u: a.u, p: COMMIT, ...(k ? { k } : {}) };
+}
+
 /** Limit checks need one attributable commit and its paths, not just a subject that appeared in the reflog. */
 export function attributedCommit(a: Act): string | null {
-  if (a.t !== "commit" || a.rl === undefined || !a.d || !a.s || (reflogMark(a.d) ?? -1) < a.rl) return null;
-  const matches = matchingCommits(a.d, a.s, a.at, a.rl);
+  const matches = commitCandidates(a);
   return matches.length === 1 && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(matches[0]) ? matches[0] : null;
 }
 
@@ -562,7 +573,7 @@ export function settle(home: string, lid: string, when: SettleBy, record: (acts:
     const over = when.by === "final" || (when.by === "hook" && age >= GRACE_MS && (a.ai ?? null) === when.agent);
     if (a.c && !(over || (when.by === "pass" && age >= NO_VERDICT_MS))) continue;
     const made = edit ? shows(a.p as string, a.v as Expect) && !(explains ??= explainer(home, lid))(a) : committed(a.d as string, a.s as string, a.at, a.rl);
-    if (made) out.push({ t: "ran", at, u: a.u, p: edit ? a.p : COMMIT });
+    if (made) out.push(edit ? { t: "ran", at, u: a.u, p: a.p } : commitVerdict(a, at));
     else if (over) out.push({ t: "failed", at, u: a.u, p: edit ? a.p : COMMIT });
   }
   if (out.length) record(out);

@@ -188,6 +188,23 @@ CREATE TABLE IF NOT EXISTS repo_aliases (
   alias TEXT NOT NULL,
   PRIMARY KEY(workspace_id, repo_root)
 );
+-- LIM-2510: one row per commit a shared, goal-bound session made. uploaded: 0 waiting, 1 sent, 2 the server refused it.
+CREATE TABLE IF NOT EXISTS stamps (
+  local_id TEXT NOT NULL,
+  commit_sha TEXT NOT NULL,
+  workspace_id TEXT NOT NULL,
+  repo_id TEXT NOT NULL,
+  patch_id TEXT,
+  epoch_id TEXT NOT NULL,
+  goal_id TEXT NOT NULL,
+  goal_version INTEGER,
+  model TEXT,
+  at TEXT NOT NULL,
+  ambiguous INTEGER NOT NULL DEFAULT 0,
+  uploaded INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (local_id, commit_sha)
+);
+CREATE INDEX IF NOT EXISTS stamps_by_commit ON stamps(commit_sha);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS analysis_jobs (
   local_id TEXT NOT NULL,

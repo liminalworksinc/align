@@ -2,7 +2,7 @@
 // Hook-safe: imports only node:fs, node:path, node:crypto (via shared/*). Never touches network or credentials.
 import fs from "node:fs";
 import path from "node:path";
-import { RESULTS_PREVIEW, signalsPreview } from "../shared/analysis.ts";
+import { COMMITS_PREVIEW, RESULTS_PREVIEW, signalsPreview } from "../shared/analysis.ts";
 import { gitInfo, manualShareOrigin } from "../shared/anchors.ts";
 import { endedWhyWords, latchWayOut, shareAgainWords, STOP_HOLDS_NO_SHARE } from "../shared/ended.ts";
 import {
@@ -555,6 +555,7 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
             replaces ? `  This replaces the current rule (${replaces}).` : "",
             `  ${already ? "This session is already shared." : hot?.prior_share?.stopped ? "This session stays private: its sharing was stopped (or its history deleted)." : endedUnread(hot) ? DIR_UNREAD : "This session is shared too."} Forks stay private. \`::align unshare\` keeps one session private.`,
             `  Sent per session: harness, a keyed repo hash, start time, an epoch, and per-request token counts with model, basis and estimated list cost.`,
+            `  ${COMMITS_PREVIEW}`,
             `  ${signalsPreview(signals)}`,
             `  ${RESULTS_PREVIEW}`,
             `  This share sends no prompts, replies, tool input, tool output or file contents.`,
@@ -584,6 +585,7 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
           `  Workspace: ${feed?.workspace_name || "your default workspace"}`,
           `  Goal: ${goal ? `${goal.title}${before ? " (the goal it had before)" : goal === ruleGoal ? " (this folder's rule's goal)" : ""}` : "none (unallocated)"}; counts from ${from}.${goal ? heldNote(goal) : ""}`,
           `  Sent: harness, a keyed repo hash, start time, an epoch, and per-request token counts with model, basis and estimated list cost.`,
+          `  ${COMMITS_PREVIEW}`,
           `  ${signalsPreview(signals)}`,
           `  ${RESULTS_PREVIEW}`,
           `  This share sends no prompts, replies, tool input, tool output or file contents.`,

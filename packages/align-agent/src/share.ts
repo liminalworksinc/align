@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import type { Ctx } from "./context.ts";
 import { kvGet, kvSet, LEGACY_OUTBOX_KINDS, nowIso, tx } from "./db.ts";
+import { COMMITS_PREVIEW } from "./shared/analysis.ts";
 import { repoKey, sessionKey } from "./keys.ts";
 import path from "node:path";
 import { endEpochs, getSession, sessionCwds, type SessionRow } from "./ledger.ts";
@@ -134,6 +135,7 @@ export function renderPreview(p: SharePlan): string {
     `  Repository key (a hash), alias: ${p.put_body.repo_alias ?? "none"}`,
     `  Goal binding recorded from ${p.starts_at}.`,
     `  Usage includes the model, token counts and estimated cost for ${p.rows_now} completed requests, plus new requests as they finish.`,
+    `  ${COMMITS_PREVIEW}`,
     "Never sent: prompts, responses, tool input or output, absolute repo path, file contents, transcript text.",
     p.unfinalized_now ? `${p.unfinalized_now} unfinished request rows stay local until they finish.` : "",
   ]
@@ -265,6 +267,7 @@ export function forgetShare(ctx: Ctx, lid: string): void {
   tx(ctx.db, () => {
     ctx.db.prepare("UPDATE requests SET uploaded=0, epoch_id=NULL WHERE local_id=?").run(lid);
     ctx.db.prepare("DELETE FROM epochs WHERE local_id=?").run(lid);
+    ctx.db.prepare("DELETE FROM stamps WHERE local_id=?").run(lid);
     ctx.db.prepare("DELETE FROM shares WHERE local_id=?").run(lid);
     ctx.db.prepare("DELETE FROM notices WHERE local_id=?").run(lid);
     ctx.db.prepare("DELETE FROM outbox WHERE local_id=? AND kind='delete_session'").run(lid);

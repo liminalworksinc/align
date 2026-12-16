@@ -6,7 +6,8 @@ volume snapshots in `fly.toml`. The contract is the "Data retention" requirement
 
 By default, Align stores no prompt text, tool output or messages on the server. The `align` agent shares a session's harness, a
 hashed repository key, an optional repository alias, its times and state, its goal binding and its token usage and
-estimated cost. It sends no title.
+estimated cost. For each commit the session makes it also shares the commit's identifier, a code for the change and the
+goal version the agent had. It sends no title.
 
 ## The schedule
 
@@ -18,6 +19,7 @@ estimated cost. It sends no title.
 | Shareable handoff invites (`v3_handoff_invites`, when `ALIGN_V3_RELAY=1`): metadata only (action, summary, SHA-256 digest, byte count, zero code bytes at rest) | Up to 72 hours until accepted or expired | Bound to a workspace invite (`v2_invites`); unused expired invites and their handoff-invite metadata are deleted 7 days after expiry, or on workspace purge. |
 | Teammate Inbox approval keys (`v3_approval_keys`), key registration requests (`v3_approval_key_requests`), standing person rules (`v3_person_rules`), and used approval nonces (`v3_relay_decisions`) | Active `v3_approval_keys`: until revoked or account deleted. `v3_approval_key_requests`: 1 day past expiry. `v3_person_rules`: while active, then 30 days after revocation once unreferenced. `v3_relay_decisions`: 7 days. | Deleted by the daily retention job once past their window (1 day for closed/expired key requests, 7 days for used approval records, 30 days for revoked rules once no handoff references them) or with the account/workspace. |
 | Shared sessions: harness, hashed repo key, repo alias, times, state, goal binding, binding periods, usage (model, tokens, estimated cost), the person who shared it | 13 months after the session ends: when sharing stopped, or else its last activity (its last upload, binding change or update) | Rolled up into totals per workspace, goal, UTC day, model and billing basis, with no person and no session. The raw rows (session, binding periods, usage, directive deliveries and receipts) are deleted |
+| Records of agent work for shared sessions: each commit's identifier, a keyed code for its change, a hashed repository id, the goal version the agent had, the model and the time (migration 40) | 13 months after the session ends, or until the person who shared it deletes its shared history | Deleted with the session. No total is kept |
 | Change-request evidence links (kind, URL, label, who added it, person or agent) and the snapshot Align records with each revision (the goal's 30-day spend, bound sessions, last activity) | The life of the change request | Deleted with the workspace. Whoever added a link becomes "Former member #n" like the rest of their rows |
 | Launch expectations and their outcome history (migration 28), including corrections, notes and evidence links | The life of the change request | Deleted with the request or workspace. The launcher and reporters become "Former member #n" like the rest of their rows |
 | Self-reported measure readings (migration 28), including value, observation time, who recorded it and when | The life of the goal, including readings for measures removed from later versions | Deleted with the goal or workspace. The reporter becomes "Former member #n" like the rest of their rows |

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Added stamps: for each commit a shared session makes, the `align` agent records which goal version it had in context. `align stamp <commit>` answers from this computer, and `align stamp pr` prints one line about the branch to paste into a pull request. A workspace member can look a commit up on the server if they can read the goal (schema 40).
+- Sharing a session now also sends, for each commit it makes, the commit's SHA, a code for its change (stored only in a keyed form), the goal version, the model and the time. The share previews and `align data-sharing` say so. Commit subjects, paths, branches and titles are never part of it.
+
 ## 2026-12-14: align CLI 0.4.0
 
 - Bumped the `align` CLI to `0.4.0`. It adds `align audit` (below). The published release, the Homebrew formula, the pinned installer version and the site's release links still point at `agent-v0.3.0` until `agent-v0.4.0` is published with its checksums.

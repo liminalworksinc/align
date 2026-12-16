@@ -26,6 +26,7 @@ import { ADVANCED_HELP, commandHelp, distDir, err, HELP, out, personPresent, Usa
 import { cmdConfig, cmdDataSharing, cmdLatch, cmdRequests } from "./commands/governance.ts";
 import { cmdAnalysis, cmdAsks, cmdExcerpt, cmdGoals, cmdSessions, cmdTeam } from "./commands/sessions.ts";
 import { cmdBind, cmdDeleteHistory, cmdRules, cmdShare, cmdStopSharing } from "./commands/sharing.ts";
+import { cmdStamp } from "./commands/stamp.ts";
 import { cmdAllocation, cmdBudget, cmdSteering, gapWords } from "./commands/spend.ts";
 
 export { deviceTag, gapWords };
@@ -189,6 +190,8 @@ export async function main(argv: string[]): Promise<void> {
         return await cmdUninstall(ctx, rest);
       case "sync":
         return await cmdSync(ctx, rest);
+      case "stamp":
+        return cmdStamp(ctx, rest);
       default:
         throw new UsageError(`unknown command "${cmd}"\n\n${CLI_HELP}`);
     }

@@ -141,6 +141,9 @@ export class FakeServer {
   /** AskView per workspace, as `GET /api/v2/workspaces/:ws/asks` returns them (the reader's `can` flags included). */
   asks = new Map<string, (Ask & { can: Record<string, boolean> })[]>();
   usage = new Map<string, any>();
+  /** Stamps as received (LIM-2510), each with how many receipts of its session had arrived before it. */
+  stamps: any[] = [];
+  stampsUnavailable = false;
   /** The answer to `GET …/allocation` (one week); unset: no shared agent time, every active goal with its target. */
   allocationWeek: unknown = null;
   /** Session keys whose history was deleted (on the web or by a device): a later DELETE gets 410 history_deleted. */
@@ -587,7 +590,7 @@ export class FakeServer {
         const list = (this.asks.get(m[1]) || []).filter((a) => (!state || a.state === state) && (!team || a.team.id === team));
         return send(200, { version: v, asks: list }, { etag: `"${v}"` });
       }
-      m = /^\/api\/v2\/workspaces\/([^/]+)\/sessions\/([^/]+)(\/(epochs|usage|stop-sharing|work-signals|analysis|model-check|excerpts))?$/.exec(p);
+      m = /^\/api\/v2\/workspaces\/([^/]+)\/sessions\/([^/]+)(\/(epochs|usage|stop-sharing|work-signals|analysis|stamps|model-check|excerpts))?$/.exec(p);
       if (m) {
         const [, ws, key, , sub] = m;
         // As the server: a workspace this device's person is no longer a member of is out of reach.
@@ -714,6 +717,11 @@ export class FakeServer {
           if (sess.state === "suspended") sess.state = "shared";
           const { session_key: _k, root_turn: _r, cause: _c, ...wire } = epoch;
           return send(200, wire);
+        }
+        if (sub === "stamps") {
+          if (this.stampsUnavailable) return send(409, { error: "stamps_unavailable" });
+          for (const s of body.stamps) this.stamps.push({ ...s, session_key: key, receipts: this.receipts.filter((r) => r.session_key === key).length });
+          return send(200, { accepted: body.stamps.length, duplicates: 0, refused: [] });
         }
         if (sub === "usage") {
           const refuse = this.usageRefuse?.(Array.isArray(body?.rows) ? body.rows : []);
