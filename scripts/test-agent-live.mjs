@@ -199,6 +199,7 @@ const agentEnv = {
   ALIGN_HOME: alignHome,
   CLAUDE_CONFIG_DIR: claudeDir,
   CODEX_HOME: path.join(home, ".codex"),
+  CLAUDE_CODE_ENTRYPOINT: "cli", // a person in Claude Code, as its hooks are told
   ALIGN_NO_BROWSER: "1",
   ALIGN_NO_AUTOSTART: "1",
   ALIGN_SERVER: BASE,

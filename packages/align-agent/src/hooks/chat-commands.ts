@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { RESULTS_PREVIEW, signalsPreview } from "../shared/analysis.ts";
 import { gitInfo, manualShareOrigin } from "../shared/anchors.ts";
-import { answerCommits, COMMITS_KEPT, COMMITS_LIMITS, COMMITS_OFF, COMMITS_ON, COMMITS_PREVIEW, commitsAccepted, commitsJustShown, commitsLine, commitsUnanswered, noteCommitsShown, runByProgram } from "../shared/commits-notice.ts";
+import { answerCommits, canAcceptHere, COMMITS_KEPT, COMMITS_LIMITS, COMMITS_OFF, COMMITS_ON, COMMITS_PREVIEW, commitsAccepted, commitsJustShown, commitsLine, commitsUnanswered, noteCommitsShown, runByProgram } from "../shared/commits-notice.ts";
 import { endedWhyWords, latchWayOut, shareAgainWords, STOP_HOLDS_NO_SHARE } from "../shared/ended.ts";
 import {
   clean,
@@ -431,28 +431,29 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
       if (!ws) return "Align: which workspace? Run `align data-sharing commits --workspace <name>` in a terminal.";
       const name = clean(ws.name, 80);
       const choice = arg.toLowerCase();
-      const person = !runByProgram();
-      if (choice === "yes" && !person) return "Align: only a person can accept this, in their own session or with `align data-sharing commits on` in their terminal. Nothing changed.";
       if (choice === "yes" && commitsAccepted(home, ws.id) !== null) return `Align: already on for what this computer shares with ${name}. \`::align commits no\` turns it off.`;
+      const here = canAcceptHere(harness);
+      const inTerminal = `\`align data-sharing commits on --workspace "${name}"\``;
+      if (choice === "yes" && !here) return `Align: nothing changed. Only a person can accept this, and Align can't tell here that a person is typing. Run ${inTerminal} in your own terminal.`;
       if (choice === "yes" && commitsJustShown(home, ws.id)) {
         answerCommits(home, ws.id, true);
         return `Align: ${COMMITS_ON} ${name}. \`::align commits no\` turns it off.`;
       }
       if (choice === "no") {
         // Turning it off always works; a question no person has answered stays open.
-        if (person || !commitsUnanswered(home, ws.id)) answerCommits(home, ws.id, false);
+        if (!runByProgram() || !commitsUnanswered(home, ws.id)) answerCommits(home, ws.id, false);
         return `Align: ${COMMITS_OFF} ${name}. What you share otherwise is unchanged. ${COMMITS_KEPT}`;
       }
       if (choice && choice !== "yes") return "Align: usage is `::align commits`, `::align commits yes` or `::align commits no`.";
       const now = commitsAccepted(home, ws.id) !== null ? "On: you accepted this." : commitsUnanswered(home, ws.id) ? "Not answered: nothing is recorded." : "Off: you said no, so nothing is recorded.";
-      if (person) noteCommitsShown(home, ws.id);
+      if (here) noteCommitsShown(home, ws.id);
       return [
         choice === "yes" ? "Align: read this first. Nothing has changed yet." : "",
         `Align can record commits for what this computer shares with ${name}.`,
         `  ${COMMITS_PREVIEW}`,
         `  ${COMMITS_LIMITS}`,
         `  ${now}`,
-        "Type `::align commits yes` to accept or `::align commits no` to decline. Declining changes nothing else you share.",
+        `${here ? "Type `::align commits yes` to accept" : `To accept, run ${inTerminal} in your own terminal,`} or type \`::align commits no\` to decline. Declining changes nothing else you share.`,
       ]
         .filter(Boolean)
         .join("\n");

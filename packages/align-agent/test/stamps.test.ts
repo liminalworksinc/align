@@ -21,7 +21,7 @@ async function world() {
   const fake = new FakeServer();
   await fake.start();
   cleanups.push(() => fake.stop());
-  const t = makeEnv({ ALIGN_SERVER: fake.url, ALIGN_DEVICE_POLL_SCALE_MS: "10", ALIGN_OUTBOX_MAX_BACKOFF_MS: "200" });
+  const t = makeEnv({ CLAUDE_CODE_ENTRYPOINT: "cli", ALIGN_SERVER: fake.url, ALIGN_DEVICE_POLL_SCALE_MS: "10", ALIGN_OUTBOX_MAX_BACKOFF_MS: "200" });
   cleanups.push(() => t.cleanup());
   assert.equal((await runCli(t, ["login", "--name", "Test Mac"])).code, 0);
   return { fake, t };
@@ -512,7 +512,7 @@ describe("the notice about commits", () => {
     const { s } = await ruled(t, repo);
     const program: TestEnv = { ...t, env: { ...t.env, CLAUDE_CODE_ENTRYPOINT: "sdk-cli" } };
     assert.match(typed(program, s, "::align commits"), /fingerprint of the change/);
-    assert.match(typed(program, s, "::align commits yes"), /only a person can accept/);
+    assert.match(typed(program, s, "::align commits yes"), /Only a person can accept/);
     assert.match(typed(t, s, "::align commits yes"), /read this first/, "what a program was shown, no person has read");
     typed(program, s, "::align commits no");
     const r = await runCli(t, ["data-sharing", "commits", "off"]);
@@ -523,6 +523,24 @@ describe("the notice about commits", () => {
     accept(t, s);
     assert.equal((await runCli(t, ["data-sharing", "commits", "off"])).code, 0);
     assert.equal(answers(t).workspaces.ws_acme.yes, false, "turning off what is on always works");
+  });
+
+  test("in Codex, or where Claude Code does not say how it was started, a typed yes accepts nothing and names the terminal command", async () => {
+    const { t } = await world();
+    const repo = repoIn(t, "codex");
+    oldRule(t, repo);
+    const { s } = await ruled(t, repo);
+    const unnamed = { ...t.env };
+    delete unnamed.CLAUDE_CODE_ENTRYPOINT;
+    for (const [harness, env] of [["codex", t.env], ["claude", unnamed]] as const) {
+      const say = (text: string) => spawnSync(process.execPath, [HOOK, harness, "UserPromptSubmit"], { input: JSON.stringify({ session_id: s.sid, cwd: s.cwd, prompt_id: `p${++calls}`, prompt: text }), env, encoding: "utf8", timeout: 10_000 }).stdout;
+      const shown = say("::align commits");
+      assert.match(shown, /fingerprint of the change/, harness);
+      assert.match(shown, /run `align data-sharing commits on --workspace/);
+      assert.doesNotMatch(shown, /::align commits yes/);
+      for (let i = 0; i < 2; i++) assert.match(say("::align commits yes"), /nothing changed.*in your own terminal/);
+      assert.equal(fs.existsSync(path.join(t.home, "commits-notice.json")), false);
+    }
   });
 
   test("stamps waiting when another person signs in are not sent under their answer", async () => {
