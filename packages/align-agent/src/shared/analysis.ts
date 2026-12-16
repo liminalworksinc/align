@@ -60,7 +60,7 @@ export const RESULTS_PREVIEW = "Derived findings stay on this machine with hoste
 
 /** What each commit of a shared session sends (LIM-2510). Every share preview says it. */
 export const COMMITS_PREVIEW =
-  "Each commit the session makes: its SHA, a code for its change (Align stores only a keyed form), a hashed repository id, the goal version the agent had, the model and the time. A SHA identifies the commit to anyone who can read the repository.";
+  "Each commit the session makes: its SHA, a code for its change (Align stores only a keyed form), the goal version the agent had, the model and the time. A SHA identifies the commit to anyone who can read the repository.";
 
 export function signalsPreview(enabled: boolean): string {
   return enabled

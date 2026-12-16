@@ -13,7 +13,6 @@ export interface StampRow {
   local_id: string;
   commit_sha: string;
   workspace_id: string;
-  repo_id: string;
   patch_id: string | null;
   epoch_id: string;
   goal_id: string;
@@ -39,7 +38,7 @@ export function patchId(top: string, sha: string): string | null {
   try {
     const diff = execFileSync(
       "git",
-      ["-C", top, "-c", "core.quotePath=true", "diff-tree", "-p", "--root", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--diff-algorithm=myers", "-U3", "--src-prefix=a/", "--dst-prefix=b/", sha, "--"],
+      ["-C", top, "-c", "core.quotePath=true", "diff-tree", "-p", "--root", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--diff-algorithm=myers", "-U3", "--inter-hunk-context=0", "--indent-heuristic", "--src-prefix=a/", "--dst-prefix=b/", sha, "--"],
       { timeout: GIT_MS, maxBuffer: 32 << 20, stdio: ["ignore", "pipe", "ignore"] },
     );
     const id = execFileSync("git", ["-C", top, "patch-id", "--stable"], { input: diff, encoding: "utf8", timeout: GIT_MS, stdio: ["pipe", "pipe", "ignore"] }).split(" ")[0].trim();
@@ -68,7 +67,7 @@ export function collectStamps(ctx: Ctx): number {
   }
   const known = ctx.db.prepare("SELECT 1 FROM stamps WHERE local_id=? AND commit_sha=?");
   const insert = ctx.db.prepare(
-    "INSERT OR IGNORE INTO stamps(local_id, commit_sha, workspace_id, repo_id, patch_id, epoch_id, goal_id, goal_version, model, at, ambiguous) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+    "INSERT OR IGNORE INTO stamps(local_id, commit_sha, workspace_id, patch_id, epoch_id, goal_id, goal_version, model, at, ambiguous) VALUES(?,?,?,?,?,?,?,?,?,?)",
   );
   let n = 0;
   for (const { lid, acts, verdicts } of sessions) {
@@ -87,7 +86,7 @@ export function collectStamps(ctx: Ctx): number {
       // A period this machine has not recorded yet, or one for another goal, can't say what the commit counted toward.
       if (!epoch || epoch.goal_id !== a.g || epoch.workspace_id !== share.workspace_id || !repo) continue;
       const shared = sessions.some((o) => o.lid !== lid && o.acts.some((b) => b.t === "commit" && b.s === a.s && verdictFor(b, o.verdicts) !== false && commitCandidates(b).includes(sha)));
-      insert.run(lid, sha, share.workspace_id, repo.repo_id, shared ? null : patchId(repo.toplevel, sha), epoch.epoch_id, a.g, a.vc ?? null, modelBefore(ctx, lid, a.at), a.at, shared ? 1 : 0);
+      insert.run(lid, sha, share.workspace_id, shared ? null : patchId(repo.toplevel, sha), epoch.epoch_id, a.g, a.vc ?? null, modelBefore(ctx, lid, a.at), a.at, shared ? 1 : 0);
       n++;
     }
   }
@@ -123,7 +122,6 @@ export async function uploadStamps(ctx: Ctx): Promise<number> {
       const stamps = rows.map((r) => ({
         commit: r.commit_sha,
         patch_id: r.patch_id,
-        repo_id: r.repo_id,
         epoch_id: r.epoch_id,
         goal_id: r.goal_id,
         goal_version: r.goal_version,

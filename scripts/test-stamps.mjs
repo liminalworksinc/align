@@ -43,18 +43,17 @@ const db = await import("../lib/v2/db.ts");
 const { memberPrincipal } = await import("../lib/v2/workspaces.ts");
 const { ingestStamps, lookupStamps } = await import("../lib/v2/stamps.ts");
 const { deleteSession } = await import("../lib/v2/sessions.ts");
-const { runRetention } = await import("../lib/v2/retention-core.mts");
+const { pseudonymise, runRetention } = await import("../lib/v2/retention-core.mts");
 const { purgeWorkspace } = await import("../lib/v2/core.mts");
 
-const T0 = "2030-01-10T00:00:00.000Z";
-const AT = "2030-01-10T01:00:00.000Z";
+const T0 = "2025-01-10T00:00:00.000Z";
+const AT = "2025-01-10T01:00:00.000Z";
 const sha = (c) => c.repeat(40);
-const REPO = "ab".repeat(16);
 const KEY = { dev: "d".repeat(43), ann2: "e".repeat(43), secret: "f".repeat(43), other: "g".repeat(43) };
 const device = (user, deviceId, ...ws) => ({ kind: "device", user: { id: user }, deviceId, deviceName: deviceId, grants: new Set(ws) });
 const DEV = device("dev", "d_dev", "ws_a", "ws_b");
 const pp = (who, ws = "ws_a") => memberPrincipal(ws, who);
-const stamp = (c, over = {}) => ({ commit: sha(c), patch_id: null, repo_id: REPO, epoch_id: "ep_dev", goal_id: "g_shipgoal", goal_version: 3, model: "claude-opus-5-5", at: AT, ...over });
+const stamp = (c, over = {}) => ({ commit: sha(c), patch_id: null, epoch_id: "ep_dev", goal_id: "g_shipgoal", goal_version: 3, model: "claude-opus-5-5", at: AT, ...over });
 const send = (stamps, key = KEY.dev, dev = DEV, ws = "ws_a") => ingestStamps(pp(dev.user.id, ws), dev, key, { stamps });
 const find = (who, q, ws = "ws_a") => lookupStamps(pp(who, ws), new URLSearchParams(q)).stamps;
 const missing = (who, q, ws) => assert.throws(() => find(who, q, ws), (e) => e.status === 404 && e.code === "not_found");
@@ -63,14 +62,14 @@ const count = (where = "1=1") => db.get(`SELECT COUNT(*) AS n FROM v2_stamps WHE
 before(() => {
   db.exec("CREATE TABLE ba_user (id TEXT PRIMARY KEY, name TEXT, email TEXT); CREATE TABLE ba_passkey (id TEXT PRIMARY KEY); CREATE TABLE ba_session (id TEXT PRIMARY KEY, expiresAt TEXT, createdAt TEXT)");
   db.migrate();
-  for (const who of ["owner", "dev", "viewer", "outside"]) {
+  for (const who of ["owner", "dev", "viewer", "readonly", "outside"]) {
     db.run("INSERT INTO ba_user VALUES (?, ?, ?)", who, who, `${who}@example.test`);
     db.run("INSERT INTO v2_devices (id, user_id, name, public_key, created_at) VALUES (?, ?, ?, ?, ?)", `d_${who}`, who, who, `k_${who}`, T0);
   }
   db.run("INSERT INTO v2_devices (id, user_id, name, public_key, created_at) VALUES ('d_dev2', 'dev', 'second', 'k_dev2', ?)", T0);
   for (const ws of ["ws_a", "ws_b"]) {
     db.run("INSERT INTO v2_workspaces (id, name, created_by, created_at) VALUES (?, ?, 'owner', ?)", ws, ws, T0);
-    for (const [who, role] of [["owner", "owner"], ["dev", "member"], ["viewer", "member"]]) db.run("INSERT INTO v2_members (ws_id, user_id, role, created_at) VALUES (?, ?, ?, ?)", ws, who, role, T0);
+    for (const [who, role] of [["owner", "owner"], ["dev", "member"], ["viewer", "member"], ["readonly", "viewer"]]) db.run("INSERT INTO v2_members (ws_id, user_id, role, created_at) VALUES (?, ?, ?, ?)", ws, who, role, T0);
     for (const d of ["d_dev", "d_dev2"]) db.run("INSERT INTO v2_device_grants (device_id, ws_id) VALUES (?, ?)", d, ws);
   }
   goal("ws_a", "g_shipgoal", "workspace", "CANARY-TITLE Ship v2", 5);
@@ -91,7 +90,7 @@ function goal(ws, id, visibility, title, versions) {
     "INSERT INTO v2_goals (id, ws_id, version, title, measures_json, anchors_json, status, owner_id, visibility, level, created_at, updated_at) VALUES (?, ?, ?, ?, '[]', '[]', 'active', 'dev', ?, 'team', ?, ?)",
     id, ws, versions, title, visibility, T0, T0,
   );
-  for (let v = 1; v <= versions; v++) db.run("INSERT INTO v2_goal_versions (ws_id, goal_id, version, title, measures_json, anchors_json, status, content_hash, created_by, created_at) VALUES (?, ?, ?, ?, '[]', '[]', 'active', ?, 'dev', ?)", ws, id, v, title, `h${v}`, `2030-01-0${v}T00:00:00.000Z`);
+  for (let v = 1; v <= versions; v++) db.run("INSERT INTO v2_goal_versions (ws_id, goal_id, version, title, measures_json, anchors_json, status, content_hash, created_by, created_at) VALUES (?, ?, ?, ?, '[]', '[]', 'active', ?, 'dev', ?)", ws, id, v, title, `h${v}`, `2025-01-0${v}T00:00:00.000Z`);
 }
 function session(ws, key, epoch, goalId) {
   db.run("INSERT INTO v2_sessions (ws_id, session_key, user_id, device_id, harness, repo_key, started_at, state, created_at, updated_at) VALUES (?, ?, 'dev', 'd_dev', 'codex', 'r', ?, 'shared', ?, ?)", ws, key, T0, T0, T0);
@@ -110,7 +109,7 @@ test("a stamp is stored once, and a lookup names the goal, the version and when 
   assert.deepEqual(await send([stamp("1")]), { accepted: 1, duplicates: 0, refused: [] });
   assert.deepEqual(await send([stamp("1", { goal_version: 4, model: "another" })]), { accepted: 0, duplicates: 1, refused: [] });
   assert.deepEqual(find("owner", { commit: sha("1") }), [
-    { goal: { id: "g_shipgoal", title: "CANARY-TITLE Ship v2" }, goal_version: 3, version_current_at: "2030-01-03T00:00:00.000Z", model: "claude-opus-5-5", harness: "codex", evidence_class: "agent_reported" },
+    { goal: { id: "g_shipgoal", title: "CANARY-TITLE Ship v2" }, goal_version: 3, version_current_at: "2025-01-03T00:00:00.000Z", model: "claude-opus-5-5", harness: "codex", evidence_class: "agent_reported" },
   ]);
 });
 
@@ -126,15 +125,15 @@ test("only the sharing device, a period of that session and that period's goal a
   const before = count();
   await assert.rejects(send([stamp("6")], KEY.dev, device("dev", "d_dev2", "ws_a")), (e) => e.status === 404);
   await assert.rejects(send([stamp("6")], KEY.dev, device("owner", "d_owner", "ws_a")), (e) => e.status === 404 || e.status === 403);
-  const r = await send([stamp("6", { epoch_id: "ep_ann2" }), stamp("7", { goal_id: "g_secretgoal" }), stamp("8", { at: "2030-01-09T00:00:00.000Z" })]);
-  assert.deepEqual(r, { accepted: 0, duplicates: 0, refused: [sha("6"), sha("7"), sha("8")] });
+  const r = await send([stamp("6", { epoch_id: "ep_ann2" }), stamp("7", { goal_id: "g_secretgoal" }), stamp("8", { at: "2025-01-09T00:00:00.000Z" }), stamp("0", { at: "2199-01-01T00:00:00.000Z" })]);
+  assert.deepEqual(r, { accepted: 0, duplicates: 0, refused: [sha("6"), sha("7"), sha("8"), sha("0")] });
   assert.equal(count(), before);
   missing("owner", { commit: sha("6") });
 });
 
 test("nothing but metadata is accepted, and a malformed stamp stores nothing", async () => {
   const before = count();
-  for (const bad of [stamp("9", { path: "CANARY-PATH" }), stamp("9", { subject: "CANARY-SUBJECT" }), stamp("9", { commit: "abc1234" }), stamp("9", { patch_id: "x" }), stamp("9", { repo_id: "/Users/x" }), stamp("9", { goal_version: 1.5 }), stamp("9", { at: "yesterday" })]) {
+  for (const bad of [stamp("9", { path: "CANARY-PATH" }), stamp("9", { subject: "CANARY-SUBJECT" }), stamp("9", { commit: "abc1234" }), stamp("9", { patch_id: "x" }), stamp("9", { repo_id: "ab".repeat(16) }), stamp("9", { goal_version: 1.5 }), stamp("9", { at: "yesterday" })]) {
     await assert.rejects(send([stamp("a"), bad]), (e) => e.status === 400 && !/CANARY/.test(e.message));
   }
   await assert.rejects(send(Array.from({ length: 101 }, () => stamp("a"))), (e) => e.status === 413);
@@ -159,10 +158,39 @@ test("a goal the person can't read, and a workspace they are not in, answer like
   missing("viewer", { commit: sha("d") });
   missing("viewer", { commit: sha("0") });
   missing("outside", { commit: sha("1") });
+  missing("readonly", { commit: sha("d") });
+  const asViewer = find("readonly", { commit: sha("1") })[0];
+  assert.deepEqual([asViewer.goal_version, asViewer.model, asViewer.harness], [3, null, null], "a workspace viewer");
   const [seen] = find("viewer", { commit: sha("1") });
   assert.deepEqual([seen.goal_version, seen.model, seen.harness], [3, null, null], "no activity detail outside the goal's team");
   assert.deepEqual(Object.keys(seen).sort(), ["evidence_class", "goal", "goal_version", "harness", "model", "version_current_at"]);
   for (const q of [{}, { commit: sha("1"), patch_id: sha("1") }, { commit: "abc" }]) assert.throws(() => find("owner", q), (e) => e.status === 400);
+});
+
+test("a commit from a period that has closed is still taken, and one from after it only while another was open", async () => {
+  const key = "j".repeat(43);
+  session("ws_a", key, "ep_first", "g_shipgoal");
+  const end = "2025-01-10T02:00:00.000Z";
+  const from = "2025-01-10T04:00:00.000Z";
+  db.run("UPDATE v2_epochs SET ends_at = ? WHERE epoch_id = 'ep_first'", end);
+  db.run("INSERT INTO v2_epochs (ws_id, session_key, epoch_id, goal_id, goal_version_at_start, starts_at, cause, authority, created_at) VALUES ('ws_a', ?, 'ep_second', 'g_shipgoal', 3, ?, 'manual', 'own', ?)", key, from, from);
+  const at = (c, t) => stamp(c, { epoch_id: "ep_first", at: t });
+  const r = await send([at("1", AT), at("2", "2025-01-10T03:00:00.000Z"), at("3", "2025-01-10T05:00:00.000Z")], key);
+  assert.deepEqual(r, { accepted: 2, duplicates: 0, refused: [sha("2")] });
+  db.run("DELETE FROM v2_sessions WHERE session_key = ?", key);
+});
+
+test("when the person leaves or deletes their account the stamps stay with the session and hold nothing that names them", async () => {
+  const key = "k".repeat(43);
+  session("ws_b", key, "ep_left", "g_othergoal");
+  await send([stamp("4", { epoch_id: "ep_left", goal_id: "g_othergoal" })], key, DEV, "ws_b");
+  db.exec("SAVEPOINT left");
+  pseudonymise(db.sql, "ws_b", "dev", new Date().toISOString(), "stamp-test-secret");
+  const kept = db.all("SELECT * FROM v2_stamps WHERE session_key = ?", key);
+  assert.equal(kept.length, 1);
+  assert.ok(!Object.values(kept[0]).some((v) => ["dev", "d_dev", "dev@example.test"].includes(v)));
+  assert.equal(find("owner", { commit: sha("4") }, "ws_b").length, 1);
+  db.exec("ROLLBACK TO left; RELEASE left");
 });
 
 test("a stopped session sends no more, and deleting its shared history deletes its stamps", async () => {
@@ -176,12 +204,12 @@ test("a stopped session sends no more, and deleting its shared history deletes i
 
 test("stamps go with their session after 13 months, and with a purged workspace", async () => {
   assert.equal(count(`session_key = '${KEY.ann2}'`), 1);
-  await runRetention(db.sql, db.tx, new Date("2031-01-09T00:00:00.000Z"), { secret: "stamp-test-secret" });
+  await runRetention(db.sql, db.tx, new Date("2026-01-09T00:00:00.000Z"), { secret: "stamp-test-secret" });
   assert.equal(count(`session_key = '${KEY.ann2}'`), 1, "12 months on it is still there");
-  await runRetention(db.sql, db.tx, new Date("2031-03-01T00:00:00.000Z"), { secret: "stamp-test-secret" });
+  await runRetention(db.sql, db.tx, new Date("2026-03-01T00:00:00.000Z"), { secret: "stamp-test-secret" });
   assert.equal(count(`session_key = '${KEY.ann2}'`), 0);
   session("ws_b", "h".repeat(43), "ep_last", "g_othergoal");
-  db.run("INSERT INTO v2_stamps (ws_id, session_key, commit_sha, epoch_id, goal_id, repo_id, at, received_at) VALUES ('ws_b', ?, ?, 'ep_last', 'g_othergoal', ?, ?, ?)", "h".repeat(43), sha("f"), REPO, AT, AT);
+  db.run("INSERT INTO v2_stamps (ws_id, session_key, commit_sha, epoch_id, goal_id, at, received_at) VALUES ('ws_b', ?, ?, 'ep_last', 'g_othergoal', ?, ?)", "h".repeat(43), sha("f"), AT, AT);
   purgeWorkspace(db.sql, "ws_b");
   assert.equal(count("ws_id = 'ws_b'"), 0);
 });

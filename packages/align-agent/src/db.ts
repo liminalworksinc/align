@@ -193,7 +193,6 @@ CREATE TABLE IF NOT EXISTS stamps (
   local_id TEXT NOT NULL,
   commit_sha TEXT NOT NULL,
   workspace_id TEXT NOT NULL,
-  repo_id TEXT NOT NULL,
   patch_id TEXT,
   epoch_id TEXT NOT NULL,
   goal_id TEXT NOT NULL,

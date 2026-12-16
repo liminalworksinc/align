@@ -9,7 +9,7 @@ import { sessionKey } from "../src/keys.ts";
 import { localId } from "../src/shared/layout.ts";
 import { patchId, type StampRow } from "../src/stamps.ts";
 import { FakeServer } from "./fake-server.ts";
-import { CLI, ctxFor, HOOK, makeEnv, runCli, runCliAsPerson, type TestEnv } from "./helpers.ts";
+import { claudeAssistant, claudeUser, CLI, ctxFor, HOOK, makeEnv, runCli, runCliAsPerson, usage, writeLines, type TestEnv } from "./helpers.ts";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 after(async () => {
@@ -114,7 +114,7 @@ describe("which goal version a commit was made under", () => {
     const sent = fake.raw.filter((r) => r.path.endsWith("/stamps")).map((r) => r.text).join("\n");
     assert.ok(sent.length > 0);
     assert.doesNotMatch(sent, /CANARY|\.txt|Ship the v2/);
-    assert.deepEqual(Object.keys(JSON.parse(fake.raw.find((r) => r.path.endsWith("/stamps"))!.text).stamps[0]).sort(), ["at", "commit", "epoch_id", "goal_id", "goal_version", "model", "patch_id", "repo_id"]);
+    assert.deepEqual(Object.keys(JSON.parse(fake.raw.find((r) => r.path.endsWith("/stamps"))!.text).stamps[0]).sort(), ["at", "commit", "epoch_id", "goal_id", "goal_version", "model", "patch_id"]);
     // Sent once.
     await sync(t);
     assert.equal(fake.stamps.length, 3);
@@ -189,6 +189,40 @@ describe("sending", () => {
     assert.equal(d.code, 0, d.stderr);
     await sync(t);
     assert.deepEqual(rows(t), []);
+  });
+
+  test("a server without stamps: usage goes up in the same pass, the sync succeeds, and the stamps follow once it keeps them", async () => {
+    const { fake, t } = await world();
+    const repo = repoIn(t, "older");
+    const s = await session(t, repo);
+    fake.stampsUnavailable = true;
+    const sha = commit(t, s, "a.txt", "Before the upgrade");
+    const at = new Date().toISOString();
+    writeLines(path.join(t.claudeDir, "projects", "-older", `${s.sid}.jsonl`), [claudeUser(s.sid, "p-usage", at), claudeAssistant(s.sid, "req_1", at, usage(10, 5))]);
+    await sync(t); // asserts exit 0
+    assert.equal(fake.usage.size, 1);
+    assert.deepEqual([rows(t)[0].uploaded, fake.stamps.length], [0, 0]);
+    fake.stampsUnavailable = false;
+    const ctx = ctxFor(t);
+    ctx.db.prepare("UPDATE kv SET value='1' WHERE key LIKE 'stamps_wait:%'").run(); // the hour has passed
+    ctx.db.close();
+    await sync(t);
+    assert.deepEqual(fake.stamps.map((x) => x.commit), [sha]);
+    assert.equal(rows(t)[0].uploaded, 1);
+  });
+
+  test("a commit made just before the session moves to another goal still goes up, under the goal it was made for", async () => {
+    const { fake, t } = await world();
+    const repo = repoIn(t, "moved");
+    const s = await session(t, repo);
+    const first = commit(t, s, "a.txt", "For the first goal");
+    const r = await runCliAsPerson(t, ["bind", s.lid.slice(0, 8), "--goal", "g_perf"]);
+    assert.equal(r.code, 0, r.stdout);
+    prompt(t, s);
+    const second = commit(t, s, "b.txt", "For the second goal");
+    await sync(t);
+    assert.deepEqual(fake.stamps.map((x) => [x.commit, x.goal_id]), [[first, "g_ship"], [second, "g_perf"]]);
+    assert.notEqual(fake.stamps[0].epoch_id, fake.stamps[1].epoch_id);
   });
 
   test("a commit made while the session was private is never kept or sent, also once it is shared again", async () => {

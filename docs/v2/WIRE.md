@@ -124,10 +124,10 @@ For workspace owners, `all[]` includes `origin` of the current or most recent cl
 "last", or null when no epoch exists), without the binding's goal or directive.
 
 `POST /api/v2/workspaces/:ws/sessions/:session_key/stamps` (Bearer): idempotent batch, ≤100 stamps, ≤64 KB (schema 40)
-→ req `{ "stamps": [ { "commit": <full SHA>, "patch_id": <git patch id>|null, "repo_id": <32 hex>, "epoch_id", "goal_id", "goal_version": int|null, "model": string|null, "at" } ] }`
+→ req `{ "stamps": [ { "commit": <full SHA>, "patch_id": <git patch id>|null, "epoch_id", "goal_id", "goal_version": int|null, "model": string|null, "at" } ] }`
 → 200 `{ "accepted": n, "duplicates": n, "refused": [commit] }`. One stamp per session and commit; a repeat changes nothing.
 Any other field in a stamp → 400, and nothing in the batch is stored. `refused` names the commits whose epoch is not this
-session's, whose goal is not that epoch's, or whose `at` is before the epoch or at a time the session was not shared.
+session's, whose goal is not that epoch's, whose `at` is before the epoch, at a time the session was not shared or more than 5 minutes in the future, or past 5,000 for one session.
 A `goal_version` below the epoch's `goal_version_at_start`, or above both it and the latest version this session has a
 receipt for, is stored as null. `patch_id` is stored only as an HMAC under a key for the workspace.
 A stopped session → `409 sharing_stopped`. A database below schema 40 → `409 stamps_unavailable`; the CLI keeps the stamps

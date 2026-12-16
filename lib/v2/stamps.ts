@@ -18,7 +18,10 @@ import { ID_RE, iso, optStr, str, type Body } from "./validate";
 const STAMPS_SCHEMA = 40;
 const MAX_STAMPS = 100;
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const REPO_ID = /^[0-9a-f]{32}$/;
+/** As for session starts and spending periods: a device clock may run this far ahead. */
+const FUTURE_SKEW_MS = 5 * 60 * 1000;
+/** One session can't fill the table: far above what a person's agent commits. */
+const MAX_PER_SESSION = 5_000;
 
 const hasStamps = () => (get<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0) >= STAMPS_SCHEMA;
 
@@ -29,7 +32,6 @@ const patchKey = (ws: string, patchId: string) => hmac(hmac(secret(), `als.${ws}
 interface StampIn {
   commit: string;
   patch_id: string | null;
-  repo_id: string;
   epoch_id: string;
   goal_id: string;
   goal_version: number | null;
@@ -37,21 +39,20 @@ interface StampIn {
   at: string;
 }
 
-const FIELDS = new Set(["commit", "patch_id", "repo_id", "epoch_id", "goal_id", "goal_version", "model", "at"]);
+const FIELDS = new Set(["commit", "patch_id", "epoch_id", "goal_id", "goal_version", "model", "at"]);
 
 function stampIn(v: unknown): StampIn {
   if (!v || typeof v !== "object" || Array.isArray(v)) throw badRequest("each stamp must be an object");
   const b = v as Body;
   // Nothing else is taken, so a client that sent a path or a subject hears it rather than having it ignored.
   if (Object.keys(b).some((k) => !FIELDS.has(k))) throw badRequest("a stamp has a field that is not accepted");
-  const { commit, patch_id = null, repo_id, goal_version = null } = b;
+  const { commit, patch_id = null, goal_version = null } = b;
   if (typeof commit !== "string" || !OID.test(commit)) throw badRequest("commit must be a full commit SHA");
   if (patch_id !== null && (typeof patch_id !== "string" || !OID.test(patch_id))) throw badRequest("patch_id must be a git patch id or null");
-  if (typeof repo_id !== "string" || !REPO_ID.test(repo_id)) throw badRequest("repo_id must be 32 hex characters");
   if (goal_version !== null && !(Number.isSafeInteger(goal_version) && (goal_version as number) > 0)) throw badRequest("goal_version must be a whole number above 0 or null");
   const goal_id = str(b, "goal_id", 80);
   if (!ID_RE.test(goal_id)) throw badRequest("goal_id is not an id");
-  return { commit, patch_id: patch_id as string | null, repo_id, epoch_id: str(b, "epoch_id", 80), goal_id, goal_version: goal_version as number | null, model: optStr(b, "model", 200), at: iso(b, "at") };
+  return { commit, patch_id: patch_id as string | null, epoch_id: str(b, "epoch_id", 80), goal_id, goal_version: goal_version as number | null, model: optStr(b, "model", 200), at: iso(b, "at") };
 }
 
 /** The newest version of `goalId` this session's device has acknowledged receiving. */
@@ -66,7 +67,7 @@ const receiptedVersion = (ws: string, key: string, goalId: string) =>
 
 /**
  * Idempotent: one stamp per session and commit, and a repeat changes nothing. A stamp for a period that is not this
- * session's, for a goal that is not the period's, or made outside the time the session was shared is `refused` by its
+ * session's, for a goal that is not the period's, or made outside the time the session was shared (or in the future) is `refused` by its
  * commit. A version the session can't have had is kept as unknown.
  */
 export async function ingestStamps(pp: PolicyPrincipal, dev: DevicePrincipal, key: string, b: Body) {
@@ -92,11 +93,13 @@ export async function ingestStamps(pp: PolicyPrincipal, dev: DevicePrincipal, ke
     let accepted = 0;
     let duplicates = 0;
     const refused: string[] = [];
+    const held = get<{ n: number }>("SELECT COUNT(*) AS n FROM v2_stamps WHERE ws_id = ? AND session_key = ?", pp.wsId, key)?.n ?? 0;
+    const latest = Date.parse(received) + FUTURE_SKEW_MS;
     for (const x of stamps) {
       const e = epochs.find((p) => p.epoch_id === x.epoch_id);
       const t = Date.parse(x.at);
       // The same time rule as usage: never from before the period, nor from a time the session was not shared.
-      if (!e || e.goal_id !== x.goal_id || t < Date.parse(e.starts_at) || (e.ends_at !== null && t >= Date.parse(e.ends_at) && !open(t))) {
+      if (!e || held + accepted >= MAX_PER_SESSION || t > latest || e.goal_id !== x.goal_id || t < Date.parse(e.starts_at) || (e.ends_at !== null && t >= Date.parse(e.ends_at) && !open(t))) {
         refused.push(x.commit);
         continue;
       }
@@ -104,15 +107,14 @@ export async function ingestStamps(pp: PolicyPrincipal, dev: DevicePrincipal, ke
       const top = Math.max(start ?? 0, receiptedVersion(pp.wsId, key, x.goal_id) ?? 0);
       const version = x.goal_version !== null && start !== null && x.goal_version >= start && x.goal_version <= top ? x.goal_version : null;
       const n = run(
-        `INSERT OR IGNORE INTO v2_stamps (ws_id, session_key, commit_sha, epoch_id, goal_id, goal_version, repo_id, patch_key, model, at, received_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO v2_stamps (ws_id, session_key, commit_sha, epoch_id, goal_id, goal_version, patch_key, model, at, received_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         pp.wsId,
         key,
         x.commit,
         x.epoch_id,
         x.goal_id,
         version,
-        x.repo_id,
         x.patch_id === null ? null : patchKey(pp.wsId, x.patch_id),
         x.model,
         x.at,

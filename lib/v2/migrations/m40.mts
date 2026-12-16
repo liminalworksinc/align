@@ -9,7 +9,6 @@ export const MIGRATION_40 = `
     epoch_id TEXT NOT NULL,
     goal_id TEXT NOT NULL,
     goal_version INTEGER,
-    repo_id TEXT NOT NULL,
     patch_key TEXT,
     model TEXT,
     at TEXT NOT NULL,
