@@ -89,23 +89,23 @@ function mixGap(b: Session[], a: Session[], key: (s: Session) => string): number
   const share = (ss: Session[], k: string) => ss.filter((s) => key(s) === k).length / ss.length;
   return [...new Set([...b, ...a].map(key))].reduce((sum, k) => sum + Math.abs(share(b, k) - share(a, k)), 0) / 2;
 }
-/** Half the sessions being elsewhere, or sessions twice as long, is enough to move a share of sessions by itself. */
-const MIX_GAP = 0.5;
+/** A quarter of the sessions being elsewhere, or sessions twice as long, can move a share of sessions by itself. */
+const MIX_GAP = 0.25;
 const LENGTH_RATIO = 2;
 
-/** The coding tools whose logs of the earlier period are still whole. A log last used by the period's first day is still
- *  here, so a tool that deletes its older logs, whether it goes by when a log started or was last used, has deleted
- *  nothing since that day. An old turn is not enough: a session resumed later can keep its old turns while the sessions
+/** The coding tools whose logs of the earlier period are still whole. A log last used before the period began is
+ *  still here, so a tool that deletes its older logs, whether it goes by when a log started or was last used, has
+ *  deleted nothing since. An old turn is not enough: a session resumed later can keep its old turns while the sessions
  *  around them are gone. */
 function wholeTools(sessions: Session[], from: number): Set<Session["tool"]> {
   const lastUsed = (s: Session) => s.turns.reduce((m, t) => Math.max(m, t.at), s.activity.at(-1) ?? -Infinity);
-  return new Set(sessions.filter((s) => lastUsed(s) < from + DAY).map((s) => s.tool));
+  return new Set(sessions.filter((s) => lastUsed(s) < from).map((s) => s.tool));
 }
 
 export type Result = "less" | "more" | "too_close_to_call" | "no_logs" | "too_few_sessions" | "logs_start_too_late" | "nothing_to_compare";
 
 /** Why a result that was given may mislead. */
-export type Caution = "tool_left_out" | "picked_when_high" | "different_projects" | "different_tools" | "different_length" | "counted_twice" | "uneven_weeks" | "unreadable_logs";
+export type Caution = "picked_when_high" | "different_projects" | "different_tools" | "different_length" | "counted_twice" | "uneven_weeks" | "unreadable_logs";
 
 export interface PeriodCount { sessions: number; turns: number; sessionsStating: number; statements: number; correctionsPerSession: number | null }
 export interface Comparison {
@@ -115,6 +115,8 @@ export interface Comparison {
   before: PeriodCount;
   after: PeriodCount;
   result: Result;
+  /** Tools whose older logs may be gone, with how many of their sessions each period would have held. */
+  leftOut: { tool: Session["tool"]; before: number; after: number }[];
   cautions: Caution[];
 }
 
@@ -126,6 +128,8 @@ export function compare(sessions: Session[], periods: Periods, named: string | n
   const kept = used.map((ss) => ss.filter((s) => whole.has(s.tool)));
   const covered = kept.some((ss) => ss.length);
   const [b, a] = covered ? kept : used;
+  const of = (ss: Session[], tool: Session["tool"]) => ss.filter((s) => s.tool === tool).length;
+  const leftOut = covered ? [...new Set(used.flat().map((s) => s.tool))].filter((tool) => !whole.has(tool)).sort().map((tool) => ({ tool, before: of(used[0], tool), after: of(used[1], tool) })) : [];
   const [bc, ac] = [countRules(b), countRules(a)];
   // Picked from the earlier period only: looking at the later one to choose would choose the answer too.
   const top = [...bc].filter(([, c]) => c.sessions >= MIN_SESSIONS).sort((x, y) => y[1].statements - x[1].statements || y[1].sessions - x[1].sessions)[0]?.[0] ?? null;
@@ -146,7 +150,7 @@ export function compare(sessions: Session[], periods: Periods, named: string | n
     if (chanceOfGap(before.sessionsStating, before.sessions, after.sessionsStating, after.sessions) >= CHANCE) return "too_close_to_call";
     return after.sessionsStating / after.sessions < before.sessionsStating / before.sessions ? "less" : "more";
   })();
-  const cautions: Caution[] = covered && kept.some((ss, i) => ss.length < used[i].length) ? ["tool_left_out"] : [];
+  const cautions: Caution[] = [];
   if (GIVEN.has(result)) {
     const length = before.turns / before.sessions / (after.turns / after.sessions);
     // However it was chosen: people name an instruction, and make a change, when it has been coming up a lot.
@@ -157,32 +161,33 @@ export function compare(sessions: Session[], periods: Periods, named: string | n
     const later = new Set(a.map((s) => s.id));
     if (b.some((s) => later.has(s.id))) cautions.push("counted_twice");
     if (periods.days % 7) cautions.push("uneven_weeks");
-    if (unreadable) cautions.push("unreadable_logs");
   }
-  return { rule, chosenBy: rule ? (named ? "you" : "most_repeated_before") : null, before, after, result, cautions };
+  if (unreadable) cautions.push("unreadable_logs");
+  return { rule, chosenBy: rule ? (named ? "you" : "most_repeated_before") : null, before, after, result, leftOut, cautions };
 }
 
 /** The results that say something about the two periods. The rest say why there is nothing to say. */
 export const GIVEN: ReadonlySet<Result> = new Set(["less", "more", "too_close_to_call"]);
 
-/** What each result is in words. Fixed sentences: none can carry the person's text. */
+/** What each result is in words. "Less" makes no plain claim about chance: the test assumes an instruction chosen before
+ *  looking, and one picked because it was high drops more often than that with no real change. Fixed sentences: none can carry the person's text. */
 export const RESULT_SENTENCES: Readonly<Record<Result, string>> = {
-  less: "You repeated it in a smaller share of sessions after the change. The gap is bigger than chance usually produces.",
+  less: "You repeated it in a smaller share of sessions after the change. A gap this size would be unusual for an instruction chosen in advance. It is less unusual for one picked because it was coming up a lot.",
   more: "You repeated it in a larger share of sessions after the change. The gap is bigger than chance usually produces.",
   too_close_to_call: "Too close to call. A gap this size is common by chance, so this does not show a difference. More sessions may settle it.",
   no_logs: "Nothing to compare. No sessions of yours were found in either period.",
   too_few_sessions: `Not enough sessions yet. Each period needs at least ${MIN_PERIOD_SESSIONS}.`,
-  logs_start_too_late: "Cannot tell. No log was last used by the start of the earlier period, so sessions from that period may have been deleted.",
+  logs_start_too_late: "Cannot tell. No coding tool you used in these periods has a log last used before the earlier period began, so older sessions may have been deleted.",
   nothing_to_compare: `Nothing to compare. No instruction on the list was repeated in ${MIN_SESSIONS} or more sessions in the earlier period.`,
 };
 export const BY_SESSION = "The result compares the share of sessions, not the totals, because a few long sessions can make up most of a total.";
+export const ONE_LOOK = "Each extra date, instruction or number of days you try is another chance for a gap to come up by luck. Choose them before you look.";
 export const NOT_A_CAUSE = "This compares what you said in two periods. It does not show that your change caused a difference: the work, the agent or the model may have changed too.";
 export const CORRECTIONS_UNTESTED = "Possible corrections are a rough count and were not tested for chance.";
 export const CAUTION_SENTENCES: Readonly<Record<Caution, string>> = {
-  tool_left_out: "One of your coding tools was left out of both periods. None of its logs was last used by the start of the earlier period, so it may be new to you, or its older logs may have been deleted.",
   picked_when_high: "Some drop is expected even if nothing changed. People usually check an instruction, or change something, when it has been coming up a lot, and a bad stretch tends to ease by itself.",
-  different_projects: "At least half of your sessions were in different projects in the two periods, which can move the share by itself.",
-  different_tools: "At least half of your sessions used a different coding tool in the two periods, which can move the share by itself.",
+  different_projects: "At least a quarter of your sessions were in different projects in the two periods, which can move the share by itself.",
+  different_tools: "At least a quarter of your sessions used a different coding tool in the two periods, which can move the share by itself.",
   different_length: "Your sessions were at least twice as long in one period as in the other. A longer session has more chances to repeat an instruction, so this can move the share by itself.",
   counted_twice: "At least one session ran across the change and counts in both periods, so the two are not fully separate.",
   uneven_weeks: "The two periods can hold different numbers of weekend days. A --days value that is a multiple of 7 avoids that.",

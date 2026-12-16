@@ -31,8 +31,8 @@ const many = (n: number, stating: number, at: number) => Array.from({ length: n 
 const CHANGE = new Date(2026, 5, 15);
 const P = periodsAround(CHANGE, 10);
 const on = (d: number) => new Date(2026, 5, d, 12).getTime();
-/** A session on the first day of the earlier period, so the logs cover it. */
-const covering = () => session(turn(on(5), PLAIN));
+/** A session last used the day before the earlier period, so the logs cover it. It is in neither period. */
+const covering = () => session(turn(on(4), PLAIN));
 
 test("dates: only real calendar dates; whole finished days; the day of the change is in neither period", () => {
   assert.equal(parseDay("2026-06-15")?.getTime(), CHANGE.getTime());
@@ -59,13 +59,13 @@ test("a session that runs across the change is in both periods, each with its ow
 test("an instruction said twice in the later period counts as twice, not as never", () => {
   const c = compare([covering(), ...many(12, 11, on(8)), ...many(12, 2, on(20))], P, null);
   assert.deepEqual([c.rule, c.chosenBy, c.result], [VERIFY, "most_repeated_before", "less"]);
-  assert.deepEqual([c.before.sessionsStating, c.before.sessions, c.after.sessionsStating, c.after.sessions, c.after.statements], [11, 13, 2, 12, 2]);
+  assert.deepEqual([c.before.sessionsStating, c.before.sessions, c.after.sessionsStating, c.after.sessions, c.after.statements], [11, 12, 2, 12, 2]);
 });
 
 test("one long session cannot carry the result: the total falls far and it is still too close to call", () => {
   const chatty = session(...Array.from({ length: 20 }, (_, i) => turn(on(9) + i * 60_000, STATES)));
   const c = compare([covering(), chatty, ...many(19, 7, on(8)), ...many(20, 5, on(20))], P, VERIFY);
-  assert.deepEqual([c.before.statements, c.before.sessionsStating, c.before.sessions, c.after.statements, c.after.sessions], [27, 8, 21, 5, 20]);
+  assert.deepEqual([c.before.statements, c.before.sessionsStating, c.before.sessions, c.after.statements, c.after.sessions], [27, 8, 20, 5, 20]);
   assert.equal(c.result, "too_close_to_call");
 });
 
@@ -89,9 +89,9 @@ test("one old session resumed later does not stand in for the deleted ones aroun
   assert.equal(compare([covering(), resumed, ...rest], P, VERIFY).result, "less");
   const codex = { ...session(turn(on(9), STATES)), tool: "codex" as const };
   const without = compare([covering(), codex, ...rest], P, VERIFY);
-  assert.deepEqual([without.result, without.cautions[0], without.before.sessions], ["less", "tool_left_out", 13], "the Claude Code log says nothing about Codex's, so Codex is left out");
+  assert.deepEqual([without.result, without.leftOut, without.before.sessions], ["less", [{ tool: "codex", before: 1, after: 0 }], 12], "the Claude Code log says nothing about Codex's, so Codex is left out");
   const withIt = compare([covering(), codex, { ...covering(), tool: "codex" }, ...rest], P, VERIFY);
-  assert.deepEqual([withIt.before.sessions, withIt.cautions.includes("tool_left_out")], [15, false]);
+  assert.deepEqual([withIt.before.sessions, withIt.leftOut], [13, []]);
   assert.equal(compare([codex, ...many(12, 12, on(8)).map((s) => ({ ...s, tool: "codex" as const }))], P, VERIFY).result, "logs_start_too_late");
 });
 
@@ -105,17 +105,31 @@ test("cautions: a drop for a named instruction, other projects, other tools, oth
   const after = many(12, 0, on(20));
   const cautions = (ss: Session[], p = P, unreadable = false) => compare([covering(), ...ss], p, VERIFY, unreadable).cautions;
   assert.deepEqual(cautions([...before, ...after]), ["picked_when_high", "uneven_weeks"]);
-  assert.deepEqual(cautions([...before, ...after], periodsAround(CHANGE, 7)), ["picked_when_high"], "the day before the earlier period covers it");
+  assert.deepEqual(cautions([...before, ...after], periodsAround(CHANGE, 7)), ["picked_when_high"], "a longer reach back covers it too");
   assert.deepEqual(cautions([...many(12, 0, on(8)), ...many(12, 12, on(20))]), ["uneven_weeks"], "a rise needs no such warning");
   assert.ok(cautions([...before, ...after.map((s) => ({ ...s, cwd: "/elsewhere" }))]).includes("different_projects"));
   const codex = after.map((s) => ({ ...s, tool: "codex" as const }));
   assert.ok(cautions([...before, ...codex, { ...covering(), tool: "codex" }]).includes("different_tools"));
   const long = before.map((s) => session(...s.turns, ...Array.from({ length: 11 }, (_, i) => turn(on(8) + (i + 100) * 60_000, PLAIN))));
   const c = compare([covering(), ...long, ...after], P, VERIFY);
-  assert.deepEqual([c.result, c.cautions.includes("different_length"), c.before.turns, c.after.turns], ["less", true, 145, 12]);
+  assert.deepEqual([c.result, c.cautions.includes("different_length"), c.before.turns, c.after.turns], ["less", true, 144, 12]);
   assert.ok(cautions([...before, ...after, session(turn(on(12), PLAIN), turn(on(18), PLAIN))]).includes("counted_twice"));
   assert.ok(cautions([...before, ...after], P, true).includes("unreadable_logs"));
-  assert.deepEqual(compare([covering(), ...before], P, VERIFY, true).cautions, [], "nothing to caution about without a result");
+  assert.deepEqual(compare([covering(), ...before], P, VERIFY, true).cautions, ["unreadable_logs"], "said also without a result");
+  const moved = (k: number) => cautions([...before, ...after.map((s, i) => (i < k ? { ...s, cwd: "/elsewhere" } : s))]).includes("different_projects");
+  assert.deepEqual([moved(2), moved(3), moved(5)], [false, true, true], "a quarter of the sessions elsewhere is said");
+});
+
+test("a smaller share never claims the gap is beyond chance without saying how the instruction was chosen", () => {
+  assert.doesNotMatch(RESULT_SENTENCES.less, /bigger than chance/);
+  assert.match(RESULT_SENTENCES.less, /chosen in advance.*picked because it was coming up a lot/);
+});
+
+test("a log last used on the earlier period's first day does not cover it, and an unused tool's old log does not either", () => {
+  const rest = [...many(12, 12, on(8)), ...many(12, 0, on(20))];
+  assert.equal(compare([session(turn(on(5), PLAIN)), ...rest], P, VERIFY).result, "logs_start_too_late");
+  const c = compare([{ ...covering(), tool: "codex" }, ...rest], P, VERIFY);
+  assert.deepEqual([c.result, c.leftOut], ["logs_start_too_late", []]);
 });
 
 test("the chance calculation matches known values and is symmetric", () => {
@@ -137,13 +151,13 @@ test("the chance calculation matches known values and is symmetric", () => {
 const userLine = (repo: string, at: number, text: string) => JSON.stringify({ type: "user", promptId: "p", userType: "external", timestamp: new Date(at).toISOString(), cwd: repo, message: { role: "user", content: text } });
 const agentLine = (at: number) => JSON.stringify({ type: "assistant", timestamp: new Date(at + 1000).toISOString(), message: { role: "assistant", content: [{ type: "text", text: "done" }] } });
 
-/** Twelve sessions ten days ago that state the rule, twelve two days ago that do not, and one that opens the window. */
+/** Twelve sessions ten days ago that state the rule, twelve two days ago that do not, and one the day before both periods. */
 function seed(t: TestEnv): void {
   const proj = path.join(t.claudeDir, "projects", `-work-${FOLDER}`);
   fs.mkdirSync(proj, { recursive: true });
   const repo = path.join(t.root, FOLDER);
   const write = (name: string, at: number, text: string) => fs.writeFileSync(path.join(proj, `${name}.jsonl`), [userLine(repo, at, "Ask Priya about the billing module today please."), agentLine(at), userLine(repo, at + 60_000, text), agentLine(at + 60_000)].join("\n") + "\n");
-  write("first", noon(-11), PLAIN);
+  write("first", noon(-12), PLAIN);
   for (let i = 0; i < 12; i++) { write(`b${i}`, noon(-9) + i * 120_000, STATES); write(`a${i}`, noon(-2) + i * 120_000, PLAIN); }
 }
 const SINCE = () => ymd(noon(-6));
@@ -161,7 +175,7 @@ test("--since prints both periods, the result and its limits; writes nothing and
     assert.equal(r.code, 0, r.stderr);
     assert.ok(r.stdout.includes(`Align audit: before and after ${SINCE()}`));
     assert.ok(r.stdout.includes(`Instruction: "${VERIFY}" (your most repeated one in the earlier period)`));
-    assert.ok(r.stdout.includes(`Before, ${ymd(noon(-11))} to ${ymd(noon(-7))}: you said it in 12 of 13 sessions, 12 times in all; 26 turns of yours.`), r.stdout);
+    assert.ok(r.stdout.includes(`Before, ${ymd(noon(-11))} to ${ymd(noon(-7))}: you said it in 12 of 12 sessions, 12 times in all; 24 turns of yours.`), r.stdout);
     assert.ok(r.stdout.includes(`After, ${ymd(noon(-5))} to ${ymd(noon(-1))}: you said it in 0 of 12 sessions, 0 times in all; 24 turns of yours.`), r.stdout);
     assert.ok(r.stdout.includes("Each period is 5 days."));
     assert.ok(r.stdout.includes(`Result: ${RESULT_SENTENCES.less}`));
@@ -190,7 +204,7 @@ test("--since --json: counts, dates and fixed words only", async () => {
     assert.ok(j.cautions.includes(CAUTION_SENTENCES.picked_when_high) && j.cautions.includes(NOT_A_CAUSE) && j.cautions.includes(CORRECTIONS_UNTESTED));
     for (const s of j.cautions) assert.ok(text.includes(s), s);
     assert.equal(text.split("\n").filter((l) => l.startsWith("- ")).length, j.cautions.length, "both forms say the same");
-    assert.deepEqual([j.before.sessions_stating_it, j.before.sessions, j.after.sessions_stating_it, j.after.sessions], [12, 13, 0, 12]);
+    assert.deepEqual([j.before.sessions_stating_it, j.before.sessions, j.after.sessions_stating_it, j.after.sessions], [12, 12, 0, 12]);
     assert.equal(/Priya|billing|quiet-harbor/.test(r.stdout), false);
   } finally { t.cleanup(); }
 });

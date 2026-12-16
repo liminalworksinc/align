@@ -63,14 +63,17 @@ fixed list and nothing else.
 
 The result SHALL compare the share of sessions that state the instruction, not the number of statements. It SHALL say
 the share is smaller or larger only when a two-sided Fisher exact test gives a gap that size a chance under 5% with no
-real difference, and "too close to call" otherwise. It SHALL give no result when either period has fewer than 5
-sessions, or when no log was last used by the end of the earlier period's first day. A coding tool with no such log SHALL be left
-out of both periods, and the output SHALL say so. It SHALL always say that the comparison does not show the change caused a difference.
+real difference, and "too close to call" otherwise. For a smaller share it SHALL NOT say the gap is beyond chance
+without saying that this holds for an instruction chosen in advance, and less so for one picked because it was coming up
+a lot. It SHALL give no result when either period has fewer than 5
+sessions, or when no tool used in them has a log last used before the earlier period began. A coding tool with no such log
+SHALL be left out of both periods, and the output SHALL name it, with its sessions in each period, before the result. It SHALL always say that the comparison does not show the change caused a difference.
 
 Next to a result it SHALL say, where it applies: that some drop is expected after a smaller share, however the
-instruction was chosen; that at least half the sessions were in different projects or used a different tool; that
+instruction was chosen; that at least a quarter of the sessions were in different projects or used a different tool; that
 sessions were at least twice as long, in the person's turns, in one period; that a session counts in both; that the
-periods can hold different numbers of weekend days; and that some logs could not be read. Possible corrections SHALL be
+periods can hold different numbers of weekend days. With or without a result it SHALL say that some logs could not be read. Next to every result it SHALL say
+that trying more dates, instructions or lengths makes a gap by luck likelier. Possible corrections SHALL be
 labelled as not tested for chance. `--json` SHALL hold every one of these sentences that the text form prints.
 
 #### Scenario: One long session
