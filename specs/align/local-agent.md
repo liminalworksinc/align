@@ -1475,6 +1475,15 @@ call unless the service says it checked the rules. The reason SHALL say that Ali
 NOT say that a rule was broken. Every other call SHALL behave as it does without guardrails: a wait of at most 75 ms,
 then no effect. `observe` rules SHALL never deny. A workspace stop, goal hold or local pause SHALL keep its own reason.
 
+On a Node too old for Align the reason SHALL name the Node version and the fix. (A Node without `node:sqlite` cannot start
+the `align` command a custom adapter calls; its app then decides what a failed hook means.) Input a custom adapter cannot pass on (over
+4 MB, or not a JSON object) SHALL be denied the same way. The service SHALL check a call that names no session by its
+folder, and SHALL deny it when a block rule names a session of the same app. `align supervise uninstall` SHALL remove the
+record without opening the database, also when nothing is installed and the service is stopped.
+
+This is not a security boundary: a process running as the same user can remove rules, stop the service or change the
+record. Codex hosted tools do not reach `PreToolUse`, so no rule covers them.
+
 #### Scenario: The service is slow, off, or unreadable
 
 - **WHEN** a block rule names a session, and the service is stopped, never answers, answers with something unreadable, or allows the call without saying it checked the rules (test `serial/block-rules` "a call a block rule could cover is not run without an answer")

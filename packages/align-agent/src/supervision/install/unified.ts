@@ -454,7 +454,11 @@ export async function uninstallUnified(home: string, env: NodeJS.ProcessEnv): Pr
   const p = harnessPaths(env);
   const manifest = statePath(home);
   const record = readManagedInstall(home);
-  if (!record) return;
+  if (!record) {
+    // A service that was only run in the foreground has nothing installed, but its block rules hold while it is stopped.
+    if (!fs.lstatSync(layout(home).socket, { throwIfNoEntry: false })) removeBlockRecord(home);
+    return;
+  }
   if (fs.lstatSync(layout(home).socket, { throwIfNoEntry: false })) {
     throw new Error("Stop supervision before removing it.");
   }

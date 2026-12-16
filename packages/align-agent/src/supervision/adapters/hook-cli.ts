@@ -4,20 +4,14 @@ import { layout } from "../paths.ts";
 import { acknowledgeSteering, observeHook } from "../workspace-hook.ts";
 import { parseHookInput } from "../hooks/handler.ts";
 import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, blockRuleWaitMs } from "../block-rules.ts";
+import { denyUnreadCall } from "./unread-call.ts";
 import { localPauseReason } from "../pause.ts";
 import { gateArmed } from "../v3/armed.ts";
 import { gateCall } from "../v3/gate-local.ts";
 
 const DEADLINE_MS = Number(process.env.ALIGN_HOOK_DEADLINE_MS || 300);
 
-export async function adapterHook(home: string, operatorHome: string, args: string[]): Promise<void> {
-  const startedAt = performance.now();
-  if (args.length !== 2) throw new Error("Usage: align supervise adapter-hook <adapter-id> <event>");
-  const [id, event] = args;
-  const state = layout(home);
-  const { manifests } = loadManifests(state.adapters, operatorHome);
-  const manifest = manifests.get(id);
-  if (!manifest?.hooks || !Object.hasOwn(manifest.hooks.events, event)) throw new Error("Unknown adapter hook mapping.");
+async function readInput(): Promise<{ raw: string; body: Record<string, unknown> }> {
   const chunks: Buffer[] = [];
   let length = 0;
   for await (const chunk of process.stdin) {
@@ -28,7 +22,25 @@ export async function adapterHook(home: string, operatorHome: string, args: stri
   const raw = Buffer.concat(chunks).toString("utf8") || "{}";
   const body: unknown = JSON.parse(raw);
   if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Adapter hook input must be a JSON object.");
-  const normalized = parseHookInput(id, event, body as Record<string, unknown>, manifests)!;
+  return { raw, body: body as Record<string, unknown> };
+}
+
+export async function adapterHook(home: string, operatorHome: string, args: string[]): Promise<void> {
+  const startedAt = performance.now();
+  if (args.length !== 2) throw new Error("Usage: align supervise adapter-hook <adapter-id> <event>");
+  const [id, event] = args;
+  const state = layout(home);
+  const { manifests } = loadManifests(state.adapters, operatorHome);
+  const manifest = manifests.get(id);
+  if (!manifest?.hooks || !Object.hasOwn(manifest.hooks.events, event)) throw new Error("Unknown adapter hook mapping.");
+  let raw: string, body: Record<string, unknown>;
+  try {
+    ({ raw, body } = await readInput());
+  } catch (err) {
+    if (denyUnreadCall(home, operatorHome, args, UNCHECKED_BLOCK_RULE)) return;
+    throw err;
+  }
+  const normalized = parseHookInput(id, event, body, manifests)!;
   const preTool = normalized.event === "pre_tool";
   const recordsCompletion = Object.values(manifest.hooks.events).some((event) => event === "post_tool" || event === "post_tool_failure");
   let output: Record<string, unknown> = {};

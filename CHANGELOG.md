@@ -2,7 +2,8 @@
 
 ## 2026-12-16: Block rules when the service does not answer
 
-- `align supervise` block rules now stop an action when Align could not check it: the hook waits longer for the local service, inside its 300 ms deadline, and if there is still no usable answer the action is not run and the agent is told why. Rules that only warn, and sessions no block rule names, behave as before. Cursor now follows block rules too. Restart the Align background service after upgrading for this to take effect.
+- Where an `align supervise` block rule could cover an action, the action runs only after Align has checked it. The hook waits for the local service inside its 300 ms deadline; with no usable answer the action is not run, and the agent is told that Align could not check it and what to do. Rules that only warn, and sessions no block rule names, are not held up.
+- Block rules cover Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode and custom adapters. Restart the Align background service after upgrading.
 
 ## 2026-12-14: align CLI 0.4.0
 

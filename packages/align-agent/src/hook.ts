@@ -27,7 +27,7 @@ import {
   type HookOutput,
 } from "./hooks/handlers.ts";
 import { MIN_NODE, unsupportedNode } from "./node-version.ts";
-import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, blockRuleWaitMs, inputFolders } from "./supervision/block-rules.ts";
+import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, blockRuleWaitMs, inputFolders, uncheckedOnOldNode } from "./supervision/block-rules.ts";
 import { localPauseReason } from "./supervision/pause.ts";
 import { gateArmed, recordedSupervisionHome } from "./supervision/v3/armed.ts";
 import { gateCall } from "./supervision/v3/gate-local.ts";
@@ -367,7 +367,7 @@ async function main(): Promise<void> {
     if (deniedByWorkspace(out)) return emit(out);
     const paused = localPauseReason(supervisionHome, sessionId);
     if (paused) return emit(pausedOutput(out, paused));
-    return emit(uncheckedBlockRule() ? localDeny(out, UNCHECKED_BLOCK_RULE) : out);
+    return emit(uncheckedBlockRule() ? localDeny(out, uncheckedOnOldNode(old, OLD_NODE_FIX)) : out);
   }
 
   supervisionInput = raw || "{}";
@@ -444,8 +444,10 @@ function startedShare(input: HookInput): boolean {
  * What already fails closed still does: a stop latch or goal hold of the session denies its tools, and an `::align`
  * command is still kept from the model.
  */
+const OLD_NODE_FIX = `Install Node ${MIN_NODE} or later and run \`align install\` with it.`;
+
 function oldNode(why: string, canonical: CanonicalHookEvent, input: HookInput): HookOutput {
-  const fix = `Install Node ${MIN_NODE} or later and run \`align install\` with it.`;
+  const fix = OLD_NODE_FIX;
   if (canonical.kind === "session_start" && harness) {
     return { systemMessage: `Align: ${why}, so Align is off in this session (a stop or goal hold still blocks tools). ${fix}` };
   }

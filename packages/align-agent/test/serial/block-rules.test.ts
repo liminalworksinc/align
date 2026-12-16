@@ -102,6 +102,19 @@ function rules(...list: Partial<AddGuardrailInput>[]): void {
   writeBlockRecord(db, local);
 }
 
+const BUSY = "machine too busy to get an answer inside the hook's deadline";
+const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+/** A run the service answered in time, in up to three tries. Null when none was and starting Node alone is slow here. */
+async function answered(run: () => Promise<Answer>): Promise<Answer | null> {
+  const bare: number[] = [];
+  for (let i = 0; ; i++) {
+    const r = await run();
+    if (!UNCHECKED.test(r.denied ?? "")) return r;
+    bare.push((await child(["-e", "0"], "")).ms);
+    if (i === 2) return median(bare) > 160 ? null : r;
+  }
+}
+
 before(() => {
   for (const dir of [path.join(repo, ".git"), path.join(other, ".git"), path.join(repo, "src"), path.join(plain, "deep")]) fs.mkdirSync(dir, { recursive: true });
   for (const dir of [repo, other]) fs.writeFileSync(path.join(dir, ".git", "HEAD"), "ref: refs/heads/main\n");
@@ -131,10 +144,12 @@ for (const [name, run] of Object.entries(CLIENTS)) {
       }
     });
 
-    test("an answer slower than the usual wait still counts", async () => {
+    test("an answer slower than the usual wait still counts", async (t) => {
       rules({});
       await serve(says(CHECKED, 100));
-      assert.equal((await run(repo)).denied, null);
+      const answer = await answered(() => run(repo));
+      if (!answer) return t.skip(BUSY);
+      assert.equal(answer.denied, null);
       assert.ok(asked > 0);
     });
 
@@ -192,14 +207,18 @@ describe("the record of block rules", () => {
     assert.equal(fs.existsSync(blockRecordFile(local)), false);
   });
 
-  test("the service keeps it while guardrails are on, through a stop, and drops it when started without them", async () => {
+  test("the service keeps it while guardrails are on, through a stop, and drops it when started without them", async (t) => {
     rules({});
     removeBlockRecord(local);
     const options = { home: local, env, workers: false, privateSocket: true, wake: null };
     const on = await startDaemon({ ...options, guardrails: true });
     const add = (rule: object) => child(["dist/cli.js", "supervise", "guardrail", "add", JSON.stringify(rule)], "");
     try {
-      for (const [name, run] of Object.entries(CLIENTS)) assert.match((await run(repo)).denied ?? "", /Align guardrail/, name);
+      for (const [name, run] of Object.entries(CLIENTS)) {
+        const answer = await answered(() => run(repo));
+        if (answer) assert.match(answer.denied ?? "", /Align guardrail/, name);
+        else t.diagnostic(`${name}: ${BUSY}`);
+      }
       for (const [name, run] of Object.entries(CLIENTS)) assert.equal((await run(repo, "someone-else")).denied, null, name);
       assert.equal((await add({ scope: "session", target_id: "added-later", enforcement: "block", rule_type: "deny_git_push" })).code, 0);
     } finally {
@@ -222,7 +241,6 @@ test("the whole hook stays inside its deadline when the service never answers", 
     assert.match(r.denied ?? "", UNCHECKED);
     timed.push(r.ms);
   }
-  const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[2];
   t.diagnostic(`hook ${median(timed).toFixed(0)} ms, bare Node ${median(bare).toFixed(0)} ms`);
   if (median(bare) > 160) return t.skip("machine too busy to time the hook");
   // The deadline runs inside the process, so starting Node comes on top of it.
@@ -235,4 +253,83 @@ test("a hook that fails before its input is read does not run a call a rule coul
   assert.match(refusal(stalled.out) ?? "", UNCHECKED);
   rules();
   assert.equal(refusal((await child(["dist/hook.js", "claude", "PreToolUse"], "{")).out), null);
+});
+
+test("the reason names the Node version when Node is too old for Align to check", async () => {
+  rules({});
+  const old = path.join(root, "old-node.mjs");
+  fs.writeFileSync(old, 'Object.defineProperty(process.versions, "node", { value: "22.0.0" });\n');
+  // The oldest ones have no node:sqlite either. The hook runs there; the align command does not start.
+  const noSqlite = path.join(root, "no-sqlite.mjs");
+  fs.writeFileSync(noSqlite, `import { registerHooks } from "node:module";
+import "./old-node.mjs";
+registerHooks({ resolve(name, context, next) { if (name === "node:sqlite") throw new Error("no node:sqlite"); return next(name, context); } });
+`);
+  const extra = { ALIGN_ALLOW_UNSUPPORTED_NODE: "" };
+  const runs = [["dist/hook.js", "claude", "PreToolUse"], ["dist/cli.js", "supervise", "adapter-hook", "fixture", "Before"], ["dist/cli.js", "supervise", "adapter-hook", "fixture", "Before", "--home", local]];
+  for (const args of runs) {
+    const said = refusal((await child(["--import", args[0] === "dist/hook.js" ? noSqlite : old, ...args], JSON.stringify(snake(repo, SESSION)), extra)).out) ?? "";
+    assert.match(said, UNCHECKED);
+    assert.match(said, /Align needs Node 24 or later.*Install Node 24 or later/);
+  }
+  rules();
+  assert.equal(refusal((await child(["--import", old, ...runs[0]], JSON.stringify(snake(repo, SESSION)), extra)).out), null);
+  assert.equal((await child(["--import", old, ...runs[1]], "{}", extra)).out, "");
+});
+
+test("a custom adapter's call that is too large or not JSON is refused only where a block rule could apply", async () => {
+  const args = ["dist/cli.js", "supervise", "adapter-hook", "fixture", "Before"];
+  for (const input of [JSON.stringify({ ...snake(repo, SESSION), pad: "x".repeat(4 * 1024 * 1024) }), "{", "[]"]) {
+    rules({});
+    assert.match(refusal((await child(args, input)).out) ?? "", UNCHECKED);
+    rules();
+    const r = await child(args, input);
+    assert.deepEqual([r.out, r.code], ["", 1]);
+  }
+});
+
+test("a call that names no session is checked by folder while the service is running", async (t) => {
+  rules();
+  const on = await startDaemon({ home: local, env, workers: false, privateSocket: true, wake: null, guardrails: true });
+  const run = (body: object) => answered(async () => ({ denied: refusal((await child(["dist/cli.js", "supervise", "adapter-hook", "fixture", "Before"], JSON.stringify(body))).out), ms: 0 }));
+  const call = (cwd: string) => ({ cwd, tool_name: "Bash", tool_input: command });
+  const ask = async (body: object, expected: RegExp | null, label: string) => {
+    const r = await run(body);
+    if (!r) return t.diagnostic(`${label}: ${BUSY}`);
+    if (expected) assert.match(r.denied ?? "", expected, label);
+    else assert.equal(r.denied, null, label);
+  };
+  try {
+    ingestEvent(db, { ts: Date.now(), session_id: "claude-session", harness: "claude-code", kind: "control", status: "ok", cwd: other }, Date.now());
+    ingestEvent(db, { ts: Date.now(), session_id: "fixture-session", harness: "fixture", kind: "control", status: "ok", cwd: other }, Date.now());
+    await ask(call(repo), null, "no block rule");
+    rules({ scope: "repo", target_id: repo });
+    await ask(call(path.join(repo, "src")), /Align guardrail/, "a repository rule, in the repository");
+    await ask({ ...call(repo), tool_input: { command: "ls" } }, null, "a repository rule, an action it allows");
+    await ask(call(other), null, "a repository rule, elsewhere");
+    rules({ scope: "workstream", target_id: "project@nogit" });
+    await ask(call(path.join(plain, "deep")), /Align guardrail/, "a workstream rule, in a folder under it");
+    rules({ target_id: "claude-session" });
+    await ask(call(repo), null, "a rule on another app's session");
+    rules({ target_id: "fixture-session" });
+    await ask(call(repo), /did not say which session/, "a rule on a session of this app");
+    rules({ target_id: "fixture-session", enforcement: "observe" });
+    await ask(call(repo), null, "a rule that only warns");
+  } finally {
+    await on.close();
+  }
+});
+
+test("uninstall turns block rules off with a broken database and nothing installed", async () => {
+  const home = path.join(root, "broken"), file = blockRecordFile(home);
+  fs.mkdirSync(home, { mode: 0o700 });
+  fs.writeFileSync(path.join(home, "align.db"), "not a database");
+  fs.writeFileSync(file, "{}");
+  const extra = { ALIGN_SUPERVISION_HOME: home, ALIGN_NO_SERVICE: "1" };
+  const args = ["dist/hook.js", "claude", "PreToolUse"];
+  assert.match(refusal((await child(args, JSON.stringify(snake(repo, SESSION)), extra)).out) ?? "", /align supervise uninstall/);
+  assert.equal((await child(["dist/cli.js", "supervise", "uninstall"], "", extra)).code, 0);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(refusal((await child(args, JSON.stringify(snake(repo, SESSION)), extra)).out), null);
+  assert.equal(fs.readFileSync(path.join(home, "align.db"), "utf8"), "not a database");
 });

@@ -78,4 +78,10 @@ function folderNamed(record: BlockRecord, cwd: string): boolean {
 export const UNCHECKED_BLOCK_RULE =
   "Align: a block rule may cover this action, and Align could not check it because its local service gave no usable answer. " +
   "This action was not run. That does not mean a rule was broken. Try again in a moment; if it keeps happening, ask the person " +
-  "at this computer to run `align supervise doctor`.";
+  "at this computer to run `align supervise doctor`. If the service cannot be repaired, they can stop it and run " +
+  "`align supervise uninstall`, which turns block rules off here and keeps Align's history.";
+
+/** The same on a Node too old for Align to check anything; `why` names the version and `fix` what to do. */
+export const uncheckedOnOldNode = (why: string, fix: string): string =>
+  `Align: a block rule may cover this action, and Align could not check it. ${why}. This action was not run. ` +
+  `That does not mean a rule was broken. Ask the person at this computer to fix it: ${fix}`;

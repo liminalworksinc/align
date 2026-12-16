@@ -192,7 +192,7 @@ function routeTable(observeOnly: boolean, guardrails: boolean, steering: boolean
       const offer = steering && !deniedReason && !result.stderr && !adapterDenied && req.headers["x-align-steering"] === "1"
         ? delivery?.offer(ctx.db, input, now) : undefined;
       // Said only when it happened: an answer that follows an error below must not read as "no rule applies".
-      const checked = enforceGuardrails && input.event === "pre_tool" && !!input.session_id;
+      const checked = enforceGuardrails && input.event === "pre_tool";
       return sendJson(res, 200, { ...result, ...(offer ? { offer } : {}), ...(checked ? { guardrails_checked: true } : {}) });
     } catch (err) {
       // Logging failed. A paused session still fails closed; anything else fails open.
