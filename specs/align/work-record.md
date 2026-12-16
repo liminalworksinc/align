@@ -13,8 +13,8 @@ and let a person accept it, reject it or ask for changes.
 
 Status: specified, not built, and not authorized to build. The founder ruled on all twelve questions in
 [Rulings](#rulings) on 2026-12-16, the last three after an independent privacy and security review of this spec the same
-day. Building needs a separate go, and the founder's approval of the privacy policy wording. LIM-2508 is built after
-LIM-2510.
+day. Building needs a separate go. The founder approved the privacy policy wording the same day; it is published with
+the build, not before. LIM-2508 is built after LIM-2510.
 
 This part adds to the existing contracts and overrides none of them. If it conflicts with one, the other part wins:
 `local-agent` "Nothing private leaves the machine" (what may be sent), `transfer-authorization` (how anything above
@@ -287,9 +287,9 @@ note is kept with the goal, even if this session's history is deleted.", since a
 under Regulated "Your note is deleted if this session's history is deleted. Your decision is kept." The reviewer, the
 goal's owner and workspace owners SHALL be able to delete a note.
 
-Before any stamp or review is stored, and once the founder has approved the privacy policy wording, the build SHALL add
-these to `docs/RETENTION.md`, the privacy policy and retention summary in `docs/trust/`, and the `workspaces`
-requirements "Data retention" and "Account deletion":
+Before any stamp or review is stored, the build SHALL add these to `docs/RETENTION.md`, the privacy policy in
+`docs/trust/` (in the wording the founder approved on LIM-2508), and the `workspaces` requirements "Data retention" and
+"Account deletion":
 
 | Data | Kept | Then |
 | --- | --- | --- |
@@ -421,11 +421,12 @@ shown quoted), the work item and its goal version. `needs_changes` without a not
 the state the reviewer saw, reviews included; if the work item changed since, the answer SHALL be 409 `work_changed` and
 nothing is stored. One review SHALL close the work item. A later review by anyone eligible SHALL become its current
 state, and every earlier one is kept. Before a reviewer replaces a decision, the review SHALL show what it was, who made
-it and when, with the note if there is one. When someone else replaces a Reject, the person who rejected it SHALL be
-told on their Home under "Since you last looked" (`interface` "Workspace Home"), with who replaced it and the new
-decision, if they can still read the goal (R12). It is news, not a task, so it SHALL NOT be in the Needs list. Leaving
-without deciding SHALL record nothing. A review SHALL write an audit row and a content-free product event, and SHALL NOT
-change the goal, launch or approve a version, or merge code. Only a note on Needs changes can reach an agent, as below.
+it and when, with the note if there is one. When someone else replaces a Reject or a Needs changes, the person who made
+that decision SHALL be told on their Home under "Since you last looked" (`interface` "Workspace Home"), with who
+replaced it, the new decision and, if their note had been sent to the agent, that it was taken back, if they can still
+read the goal (R12). It is news, not a task, so it SHALL NOT be in the Needs list. Leaving without deciding SHALL record
+nothing. A review SHALL write an audit row and a content-free product event, and SHALL NOT change the goal, launch or
+approve a version, or merge code. Only a note on Needs changes can reach an agent, as below.
 
 #### Scenario: Accept
 
@@ -543,6 +544,11 @@ any work was undone. Both reviews and both notes SHALL be kept.
 
 - **WHEN** a person sends changes, the session receives the note, and the person then accepts the work
 - **THEN** the session gets a cancellation at its next prompt, the review says the agent already had the note, and the first correction stays in the record
+
+#### Scenario: Someone else takes the note back
+
+- **WHEN** one lead sends changes to a session and another lead then accepts the work
+- **THEN** the note is cancelled, and the first lead's Home says "<second lead> accepted work you sent changes on. Your note was taken back." with a link to it
 
 ### Requirement: Seeing the code
 
@@ -726,7 +732,7 @@ Founder rulings of 2026-12-16. The first version is for a person running many ag
 | R9 | What does the goal page lead with? | Corrections, and which became limits. First-time acceptance and review time sit under it | It asks more of the reader than one score. It replaces the same day's earlier ruling |
 | R10 | Is a reviewer's note kept after the session is deleted? | Yes, except under the Regulated preset, where the note's text is deleted and the decision stays | Under Regulated, a correction that never became a limit is lost with its session |
 | R11 | Does sending a Needs changes note need a recent sign-in? | Yes, from the last 15 minutes | A long review session asks for a sign-in again |
-| R12 | Is a reviewer told when someone replaces their Reject? | Yes | One more line on their Home |
+| R12 | Is a reviewer told when someone replaces their Reject or Needs changes? | Yes, including that their note was taken back | One more line on their Home |
 
 ## What is new to build
 
