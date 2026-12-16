@@ -17,8 +17,10 @@ primary_region = "sjc"
   # Sign-in codes by email (all three settings, or none and a Google or GitHub client; the key is a secret).
   ALIGN_EMAIL_API_URL = "https://api.resend.com/emails"
   ALIGN_EMAIL_FROM = "Align <signin@theliminalspace.io>"
-  # Phase A Align Cloud: Teammate Inbox live relay and schema 39 (6 harnesses, multi-alg approval keys, /app/h/<token>).
-  ALIGN_V3_RELAY = "1"
+  # Teammate Inbox live relay: off on this sandbox since 2026-12-15 (founder ruling). Set "1" to turn it on. The
+  # database stays at schema 39 either way (6 harnesses, multi-alg approval keys, /app/h/<token>); with the relay off,
+  # /api/v2/v3/relay/* and /app/relay answer 404.
+  ALIGN_V3_RELAY = "0"
   ALIGN_SCHEMA_MAX = "39"
   # The one address that may make the first account by email code. Set it before the first deploy.
   # ALIGN_FIRST_OWNER_EMAIL = "owner@example.com"
