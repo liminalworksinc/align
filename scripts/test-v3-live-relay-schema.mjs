@@ -327,7 +327,7 @@ test("the server builds the same statement, byte for byte, as the local agent", 
   assert.equal(createHash("sha256").update(fixed.statement, "utf8").digest("hex"), server.sha256Hex(fixed.statement));
   const send = server.personRuleStatement({ person: "Bo (bo@example.test)", workspace: "One [ws_one]", direction: "send", actions: ["message"], draftBranch: false });
   assert.equal(send.statement, "You may send requests to Bo (bo@example.test) in the workspace One [ws_one].\nKinds of request: message.\nA request may not create a draft branch.");
-  for (const email of ["bo@example.test", "zoë@example.test", "x‮y@example.test"]) {
+  for (const email of ["bo@example.test", "zoë@example.test", "x\u202ey@example.test"]) {
     assert.equal(server.inviteePerson(email), agentStatement.inviteePerson(email));
     assert.equal(server.inviteeLabel(email), agentStatement.inviteeLabel(email));
   }

@@ -297,7 +297,7 @@ test("requests between two people: real sign-in, the agent's own client, a produ
     assert.ok(row.payload.includes("retries = 3") && !row.payload.includes(PLANTED_TOKEN));
     assert.equal(windows(ann), before + 2, "the upload went out under that one approval");
 
-    // A request queued by an earlier build, which asked no one, is withdrawn instead of uploaded.
+    // A queued request with no approval of its own is withdrawn instead of uploaded.
     const dee = await signup("dee");
     argv[0] = dee.email;
     const old = await ask();
