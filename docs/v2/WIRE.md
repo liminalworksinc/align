@@ -590,7 +590,7 @@ Passkeys (`@better-auth/passkey`; relying party the public host, or `localhost` 
 
 Sessions last 7 days from last use and never more than `ALIGN_SESSION_MAX_DAYS` (30) after sign-in. A sign-in from
 the last 15 minutes is needed (else `403 reauth_required`) to approve a device or an MCP app, for an owner to change a
-role, remove another member, invite an owner, delete a workspace or restore a deleted one, to delete one's account, to
+role, remove another member, invite an owner, let members invite people from outside, delete a workspace or restore a deleted one, to delete one's account, to
 add or delete a passkey, to link a provider and to sign out everywhere. Account deletion also deletes the person's
 passkeys and their dismissal of the passkey prompt.
 

@@ -963,7 +963,8 @@ days that only the invited email address can accept.
 
 Only a workspace owner SHALL invite someone who is not in the workspace, unless an owner has turned on **Members may
 invite people from outside** (People page; `PATCH /api/v2/workspaces/{ws}` with `members_may_send_handoff_invites`,
-owners only). The setting SHALL be off in every workspace when migration 40 runs and in every new one, and on a schema
+owners only). Turning it on SHALL need a sign-in from the last 15 minutes, else 403 `reauth_required` with nothing in
+the request saved; turning it off SHALL NOT. A device token SHALL NOT change it. The setting SHALL be off in every workspace when migration 40 runs and in every new one, and on a schema
 below 40 it SHALL count as off. The server SHALL check it when a member's `/app/h/<token>` invite is made, shown and
 accepted, and when an email code asks for a new account: an invite that cannot be accepted SHALL NOT open one. A
 member's request to someone already in the workspace SHALL NOT depend on the setting. While the setting is off, a

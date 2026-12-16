@@ -496,6 +496,25 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     assert.equal(expect(await request("GET", `/api/v2/v3/relay/handoff-invites/${toAlice.token}`), 200).state, "pending");
     expect(await post(`/api/v2/v3/relay/handoff-invites/${toAlice.token}`, { decision: "accept" }, alice), 200);
 
+    // Letting members invite needs a sign-in from the last 15 minutes; without one nothing in the request is saved.
+    const state = () => read("SELECT name, members_may_send_handoff_invites AS on_ FROM v2_workspaces WHERE id = ?", ws)[0];
+    const before = state();
+    setSignedInAt(alice, Date.now() - 16 * 60_000);
+    for (const body of [{ members_may_send_handoff_invites: true }, { name: "Renamed too", members_may_send_handoff_invites: true }]) {
+      const stale = await request("PATCH", `/api/v2/workspaces/${ws}`, body, alice);
+      assert.deepEqual([stale.status, stale.json?.error], [403, "reauth_required"]);
+      assert.match(stale.json.message, /^Sign in again to let members invite people from outside\./);
+    }
+    setSignedInAt(alice, Date.now());
+    // An owner's device token cannot change it, and a member is told it is for owners whatever the age of their sign-in.
+    const byDevice = await request("PATCH", `/api/v2/workspaces/${ws}`, { members_may_send_handoff_invites: true }, deviceAlice);
+    assert.ok([401, 403].includes(byDevice.status), byDevice.text);
+    setSignedInAt(bob, Date.now() - 16 * 60_000);
+    const byMember = await request("PATCH", `/api/v2/workspaces/${ws}`, { members_may_send_handoff_invites: true }, bob);
+    assert.deepEqual([byMember.status, byMember.json?.error], [403, "owner_only"]);
+    setSignedInAt(bob, Date.now());
+    assert.deepEqual(state(), before);
+
     expect(await request("PATCH", `/api/v2/workspaces/${ws}`, { members_may_send_handoff_invites: true }, alice), 200);
     const bobInvite = expect(await invite(deviceBob, bobKey, { ...fromBob, recipient_email: eve.email }), 201);
     assert.equal(expect(await request("GET", `/api/v2/v3/relay/handoff-invites/${bobInvite.token}`), 200).state, "pending");
@@ -511,8 +530,11 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     // Non-owner cannot toggle members_may_send_handoff_invites (403); owner updates via PATCH /api/v2/workspaces/:ws.
     const memberToggle = await request("PATCH", `/api/v2/workspaces/${ws}`, { members_may_send_handoff_invites: false }, bob);
     assert.equal(memberToggle.status, 403);
+    // Turning it off needs no recent sign-in.
+    setSignedInAt(alice, Date.now() - 16 * 60_000);
     const patchedOff = expect(await request("PATCH", `/api/v2/workspaces/${ws}`, { members_may_send_handoff_invites: false }, alice), 200);
     assert.equal(patchedOff.members_may_send_handoff_invites, false);
+    setSignedInAt(alice, Date.now());
     const detailAfter = expect(await request("GET", `/api/v2/workspaces/${ws}`, undefined, alice), 200);
     assert.equal(detailAfter.workspace.members_may_send_handoff_invites, false);
 

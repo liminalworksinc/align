@@ -2,7 +2,7 @@
 
 ## 2026-12-16: Owners invite people from outside
 
-- Only workspace owners can invite people who are not in the workspace. An owner can let members do it too, on the People page (**Members may invite people from outside**). It is off until an owner turns it on.
+- Only workspace owners can invite people who are not in the workspace. An owner can let members do it too, on the People page (**Members may invite people from outside**). It is off until an owner turns it on, which needs a sign-in from the last 15 minutes. Turning it off does not.
 - A waiting invite follows the same rule: it can be accepted, and can open a new account, only while its sender may invite people from outside.
 - Members can use `align ask` with people already in the workspace.
 - The setting needs schema 40 (`ALIGN_SCHEMA_MAX`).
