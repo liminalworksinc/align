@@ -58,10 +58,6 @@ export interface DriftFeedback {
 
 export const RESULTS_PREVIEW = "Derived findings stay on this machine with hosted Align. A local Align server can receive them only if you turn sharing on. Model checks and excerpts require separate consent. Run `align data-sharing` to review it.";
 
-/** What each commit of a shared session sends (LIM-2510). Every share preview says it. */
-export const COMMITS_PREVIEW =
-  "Each commit the session makes: its SHA, a code for its change (Align stores only a keyed form), the goal version the agent had, the model and the time. A SHA identifies the commit to anyone who can read the repository.";
-
 export function signalsPreview(enabled: boolean): string {
   return enabled
     ? "Work signals ON: repo-relative paths of edited files, commit subjects, task labels and the branch name, plus claim labels, go to Align and people who can read the goal if the workspace allows it. Run `align data-sharing signals <session> off` to turn it off for a session."

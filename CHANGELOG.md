@@ -3,7 +3,8 @@
 ## Unreleased
 
 - Added stamps: for each commit a shared session makes, the `align` agent records which goal version it had in context. `align stamp <commit>` answers from this computer, and `align stamp pr` prints one line about the branch to paste into a pull request. A workspace member can look a commit up on the server if they can read the goal (schema 40).
-- Sharing a session now also sends, for each commit it makes, the commit's SHA, a code for its change (stored only in a keyed form), the goal version, the model and the time. The share previews and `align data-sharing` say so. Commit subjects, paths, branches and titles are never part of it.
+- Stamps are off until you accept a new notice, for each workspace on each computer, by typing `::align commits yes` in a session or running `align data-sharing commits on` in your terminal. An agent cannot accept it. This includes sessions and folders you already share: nothing about a commit is recorded before you accept, not even on your computer, and earlier commits are never added. If you say no, you are not asked again and everything else stays shared as before.
+- Once you accept, sharing a session also sends, for each commit it makes, the commit's ID (SHA), a fingerprint of the change (git patch id, stored only in a keyed form), the goal version the agent had in context, the model and the time. A commit ID can show who wrote the commit to anyone with access to the code. Commit messages, paths, branches and titles are never part of it.
 
 ## 2026-12-14: align CLI 0.4.0
 

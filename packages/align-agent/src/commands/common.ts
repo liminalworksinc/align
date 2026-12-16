@@ -102,6 +102,7 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
   align config [drift on|off]  local settings; drift: a user-only note when a reply may conflict with a goal's limit
   align data-sharing           show what this machine can share and how to change it
   align data-sharing signals <session> [on|off]
+  align data-sharing commits [on|off] [--workspace <name>]
   align data-sharing results on|off
   align data-sharing session-question on|off
   align data-sharing decision-model on [typesafe|openai|google|workspace] [--workspace <name>]

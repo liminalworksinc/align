@@ -44,6 +44,7 @@ import { feedHold, feedHoldReason } from "../shared/feedhold.ts";
 import { endedWhyWords, latchWayOut, noneTold, SHARE_CHANGED, shareNotice, shareRetell, toldSituation, type ReleaseReaches, type ShareAgain, type ShareFacts, type ShareTold } from "../shared/ended.ts";
 import { contextGoals } from "../shared/goaltree.ts";
 import { randomId, readJson, readJsonStrict, removeFile, writeJsonAtomic } from "../shared/fsx.ts";
+import { COMMITS_ASK, commitsAccepted, commitsUnanswered } from "../shared/commits-notice.ts";
 import { layout, localId, spoolWrite } from "../shared/layout.ts";
 import { isShareStateNotice, noticeKind, resumedButHeld } from "../shared/notices.ts";
 import { matchRule, readRules, realDir } from "../shared/rules.ts";
@@ -624,6 +625,8 @@ export function sessionStartUncounted(home: string, harness: Harness, input: Hoo
     if (again.length) context = [context, ...again].filter(Boolean).join("\n");
   }
   const notices = takeNotices(hot, inj, () => blockingHolds(home, lid, cwd), () => stoppedNow(home, lid));
+  const sharedWith = ruleEpoch ? matchRule(readRules(home), cwd)?.workspace_id : hot?.share?.state === "shared" ? hot.share.workspace_id : undefined;
+  if (sharedWith && (source === "startup" || source === "clear") && commitsUnanswered(home, sharedWith)) messages.push(COMMITS_ASK);
   const spending = !inj.opened_epoch && (source === "startup" || source === "resume") ? claimBudgetNotes(home, lid, hot) : { context: [], messages: [] };
   if (spending.context.length) context = [context, ...spending.context].filter(Boolean).join("\n");
   messages.push(...spending.messages);
@@ -1227,8 +1230,9 @@ function siblingEdits(home: string, harness: Harness, lid: string, input: HookIn
   // the command's exit status; its PostToolUse (or PostToolUseFailure) checks, else its evidence.
   if (subject) {
     const mark = cwd ? reflogMark(cwd) : null;
-    // The version this session was last given, read before this call delivers any change that is waiting.
-    const vc = injected?.goal_id === g && Number.isSafeInteger(injected.goal_version) ? { vc: injected.goal_version as number } : {};
+    // The version this session was last given, read before this call delivers any change that is waiting. Kept only once
+    // the person accepted the notice about commits.
+    const vc = commitsAccepted(home, hot.share.workspace_id) !== null && injected?.goal_id === g && Number.isSafeInteger(injected.goal_version) ? { vc: injected.goal_version as number } : {};
     acts.push({ t: "commit", at, s: subject, g, ...vc, ...captured, ...u, ...(post && id ? { c: 1 as const } : {}), ...(cwd ? { d: cwd, ...(mark !== null ? { rl: mark } : {}) } : {}), ...ag });
   }
   // Another person (or a claim) on this file: one note, never a hold, since nothing local gets overwritten.

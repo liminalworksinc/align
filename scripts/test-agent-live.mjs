@@ -1808,6 +1808,8 @@ try {
     sync();
     check("LIM-2526: a workspace ban bars new derived results while local findings keep recording",
       serverFindings().length === shared.length && inspect().turns?.[0]?.findings?.length === 2, JSON.stringify(inspect()));
+    // LIM-2510: an agent's share records no commits until the person accepts the notice, typed in the session.
+    hook("UserPromptSubmit", { session_id: sid, prompt_id: "accept-commits", prompt: "::align commits yes", cwd, transcript_path: tr });
     turn("commit-paths", "I will leave invoice serialization alone.", false, true);
     sync();
     const committed = inspect().turns?.[0];

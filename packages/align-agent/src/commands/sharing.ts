@@ -22,8 +22,9 @@ import {
   stoppedByPerson,
   stopSharing,
 } from "../share.ts";
-import { COMMITS_PREVIEW, RESULTS_PREVIEW, signalsPreview } from "../shared/analysis.ts";
+import { RESULTS_PREVIEW, signalsPreview } from "../shared/analysis.ts";
 import { gitInfo, manualShareOrigin } from "../shared/anchors.ts";
+import { answerCommits, commitsLine, commitsUnanswered } from "../shared/commits-notice.ts";
 import { STOP_HOLDS_NO_SHARE } from "../shared/ended.ts";
 import { clean, keptHoldsNote, otherWorkspaceWords, outOfReachWords, stoppedForGoodWords } from "../shared/envelope.ts";
 import { readJson, removeFile, writeJsonAtomic } from "../shared/fsx.ts";
@@ -38,6 +39,7 @@ import {
   out,
   pad,
   parseSessionArgs,
+  personPresent,
   prepare,
   resolveSession,
   shortTime,
@@ -47,6 +49,12 @@ import {
 } from "./common.ts";
 
 const HARNESS_NAME: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex" };
+
+/** A person who confirms a preview that describes commits accepts that notice. An agent can confirm a share, but never
+ *  accept it, and an earlier no stands. */
+function acceptCommits(ctx: Ctx, ws: string): void {
+  if (personPresent() && commitsUnanswered(ctx.home, ws)) answerCommits(ctx.home, ws, true);
+}
 
 async function shareDir(ctx: Ctx, folder: string, wsRef: string | undefined, goalRef: string, yes: boolean, signals = false, pastDays: number | null = null): Promise<void> {
   let ws = resolveWorkspace(ctx.home, wsRef);
@@ -65,7 +73,7 @@ async function shareDir(ctx: Ctx, folder: string, wsRef: string | undefined, goa
   out(`\`::align unshare\` keeps a single session private. Sessions that are already running are not changed${pastDays === null ? "" : ", apart from the past sessions listed below"}.`);
   out("Sent per session: harness, a keyed repo hash, start time, binding epochs, per-request token counts with model, basis and");
   out(`estimated list cost. Never sent: prompts, responses, tool input or output${signals ? "" : ", paths, branch names"}.`);
-  out(COMMITS_PREVIEW);
+  out(commitsLine(ctx.home, ws.id, ws.name, personPresent()));
   out(signalsPreview(signals));
   out(RESULTS_PREVIEW);
   const prev = matchRule(readRules(ctx.home), dir);
@@ -84,6 +92,7 @@ async function shareDir(ctx: Ctx, folder: string, wsRef: string | undefined, goa
   if (!signedIn(ctx.home) || device !== loadCredentials(ctx.home)?.device_id) {
     throw new UsageError("The machine's pairing changed. Run align share again for a new preview.");
   }
+  acceptCommits(ctx, ws.id);
   setRule(ctx.home, { dir, workspace_id: ws.id, workspace_name: ws.name, goal_id: goal ? goal.id : null, goal_title: goal ? goal.title : null, signals });
   out(`New sessions in ${dir} will be shared with ${ws.name}${goal ? ` for "${goal.title}"` : ""}${signals ? ", with work signals" : ""}.`);
   if (!past?.take.length) return;
@@ -174,7 +183,7 @@ export async function cmdShare(ctx: Ctx, argv: string[]): Promise<void> {
   const suggested = offered?.goals.some((g) => g.id === goal?.id) ? offered.suggestion.origin : null;
   const origin = suggested ?? manualShareOrigin(ctx.home, session.local_id, ws.id, goal?.id);
   const plan = planShare(ctx, session.local_id, ws, goal, values.alias ?? null, effectiveFrom, origin);
-  out(renderPreview(plan));
+  out(renderPreview(plan, commitsLine(ctx.home, ws.id, ws.name, personPresent())));
   out(signalsPreview(!!values.signals));
   out(RESULTS_PREVIEW);
   if (effectiveFrom !== from) out("This session was shared before, so this share counts from now.");
@@ -207,6 +216,7 @@ export async function cmdShare(ctx: Ctx, argv: string[]): Promise<void> {
     }
   }
   if (pending) removeFile(previewPath);
+  acceptCommits(ctx, ws.id);
   applyShare(ctx, plan);
   if (offered) saveSuggestionReply(ctx.home, session.local_id, "initial", suggested ? "accepted" : "changed", goal?.id ?? null, nowIso());
   kvSet(ctx.db, `signals:${session.local_id}`, values.signals ? "1" : "0");

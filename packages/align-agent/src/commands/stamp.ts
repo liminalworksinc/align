@@ -1,4 +1,4 @@
-// `align stamp`: which goal version an agent had when it made a commit, from this machine's record. No network.
+// `align stamp`: which goal version an agent had in context when it made a commit, from this machine's record. No network.
 import { execFileSync } from "node:child_process";
 import { parseArgs } from "node:util";
 import type { Ctx } from "../context.ts";

@@ -2,8 +2,9 @@
 // Hook-safe: imports only node:fs, node:path, node:crypto (via shared/*). Never touches network or credentials.
 import fs from "node:fs";
 import path from "node:path";
-import { COMMITS_PREVIEW, RESULTS_PREVIEW, signalsPreview } from "../shared/analysis.ts";
+import { RESULTS_PREVIEW, signalsPreview } from "../shared/analysis.ts";
 import { gitInfo, manualShareOrigin } from "../shared/anchors.ts";
+import { answerCommits, COMMITS_LIMITS, COMMITS_OFF, COMMITS_ON, COMMITS_PREVIEW, commitsAccepted, commitsLine, commitsUnanswered } from "../shared/commits-notice.ts";
 import { endedWhyWords, latchWayOut, shareAgainWords, STOP_HOLDS_NO_SHARE } from "../shared/ended.ts";
 import {
   clean,
@@ -421,6 +422,31 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
       const held = shown.some((g) => g.bindable && g.allocation?.held) ? [HELD_MARK] : [];
       return [`Align goals in ${feed.workspace_name} (* = you can bind to it now${age}; each sync fetches them again):`, ...list, ...held].join("\n");
     }
+    // Typed by the person, never seen by the model: one of the two ways to answer the notice about commits (LIM-2510).
+    case "commits": {
+      const me = readJson<MeFile>(layout.me(home));
+      if (!me || me.signed_out) return "Align: not signed in on this machine. Run `align login` in a terminal first.";
+      const feed = hot?.share ? null : feedFor(home, hot, cwd);
+      const ws = hot?.share ? { id: hot.share.workspace_id, name: hot.share.workspace_name } : feed ? { id: feed.workspace_id, name: feed.workspace_name } : null;
+      if (!ws) return "Align: which workspace? Run `align data-sharing commits --workspace <name>` in a terminal.";
+      const name = clean(ws.name, 80);
+      const choice = arg.toLowerCase();
+      if (choice === "yes" || choice === "no") {
+        answerCommits(home, ws.id, choice === "yes");
+        return choice === "yes"
+          ? `Align: ${COMMITS_ON} ${name}. ${COMMITS_PREVIEW} \`::align commits no\` turns it off.`
+          : `Align: ${COMMITS_OFF} ${name}. What you share otherwise is unchanged. \`::align commits yes\` turns it on.`;
+      }
+      if (choice) return "Align: usage is `::align commits`, `::align commits yes` or `::align commits no`.";
+      const now = commitsAccepted(home, ws.id) !== null ? "On: you accepted this." : commitsUnanswered(home, ws.id) ? "Not answered: nothing is recorded." : "Off: you said no, so nothing is recorded.";
+      return [
+        `Align can record commits for what this computer shares with ${name}.`,
+        `  ${COMMITS_PREVIEW}`,
+        `  ${COMMITS_LIMITS}`,
+        `  ${now}`,
+        "Type `::align commits yes` to accept or `::align commits no` to decline. Declining changes nothing else you share.",
+      ].join("\n");
+    }
     case "share": {
       const dirMode = /(^|\s)--dir(\s|$)/.test(arg);
       arg = arg.replace(/(^|\s)--dir(?=\s|$)/, " ").trim();
@@ -555,7 +581,7 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
             replaces ? `  This replaces the current rule (${replaces}).` : "",
             `  ${already ? "This session is already shared." : hot?.prior_share?.stopped ? "This session stays private: its sharing was stopped (or its history deleted)." : endedUnread(hot) ? DIR_UNREAD : "This session is shared too."} Forks stay private. \`::align unshare\` keeps one session private.`,
             `  Sent per session: harness, a keyed repo hash, start time, an epoch, and per-request token counts with model, basis and estimated list cost.`,
-            `  ${COMMITS_PREVIEW}`,
+            `  ${commitsLine(home, feed.workspace_id, clean(feed.workspace_name, 80), true)}`,
             `  ${signalsPreview(signals)}`,
             `  ${RESULTS_PREVIEW}`,
             `  This share sends no prompts, replies, tool input, tool output or file contents.`,
@@ -564,6 +590,7 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
             .filter(Boolean)
             .join("\n");
         }
+        if (commitsUnanswered(home, feed.workspace_id)) answerCommits(home, feed.workspace_id, true);
         setRule(home, { dir, workspace_id: feed.workspace_id, workspace_name: feed.workspace_name, goal_id: goal ? goal.id : null, goal_title: goal ? goal.title : null, signals });
         // A session its person stopped sharing (or whose history was deleted) stays private: only `::align share` or
         // `align share` shares it again (C6-1).
@@ -585,13 +612,14 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
           `  Workspace: ${feed?.workspace_name || "your default workspace"}`,
           `  Goal: ${goal ? `${goal.title}${before ? " (the goal it had before)" : goal === ruleGoal ? " (this folder's rule's goal)" : ""}` : "none (unallocated)"}; counts from ${from}.${goal ? heldNote(goal) : ""}`,
           `  Sent: harness, a keyed repo hash, start time, an epoch, and per-request token counts with model, basis and estimated list cost.`,
-          `  ${COMMITS_PREVIEW}`,
+          `  ${commitsLine(home, feed.workspace_id, clean(feed.workspace_name, 80), true)}`,
           `  ${signalsPreview(signals)}`,
           `  ${RESULTS_PREVIEW}`,
           `  This share sends no prompts, replies, tool input, tool output or file contents.`,
           `Type \`::align share ${signals ? "--signals " : ""}${arg ? `${arg} ` : ""}confirm\` to share.`,
         ].join("\n");
       }
+      if (commitsUnanswered(home, feed.workspace_id)) answerCommits(home, feed.workspace_id, true);
       invalidatePastOffer(home);
       // The workspace whose goals it read (the one the session had, or the default): a device with two workspaces and
       // no default would otherwise not know which (C3-6).
@@ -688,6 +716,6 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
       return podReport(home, lid, hot.share.workspace_id, hot.goal.id, cwd, 1500);
     }
     default:
-      return "Align commands: `::align status`, `::align goals`, `::align share [--dir] [goal]`, `::align bind <goal>`, `::align unshare [--dir]`, `::align task <label>`, `::align claim <file>`, `::align team`, `::align requests`, `::align accept|decline <id>`. They stay local and never reach the model.";
+      return "Align commands: `::align status`, `::align goals`, `::align share [--dir] [goal]`, `::align bind <goal>`, `::align unshare [--dir]`, `::align commits [yes|no]`, `::align task <label>`, `::align claim <file>`, `::align team`, `::align requests`, `::align accept|decline <id>`. They stay local and never reach the model.";
   }
 }

@@ -4,7 +4,6 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import type { Ctx } from "./context.ts";
 import { kvGet, kvSet, LEGACY_OUTBOX_KINDS, nowIso, tx } from "./db.ts";
-import { COMMITS_PREVIEW } from "./shared/analysis.ts";
 import { repoKey, sessionKey } from "./keys.ts";
 import path from "node:path";
 import { endEpochs, getSession, sessionCwds, type SessionRow } from "./ledger.ts";
@@ -122,7 +121,8 @@ function freshEpochId(ctx: Ctx, wanted: string | null | undefined): string {
   return randomId("ep_");
 }
 
-export function renderPreview(p: SharePlan): string {
+/** `commits`: what this share says about commits (`commitsLine`). */
+export function renderPreview(p: SharePlan, commits: string): string {
   const g = p.goal ? `${p.goal.title} (${p.goal.id}, v${p.goal.version})` : "none (usage counts as unallocated)";
   return [
     "Share preview. Nothing has been uploaded yet.",
@@ -135,7 +135,7 @@ export function renderPreview(p: SharePlan): string {
     `  Repository key (a hash), alias: ${p.put_body.repo_alias ?? "none"}`,
     `  Goal binding recorded from ${p.starts_at}.`,
     `  Usage includes the model, token counts and estimated cost for ${p.rows_now} completed requests, plus new requests as they finish.`,
-    `  ${COMMITS_PREVIEW}`,
+    `  ${commits}`,
     "Never sent: prompts, responses, tool input or output, absolute repo path, file contents, transcript text.",
     p.unfinalized_now ? `${p.unfinalized_now} unfinished request rows stay local until they finish.` : "",
   ]

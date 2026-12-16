@@ -8,6 +8,7 @@ import { kvGet, kvSet } from "./db.ts";
 import { activityLids, attributedCommit, COMMIT, commitCandidates, verdictFor, verdictsOf, type Verdicts } from "./hooks/evidence.ts";
 import { rawActs, repoIdentity, type Act } from "./hooks/siblings.ts";
 import { epochFor } from "./ledger.ts";
+import { commitsAccepted, commitsDeclined } from "./shared/commits-notice.ts";
 
 export interface StampRow {
   local_id: string;
@@ -57,9 +58,14 @@ function modelBefore(ctx: Ctx, lid: string, at: string): string | null {
 /**
  * Keep one local stamp per commit a shared, bound session made. A commit that another shared session's call could also
  * have made is kept as ambiguous and never sent. Both calls were recorded before the commit existed, so the first pass
- * that sees the commit already sees every session it could belong to.
+ * that sees the commit already sees every session it could belong to. Only commits made after the person accepted the
+ * notice about them count; for any other, nothing is kept and no diff is read.
  */
 export function collectStamps(ctx: Ctx): number {
+  // Said no since: what has not been sent goes.
+  for (const { ws } of ctx.db.prepare("SELECT DISTINCT workspace_id AS ws FROM stamps WHERE uploaded<>1").all() as { ws: string }[]) {
+    if (commitsDeclined(ctx.home, ws)) ctx.db.prepare("DELETE FROM stamps WHERE workspace_id=? AND uploaded<>1").run(ws);
+  }
   const sessions: { lid: string; acts: Act[]; verdicts: Verdicts }[] = [];
   for (const lid of activityLids(ctx.home)) {
     const acts = rawActs(ctx.home, lid);
@@ -72,11 +78,12 @@ export function collectStamps(ctx: Ctx): number {
   let n = 0;
   for (const { lid, acts, verdicts } of sessions) {
     const share = ctx.db.prepare("SELECT workspace_id FROM shares WHERE local_id=?").get(lid) as { workspace_id: string } | undefined;
-    if (!share) continue;
+    const accepted = share ? commitsAccepted(ctx.home, share.workspace_id) : null;
+    if (!share || accepted === null) continue;
     const named = new Map(acts.filter((a) => a.t === "ran" && a.p === COMMIT && a.u && a.k).map((a) => [a.u as string, a.k as string]));
     for (const a of acts) {
       if (n >= MAX_PER_PASS) return n;
-      if (a.t !== "commit" || !a.g || !a.d || verdictFor(a, verdicts) !== true) continue;
+      if (a.t !== "commit" || !a.g || !a.d || Date.parse(a.at) <= accepted || verdictFor(a, verdicts) !== true) continue;
       // Requests up to this pass's start are in the ledger; a later commit waits, so its model is the right one.
       if (ctx.passStartedAt && Date.parse(a.at) >= ctx.passStartedAt) continue;
       const sha = named.get(a.u as string) ?? attributedCommit(a);
@@ -108,6 +115,7 @@ export async function uploadStamps(ctx: Ctx): Promise<number> {
   const offset = clockOffset(ctx.home);
   let sent = 0;
   for (const s of shares) {
+    if (commitsAccepted(ctx.home, s.workspace_id) === null) continue;
     const waitKey = `stamps_wait:${s.workspace_id}`;
     if (Number(kvGet(ctx.db, waitKey) || 0) > Date.now()) continue;
     if (ctx.db.prepare("SELECT 1 FROM outbox WHERE local_id=? AND kind IN ('put_session','post_epoch','receipt') LIMIT 1").get(s.local_id)) continue;

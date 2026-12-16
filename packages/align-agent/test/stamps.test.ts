@@ -9,6 +9,7 @@ import { sessionKey } from "../src/keys.ts";
 import { localId } from "../src/shared/layout.ts";
 import { patchId, type StampRow } from "../src/stamps.ts";
 import { FakeServer } from "./fake-server.ts";
+import { answerCommits } from "../src/shared/commits-notice.ts";
 import { claudeAssistant, claudeUser, CLI, ctxFor, HOOK, makeEnv, runCli, runCliAsPerson, usage, writeLines, type TestEnv } from "./helpers.ts";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -304,12 +305,135 @@ describe("align stamp", () => {
     for (const bad of [["stamp"], ["stamp", "not a commit"], ["stamp", "pr", "--base", "nowhere"], ["stamp", "abc1234", "--title"]]) assert.equal((cliIn(t, repo, bad)).code, 2, bad.join(" "));
   });
 
-  test("the share preview says commits are sent and what a SHA tells", async () => {
+  test("the share preview says what is recorded and what a commit ID tells", async () => {
     const { t } = await world();
     const repo = repoIn(t, "preview");
     const s = await session(t, repo, null);
     const r = await runCli(t, ["share", s.lid.slice(0, 8), "--workspace", "Acme", "--goal", "Ship the v2"]);
-    assert.match(r.stdout, /Each commit the session makes: its SHA/);
-    assert.match(r.stdout, /identifies the commit to anyone who can read the repository/);
+    assert.match(r.stdout, /its ID \(SHA\), a fingerprint of the change \(git patch id/);
+    assert.match(r.stdout, /goal version the agent had in context/);
+    assert.match(r.stdout, /can show who wrote the commit to anyone with access to the code/);
+    assert.match(r.stdout, /None of this is recorded until a person accepts it/);
+  });
+});
+
+const ASK = /commits can now be recorded with the goal version the agent had in context/;
+/** A folder rule made before the notice existed: what an earlier CLI left behind. */
+function oldRule(t: TestEnv, dir: string): void {
+  fs.writeFileSync(path.join(t.home, "rules.json"), JSON.stringify({ v: 1, rules: [{ dir, workspace_id: "ws_acme", workspace_name: "Acme", goal_id: "g_ship", goal_title: "Ship the v2", created_at: "2026-11-01T00:00:00.000Z" }] }));
+}
+/** A session the old rule shares at its start. Returns what its start told the developer, and the model. */
+async function ruled(t: TestEnv, cwd: string): Promise<{ s: S; said: string; model: string }> {
+  const sid = `${String(++n).padStart(8, "d")}-1111-2222-3333-444444444444`;
+  const s = { sid, lid: localId("claude-code", sid), cwd };
+  const o = JSON.parse(hook(t, s, "SessionStart", { source: "startup" }) || "{}");
+  prompt(t, s);
+  await sync(t);
+  prompt(t, s);
+  return { s, said: o.systemMessage ?? "", model: o.hookSpecificOutput?.additionalContext ?? "" };
+}
+const typed = (t: TestEnv, s: S, text: string) => hook(t, s, "UserPromptSubmit", { prompt_id: `p${++calls}`, prompt: text });
+const acts = (t: TestEnv, s: S) => fs.readdirSync(t.home, { recursive: true, encoding: "utf8" }).filter((f) => f.includes(s.lid) && f.includes("activity")).map((f) => path.join(t.home, f)).filter((f) => fs.statSync(f).isFile()).map((f) => fs.readFileSync(f, "utf8")).join("\n");
+
+describe("the notice about commits", () => {
+  test("a folder shared before it: usage goes on, two commits leave nothing, and one made after accepting has a stamp", async () => {
+    const { fake, t } = await world();
+    const repo = repoIn(t, "old-rule");
+    oldRule(t, repo);
+    const { s, said, model } = await ruled(t, repo);
+    assert.match(said, ASK);
+    assert.doesNotMatch(model, ASK);
+    const early = [commit(t, s, "a.txt", "One"), commit(t, s, "b.txt", "Two")];
+    const at = new Date().toISOString();
+    writeLines(path.join(t.claudeDir, "projects", "-old-rule", `${s.sid}.jsonl`), [claudeUser(s.sid, "p-usage", at), claudeAssistant(s.sid, "req_1", at, usage(10, 5))]);
+    await sync(t);
+    assert.equal(fake.usage.size, 1, "usage is shared as before");
+    assert.deepEqual([rows(t), fake.stamps], [[], []]);
+    assert.match(acts(t, s), /"t":"commit"/);
+    assert.doesNotMatch(acts(t, s), /"vc":/, "nor is the goal version kept with the commit");
+    assert.match(typed(t, s, "::align commits"), /fingerprint of the change \(git patch id/);
+    await sync(t);
+    assert.deepEqual(rows(t), [], "reading it is not accepting it");
+    assert.match(typed(t, s, "::align commits yes"), /Commits made from now on are recorded/);
+    const third = commit(t, s, "c.txt", "Three");
+    await sync(t);
+    assert.deepEqual(rows(t).map((r) => r.commit_sha), [third]);
+    assert.deepEqual(fake.stamps.map((x) => x.commit), [third]);
+    for (const sha of early) {
+      assert.ok(!fake.raw.some((r) => r.text.includes(sha)));
+      assert.match((await runCli(t, ["stamp", sha])).stdout, /no record/);
+    }
+    assert.doesNotMatch((await ruled(t, repo)).said, ASK, "answered, so not asked again");
+  });
+
+  test("no is remembered: nothing is kept, sessions stay shared, later ones don't ask, and sharing again doesn't turn it on", async () => {
+    const { fake, t } = await world();
+    const repo = repoIn(t, "declined");
+    oldRule(t, repo);
+    const { s } = await ruled(t, repo);
+    assert.match(typed(t, s, "::align commits no"), /Nothing about commits is recorded/);
+    commit(t, s, "a.txt", "After no");
+    await sync(t);
+    assert.deepEqual([rows(t), fake.stamps], [[], []]);
+    const later = await ruled(t, repo);
+    assert.match(later.said, /shared with Acme/);
+    assert.doesNotMatch(later.said, ASK);
+    const own = await session(t, repoIn(t, "declined-2"), []); // a person confirms a new share
+    commit(t, own, "a.txt", "Still no");
+    await sync(t);
+    assert.deepEqual([rows(t), fake.stamps], [[], []]);
+    typed(t, own, "::align commits yes");
+    const sha = commit(t, own, "b.txt", "Now yes");
+    await sync(t);
+    assert.deepEqual(fake.stamps.map((x) => x.commit), [sha]);
+  });
+
+  test("an agent can't accept: not with the command, not by sharing a session or folder itself", async () => {
+    const { fake, t } = await world();
+    const repo = repoIn(t, "agent");
+    for (const args of [["data-sharing", "commits", "on"], ["data-sharing", "commits", "on", "--yes"], ["data-sharing", "commits", "on", "--workspace", "Acme"]]) {
+      const r = await runCli(t, args);
+      assert.notEqual(r.code, 0, args.join(" "));
+    }
+    assert.match((await runCli(t, ["data-sharing", "commits", "on"])).stderr, /only be turned on by a person/);
+    const inShell = spawnSync("script", process.platform === "darwin" ? ["-q", "/dev/null", process.execPath, CLI, "data-sharing", "commits", "on"] : ["-qec", `${process.execPath} ${CLI} data-sharing commits on`, "/dev/null"], { env: { ...t.env, CLAUDECODE: "1" }, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 20_000 });
+    assert.match(inShell.stdout, /only be turned on by a person/, "nor in an agent's shell with a terminal");
+    const s = await session(t, repo, null);
+    const shared = await runCli(t, ["share", s.lid.slice(0, 8), "--workspace", "Acme", "--goal", "Ship the v2", "--yes"]);
+    assert.equal(shared.code, 0, shared.stderr);
+    assert.equal((await runCli(t, ["share", "--dir", repo, "--workspace", "Acme", "--goal", "Ship the v2", "--yes"])).code, 0);
+    prompt(t, s);
+    commit(t, s, "a.txt", "By an agent's share");
+    await sync(t);
+    assert.deepEqual([rows(t), fake.stamps], [[], []]);
+    assert.equal(fs.existsSync(path.join(t.home, "commits-notice.json")), false, "still unanswered");
+    assert.match((await ruled(t, repo)).said, ASK);
+  });
+
+  test("saying no drops what was not sent; another person, another workspace or a later notice needs its own answer", async () => {
+    const { fake, t } = await world();
+    const repo = repoIn(t, "later");
+    const s = await session(t, repo);
+    fake.stampsUnavailable = true;
+    commit(t, s, "a.txt", "Waiting");
+    await sync(t);
+    assert.equal(rows(t).length, 1);
+    const file = path.join(t.home, "commits-notice.json");
+    const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+    const { commitsAccepted } = await import("../src/shared/commits-notice.ts");
+    assert.ok(commitsAccepted(t.home, "ws_acme"));
+    assert.equal(commitsAccepted(t.home, "ws_other"), null);
+    for (const change of [{ user: "u_someone_else" }, { notice: 0 }, { at: "not a time" }]) {
+      fs.writeFileSync(file, JSON.stringify({ v: 1, workspaces: { ws_acme: { ...saved.workspaces.ws_acme, ...change } } }));
+      assert.equal(commitsAccepted(t.home, "ws_acme"), null, JSON.stringify(change));
+    }
+    await sync(t);
+    assert.equal(rows(t).length, 1, "no readable answer is not a no");
+    fs.writeFileSync(file, JSON.stringify(saved));
+    answerCommits(t.home, "ws_acme", true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), saved, "accepting twice keeps the first time");
+    assert.equal((await runCli(t, ["data-sharing", "commits", "off"])).code, 0);
+    await sync(t);
+    assert.deepEqual(rows(t), []);
   });
 });
