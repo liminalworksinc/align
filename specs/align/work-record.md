@@ -126,6 +126,9 @@ nothing else, whether or not work signals are on. The server SHALL accept a stam
 session, for a spending period of that session and a version of that period's goal, and SHALL treat a repeated upload
 as the same stamp. Once sharing stops, stamps not yet sent SHALL stay on the machine.
 
+A server that doesn't keep stamps yet SHALL answer 409 `stamps_unavailable`, not a 5xx, which the CLI would report as a
+failed sync. The CLI SHALL keep those stamps, send them once the server accepts them, and sync everything else as usual.
+
 The server SHALL store the version as unknown when it is older than the period's `goal_version_at_start`, or newer than
 both that version and the latest one the session has a receipt for. The sync SHALL send receipts before stamps. A work
 item whose version is outside those bounds SHALL be refused. The server can't check that a session really made a commit,
@@ -140,6 +143,11 @@ If the server secret changes, older stamps can no longer be found by patch id; a
 
 - **WHEN** a commit's subject, a file's path, the branch name and the goal's title each contain a canary string, with work signals on
 - **THEN** none of the four appears in the stamp upload or the server's stamp table
+
+#### Scenario: A server without stamps
+
+- **WHEN** a newer CLI syncs stamps and usage to a server that doesn't keep stamps yet
+- **THEN** the stamp upload gets 409 `stamps_unavailable`, the usage is uploaded, the sync isn't reported as failed, and the stamps go up after the server is updated
 
 #### Scenario: A stamp from the wrong device
 
