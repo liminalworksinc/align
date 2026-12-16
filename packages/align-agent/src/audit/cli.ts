@@ -13,7 +13,7 @@
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { resolvePaths } from "../paths.ts";
-import { BY_SESSION, NOT_A_CAUSE, PICKED_HIGH, RESULT_SENTENCES, compare, fullDaysSince, parseDay, periodsAround } from "./compare.ts";
+import { BY_SESSION, CAUTION_SENTENCES, CORRECTIONS_UNTESTED, GIVEN, NOT_A_CAUSE, RESULT_SENTENCES, compare, fullDaysSince, parseDay, periodsAround } from "./compare.ts";
 import { FAMILIES, discoverRules } from "./discover.ts";
 import { corrections, measure } from "./measures.ts";
 import { readSessions, type ReadDiagnostics } from "./read.ts";
@@ -105,7 +105,7 @@ export async function auditCommand(argv: string[], env: NodeJS.ProcessEnv = proc
 
 /** The keys of the comparison's JSON, checked the same way as JSON_KEYS. */
 const COMPARE_KEYS: ReadonlySet<string> = new Set([
-  ...JSON_KEYS, "change_date", "days_in_each_period", "chosen_by", "before", "after", "from", "to", "sessions_stating_it", "possible_corrections_per_session", "result", "result_in_words",
+  ...JSON_KEYS, "change_date", "days_in_each_period", "chosen_by", "before", "after", "from", "to", "turns", "sessions_stating_it", "possible_corrections_per_session", "result", "result_in_words", "cautions",
 ]);
 
 /** Print `result` as JSON unless it holds the person's text; the exit code either way. */
@@ -124,13 +124,16 @@ function runSince(change: Date, days: number, named: string | null, json: boolea
   const paths = resolvePaths(env);
   const { sessions, diagnostics } = readSessions({ claudeProjects: join(paths.claudeDir, "projects"), codexSessions: join(paths.codexHome, "sessions") });
   const periods = periodsAround(change, days);
-  const c = compare(sessions, periods, named);
+  const unreadable = !!(diagnostics.skipped.unreadable || diagnostics.malformedLines || diagnostics.unreadableFolders);
+  const c = compare(sessions, periods, named, unreadable);
   // A period ends at the midnight after its last day, so its last day is the one just before that.
   const dates = { change: day(change.getTime()), before: [day(periods.before.from), day(periods.before.to - 1)], after: [day(periods.after.from), day(periods.after.to - 1)] };
   const words = RESULT_SENTENCES[c.result];
+  // The same sentences in both forms, so a script that keeps only the result cannot lose what limits it by accident.
+  const cautions = [...(GIVEN.has(c.result) ? [BY_SESSION] : []), ...c.cautions.map((k) => CAUTION_SENTENCES[k]), NOT_A_CAUSE, ...(c.before.correctionsPerSession === null && c.after.correctionsPerSession === null ? [] : [CORRECTIONS_UNTESTED])];
 
   if (json) {
-    const side = (p: typeof c.before, [from, to]: string[]) => ({ from, to, sessions: p.sessions, sessions_stating_it: p.sessionsStating, statements: p.statements, possible_corrections_per_session: p.correctionsPerSession });
+    const side = (p: typeof c.before, [from, to]: string[]) => ({ from, to, sessions: p.sessions, turns: p.turns, sessions_stating_it: p.sessionsStating, statements: p.statements, possible_corrections_per_session: p.correctionsPerSession });
     const result = {
       format: "align-audit-compare/1",
       change_date: dates.change,
@@ -142,9 +145,10 @@ function runSince(change: Date, days: number, named: string | null, json: boolea
       after: side(c.after, dates.after),
       result: c.result,
       result_in_words: words,
+      cautions,
     };
-    const vocabulary = new Set<string>([...STANDING_LABELS, "align-audit-compare/1", "you", "most_repeated_before", c.result, words, dates.change, ...dates.before, ...dates.after]);
-    return printChecked(result, { keys: COMPARE_KEYS, allowed: (v) => vocabulary.has(v), fixedLabels: [...STANDING_LABELS, ...Object.values(RESULT_SENTENCES)] }, { discoveredLabels: [], turnTexts: sessions.flatMap((s) => s.turns.map((t) => t.text)) }, print);
+    const vocabulary = new Set<string>([...STANDING_LABELS, "align-audit-compare/1", "you", "most_repeated_before", c.result, words, ...cautions, dates.change, ...dates.before, ...dates.after]);
+    return printChecked(result, { keys: COMPARE_KEYS, allowed: (v) => vocabulary.has(v), fixedLabels: [...STANDING_LABELS, ...Object.values(RESULT_SENTENCES), ...cautions] }, { discoveredLabels: [], turnTexts: sessions.flatMap((s) => s.turns.map((t) => t.text)) }, print);
   }
 
   print(`Align audit: before and after ${dates.change}`);
@@ -152,18 +156,15 @@ function runSince(change: Date, days: number, named: string | null, json: boolea
   print();
   if (c.rule) print(`Instruction: "${c.rule}"${c.chosenBy === "you" ? "" : " (your most repeated one in the earlier period)"}`);
   for (const [name, p, [from, to]] of [["Before", c.before, dates.before], ["After", c.after, dates.after]] as const) {
-    const said = c.rule ? `you said it in ${p.sessionsStating} of ${plural(p.sessions, "session")}, ${plural(p.statements, "time")} in all` : plural(p.sessions, "session");
+    const said = c.rule ? `you said it in ${p.sessionsStating} of ${plural(p.sessions, "session")}, ${plural(p.statements, "time")} in all; ${plural(p.turns, "turn")} of yours` : `${plural(p.sessions, "session")}, ${plural(p.turns, "turn")} of yours`;
     print(`${name}, ${from} to ${to}: ${said}.${p.correctionsPerSession === null ? "" : ` Possible corrections per session: ${p.correctionsPerSession}.`}`);
   }
   print(`Each period is ${plural(days, "day")}. The day of the change is left out, because it holds turns from both sides of it.`);
-  const gaps = diagnostics.skipped.unreadable || diagnostics.malformedLines || diagnostics.unreadableFolders;
-  if (gaps) print("Some logs or lines could not be read, so either period may be missing sessions. Run `align audit` for the counts.");
   print();
   print(`Result: ${words}`);
-  if (c.result === "less" || c.result === "more" || c.result === "too_close_to_call") print(BY_SESSION);
-  if (c.chosenBy === "most_repeated_before" && c.result === "less") print(PICKED_HIGH);
+  if (!GIVEN.has(c.result) && unreadable) print(CAUTION_SENTENCES.unreadable_logs);
+  for (const s of cautions) print(`- ${s}`);
   print();
-  print(NOT_A_CAUSE);
   print("It reads your turns, not what the agent did. Automated and subagent sessions are not read.");
   return 0;
 }

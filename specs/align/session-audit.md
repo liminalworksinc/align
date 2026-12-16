@@ -51,8 +51,7 @@ turns only. The command SHALL keep no record between runs.
 ### Requirement: Choosing the instruction
 
 Without `--rule`, the command SHALL compare the labelled instruction stated most in the earlier period, if it was
-stated in at least 3 sessions there. It SHALL NOT use the later period to choose. When it then reports a smaller share,
-it SHALL say that some drop is expected because the highest count was picked. `--rule` SHALL take a label from the
+stated in at least 3 sessions there. It SHALL NOT use the later period to choose. `--rule` SHALL take a label from the
 fixed list and nothing else.
 
 #### Scenario: Repeated only after the change
@@ -65,8 +64,14 @@ fixed list and nothing else.
 The result SHALL compare the share of sessions that state the instruction, not the number of statements. It SHALL say
 the share is smaller or larger only when a two-sided Fisher exact test gives a gap that size a chance under 5% with no
 real difference, and "too close to call" otherwise. It SHALL give no result when either period has fewer than 5
-sessions, or when the earliest turn in any log is a day or more after the earlier period starts. It SHALL always say
-that the comparison does not show the change caused a difference.
+sessions, or when no log was last used by the end of the earlier period's first day. A coding tool with no such log SHALL be left
+out of both periods, and the output SHALL say so. It SHALL always say that the comparison does not show the change caused a difference.
+
+Next to a result it SHALL say, where it applies: that some drop is expected after a smaller share, however the
+instruction was chosen; that at least half the sessions were in different projects or used a different tool; that
+sessions were at least twice as long, in the person's turns, in one period; that a session counts in both; that the
+periods can hold different numbers of weekend days; and that some logs could not be read. Possible corrections SHALL be
+labelled as not tested for chance. `--json` SHALL hold every one of these sentences that the text form prints.
 
 #### Scenario: One long session
 
@@ -75,5 +80,10 @@ that the comparison does not show the change caused a difference.
 
 #### Scenario: Old logs were deleted
 
-- **WHEN** the earlier period starts on 1 November and the person's oldest log starts on 9 November
-- **THEN** the command gives no result and says the logs do not go back far enough
+- **WHEN** the earlier period starts on 1 November and the oldest log was last used on 9 November, or one session has turns from 1 November but was last used on 20 November
+- **THEN** the command gives no result and says sessions from that period may have been deleted
+
+#### Scenario: Many short sessions afterwards
+
+- **WHEN** the share falls, and sessions had 12 turns each before the change and 2 each after it
+- **THEN** the result is a smaller share, with the warning that session length can move it by itself
