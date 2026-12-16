@@ -15387,16 +15387,29 @@ try {
               if (window.__linkFirst || !document.body) return;
               if (![...document.querySelectorAll("a")].some((a) => a.textContent.trim() === "Review the goal list")) return;
               window.__linkFirst = { reading: !!document.querySelector("[data-needs-loading]"), rows: document.querySelectorAll("[data-needs] ol > li").length };
+              // Where the link is in the next frames: whatever is above it must already be in place.
+              const top = () => Math.round([...document.querySelectorAll("a")].find((a) => a.textContent.trim() === "Review the goal list")?.getBoundingClientRect().top ?? -1);
+              window.__linkTops = [top()];
+              const until = performance.now() + 1000;
+              const frame = () => {
+                if (window.__linkTops.at(-1) !== top()) window.__linkTops.push(top());
+                if (performance.now() < until) requestAnimationFrame(frame);
+                else window.__linkDone = true;
+              };
+              requestAnimationFrame(frame);
             };
             new MutationObserver(seen).observe(document, { childList: true, subtree: true });
           });
-          await page.setViewport({ width: 1280, height: 844 });
-          await page.goto(app, { waitUntil: "domcontentloaded" });
-          await find("a", "Review the goal list");
-          const first = await page.evaluate(() => window.__linkFirst ?? null);
+          for (const width of [1280, 390]) {
+            await page.setViewport({ width, height: 844 });
+            await page.goto(app, { waitUntil: "domcontentloaded" });
+            await find("a", "Review the goal list");
+            await page.waitForFunction(() => window.__linkDone === true);
+            const { first, tops } = await page.evaluate(() => ({ first: window.__linkFirst ?? null, tops: window.__linkTops }));
+            check(`LIM-2525 (Home, ${width}px): Review the goal list first appears once the Needs list and the first-run card above it have been read, so it does not move under a click`,
+              !!first && first.reading === false && first.rows > 0 && tops.length === 1, JSON.stringify({ first, tops }));
+          }
           await page.removeScriptToEvaluateOnNewDocument(probe.identifier);
-          check("LIM-2525 (Home): Review the goal list first appears once the Needs list above it has been read, with its rows in place, so it does not move under a click",
-            !!first && first.reading === false && first.rows > 0, JSON.stringify(first));
         }
         for (const width of [1280, 390]) {
           await page.setViewport({ width, height: 844 });
