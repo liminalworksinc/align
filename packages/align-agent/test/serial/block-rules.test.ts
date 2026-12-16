@@ -320,6 +320,27 @@ test("a call that names no session is checked by folder while the service is run
   }
 });
 
+test("uninstall works after the service was killed, and refuses while it runs", async () => {
+  const home = fs.mkdtempSync("/tmp/align-br-"), socket = path.join(home, "supervise.sock"), file = blockRecordFile(home);
+  const extra = { ALIGN_SUPERVISION_HOME: home, ALIGN_NO_SERVICE: "1" };
+  const uninstall = () => child(["dist/cli.js", "supervise", "uninstall"], "", extra);
+  const listener = spawn(process.execPath, ["-e", "require('node:net').createServer().listen(process.argv[1], () => console.log('up'))", socket], { stdio: ["ignore", "pipe", "inherit"] });
+  try {
+    await once(listener.stdout, "data");
+    fs.writeFileSync(file, "{}");
+    assert.notEqual((await uninstall()).code, 0);
+    assert.equal(fs.existsSync(file), true);
+    listener.kill("SIGKILL");
+    await once(listener, "exit");
+    assert.equal(fs.existsSync(socket), true, "the socket file is left behind");
+    assert.equal((await uninstall()).code, 0);
+    assert.equal(fs.existsSync(file), false);
+  } finally {
+    listener.kill("SIGKILL");
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("uninstall turns block rules off with a broken database and nothing installed", async () => {
   const home = path.join(root, "broken"), file = blockRecordFile(home);
   fs.mkdirSync(home, { mode: 0o700 });

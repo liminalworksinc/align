@@ -31,6 +31,7 @@ import { loadPolicy, newRetentionState, retentionSlice, type RetentionPolicy, ty
 import { ensureHome, layout, lockFile, type Layout } from "./paths.ts";
 import { DEFAULT_PORT, VERSION } from "./version.ts";
 import { v3EnabledAt } from "./v3/config.ts";
+import { isListening } from "./socket.ts";
 
 export type Handler = (req: http.IncomingMessage, res: http.ServerResponse, url: URL, ctx: DaemonContext) => Promise<void> | void;
 
@@ -229,21 +230,7 @@ async function listenPrivate(server: http.Server, socketPath: string): Promise<v
     }
     // Recover after an unclean shutdown only if nothing is listening and the
     // exact stale filesystem entry is still there after the probe.
-    await new Promise<void>((resolve, reject) => {
-      const probe = net.createConnection(socketPath);
-      probe.once("connect", () => {
-        probe.destroy();
-        reject(new Error(`Supervision is already running at ${socketPath}`));
-      });
-      probe.once("error", (error: NodeJS.ErrnoException) => {
-        if (error.code === "ECONNREFUSED" || error.code === "ENOENT") resolve();
-        else reject(error);
-      });
-      probe.setTimeout(500, () => {
-        probe.destroy();
-        reject(new Error(`Could not check the existing socket at ${socketPath}`));
-      });
-    });
+    if (await isListening(socketPath)) throw new Error(`Supervision is already running at ${socketPath}`);
     const current = fs.lstatSync(socketPath, { throwIfNoEntry: false });
     if (current) {
       if (!current.isSocket() || current.ino !== existing.ino || current.ctimeMs !== existing.ctimeMs) {
