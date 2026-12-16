@@ -81,6 +81,7 @@ function CopyLine({ line }: { line: string }) {
 export default function FirstRun({
   ws,
   onSeen,
+  onSettled,
   always = false,
   me,
   hasGoals = false,
@@ -88,6 +89,8 @@ export default function FirstRun({
 }: {
   ws: string;
   onSeen: () => void;
+  /** Called once this card has its first reads (or they failed), so what is below it no longer moves. */
+  onSettled?: () => void;
   always?: boolean;
   me?: string;
   hasGoals?: boolean;
@@ -148,6 +151,11 @@ export default function FirstRun({
       clearTimeout(timer);
     };
   }, [ws, onSeen, always, me]);
+
+  const settled = list !== null && (apps !== null || failed);
+  useEffect(() => {
+    if (settled) onSettled?.();
+  }, [settled, onSettled]);
 
   if (!list) return null;
   const connected = !!apps?.apps.some((a) => seenApp(a) && (!me || a.user?.id === me));
