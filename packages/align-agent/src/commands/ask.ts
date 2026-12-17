@@ -184,6 +184,10 @@ export function prepareLocalHandoffBundle(parsed: Pick<ParsedAskArgs, "action" |
       throw new UsageError(`File must be inside the current folder: ${rel}`);
     }
     const relPosix = canonicalRelative.split(path.sep).join("/");
+    // The approval window lists the names, so each one must read as plain text on one line.
+    if (relPosix.search(CONTROL_OR_BIDI) !== -1) {
+      throw new UsageError(`Rename this file to attach it. Its name or folder has a line break or another hidden character: ${JSON.stringify(relPosix.replace(CONTROL_OR_BIDI, " "))}`);
+    }
     if (isDenyListed(relPosix)) {
       throw new UsageError(`File cannot be attached because it holds secrets by convention: ${rel}`);
     }
