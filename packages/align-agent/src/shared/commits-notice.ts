@@ -80,11 +80,11 @@ export function commitsJustShown(home: string, ws: string): boolean {
  *  whatever the shell that started them had. */
 export const runByProgram = (env: NodeJS.ProcessEnv = process.env): boolean => /^sdk/.test(env.CLAUDE_CODE_ENTRYPOINT ?? "");
 
-/** Whether a typed yes can count as a person's. Only where the hook can tell: Claude Code names how it was started.
- *  Codex gives its hook nothing known to tell `codex exec` from a person typing, so there (and where the name is
- *  missing) the terminal command is the way to accept. A check against accepting by accident, not a security boundary:
- *  it does not see an agent typing into an interactive session through a terminal of its own. */
-export const canAcceptHere = (harness: Harness, env: NodeJS.ProcessEnv = process.env): boolean => harness === "claude-code" && !!env.CLAUDE_CODE_ENTRYPOINT && !runByProgram(env);
+/** Whether a typed yes can count as a person's. Only a value known to mean a person at the keyboard counts; any other,
+ *  and Codex, whose hook has nothing to tell by, use the terminal command. A check against accepting by accident, not a
+ *  security boundary: it does not see an agent typing into an interactive session through a terminal of its own. */
+export const canAcceptHere = (harness: Harness, env: NodeJS.ProcessEnv = process.env): boolean =>
+  harness === "claude-code" && env.CLAUDE_CODE_ENTRYPOINT === "cli" && !env.CLAUDE_JOB_DIR;
 
 /** What a share preview says about commits. Confirming a share never answers the notice (founder decision of
  *  2026-12-17): `asked` is true when a person confirming it is then asked on its own, in the terminal or in chat. */

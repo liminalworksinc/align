@@ -626,18 +626,18 @@ describe("the notice about commits", () => {
     assert.equal(answers(t).workspaces.ws_acme.yes, false, "turning off what is on always works");
   });
 
-  test("in Codex, or where Claude Code does not say how it was started, a typed yes accepts nothing and names the terminal command", async () => {
+  test("in Codex, or where Claude Code does not say it is a person at the keyboard, a typed yes accepts nothing and names the terminal command", async () => {
     const { t } = await world();
     const repo = repoIn(t, "codex");
     oldRule(t, repo);
     const { s } = await ruled(t, repo);
     const unnamed = { ...t.env };
     delete unnamed.CLAUDE_CODE_ENTRYPOINT;
-    for (const [harness, env] of [["codex", t.env], ["claude", unnamed]] as const) {
+    for (const [harness, env] of [["codex", t.env], ["claude", unnamed], ["claude", { ...t.env, CLAUDE_CODE_ENTRYPOINT: "claude-desktop" }], ["claude", { ...t.env, CLAUDE_JOB_DIR: t.root }]] as const) {
       const say = (text: string) => spawnSync(process.execPath, [HOOK, harness, "UserPromptSubmit"], { input: JSON.stringify({ session_id: s.sid, cwd: s.cwd, prompt_id: `p${++calls}`, prompt: text }), env, encoding: "utf8", timeout: 10_000 }).stdout;
       const shown = say("::align commits");
       assert.match(shown, /fingerprint of the change/, harness);
-      assert.match(shown, /run `align data-sharing commits on --workspace/);
+      assert.match(shown, /run `align data-sharing commits on --workspace ws_acme`/);
       assert.doesNotMatch(shown, /::align commits yes/);
       for (let i = 0; i < 2; i++) assert.match(say("::align commits yes"), /nothing changed.*in your own terminal/);
       assert.equal(fs.existsSync(path.join(t.home, "commits-notice.json")), false);

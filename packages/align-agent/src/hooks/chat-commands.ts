@@ -58,7 +58,8 @@ const blankInjected = (): InjectedState => ({
   at: new Date(0).toISOString(),
 });
 
-const inTerminal = (name: string): string => `\`align data-sharing commits on --workspace "${name}"\``;
+/** The terminal command that accepts for one workspace, by its id: a name others can set is never pasted unescaped. */
+const inTerminal = (id: string): string => `\`align data-sharing commits on --workspace ${/^[A-Za-z0-9_.:-]+$/.test(id) ? id : `'${id.replaceAll("'", `'\\''`)}'`}\``;
 
 /** The notice about commits as `::align commits` shows it, with the answers that count here. */
 function commitsNotice(home: string, ws: { id: string; name: string }, harness: Harness): string {
@@ -74,7 +75,7 @@ function commitsNotice(home: string, ws: { id: string; name: string }, harness: 
     `  ${now}`,
     on
       ? "`::align commits no` turns it off. Records already sent stay."
-      : `${here ? "Type `::align commits yes` to accept, or" : `To accept, run ${inTerminal(name)} in your own terminal. Or type`} \`::align commits no\` to decline. Declining changes nothing else you share.`,
+      : `${here ? "Type `::align commits yes` to accept, or" : `To accept, run ${inTerminal(ws.id)} in your own terminal. Or type`} \`::align commits no\` to decline. Declining changes nothing else you share.`,
   ].join("\n");
 }
 
@@ -460,7 +461,7 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
       const choice = arg.toLowerCase();
       if (choice === "yes" && commitsAccepted(home, ws.id) !== null) return `Align: already on for what this computer shares with ${name}. \`::align commits no\` turns it off.`;
       const here = canAcceptHere(harness);
-      if (choice === "yes" && !here) return `Align: nothing changed. Only a person can accept this, and Align can't tell here that a person is typing. Run ${inTerminal(name)} in your own terminal.`;
+      if (choice === "yes" && !here) return `Align: nothing changed. Only a person can accept this, and Align can't tell here that a person is typing. Run ${inTerminal(ws.id)} in your own terminal.`;
       if (choice === "yes" && commitsJustShown(home, ws.id)) {
         answerCommits(home, ws.id, true);
         return `Align: ${COMMITS_ON} ${name}. \`::align commits no\` turns it off.`;
