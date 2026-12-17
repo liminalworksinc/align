@@ -85,7 +85,7 @@ the supervisor records only the path of the paired agent's home and reads the si
 | `align on [--provider <openai\|anthropic\|openai-compatible>] [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]` | Sets up and turns on BYOK provider, approval key, zero-Docker `patch_worktree` or sealed-container sandbox, and Teammate Inbox |
 | `align off [--forget-keys]` | Ends every rule, stops containers, turns requests off; keeps the record |
 | `align status [--json]` | Unified read-only summary across paired workspaces, hooks, BYOK provider, limits, rules, sandbox tier, Teammate Inbox, and approval window latency |
-| `align ask <email> <cwd> <prompt> [--change]` | Sends a redacted review or edit request to a teammate or mints a zero-bytes-at-rest `/app/h/<token>` handoff invite link |
+| `align ask <email> <cwd> <prompt> [--change]` | Sends a redacted review or edit request to a teammate or mints a zero-bytes-at-rest `/app/h/<token>` handoff invite link. The person at the computer approves each one in the Align window first |
 | `align pause`, `align resume` | Stops everything at once; resume shows the approval window, then allows new work and restarts nothing |
 | `align sent [--since <Nh\|Nd>] [--conversation <id>] [--show <sha256>] [--share-card <id>] [--json]` | What was sent, with exact bytes (`--show`) or zero-code Markdown PR safety receipt (`--share-card`); alias `align receipt` |
 | `align undo [--cwd <folder>]` | Reverses the most recent applied sandbox change in that repository |
