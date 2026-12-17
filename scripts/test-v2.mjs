@@ -1201,10 +1201,10 @@ try {
     "v2_excerpt_share_ids", "v2_excerpt_storage_cleanup", "v2_model_send_windows", "v2_model_check_blocks",
     "ba_user", "ba_passkey",
   ];
-  // Local mode (Mode L) defaults to SCHEMA_VERSION (40) so Teammate Inbox works out of the box; hosted mode
+  // Local mode (Mode L) defaults to SCHEMA_VERSION (41) so Teammate Inbox works out of the box; hosted mode
   // remains pinned at STABLE_SCHEMA_VERSION (36) unless ALIGN_SCHEMA_MAX is set explicitly.
-  check(`storage: WAL, migrated to local schema ceiling (user_version ${pragmas.uv} = ${SCHEMA_VERSION}; lib/v2/core.mts SCHEMA_VERSION ${SCHEMA_VERSION} = 40), v2 tables and Better Auth tables, limits on goals and goal versions`,
-    SCHEMA_VERSION === 40 && pragmas.jm === "wal" && pragmas.uv === SCHEMA_VERSION &&
+  check(`storage: WAL, migrated to local schema ceiling (user_version ${pragmas.uv} = ${SCHEMA_VERSION}; lib/v2/core.mts SCHEMA_VERSION ${SCHEMA_VERSION} = 41), v2 tables and Better Auth tables, limits on goals and goal versions`,
+    SCHEMA_VERSION === 41 && pragmas.jm === "wal" && pragmas.uv === SCHEMA_VERSION &&
     requiredTables.every((table) => pragmas.tables.includes(table)) && limitCols.every(Boolean), `${JSON.stringify(pragmas)} ${limitCols}`);
   const launchCols = withDb((d) => [["v2_change_requests", ["launch", "approved_json", "launch_by", "launch_at"]], ["v2_change_request_revisions", ["condition", "acknowledged_by", "acknowledged_at"]]].every(([t, cols]) => cols.every((c) => d.prepare(`PRAGMA table_info(${t})`).all().some((x) => x.name === c))));
   const budgetIndexes = withDb((d) => [
@@ -9287,16 +9287,19 @@ try {
     await s2.next((e) => e.event === "hello");
     const mMark = sM.events.length;
     const vMark = sV.events.length;
+    // On a failure the detail shows any event that should not have come, the two before it, and when each write was sent.
+    const tElse = Date.now();
     const x2 = await la(LX, "POST", "/goals", { title: "Elsewhere goal", visibility: "workspace" }, LW2);
     const xSees = await s2.next((e) => e.event === "change", 3000);
     const oPrivMark = sO.events.length;
+    const tPriv = Date.now();
     const priv = await la(LO, "POST", "/goals", { title: "Owner's private plan", visibility: "private" });
     const oPriv = await sO.next((e) => e.event === "change" && e.data.views.includes("goals"), 3000, oPrivMark);
     await sleep(1200);
     check(
       "live: writes in another workspace reach that workspace's streams and none of this one's; a private goal reaches its owner's stream but no member's or viewer's (their reads didn't move, so nothing is sent)",
       x2.status === 201 && !!xSees && priv.status === 201 && !!oPriv && sM.events.length === mMark && sV.events.length === vMark && !JSON.stringify(s2.events).includes(LW) && !JSON.stringify(sM.events).includes(LW2),
-      `${x2.status} ${!!xSees} ${priv.status} ${!!oPriv} m+${sM.events.length - mMark} v+${sV.events.length - vMark}`,
+      `${x2.status} ${!!xSees} ${priv.status} ${!!oPriv} m+${sM.events.length - mMark} v+${sV.events.length - vMark} ${JSON.stringify({ t: { approved: t0, elsewhere: tElse, private: tPriv }, m: sM.events.slice(Math.max(0, mMark - 2)), v: sV.events.slice(Math.max(0, vMark - 2)) }).slice(0, 2000)}`,
     );
     s2.close();
 

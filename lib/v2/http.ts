@@ -145,7 +145,7 @@ export { isRecentSignIn };
 
 /** A sensitive action needs a sign-in from the last 15 minutes: else 403 reauth_required, and the page asks the
  *  person to sign in again and brings them back. Guarded: approving a device and an MCP app (/oauth/authorize),
- *  member role changes (ownership included), owner invites, removing another member, deleting and restoring a
+ *  member role changes (ownership included), owner invites, letting members invite people from outside, removing another member, deleting and restoring a
  *  workspace, deleting your account, deleting a passkey and signing out everywhere here; adding a passkey and linking an account in lib/v2/auth.ts. `what`
  *  names the action ("change a role"); without it the message is about approving. */
 export function requireRecentSignIn(p: WebPrincipal, what?: string) {

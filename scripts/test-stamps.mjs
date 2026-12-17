@@ -216,11 +216,11 @@ test("stamps go with their session after 13 months, and with a purged workspace"
 
 test("a database below the stamps schema says so, and a lookup there answers as for an unknown commit", async () => {
   session("ws_a", "i".repeat(43), "ep_low", "g_shipgoal");
-  db.exec("PRAGMA user_version = 39");
+  db.exec("PRAGMA user_version = 40");
   try {
     await assert.rejects(send([stamp("a", { epoch_id: "ep_low" })], "i".repeat(43)), (e) => e.status === 409 && e.code === "stamps_unavailable");
     missing("owner", { commit: sha("a") });
   } finally {
-    db.exec("PRAGMA user_version = 40");
+    db.exec("PRAGMA user_version = 41");
   }
 });

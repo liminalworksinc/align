@@ -1,6 +1,6 @@
 # Goal sessions wire contract (local agent ⇄ hosted server)
 
-Status: v2.4, schema 40 (stamps; schema 39: multi-harness support across 6 coding harnesses, multi-algorithm approval keys, zero-bytes-at-rest `/app/h/<token>` handoff invites). Previous milestones: v2.3, 2026-10-31 (allocation: target shares, steering, reallocations; main #29 on v2); v2.2, 2026-10-22 (goal tree fields; in-flight activity); v2.1: directive SSE stream removed; cursor polling only. Source of truth for both halves.
+Status: v2.4, schema 41 (stamps; schema 40: only owners may send handoff invites to people outside the workspace unless an owner allows members; schema 39: multi-harness support across 6 coding harnesses, multi-algorithm approval keys, zero-bytes-at-rest `/app/h/<token>` handoff invites). Previous milestones: v2.3, 2026-10-31 (allocation: target shares, steering, reallocations; main #29 on v2); v2.2, 2026-10-22 (goal tree fields; in-flight activity); v2.1: directive SSE stream removed; cursor polling only. Source of truth for both halves.
 Always on (no flag): `/` (public landing preview) and every `/app*` and `/api/v2/*` path are served in Mode L and when hosted (Teammate Inbox relay routes `/api/v2/v3/*` and `/app/h/<token>` require `ALIGN_V3_RELAY=1`, on by default in Mode L and opt-in when hosted).
 
 ## Conventions
@@ -123,7 +123,7 @@ epoch, `mine[].last_epoch` gives `{origin}` from the most recent closed epoch if
 For workspace owners, `all[]` includes `origin` of the current or most recent closed epoch and `origin_scope` ("current",
 "last", or null when no epoch exists), without the binding's goal or directive.
 
-`POST /api/v2/workspaces/:ws/sessions/:session_key/stamps` (Bearer): idempotent batch, ≤100 stamps, ≤64 KB (schema 40)
+`POST /api/v2/workspaces/:ws/sessions/:session_key/stamps` (Bearer): idempotent batch, ≤100 stamps, ≤64 KB (schema 41)
 → req `{ "stamps": [ { "commit": <full SHA>, "patch_id": <git patch id>|null, "epoch_id", "goal_id", "goal_version": int|null, "model": string|null, "at" } ] }`
 → 200 `{ "accepted": n, "duplicates": n, "refused": [commit] }`. One stamp per session and commit; a repeat changes nothing.
 Any other field in a stamp → 400, and nothing in the batch is stored. `refused` names the commits whose epoch is not this
@@ -132,7 +132,7 @@ A commit belongs to the period its turn started in, so `at` may be after that pe
 A `goal_version` below the epoch's `goal_version_at_start`, or above both it and the latest version this session has a
 receipt for, is stored as null. The CLI sends stamps only for commits made after the person accepted the notice about them
 on that machine for that workspace; the server can't check that, and treats every stamp alike. `patch_id` is stored only as an HMAC under a key for the workspace.
-A stopped session → `409 sharing_stopped`. A database below schema 40 → `409 stamps_unavailable`; the CLI keeps the stamps
+A stopped session → `409 sharing_stopped`. A database below schema 41 → `409 stamps_unavailable`; the CLI keeps the stamps
 and asks again after an hour. Another device's session → 404.
 
 `GET /api/v2/workspaces/:ws/stamps?commit=<full SHA>` or `?patch_id=<git patch id>` (cookie or Bearer; exactly one)
@@ -607,7 +607,7 @@ Passkeys (`@better-auth/passkey`; relying party the public host, or `localhost` 
 
 Sessions last 7 days from last use and never more than `ALIGN_SESSION_MAX_DAYS` (30) after sign-in. A sign-in from
 the last 15 minutes is needed (else `403 reauth_required`) to approve a device or an MCP app, for an owner to change a
-role, remove another member, invite an owner, delete a workspace or restore a deleted one, to delete one's account, to
+role, remove another member, invite an owner, let members invite people from outside, delete a workspace or restore a deleted one, to delete one's account, to
 add or delete a passkey, to link a provider and to sign out everywhere. Account deletion also deletes the person's
 passkeys and their dismissal of the passkey prompt.
 

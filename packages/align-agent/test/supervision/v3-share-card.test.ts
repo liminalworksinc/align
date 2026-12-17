@@ -428,6 +428,16 @@ test("cmdAsk waits for the sender's approval, then stores the redacted blob loca
     fs.symlinkSync(outsideDir, path.join(repoDir, "linked-dir"));
     assert.throws(() => prepareLocalHandoffBundle({ action: "review", summary: "check", files: ["linked-dir/escape.txt"], cwd: repoDir }), /inside the current folder/);
 
+    // Names the approval window could not show as one plain line are refused. Ordinary non-English names are not.
+    fs.mkdirSync(path.join(repoDir, "two\nlines"));
+    for (const name of ["a.ts\nb.ts", "a\tb.ts", "a\u202eb.ts", "a\u2028b.ts", "two\nlines/plain.ts"]) {
+      fs.writeFileSync(path.join(repoDir, name), "x\n");
+      assert.throws(() => prepareLocalHandoffBundle({ action: "review", summary: "check", files: [name], cwd: repoDir }),
+        (error: Error) => /hidden character/.test(error.message) && !/[\n\t\u2028\u202e]/.test(error.message), JSON.stringify(name));
+    }
+    fs.writeFileSync(path.join(repoDir, "r\u00e9sum\u00e9 notes.md"), "x\n");
+    assert.equal(prepareLocalHandoffBundle({ action: "review", summary: "check", files: ["r\u00e9sum\u00e9 notes.md"], cwd: repoDir }).fileCount, 1);
+
     const rendered = lines.join("\n");
     assert.match(rendered, /0 bytes uploaded yet/);
     assert.match(rendered, /https:\/\/app\.align\.dev\/app\/h\/T{43}/);

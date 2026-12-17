@@ -15,7 +15,7 @@ import { ID_RE, iso, optStr, str, type Body } from "./validate";
 // session's stamp never replaces another's. docs/v2/WIRE.md.
 
 /** The migration that adds v2_stamps. A hosted database can sit below it (ALIGN_SCHEMA_MAX). */
-const STAMPS_SCHEMA = 40;
+const STAMPS_SCHEMA = 41;
 const MAX_STAMPS = 100;
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 /** As for session starts and spending periods: a device clock may run this far ahead. */

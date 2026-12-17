@@ -2,13 +2,21 @@
 
 ## Unreleased
 
-- Added stamps: for each commit a shared session makes, the `align` agent records which goal version it had in context. `align stamp <commit>` answers from this computer, and `align stamp pr` prints one line about the branch to paste into a pull request. A workspace member can look a commit up on the server if they can read the goal (schema 40).
+- Added stamps: for each commit a shared session makes, the `align` agent records which goal version it had in context. `align stamp <commit>` answers from this computer, and `align stamp pr` prints one line about the branch to paste into a pull request. A workspace member can look a commit up on the server if they can read the goal (schema 41).
 - Stamps are off until you accept a new notice, for each workspace on each computer. Confirming a share never accepts it. Once a share of yours goes through, Align asks about commits separately, in the terminal or in chat, once for each workspace on each computer. Saying no, or not answering, leaves the share as it is, and `--yes` never answers it. You can also type `::align commits` in a session to read the notice and then `::align commits yes`, or run `align data-sharing commits on` in your terminal. The command refuses an agent, and so does the typed form when a program runs the coding agent (`claude -p`). In Codex, accept in your terminal: Align cannot tell there whether a person is typing. This includes sessions and folders you already share: before you accept, no record of which session made a commit is kept, not even on your computer, and earlier commits are never added. (As before, the CLI keeps the current commit of each shared repository on your computer, to notice changed files. It never sends that.) If you say no, you are not asked again and everything else stays shared as before.
 - Once you accept, sharing a session also sends, for each commit it makes, the commit's ID (SHA), a fingerprint of the change (git patch id, stored only in a keyed form), the goal version the agent had in context, the model and the time. A commit ID can show who wrote the commit to anyone with access to the code. Commit messages, paths, branches and titles are never part of it.
+
+## 2026-12-16: Owners invite people from outside
+
+- Only workspace owners can invite people who are not in the workspace. An owner can let members do it too, on the People page (**Members may invite people from outside**). It is off until an owner turns it on, which needs a sign-in from the last 15 minutes. Turning it off does not.
+- A waiting invite follows the same rule: it can be accepted, and can open a new account, only while its sender may invite people from outside.
+- Members can use `align ask` with people already in the workspace.
+- The setting needs schema 40 (`ALIGN_SCHEMA_MAX`).
 
 ## 2026-12-15: Invites by email need the sender's approval
 
 - `align ask` now shows the sender an approval window before it makes an invite link. The window names the recipient's address, the workspace and the kind of request. **View exact content** adds the size and the file names. The approval is good for that one request. Nothing is stored or sent if the person cancels.
+- `align ask` refuses a file whose name or folder has a line break or another hidden character, so the window shows every name as it is.
 - The server accepts an invite only from a paired computer, with that signed approval, and checks it again when the recipient accepts and when the files arrive. Waiting invites with no approval on record stop working. Replacing a computer's approval key ends the invites the old key approved.
 - `align ask` in `agent-v0.3.0` and earlier needs an update to work with an updated server. Update the server before the CLI.
 - `align ask` now needs requests between people to be set up on the computer (`align on`).
