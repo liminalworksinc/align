@@ -27,6 +27,7 @@ import {
   type HookOutput,
 } from "./hooks/handlers.ts";
 import { MIN_NODE, unsupportedNode } from "./node-version.ts";
+import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, blockRuleWaitMs, inputFolders, uncheckedOnOldNode } from "./supervision/block-rules.ts";
 import { localPauseReason } from "./supervision/pause.ts";
 import { gateArmed, recordedSupervisionHome } from "./supervision/v3/armed.ts";
 import { gateCall } from "./supervision/v3/gate-local.ts";
@@ -55,6 +56,11 @@ let canonicalEvent: CanonicalHookEvent | null = null;
 let decided: HookOutput | undefined;
 let supervisionInput: string | undefined;
 let pendingWorkspaceInput: HookInput | undefined;
+/** The folders this tool call names, once its input has been read. */
+let callFolders: string[] = [];
+/** The local service has checked this tool call against the guardrails. */
+let guardrailsChecked = false;
+const startedAt = performance.now();
 
 function supervisionSocket(): string | undefined {
   const socketPath = path.join(supervisionHome, "supervise.sock");
@@ -212,13 +218,20 @@ function steeringOutput(out: HookOutput, offer: SteeringOffer): HookOutput {
   return { ...out, hookSpecificOutput: { ...current, hookEventName: event, additionalContext: combined } };
 }
 
+/** This tool call was not checked, and one of this computer's block rules could cover it. */
+function uncheckedBlockRule(): boolean {
+  const isPreTool = canonicalEvent ? canonicalEvent.kind === "pre_tool" : (adapter?.isPreToolEvent(event) ?? false);
+  return isPreTool && !guardrailsChecked && blockRuleMayApply(supervisionHome, sessionId, callFolders);
+}
+
 async function finishWithSupervision(out: HookOutput, input: HookInput & { stop_hook_active?: boolean }): Promise<void> {
   if (!harness || supervisionInput === undefined || deniedByWorkspace(out)) return emit(out);
   const paused = localPauseReason(supervisionHome, sessionId);
   if (paused) return emit(pausedOutput(out, paused), true, undefined, "pause");
-  const socketPath = supervisionSocket();
-  if (!socketPath) return emit(out);
   const preTool = canonicalEvent?.kind === "pre_tool";
+  const mustCheck = uncheckedBlockRule();
+  const socketPath = supervisionSocket();
+  if (!socketPath) return emit(mustCheck ? localDeny(out, UNCHECKED_BLOCK_RULE) : out);
   if (preTool) pendingWorkspaceInput = input;
   try {
     const requestSteering =
@@ -235,13 +248,16 @@ async function finishWithSupervision(out: HookOutput, input: HookInput & { stop_
       postInstalled,
       preTool,
       requestSteering,
+      mustCheck ? blockRuleWaitMs(DEADLINE_MS, performance.now() - startedAt) : undefined,
     );
+    guardrailsChecked = reply?.checked === true;
     // A workspace stop or hold may arrive while the hook waits.
     const blocked = preTool && latchDenyUncounted(home, harness, input);
     if (blocked) return emit(blocked, false);
     const pausedWhileWaiting = localPauseReason(supervisionHome, sessionId);
     if (pausedWhileWaiting) return emit(pausedOutput(out, pausedWhileWaiting), false);
     if (preTool && reply?.denial) return emit(localDeny(out, reply.denial), false);
+    if (mustCheck && !guardrailsChecked) return emit(localDeny(out, UNCHECKED_BLOCK_RULE), false);
     if (
       requestSteering &&
       reply?.offer &&
@@ -252,15 +268,15 @@ async function finishWithSupervision(out: HookOutput, input: HookInput & { stop_
       if (steered) return emit(steered, false, () => acknowledgeSteering(socketPath, offer.token));
     }
   } catch {
-    /* Local supervisor failure retains the workspace output. */
+    /* Local supervisor failure retains the workspace output, unless a block rule was left unchecked. */
   }
-  return emit(out, false);
+  return emit(uncheckedBlockRule() ? localDeny(out, UNCHECKED_BLOCK_RULE) : out, false);
 }
 
 function failure(): void {
   if (decided !== undefined && deniedByWorkspace(decided)) return emit(decided, false);
   const isPreTool = canonicalEvent ? canonicalEvent.kind === "pre_tool" : (adapter?.isPreToolEvent(event) ?? false);
-  // Fail open everywhere except the stop latch and goal holds.
+  // Fail open everywhere except the stop latch, goal holds, a local pause and an unchecked block rule.
   if (isPreTool && !settled && (decided === undefined || pendingWorkspaceInput)) {
     let latched = true;
     try {
@@ -289,6 +305,10 @@ function failure(): void {
     }
   }
   const paused = localPauseReason(supervisionHome, sessionId);
+  if (!paused && !settled && uncheckedBlockRule()) {
+    if (!canonicalEvent && adapter) return emitWire(adapter.formatFallbackDeny(event, UNCHECKED_BLOCK_RULE), false);
+    return emit(localDeny(decided ?? null, UNCHECKED_BLOCK_RULE), false);
+  }
   emit(paused ? pausedOutput(decided ?? null, paused) : decided ?? null, false);
 }
 
@@ -324,6 +344,7 @@ async function main(): Promise<void> {
   if (!canonical) return emitWire({ stdout: "", stderr: "", exitCode: 0 }, false);
   canonicalEvent = canonical;
   sessionId = canonical.sessionId;
+  callFolders = [...inputFolders(rawObj), ...(canonical.cwd ? [canonical.cwd] : [])];
   const input = canonicalToHookInput(canonical);
 
   if (canonical.kind === "pre_tool" && gateArmed(supervisionHome)) {
@@ -343,8 +364,10 @@ async function main(): Promise<void> {
   const old = unsupportedNode(process.env);
   if (old) {
     const out = oldNode(old, canonical, input);
-    const paused = !deniedByWorkspace(out) && localPauseReason(supervisionHome, sessionId);
-    return emit(paused ? pausedOutput(out, paused) : out);
+    if (deniedByWorkspace(out)) return emit(out);
+    const paused = localPauseReason(supervisionHome, sessionId);
+    if (paused) return emit(pausedOutput(out, paused));
+    return emit(uncheckedBlockRule() ? localDeny(out, uncheckedOnOldNode(old, OLD_NODE_FIX)) : out);
   }
 
   supervisionInput = raw || "{}";
@@ -421,8 +444,10 @@ function startedShare(input: HookInput): boolean {
  * What already fails closed still does: a stop latch or goal hold of the session denies its tools, and an `::align`
  * command is still kept from the model.
  */
+const OLD_NODE_FIX = `Install Node ${MIN_NODE} or later and run \`align install\` with it.`;
+
 function oldNode(why: string, canonical: CanonicalHookEvent, input: HookInput): HookOutput {
-  const fix = `Install Node ${MIN_NODE} or later and run \`align install\` with it.`;
+  const fix = OLD_NODE_FIX;
   if (canonical.kind === "session_start" && harness) {
     return { systemMessage: `Align: ${why}, so Align is off in this session (a stop or goal hold still blocks tools). ${fix}` };
   }

@@ -1446,6 +1446,7 @@ the output it had already decided, otherwise nothing, except that `PreToolUse` S
 is latched: once the input's `session_id` is known, only when that session's own stop latch or goal-hold file exists
 or cannot be checked; before the input is read, or when it carries no session id, when any latch file exists or the
 latch folder cannot be read. A stopped session SHALL therefore never block tool calls in another session whose hook fails.
+A `PreToolUse` that a local block rule could cover SHALL also deny when it was not checked (next requirement).
 Unknown harness arguments and unknown events SHALL produce no output.
 
 #### Scenario: Stalled stdin
@@ -1462,6 +1463,37 @@ Unknown harness arguments and unknown events SHALL produce no output.
 
 - **WHEN** 30 hook runs alternate `SessionStart`, `UserPromptSubmit` and `PreToolUse` for a shared session with all network access blocked (test `hooks` "p95 latency under 150 ms with networking blocked")
 - **THEN** every run exits 0 and the 95th-percentile duration is under 150 ms, where a bare Node process timed between the hook runs has a 95th percentile of at most 60 ms; above that the machine is busy and the limit grows by the factor bare Node slowed by (150 ms times its 95th percentile over 60 ms), and past a bare 95th percentile of 160 ms the run is reported as skipped with its numbers, never as passed
+
+### Requirement: An unchecked block rule stops the action
+
+While the Align background service runs with `--guardrails` it SHALL keep `block-rules.json` (0600) in the supervision
+home: the sessions, workstreams and repositories its active `block` rules name. Commands that add or remove a rule SHALL
+refresh it; starting the service without `--guardrails`, and `align supervise uninstall`, SHALL remove it. When that
+record names the call's session or folder, or cannot be read, the tool hooks of Claude Code, Codex, Cursor, Gemini CLI,
+Antigravity, OpenCode and custom adapters SHALL wait for the service's answer inside their 300 ms deadline and SHALL deny the
+call unless the service says it checked the rules. The reason SHALL say that Align could not check the rule, and SHALL
+NOT say that a rule was broken. Every other call SHALL behave as it does without guardrails: a wait of at most 75 ms,
+then no effect. `observe` rules SHALL never deny. A workspace stop, goal hold or local pause SHALL keep its own reason.
+
+On a Node too old for Align the reason SHALL name the Node version and the fix. (A Node without `node:sqlite` cannot start
+the `align` command a custom adapter calls; its app then decides what a failed hook means.) Input a custom adapter cannot pass on (over
+4 MB, or not a JSON object) SHALL be denied the same way. The service SHALL check a call that names no session by its
+folder (the first one, when the app names several), and SHALL deny it when a block rule names a session of the same app. `align supervise uninstall` SHALL remove the
+record without opening the database, also when nothing is installed, once nothing answers on the service's socket; a
+socket file left by a killed service SHALL NOT count as running.
+
+This is not a security boundary: a process running as the same user can remove rules, stop the service or change the
+record. Codex hosted tools do not reach `PreToolUse`, so no rule covers them.
+
+#### Scenario: The service is slow, off, or unreadable
+
+- **WHEN** a block rule names a session, and the service is stopped, never answers, answers with something unreadable, or allows the call without saying it checked the rules (test `serial/block-rules` "a call a block rule could cover is not run without an answer")
+- **THEN** each harness's hook denies the call with the could-not-check reason
+
+#### Scenario: No block rule applies
+
+- **WHEN** the same happens with guardrails off, with only an `observe` rule, or in a session no block rule names (test `serial/block-rules` "nothing changes without guardrails, ...")
+- **THEN** the call runs
 
 ### Requirement: Hooks start a short background sync
 
