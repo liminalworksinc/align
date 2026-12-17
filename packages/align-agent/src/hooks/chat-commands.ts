@@ -57,14 +57,19 @@ const blankInjected = (): InjectedState => ({
   at: new Date(0).toISOString(),
 });
 
-/** Whether Align can tell that a person is typing in this session, as the terminal command checks for one. Claude Code
- *  tells its hook how it was started; a program's run says `sdk...`. Codex gives its hook nothing to tell by. */
+/** Whether Align can tell that a person is typing in this session, as the terminal command checks for one. Only a
+ *  value known to mean a person at the keyboard counts; any other, and Codex, whose hook has nothing to tell by, use
+ *  the terminal command. */
 const personTypingHere = (harness: Harness, env: NodeJS.ProcessEnv = process.env): boolean =>
-  harness === "claude-code" && !!env.CLAUDE_CODE_ENTRYPOINT && !/^sdk/.test(env.CLAUDE_CODE_ENTRYPOINT);
+  harness === "claude-code" && env.CLAUDE_CODE_ENTRYPOINT === "cli" && !env.CLAUDE_JOB_DIR;
 
-/** Work signals name files, so turning them on needs a person, in chat as in the terminal (ADR 0006). */
-const signalsNeedTerminal = (args: string): string =>
-  `Align: nothing changed. Work signals can only be turned on by a person, and Align can't tell here that a person is typing. Run \`align share ${args} --signals\` in your own terminal, or share without --signals.`;
+/** One shell word, quoted unless it is plain: a folder path or a name others can set is never pasted unescaped. */
+const shellWord = (v: string): string => (/^[A-Za-z0-9_.\/:@%+=-]+$/.test(v) ? v : `'${v.replaceAll("'", `'\\''`)}'`);
+
+/** Work signals name files, so turning them on needs a person, in chat as in the terminal (ADR 0006). The command
+ *  named is the same share, run in the person's own terminal. */
+const signalsNeedTerminal = (args: string[]): string =>
+  `Align: nothing changed. Work signals can only be turned on by a person, and Align can't tell here that a person is typing. Run \`align share ${args.map(shellWord).join(" ")} --signals\` in your own terminal, or share without --signals.`;
 
 export function readHot(home: string, lid: string): HotState | null {
   return readJson<HotState>(layout.hot(home, lid));
@@ -555,7 +560,7 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
         const replaces = replacedRule(home, dir);
         const preview = scopeChoice(goal, "session start", JSON.stringify([dir, replaces, already ? "shared" : hot?.prior_share?.stopped ? "stopped" : endedUnread(hot) ? "unread" : "private"]));
         if (confirm && !consumePreview(preview)) return freshPreview;
-        if (signals && !personTypingHere(harness)) return signalsNeedTerminal(`--dir "${dir}" --workspace "${feed.workspace_name}"`);
+        if (signals && !personTypingHere(harness)) return signalsNeedTerminal(["--dir", dir, "--workspace", feed.workspace_id, "--goal", goal?.id ?? "none"]);
         if (!confirm) {
           savePreview(preview);
           return [
@@ -587,7 +592,7 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
       if (!feed) return "Align: no cached workspace. Run `align goals --refresh` in a terminal.";
       const preview = scopeChoice(goal, from, cwd ? realDir(cwd) : null);
       if (confirm && !consumePreview(preview)) return freshPreview;
-      if (signals && !personTypingHere(harness)) return signalsNeedTerminal(`${lid.slice(0, 8)} --workspace "${feed.workspace_name}"`);
+      if (signals && !personTypingHere(harness)) return signalsNeedTerminal([lid.slice(0, 8), "--workspace", feed.workspace_id, "--goal", goal?.id ?? "none", ...(from === "now" ? ["--from", "now"] : [])]);
       if (!confirm) {
         savePreview(preview);
         return [

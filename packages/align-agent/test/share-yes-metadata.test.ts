@@ -10,6 +10,7 @@
 //   analysis, model check, excerpts) without a grant. The agent has no grants yet, so at a level a person turned on these
 //   routes may still be called. They print as todo unless ALIGN_ENFORCE_TRANSFER=1, which makes them hard (as #122).
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -19,7 +20,7 @@ import { syncOnce } from "../src/sync.ts";
 import { record } from "../src/hooks/siblings.ts";
 import { localId } from "../src/shared/layout.ts";
 import { FakeServer } from "./fake-server.ts";
-import { claudeAssistant, claudeUser, ctxFor, makeEnv, runCli, runCliAsPerson, runHook, usage, writeLines } from "./helpers.ts";
+import { claudeAssistant, claudeUser, CLI, ctxFor, makeEnv, runCli, runCliAsPerson, runHook, usage, writeLines } from "./helpers.ts";
 
 const ENFORCE = process.env.ALIGN_ENFORCE_TRANSFER === "1";
 const ABOVE_METADATA = /\/(work-signals|analysis|model-check|excerpts)$/;
@@ -111,12 +112,50 @@ test("control: a person's share --signals does name files, and the detector sees
   assert.ok(fake.raw.some((r) => r.text.includes(canaries[4])), "the edited file's name was not seen leaving");
 });
 
+// A person at a terminal running an `align` command line as printed (through a shell, so its quoting counts) and
+// answering each [y/N] question in turn: a real pseudo-terminal (Python's pty) and none of the agent markers.
+const PTY = `
+import os, pty, select, sys
+answers = [a for a in sys.argv[1].split(",") if a]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv("/bin/sh", ["sh", "-c", sys.argv[2]])
+out, seen, status = b"", 0, None
+while status is None:
+    ready, _, _ = select.select([fd], [], [], 0.5)
+    if not ready:
+        done, st = os.waitpid(pid, os.WNOHANG)
+        if done:
+            status = st
+        continue
+    try:
+        data = os.read(fd, 4096)
+    except OSError:
+        data = b""
+    if not data:
+        status = os.waitpid(pid, 0)[1]
+        break
+    out += data
+    sys.stdout.write(data.decode(errors="replace").replace("\\r\\n", "\\n"))
+    sys.stdout.flush()
+    while out.count(b"[y/N]") > seen:
+        seen += 1
+        os.write(fd, ((answers.pop(0) if answers else "") + "\\n").encode())
+sys.exit(os.waitstatus_to_exitcode(status))
+`;
+function personRuns(t: ReturnType<typeof makeEnv>, line: string, answers: string[]): { out: string; code: number | null } {
+  const env: NodeJS.ProcessEnv = { ...t.env };
+  for (const k of ["CLAUDECODE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID"]) delete env[k];
+  const r = spawnSync("python3", ["-c", PTY, answers.join(","), `'${process.execPath}' '${CLI}' ${line}`], { env, encoding: "utf8", timeout: 60_000 });
+  return { out: r.stdout + r.stderr, code: r.status };
+}
+
 // Work signals in chat need a person, like the terminal command (ADR 0006). Align can tell a person is typing only
 // where Claude Code names how it was started and a program didn't start it; Codex gives its hook nothing to tell by.
 test("work signals in chat need a person, like the terminal command; metadata-only sharing and turning signals off don't", async () => {
   const fake = new FakeServer();
   await fake.start();
-  const t = makeEnv({ ALIGN_SERVER: fake.url });
+  const t = makeEnv({ ALIGN_SERVER: fake.url, ALIGN_DEVICE_POLL_SCALE_MS: "10", ALIGN_OUTBOX_MAX_BACKOFF_MS: "200" });
   cleanups.push(() => t.cleanup());
   cleanups.push(() => fake.stop());
   assert.equal((await runCli(t, ["login", "--name", "Test Mac"])).code, 0);
@@ -124,9 +163,9 @@ test("work signals in chat need a person, like the terminal command; metadata-on
   const person = { CLAUDE_CODE_ENTRYPOINT: "cli" };
   const program = { CLAUDE_CODE_ENTRYPOINT: "sdk-cli" };
   let n = 0;
-  const open = (harness: "claude" | "codex") => {
+  const open = (harness: "claude" | "codex", name = `repo-${n + 1}`) => {
     const sid = `cccccccc-1111-2222-3333-${String(++n).padStart(12, "0")}`;
-    const cwd = path.join(t.root, `repo-${n}`);
+    const cwd = path.join(t.root, name);
     fs.mkdirSync(path.join(cwd, ".git"), { recursive: true });
     fs.writeFileSync(path.join(cwd, ".git", "HEAD"), "ref: refs/heads/main\n");
     runHook(t, harness, "SessionStart", { session_id: sid, source: "startup", cwd }, harness === "claude" ? person : {});
@@ -140,7 +179,7 @@ test("work signals in chat need a person, like the terminal command; metadata-on
   const REFUSED = /nothing changed\. Work signals can only be turned on by a person[\s\S]*in your own terminal/;
 
   // Where Align can't tell a person is typing: a program-run Claude Code, one that doesn't say how it started, and Codex.
-  for (const [harness, env] of [["claude", program], ["claude", {}], ["codex", {}]] as const) {
+  for (const [harness, env] of [["claude", program], ["claude", {}], ["claude", { CLAUDE_CODE_ENTRYPOINT: "claude-desktop" }], ["claude", { ...person, CLAUDE_JOB_DIR: t.root }], ["codex", {}]] as const) {
     const say = open(harness);
     for (const command of ["::align share --signals", "::align share --dir --signals"]) {
       assert.match(say(command, env), REFUSED, `${harness} ${JSON.stringify(env)}: ${command}`);
@@ -148,18 +187,32 @@ test("work signals in chat need a person, like the terminal command; metadata-on
   }
   assert.deepEqual([rules(), asks()], [[], []], "nothing was shared or saved");
 
-  // A preview a person saw doesn't let a program confirm it.
-  const s = open("claude");
-  assert.match(s("::align share --signals"), /nothing uploaded yet/);
-  assert.match(s("::align share --signals confirm", program), REFUSED);
+  // A preview a person saw doesn't let a program confirm it. The folder's name needs quoting in a shell.
+  const s = open("claude", "client's repo $HOME");
+  assert.match(s("::align share --signals g_ship"), /nothing uploaded yet/);
+  const one = s("::align share --signals g_ship confirm", program);
+  assert.match(one, REFUSED);
   assert.match(s("::align share --dir --signals"), /nothing changes yet/);
-  assert.match(s("::align share --dir --signals confirm", program), REFUSED);
+  const dir = s("::align share --dir --signals confirm", program);
+  assert.match(dir, REFUSED);
   assert.deepEqual([rules(), asks()], [[], []]);
 
-  // A person in Claude Code turns them on, for a session and for a folder.
-  s("::align share --dir --signals");
-  assert.match(s("::align share --dir --signals confirm"), /are now shared with/);
-  assert.deepEqual(rules().map((r) => r.signals), [true]);
+  // The command it names works as printed, run by a person: the same share, with the goal the person chose.
+  const printed = (reply: string) => /`(align share [^`]+)`/.exec(reply)![1];
+  assert.match(printed(one), /--workspace ws_acme --goal g_ship --signals$/);
+  const words = JSON.parse(spawnSync("python3", ["-c", "import json, shlex, sys; print(json.dumps(shlex.split(sys.argv[1])))", printed(one)], { encoding: "utf8" }).stdout) as string[];
+  const ran = await runCliAsPerson(t, [...words.slice(1), "--yes"]);
+  assert.equal(ran.code, 0, ran.stdout);
+  assert.match(ran.stdout, /Goal:\s+Ship[\s\S]*Work signals ON/i);
+  const ranDir = personRuns(t, printed(dir).replace(/^align /, ""), ["y"]);
+  assert.equal(ranDir.code, 0, ranDir.out);
+  assert.deepEqual(rules().map((x) => [path.basename(x.dir), x.signals]), [["client's repo $HOME", true]]);
+
+  // A person in Claude Code turns them on from chat.
+  const q = open("claude");
+  q("::align share --dir --signals");
+  assert.match(q("::align share --dir --signals confirm"), /are now shared with/);
+  assert.deepEqual(rules().map((r) => r.signals), [true, true]);
   assert.ok(asks().some((r) => r.signals === true));
 
   // Metadata-only sharing by a program still works, and that rule is kept as it is.
@@ -167,10 +220,10 @@ test("work signals in chat need a person, like the terminal command; metadata-on
   p("::align share", program);
   assert.match(p("::align share confirm", program), /sharing requested/);
   assert.equal(asks().at(-1).signals, false);
-  assert.deepEqual(rules().map((r) => r.signals), [true]);
+  assert.deepEqual(rules().map((r) => r.signals), [true, true]);
 
-  // Turning signals off works from anywhere: a program replaces the folder's rule with one without them.
-  s("::align share --dir", program);
-  assert.match(s("::align share --dir confirm", program), /are now shared with/);
-  assert.deepEqual(rules().map((r) => r.signals), [false]);
+  // Turning signals off works from anywhere: a program replaces a folder's rule with one without them.
+  q("::align share --dir", program);
+  assert.match(q("::align share --dir confirm", program), /are now shared with/);
+  assert.deepEqual(rules().map((r) => r.signals), [true, false]);
 });
