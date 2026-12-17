@@ -44,7 +44,9 @@ const hook = (t: TestEnv, s: S, event: string, input: Record<string, unknown>) =
 let n = 0;
 let calls = 0;
 const prompt = (t: TestEnv, s: S) => hook(t, s, "UserPromptSubmit", { prompt_id: `p${++calls}`, prompt: "go on" });
-async function session(t: TestEnv, cwd: string, share: string[] | null = []): Promise<S> {
+/** A session, shared by a person with --yes unless `share` is null. Sharing never answers the notice about commits, so
+ *  `accept` has the person accept it in the session, as they would, while nobody has answered it yet. */
+async function session(t: TestEnv, cwd: string, share: string[] | null = [], accept = true): Promise<S> {
   const sid = `${String(++n).padStart(8, "d")}-1111-2222-3333-444444444444`;
   const s = { sid, lid: localId("claude-code", sid), cwd };
   hook(t, s, "SessionStart", { source: "startup" });
@@ -52,6 +54,11 @@ async function session(t: TestEnv, cwd: string, share: string[] | null = []): Pr
   if (share) {
     const r = await runCliAsPerson(t, ["share", s.lid.slice(0, 8), "--workspace", "Acme", "--goal", "Ship the v2", ...share, "--yes"]);
     assert.equal(r.code, 0, r.stderr);
+    const notice = path.join(t.home, "commits-notice.json");
+    if (accept && !(fs.existsSync(notice) && JSON.parse(fs.readFileSync(notice, "utf8")).workspaces?.ws_acme)) {
+      hook(t, s, "UserPromptSubmit", { prompt_id: `p${++calls}`, prompt: "::align commits" });
+      assert.match(hook(t, s, "UserPromptSubmit", { prompt_id: `p${++calls}`, prompt: "::align commits yes" }), /Commits made from now on are recorded/);
+    }
     prompt(t, s);
   }
   return s;
@@ -446,7 +453,7 @@ describe("the notice about commits", () => {
   test("confirming a share never answers it: --yes doesn't ask, and a person is asked on its own afterwards, once", async () => {
     const { fake, t } = await world();
     const repo = repoIn(t, "separate");
-    const own = await session(t, repo, []); // a person shares with --yes
+    const own = await session(t, repo, [], false); // a person shares with --yes
     assert.equal(fs.existsSync(path.join(t.home, "commits-notice.json")), false, "--yes never answers it");
     commit(t, own, "a.txt", "After a share with --yes");
     await sync(t);
