@@ -4,13 +4,38 @@
 // live relay upload & claim, expired/duplicate/decline refusals, workspace policy enforcement,
 // and zero code bytes stored in v3_handoff_invites.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import {
+  approvalKeyId, canonicalJson, challengeIdFor, inviteeLabel, inviteePerson, personRuleStatement, personSubject, relayItem, ruleScope, sha256Hex,
+} from "../lib/v2/v3-approval.mts";
 import { createCoordinationFixture } from "./fixtures/coordination.mjs";
 
 const sha = (text) => createHash("sha256").update(text, "utf8").digest("hex");
+
+/** A software approval key. `approve` signs one invite the way the window on the sender's computer does. */
+function approver() {
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const jwk = publicKey.export({ format: "jwk" });
+  const x963 = Buffer.concat([Buffer.from([4]), Buffer.from(jwk.x, "base64url"), Buffer.from(jwk.y, "base64url")]).toString("base64");
+  const keyId = approvalKeyId(x963);
+  return {
+    publicKey: x963,
+    approve(body, decision = "once", decidedAt = Date.now()) {
+      const { statement, binding } = personRuleStatement({
+        person: inviteeLabel(body.recipient_email), workspace: `Acme Eng [${body.workspace_id}]`, direction: "send", actions: [body.action], draftBranch: false,
+      });
+      const item = relayItem({ purpose: "send", id: body.correlation_id, action: body.action, digest: body.payload_digest, bytes: body.payload_bytes });
+      const nonce = randomBytes(16).toString("hex");
+      const scope = ruleScope("person", personSubject(body.workspace_id, inviteePerson(body.recipient_email), "send"), binding);
+      const payload = canonicalJson({ v: 1, kind: "person_rule", challenge_id: challengeIdFor(nonce, sha256Hex(scope), sha256Hex(item)), nonce,
+        statement_sha256: sha256Hex(statement), decision, device_id: keyId, policy_rev: 1, decided_at: decidedAt, helper_version: "software-test-double" });
+      return { payload, signature: sign("sha256", Buffer.from(payload, "utf8"), { key: privateKey, dsaEncoding: "der" }).toString("base64") };
+    },
+  };
+}
 
 test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, async (t) => {
   const fixture = await createCoordinationFixture({ production: true });
@@ -33,6 +58,17 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     } finally {
       d.close();
     }
+  }
+  const aliceKey = approver(), bobKey = approver();
+  async function registerKey(device, who, approval) {
+    setSignedInAt(who, Date.now());
+    const asked = expect(await post("/api/v2/v3/relay/approval-key", { public_key: approval.publicKey }, device), 200);
+    if (!asked.registered) expect(await post("/api/v2/v3/relay/approval-key/confirm", { code: asked.code }, who), 200);
+  }
+  /** Make an invite from a computer, with its owner's approval. */
+  function invite(device, approval, body) {
+    const wanted = { workspace_id: ws, correlation_id: key(), ...body };
+    return post("/api/v2/v3/relay/handoff-invites", { ...wanted, signed: approval.approve(wanted) }, device);
   }
 
   const sessionToken = (cookie) => decodeURIComponent(/session_token=([^;]+)/.exec(cookie)?.[1] ?? "").split(".")[0];
@@ -149,72 +185,59 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     // Opt Alice into the live relay first.
     expect(await post("/api/v2/v3/relay/account", { workspace_id: ws, opted_in: true }, alice), 200);
 
-    // Browser calls must name a real paired computer (never omit or send "browser").
-    const browserNoDevice = await post(
-      "/api/v2/v3/relay/handoff-invites",
-      {
-        workspace_id: ws,
-        recipient_email: bob.email,
-        action: "change",
-        summary: "Missing device",
-        payload_digest: digest,
-        payload_bytes: bytes,
-      },
-      alice,
-    );
-    assert.equal(browserNoDevice.status, 400);
-    const browserLiteral = await post(
-      "/api/v2/v3/relay/handoff-invites",
-      {
-        workspace_id: ws,
-        recipient_email: bob.email,
-        action: "change",
-        summary: "Literal browser device",
-        payload_digest: digest,
-        payload_bytes: bytes,
-        sender_device_id: "browser",
-      },
-      alice,
-    );
-    assert.equal(browserLiteral.status, 400);
-
-    // Device token rejects mismatched sender_device_id.
-    const mismatchedDev = await post(
-      "/api/v2/v3/relay/handoff-invites",
-      {
-        workspace_id: ws,
-        recipient_email: bob.email,
-        action: "change",
-        summary: "Wrong device id",
-        payload_digest: digest,
-        payload_bytes: bytes,
-        sender_device_id: "dv_other_device",
-      },
-      deviceAlice,
-    );
-    assert.equal(mismatchedDev.status, 400);
-
-    // Create valid metadata-only handoff invite via paired device.
+    // An invite needs the sender's signed approval.
+    const invites = () => read("SELECT (SELECT COUNT(*) FROM v3_handoff_invites) AS h, (SELECT COUNT(*) FROM v2_invites) AS i")[0];
+    const none = invites();
     const corrId = key();
-    const createRes = await post(
-      "/api/v2/v3/relay/handoff-invites",
-      {
-        workspace_id: ws,
-        recipient_email: bob.email,
-        action: "change",
-        summary: "Add rate limit to /auth",
-        payload_digest: digest,
-        payload_bytes: bytes,
-        correlation_id: corrId,
-      },
-      deviceAlice,
-    );
+    const wanted = {
+      workspace_id: ws,
+      recipient_email: bob.email,
+      action: "change",
+      summary: "Add rate limit to /auth",
+      payload_digest: digest,
+      payload_bytes: bytes,
+      correlation_id: corrId,
+    };
+    const create = (body, auth = deviceAlice) => post("/api/v2/v3/relay/handoff-invites", body, auth);
+    async function refused(body, code) {
+      const r = await create(body);
+      assert.ok(r.status === 403 || r.status === 409, `${r.status} ${r.text}`);
+      assert.equal(r.json?.error, code);
+      assert.deepEqual(invites(), none, "a refused invite leaves nothing behind");
+      return r.json;
+    }
+    const bare = await refused(wanted, "relay_send_not_approved");
+    assert.match(bare.message, /approve this invite on their computer/);
+
+    const strangerKey = approver();
+    await refused({ ...wanted, signed: aliceKey.approve(wanted) }, "approval_key_required");
+    await registerKey(deviceAlice, alice, aliceKey);
+    const fromBrowser = await create({ ...wanted, signed: aliceKey.approve(wanted) }, alice);
+    assert.ok([401, 403].includes(fromBrowser.status), "a browser session makes no invite");
+    assert.deepEqual(invites(), none);
+
+    // The approval is good for what the window showed and nothing else.
+    const signed = aliceKey.approve(wanted);
+    await refused({ ...wanted, correlation_id: undefined, signed }, "relay_send_not_approved");
+    for (const changed of [
+      { recipient_email: carol.email }, { action: "review" }, { payload_digest: sha("other") }, { payload_bytes: bytes + 1 }, { correlation_id: key() },
+    ]) await refused({ ...wanted, ...changed, signed }, "decision_invalid");
+    await refused({ ...wanted, signed: strangerKey.approve(wanted) }, "decision_invalid");
+    await refused({ ...wanted, signed: aliceKey.approve(wanted, "always") }, "decision_invalid");
+    await refused({ ...wanted, signed: aliceKey.approve({ ...wanted, workspace_id: "ws_other" }) }, "decision_invalid");
+    await refused({ ...wanted, signed: aliceKey.approve(wanted, "once", Date.now() - 24 * 3_600_000) }, "decision_invalid");
+
+    // Create valid metadata-only handoff invite via paired device, with the sender's approval.
+    const createRes = await create({ ...wanted, signed });
     const created = expect(createRes, 201);
     assert.equal(createRes.headers.get("cache-control"), "no-store");
     assert.equal(created.path, `/app/h/${created.token}`);
     assert.equal(created.payload_digest, digest);
     assert.equal(created.payload_bytes, bytes);
     assert.equal(created.action, "change");
+    assert.equal(read("SELECT used_for FROM v3_relay_decisions")[0].used_for, `invite:${created.id}`);
+    const replayed = await create({ ...wanted, signed });
+    assert.equal(replayed.json?.error, "relay_conflict", "one request id makes one invite");
 
     // Standard /api/v2/invites/<token> routes refuse handoff-invite tokens so /app/invite/[token] cannot bypass consent.
     assert.equal((await request("GET", `/api/v2/invites/${created.token}`, undefined, bob)).status, 404);
@@ -376,21 +399,17 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     const digest = sha(text);
     const bytes = Buffer.byteLength(text);
 
+    await registerKey(deviceBob, bob, bobKey);
+
     // 1. Decline deletes invite cleanly without joining workspace or creating handoff.
     const forCarol = expect(
-      await post(
-        "/api/v2/v3/relay/handoff-invites",
-        {
-          workspace_id: ws,
+      await invite(deviceAlice, aliceKey, {
           recipient_email: carol.email,
           action: "review",
           summary: "Check middleware",
           payload_digest: digest,
           payload_bytes: bytes,
-          sender_device_id: deviceAlice.adapterId,
-        },
-        alice,
-      ),
+        }),
       201,
     );
     const declined = expect(
@@ -402,21 +421,41 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     assert.equal(read("SELECT COUNT(*) AS n FROM v2_members WHERE ws_id = ? AND user_id = ?", ws, carol.id)[0].n, 0);
     assert.equal((await request("GET", `/api/v2/v3/relay/handoff-invites/${forCarol.token}`)).status, 404);
 
+    // An approval is spent even after its invite is gone.
+    const once = { workspace_id: ws, correlation_id: key(), recipient_email: carol.email, action: "review", summary: "Once",
+      payload_digest: digest, payload_bytes: bytes };
+    const onceBody = { ...once, signed: aliceKey.approve(once) };
+    const spent = expect(await post("/api/v2/v3/relay/handoff-invites", onceBody, deviceAlice), 201);
+    expect(await post(`/api/v2/v3/relay/handoff-invites/${spent.token}`, { decision: "decline" }, carol), 200);
+    const again = await post("/api/v2/v3/relay/handoff-invites", onceBody, deviceAlice);
+    assert.deepEqual([again.status, again.json?.error], [409, "decision_used"]);
+
+    // An invite with no approval on record cannot be accepted, and a request from one cannot be uploaded.
+    const forget = (id) => execSql("DELETE FROM v3_relay_decisions WHERE used_for = ?", `invite:${id}`);
+    const want = { recipient_email: carol.email, action: "review", summary: "No record", payload_digest: digest, payload_bytes: bytes };
+    const unproven = expect(await invite(deviceAlice, aliceKey, want), 201);
+    forget(unproven.id);
+    assert.equal(expect(await request("GET", `/api/v2/v3/relay/handoff-invites/${unproven.token}`), 200).state, "revoked");
+    const noAccept = await post(`/api/v2/v3/relay/handoff-invites/${unproven.token}`, { decision: "accept" }, carol);
+    assert.deepEqual([noAccept.status, noAccept.json?.error], [409, "invite_revoked"]);
+    assert.equal(read("SELECT COUNT(*) AS n FROM v2_members WHERE ws_id = ? AND user_id = ?", ws, carol.id)[0].n, 0);
+    const toBob = expect(await invite(deviceAlice, aliceKey, { ...want, recipient_email: bob.email }), 201);
+    const taken = expect(await post(`/api/v2/v3/relay/handoff-invites/${toBob.token}`, { decision: "accept" }, bob), 200);
+    forget(toBob.id);
+    const noUpload = await post(`/api/v2/v3/relay/requests/${taken.handoff_id}/upload`,
+      { workspace_id: ws, grant_id: taken.grant_id, digest, bytes, payload: text }, deviceAlice);
+    assert.ok(noUpload.status >= 400 && noUpload.status < 500, `${noUpload.status}`);
+    assert.equal(read("SELECT payload FROM v3_handoffs WHERE id = ?", taken.handoff_id)[0].payload, null);
+
     // 2. Expired invite fails closed on accept and shows expired on GET.
     const forDave = expect(
-      await post(
-        "/api/v2/v3/relay/handoff-invites",
-        {
-          workspace_id: ws,
+      await invite(deviceAlice, aliceKey, {
           recipient_email: dave.email,
           action: "message",
           summary: "Quick question",
           payload_digest: digest,
           payload_bytes: bytes,
-          sender_device_id: deviceAlice.adapterId,
-        },
-        alice,
-      ),
+        }),
       201,
     );
     const past = Date.now() - 10_000;
@@ -433,19 +472,14 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     // 3. Viewer cannot send handoff invites (404).
     const vInv = expect(await post(`/api/v2/workspaces/${ws}/invites`, { email: viewer.email, role: "viewer" }, alice), 201);
     expect(await post(`/api/v2/invites/${vInv.token}/accept`, {}, viewer), 200);
-    const viewerAttempt = await post(
-      "/api/v2/v3/relay/handoff-invites",
-      {
-        workspace_id: ws,
+    const deviceViewer = await pair(viewer, ws);
+    const viewerAttempt = await invite(deviceViewer, aliceKey, {
         recipient_email: eve.email,
         action: "review",
         summary: "Viewer attempt",
         payload_digest: digest,
         payload_bytes: bytes,
-        sender_device_id: deviceAlice.adapterId,
-      },
-      viewer,
-    );
+      });
     assert.equal(viewerAttempt.status, 404);
 
     // 4. Workspace policy: default members_may_send_handoff_invites = true allows member Bob to invite Eve.
@@ -453,19 +487,13 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     assert.equal(detailBefore.workspace.members_may_send_handoff_invites, true);
 
     const bobInvite = expect(
-      await post(
-        "/api/v2/v3/relay/handoff-invites",
-        {
-          workspace_id: ws,
+      await invite(deviceBob, bobKey, {
           recipient_email: eve.email,
           action: "review",
           summary: "Review API routes",
           payload_digest: digest,
           payload_bytes: bytes,
-          sender_device_id: deviceBob.adapterId,
-        },
-        bob,
-      ),
+        }),
       201,
     );
 
@@ -477,19 +505,13 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     const detailAfter = expect(await request("GET", `/api/v2/workspaces/${ws}`, undefined, alice), 200);
     assert.equal(detailAfter.workspace.members_may_send_handoff_invites, false);
 
-    const blockedCreate = await post(
-      "/api/v2/v3/relay/handoff-invites",
-      {
-        workspace_id: ws,
+    const blockedCreate = await invite(deviceBob, bobKey, {
         recipient_email: dave.email,
         action: "review",
         summary: "Should be blocked",
         payload_digest: digest,
         payload_bytes: bytes,
-        sender_device_id: deviceBob.adapterId,
-      },
-      bob,
-    );
+      });
     assert.equal(blockedCreate.status, 403);
     assert.equal(blockedCreate.json?.error, "handoff_invites_disabled");
 
@@ -501,22 +523,23 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     assert.equal(read("SELECT COUNT(*) AS n FROM v2_members WHERE ws_id = ? AND user_id = ?", ws, eve.id)[0].n, 0);
 
     const ownerStillAllowed = expect(
-      await post(
-        "/api/v2/v3/relay/handoff-invites",
-        {
-          workspace_id: ws,
+      await invite(deviceAlice, aliceKey, {
           recipient_email: eve.email,
           action: "review",
           summary: "Owner invite works",
           payload_digest: digest,
           payload_bytes: bytes,
-          sender_device_id: deviceAlice.adapterId,
-        },
-        alice,
-      ),
+        }),
       201,
     );
     assert.equal(ownerStillAllowed.action, "review");
+
+    // Replacing the key ends what the old one approved: the waiting invite and the accepted request.
+    const open = expect(await invite(deviceAlice, aliceKey, { ...want, recipient_email: bob.email }), 201);
+    const opened = expect(await post(`/api/v2/v3/relay/handoff-invites/${open.token}`, { decision: "accept" }, bob), 200);
+    await registerKey(deviceAlice, alice, approver());
+    assert.equal((await request("GET", `/api/v2/v3/relay/handoff-invites/${ownerStillAllowed.token}`)).status, 404);
+    assert.equal(read("SELECT state FROM v3_handoffs WHERE id = ?", opened.handoff_id)[0].state, "withdrawn");
 
     // 5. Demoting a member to viewer deletes their pending v3_handoff_invites and paired v2_invites rows.
     setSignedInAt(alice, Date.now());

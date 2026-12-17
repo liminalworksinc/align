@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { cmdAsk, parseAskArgs, prepareLocalHandoffBundle } from "../../src/commands/ask.ts";
 import type { Ctx } from "../../src/context.ts";
@@ -18,7 +18,12 @@ import {
   inferProviderLabel,
 } from "../../src/supervision/v3/share-card.ts";
 import { openV3Store } from "../../src/supervision/v3/store.ts";
+import { ensureApprovalKey, openRelay, turnOn } from "../../src/supervision/v3/relay.ts";
+import { FakeRelayServer } from "./v3-support/relay-server.ts";
+import { makeStack, stopStacks, storedBlobs } from "./v3-support/stack.ts";
 import { VERSION } from "../../src/version.ts";
+
+after(stopStacks);
 
 const DIGEST_A = createHash("sha256").update("clean-payload-a").digest("hex");
 const DIGEST_B = createHash("sha256").update("clean-payload-b").digest("hex");
@@ -288,11 +293,17 @@ test("buildShareCardFromDb reads only metadata and never leaks blob contents or 
   }
 });
 
-test("cmdAsk redacts files locally, stores blob locally, and sends metadata only", async () => {
+test("cmdAsk waits for the sender's approval, then stores the redacted blob locally and sends metadata only", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "align-ask-cmd-"));
   try {
     const alignHome = path.join(tmp, "home");
-    const v3Dir = path.join(tmp, "v3");
+    const stack = await makeStack(tmp);
+    const v3Dir = stack.home;
+    const server = new FakeRelayServer(() => Date.now());
+    server.addUser("u_ann", "Ann Lee", "ann@example.invalid");
+    server.addWorkspace("ws_test123", "Acme", ["u_ann"]);
+    server.addDevice("d_ann", "u_ann", ["ws_test123"]);
+    const relay = openRelay(stack.rt, server.wire("d_ann"), { server: "https://align.test", workspaces: () => [{ id: "ws_test123", name: "Acme" }] });
     const repoDir = path.join(tmp, "repo");
     fs.mkdirSync(alignHome, { recursive: true });
     fs.mkdirSync(repoDir, { recursive: true });
@@ -321,12 +332,30 @@ test("cmdAsk redacts files locally, stores blob locally, and sends metadata only
     const lines: string[] = [];
     const fakeCtx = { home: alignHome, log: () => undefined } as unknown as Ctx;
 
+    const argv = ["bob@acme.com", "--change", "--files", "auth.ts", "--cwd", repoDir, "add rate limit"];
+    // Nothing is stored, recorded or sent until the person says yes: no key, no registered key, a closed window, a pause.
+    const refusedAsk = async (why: RegExp) => {
+      await assert.rejects(cmdAsk(fakeCtx, argv, { relay, postInvite: async () => assert.fail("nothing is sent without approval") }), why);
+      assert.equal(storedBlobs(v3Dir).length, 0);
+      assert.equal((stack.rt.db.prepare("SELECT COUNT(*) AS n FROM v3_outbox").get() as { n: number }).n, 0);
+    };
+    await refusedAsk(/approval key is not registered/);
+    const asked = await turnOn(relay);
+    assert.ok(!asked.registered);
+    server.browser("u_ann").confirmKey(asked.code);
+    await ensureApprovalKey(relay);
+    stack.helper.script("cancel");
+    await refusedAsk(/./);
+    stack.helper.script("always");
+    await refusedAsk(/./);
+    assert.deepEqual([...stack.helper.calls.at(-1)!.choices], ["once"]);
+
     const created = await cmdAsk(
       fakeCtx,
       ["bob@acme.com", "--change", "--files", "auth.ts", "--cwd", repoDir, "add rate limit"],
       {
         now: () => Date.UTC(2026, 11, 7, 16, 0, 0),
-        v3Dir,
+        relay,
         writeOut: (line) => lines.push(line),
         postInvite: async (_wsId, payload) => {
           sentPayloads.push(payload);
@@ -380,7 +409,9 @@ test("cmdAsk redacts files locally, stores blob locally, and sends metadata only
       assert.equal(outRow.state, "pending_consent");
       const relayOut = checkDb.prepare("SELECT rule_id, harness, recipient_label FROM v3_relay_out WHERE id = ?").get(created.correlation_id) as Record<string, unknown> | undefined;
       assert.ok(relayOut, "expected v3_relay_out row keyed by correlation_id");
-      assert.equal(relayOut.rule_id, "browser");
+      assert.notEqual(relayOut.rule_id, "browser", "the upload goes out under the approval, not as if a browser had allowed it");
+      assert.ok((wire.signed as { signature: string }).signature);
+      assert.match(stack.helper.calls.at(-1)!.statement, /^You may send requests to bob@acme\.com, by invite link/);
       assert.equal(relayOut.recipient_label, "bob@acme.com");
     } finally {
       checkDb.close();

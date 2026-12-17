@@ -96,7 +96,7 @@ Every transfer and action is confirmed locally via macOS Touch ID (Secure Enclav
 | `align on [--provider <openai\|anthropic\|openai-compatible>] [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]` | Turn on macOS Touch ID or Linux/SSH Ed25519 TTY approval, BYOK provider, zero-Docker or sealed-container sandbox, and Teammate inbox |
 | `align off [--forget-keys]` | End every saved permission and stop running sandboxes |
 | `align pause` / `align resume` | Immediately pause or resume new requests and sandboxes |
-| `align ask <email> <cwd> <prompt> [--change]` | Send a redacted review or edit request to a teammate or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link |
+| `align ask <email> <cwd> <prompt> [--change]` | Send a redacted review or edit request to a teammate or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link. The person at the computer approves each one in the Align window first |
 | `align sent [--since <hours>h\|<days>d] [--conversation <id>] [--json]` | List everything sent off your computer (alias: `align receipt`) |
 | `align sent --show <sha256>` | Print the exact bytes of one transfer |
 | `align sent --share-card <id>` | Print a zero-code Markdown PR safety receipt for a transfer |
@@ -136,7 +136,7 @@ Every transfer and action is confirmed locally via macOS Touch ID (Secure Enclav
 | `align latch status` | Stop latches and goal holds issued from the web |
 | `align allocation [--workspace W] [--week YYYY-MM-DD] [--refresh] [--json]` | Agent time per goal against its target, plus this machine's local-only unshared share |
 | `align stamp <commit>` | Which goal version an agent had in context when it made a commit, from this computer's record (offline) |
-| `align data-sharing commits [on\|off]` | Read the notice about recording commits, accept it or decline it, for one workspace (`--workspace <name>`). Nothing about a commit is recorded until a person accepts; `::align commits` shows it in a session and `::align commits yes` then accepts it (in Claude Code; from Codex, use the terminal command). `off` always works; records already sent stay until 13 months after their session ends or until you delete its shared history |
+| `align data-sharing commits [on\|off]` | Read the notice about recording commits, accept it or decline it, for one workspace (`--workspace <name>`). Nothing about a commit is recorded until a person accepts. Confirming a share doesn't accept it: a person is asked separately afterwards, once per workspace. `::align commits` shows it in a session and `::align commits yes` then accepts it (in Claude Code; from Codex, use the terminal command). `off` always works; records already sent stay until 13 months after their session ends or until you delete its shared history |
 | `align stamp pr [--base <branch>] [--title]` | One line about this branch's commits to paste into a pull request. Posts nothing; leaves out goal titles unless asked |
 | `align steering status [--workspace W]` | Steering switch, lines shown this week, and lines waiting to report |
 | `align budget [--team <name>] [--workspace <name\|id>]` | Show this UTC month's team budget, burn, forecast, and allowance left |
