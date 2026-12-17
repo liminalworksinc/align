@@ -5,6 +5,7 @@ import type { DevicePrincipal, UserRef } from "../devices";
 import { V2Error, badRequest, conflict, forbidden, notFound } from "../errors";
 import { event } from "../events";
 import { newId, nowIso, secretToken, sha256hex } from "../ids";
+import { inviteApproved, isMemberEmail, mayInviteOutsiders } from "../invite-policy";
 import { take } from "../limits";
 import type { WsRole } from "../policy";
 import { cancelDeparture, scheduleOptionalSessionExpiry } from "../retention";
@@ -13,7 +14,7 @@ import { HANDOFF_MAX_MS } from "../v3-relay-retention.mts";
 import { memberPrincipal } from "../workspaces";
 import {
   HANDOFF_COLUMNS, MAX_PAYLOAD_BYTES, MAX_SUMMARY_CHARS, MIN_LIFETIME_MS, OPEN, OUTSTANDING_PER_SENDER,
-  PROPOSALS_PER_DAY, account, consumeSigned, device, ensureAccount, heldRefusal, inviteApproved, issueGrant, itemOf, liveRule,
+  PROPOSALS_PER_DAY, account, consumeSigned, device, ensureAccount, heldRefusal, issueGrant, itemOf, liveRule,
   needLiveRelay, nextSeq, ref, revokeRuleRow, userRow, type Handoff,
 } from "./shared";
 import { notifyRelayChange } from "./wakeup";
@@ -81,7 +82,6 @@ interface JoinedInviteRow {
   invite_expires_at: string;
   workspace_name: string;
   ws_deleted_at: string | null;
-  members_may_send_handoff_invites: number;
   sender_name: string | null;
 }
 
@@ -93,6 +93,9 @@ export function needHandoffInvites() {
     throw new V2Error(503, "relay_schema_unavailable", "Shareable handoff links are not available on this server yet.");
   }
 }
+
+const ownersInvite = () => forbidden("handoff_invites_disabled",
+  "Only owners can invite people from outside this workspace. Ask an owner to invite them, or to let members invite people on the People page.");
 
 /** Sanitized display name for public/preview cards: never exposes an email address. */
 function safeSenderName(name: string | null | undefined): string {
@@ -107,7 +110,7 @@ function lookupJoinedInvite(token: string): JoinedInviteRow | undefined {
     `SELECT hi.id, hi.invite_id, hi.ws_id, hi.sender_id, hi.sender_device_id, hi.correlation_id, hi.action, hi.summary,
             hi.payload_digest, hi.payload_bytes, hi.expires_at, hi.created_at,
             i.email AS invited_email, i.accepted_at, i.accepted_by, i.expires_at AS invite_expires_at,
-            w.name AS workspace_name, w.deleted_at AS ws_deleted_at, w.members_may_send_handoff_invites,
+            w.name AS workspace_name, w.deleted_at AS ws_deleted_at,
             u.name AS sender_name
      FROM v2_invites i
      JOIN v3_handoff_invites hi ON hi.invite_id = i.id
@@ -123,7 +126,7 @@ function inviteState(row: JoinedInviteRow, now: number): HandoffInviteState {
   if (row.expires_at <= now || Date.parse(row.invite_expires_at) <= now) return "expired";
   const senderRole = memberPrincipal(row.ws_id, row.sender_id).wsRole;
   if (!senderRole || senderRole === "viewer") return "revoked";
-  if (senderRole !== "owner" && row.members_may_send_handoff_invites !== 1) return "revoked";
+  if (!isMemberEmail(row.ws_id, row.invited_email) && !mayInviteOutsiders(row.ws_id, row.sender_id)) return "revoked";
   if (!inviteApproved(row.id)) return "revoked";
   return "pending";
 }
@@ -150,17 +153,14 @@ export async function createHandoffInvite(p: DevicePrincipal, input: CreateHando
     const now = Date.now();
     device(p, ws);
 
-    const workspace = get<{ id: string; name: string; members_may_send_handoff_invites: number }>(
-      "SELECT id, name, members_may_send_handoff_invites FROM v2_workspaces WHERE id = ? AND deleted_at IS NULL",
+    const workspace = get<{ id: string; name: string }>(
+      "SELECT id, name FROM v2_workspaces WHERE id = ? AND deleted_at IS NULL",
       ws,
     );
     if (!workspace) throw notFound();
 
     const senderPrincipal = memberPrincipal(ws, senderId);
     if (!senderPrincipal.wsRole || senderPrincipal.wsRole === "viewer") throw notFound();
-    if (senderPrincipal.wsRole !== "owner" && workspace.members_may_send_handoff_invites !== 1) {
-      throw forbidden("handoff_invites_disabled", "Only workspace owners can send teammate handoff invites in this workspace.");
-    }
 
     const senderUser = userRow(senderId);
     if (!senderUser) throw notFound();
@@ -177,6 +177,7 @@ export async function createHandoffInvite(p: DevicePrincipal, input: CreateHando
       throw forbidden("viewer_cannot_receive", "Viewers cannot receive handoff requests in this workspace.");
     }
     if (!existingMember) {
+      if (!mayInviteOutsiders(ws, senderId)) throw ownersInvite();
       checkMemberCap(ws, true);
     }
 
@@ -368,15 +369,12 @@ export async function respondHandoffInvite(
       return { decision: "decline" as const, state: "declined" as const };
     }
 
-    // Fail-closed rechecks on accept: sender must still be an active non-viewer member and allowed by workspace policy.
+    // Checked again on accept: the sender must still be a member who is not a viewer, and allowed to invite outsiders
+    // if this person is not in the workspace yet.
     const senderRole = memberPrincipal(row.ws_id, row.sender_id).wsRole;
     if (!senderRole || senderRole === "viewer") {
       throw conflict("invite_revoked", "The sender can no longer send requests in this workspace.");
     }
-    if (senderRole !== "owner" && row.members_may_send_handoff_invites !== 1) {
-      throw forbidden("handoff_invites_disabled", "Only workspace owners can send teammate handoff invites in this workspace.");
-    }
-
     if (!inviteApproved(row.id)) {
       throw conflict("invite_revoked", "This invite is no longer valid. Ask the sender for a new one.");
     }
@@ -398,6 +396,7 @@ export async function respondHandoffInvite(
 
     const at = nowIso();
     if (!existingMember) {
+      if (!mayInviteOutsiders(row.ws_id, row.sender_id)) throw ownersInvite();
       checkMemberCap(row.ws_id, false);
     }
 

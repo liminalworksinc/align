@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { all, get, run, sql } from "../db";
 import type { DevicePrincipal, UserRef } from "../devices";
 import { conflict, forbidden, notFound, V2Error } from "../errors";
+import { inviteApproved } from "../invite-policy";
 import { memberPrincipal } from "../workspaces";
 import {
   checkPersonDecision, isAssuranceCompatible, personLabel, personRuleStatement, relayItem, RELAY_ACTIONS, sha256Hex, workspaceLabel,
@@ -224,8 +225,6 @@ export const itemOf = (purpose: "send" | "accept" | "release", id: string, r: { 
 
 // ---- invites by email address ----
 
-/** True when the sender's signed approval of this invite is on record. Approvals are kept longer than invites live. */
-export const inviteApproved = (id: string) => !!get("SELECT 1 AS x FROM v3_relay_decisions WHERE used_for = ?", `invite:${id}`);
 const hasInvites = () => !!get("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'v3_handoff_invites'");
 
 /** False only for a request that came from an invite with no approval on record. */

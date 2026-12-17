@@ -499,7 +499,7 @@ The server SHALL serve the public landing and interactive Northstar preview at `
 under `/app`, and answer every path under `/api/v2`, in both modes and without any feature flag. Teammate Inbox relay
 pages (`/app/h/<token>`, `/app/approval-key`, `/app/relay`) and `/api/v2/v3/*` routes require `ALIGN_V3_RELAY=1` (on by
 default in Mode L, strictly opt-in when hosted) and schema 38+ (schema 39 for multi-harness support, multi-algorithm
-approval keys, and zero-bytes-at-rest `/app/h/<token>` handoff invites).
+approval keys, and zero-bytes-at-rest `/app/h/<token>` handoff invites; schema 40 for the owners' setting on inviting outsiders).
 
 #### Scenario: Root
 
@@ -958,6 +958,28 @@ days that only the invited email address can accept.
 
 - **WHEN** a signed-in person POSTs `/api/v2/invites/{token}/accept`
 - **THEN** they join with the invited role and the response is `{workspace_id, role, team_id, device_ids}`; another email is 403 `email_mismatch`, an unverified email when hosted 403 `email_unverified`, an existing member 409 `already_member`, the person who already accepted this invite and is still a member 409 `already_member` ("You already joined this workspace with this invite, in another tab or window.", with `workspace_id`), and an unknown, expired or (for anyone else) accepted token 404 `not_found`
+
+### Requirement: Owners invite people from outside
+
+Only a workspace owner SHALL invite someone who is not in the workspace, unless an owner has turned on **Members may
+invite people from outside** (People page; `PATCH /api/v2/workspaces/{ws}` with `members_may_send_handoff_invites`,
+owners only). Turning it on SHALL need a sign-in from the last 15 minutes, else 403 `reauth_required` with nothing in
+the request saved; turning it off SHALL NOT. A device token SHALL NOT change it. The setting SHALL be off in every workspace when migration 40 runs and in every new one, and on a schema
+below 40 it SHALL count as off. The server SHALL check it when a member's `/app/h/<token>` invite is made, shown and
+accepted, and when an email code asks for a new account: an invite that cannot be accepted SHALL NOT open one. A
+member's request to someone already in the workspace SHALL NOT depend on the setting. While the setting is off, a
+member's waiting invite to an outsider SHALL show as no longer available; it works again if an owner turns the setting
+on before it expires.
+
+#### Scenario: Member invites an outsider
+
+- **WHEN** a member sends an invite to an address outside the workspace and the setting is off
+- **THEN** the server responds 403 `handoff_invites_disabled` and stores no invite
+
+#### Scenario: Sign-up with a member's waiting invite
+
+- **WHEN** a hosted server in `codes` mode gets an email code sign-up whose only invite is a member's, and the setting is off
+- **THEN** no account is made
 
 ### Requirement: Invites give paired devices the workspace
 
