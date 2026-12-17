@@ -11,9 +11,10 @@ import { clientNet } from "../ratelimit";
 import { captchaPlugin } from "./captcha";
 import { creationMode, emailSignInEnabled, githubConfigured, googleConfigured, localCodesPerHour, localOwnerEmail, publicOrigin, RECENT_SIGN_IN_MS, sessionMaxDays, testIdpEnabled, testOAuthUrl, trustedIpHeader } from "./config";
 import { liveCodeFor } from "./core.mts";
-import { audit, authDb, dbDir, get, LIVE_WS, run, sql, tx } from "./db";
+import { audit, authDb, dbDir, get, run, sql, tx } from "./db";
 import { isDisposable } from "./disposable";
 import { nowIso, rand32 } from "./ids";
+import { hasUsableInvite } from "./invite-policy";
 import { durableCount, durableRetryAfterMs, durableRoom, otpEmailKey, retryAfterMs, takeAll } from "./limits";
 import { sendSignInCode } from "./mail";
 
@@ -100,7 +101,7 @@ const DISABLED_PATHS = [
 export function mayCreateByEmailCode(email: string): boolean {
   if (!config().hosted) return true;
   const now = new Date().toISOString();
-  if (get(`SELECT 1 AS x FROM v2_invites WHERE email = ? AND accepted_at IS NULL AND expires_at > ? AND ${LIVE_WS("ws_id")}`, email, now)) return true;
+  if (hasUsableInvite(email, now)) return true;
   if (creationMode() === "open" && !isDisposable(email)) return true;
   if (liveCodeFor(sql, email)) return true; // an approved access request (lib/v2/core.mts)
   const first = (process.env.ALIGN_FIRST_OWNER_EMAIL || "").trim().toLowerCase();

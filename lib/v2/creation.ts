@@ -6,6 +6,7 @@ import { isCreationCode, redeemCreationCode } from "./core.mts";
 import { get, sql } from "./db";
 import { refuseDisposable } from "./disposable";
 import { V2Error, conflict, forbidden } from "./errors";
+import { countUsableInvites } from "./invite-policy";
 import { count } from "./plural.mts";
 
 // Who may create a hosted workspace (PRESEED-002) and the hosted caps (PRESEED-003). Mode L skips all of it: one person
@@ -96,7 +97,7 @@ export function checkMemberCap(wsId: string, countInvites: boolean) {
   if (!c) return;
   const now = new Date().toISOString();
   const members = get<{ n: number }>("SELECT COUNT(*) AS n FROM v2_members WHERE ws_id = ?", wsId)?.n ?? 0;
-  const pending = countInvites ? (get<{ n: number }>("SELECT COUNT(*) AS n FROM v2_invites WHERE ws_id = ? AND accepted_at IS NULL AND expires_at > ?", wsId, now)?.n ?? 0) : 0;
+  const pending = countInvites ? countUsableInvites(wsId, now) : 0;
   if (members + pending >= c.members) throw forbidden("member_cap", `This workspace has reached its limit of ${count(c.members, "member")}, counting open invites. ${RAISE}`);
 }
 

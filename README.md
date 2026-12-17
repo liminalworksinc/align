@@ -90,7 +90,7 @@ Coding agents move fast, and plans change faster. Without a shared control layer
   </tr>
   <tr>
     <td><b>Multiplayer Teammate Inbox &amp; <code>/app/h/&lt;token&gt;</code> handoffs</b></td>
-    <td>Send and receive code reviews and edit requests across teammates with <code>align ask</code>, <code>/app/inbox</code>, or <code>align inbox</code>. Share zero-bytes-at-rest <code>/app/h/&lt;token&gt;</code> handoff invite links with teammates who are not yet in your workspace (zero source bytes upload until both sides confirm), approve once, save a repo/teammate permission, decline, or land incoming edits onto a fresh draft branch (<code>align drafts</code>) without touching your working tree.</td>
+    <td>Send and receive code reviews and edit requests across teammates with <code>align ask</code>, <code>/app/inbox</code>, or <code>align inbox</code>. Share zero-bytes-at-rest <code>/app/h/&lt;token&gt;</code> handoff invite links with teammates who are not yet in your workspace, if you own it or an owner lets members invite (zero source bytes upload until both sides confirm), approve once, save a repo/teammate permission, decline, or land incoming edits onto a fresh draft branch (<code>align drafts</code>) without touching your working tree.</td>
   </tr>
   <tr>
     <td><b>Agent-time allocation &amp; team budgets</b></td>

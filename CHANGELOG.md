@@ -1,8 +1,20 @@
 # Changelog
 
-## Unreleased
+## 2026-12-17: Work signals in chat need a person
 
 - Work signals in chat need a person, like the terminal command. `::align share --signals` and `::align share --dir --signals` turn them on only where Align can tell that a person is typing. Elsewhere, including in Codex, they change nothing and name the terminal command. Sharing without work signals, existing shares and folder rules, and turning work signals off are unchanged.
+
+## 2026-12-16: Block rules when the service does not answer
+
+- Where an `align supervise` block rule could cover an action, the action runs only after Align has checked it. The hook waits for the local service inside its 300 ms deadline; with no usable answer the action is not run, and the agent is told that Align could not check it and what to do. Rules that only warn, and sessions no block rule names, are not held up.
+- Block rules cover Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode and custom adapters. Restart the Align background service after upgrading.
+
+## 2026-12-16: Owners invite people from outside
+
+- Only workspace owners can invite people who are not in the workspace. An owner can let members do it too, on the People page (**Members may invite people from outside**). It is off until an owner turns it on, which needs a sign-in from the last 15 minutes. Turning it off does not.
+- A waiting invite follows the same rule: it can be accepted, and can open a new account, only while its sender may invite people from outside.
+- Members can use `align ask` with people already in the workspace.
+- The setting needs schema 40 (`ALIGN_SCHEMA_MAX`).
 
 ## 2026-12-15: Invites by email need the sender's approval
 

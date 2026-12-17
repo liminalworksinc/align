@@ -13,12 +13,15 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { safeWakeUrl } from "./endpoint.ts";
+import { UNCHECKED_BLOCK_RULE, blockRuleMayApply } from "./block-rules.ts";
 import { localPauseReason } from "./pause.ts";
 import { gateArmed, recordedSupervisionHome } from "./v3/armed.ts";
 import { gateCall } from "./v3/gate-local.ts";
 import { acknowledgeSteering, observeHook, type SteeringOffer } from "./workspace-hook.ts";
 
 const SELF = /^(.*)[\\/]bin[\\/]current[\\/](?:supervision[\\/])?opencode-plugin\.js$/.exec(fileURLToPath(import.meta.url));
+/** This plugin has no process of its own to start, so it can spend most of a hook's 300 ms on the answer. */
+const BLOCK_RULE_WAIT_MS = 240;
 const USER_HOME = process.env.HOME || os.homedir();
 const HOME = process.env.ALIGN_HOME || (SELF ? SELF[1] : path.join(USER_HOME, ".align"));
 
@@ -52,11 +55,12 @@ function pluginHooks({ client, directory, serverUrl }: PluginContext, observatio
   const gateHomes = supHome === HOME ? [supHome] : [supHome, HOME];
   const call = async (event: string, body: { session_id: string } & Record<string, unknown>, steering = false, gated = false): Promise<any | null> => {
     let isPaused = localPauseReason(supHome, body.session_id);
+    const mustCheck = event === "PreToolUse" && !isPaused && !gated && blockRuleMayApply(supHome, body.session_id, [directory]);
     let reply;
     try {
-      reply = await observeHook(socketPath, "opencode", event, JSON.stringify(body), isPaused ? "pause" : gated ? "gate" : null, true, event === "PreToolUse", steering && !isPaused && !gated);
+      reply = await observeHook(socketPath, "opencode", event, JSON.stringify(body), isPaused ? "pause" : gated ? "gate" : null, true, event === "PreToolUse", steering && !isPaused && !gated, mustCheck ? BLOCK_RULE_WAIT_MS : undefined);
     } catch {
-      /* The agent keeps working if its collector is down. */
+      /* The agent keeps working if its collector is down, unless a block rule was left unchecked. */
     }
     isPaused ||= localPauseReason(supHome, body.session_id);
     if (isPaused) {
@@ -65,6 +69,7 @@ function pluginHooks({ client, directory, serverUrl }: PluginContext, observatio
       return null;
     }
     if (reply?.denial) return { decision: "deny", reason: reply.denial };
+    if (mustCheck && !reply?.checked) return { decision: "deny", reason: UNCHECKED_BLOCK_RULE };
     if (reply?.offer) return { offer: reply.offer };
     return null;
   };

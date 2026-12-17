@@ -1,3 +1,4 @@
+import path from "node:path";
 import { stmt } from "../db/open.ts";
 // POST /hook/:harness/:event. Turns a native hook payload into exec events and returns what the hook script prints and
 // its exit code. Logging and advisory work fails open; pause latches, supervisor interrupts and block guardrails fail
@@ -16,6 +17,7 @@ import { recordSpend } from "../spend/record.ts";
 import { providerForModel } from "../spend/provider.ts";
 import type { Manifest } from "../adapters/manifest.ts";
 import { pick } from "../adapters/manifest.ts";
+import { resolveRepo, workstreamId } from "../workstream.ts";
 
 export type HookEvent =
   | "session_start"
@@ -428,8 +430,41 @@ function recordUsage(db: Db, input: HookInput, now: number): number {
   return n;
 }
 
+/**
+ * Why a tool call that names no session may not run, or null. Workstream and repository rules are checked against its
+ * folder. A block rule on one session of the same app, or on folders when the call names none, cannot be checked.
+ * Nothing is recorded: the ledger keeps calls by session.
+ */
+function sessionlessDenial(db: Db, input: HookInput): string | null {
+  const rules = stmt(db,
+    `SELECT g.scope, s.harness FROM guardrails g LEFT JOIN sessions s ON g.scope = 'session' AND s.session_id = g.target_id
+     WHERE g.active = 1 AND g.enforcement = 'block' AND g.rule_type <> 'intent_note'`,
+  ).all() as unknown as { scope: string; harness: string | null }[];
+  if (!rules.length) return null;
+  if (input.cwd) {
+    const repo = resolveRepo(input.cwd);
+    const workstreams = new Set([repo.workstream_id]);
+    // Outside git the work may be kept under any folder above this one.
+    if (!repo.repo_root) for (let d = path.resolve(input.cwd); d !== path.dirname(d); d = path.dirname(d)) workstreams.add(workstreamId(null, null, d));
+    const items = [false, isCodeModeScript(input.tool_name, input.tool_input)]
+      .flatMap((expandCodeMode, i) => (i && !expandCodeMode ? [] : normalizeTool(input.tool_name, input.tool_input, input.cwd, { expandCodeMode }).items));
+    for (const workstream_id of workstreams) for (const it of items) {
+      const check = checkGuardrails(db, { session_id: "", workstream_id, repo_root: repo.repo_root, harness: input.harness, model: input.model, kind: it.kind, tool_name: input.tool_name, target: it.target });
+      if (check.decision === "deny") return `Align guardrail: ${check.reason}. This tool call was not run.`;
+    }
+  }
+  const missing = rules.some((r) => r.scope === "session" && (!r.harness || r.harness === input.harness)) ? "session"
+    : !input.cwd && rules.some((r) => r.scope !== "session") ? "folder" : null;
+  return missing && `Align: a block rule may cover this action, and Align could not check it because the app did not say which ${missing} it belongs to. `
+    + "This action was not run. That does not mean a rule was broken. The person at this computer can see the rules with `align supervise guardrail list`.";
+}
+
 export function handleHook(db: Db, home: string | null, input: HookInput, now = Date.now(), observeOnly = false, deniedReason: string | null = null, enforceGuardrails = false,
   enforceGate = !observeOnly || enforceGuardrails): HookOutput {
+  if (!input.session_id && input.event === "pre_tool" && enforceGuardrails) {
+    const reason = sessionlessDenial(db, input);
+    if (reason) return denyOutput(input.flavor, reason);
+  }
   if (!input.session_id) return input.flavor === "claude" || input.flavor === "codex" ? ok() : json({});
   switch (input.event) {
     case "ignore":
