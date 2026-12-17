@@ -2,7 +2,7 @@ import { z } from "zod";
 import { route } from "@/lib/v2/http";
 import { createHandoffInvite, needHandoffInvites } from "@/lib/v2/relay/handoff-invites";
 import { MAX_PAYLOAD_BYTES, MAX_SUMMARY_CHARS } from "@/lib/v2/v3-live-relay";
-import { action, hash, identifier, input, relayCaller, workspaceId } from "@/lib/v2/v3-live-relay-http";
+import { action, hash, identifier, input, relayDevice, signed, workspaceId } from "@/lib/v2/v3-live-relay-http";
 
 // Strictly metadata-only: zero code bytes accepted or stored.
 const createSchema = z.strictObject({
@@ -17,15 +17,15 @@ const createSchema = z.strictObject({
   payload_bytes: z.number().int().min(1).max(MAX_PAYLOAD_BYTES),
   expires_at: z.number().int().positive().optional(),
   correlation_id: identifier.optional(),
-  sender_device_id: identifier.refine((v) => v !== "browser").optional(),
+  signed: signed.optional(),
 });
 
-/** Authenticated workspace member (browser or paired device) creates a metadata-only handoff invite. */
+/** A paired computer creates a metadata-only handoff invite, with the signed approval of the person it belongs to. */
 export const POST = route(async (req) => {
   needHandoffInvites();
-  const caller = await relayCaller(req, true);
+  const device = await relayDevice(req);
   const b = await input(req, createSchema);
-  const created = await createHandoffInvite(caller, {
+  const created = await createHandoffInvite(device, {
     workspace: b.workspace_id,
     recipientEmail: b.recipient_email,
     action: b.action,
@@ -34,7 +34,7 @@ export const POST = route(async (req) => {
     payloadBytes: b.payload_bytes,
     expiresAt: b.expires_at,
     correlationId: b.correlation_id,
-    senderDeviceId: b.sender_device_id,
+    signed: b.signed,
   });
   return Response.json(created, { status: 201, headers: { "Cache-Control": "no-store" } });
 });

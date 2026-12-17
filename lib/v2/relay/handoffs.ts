@@ -9,7 +9,7 @@ import { expireLiveHandoffs, HANDOFF_MAX_MS, markRelayPayloadCleanup } from "../
 import { listPersonRules } from "./rules";
 import {
   acceptUnderRule, account, approvalKey, close, consumeSigned, covers, deliverable, device, ensureAccount, grantVoid,
-  HANDOFF_COLUMNS, heldRefusal, isMember, isOpen, issueGrant, itemOf, liveRule, member, MIN_LIFETIME_MS, needLiveRelay,
+  HANDOFF_COLUMNS, heldRefusal, inviteApprovalStands, isMember, isOpen, issueGrant, itemOf, liveRule, member, MIN_LIFETIME_MS, needLiveRelay,
   needsPerson, nextSeq, notApproved, onceStatements, OPEN, OUTSTANDING_PER_SENDER, POLL_BATCH, PROPOSALS_PER_DAY, ref,
   userRow, wrongState, wsRow, type Decider, type Grant, type Handoff, type HandoffState,
 } from "./shared";
@@ -183,7 +183,7 @@ export async function uploadHandoff(p: DevicePrincipal, ws: string, id: string, 
     participants = [h.sender_id, h.recipient_id];
     if (h.state !== "accepted") throw grantVoid();
     deliverable(h, now);
-    if (!recipientStillAgrees(h)) throw grantVoid();
+    if (!recipientStillAgrees(h) || !inviteApprovalStands(h)) throw grantVoid();
     const actual = Buffer.from(payload, "utf8");
     if (!payload.isWellFormed() || digest !== h.payload_digest || bytes !== h.payload_bytes || actual.byteLength !== h.payload_bytes ||
         sha256hex(actual) !== h.payload_digest) throw badRequest("The bytes do not match the digest and length this request was approved for.");

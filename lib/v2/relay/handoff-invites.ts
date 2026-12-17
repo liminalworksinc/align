@@ -8,13 +8,12 @@ import { newId, nowIso, secretToken, sha256hex } from "../ids";
 import { take } from "../limits";
 import type { WsRole } from "../policy";
 import { cancelDeparture, scheduleOptionalSessionExpiry } from "../retention";
-import type { RelayAction } from "../v3-approval.mts";
+import { inviteeLabel, inviteePerson, personRuleStatement, personSubject, workspaceLabel, type RelayAction } from "../v3-approval.mts";
 import { HANDOFF_MAX_MS } from "../v3-relay-retention.mts";
 import { memberPrincipal } from "../workspaces";
-import { newCorrelationId } from "./handoffs";
 import {
   HANDOFF_COLUMNS, MAX_PAYLOAD_BYTES, MAX_SUMMARY_CHARS, MIN_LIFETIME_MS, OPEN, OUTSTANDING_PER_SENDER,
-  PROPOSALS_PER_DAY, account, device, ensureAccount, heldRefusal, issueGrant, liveRule, member,
+  PROPOSALS_PER_DAY, account, consumeSigned, device, ensureAccount, heldRefusal, inviteApproved, issueGrant, itemOf, liveRule,
   needLiveRelay, nextSeq, ref, revokeRuleRow, userRow, type Handoff,
 } from "./shared";
 import { notifyRelayChange } from "./wakeup";
@@ -25,17 +24,16 @@ import { notifyRelayChange } from "./wakeup";
 // stored on the server) bound 1:1 to a v2_invites row. When the invited recipient authenticates and consents in a
 // browser, one atomic SQLite transaction accepts the workspace invite, opts them into v3_relay_accounts, materializes
 // the v3_handoffs row, and issues the single-use v3_delivery_grants row bound to the exact payload_digest.
+//
+// Every invite is made on the sender's computer and carries the sender's signed one-time approval. It names the
+// address, the workspace, the kind of request, the exact bytes and this request id. The approval on record is checked
+// again when the recipient accepts and when the bytes arrive.
 
 const HANDOFF_INVITES_SCHEMA = 39;
 const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export type HandoffInviteState = "pending" | "accepted" | "expired" | "revoked";
-
-export interface HandoffInviteCaller {
-  user: string;
-  device?: DevicePrincipal;
-}
 
 export interface CreateHandoffInviteInput {
   workspace: string;
@@ -46,7 +44,8 @@ export interface CreateHandoffInviteInput {
   payloadBytes: number;
   expiresAt?: number;
   correlationId?: string;
-  senderDeviceId?: string;
+  /** What the sender signed in the approval window on their computer. */
+  signed?: unknown;
 }
 
 export interface HandoffInvitePreview {
@@ -125,6 +124,7 @@ function inviteState(row: JoinedInviteRow, now: number): HandoffInviteState {
   const senderRole = memberPrincipal(row.ws_id, row.sender_id).wsRole;
   if (!senderRole || senderRole === "viewer") return "revoked";
   if (senderRole !== "owner" && row.members_may_send_handoff_invites !== 1) return "revoked";
+  if (!inviteApproved(row.id)) return "revoked";
   return "pending";
 }
 
@@ -132,10 +132,10 @@ function inviteState(row: JoinedInviteRow, now: number): HandoffInviteState {
  * Create a metadata-only shareable handoff invite (/app/h/<token>).
  * Stores zero code bytes on the server and binds a v2_invites row to a v3_handoff_invites row atomically.
  */
-export async function createHandoffInvite(caller: HandoffInviteCaller, input: CreateHandoffInviteInput) {
+export async function createHandoffInvite(p: DevicePrincipal, input: CreateHandoffInviteInput) {
   needHandoffInvites();
   const ws = input.workspace;
-  const senderId = caller.user;
+  const senderId = p.user.id;
   const recipientEmail = input.recipientEmail.trim().toLowerCase();
   if (!EMAIL_RE.test(recipientEmail) || recipientEmail.length > 254) {
     throw badRequest("Enter a valid recipient email address.");
@@ -146,12 +146,9 @@ export async function createHandoffInvite(caller: HandoffInviteCaller, input: Cr
   if (input.summary.length > MAX_SUMMARY_CHARS) {
     throw badRequest("Summary is too long.");
   }
-  take(`handoff-invite-create:${ws}:${senderId}`, 50, 60 * 60 * 1000);
-
   const res = await tx(() => {
     const now = Date.now();
-    if (caller.device) device(caller.device, ws);
-    else member(ws, senderId);
+    device(p, ws);
 
     const workspace = get<{ id: string; name: string; members_may_send_handoff_invites: number }>(
       "SELECT id, name, members_may_send_handoff_invites FROM v2_workspaces WHERE id = ? AND deleted_at IS NULL",
@@ -191,31 +188,15 @@ export async function createHandoffInvite(caller: HandoffInviteCaller, input: Cr
     const senderAcc = account(ws, senderId);
     if (senderAcc.held) throw heldRefusal();
 
-    let senderDeviceId: string;
-    if (caller.device) {
-      if (input.senderDeviceId !== undefined && input.senderDeviceId !== caller.device.deviceId) {
-        throw badRequest("The sender device must match the authenticated computer.");
-      }
-      if (!senderAcc.opted_in) {
-        throw forbidden("relay_off", "Turn requests on for this workspace first.");
-      }
-      senderDeviceId = caller.device.deviceId;
-    } else {
-      if (!input.senderDeviceId || input.senderDeviceId === "browser") {
-        throw badRequest("Choose a paired computer with access to this workspace before sending a handoff invite.");
-      }
-      const owned = get(
-        `SELECT 1 AS x FROM v2_devices d JOIN v2_device_grants g ON g.device_id = d.id
-         WHERE d.id = ? AND d.user_id = ? AND g.ws_id = ? AND d.revoked_at IS NULL`,
-        input.senderDeviceId,
-        senderId,
-        ws,
-      );
-      if (!owned) throw notFound();
-      senderDeviceId = input.senderDeviceId;
+    if (!senderAcc.opted_in) {
+      throw forbidden("relay_off", "Turn requests on for this workspace first.");
     }
 
-    const correlationId = input.correlationId ?? newCorrelationId();
+    const { signed, correlationId } = input;
+    if (signed === undefined || correlationId === undefined) {
+      throw forbidden("relay_send_not_approved",
+        "The sender must approve this invite on their computer. Update Align there, then run `align ask` again.");
+    }
     if (
       get("SELECT 1 AS x FROM v3_handoff_invites WHERE ws_id = ? AND sender_id = ? AND correlation_id = ?", ws, senderId, correlationId) ||
       get("SELECT 1 AS x FROM v3_handoffs WHERE ws_id = ? AND sender_id = ? AND correlation_id = ?", ws, senderId, correlationId)
@@ -240,13 +221,18 @@ export async function createHandoffInvite(caller: HandoffInviteCaller, input: Cr
     }
 
     ensureAccount(ws, senderId, now);
-    if (!caller.device && !senderAcc.opted_in) {
-      run("UPDATE v3_relay_accounts SET opted_in = 1, updated_at = ? WHERE ws_id = ? AND user_id = ?", now, ws, senderId);
-    }
 
     const token = secretToken(32);
     const inviteId = newId("inv");
     const handoffInviteId = ref("hi");
+    const shown = personRuleStatement({
+      person: inviteeLabel(recipientEmail), workspace: workspaceLabel(workspace), direction: "send", actions: [input.action], draftBranch: false,
+    });
+    consumeSigned(p, signed, [shown], personSubject(ws, inviteePerson(recipientEmail), "send"),
+      itemOf("send", correlationId, { action: input.action, digest: input.payloadDigest, bytes: input.payloadBytes }),
+      "once", `invite:${handoffInviteId}`, now);
+    // Counted only once approved, so a refused attempt uses up none of the person's invites.
+    take(`handoff-invite-create:${ws}:${senderId}`, 50, 60 * 60 * 1000);
     const at = nowIso();
     const expiresIso = new Date(expiresAt).toISOString();
 
@@ -270,7 +256,7 @@ export async function createHandoffInvite(caller: HandoffInviteCaller, input: Cr
       inviteId,
       ws,
       senderId,
-      senderDeviceId,
+      p.deviceId,
       correlationId,
       input.action,
       input.summary,
@@ -389,6 +375,10 @@ export async function respondHandoffInvite(
     }
     if (senderRole !== "owner" && row.members_may_send_handoff_invites !== 1) {
       throw forbidden("handoff_invites_disabled", "Only workspace owners can send teammate handoff invites in this workspace.");
+    }
+
+    if (!inviteApproved(row.id)) {
+      throw conflict("invite_revoked", "This invite is no longer valid. Ask the sender for a new one.");
     }
 
     const senderAcc = account(row.ws_id, row.sender_id);
