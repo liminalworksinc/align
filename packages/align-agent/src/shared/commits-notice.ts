@@ -86,15 +86,19 @@ export const runByProgram = (env: NodeJS.ProcessEnv = process.env): boolean => /
  *  it does not see an agent typing into an interactive session through a terminal of its own. */
 export const canAcceptHere = (harness: Harness, env: NodeJS.ProcessEnv = process.env): boolean => harness === "claude-code" && !!env.CLAUDE_CODE_ENTRYPOINT && !runByProgram(env);
 
-/** What a share preview says about commits. `person`: whether the one who confirms it is a person, so that counts as
- *  accepting; an agent's confirmation never does. */
-export function commitsLine(home: string, ws: string, workspace: string, person: boolean): string {
+/** What a share preview says about commits. Confirming a share never answers the notice (founder decision of
+ *  2026-12-17): `asked` is true when a person confirming it is then asked on its own, in the terminal or in chat. */
+export function commitsLine(home: string, ws: string, workspace: string, asked: boolean): string {
   if (commitsAccepted(home, ws) !== null) return `${COMMITS_PREVIEW} You accepted this for ${workspace}.`;
   if (commitsDeclined(home, ws)) return `Nothing about commits is recorded, as you chose for ${workspace}. \`align data-sharing commits on\` changes that.`;
-  return `${COMMITS_PREVIEW} ${person
-    ? `Confirming accepts this for everything this computer shares with ${workspace}, from now on. To share without it, type \`::align commits no\` or run \`align data-sharing commits off\` first.`
+  return `${COMMITS_PREVIEW} ${asked
+    ? `Confirming the share doesn't turn this on: Align asks you about it separately afterwards, and your answer doesn't change the share.`
     : "None of this is recorded until a person accepts it with `align data-sharing commits on`."}`;
 }
+
+/** The question asked on its own once a person's share is confirmed: it covers more than this share. */
+export const commitsQuestion = (workspace: string): string =>
+  `Also record commits for everything this computer shares with ${workspace}, including sessions and folders shared before? Your answer doesn't change the share.`;
 
 /** One line at a session's start, for the developer only. */
 export const COMMITS_ASK = "Align: commits can now be recorded with the goal version the agent had in context. Nothing is recorded unless you accept. Type `::align commits` to read the notice.";

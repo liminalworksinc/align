@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { RESULTS_PREVIEW, signalsPreview } from "../shared/analysis.ts";
 import { gitInfo, manualShareOrigin } from "../shared/anchors.ts";
-import { answerCommits, canAcceptHere, COMMITS_KEPT, COMMITS_LIMITS, COMMITS_OFF, COMMITS_ON, COMMITS_PREVIEW, commitsAccepted, commitsJustShown, commitsLine, commitsUnanswered, noteCommitsShown, runByProgram } from "../shared/commits-notice.ts";
+import { answerCommits, canAcceptHere, COMMITS_KEPT, COMMITS_LIMITS, COMMITS_OFF, COMMITS_ON, COMMITS_PREVIEW, commitsAccepted, commitsJustShown, commitsLine, commitsQuestion, commitsUnanswered, noteCommitsShown, runByProgram } from "../shared/commits-notice.ts";
 import { endedWhyWords, latchWayOut, shareAgainWords, STOP_HOLDS_NO_SHARE } from "../shared/ended.ts";
 import {
   clean,
@@ -57,6 +57,33 @@ const blankInjected = (): InjectedState => ({
   notices_shown: [],
   at: new Date(0).toISOString(),
 });
+
+const inTerminal = (name: string): string => `\`align data-sharing commits on --workspace "${name}"\``;
+
+/** The notice about commits as `::align commits` shows it, with the answers that count here. */
+function commitsNotice(home: string, ws: { id: string; name: string }, harness: Harness): string {
+  const name = clean(ws.name, 80);
+  const here = canAcceptHere(harness);
+  const on = commitsAccepted(home, ws.id) !== null;
+  const now = on ? "On: you accepted this." : commitsUnanswered(home, ws.id) ? "Not answered: nothing is recorded." : "Off: you said no, so nothing is recorded.";
+  if (here) noteCommitsShown(home, ws.id);
+  return [
+    `Align can record commits for what this computer shares with ${name}.`,
+    `  ${COMMITS_PREVIEW}`,
+    `  ${COMMITS_LIMITS}`,
+    `  ${now}`,
+    on
+      ? "`::align commits no` turns it off. Records already sent stay."
+      : `${here ? "Type `::align commits yes` to accept, or" : `To accept, run ${inTerminal(name)} in your own terminal. Or type`} \`::align commits no\` to decline. Declining changes nothing else you share.`,
+  ].join("\n");
+}
+
+/** After a share in chat, the notice about commits on its own, while nobody has answered it: confirming the share
+ *  never answers it (founder decision of 2026-12-17). Not for a program-run session, where no person reads it. */
+function askCommitsAfter(home: string, ws: { id: string; name: string }, harness: Harness): string {
+  if (runByProgram() || !commitsUnanswered(home, ws.id)) return "";
+  return `\n\n${commitsQuestion(clean(ws.name, 80))}\n${commitsNotice(home, ws, harness)}`;
+}
 
 export function readHot(home: string, lid: string): HotState | null {
   return readJson<HotState>(layout.hot(home, lid));
@@ -433,8 +460,7 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
       const choice = arg.toLowerCase();
       if (choice === "yes" && commitsAccepted(home, ws.id) !== null) return `Align: already on for what this computer shares with ${name}. \`::align commits no\` turns it off.`;
       const here = canAcceptHere(harness);
-      const inTerminal = `\`align data-sharing commits on --workspace "${name}"\``;
-      if (choice === "yes" && !here) return `Align: nothing changed. Only a person can accept this, and Align can't tell here that a person is typing. Run ${inTerminal} in your own terminal.`;
+      if (choice === "yes" && !here) return `Align: nothing changed. Only a person can accept this, and Align can't tell here that a person is typing. Run ${inTerminal(name)} in your own terminal.`;
       if (choice === "yes" && commitsJustShown(home, ws.id)) {
         answerCommits(home, ws.id, true);
         return `Align: ${COMMITS_ON} ${name}. \`::align commits no\` turns it off.`;
@@ -445,18 +471,7 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
         return `Align: ${COMMITS_OFF} ${name}. What you share otherwise is unchanged. ${COMMITS_KEPT}`;
       }
       if (choice && choice !== "yes") return "Align: usage is `::align commits`, `::align commits yes` or `::align commits no`.";
-      const now = commitsAccepted(home, ws.id) !== null ? "On: you accepted this." : commitsUnanswered(home, ws.id) ? "Not answered: nothing is recorded." : "Off: you said no, so nothing is recorded.";
-      if (here) noteCommitsShown(home, ws.id);
-      return [
-        choice === "yes" ? "Align: read this first. Nothing has changed yet." : "",
-        `Align can record commits for what this computer shares with ${name}.`,
-        `  ${COMMITS_PREVIEW}`,
-        `  ${COMMITS_LIMITS}`,
-        `  ${now}`,
-        `${here ? "Type `::align commits yes` to accept" : `To accept, run ${inTerminal} in your own terminal,`} or type \`::align commits no\` to decline. Declining changes nothing else you share.`,
-      ]
-        .filter(Boolean)
-        .join("\n");
+      return [choice === "yes" ? "Align: read this first. Nothing has changed yet." : "", commitsNotice(home, ws, harness)].filter(Boolean).join("\n");
     }
     case "share": {
       const dirMode = /(^|\s)--dir(\s|$)/.test(arg);
@@ -592,7 +607,7 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
             replaces ? `  This replaces the current rule (${replaces}).` : "",
             `  ${already ? "This session is already shared." : hot?.prior_share?.stopped ? "This session stays private: its sharing was stopped (or its history deleted)." : endedUnread(hot) ? DIR_UNREAD : "This session is shared too."} Forks stay private. \`::align unshare\` keeps one session private.`,
             `  Sent per session: harness, a keyed repo hash, start time, an epoch, and per-request token counts with model, basis and estimated list cost.`,
-            `  ${commitsLine(home, feed.workspace_id, clean(feed.workspace_name, 80), true)}`,
+            `  ${commitsLine(home, feed.workspace_id, clean(feed.workspace_name, 80), !runByProgram())}`,
             `  ${signalsPreview(signals)}`,
             `  ${RESULTS_PREVIEW}`,
             `  This share sends no prompts, replies, tool input, tool output or file contents.`,
@@ -601,7 +616,6 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
             .filter(Boolean)
             .join("\n");
         }
-        if (commitsUnanswered(home, feed.workspace_id)) answerCommits(home, feed.workspace_id, true);
         setRule(home, { dir, workspace_id: feed.workspace_id, workspace_name: feed.workspace_name, goal_id: goal ? goal.id : null, goal_title: goal ? goal.title : null, signals });
         // A session its person stopped sharing (or whose history was deleted) stays private: only `::align share` or
         // `align share` shares it again (C6-1).
@@ -610,7 +624,7 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
         const waits = !already && !kept && endedUnread(hot);
         if (!already && !kept && !waits) spoolWrite(home, { type: "command", harness, native_id: sid, cwd, command: "share", arg: goal ? goal.id : null, workspace: feed.workspace_id, rule_dir: dir, signals, origin: manualShareOrigin(home, lid, feed.workspace_id, goal?.id), ts });
         const self = already ? "" : kept ? " This session stays private: its sharing was stopped (or its history deleted)." : waits ? ` ${DIR_UNREAD}` : goal ? " This session too; your next prompt carries the goal." : " This session too, with no goal (its usage counts as unallocated).";
-        return `Align: new sessions in ${dir} are now shared with ${feed.workspace_name}${goal ? ` for "${goal.title}"` : ""}.${replaces ? ` This replaces the current rule (${replaces}).` : ""}${self}${goal ? heldNote(goal) : ""} \`::align unshare --dir\` turns it off.`;
+        return `Align: new sessions in ${dir} are now shared with ${feed.workspace_name}${goal ? ` for "${goal.title}"` : ""}.${replaces ? ` This replaces the current rule (${replaces}).` : ""}${self}${goal ? heldNote(goal) : ""} \`::align unshare --dir\` turns it off.${askCommitsAfter(home, { id: feed.workspace_id, name: feed.workspace_name }, harness)}`;
       }
       const from = hot?.share || hot?.prior_share ? "now" : "session start";
       if (!feed) return "Align: no cached workspace. Run `align goals --refresh` in a terminal.";
@@ -623,23 +637,23 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
           `  Workspace: ${feed?.workspace_name || "your default workspace"}`,
           `  Goal: ${goal ? `${goal.title}${before ? " (the goal it had before)" : goal === ruleGoal ? " (this folder's rule's goal)" : ""}` : "none (unallocated)"}; counts from ${from}.${goal ? heldNote(goal) : ""}`,
           `  Sent: harness, a keyed repo hash, start time, an epoch, and per-request token counts with model, basis and estimated list cost.`,
-          `  ${commitsLine(home, feed.workspace_id, clean(feed.workspace_name, 80), true)}`,
+          `  ${commitsLine(home, feed.workspace_id, clean(feed.workspace_name, 80), !runByProgram())}`,
           `  ${signalsPreview(signals)}`,
           `  ${RESULTS_PREVIEW}`,
           `  This share sends no prompts, replies, tool input, tool output or file contents.`,
           `Type \`::align share ${signals ? "--signals " : ""}${arg ? `${arg} ` : ""}confirm\` to share.`,
         ].join("\n");
       }
-      if (commitsUnanswered(home, feed.workspace_id)) answerCommits(home, feed.workspace_id, true);
       invalidatePastOffer(home);
       // The workspace whose goals it read (the one the session had, or the default): a device with two workspaces and
       // no default would otherwise not know which (C3-6).
       const suggested = offered?.goals.some((g) => g.id === goal?.id) ? offered.suggestion.origin : null;
       spoolWrite(home, { type: "command", harness, native_id: sid, cwd, command: "share", arg: goal ? goal.id : null, workspace: feed?.workspace_id, signals, origin: suggested ?? manualShareOrigin(home, lid, feed?.workspace_id, goal?.id), ts });
       if (offered) saveSuggestionReply(home, lid, "initial", suggested ? "accepted" : "changed", goal?.id ?? null, ts);
+      const asked = askCommitsAfter(home, { id: feed.workspace_id, name: feed.workspace_name }, harness);
       return goal
-        ? `Align: sharing requested toward "${goal.title}". The next sync asks the Align server for it (within a few seconds); once it is shared, your next prompt carries the goal.${heldNote(goal)}`
-        : "Align: sharing requested with no goal (its usage counts as unallocated; `::align bind <goal>` picks one). The next sync asks the Align server for it (within a few seconds).";
+        ? `Align: sharing requested toward "${goal.title}". The next sync asks the Align server for it (within a few seconds); once it is shared, your next prompt carries the goal.${heldNote(goal)}${asked}`
+        : `Align: sharing requested with no goal (its usage counts as unallocated; \`::align bind <goal>\` picks one). The next sync asks the Align server for it (within a few seconds).${asked}`;
     }
     case "unshare":
     case "stop":

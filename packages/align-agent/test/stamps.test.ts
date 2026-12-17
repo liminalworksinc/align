@@ -333,6 +333,38 @@ async function ruled(t: TestEnv, cwd: string): Promise<{ s: S; said: string; mod
   return { s, said: o.systemMessage ?? "", model: o.hookSpecificOutput?.additionalContext ?? "" };
 }
 const typed = (t: TestEnv, s: S, text: string) => hook(t, s, "UserPromptSubmit", { prompt_id: `p${++calls}`, prompt: text });
+
+// A person at a terminal answering each [y/N] question in turn: a real pseudo-terminal (Python's pty, on macOS and
+// Linux alike) and none of the agent markers, so the person checks pass as they do for someone typing.
+const PTY = `
+import os, pty, select, sys
+answers = [a for a in sys.argv[1].split(",") if a] if sys.argv[1] else []
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[2], sys.argv[2:])
+out, seen = b"", 0
+while True:
+    try:
+        ready, _, _ = select.select([fd], [], [], 30)
+        data = os.read(fd, 4096) if ready else b""
+    except OSError:
+        data = b""
+    if not data:
+        break
+    out += data
+    while out.count(b"[y/N]") > seen:
+        seen += 1
+        os.write(fd, ((answers.pop(0) if answers else "") + "\\n").encode())
+sys.stdout.write(out.decode(errors="replace").replace("\\r\\n", "\\n"))
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+`;
+function personAnswers(t: TestEnv, args: string[], answers: string[]): { out: string; code: number | null } {
+  const env: NodeJS.ProcessEnv = { ...t.env };
+  for (const k of ["CLAUDECODE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID"]) delete env[k];
+  const r = spawnSync("python3", ["-c", PTY, answers.join(","), process.execPath, CLI, ...args], { env, encoding: "utf8", timeout: 60_000 });
+  return { out: r.stdout + r.stderr, code: r.status };
+}
+const rules = (t: TestEnv): { dir: string }[] => JSON.parse(fs.readFileSync(path.join(t.home, "rules.json"), "utf8")).rules;
 const accept = (t: TestEnv, s: S) => {
   typed(t, s, "::align commits");
   assert.match(typed(t, s, "::align commits yes"), /Commits made from now on are recorded/);
@@ -409,6 +441,68 @@ describe("the notice about commits", () => {
     const sha = commit(t, own, "b.txt", "Now yes");
     await sync(t);
     assert.deepEqual(fake.stamps.map((x) => x.commit), [sha]);
+  });
+
+  test("confirming a share never answers it: --yes doesn't ask, and a person is asked on its own afterwards, once", async () => {
+    const { fake, t } = await world();
+    const repo = repoIn(t, "separate");
+    const own = await session(t, repo, []); // a person shares with --yes
+    assert.equal(fs.existsSync(path.join(t.home, "commits-notice.json")), false, "--yes never answers it");
+    commit(t, own, "a.txt", "After a share with --yes");
+    await sync(t);
+    assert.deepEqual([rows(t), fake.stamps], [[], []]);
+    // A person shares a folder at a terminal: the share's own question, then the one about commits. No doesn't
+    // change the share.
+    const other = repoIn(t, "separate-2");
+    const no = personAnswers(t, ["share", "--dir", other, "--workspace", "Acme", "--goal", "Ship the v2"], ["y", "n"]);
+    assert.equal(no.code, 0, no.out);
+    assert.match(no.out, /Confirming the share doesn't turn this on: Align asks you about it separately afterwards/);
+    assert.match(no.out, /Also record commits for everything this computer shares with Acme, including sessions and folders shared before\? Your answer doesn't change the share\./);
+    assert.ok(no.out.indexOf("will be shared with Acme") < no.out.indexOf("Also record commits"), "asked after the share went through");
+    assert.match(no.out, /Nothing about commits is recorded for what this computer shares with Acme/);
+    assert.ok(rules(t).some((x) => x.dir === other), "the share went through");
+    assert.equal(answers(t).workspaces.ws_acme.yes, false);
+    const again = personAnswers(t, ["share", "--dir", repoIn(t, "separate-3"), "--workspace", "Acme", "--goal", "Ship the v2"], ["y"]);
+    assert.equal(again.code, 0, again.out);
+    assert.doesNotMatch(again.out, /Also record commits/, "asked once for this workspace on this computer");
+    assert.equal(rules(t).length, 2);
+  });
+
+  test("a yes to that question covers a folder rule made before the notice: nothing before it, a stamp after", async () => {
+    const { fake, t } = await world();
+    const repo = repoIn(t, "old-yes");
+    oldRule(t, repo);
+    const { s } = await ruled(t, repo);
+    commit(t, s, "a.txt", "Before the answer");
+    await sync(t);
+    assert.deepEqual([rows(t), fake.stamps], [[], []]);
+    const yes = personAnswers(t, ["share", "--dir", repoIn(t, "old-yes-2"), "--workspace", "Acme", "--goal", "Ship the v2"], ["y", "y"]);
+    assert.equal(yes.code, 0, yes.out);
+    assert.match(yes.out, /Commits made from now on are recorded for what this computer shares with Acme/);
+    const sha = commit(t, s, "b.txt", "After the answer");
+    await sync(t);
+    assert.deepEqual(fake.stamps.map((x) => x.commit), [sha], "the older rule's session counts from the answer on");
+  });
+
+  test("in chat, confirming a share leaves it open and the reply asks the question on its own", async () => {
+    const { t } = await world();
+    const s = await session(t, repoIn(t, "chat"), null);
+    await sync(t);
+    assert.match(typed(t, s, "::align share --dir"), /Confirming the share doesn't turn this on/);
+    const dir = typed(t, s, "::align share --dir confirm");
+    assert.match(dir, /are now shared with Acme/);
+    assert.match(dir, /Also record commits for everything this computer shares with Acme, including sessions and folders shared before/);
+    assert.equal(answers(t).workspaces.ws_acme, undefined, "confirming the folder share didn't answer it");
+    const s2 = await session(t, repoIn(t, "chat-2"), null);
+    await sync(t);
+    typed(t, s2, "::align share");
+    const one = typed(t, s2, "::align share confirm");
+    assert.match(one, /sharing requested/);
+    assert.match(one, /Also record commits/);
+    assert.equal(answers(t).workspaces.ws_acme, undefined, "nor the session's");
+    assert.match(typed(t, s2, "::align commits yes"), /Commits made from now on are recorded/, "the question it showed can be answered");
+    typed(t, s2, "::align share --dir");
+    assert.doesNotMatch(typed(t, s2, "::align share --dir confirm"), /Also record commits/, "not asked once answered");
   });
 
   test("an agent can't accept: not with the command, not by sharing a session or folder itself", async () => {
