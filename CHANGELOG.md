@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-15: Invites by email need the sender's approval
+
+- `align ask` now shows the sender an approval window before it makes an invite link. The window names the recipient's address, the workspace and the kind of request. **View exact content** adds the size and the file names. The approval is good for that one request. Nothing is stored or sent if the person cancels.
+- `align ask` refuses a file whose name or folder has a line break or another hidden character, so the window shows every name as it is.
+- The server accepts an invite only from a paired computer, with that signed approval, and checks it again when the recipient accepts and when the files arrive. Waiting invites with no approval on record stop working. Replacing a computer's approval key ends the invites the old key approved.
+- `align ask` in `agent-v0.3.0` and earlier needs an update to work with an updated server. Update the server before the CLI.
+- `align ask` now needs requests between people to be set up on the computer (`align on`).
+
 ## 2026-12-14: align CLI 0.4.0
 
 - Bumped the `align` CLI to `0.4.0`. It adds `align audit` (below). The published release, the Homebrew formula, the pinned installer version and the site's release links still point at `agent-v0.3.0` until `agent-v0.4.0` is published with its checksums.

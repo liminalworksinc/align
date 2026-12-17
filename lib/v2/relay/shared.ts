@@ -222,6 +222,32 @@ export function onceStatements(ws: string, peer: string, direction: RelayDirecti
 export const itemOf = (purpose: "send" | "accept" | "release", id: string, r: { action: string; digest: string; bytes: number }) =>
   sha256Hex(relayItem({ purpose, id, action: r.action, digest: r.digest, bytes: r.bytes }));
 
+// ---- invites by email address ----
+
+/** True when the sender's signed approval of this invite is on record. Approvals are kept longer than invites live. */
+export const inviteApproved = (id: string) => !!get("SELECT 1 AS x FROM v3_relay_decisions WHERE used_for = ?", `invite:${id}`);
+const hasInvites = () => !!get("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'v3_handoff_invites'");
+
+/** False only for a request that came from an invite with no approval on record. */
+export function inviteApprovalStands(h: Handoff): boolean {
+  if (!hasInvites()) return true;
+  const invite = get<{ id: string }>("SELECT id FROM v3_handoff_invites WHERE ws_id = ? AND sender_id = ? AND correlation_id = ?",
+    h.ws_id, h.sender_id, h.correlation_id);
+  return !invite || inviteApproved(invite.id);
+}
+
+/** Caller holds the transaction. Ends what a replaced key approved by invite: waiting invites, and requests still open. */
+export function endInvitesOfKey(keyId: string, user: string, now: number) {
+  if (!hasInvites()) return;
+  for (const i of all<{ invite_id: string; handoff_id: string | null }>(`SELECT hi.invite_id, h.id AS handoff_id FROM v3_relay_decisions d
+    JOIN v3_handoff_invites hi ON d.used_for = 'invite:' || hi.id
+    LEFT JOIN v3_handoffs h ON h.ws_id = hi.ws_id AND h.sender_id = hi.sender_id AND h.correlation_id = hi.correlation_id
+    WHERE d.key_id = ? AND d.user_id = ?`, keyId, user)) {
+    if (i.handoff_id) close(i.handoff_id, "withdrawn", user, now);
+    run("DELETE FROM v2_invites WHERE id = ? AND accepted_at IS NULL", i.invite_id);
+  }
+}
+
 // ---- delivery checks & grant issuance ----
 
 /**
