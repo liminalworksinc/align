@@ -9287,16 +9287,19 @@ try {
     await s2.next((e) => e.event === "hello");
     const mMark = sM.events.length;
     const vMark = sV.events.length;
+    // On a failure the detail shows any event that should not have come, the two before it, and when each write was sent.
+    const tElse = Date.now();
     const x2 = await la(LX, "POST", "/goals", { title: "Elsewhere goal", visibility: "workspace" }, LW2);
     const xSees = await s2.next((e) => e.event === "change", 3000);
     const oPrivMark = sO.events.length;
+    const tPriv = Date.now();
     const priv = await la(LO, "POST", "/goals", { title: "Owner's private plan", visibility: "private" });
     const oPriv = await sO.next((e) => e.event === "change" && e.data.views.includes("goals"), 3000, oPrivMark);
     await sleep(1200);
     check(
       "live: writes in another workspace reach that workspace's streams and none of this one's; a private goal reaches its owner's stream but no member's or viewer's (their reads didn't move, so nothing is sent)",
       x2.status === 201 && !!xSees && priv.status === 201 && !!oPriv && sM.events.length === mMark && sV.events.length === vMark && !JSON.stringify(s2.events).includes(LW) && !JSON.stringify(sM.events).includes(LW2),
-      `${x2.status} ${!!xSees} ${priv.status} ${!!oPriv} m+${sM.events.length - mMark} v+${sV.events.length - vMark}`,
+      `${x2.status} ${!!xSees} ${priv.status} ${!!oPriv} m+${sM.events.length - mMark} v+${sV.events.length - vMark} ${JSON.stringify({ t: { approved: t0, elsewhere: tElse, private: tPriv }, m: sM.events.slice(Math.max(0, mMark - 2)), v: sV.events.slice(Math.max(0, vMark - 2)) }).slice(0, 2000)}`,
     );
     s2.close();
 
