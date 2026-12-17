@@ -10,7 +10,7 @@
 //   analysis, model check, excerpts) without a grant. The agent has no grants yet, so at a level a person turned on these
 //   routes may still be called. They print as todo unless ALIGN_ENFORCE_TRANSFER=1, which makes them hard (as #122).
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -143,11 +143,17 @@ while status is None:
         os.write(fd, ((answers.pop(0) if answers else "") + "\\n").encode())
 sys.exit(os.waitstatus_to_exitcode(status))
 `;
-function personRuns(t: ReturnType<typeof makeEnv>, line: string, answers: string[]): { out: string; code: number | null } {
+// Asynchronous, so this process's fake server can answer the command while it runs.
+function personRuns(t: ReturnType<typeof makeEnv>, line: string, answers: string[]): Promise<{ out: string; code: number | null }> {
   const env: NodeJS.ProcessEnv = { ...t.env };
   for (const k of ["CLAUDECODE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID"]) delete env[k];
-  const r = spawnSync("python3", ["-c", PTY, answers.join(","), `'${process.execPath}' '${CLI}' ${line}`], { env, encoding: "utf8", timeout: 60_000 });
-  return { out: r.stdout + r.stderr, code: r.status };
+  return new Promise((resolve) => {
+    const p = spawn("python3", ["-c", PTY, answers.join(","), `'${process.execPath}' '${CLI}' ${line}`], { env, timeout: 60_000 });
+    let out = "";
+    p.stdout.on("data", (d) => (out += d));
+    p.stderr.on("data", (d) => (out += d));
+    p.on("close", (code) => resolve({ out, code }));
+  });
 }
 
 // Work signals in chat need a person, like the terminal command (ADR 0006). Align can tell a person is typing only
@@ -200,11 +206,10 @@ test("work signals in chat need a person, like the terminal command; metadata-on
   // The command it names works as printed, run by a person: the same share, with the goal the person chose.
   const printed = (reply: string) => /`(align share [^`]+)`/.exec(reply)![1];
   assert.match(printed(one), /--workspace ws_acme --goal g_ship --signals$/);
-  const words = JSON.parse(spawnSync("python3", ["-c", "import json, shlex, sys; print(json.dumps(shlex.split(sys.argv[1])))", printed(one)], { encoding: "utf8" }).stdout) as string[];
-  const ran = await runCliAsPerson(t, [...words.slice(1), "--yes"]);
-  assert.equal(ran.code, 0, ran.stdout);
-  assert.match(ran.stdout, /Goal:\s+Ship[\s\S]*Work signals ON/i);
-  const ranDir = personRuns(t, printed(dir).replace(/^align /, ""), ["y"]);
+  const ran = await personRuns(t, printed(one).replace(/^align /, ""), ["y"]);
+  assert.equal(ran.code, 0, ran.out);
+  assert.match(ran.out, /Goal:\s+Ship[\s\S]*Work signals ON[\s\S]*Share this session\? \[y\/N\][\s\S]*is shared\./i);
+  const ranDir = await personRuns(t, printed(dir).replace(/^align /, ""), ["y"]);
   assert.equal(ranDir.code, 0, ranDir.out);
   assert.deepEqual(rules().map((x) => [path.basename(x.dir), x.signals]), [["client's repo $HOME", true]]);
 
