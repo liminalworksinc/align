@@ -110,3 +110,67 @@ test("control: a person's share --signals does name files, and the detector sees
   assert.ok(fake.log.some((l) => ABOVE_METADATA.test(l.path) && l.method !== "GET"), "no work-signals call seen");
   assert.ok(fake.raw.some((r) => r.text.includes(canaries[4])), "the edited file's name was not seen leaving");
 });
+
+// Work signals in chat need a person, like the terminal command (ADR 0006). Align can tell a person is typing only
+// where Claude Code names how it was started and a program didn't start it; Codex gives its hook nothing to tell by.
+test("work signals in chat need a person, like the terminal command; metadata-only sharing and turning signals off don't", async () => {
+  const fake = new FakeServer();
+  await fake.start();
+  const t = makeEnv({ ALIGN_SERVER: fake.url });
+  cleanups.push(() => t.cleanup());
+  cleanups.push(() => fake.stop());
+  assert.equal((await runCli(t, ["login", "--name", "Test Mac"])).code, 0);
+  assert.equal((await runCli(t, ["goals", "--refresh"])).code, 0);
+  const person = { CLAUDE_CODE_ENTRYPOINT: "cli" };
+  const program = { CLAUDE_CODE_ENTRYPOINT: "sdk-cli" };
+  let n = 0;
+  const open = (harness: "claude" | "codex") => {
+    const sid = `cccccccc-1111-2222-3333-${String(++n).padStart(12, "0")}`;
+    const cwd = path.join(t.root, `repo-${n}`);
+    fs.mkdirSync(path.join(cwd, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, ".git", "HEAD"), "ref: refs/heads/main\n");
+    runHook(t, harness, "SessionStart", { session_id: sid, source: "startup", cwd }, harness === "claude" ? person : {});
+    return (text: string, env: NodeJS.ProcessEnv = harness === "claude" ? person : {}) => {
+      const o = JSON.parse(runHook(t, harness, "UserPromptSubmit", { session_id: sid, prompt_id: `p${++n}`, prompt: text, cwd }, env).stdout || "{}");
+      return String(o.reason ?? o.systemMessage ?? "");
+    };
+  };
+  const rules = () => (fs.existsSync(path.join(t.home, "rules.json")) ? JSON.parse(fs.readFileSync(path.join(t.home, "rules.json"), "utf8")).rules : []) as { dir: string; signals?: boolean }[];
+  const asks = () => fs.readdirSync(path.join(t.home, "spool")).map((f) => JSON.parse(fs.readFileSync(path.join(t.home, "spool", f), "utf8"))).filter((r) => r.command === "share");
+  const REFUSED = /nothing changed\. Work signals can only be turned on by a person[\s\S]*in your own terminal/;
+
+  // Where Align can't tell a person is typing: a program-run Claude Code, one that doesn't say how it started, and Codex.
+  for (const [harness, env] of [["claude", program], ["claude", {}], ["codex", {}]] as const) {
+    const say = open(harness);
+    for (const command of ["::align share --signals", "::align share --dir --signals"]) {
+      assert.match(say(command, env), REFUSED, `${harness} ${JSON.stringify(env)}: ${command}`);
+    }
+  }
+  assert.deepEqual([rules(), asks()], [[], []], "nothing was shared or saved");
+
+  // A preview a person saw doesn't let a program confirm it.
+  const s = open("claude");
+  assert.match(s("::align share --signals"), /nothing uploaded yet/);
+  assert.match(s("::align share --signals confirm", program), REFUSED);
+  assert.match(s("::align share --dir --signals"), /nothing changes yet/);
+  assert.match(s("::align share --dir --signals confirm", program), REFUSED);
+  assert.deepEqual([rules(), asks()], [[], []]);
+
+  // A person in Claude Code turns them on, for a session and for a folder.
+  s("::align share --dir --signals");
+  assert.match(s("::align share --dir --signals confirm"), /are now shared with/);
+  assert.deepEqual(rules().map((r) => r.signals), [true]);
+  assert.ok(asks().some((r) => r.signals === true));
+
+  // Metadata-only sharing by a program still works, and that rule is kept as it is.
+  const p = open("claude");
+  p("::align share", program);
+  assert.match(p("::align share confirm", program), /sharing requested/);
+  assert.equal(asks().at(-1).signals, false);
+  assert.deepEqual(rules().map((r) => r.signals), [true]);
+
+  // Turning signals off works from anywhere: a program replaces the folder's rule with one without them.
+  s("::align share --dir", program);
+  assert.match(s("::align share --dir confirm", program), /are now shared with/);
+  assert.deepEqual(rules().map((r) => r.signals), [false]);
+});
