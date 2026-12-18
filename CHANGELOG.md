@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-18: The teammate relay is on again on the sandbox
+
+- `fly.toml` turns the Teammate Inbox relay back on (`ALIGN_V3_RELAY = "1"`) at schema 40. It was off from 2026-12-15. Handoff invites by email need the sender's approval, and only owners invite people from outside unless an owner allows members.
+
 ## Unreleased
 
 - Added `align audit --since <YYYY-MM-DD>`: compares equal periods before and after the day you changed something and says whether you repeated an instruction in a smaller or larger share of sessions, or that it is too close to call. It gives no result when old logs are missing or either period has fewer than 5 sessions, and never says the change caused a difference. It reads only logs on your machine, sends nothing and writes nothing.
