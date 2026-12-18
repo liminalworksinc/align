@@ -7,7 +7,7 @@ import type { Db } from "../db/open.ts";
 import { SteerError } from "../engine/mailbox.ts";
 import { VERSION } from "../version.ts";
 import { pendingFooter, TOOL_MAP, type ToolCtx } from "./tools.ts";
-import { LISTED, MISSION_LISTED, MISSION_TOOL_NAMES, SUPERVISOR_TOOL_NAMES, WORKER_TOOL_NAMES } from "./listed.ts";
+import { LISTED, MISSION_LISTED, SUPERVISOR_LISTED, MISSION_TOOL_NAMES, SUPERVISOR_TOOL_NAMES, WORKER_TOOL_NAMES } from "./listed.ts";
 import { v3EnabledAt } from "../v3/config.ts";
 import { missionEnabled } from "../mission-mode.ts";
 import { v3Instructions } from "../v3/gate.ts";
@@ -161,7 +161,7 @@ export async function handleRpc(db: Db, home: string | null, mcpSession: string 
       return { response: { jsonrpc: "2.0", id: req.id, result: {} } };
     case "tools/list": {
       const v3 = await v3Catalog(role, home);
-      const tools = toolsFor(role, observeOnly, missionOn).map((n) => ({ name: n, ...(role === "mission" ? (MISSION_LISTED[n] ?? LISTED[n]) : LISTED[n]) }));
+      const tools = toolsFor(role, observeOnly, missionOn).map((n) => ({ name: n, ...(role === "mission" ? (MISSION_LISTED[n] ?? LISTED[n]) : SUPERVISOR_LISTED[n]) }));
       if (v3) for (const n of v3.v3ToolNames(home)) tools.push({ name: n, ...v3.v3Listed(n, sessionCwd !== null) });
       return { response: { jsonrpc: "2.0", id: req.id, result: { tools } } };
     }

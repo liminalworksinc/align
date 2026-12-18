@@ -19,6 +19,7 @@ import {
   APPROVALS_HOME_TEXT, APPROVALS_TAMPER_TEXT, approvalsTamperReason, lockTamperReason, mcpApprovalsTamperReason,
 } from "../../src/supervision/engine/guard-text.ts";
 import { writeLockMirror } from "../../src/supervision/engine/lock-mirror.ts";
+import { ingestEvent } from "../../src/supervision/engine/ingest.ts";
 import { control } from "../../src/supervision/engine/mailbox.ts";
 import { PROOF_GATE_IDLE_RESET_MS } from "../../src/supervision/engine/mc-thresholds.ts";
 import { clearMissionCaches } from "../../src/supervision/engine/missions.ts";
@@ -394,8 +395,6 @@ const edit = (db: Db, harness: string, ts: number): number =>
   seedEvent(db, { session_id: "ses_gate_a", workstream_id: WS, harness, kind: "file_edit", target: "/synthetic/relay-refactor/src/relay.ts", status: "ok", exit_code: null, cmd_prefix: null, is_test: 0, is_verify: 0, ts });
 const read = (db: Db, harness: string, ts: number): number =>
   seedEvent(db, { session_id: "ses_gate_a", workstream_id: WS, harness, kind: "file_read", target: "/synthetic/relay-refactor/src/relay.ts", status: "ok", exit_code: null, cmd_prefix: null, is_test: 0, is_verify: 0, ts });
-const failingRun = (db: Db, harness: string, ts: number, duration_ms = 20_000): number =>
-  seedEvent(db, { session_id: "ses_gate_a", workstream_id: WS, harness, kind: "shell", target: CHECK, status: "error", exit_code: 1, cmd_prefix: "check.sh", is_test: 1, is_verify: 1, ts, duration_ms, verify_tail: "1 failing" });
 const escalations = (db: Db): number => (db.prepare("SELECT COUNT(*) AS n FROM escalations").get() as { n: number }).n;
 const attempt = (db: Db, at: number): number | string => {
   const v = proofGate(db, STOP, at);
@@ -427,11 +426,18 @@ test("R3-46 (D51): a session that answers a bounce within its turn keeps the cou
     for (const n of [1, 2, 3]) {
       assert.equal(attempt(db, t), n, `${harness}: bounce ${n}`);
       // The answer comes 7 minutes later: a read, then a check run that takes 6 minutes (busy, not idle), then the edit.
+      // The run arrives as the hook path stores it (F1-16): a started row and a terminal row through ingest, which
+      // folds them into one row whose ts is the run's end and duration_ms its length.
       read(db, harness, t + 30_000);
-      failingRun(db, harness, t + MIN, 6 * MIN);
+      const call_id = `call_synthetic_d51_${harness}_${n}`;
+      const run = { session_id: "ses_gate_a", harness, cwd: "/synthetic/relay-refactor", call_id, kind: "shell" as const, tool_name: "Bash", target: CHECK };
+      ingestEvent(db, { ...run, ts: t + MIN, status: "started" }, t + MIN);
+      ingestEvent(db, { ...run, ts: t + 7 * MIN, status: "error", exit_code: 1 }, t + 7 * MIN);
       edit(db, harness, t + 7 * MIN + 10_000);
       t += 8 * MIN;
     }
+    const stored = db.prepare("SELECT ts, duration_ms FROM exec_events WHERE kind = 'shell' AND session_id = 'ses_gate_a' ORDER BY ts LIMIT 1").get() as { ts: number; duration_ms: number };
+    assert.deepEqual([stored.ts - NOW, stored.duration_ms], [7 * MIN, 6 * MIN], "the stored row keeps the run's end as its ts");
     assert.equal(attempt(db, t), "exhausted");
     assert.equal(escalations(db), 1);
   }

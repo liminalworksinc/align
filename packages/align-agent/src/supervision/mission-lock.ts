@@ -311,9 +311,11 @@ function decide(k: Cores, mirror: LockMirrorV1, home: string, harness: string, c
   const cwd = c.cwd ?? process.cwd();
   const input = harness === "antigravity" ? k.wire.unwrapDoubleEncodedArgs(c.tool_input) ?? c.tool_input : c.tool_input;
   const base = k.normalize.normalizeTool(c.tool_name, input, cwd).items;
-  const items = k.normalize.isCodeModeScript(c.tool_name, input)
+  // A shell tool told to run its command in another folder (workdir, directory, Cwd) is read as run there, as align-d
+  // reads it (hooks/handler.ts preTool, F1-2).
+  const items = k.normalize.withCommandFolders(k.normalize.isCodeModeScript(c.tool_name, input)
     ? [...base, ...k.normalize.normalizeTool(c.tool_name, input, cwd, { expandCodeMode: true }).items]
-    : base;
+    : base, cwd, platform);
   const userHome = userHomeOf();
   const outbound = k.outbound.classifyOutbound({ harness, flavor: "claude", tool_name: c.tool_name, tool_input: input, cwd, items }, userHome);
   const shellTexts = items.filter((it) => (it.kind === "shell" || it.kind === "git") && typeof it.target === "string" && it.target).map((it) => it.target as string);
@@ -381,10 +383,12 @@ function decide(k: Cores, mirror: LockMirrorV1, home: string, harness: string, c
   const placeRows = mirror.modes.filter((r) => notEnded(r, now) && r.scope !== "session");
   const writes: { folder: string; cap: import("./engine/mode-rules.ts").Capability; tree?: boolean; carry?: boolean }[] = [];
   const unplaced = new Set<import("./engine/mode-rules.ts").Capability>();
+  let missed: string | null = null;
   const caps = k.modes.capabilitiesOf(items, outbound, {
     git_branch: branch, cwd, repo_root: repo.repo_root, home: userHome, platform, tool_name: c.tool_name,
     onWrite: placeRows.length ? (folder, cap, tree, carry) => writes.push({ folder, cap, tree: tree === true, carry: carry === true }) : null,
-    onUnplaced: placeRows.length ? (cap) => unplaced.add(cap) : null,
+    onUnread: part => { missed ??= part; },
+    onUnplaced: cap => { missed ??= "unplaced write"; if (placeRows.length) unplaced.add(cap); },
   });
   // A push, commit or destructive command in a folder Align cannot place may land in any locked repository.
   if (unplaced.size && placeRows.some((r) => r.mode !== "unrestricted" && k.modes.modeVerdict(r, unplaced, false).decision !== "allow")) {
@@ -420,14 +424,14 @@ function decide(k: Cores, mirror: LockMirrorV1, home: string, harness: string, c
     });
     for (const r of reaches.length ? strictRepo : []) {
       const locked = { keys: [...new Set([...(r.origin_urls ?? []), ...k.modes.lockedRemoteKeys(r.target_id, userHome)])], common_dir: r.target_id };
-      if (!locked.keys.length) continue;
-      const caps = new Set(reaches.filter((x) => x.reach.unknown || k.modes.reachesRemote(x.reach, locked)).map((x) => x.cap));
+      // An unknown remote counts while the repository has an origin; a local path into it counts either way (F1-20).
+      const caps = new Set(reaches.filter((x) => (x.reach.unknown ? locked.keys.length > 0 : k.modes.reachesRemote(x.reach, locked))).map((x) => x.cap));
       if (caps.size && k.modes.modeVerdict(r, caps, false).decision !== "allow") return FALLBACK_TEXT;
     }
   }
-  if (!rows.length) return null;
   const effective = k.modes.effectiveRows(rows as unknown as Parameters<Modes["effectiveRows"]>[0], () => true);
-  if (!effective.length) return null;
+  const unread = () => k.modes.unreadCommandDenial(items, effective, () => placeRows, cwd, userHome, now, missed);
+  if (!effective.length) return unread();
   const strict = effective.find((r) => r.mode === "design_only") ?? effective.find((r) => r.mode === "draft_only");
   // A session or workstream lock does not follow work into another session: no other coding agent is started (D35),
   // and no other session is steered or woken through the supervisor channel (D50).
@@ -453,7 +457,7 @@ function decide(k: Cores, mirror: LockMirrorV1, home: string, harness: string, c
     && mirror.passes.some((p) => p.until > now && ((sid !== null && p.session_ids.includes(sid)) || at(p.places)));
   // A held call needs align-d to record and approve it, so offline a call a lock would hold is stopped too.
   for (const r of effective) if (k.modes.modeVerdict(r, caps, pass).decision !== "allow") return FALLBACK_TEXT;
-  return null;
+  return unread();
 }
 
 /**

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// End-to-end verification of zero-bytes-at-rest shareable handoff invites (/app/h/<token>):
+// End-to-end verification of zero-bytes-at-rest shareable links for a person (/app/h/<token>):
 // create -> metadata GET -> atomic accept -> v3_handoffs + v3_delivery_grants materialization ->
 // live relay upload & claim, expired/duplicate/decline refusals, workspace policy enforcement,
 // and zero code bytes stored in v3_handoff_invites.

@@ -21,12 +21,23 @@ const CHECK_ONLY = /^(--check|--check-only|-c|--diff|--dry-run|--dryrun|--lint|-
 export const INFLATERS: ReadonlySet<string> = new Set(["gunzip", "bunzip2", "unxz", "unzstd", "unlzma", "uncompress"]);
 
 /**
- * GNU tools installed with a `g` in front of their name (Homebrew's coreutils, findutils, sed and tar on macOS: `grm`,
- * `gcp`, `gfind`), each read as the tool it is.
+ * GNU tools installed with a `g` in front of their name (Homebrew's coreutils, findutils, sed, tar, grep, patch and
+ * make on macOS: `grm`, `gcp`, `gfind`, `gtee`, `gsort`), each read as the tool it is. Every coreutils program is listed,
+ * not only the ones a reader knows today, so a reader that learns a tool later reads its `g` form too (F1-26). A name
+ * is listed only when the `g` form is that tool: `gzip`, `gunzip` and `gcc` are programs of their own.
  */
 const GNU_PREFIXED: ReadonlySet<string> = new Set([
-  "grm", "gcp", "gmv", "gln", "glink", "gtouch", "gmkdir", "grmdir", "gtruncate", "gshred", "gdd", "ginstall", "gunlink", "gchmod", "gchown", "gchgrp",
-  "gsed", "gfind", "gxargs", "gtar", "genv", "gtimeout", "gnice", "gnohup", "gstdbuf",
+  // coreutils
+  "garch", "gb2sum", "gbase32", "gbase64", "gbasename", "gbasenc", "gcat", "gchcon", "gchgrp", "gchmod", "gchown", "gchroot", "gcksum", "gcomm", "gcp",
+  "gcsplit", "gcut", "gdate", "gdd", "gdf", "gdir", "gdircolors", "gdirname", "gdu", "gecho", "genv", "gexpand", "gexpr", "gfactor", "gfalse", "gfmt",
+  "gfold", "ggroups", "ghead", "ghostid", "gid", "ginstall", "gjoin", "gkill", "glink", "gln", "glogname", "gls", "gmd5sum", "gmkdir", "gmkfifo",
+  "gmknod", "gmktemp", "gmv", "gnice", "gnl", "gnohup", "gnproc", "gnumfmt", "god", "gpaste", "gpathchk", "gpinky", "gpr", "gprintenv", "gprintf",
+  "gptx", "gpwd", "greadlink", "grealpath", "grm", "grmdir", "gruncon", "gseq", "gsha1sum", "gsha224sum", "gsha256sum", "gsha384sum", "gsha512sum",
+  "gshred", "gshuf", "gsleep", "gsort", "gsplit", "gstat", "gstdbuf", "gstty", "gsum", "gsync", "gtac", "gtail", "gtee", "gtest", "gtimeout",
+  "gtouch", "gtr", "gtrue", "gtruncate", "gtsort", "gtty", "guname", "gunexpand", "guniq", "gunlink", "guptime", "gusers", "gvdir", "gwc", "gwho",
+  "gwhoami", "gyes",
+  // findutils, sed, tar, grep, patch, make
+  "gfind", "gxargs", "glocate", "gupdatedb", "gsed", "gtar", "ggrep", "gegrep", "gfgrep", "gpatch", "gmake",
 ]);
 
 /** A program name with a GNU `g` prefix (GNU_PREFIXED) read as the tool it names: `grm` is `rm`. Any other name as it is. */
@@ -132,8 +143,33 @@ export function archiveExtracts(prog: string, args: readonly string[]): boolean 
   if (SEVEN_ZIP.has(prog)) return args[0] === "x" || args[0] === "e";
   if (prog === "unar") return !args.some((a) => /^-(h|help|v|version)$/.test(a));
   if (prog === "pax") return args.some((a) => /^-[A-Za-z]*r/.test(a));
-  if (prog === "cpio") return args.some((a) => /^-[A-Za-z]*[ip]/.test(a) || /^--(extract|pass-through)$/.test(a));
+  if (prog === "cpio") return cpioExtracts(args);
   return false;
+}
+
+/** cpio's short options that take a value: the rest of their cluster is that value (`-Hustar`, `-Farchive`). */
+const CPIO_VALUES: ReadonlySet<string> = new Set(["C", "D", "E", "F", "H", "I", "M", "O", "R"]);
+
+/**
+ * Whether a cpio run extracts (-i, --extract) or copies into a folder (-p, --pass-through). With -t (--list) it only
+ * prints the archive's table of contents (`cpio -it < a.cpio`, the usual way to list one), so it writes nothing (F1-55).
+ * A short option's attached value is not read for letters (`-Hustar` holds no -t).
+ */
+export function cpioExtracts(args: readonly string[]): boolean {
+  const modes = new Set<string>();
+  for (const a of args) {
+    if (a === "--") break;
+    if (a === "--extract") modes.add("i");
+    else if (a === "--pass-through") modes.add("p");
+    else if (a === "--list") modes.add("t");
+    else if (/^-[A-Za-z]/.test(a)) {
+      for (const c of a.slice(1)) {
+        modes.add(c);
+        if (CPIO_VALUES.has(c)) break;
+      }
+    }
+  }
+  return (modes.has("i") || modes.has("p")) && !modes.has("t");
 }
 
 /**

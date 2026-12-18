@@ -9,6 +9,8 @@ import fs from "node:fs";
 import os from "node:os";
 import http from "node:http";
 import path from "node:path";
+import { steer } from "../../src/supervision/engine/mailbox.ts";
+import { wakeMessage } from "../../src/supervision/wake-cli.ts";
 import { startDaemon } from "../../src/supervision/daemon.ts";
 import type { Db } from "../../src/supervision/db/open.ts";
 import { dispatchTick } from "../../src/supervision/engine/dispatch.ts";
@@ -530,7 +532,7 @@ test("observation mode: align_steer and align_delegate are unlisted and refused 
   refused(await callTool("align_delegate", delegateArgs), "align_delegate after mission mode is turned off");
 });
 
-test("align-d's mission tools push through the /wake route's checks: a locally paused session is never woken", posixOnly, async (t) => {
+async function wakeFixture(t: test.TestContext) {
   const base = fs.realpathSync(fs.mkdtempSync("/tmp/align-mc-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const runs: { cmd: string; args: string[] }[] = [];
@@ -542,6 +544,42 @@ test("align-d's mission tools push through the /wake route's checks: a locally p
   };
   const d = await startDaemon({ home: path.join(base, "sup"), workspaceHome: path.join(base, "workspace"), workers: false, privateSocket: true, enableWake: true, wake });
   t.after(() => d.close());
+  return { d, runs };
+}
+
+test("a queued peer wake checks current mission membership and recency before starting a turn", posixOnly, async (t) => {
+  const { d, runs } = await wakeFixture(t);
+  const db = d.ctx.db;
+  const repo = homeRepo();
+  const now = Date.now();
+  const sender = "peer-sender";
+  const target = { session_id: "peer-target" };
+  const mission = claudeWork(db, sender, repo.main, ["src/example.ts"], now);
+  hookAt(db, "codex", "SessionStart", { ...target, cwd: repo.main, source: "startup" }, now);
+  const setTarget = db.prepare("UPDATE sessions SET status = 'idle', mission_id = ?, last_active_at = ? WHERE session_id = ?");
+  const queue = (peer: boolean, from?: string) => steer(db, {
+    target, message: "Synthetic reminder", mode: "next_turn", origin: peer ? "agent_peer" : undefined,
+    from_session_id: from, force: true,
+  }, now).messages[0].message_id;
+  const wake = (id: string) => wakeMessage(d.socketPath!, [id]);
+  const pending = (id: string) => db.prepare("SELECT status FROM mailbox_messages WHERE message_id = ?").get(id)?.status;
+  setTarget.run(null, now, target.session_id);
+  const id = queue(true, sender);
+  assert.match((await wake(id)).note ?? "", /mission/);
+  assert.equal(pending(id), "pending");
+  setTarget.run(mission, now - 31 * 60_000, target.session_id);
+  assert.match((await wake(id)).note ?? "", /idle/);
+  setTarget.run(mission, now, target.session_id);
+  assert.match((await wake(queue(true))).note ?? "", /which session/);
+  assert.equal(runs.length, 0);
+  assert.equal((await wake(id)).delivery_state, "woke_via_resume");
+  setTarget.run(null, now, target.session_id);
+  assert.equal((await wake(queue(false))).delivery_state, "woke_via_resume");
+  assert.equal(runs.length, 2);
+});
+
+test("align-d's mission tools push through the /wake route's checks: a locally paused session is never woken", posixOnly, async (t) => {
+  const { d, runs } = await wakeFixture(t);
   const db = d.ctx.db;
   const repo = homeRepo();
   const now = Date.now();

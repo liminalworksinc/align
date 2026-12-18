@@ -403,6 +403,7 @@ CREATE INDEX IF NOT EXISTS handoff_dirty ON handoff_packets(dirty, updated_at) W
 CREATE INDEX IF NOT EXISTS handoff_mission ON handoff_packets(mission_id);
 
 CREATE TABLE IF NOT EXISTS scope_modes (
+  remote_keys_json TEXT,                             -- normalized remote keys captured at lock time
   mode_id TEXT PRIMARY KEY,                          -- 'sm_' + 16 hex
   scope TEXT NOT NULL CHECK (scope IN ('session','mission','workstream','repo')),
   target_id TEXT NOT NULL,
@@ -665,6 +666,7 @@ CREATE INDEX IF NOT EXISTS failovers_open ON failovers(from_harness, status, cre
 
 /** Columns added after v1, applied with ALTER TABLE when an older database is opened (idempotent). */
 export const ADDED_COLUMNS: { table: string; column: string; ddl: string }[] = [
+  { table: "scope_modes", column: "remote_keys_json", ddl: "ALTER TABLE scope_modes ADD COLUMN remote_keys_json TEXT" },
   // v7: Level 2/3 outcomes on spans
   { table: "exec_spans", column: "outcome_tail", ddl: "ALTER TABLE exec_spans ADD COLUMN outcome_tail TEXT" },
   { table: "exec_spans", column: "git_milestones_json", ddl: "ALTER TABLE exec_spans ADD COLUMN git_milestones_json TEXT" },

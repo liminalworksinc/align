@@ -564,3 +564,26 @@ test("D50: align_steer refuses a bound sender under a strict lock, sends an agen
   assert.match(formatMessages([pm]), new RegExp(`^\\[Align supervisor interrupt \\(answer to your question ${esc}\\), normal priority, `));
   assert.equal(escStatus(esc), "answered");
 });
+
+test("a folder-bound but unidentified agent needs a person to hand off under a strict lock", async () => {
+  const { db, home } = tmpDb();
+  const m = missionWithSessions(db);
+  const folder = String(db.prepare("SELECT cwd FROM sessions WHERE session_id = ?").get(m.lead)!.cwd);
+  lock(db, "session", m.lead, "design_only");
+  // The unidentified sender is one folder below an idle session outside the
+  // normal caller window. The lock is still active.
+  db.prepare("UPDATE sessions SET status = 'idle', last_active_at = ? WHERE session_id = ?").run(T - 30 * MIN, m.lead);
+  const ctx: ToolCtx = { db, home, mcp_session_id: null, session_cwd: path.join(folder, "src"), now: T, wake: null };
+  const args = { target: m.peer, message: "Synthetic handoff.", mode: "next_turn" };
+  for (const actor of ["agent_cli", "agent_mcp"] as const) {
+    const hold = await callTool({ ...ctx, actor }, "align_steer", args);
+    assert.equal(hold.isError, true);
+    assert.match(hold.content[0].text, /strict_mode.*person/);
+  }
+  assert.equal(messages(db), 0);
+  const unrelated = await callTool({ ...ctx, session_cwd: "/synthetic/unrelated" }, "align_steer", args);
+  assert.ok(!unrelated.isError, unrelated.content[0].text);
+  const confirmed = await callTool({ ...ctx, actor: "human_cli", localTerminal: true }, "align_steer", { ...args, force: true });
+  assert.ok(!confirmed.isError, confirmed.content[0].text);
+  assert.equal(messages(db), 2);
+});

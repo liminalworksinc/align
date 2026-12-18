@@ -20,7 +20,7 @@ import { MIRROR_MAX_BYTES } from "../lock-refusal.ts";
 import { gitCommonDirFor } from "../workstream.ts";
 import { liveBoundaries, type BoundaryKind, type Enforcement } from "./boundaries.ts";
 import type { ProofVerifier } from "./confirm.ts";
-import { liveModes, lockedRemoteKeys, passUntil, type ModeName, type ModeRow, type ScopeLevel, type Targets } from "./modes.ts";
+import { liveModes, protectedRemoteKeys, passUntil, type ModeName, type ModeRow, type ScopeLevel, type Targets } from "./modes.ts";
 
 export const LOCK_MIRROR = "mission-locks.json";
 /** A mirror larger than this is not one Align wrote; readers ignore it. */
@@ -248,7 +248,7 @@ function mirrorMode(db: Db, r: ModeRow, now: number): MirrorMode {
   } else if (r.scope === "workstream") {
     session_ids = sessionsWhere(db, "workstream_id", r.target_id).map((s) => s.session_id);
   } else places = [{ repo_key: r.target_id, git_branch: null }];
-  const origin_urls = r.scope === "repo" && (r.mode === "design_only" || r.mode === "draft_only") ? lockedRemoteKeys(r.target_id, process.env.HOME ?? process.env.USERPROFILE ?? null) : [];
+  const origin_urls = r.scope === "repo" && (r.mode === "design_only" || r.mode === "draft_only") ? protectedRemoteKeys(r, process.env.HOME ?? process.env.USERPROFILE ?? null) : [];
   return {
     mode_id: r.mode_id, scope: r.scope, target_id: r.target_id, mode: r.mode, allow_docs: Number(r.allow_docs) === 1 ? 1 : 0,
     protect_main: Number(r.protect_main) === 0 ? 0 : 1, created_at: r.created_at, expires_at: r.expires_at, session_ids, places,

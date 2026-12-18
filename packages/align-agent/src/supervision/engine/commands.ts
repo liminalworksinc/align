@@ -1,7 +1,8 @@
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { altTexts, arithmeticAt, backtickText, BRACE_WORDS_MAX, braceExpand, closedBacktick, caseOp, caseWord, commandSubAt, continuesLine, decodeShellEscapes, dollarQuoteEnd, expansionEnd, funsubAt, funsubText, heredocSubstitutions, heredocWord, newCaseTrack, type CaseTrack } from "./shell-unwrap.ts";
-import { gnuBase } from "./tree-writers.ts";
+import { altTexts, arithmeticAt, backtickText, braceExpand, braceExpandInfo, closedBacktick, caseOp, caseWord, commandSubAt, continuesLine, decodeShellEscapes, dollarQuoteEnd, expansionEnd, funsubAt, funsubText, heredocSubstitutions, heredocWord, newCaseTrack, sourcedTexts, WORD_BREAK, type CaseTrack } from "./shell-unwrap.ts";
+import { gnuBase, programName } from "./tree-writers.ts";
 import { isCodeFile } from "./codefiles.ts";
 // Brace expansion lives in shell-unwrap.ts (its program reader expands a brace word too); the readers import it from here.
 export { braceExpand, BRACE_WORDS_MAX } from "./shell-unwrap.ts";
@@ -336,6 +337,8 @@ interface GateFrame {
   kind: "root" | "comsub" | "backtick" | "param" | "arith";
   quote: null | "'" | '"';
   depth: number;
+  /** In a `$(...)`: the case statements open in it, so a pattern's `)` closes nothing (caseWord, caseOp; F1-13). */
+  track?: CaseTrack;
 }
 
 /**
@@ -393,6 +396,18 @@ export function gateText(cmd: string): string {
       wordStart = false;
       continue;
     }
+    // A word in a `$(...)` outside quotes: follow case statements (caseWord), as scanLine and expansionEnd do, so a
+    // pattern's `)` (`$(case x in a) ...;; esac)`) does not close the substitution and leave the quotes out of step
+    // (a `# don't` comment after it kept, its quote then covering the lines after it; F1-13).
+    if (f.track && f.quote === null && wordStart && c !== "#" && !WORD_BREAK.has(c)) {
+      const j = caseWord(cmd, i, f.track);
+      if (j > i) {
+        out += cmd.slice(i, j);
+        i = j - 1;
+        wordStart = false;
+        continue;
+      }
+    }
     if (c === "\\" && i + 1 < cmd.length) {
       // A line continuation is removed (in double quotes too); any other escape stays as written.
       if (cmd[i + 1] !== "\n") {
@@ -410,7 +425,7 @@ export function gateText(cmd: string): string {
         i += 2;
         wordStart = false;
       } else if (n === "(" || n === "{") {
-        stack.push({ kind: n === "(" ? "comsub" : "param", quote: null, depth: 0 });
+        stack.push(n === "(" ? { kind: "comsub", quote: null, depth: 0, track: newCaseTrack() } : { kind: "param", quote: null, depth: 0 });
         out += c + n;
         i++;
         wordStart = n === "(";
@@ -449,6 +464,15 @@ export function gateText(cmd: string): string {
       i = j - 1;
       continue;
     }
+    // Case syntax in a `$(...)`: a pattern's `)`, the `(` that may open it, a `|` between patterns, `;;`, `;&`, `;;&`
+    // (caseOp). They close nothing; a command starts after each.
+    const skip = f.track ? caseOp(cmd, i, f.track) : 0;
+    if (skip) {
+      out += cmd.slice(i, i + skip);
+      i += skip - 1;
+      wordStart = true;
+      continue;
+    }
     out += c;
     if (f.kind === "param") {
       // The first unquoted `}` ends a `${...}`: bash counts no plain `{` inside one (`"${x:-{}"`, R3-6).
@@ -482,16 +506,35 @@ export function gateText(cmd: string): string {
  * are left out.
  */
 export function gateSegments(cmd: string, keepOpen = true): string[] {
-  const out: string[] = [];
-  if (typeof cmd !== "string" || !cmd.trim()) return out;
+  return gateSegmentsPiped(cmd, keepOpen).segs;
+}
+
+/**
+ * gateSegments with, for each segment, whether it reads the output of the segment before it through a pipe (`|` or
+ * `|&`): what an xargs is fed (F1-56). A command after `;`, `&&`, `||`, a newline or a background `&` reads the shell's
+ * own input instead.
+ */
+function gateSegmentsPiped(cmd: string, keepOpen: boolean): { segs: string[]; piped: boolean[] } {
+  const segs: string[] = [];
+  const piped: boolean[] = [];
+  if (typeof cmd !== "string" || !cmd.trim()) return { segs, piped };
+  let pipe = false;
   for (const p of splitOps(gateText(stripHeredocs(cmd, keepOpen)))) {
+    let first = true;
     for (const piece of splitBackground(p.seg)) {
       const t = piece.trim();
-      if (t) out.push(t);
+      if (!t) continue;
+      segs.push(t);
+      piped.push(first && pipe);
+      first = false;
     }
+    pipe = p.op === "|";
   }
-  return out;
+  return { segs, piped };
 }
+
+/** For each part of a split, whether it reads the part before it through a pipe (gateSegmentsPiped). */
+const pipedParts = (parts: readonly { op: string | null }[]): boolean[] => parts.map((_, k) => k > 0 && parts[k - 1].op === "|");
 
 /** A drive path (`C:\x`) or cmd or PowerShell by name: a line that may be read the Windows way. */
 const WINDOWS_TEXT = /(^|[\s"'=,])[A-Za-z]:\\|(?:^|[\s;&|("'])(?:powershell|pwsh|cmd)(?:\.exe)?(?=[\s"']|$)/i;
@@ -510,6 +553,11 @@ export interface GateReading {
    * cmd.exe and PowerShell readings, whose words keep them (R3-32).
    */
   readonly split?: (seg: string) => { words: string[]; redirects: ShellRedirect[] };
+  /**
+   * For each of `segs`, whether it reads the output of the one before it through a pipe (F1-56). A reader that has no
+   * answer for a segment reads it as not piped.
+   */
+  readonly piped?: readonly boolean[];
 }
 
 /**
@@ -548,19 +596,38 @@ export function gateReadings(cmd: string, keepOpen = true): GateReading[] {
   const windows = typeof cmd === "string" && WINDOWS_TEXT.test(cmd);
   const words = windows ? (seg: string) => shellWords(seg, true) : (seg: string) => shellWords(seg);
   const split = windows ? (seg: string) => shellWordsSplit(seg, true) : (seg: string) => shellWordsSplit(seg);
-  const segs = gateSegments(cmd, keepOpen);
-  const out: GateReading[] = [{ segs, words, split }];
+  const { segs, piped } = gateSegmentsPiped(cmd, keepOpen);
+  const out: GateReading[] = [{ segs, words, split, piped }];
   // A Windows line: its words keep their backslashes in both readings (`C:\tools\git.exe`, `src\a.ts`).
   if (windows) {
     const stripped = stripHeredocs(cmd, keepOpen);
-    out.push({ segs: splitOpsWindows(stripped, true).map((p) => p.seg), words: tokens });
+    const win = splitOpsWindows(stripped, true);
+    out.push({ segs: win.map((p) => p.seg), words: tokens, piped: pipedParts(win) });
     // The split these readers made before (splitOps with tokens) is kept as one more reading (fail closed).
-    out.push({ segs: splitOps(stripped).map((p) => p.seg), words: tokens });
+    const ops = splitOps(stripped);
+    out.push({ segs: ops.map((p) => p.seg), words: tokens, piped: pipedParts(ops) });
   }
   if (keepOpen && typeof cmd === "string" && cmd.includes("<<") && cmd.includes("\n")) {
     const scan = scanHeredocs(cmd, true);
     const byLine = scan.open ? lineParts(scan.text).map((p) => p.seg) : [];
-    if (byLine.length && (byLine.length !== segs.length || byLine.some((x, k) => x !== segs[k]))) out.push({ segs: byLine, words, split });
+    if (byLine.length && (byLine.length !== segs.length || byLine.some((x, k) => x !== segs[k]))) {
+      // Read one line at a time (as lineParts splits it), a pipe is followed within a line only: one across lines reads
+      // as not piped.
+      const byLinePiped: boolean[] = [];
+      for (const line of scan.text.includes("\n") ? scan.text.split("\n") : []) {
+        let pipe = false;
+        for (const p of splitOps(gateText(line))) {
+          let first = true;
+          for (const piece of splitBackground(p.seg)) {
+            if (!piece.trim()) continue;
+            byLinePiped.push(first && pipe);
+            first = false;
+          }
+          pipe = p.op === "|";
+        }
+      }
+      out.push({ segs: byLine, words, split, piped: byLinePiped.length === byLine.length ? byLinePiped : undefined });
+    }
   }
   return out;
 }
@@ -581,6 +648,8 @@ export interface ShellRedirect {
   readonly op: string;
   /** The target word as the program would receive it, or null when the command ends before one. */
   readonly target: string | null;
+  /** The character right before the operator in the command text, or "" at its start (`=` of `x=>y`, `2` of `2>f`). */
+  readonly after?: string;
 }
 
 /**
@@ -606,11 +675,12 @@ function readShellWords(seg: string, literalBackslash: boolean, redirects: Shell
   let quote: null | "'" | '"' = null;
   // Every character of the word so far was unquoted text: only then can it be a descriptor (`2` of `2>`).
   let plain = true;
-  // A redirection operator whose target is the next word.
+  // A redirection operator whose target is the next word, and the character before it.
   let pending: string | null = null;
+  let pendingAfter = "";
   const endWord = (): void => {
     if (started || w) {
-      if (pending !== null && redirects) redirects.push({ op: pending, target: w });
+      if (pending !== null && redirects) redirects.push({ op: pending, target: w, after: pendingAfter });
       else out.push(w);
       pending = null;
     }
@@ -678,6 +748,13 @@ function readShellWords(seg: string, literalBackslash: boolean, redirects: Shell
       endWord();
       continue;
     }
+    // An unquoted `&>` (and `&>>`) is a redirection after a word too: bash and zsh read `git&>/dev/null push` as `git
+    // push &>/dev/null` (F1-6). The word before ends there; the `&` starts the redirection.
+    if (c === "&" && seg[i + 1] === ">") {
+      endWord();
+      w = "&";
+      continue;
+    }
     if (redirects && (c === ">" || c === "<") && seg[i + 1] !== "(") {
       // The descriptor in front of the operator (`2>`, `&>`, `{fd}>`), or the word the operator ends (`dir>/dev/null`).
       let fd = "";
@@ -685,17 +762,214 @@ function readShellWords(seg: string, literalBackslash: boolean, redirects: Shell
         fd = w;
         w = "";
       } else endWord();
-      if (pending !== null) redirects.push({ op: pending, target: null });
+      if (pending !== null) redirects.push({ op: pending, target: null, after: pendingAfter });
       const op = REDIRECT_OP.exec(seg.slice(i))![0];
       pending = fd + op;
+      pendingAfter = i > 0 ? seg[i - 1] : "";
       i += op.length - 1;
       continue;
     }
     w += c;
   }
   endWord();
-  if (pending !== null && redirects) redirects.push({ op: pending, target: null });
+  if (pending !== null && redirects) redirects.push({ op: pending, target: null, after: pendingAfter });
   return out;
+}
+
+/** A bracket expression in a word (`[ab]`, `[!x]`, `[a-z]`): the shell reads the word as a glob (F1-38). */
+export const BRACKET_GLOB = /\[/;
+/** How many folders bracketKeptAsWritten lists at most before it gives up (a pattern that fans out widely). */
+const BRACKET_LIST_MAX = 64;
+
+/**
+ * Whether the shell keeps a folder path with a bracket expression (`app/[slug]`, `/work/[ab]`) as written, read as bash
+ * reads a glob (F1-38): true when no file on disk matches it, so a quoted name and an unquoted one both name the
+ * literal folder (bash leaves a glob that matches nothing as it is, and Next.js-style `[slug]` folders match nothing
+ * but themselves when no one-letter sibling exists). False when something matches (the quoted and unquoted readings
+ * then name different folders, and Align cannot tell which was written), when a part holds a character class
+ * (`[[:alpha:]]`) or another wildcard, or when the pattern fans out past BRACKET_LIST_MAX folders. `abs` is the path
+ * joined but not normalized, so a `..` after a pattern part is read after the pattern, as the shell reads it.
+ */
+export function bracketKeptAsWritten(abs: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (!BRACKET_GLOB.test(abs)) return true;
+  const api = platform === "win32" ? path.win32 : path.posix;
+  if (!api.isAbsolute(abs)) return false;
+  const parts = abs.split(platform === "win32" ? /[\\/]/ : /\//);
+  let found: string[] = [parts[0] === "" ? api.sep : `${parts[0]}${api.sep}`];
+  let globbed = false;
+  for (const part of parts.slice(1)) {
+    if (part === "") continue;
+    if (!BRACKET_GLOB.test(part)) {
+      found = found.map((f) => api.join(f, part));
+      continue;
+    }
+    const re = bracketPattern(part);
+    if (re === undefined) return false;
+    if (re === null) {
+      found = found.map((f) => api.join(f, part));
+      continue;
+    }
+    globbed = true;
+    const next: string[] = [];
+    for (const f of found) {
+      let names: string[] = [];
+      try {
+        names = fs.readdirSync(f);
+      } catch {
+        names = [];
+      }
+      for (const n of names) if (re.test(n) && (part.startsWith(".") || !n.startsWith("."))) next.push(api.join(f, n));
+      if (next.length > BRACKET_LIST_MAX) return false;
+    }
+    found = next;
+    if (!found.length) return true;
+  }
+  if (!globbed) return true;
+  return !found.some((f) => {
+    try {
+      return fs.lstatSync(f, { throwIfNoEntry: false }) !== undefined;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * One path part read as a bash glob made of bracket expressions and literal characters: its regular expression, null
+ * when no bracket in it closes (the shell keeps it as written), undefined when Align does not read it (a character
+ * class, an equivalence class, another wildcard, or a range the regular expression engine refuses).
+ */
+function bracketPattern(part: string): RegExp | null | undefined {
+  if (/[*?]/.test(part)) return undefined;
+  let re = "";
+  let any = false;
+  for (let i = 0; i < part.length; i++) {
+    const c = part[i];
+    if (c !== "[") {
+      re += c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      continue;
+    }
+    let j = i + 1;
+    if (part[j] === "!" || part[j] === "^") j++;
+    if (part[j] === "]") j++;
+    while (j < part.length && part[j] !== "]") j++;
+    if (j >= part.length) {
+      re += "\\[";
+      continue;
+    }
+    const body = part.slice(i + 1, j);
+    if (body.includes("[")) return undefined;
+    const neg = body[0] === "!" || body[0] === "^";
+    re += `[${neg ? "^" : ""}${(neg ? body.slice(1) : body).replace(/[\\\]^]/g, "\\$&")}]`;
+    any = true;
+    i = j;
+  }
+  if (!any) return null;
+  try {
+    return new RegExp(`^${re}$`, "s");
+  } catch {
+    return undefined;
+  }
+}
+
+/** grep options that take the next word as their value (or the rest of a short cluster). */
+const GREP_VALUE_SHORT = "efmABCdD";
+const GREP_VALUE_LONG = /^--(?:regexp|file|max-count|context|after-context|before-context|directories|devices|label|include|exclude|exclude-dir|exclude-from|binary-files|color|colour)$/;
+/** Short grep options that keep each line it prints whole: matching, case, regex kind, quiet, binary and NUL handling. */
+const GREP_KEEPS = "viyEFGPwxsqaIUzZh";
+/** Long grep options that keep each line whole (the value forms of GREP_VALUE_LONG included). */
+const GREP_KEEPS_LONG = /^--(?:invert-match|ignore-case|no-ignore-case|extended-regexp|fixed-strings|basic-regexp|perl-regexp|word-regexp|line-regexp|no-messages|quiet|silent|text|null|null-data|no-filename|binary|line-buffered|(?:regexp|file|max-count|context|after-context|before-context|binary-files|color|colour)(?:=.*)?)$/s;
+/** ripgrep and ag options that take a value (`-r` is ripgrep's --replace: it changes the line), and those that keep each line whole. */
+const RG_VALUE_SHORT = "efmABCgtTEMr";
+const RG_KEEPS = "viSsFwxNIa";
+const RG_KEEPS_LONG = /^--(?:invert-match|ignore-case|smart-case|case-sensitive|fixed-strings|literal|word-regexp|line-regexp|no-line-number|no-filename|no-messages|text|null|null-data|line-buffered|color(?:=.*)?|colors(?:=.*)?|(?:regexp|file|max-count|context|after-context|before-context|glob|type|type-not|encoding)(?:=.*)?)$/s;
+/** Line filters by name: what passes through them is some of their input lines as they came (with no file operand). */
+const LINE_FILTER_VALUES: Readonly<Record<string, string>> = { sort: "ktoST", uniq: "fsw", head: "nc", tail: "nc", tac: "s", shuf: "nor", cat: "" };
+/** Options of those filters that change the lines (a count, bytes cut off, numbering) or read names from elsewhere. */
+const LINE_FILTER_CHANGES: Readonly<Record<string, RegExp>> = {
+  sort: /^--files0-from/,
+  uniq: /^(?:-[a-zA-Z]*c|--count)/,
+  head: /^(?:-[a-zA-Z]*c|--bytes)/,
+  tail: /^(?:-[a-zA-Z]*c|--bytes)/,
+  tac: /^$/,
+  shuf: /^(?:-[a-zA-Z]*[ei]|--echo|--input-range)/,
+  cat: /^-(?!u$)/,
+};
+
+/**
+ * How one command of a pipe treats the lines piped into it (F1-34, F1-36), for a reader following names fed to xargs
+ * back to the command that printed them: "pass" when it prints some of its input lines as they came (grep, egrep,
+ * fgrep, rg and ag reading stdin with options that keep a line whole; sort, uniq, head, tail, tac, shuf and cat with
+ * no file operand); "transform" when it reads stdin but prints something else (a line number, a count, part of a
+ * line, a replacement); null when it reads files of its own (a path operand, a recursive search) or is any other
+ * program. `prog` is the program as programName gives it, `args` its words after it.
+ */
+export function pipeFilter(prog: string, args: readonly string[]): "pass" | "transform" | null {
+  const grep = prog === "grep" || prog === "egrep" || prog === "fgrep";
+  const rg = prog === "rg" || prog === "ag";
+  if (grep || rg) {
+    const valueShort = grep ? GREP_VALUE_SHORT : RG_VALUE_SHORT;
+    const keeps = grep ? GREP_KEEPS : RG_KEEPS;
+    let changes = false;
+    let named = false;
+    let recursive = false;
+    const plain: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === "--") {
+        plain.push(...args.slice(i + 1));
+        break;
+      }
+      if (a.startsWith("--")) {
+        if (/^--(?:regexp|file)(?:=|$)/.test(a)) named = true;
+        if (grep && (/^--(?:recursive|dereference-recursive)$/.test(a) || /^--directories=recurse$/.test(a))) recursive = true;
+        if (grep ? GREP_VALUE_LONG.test(a) : /^--(?:regexp|file|max-count|context|after-context|before-context|glob|type|type-not|encoding|replace)$/.test(a)) {
+          if (a === "--directories" && args[i + 1] === "recurse") recursive = true;
+          if (a === "--replace") changes = true;
+          i++;
+          continue;
+        }
+        if (!(grep ? GREP_KEEPS_LONG : RG_KEEPS_LONG).test(a)) changes = true;
+        continue;
+      }
+      if (a.startsWith("-") && a.length > 1) {
+        for (let k = 1; k < a.length; k++) {
+          const ch = a[k];
+          if (valueShort.includes(ch)) {
+            if (ch === "e" || ch === "f") named = true;
+            if (rg && ch === "r") changes = true;
+            if (grep && ch === "d" && (a.slice(k + 1) || args[i + 1]) === "recurse") recursive = true;
+            if (k === a.length - 1) i++;
+            break;
+          }
+          if (grep && (ch === "r" || ch === "R")) recursive = true;
+          else if (!keeps.includes(ch)) changes = true;
+        }
+        continue;
+      }
+      plain.push(a);
+    }
+    const paths = named ? plain : plain.slice(1);
+    if (paths.length || recursive) return null;
+    return changes ? "transform" : "pass";
+  }
+  const values = LINE_FILTER_VALUES[prog];
+  if (values === undefined) return null;
+  let changes = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") {
+      if (args.length > i + 1) return null;
+      break;
+    }
+    if (a === "-") continue;
+    if (!a.startsWith("-") && !(prog === "tail" && /^\+\d+$/.test(a))) return null;
+    if (LINE_FILTER_CHANGES[prog].test(a)) changes = true;
+    // `-n 5`, `-k 2`, `-o out`: the value is not a file operand; `-5` and `-n5` carry their own.
+    if (!a.startsWith("--") && a.length === 2 && values.includes(a[1])) i++;
+    else if (a.startsWith("--") && !a.includes("=") && /^--(?:key|field-separator|output|buffer-size|temporary-directory|lines|bytes|skip-fields|skip-chars|check-chars|separator|head-count|random-source|parallel|batch-size|compress-program)$/.test(a)) i++;
+  }
+  return changes ? "transform" : "pass";
 }
 
 /** Programs that change the shell's folder (zsh's chdir is cd); popd only goes back to a folder a pushd saved. */
@@ -703,14 +977,18 @@ export const CD_PROGRAMS: ReadonlySet<string> = new Set(["cd", "pushd", "popd", 
 
 /**
  * The folder operand of cd, pushd, popd or chdir as Align follows it (R3-13, R3-32): `stay` when the shell stays where
- * it is (`pushd -n`), `home` for a bare cd or chdir, and null when Align cannot follow it: popd, a folder stack entry
- * (`+N`, `-N`, a bare pushd), a tilde form other than `~` and `~/` (`~-` is the folder before, `~+` the current one, `~N`
- * a stack entry, `~user` another home), two operands (zsh's `cd OLD NEW` substitutes OLD with NEW in the folder), and
- * a relative name without `./` or `../` when CDPATH is named in the command (the shell may find it on CDPATH). Options
- * (`-P`, `-L`, `-q`) are skipped up to `--`; `-` is the folder before, as `~-` is (null).
+ * it is (`pushd -n`, `popd -n`), `home` for a bare cd or chdir, and null when Align cannot follow it: any other popd (it
+ * goes back to a folder a pushd saved: cdStep follows that within one command line), a folder stack entry (`+N`, `-N`,
+ * a bare pushd), a tilde form other than `~` and `~/` (`~-` is the folder before, `~+` the current one, `~N` a stack
+ * entry, `~user` another home), two operands (zsh's `cd OLD NEW` substitutes OLD with NEW in the folder), and a relative
+ * name without `./` or `../` when CDPATH is named in the command (the shell may find it on CDPATH). Options (`-P`, `-L`,
+ * `-q`) are skipped up to `--`; `-` is the folder before, as `~-` is (null).
  */
 export function cdOperand(prog: string, args: readonly string[], cdpath: boolean): { word: string } | "home" | "stay" | null {
-  if (prog === "popd") return null;
+  if (prog === "popd") {
+    const p = popdArgs(args);
+    return p.drop && !p.numbered ? "stay" : null;
+  }
   const operands: string[] = [];
   let options = true;
   let noChange = false;
@@ -733,6 +1011,99 @@ export function cdOperand(prog: string, args: readonly string[], cdpath: boolean
   if (w.startsWith("~") && w !== "~" && !w.startsWith("~/")) return null;
   if (cdpath && !w.startsWith("/") && !w.startsWith("~") && !/^\.\.?(?:\/|$)/.test(w)) return null;
   return { word: w };
+}
+
+/** How a popd reads its words: `-n` drops the saved folder without moving; `numbered` for `+N`, `-N` or an operand. */
+function popdArgs(args: readonly string[]): { drop: boolean; numbered: boolean } {
+  let drop = false;
+  let numbered = false;
+  let options = true;
+  for (const a of args) {
+    if (options && a === "--") options = false;
+    else if (/^[+-]\d+$/.test(a)) numbered = true;
+    else if (options && /^-[A-Za-z]+$/.test(a)) drop = drop || a.includes("n");
+    else numbered = true;
+  }
+  return { drop, numbered };
+}
+
+/** At most this many folders a DirStack keeps; past it every later popd is unknown. */
+const DIR_STACK_MAX = 64;
+
+/**
+ * The pushd stack a reader follows within one command line (F1-28): the folders pushd saved, the most recent last, as
+ * the reader resolved them (null where it could not). The stack from before the line is not known, so a popd past what
+ * the line saved is unknown, and so is every popd after a stack entry was rotated or picked by number (`lost`).
+ */
+export interface DirStack {
+  saved: (string | null)[];
+  lost: boolean;
+}
+
+export function newDirStack(): DirStack {
+  return { saved: [], lost: false };
+}
+
+export function copyDirStack(s: DirStack): DirStack {
+  return { saved: [...s.saved], lost: s.lost };
+}
+
+/**
+ * Where cd, pushd, popd or chdir leaves the shell from `cwd`, with the pushd stack followed (F1-28): cd and chdir as
+ * cdOperand reads them; `pushd DIR` saves the folder it left, `pushd -n DIR` saves DIR and stays, a bare pushd swaps
+ * with the last saved folder; a plain popd goes back to the last folder saved in the line and `popd -n` drops it and
+ * stays. A stack entry by number (`pushd +1`, `popd -2`) is not followed, nor any popd after one. `resolve` makes a
+ * folder word absolute from a folder (null when it cannot); `home` is where a bare cd goes. Null when Align cannot tell
+ * where the shell is. Changes `stack`.
+ */
+export function cdStep(
+  prog: string, args: readonly string[], cdpath: boolean, cwd: string | null, home: string | null, stack: DirStack,
+  resolve: (word: string, from: string | null) => string | null,
+): string | null {
+  const save = (d: string | null): void => {
+    if (stack.saved.length >= DIR_STACK_MAX) stack.lost = true;
+    else stack.saved.push(d);
+  };
+  if (prog === "popd") {
+    const p = popdArgs(args);
+    if (p.numbered) {
+      stack.lost = true;
+      return null;
+    }
+    const known = !stack.lost && stack.saved.length > 0;
+    const top = known ? (stack.saved.pop() ?? null) : null;
+    if (p.drop) return cwd;
+    return known ? top : null;
+  }
+  const op = cdOperand(prog, args, cdpath);
+  if (prog !== "pushd") return op === null ? null : op === "stay" ? cwd : op === "home" ? home : resolve(op.word, cwd);
+  const operands: string[] = [];
+  let options = true;
+  for (const a of args) {
+    if (options && a === "--") options = false;
+    else if (options && a.length > 1 && a.startsWith("-") && !/^-\d+$/.test(a)) continue;
+    else operands.push(a);
+  }
+  const numbered = operands.some((a) => /^[+-]\d+$/.test(a));
+  if (op === "stay") {
+    // `pushd -n DIR` saves DIR under the current folder; `-n` with a number or nothing rotates the stack.
+    if (numbered || operands.length !== 1) stack.lost = true;
+    else save(resolve(operands[0], cwd));
+    return cwd;
+  }
+  if (numbered) {
+    stack.lost = true;
+    return null;
+  }
+  if (op === null && operands.length === 0) {
+    // A bare pushd swaps the current folder with the last saved one.
+    const top = !stack.lost && stack.saved.length > 0 ? (stack.saved.pop() ?? null) : null;
+    save(cwd);
+    return top;
+  }
+  // The folder it left is saved, wherever it goes.
+  save(cwd);
+  return op === null || op === "home" ? null : resolve(op.word, cwd);
 }
 
 /** Reserved words that come before the command they run (`if git push; then`, `{ rm -rf x; }`, `! cmd`, `until cmd; do`). */
@@ -933,13 +1304,20 @@ const GIT_OPTS_WITH_ARG = new Set(["-C", "-c", "--git-dir", "--work-tree", "--na
 /**
  * Every git subcommand invoked anywhere in the command line, e.g. ["fetch", "push"]. Heredoc bodies are taken out first
  * (stripHeredocs, keeping the lines of a body Align could not place), so a quote in a commit message body (`it's`)
- * hides no command after it (R3-5). The line's other readings count too (altTexts: brace words expanded, zsh's
+ * hides no command after it (R3-5). When Align could not place a heredoc the way bash does (scanHeredocs `open`: a body
+ * with no terminator, or one of a substitution that closed before its line break, `x=$(cat <<'EOF')`), the text is
+ * also read one line at a time (lineParts), as gateReadings reads it, so a quote in a body line (`don't`) hides no
+ * `git push` on a later line (F1-53). The line's other readings count too (altTexts: brace words expanded, zsh's
  * `noglob` and the like, R3-7, R3-11, R3-12).
  */
 export function gitSubcommands(cmd: string | null | undefined): string[] {
   if (!cmd) return [];
   const out: string[] = [];
-  const segs = [cmd, ...altTexts(cmd).texts].flatMap((t) => segments(stripHeredocs(t, true)));
+  const segs = [cmd, ...altTexts(cmd).texts].flatMap((t) => {
+    const scan = scanHeredocs(t, true);
+    const read = segments(scan.text);
+    return scan.open ? [...new Set([...read, ...lineParts(scan.text).map((p) => p.seg)])] : read;
+  });
   for (const seg of segs) {
     const toks = stripWrappers(tokens(seg));
     // git must be the command itself (after env/sudo-style wrappers): `echo git push` is not a push.
@@ -1560,8 +1938,9 @@ export function shellWriteInfo(cmd: string | null | undefined, cwd?: string | nu
       if (/['"]/.test(p) || /^[$`]/.test(p)) return;
       // A brace list is expanded before any cd folder is joined on (`tee {<repo>/src/x.ts,y}` after a cd names
       // <repo>/src/x.ts and <folder>/y), as the shell expands it (R3-35); one too long to expand stays as written.
-      const forms = braceExpand(p);
-      for (const f of forms && forms.length < BRACE_WORDS_MAX ? forms : [p]) {
+      // A list of exactly BRACE_WORDS_MAX words is read in full (braceExpandInfo, F1-3).
+      const info = braceExpandInfo(p);
+      for (const f of info && !info.truncated ? info.words : [p]) {
         if (base !== undefined && !path.isAbsolute(f) && !f.startsWith("~/")) {
           if (base !== null) patterns.push(path.join(base, f));
         } else patterns.push(f);
@@ -1592,18 +1971,53 @@ export function shellWriteInfo(cmd: string | null | undefined, cwd?: string | nu
   }
   const windows = WINDOWS_TEXT.test(cmd);
   if (windows) segments(scan.text).forEach((seg, k) => pieces.push({ seg, background: false, literal: true, restart: k === 0 }));
+  // A Windows machine: the starting folder is a Windows path (a drive or a share).
+  const winHost = typeof cwd === "string" && /^(?:[A-Za-z]:[\\/]|\\\\)/.test(cwd);
   // A heredoc Align could not read the way bash does: the text is also read one line at a time (lineParts, R2-29).
   if (keepOpen && scan.open) lineParts(scan.text).forEach((p, k) => pieces.push({ seg: p.seg, background: p.background, literal: false, restart: k === 0 }));
-  for (const { seg, background, literal, restart } of pieces) {
-    if (restart) base = undefined;
-    // Shell words: unquoted text and quoted segments join into one word (`>'out file'` is a single word).
-    const raw = seg.match(/(?:[^\s"'\\]+|\\.|"(?:[^"\\]|\\.)*"|'[^']*')+/g) ?? [];
-    const unq = (t: string | undefined) => (t == null ? undefined : t.replace(/^["']|["']$/g, ""));
-    // The program and its arguments as the program receives them, after wrappers and reserved words (`if`, `{`,
-    // `do`, `builtin`, ...): `\sed -i`, `{ tee x; }` and `builtin cd x` read like their plain forms.
-    // Redirections are taken out of the shell's words (R3-32): `cd <dir>>/dev/null` moves to <dir>, and `tee a.ts>x`
-    // names a.ts. The loop below reads their targets from the raw words.
-    const words = programWords(literal ? raw.map((t) => unq(t) as string) : shellWordsSplit(seg, windows).words);
+  // The pushd stack of the reading (cdStep, F1-28): a popd goes back to a folder a pushd of the line saved.
+  let dirStack = newDirStack();
+  // What each `source` or `.` command of the line runs in this shell, in order (sourcedTexts; a reading splits `.
+  // <(...)` at `<(`, so its k-th source command takes the k-th entry), as the mode reader counts them (F1-32).
+  const sourced = sourcedTexts(cmd);
+  let sourcedNext = 0;
+  // Shell words: unquoted text and quoted segments join into one word (`>'out file'` is a single word).
+  const rawWords = (seg: string): string[] => seg.match(/(?:[^\s"'\\]+|\\.|"(?:[^"\\]|\\.)*"|'[^']*')+/g) ?? [];
+  const unq = (t: string | undefined) => (t == null ? undefined : t.replace(/^["']|["']$/g, ""));
+  // The program and its arguments as the program receives them, after wrappers and reserved words (`if`, `{`,
+  // `do`, `builtin`, ...): `\sed -i`, `{ tee x; }` and `builtin cd x` read like their plain forms.
+  // Redirections are taken out of the shell's words (R3-32): `cd <dir>>/dev/null` moves to <dir>, and `tee a.ts>x`
+  // names a.ts. The loop below reads their targets as the shell splits them, one per operator.
+  const pieceWords = (seg: string, literal: boolean, split: { words: string[] }): string[] => programWords(literal ? rawWords(seg).map((t) => unq(t) as string) : split.words);
+  // A reading (the pieces from one restart to the next) that sees a different number of source commands than
+  // sourcedTexts lists cannot tell which text each runs: it reads none of them, so each leaves the folder unknown (F1-33).
+  const readingLists: (readonly (string | null | undefined)[])[] = [];
+  if (sourced.length) {
+    let count = 0;
+    pieces.forEach((p, k) => {
+      if (p.restart && k > 0) {
+        readingLists.push(count === sourced.length ? sourced : []);
+        count = 0;
+      }
+      const w = pieceWords(p.seg, p.literal, shellWordsSplit(p.seg, windows));
+      if (w[0] === "source" || w[0] === ".") count++;
+    });
+    readingLists.push(count === sourced.length ? sourced : []);
+  }
+  let readingNo = 0;
+  let readingList: readonly (string | null | undefined)[] = readingLists[0] ?? sourced;
+  for (let pieceNo = 0; pieceNo < pieces.length; pieceNo++) {
+    const { seg, background, literal, restart } = pieces[pieceNo];
+    if (restart) {
+      base = undefined;
+      dirStack = newDirStack();
+      sourcedNext = 0;
+      if (pieceNo > 0) readingNo++;
+      readingList = readingLists[readingNo] ?? sourced;
+    }
+    const raw = rawWords(seg);
+    const split = shellWordsSplit(seg, windows);
+    const words = pieceWords(seg, literal, split);
     if (words[0] === "for" && words[2] === "in" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(words[1] ?? "")) {
       loops.set(words[1], words.slice(3, 3 + LOOP_WORDS_MAX));
       continue;
@@ -1615,50 +2029,73 @@ export function shellWriteInfo(cmd: string | null | undefined, cwd?: string | nu
       const evalText = words.slice(1).join(" ");
       const inner = evalText.trim().split(/\s+/);
       if (CD_PROGRAMS.has(inner[0]) && !/[;&|<>()`$]/.test(evalText)) cdWords = inner;
-      else if (/(?:^|[\s;&|(])(?:cd|pushd|popd|chdir)(?:\s|$|;)/.test(evalText) && !background) base = null;
+      else if (/(?:^|[\s;&|(])(?:cd|pushd|popd|chdir)(?:\s|$|;)/.test(evalText) && !background) {
+        base = null;
+        dirStack.lost = true;
+      }
+    }
+    // source and `.` of stdin (a here-string, heredoc or static pipe) or of a static `<(...)` run that text in this
+    // shell, as eval does (`source <(echo cd <repo>); echo x > src/a.ts`, F1-32): a text that is one plain cd moves
+    // later relative targets like a cd; one that holds any other cd, or a text Align cannot read, leaves them where
+    // Align cannot follow. A script file on disk is not read (Known limits 7).
+    if (words[0] === "source" || words[0] === ".") {
+      const body = sourcedNext < readingList.length ? readingList[sourcedNext++] : null;
+      if (!background && body !== undefined) {
+        const inner = body === null ? [] : body.trim().split(/\s+/);
+        if (body !== null && CD_PROGRAMS.has(inner[0]) && !/[;&|<>()`$\n]/.test(body.trim())) cdWords = inner;
+        else if (body === null || /(?:^|[\s;&|(])(?:cd|pushd|popd|chdir)(?:\s|$|;)/.test(body)) {
+          base = null;
+          dirStack.lost = true;
+        }
+      }
     }
     if (CD_PROGRAMS.has(cdWords[0])) {
       if (background) continue;
-      // popd, `cd ~-`, `pushd +1`, two operands and a CDPATH name are not followed (cdOperand, R3-13, R3-32).
-      const op = cdOperand(cdWords[0], cdWords.slice(1), cdpath);
-      const d = op !== null && typeof op === "object" ? op.word : null;
+      // `cd ~-`, `pushd +1`, two operands and a CDPATH name are not followed (cdOperand, R3-13, R3-32); a popd goes
+      // back to the folder a pushd of the line saved, and is not followed past them (cdStep, F1-28).
       const from: string | null = base === undefined ? (cwd ?? null) : base;
-      if (op === "stay") continue;
-      if (op === "home") base = os.homedir();
-      else if (d === null || d === "-" || /[$`*?{}]/.test(d)) base = null;
-      else if (d.startsWith("~/") || d === "~") base = path.join(os.homedir(), d.slice(2));
-      else if (path.isAbsolute(d)) base = path.resolve(d);
-      else base = from ? path.resolve(from, d) : null;
+      const op = cdOperand(cdWords[0], cdWords.slice(1), cdpath);
+      const to = cdStep(cdWords[0], cdWords.slice(1), cdpath, from, os.homedir(), dirStack, (d, at) => {
+        if (d === "-" || /[$`*?{}]/.test(d)) return null;
+        const joined = d.startsWith("~/") || d === "~" ? `${os.homedir()}${d.slice(1)}` : path.isAbsolute(d) ? d : at ? `${at}${path.sep}${d}` : null;
+        // A bracket glob is followed only when the shell keeps it as written (bracketKeptAsWritten, F1-38).
+        if (joined === null || (BRACKET_GLOB.test(d) && !bracketKeptAsWritten(joined))) return null;
+        return path.resolve(joined);
+      });
+      // `pushd -n DIR` and `popd -n` stay: the folder is as it was, a cd not yet seen included.
+      if (op !== "stay") base = to;
       continue;
     }
-    for (let i = 0; i < raw.length; i++) {
-      const t = raw[i];
-      if (/^["']/.test(t)) continue;
-      const m = /^([^>]*?)(\d|&)?(>>?)(\|?)(.*)$/.exec(t);
-      // An odd run of backslashes before the `>` escapes it (`\\>` is a literal); an even run does not (R2-35).
-      if (!m || m[1].endsWith("-") || m[1].endsWith("=") || escapedAt(m[1] + ">", m[1].length)) continue;
-      const fd = m[2];
-      const rest = m[5];
-      if (rest.startsWith("=") || (!rest && raw[i + 1]?.startsWith("="))) continue; // a >= comparison, not a redirect
+    // Each output redirection as the shell reads it (shellWordsSplit, F1-5): a quote right before the operator
+    // (`echo 'x'>src/a.ts`), several in one word (`2>/dev/null>src/a.ts`, `2>src/a.ts>&2`) and an escaped or quoted `>`
+    // (text, `\>`, `'a>b'`) are read as bash reads them; the literal reading splits with a backslash as a path separator.
+    // On a Windows machine a line with a backslash is read both ways (`> src\relay.ts`, `> ..\other\a.ts`): PowerShell
+    // and cmd.exe keep it as a separator, Git Bash removes it.
+    const readings = winHost && !windows && seg.includes("\\") ? [split.redirects, shellWordsSplit(seg, true).redirects] : [split.redirects];
+    for (const redirects of readings) redirects.forEach((r, k) => {
+      const m = /^(\d+|&|\{[A-Za-z_][A-Za-z0-9_]*\})?(>>|>\||>&|>|<>)$/.exec(r.op);
+      // `>=` is a comparison in arithmetic (`(( n >= 3 ))`), not a redirect. `=>` and `->` right before the operator
+      // stay text, as they did before F1-5: a JavaScript arrow or a PHP or Perl `->` in code an interpreter is given
+      // (`node -e "f().then(() => g())"`), which Align also reads as shell text (best effort: bash would redirect them).
+      if (!m || r.target === null || r.target.startsWith("=") || r.after === "=" || r.after === "-") return;
+      const fd = m[1];
       // A redirect to a file writes it, whatever the descriptor (`exec 3>src/a.ts`, then `>&3`), and `>&word` with a
       // word that is not a descriptor sends stdout and stderr to that file (`>&src/a.ts`). A descriptor copy or close
       // (`>&2`, `2>&1`, `>&-`) writes no file. The mode reader (keepTemp) counts every `2> file`; elsewhere stderr
       // capture into a log is not an edit (stderrCapture), but `2>src/a.ts` (bash truncates the file) and `2>f 1>&2`
-      // (stdout follows stderr into f) write f like `>f` (R3-49).
-      if (fd === "2" && !keepTemp && stderrCapture(rest.startsWith("&") ? rest.slice(1) || unq(raw[i + 1]) : rest || unq(raw[i + 1]), raw.slice(i + 1))) continue;
-      if (rest.startsWith("&")) {
-        const target = rest.length > 1 ? rest.slice(1) : unq(raw[++i]);
-        if (target === undefined || /^(\d+-?|-)$/.test(target)) continue;
-        add(target);
-        continue;
-      }
-      add(rest || unq(raw[i + 1]));
-    }
+      // (stdout follows stderr into f, given by any later redirection of the command) write f like `>f` (R3-49).
+      const stdoutFollows = redirects.slice(k + 1).some((x) => /^1?>&$/.test(x.op) && x.target === "2");
+      if (fd === "2" && !keepTemp && stderrCapture(r.target, stdoutFollows)) return;
+      if (m[2] === ">&" && /^(\d+-?|-)$/.test(r.target)) return;
+      add(r.target);
+    });
     const toks = words;
-    const prog = toks[0]?.slice(toks[0].lastIndexOf("/") + 1);
+    // The program by name, as the other readers compare it (programName: any folder, `.exe`, letter case, and a GNU
+    // `g` prefix: `gtee` is tee, `gsed` is sed, F1-26).
+    const prog = toks[0] === undefined ? undefined : programName(toks[0]);
     // The shell's words have no redirections left in them (shellWordsSplit), so a `>` there is part of a name.
     if (prog === "tee") for (const a of toks.slice(1)) if (!a.startsWith("-") && (!literal || !a.includes(">"))) add(a);
-    if ((prog === "sed" || prog === "gsed") && toks.some((a) => /^-[a-zA-Z]*i/.test(a) || a.startsWith("--in-place"))) {
+    if (prog === "sed" && toks.some((a) => /^-[a-zA-Z]*i/.test(a) || a.startsWith("--in-place"))) {
       const args: string[] = [];
       let explicitScript = false;
       for (let i = 1; i < toks.length; i++) {
@@ -1677,18 +2114,16 @@ export function shellWriteInfo(cmd: string | null | undefined, cwd?: string | nu
 }
 
 /**
- * Whether a `2>` redirect to `target` (as written, quotes and all) is stderr capture and no edit, given the raw words
- * after it in the same command: true for a target that is not code by name (codefiles.ts: `err.log`, `out.txt`) or has
- * no file extension (`2>errors`), unless a later word sends stdout after stderr into it (`1>&2`, `>&2`, `>& 2`), and
- * true when there is no target. A code file (`2>src/a.ts`, which bash truncates even when nothing is written to
- * stderr) and `2>f 1>&2` (the program's output goes into f) are edits (R3-49).
+ * Whether a `2>` redirect to `target` is stderr capture and no edit: true for a target that is not code by name
+ * (codefiles.ts: `err.log`, `out.txt`) or has no file extension (`2>errors`), unless a later redirection sends stdout
+ * after stderr into it (`stdoutFollows`: `1>&2`, `>&2`, `>& 2`), and true when there is no target. A code file
+ * (`2>src/a.ts`, which bash truncates even when nothing is written to stderr) and `2>f 1>&2` (the program's output goes
+ * into f) are edits (R3-49).
  */
-function stderrCapture(target: string | undefined, after: readonly string[]): boolean {
+function stderrCapture(target: string | undefined, stdoutFollows: boolean): boolean {
   const t = target?.replace(/^["']|["']$/g, "");
   if (!t) return true;
-  for (let k = 0; k < after.length; k++) {
-    if (/^1?>&2$/.test(after[k]) || (/^1?>&$/.test(after[k]) && after[k + 1] === "2")) return false;
-  }
+  if (stdoutFollows) return false;
   const base = t.slice(Math.max(t.lastIndexOf("/"), t.lastIndexOf("\\")) + 1);
   return !(isCodeFile(t) && /\.[A-Za-z0-9]+$/.test(base));
 }

@@ -196,17 +196,18 @@ test("commands.ts stays untouched: commandPrefix of wrapper fixtures is what it 
 
 test("nestedCommandsInfo says when the walk stopped early, so a caller can fail closed", () => {
   const many = Array.from({ length: 600 }, (_v, i) => `bash -c 'echo ${i}'`).join("; ");
-  assert.deepEqual([nestedCommandsInfo(many).texts.length, nestedCommandsInfo(many).truncated], [200, true]);
+  assert.deepEqual([nestedCommandsInfo(many).texts.length, nestedCommandsInfo(many).truncated, nestedCommandsInfo(many).crowded], [200, true, true]);
   // Exactly at the limit with nothing left over is not truncated.
   const fits = Array.from({ length: 200 }, (_v, i) => `bash -c 'echo ${i}'`).join("; ");
   assert.equal(nestedCommandsInfo(fits).truncated, false);
   // A wrapper past the depth limit that still hands on a command.
   const four = "script -q /dev/null bash -c \"tmux send-keys -t x 'bash -c \\\"align fleet resume-all\\\"' Enter\"";
   assert.equal(nestedCommandsInfo(four).truncated, true);
+  assert.equal(nestedCommandsInfo(four).crowded, false, "past the depth, not the count (F1-77)");
   const three = "script -q /dev/null bash -c \"tmux send-keys -t x 'align fleet resume-all' Enter\"";
   assert.equal(nestedCommandsInfo(three).truncated, false);
   for (const plain of ["npm test", "bash -c 'echo hi'", ""]) assert.equal(nestedCommandsInfo(plain).truncated, false, plain);
-  assert.deepEqual(nestedCommandsInfo(42 as never), { texts: [], truncated: false });
+  assert.deepEqual(nestedCommandsInfo(42 as never), { texts: [], truncated: false, crowded: false });
 });
 
 test("wrappers that only pass a command on give the bare command as a text of its own", () => {
@@ -317,7 +318,7 @@ test("scripts read from stdin, a process substitution or a sourced file are read
     ". <(echo 'rm -rf ~')",
     "bash < <(printf 'rm -rf ~')",
     "sh /dev/stdin <<< 'rm -rf ~'",
-  ]) assert.deepEqual(nestedCommandsInfo(cmd), { texts: ["rm -rf ~"], truncated: false }, cmd);
+  ]) assert.deepEqual(nestedCommandsInfo(cmd), { texts: ["rm -rf ~"], truncated: false, crowded: false }, cmd);
 });
 
 test("Windows shells given by full path are unwrapped", () => {

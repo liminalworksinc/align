@@ -12,6 +12,7 @@
 // are pure text matchers, also run by the hook clients' offline fallback (S/mission-lock.ts). They read command lines as
 // text and are best effort (Known limits 7): a program that computes a path or a command at run time is not seen. The
 // signed confirmation (D34) is what holds.
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { stmt, tx, type Db } from "../db/open.ts";
@@ -20,12 +21,12 @@ import { recordBlocked, findApprovedForRetry, holdRefusal, openPendingAction, re
 import { checkBoundaries, heldSendText, liveBoundaries, unreadCall, type BoundaryDecision, type GuardInput, type GuardSession } from "./boundaries.ts";
 import { nullProofVerifier, type ProofVerifier } from "./confirm.ts";
 import { CALL_PAUSE_TEXT, isNetworkHeavyCall, joinCall } from "./fleet.ts";
-import { anyLiveLease, LANE_NAME, leaseConflict, leaseDenial, listLanes } from "./lanes.ts";
+import { anyLiveLease, LANE_NAME, laneForPath, leaseConflict, leaseDenial, listLanes, type LaneRow } from "./lanes.ts";
 import { allLiveModes, allLiveModesRead, lockedRepoKeys, lockWriteCount, writeLockMirror } from "./lock-mirror.ts";
 import { lockWatchStale, reconcileLocks } from "./lock-watch.ts";
 import {
-  agentLaunched, atLeastAsStrict, capabilitiesOf, checkModes, effectiveRows, elsewhereDenyText, escapeCommand, escapeContextFor, laneCreateCommand, laneCreateText, laneLandHold, liveModes,
-  lockedRemoteKeys, mayEscape, modeVerdict, outboundCapability,
+  agentLaunched, atLeastAsStrict, branchUnsureText, capabilitiesOf, checkModes, effectiveRows, elsewhereDenyText, escapeCommand, escapeContextFor, laneCreateCommand, laneCreateText, laneLandHold, liveModes,
+  protectedRemoteKeys, unreadCommandDenial, mayEscape, modeVerdict, outboundCapability,
   planModeRelax, reachesRemote, REMOTE_UNKNOWN_TEXT, remoteReach, strictLaunchText, strictLocalRow, strictSteerText, supervisorSteerCommand, UNPLACED_WRITE_TEXT, writesElsewhere, writtenPaths, type Capability, type ModeRow,
   type Targets,
 } from "./modes.ts";
@@ -267,8 +268,47 @@ function loosensMode(db: Db, verifier: ProofVerifier, cmd: string, cwd: string |
   return null;
 }
 
-/** How many live lanes signedByState reads for a lane landing that names no lane (or not literally). */
+/** How many live lanes signedByState reads for one lane landing; past it the landing counts as held (fail closed). */
 const LAND_LANES_MAX = 50;
+
+/** A folder and its realpath when that differs (the CLI reads its folder as a realpath; a hook's cwd may not be one). */
+function folderForms(dir: string): string[] {
+  const out = [path.resolve(dir)];
+  try {
+    const real = fs.realpathSync.native(dir);
+    if (!out.includes(real)) out.push(real);
+  } catch {
+    /* gone or synthetic: the folder as given */
+  }
+  return out;
+}
+
+/**
+ * The live lanes an `align lane land` that names no lane literally would land, read as lane-cli.ts landCommand reads
+ * them (F1-40): with no name, the lane whose worktree holds the folder it runs in (laneForPath); with --all, the live
+ * lanes of the repository it runs in (gitCommonDirFor). `cwd` null (no folder, or a call that may run the command
+ * elsewhere: a `cd`, `env -C`) or a target that is not literal reads every live lane (fail closed).
+ */
+function landingLanes(db: Db, s: { id: string }, args: readonly string[], cwd: string | null, platform: NodeJS.Platform, now: number): LaneRow[] {
+  const live = () => listLanes(db, { live_only: true });
+  if (literalTarget(s.id) && LANE_NAME.test(s.id)) return live().filter((l) => l.lane_id === `ln_${s.id}`);
+  const all = args.some((a) => a.startsWith("-") && a !== "-" && a.split("=")[0].replace(/^--?/, "") === "all");
+  if (cwd === null || (s.id !== "" && !all)) return live();
+  const forms = folderForms(cwd);
+  if (!all) {
+    for (const f of forms) {
+      const lane = laneForPath(db, f, platform);
+      if (lane) return [lane];
+    }
+    return [];
+  }
+  const roots = new Set<string>();
+  for (const f of forms) {
+    const common = gitCommonDirFor(f, now);
+    if (common) roots.add(path.dirname(common));
+  }
+  return [...roots].flatMap((root) => listLanes(db, { repo_root: root, live_only: true }));
+}
 
 /**
  * The label of an `align` command (the words after `align`) that opens the person's approval window only in some
@@ -276,19 +316,17 @@ const LAND_LANES_MAX = 50;
  * mission's newest stop was answered with Hold (mission-cli.ts failoverNow asks for the key to change it), a watch a
  * person set or a lease (watches.ts cancelNeedsKey, D46), a session the budget breaker paused (cli.ts budgetResume),
  * a lane whose landing a lock holds (modes.ts laneLandHold, read from the call's folder as lane-cli.ts reads it from
- * its own; R3-45). A target that is not a literal id (own-args.ts literalTarget: a variable, a substitution, a glob)
+ * its own; R3-45), of the lanes that landing would land (landingLanes, F1-40). A target that is not a literal id (own-args.ts literalTarget: a variable, a substitution, a glob)
  * counts when any target would (R3-63). A ledger read that fails counts as no match: this is a second line behind the
  * signed approval, and a throw here would end the guard before its later steps.
  */
-function signedByState(db: Db, verifier: ProofVerifier, args: readonly string[], cwd: string | null, now: number): string | null {
+function signedByState(db: Db, verifier: ProofVerifier, args: readonly string[], cwd: string | null, platform: NodeJS.Platform, now: number): string | null {
   const s = stateOwnCommand(args);
   if (!s) return null;
   try {
     if (s.kind === "lane_land") {
-      const named = literalTarget(s.id) && LANE_NAME.test(s.id);
-      const lanes = named
-        ? listLanes(db, { live_only: true }).filter((l) => l.lane_id === `ln_${s.id}`)
-        : listLanes(db, { live_only: true }).slice(0, LAND_LANES_MAX);
+      const lanes = landingLanes(db, s, args, cwd, platform, now);
+      if (lanes.length > LAND_LANES_MAX) return "align lane land";
       return lanes.some((l) => laneLandHold(db, l, cwd, now, verifier) !== null) ? "align lane land" : null;
     }
     if (s.kind === "failover") {
@@ -475,20 +513,25 @@ function elsewhereDenial(
  * REMOTE_UNKNOWN_TEXT while such a lock would refuse it. Null when nothing applies; reads files only.
  */
 function remoteLockDenial(db: Db, verifier: ProofVerifier, outbound: readonly OutboundCall[], userHome: string | null, now: number): string | null {
+  if (!outbound.length) return null;
+  const locks = allLiveModesRead(db, verifier, now).rows.filter((r) => r.scope === "repo" && (r.mode === "design_only" || r.mode === "draft_only"));
+  if (!locks.length) return null;
   const calls = outbound.flatMap((c) => {
     const reach = remoteReach(c, userHome);
     return reach ? [{ cap: outboundCapability(c), reach }] : [];
   });
   if (!calls.length) return null;
-  const keys = new Set(allLiveModesRead(db, verifier, now).rows.filter((r) => r.scope === "repo" && (r.mode === "design_only" || r.mode === "draft_only")).map((r) => r.target_id));
-  for (const key of keys) {
-    const locked = { keys: lockedRemoteKeys(key, userHome), common_dir: key };
-    if (!locked.keys.length) continue;
+  for (const row of locks) {
+    const key = row.target_id;
+    const locked = { keys: protectedRemoteKeys(row, userHome), common_dir: key };
     const caps = new Set<Capability>();
     const unknownCaps = new Set<Capability>();
     for (const { cap, reach } of calls) {
-      if (reach.unknown) unknownCaps.add(cap);
-      else if (reachesRemote(reach, locked)) caps.add(cap);
+      // A remote Align cannot read is held while the locked repository has an origin it may reach; a push to a local
+      // path in the locked repository is compared whether or not it has one (F1-20).
+      if (reach.unknown) {
+        if (locked.keys.length) unknownCaps.add(cap);
+      } else if (reachesRemote(reach, locked)) caps.add(cap);
     }
     if (!caps.size && !unknownCaps.size) continue;
     const root = path.basename(key) === ".git" ? path.dirname(key) : key;
@@ -516,13 +559,17 @@ function modeLayer(
   if (!modeRows.length && !elsewhere) return null;
   const writes: { folder: string; cap: Capability; tree?: boolean; carry?: boolean }[] = [];
   const unplaced = new Set<Capability>();
+  let missed: string | null = null;
   const caps = capabilitiesOf(items, outbound, {
     git_branch: session.git_branch, cwd: input.cwd, repo_root: session.repo_root, home: userHome, platform, tool_name: input.tool_name,
     onWrite: elsewhere ? (folder, cap, tree, carry) => writes.push({ folder, cap, tree: tree === true, carry: carry === true }) : null,
-    onUnplaced: elsewhere ? (cap) => unplaced.add(cap) : null,
+    onUnread: part => { missed ??= part; },
+    onUnplaced: cap => { missed ??= "unplaced write"; if (elsewhere) unplaced.add(cap); },
   });
+  const unread = () => unreadCommandDenial(items, modeRows,
+    () => elsewhere ? allLiveModesRead(db, verifier, now).rows : [], input.cwd, userHome, now, missed);
   if (!modeRows.length) {
-    const other = elsewhereDenial(db, verifier, session, writes, unplaced, now, caps) ?? remoteLockDenial(db, verifier, outbound, userHome, now);
+    const other = elsewhereDenial(db, verifier, session, writes, unplaced, now, caps) ?? remoteLockDenial(db, verifier, outbound, userHome, now) ?? unread();
     return other ? deny(other, "mode") : null;
   }
   const strict = modeRows.find((r) => r.mode === "design_only") ?? modeRows.find((r) => r.mode === "draft_only");
@@ -552,11 +599,20 @@ function modeLayer(
     }
   }
   const v = checkModes(db, verifier, t, caps, now);
-  if (v.decision === "deny") return deny(v.reason ?? COULD_NOT_CHECK, "mode");
+  if (v.decision === "deny") {
+    // A commit refused only because Align could not tell its folder or branch (`source <(fnm env) && git commit`) is
+    // told so, not that it commits to a protected branch (F1-57): the call is read again with such a branch unprotected.
+    const unsure = v.capability === "git_main" && v.reason !== null && !capabilitiesOf(items, outbound, {
+      git_branch: session.git_branch, cwd: input.cwd, repo_root: session.repo_root, home: userHome, platform, tool_name: input.tool_name, unsureBranchFree: true,
+    }).has("git_main");
+    return deny(unsure ? branchUnsureText(v.reason!) : (v.reason ?? COULD_NOT_CHECK), "mode");
+  }
   // Before any hold: an approval of this call must not carry a write another repository's lock refuses, nor a push
   // or pull request to a locked repository's remote (D49).
   const other = elsewhereDenial(db, verifier, session, writes, unplaced, now, caps) ?? (elsewhere ? remoteLockDenial(db, verifier, outbound, userHome, now) : null);
   if (other) return deny(other, "mode");
+  const unknown = unread();
+  if (unknown) return deny(unknown, "mode");
   if (v.decision === "approve") return settleModeApproval(db, verifier, input, session, outbound, caps, settled, v.reason ?? "this call needs the person's approval", now, platform);
   return null;
 }
@@ -649,7 +705,7 @@ export function checkMission(
     const pid = where.pid === undefined ? process.pid : where.pid;
     for (const it of items) {
       if ((it.kind !== "shell" && it.kind !== "git") || typeof it.target !== "string") continue;
-      const own = missionOwnCommand(it.target, { pid, signed: (args) => signedByState(db, verifier, args, input.cwd ?? null, now) });
+      const own = missionOwnCommand(it.target, { pid, signed: (args, moved) => signedByState(db, verifier, args, moved ? null : input.cwd ?? null, platform, now) });
       if (own) return deny(ownCommandText(own), "own_command");
       const looser = loosensMode(db, verifier, it.target, input.cwd, sessionIn.mission_id, userHome, now);
       if (looser) return deny(ownCommandText(looser), "own_command");

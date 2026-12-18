@@ -1,10 +1,25 @@
 // Look-alike letters, folded to the Latin letter a reader takes them for, so text an agent wrote cannot pass Align's
 // checks for its own header and tag words (engine/handoff.ts defuseHeaders, untrusted.ts neutralizeEnvelopeTags) by
-// spelling a word with a Cyrillic, Greek, Armenian or other look-alike: "[Align supervisor" whose A is the Cyrillic
+// spelling a word with a Cyrillic, Greek, Armenian, Lisu, Cherokee or other look-alike: "[Align supervisor" whose A is the Cyrillic
 // U+0410, or a closing "untrusted-text" tag whose e is the Cyrillic U+0435. Unicode normalization folds fullwidth and
 // mathematical letters; it leaves these alone.
 //
 // The fold is for comparing only: callers keep the text as it was and change only what a match points at.
+
+/**
+ * Cherokee capitals that read as Latin letters (F1-75). Each has a small form (U+AB70-ABBF for U+13A0-13EF, U+13F8-13FD
+ * for U+13F0-13F5) shaped like it; LOOK_ALIKES holds both.
+ */
+const CHEROKEE: Record<string, string> = {
+  "\u13aa": "a", "\u13f4": "b", "\u13df": "c", "\u13a0": "d", "\u13ac": "e", "\u13c0": "g", "\u13f3": "g", "\u13bb": "h", "\u13c6": "i",
+  "\u13a5": "i", "\u13ab": "j", "\u13e6": "k", "\u13de": "l", "\u13b7": "m", "\u13c1": "p", "\u13e2": "p", "\u13a1": "r", "\u13d2": "r",
+  "\u13da": "s", "\u13a2": "t", "\u13d9": "v", "\u13b3": "w", "\u13d4": "w", "\u13a9": "y", "\u13c3": "z",
+};
+/** The small form of a Cherokee capital. */
+const cherokeeSmall = (c: string): string => {
+  const cp = c.codePointAt(0) as number;
+  return String.fromCodePoint(cp >= 0x13f0 ? cp + 8 : cp + 0x97d0);
+};
 
 /** Each look-alike and the lower-case Latin letter it reads as. */
 const LOOK_ALIKES: Record<string, string> = {
@@ -33,6 +48,15 @@ const LOOK_ALIKES: Record<string, string> = {
   "\u1d00": "a", "\u0299": "b", "\u1d04": "c", "\u1d05": "d", "\u1d07": "e", "\ua730": "f", "\u0262": "g", "\u029c": "h", "\u026a": "i",
   "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l", "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o", "\u1d18": "p", "\ua7af": "q", "\u0280": "r",
   "\ua731": "s", "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w", "\u028f": "y", "\u1d22": "z",
+  // Latin alpha and iota (F1-75)
+  "\u0251": "a", "\u0269": "i",
+  // Lisu letters that read as Latin capitals (F1-75)
+  "\ua4ee": "a", "\ua4d0": "b", "\ua4da": "c", "\ua4d3": "d", "\ua4f0": "e", "\ua4dd": "f", "\ua4d6": "g", "\ua4e7": "h", "\ua4f2": "i",
+  "\ua4d9": "j", "\ua4d7": "k", "\ua4e1": "l", "\ua4df": "m", "\ua4e0": "n", "\ua4f3": "o", "\ua4d1": "p", "\ua4e3": "r", "\ua4e2": "s",
+  "\ua4d4": "t", "\ua4f4": "u", "\ua4e6": "v", "\ua4ea": "w", "\ua4eb": "x", "\ua4ec": "y", "\ua4dc": "z",
+  // Cherokee, capitals and small forms (F1-75)
+  ...CHEROKEE,
+  ...Object.fromEntries(Object.entries(CHEROKEE).map(([c, l]) => [cherokeeSmall(c), l])),
 };
 
 /**

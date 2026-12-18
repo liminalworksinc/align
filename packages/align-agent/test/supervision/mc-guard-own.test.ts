@@ -578,12 +578,16 @@ test("handleHook: a cd that may not have run or did not move the shell leaves al
     assert.equal(out.exit_code, 2, cmd);
     assert.equal(JSON.parse(out.stdout).hookSpecificOutput.permissionDecisionReason, ownCommandText("align mode gated"), cmd);
   }
-  // A cd that does move the shell still moves the target: from the locked repository to one with no lock.
-  for (const cmd of [`cd ${other.main} && align mode gated`, `(cd ${other.main} && align mode gated)`, `cd ${repo.main}; (cd ${plain}); cd ${other.main} && align mode gated`]) {
-    assert.equal(run(cmd).exit_code, 0, cmd);
+  // Plain cd still places the request. Under D52 a parenthesized shell group
+  // requires separate steps when the caller is locked or the group names its root.
+  assert.equal(run(`cd ${other.main} && align mode gated`).exit_code, 0);
+  for (const cmd of [`(cd ${other.main} && align mode gated)`, `cd ${repo.main}; (cd ${plain}); cd ${other.main} && align mode gated`]) {
+    const out = run(cmd);
+    assert.equal(out.exit_code, 2, cmd);
+    assert.match(out.stdout, /could not fully read/);
   }
-  // From the unlocked repository, a cd inside a subshell does not carry the command into the locked one.
-  assert.equal(run(`(cd ${repo.main}); align mode gated`, other.main).exit_code, 0);
+  assert.equal(run(`(cd ${other.main}); align mode gated`, other.main).exit_code, 0);
+  assert.equal(run(`(cd ${repo.main}); align mode gated`, other.main).exit_code, 2);
   assert.equal(run(`(cd ${repo.main} && align mode gated)`, other.main).exit_code, 2);
 });
 

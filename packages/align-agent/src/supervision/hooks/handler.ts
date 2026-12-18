@@ -8,9 +8,9 @@ import { checkGuardrails } from "../engine/guardrails.ts";
 import { gateArmed } from "../v3/armed.ts";
 import { gateCall } from "../v3/gate-local.ts";
 import { unwrapDoubleEncodedArgs } from "../../adapters/shared/hook-wire.ts";
-import { endOpenCalls, ingestEvent, markIdle, recordPrompt, touchSession, type EventStatus } from "../engine/ingest.ts";
+import { endOpenCalls, ingestEvent, markIdle, recordPrompt, toolEventRecorder, touchSession, type EventStatus } from "../engine/ingest.ts";
 import { confirmRelayDelivery, drain, formatMessages, guardrailContext, latchFor, openEscalation, peerLabels, quotedMessageIds, resolveOpenEscalations, type Mode, type MessageRow } from "../engine/mailbox.ts";
-import { hashFile, isCodeModeScript, normalizeTool, type ToolItem } from "../engine/normalize.ts";
+import { hashFile, isCodeModeScript, normalizeTool, withCommandFolders, type ToolItem } from "../engine/normalize.ts";
 import { checkMission, GUARD_LAYER_LABELS, guardVerifier, releaseGuardApprovals, type GuardResult } from "../engine/mission-guard.ts";
 import { CALL_PAUSE_TEXT } from "../pause.ts";
 import { outputText } from "../engine/outcomes.ts";
@@ -373,11 +373,14 @@ function failedFlag(resp: unknown): boolean {
 const callIdFor = (input: HookInput, i: number, n: number) => (input.call_id ? (n > 1 ? `${input.call_id}#${i}` : input.call_id) : null);
 
 function recordToolAttempt(db: Db, input: HookInput, tool: ReturnType<typeof normalizeTool>, now: number, status: EventStatus, error?: string) {
-  const base = { ts: now, session_id: input.session_id, subagent_id: input.agent_id, harness: input.harness, cwd: input.cwd, model: input.model, tool_name: input.tool_name, args: input.tool_input };
-  return tool.items.map((item, i) => ingestEvent(db, {
+  const record = toolEventRecorder(db, input.tool_input, now);
+  const base = { ts: now, session_id: input.session_id, subagent_id: input.agent_id, harness: input.harness, cwd: input.cwd, model: input.model, tool_name: input.tool_name };
+  // Gather file state outside the write lock, then commit all rows for this attempt together.
+  const hashes = tool.items.map(item => item.kind === "file_edit" ? hashFile(item.target) : null);
+  return tx(db, () => tool.items.map((item, i) => record({
     ...base, kind: item.kind, call_id: callIdFor(input, i, tool.items.length), target: item.target,
-    status, error, file_hash_before: item.kind === "file_edit" ? hashFile(item.target) : null,
-  }, now));
+    status, error, file_hash_before: hashes[i],
+  })));
 }
 
 export function recordSteeringInterrupt(db: Db, input: HookInput, now: number): void {
@@ -476,9 +479,11 @@ function preTool(db: Db, home: string | null, input: HookInput, now: number, obs
   if (enforceMission && home) {
     // The guard decides this call (its own failure rule included), so the reply may say it was checked.
     if (sink) sink.evaluated = true;
+    const cwd = input.cwd ?? session.cwd ?? null;
+    // A shell tool told to run its command in another folder (workdir, directory, Cwd) is read as run there (F1-2).
     const guard = checkMission(db, home, guardVerifier(), {
-      harness: input.harness, flavor: input.flavor, tool_name: input.tool_name, tool_input: input.tool_input, cwd: input.cwd ?? session.cwd ?? null,
-      items: checkItems, session_id: input.session_id, call_id: input.call_id,
+      harness: input.harness, flavor: input.flavor, tool_name: input.tool_name, tool_input: input.tool_input, cwd,
+      items: withCommandFolders(checkItems, cwd), session_id: input.session_id, call_id: input.call_id,
     }, {
       session_id: input.session_id, mission_id: session.mission_id ?? null, workstream_id: session.workstream_id, repo_root: session.repo_root ?? null, git_branch: session.git_branch ?? null,
     }, now);
@@ -551,6 +556,7 @@ function postTool(db: Db, input: HookInput, now: number, observeOnly: boolean): 
   // send from them (recipient, subject, payload hash), so the result settles the row the hold and approval used. A
   // Codex code-mode script's arguments are its source text, not a call's, so they are left out as the tailer does.
   const args = isCodeModeScript(input.tool_name, input.tool_input) ? null : input.tool_input;
+  const record = toolEventRecorder(db, args, now);
   tool.items.forEach((it, i) => {
     const t = it.target;
     const call_id = callIdFor(input, i, tool.items.length);
@@ -568,11 +574,11 @@ function postTool(db: Db, input: HookInput, now: number, observeOnly: boolean): 
     else if (it.kind === "file_edit" && input.flavor !== "claude") status = before && after && before === after ? "unconfirmed" : "ok"; // Codex has no success flag: confirm by content
     else if ((it.kind === "shell" || it.kind === "git") && code == null && input.flavor === "codex") status = "unconfirmed";
     else status = "ok";
-    ingestEvent(db, {
+    record({
       ts: now, session_id: input.session_id, subagent_id: input.agent_id, harness: input.harness, cwd: input.cwd, model: input.model, call_id, kind: it.kind, tool_name: input.tool_name,
-      args, target: t, status, exit_code: it.via === "shell" ? null : code, error: status === "error" ? input.error ?? (typeof input.tool_response === "string" ? input.tool_response : null) ?? `exit ${code}` : null,
+      target: t, status, exit_code: it.via === "shell" ? null : code, error: status === "error" ? input.error ?? (typeof input.tool_response === "string" ? input.tool_response : null) ?? `exit ${code}` : null,
       file_hash_before: before, file_hash_after: after, output: it.kind === "shell" || it.kind === "git" || it.kind === "mcp" ? outputText(input.tool_response) : null,
-    }, now);
+    });
   });
   if (tool.escalation) resolveOpenEscalations(db, input.session_id, "answered", now, input.call_id ? `esc_${input.call_id}` : undefined);
   // A tool ran, so any permission prompt for this session was answered.
@@ -659,11 +665,11 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
   enforceGate = !observeOnly || enforceGuardrails, enforceMission = enforceGate, opts: HookOptions = {}): HookOutput {
   const sink = opts.sink;
   const readsMission = opts.readsMission ?? !observeOnly;
-  // Not read without a session id, so not checked either: the hook client's offline lock check decides a PreToolUse.
   if (!input.session_id && input.event === "pre_tool" && enforceGuardrails) {
     const reason = sessionlessDenial(db, input);
     if (reason) return denyOutput(input.flavor, reason);
   }
+  // Not read without a session id, so not checked either: the hook client's offline lock check decides a PreToolUse.
   if (!input.session_id) return input.flavor === "claude" || input.flavor === "codex" ? ok() : json({});
   // Only a PreToolUse is checked; preTool says so once the mission guard has run.
   if (sink && input.event !== "pre_tool") sink.evaluated = true;

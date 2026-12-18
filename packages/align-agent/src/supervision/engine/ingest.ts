@@ -252,6 +252,21 @@ function detectSpin(db: Db, session_id: string, kind: string, status: string, ta
 
 export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): IngestResult {
   validate(ev);
+  return ingestValidated(db, ev, now, redactArgs(ev.args));
+}
+
+/** A shell call can produce hundreds of file events. Scrub its common arguments once per
+ * call, keeping the original arguments for the ledger. Never reuse them across calls. */
+export function toolEventRecorder(db: Db, args: unknown, now: number) {
+  const storedArgs = redactArgs(args);
+  return (item: Omit<ExecEventInput, "args">): IngestResult => {
+    const event = { ...item, args };
+    validate(event);
+    return ingestValidated(db, event, now, storedArgs);
+  };
+}
+
+function ingestValidated(db: Db, ev: ExecEventInput, now: number, storedArgs: string | null): IngestResult {
   return tx(db, () => {
     const ts = toMs(ev.ts, now);
     const session = touchSession(db, ev, ts, now);
@@ -276,19 +291,19 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
       session_id: ev.session_id, workstream_id: session.workstream_id, repo_root: session.repo_root, harness: ev.harness,
       model: ev.model ?? session.model, kind: ev.kind, tool_name: ev.tool_name ?? null, target,
     };
-    const pending = ev.call_id && ev.status !== "started"
-      ? pendingCompletion(db, { ...checkInput, ts, call_id: ev.call_id }) : null;
+    const call = ev.call_id ? { ...checkInput, ts, call_id: ev.call_id, subagent_id: ev.subagent_id ?? null } : null;
+    const pending = call && ev.status !== "started" ? pendingCompletion(db, call) : null;
     const completion = pending?.active ?? false;
     const guardrail = !completion && !NO_GUARDRAIL_KINDS.has(ev.kind) ? checkGuardrails(db, checkInput) : null;
 
     // A delayed start can fill gaps in an existing completion. Its guardrail
     // decision still runs above. The original call already owns the span,
     // guardrail observations, breaker accounting and rollup.
-    if (historical && ev.call_id && ev.status === "started") {
-      const terminal = terminalForLateStart(db, { ...checkInput, ts, call_id: ev.call_id, subagent_id: ev.subagent_id ?? null });
+    if (historical && call && ev.status === "started") {
+      const terminal = terminalForLateStart(db, call);
       if (terminal) {
         copyStartFields(db, {
-          ts, args_redacted: redactArgs(ev.args), file_hash_before: ev.file_hash_before ?? null,
+          ts, args_redacted: storedArgs, file_hash_before: ev.file_hash_before ?? null,
           subagent_id: ev.subagent_id ?? null, tool_name: ev.tool_name ?? null,
         }, terminal);
         return {
@@ -311,7 +326,7 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
       )
       .run(
         ts, ev.session_id, ev.subagent_id ?? null, ev.harness, session.workstream_id, session.repo_root, session.git_branch, steering, span_id,
-        ev.call_id ?? null, ev.kind, ev.tool_name ?? null, target, redactArgs(ev.args), status,
+        ev.call_id ?? null, ev.kind, ev.tool_name ?? null, target, storedArgs, status,
         Number.isInteger(ev.exit_code) ? (ev.exit_code as number) : null, redactError(error),
         Number.isFinite(ev.duration_ms) ? Math.round(ev.duration_ms as number) : null, ev.file_hash_before ?? null, ev.file_hash_after ?? null,
         cmd_prefix, is_test ? 1 : 0, is_verify ? 1 : 0,
@@ -319,8 +334,8 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
         is_verify ? verifyTail(ev.output ?? null) : null,
       );
     const event_id = Number(res.lastInsertRowid);
-    if (ev.call_id && ev.status === "started") {
-      openCall(db, { ...checkInput, call_id: ev.call_id }, event_id, ts);
+    if (call && ev.status === "started") {
+      openCall(db, ev.session_id, event_id, ts);
     } else {
       pending?.finish(event_id);
     }

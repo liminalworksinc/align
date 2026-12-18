@@ -680,7 +680,10 @@ test("offline, a cd that may not have run or did not move the shell leaves align
     assert.equal(await localMissionDenial(home, "claude", bash(cmd, repo.main), T), ownCommandText("align mode gated"), cmd);
   }
   assert.equal(await localMissionDenial(home, "claude", bash(`cd ${other.main} && align mode gated`, repo.main), T), null);
-  assert.equal(await localMissionDenial(home, "claude", bash(`(cd ${repo.main}); align mode gated`, other.main), T), null);
+  // D52 checks a shell group that explicitly names a locked repository, even
+  // when its working directory change cannot persist into the next command.
+  assert.match(await localMissionDenial(home, "claude", bash(`(cd ${repo.main}); align mode gated`, other.main), T) ?? "", /could not fully read/);
+  assert.equal(await localMissionDenial(home, "claude", bash(`(cd ${other.main}); align mode gated`, other.main), T), null);
 });
 
 test("offline, align mode --scope mission with no --target is compared with the missions held where it runs, and with every mission lock when Align cannot place it", posixOnly, async () => {

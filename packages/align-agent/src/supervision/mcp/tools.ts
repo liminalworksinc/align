@@ -412,7 +412,8 @@ async function agentSteer(ctx: ToolCtx, a: SteerInput) {
   const verifier = configuredGuardVerifier() ?? (ctx.home ? homeProofVerifier(ctx.home) : dbProofVerifier(ctx.db));
   const r = await steerSessions(ctx.db, { target: a.target, mode, message: a.message, priority: a.priority, ttl_minutes: a.ttl_minutes }, {
     wake: ctx.wake ?? null, gate: ctx.pushChecks?.gate ?? null, delivery: ctx.pushChecks?.delivery ?? null,
-    caller: session ? { session_id: session, harness: null, cwd: ctx.session_cwd ?? null } : undefined, home: packetHome(), verifier,
+    caller: session || ctx.session_cwd ? { session_id: session, harness: null, cwd: ctx.session_cwd ?? null } : undefined,
+    home: packetHome(), verifier,
   }, ctx.now);
   return { ...(await steerReceipts(ctx, r)), sent_as: "agent_message", note: AGENT_STEER_NOTE, ...(removed.length ? { removed } : {}) };
 }

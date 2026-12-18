@@ -35,17 +35,22 @@ export function nestedCommands(cmd: string): string[] {
 /**
  * nestedCommands plus whether the walk stopped early: more than MAX_TEXTS inner texts, or a wrapper nested deeper
  * than MAX_DEPTH that still hands on a command. A caller that blocks or holds commands must treat `truncated` as a
- * command it could not check (fail closed), since what lies past a cap was never read.
+ * command it could not check (fail closed), since what lies past a cap was never read. `crowded`: at least one text was
+ * dropped because MAX_TEXTS were already kept (a long script of `node -e` lines, not a deep one), so a refusal can say
+ * which (F1-77).
  */
-export function nestedCommandsInfo(cmd: string): { texts: string[]; truncated: boolean } {
-  if (typeof cmd !== "string" || !cmd.trim()) return { texts: [], truncated: false };
+export function nestedCommandsInfo(cmd: string): { texts: string[]; truncated: boolean; crowded: boolean } {
+  if (typeof cmd !== "string" || !cmd.trim()) return { texts: [], truncated: false, crowded: false };
   const out = new Collector();
   try {
-    const info: ReadInfo = { open: false };
+    const info: ReadInfo = { open: false, bodies: [] };
     for (const simple of readShell(cmd, false, 0, info)) walk(simple, 0, out);
     // cmd.exe and PowerShell do not escape with a backslash: `C:\Windows\System32\cmd.exe /c ...` read the POSIX way
     // names no program. A line that looks like Windows is read the literal way too (the Collector keeps each text once).
-    if (looksWindows(cmd)) for (const simple of readShell(cmd, true)) walk(simple, 0, out);
+    // The lines of a placed heredoc body do not count: a body line that ends in a backtick (a markdown code span or
+    // fence in a README or a pull request body) is data, not a PowerShell continuation (F1-44).
+    const plain = withoutBodies(cmd, info);
+    if (looksWindows(plain)) for (const simple of readShell(cmd, true)) walk(simple, 0, out);
     // A heredoc Align cannot read the way every shell does: a delimiter it cannot read (heredocUnsure, R2-29), a body
     // with no terminator, a body line `EOF)` that bash 5 ends a `$(...)` at, or a heredoc of a substitution that closed
     // before its line break (bash 5 reads its body first, zsh and bash 3.2 give it none; ReadInfo). Each line is read on
@@ -54,21 +59,23 @@ export function nestedCommandsInfo(cmd: string): { texts: string[]; truncated: b
     // The line with its brace words expanded and zsh's forms read (altTexts, R3-7, R3-11, R3-12): each such reading
     // is a text of its own, so every reader judges it as typed, and its wrappers are followed too. Past altTexts' caps
     // the walk says it stopped early (fail closed).
-    walkAlts(cmd, 0, out);
+    walkAlts(cmd, 0, out, plain);
   } catch {
     // A reader fault keeps what was found and says the rest was not read: the callers treat that as too deeply
     // wrapped to check, never as "nothing nested".
     out.truncated = true;
   }
-  return { texts: out.texts, truncated: out.truncated };
+  return { texts: out.texts, truncated: out.truncated, crowded: out.crowded };
 }
 
 /**
  * The other readings of a shell text (altTexts: brace words expanded, zsh's forms), each a text of its own and walked
  * at `depth`, so a shell text inside a wrapper (`bash -c 'rm {-rf,~}'`, `eval 'noglob git push'`) is read that way
- * too. Past altTexts' caps the walk says it stopped early (fail closed).
+ * too. Past altTexts' caps the walk says it stopped early (fail closed). `plain`: the text with its placed heredoc
+ * bodies taken out (bodiesOut), on which the PowerShell readings are tested: a markdown code span or fence in a body
+ * (a line that ends in a backtick, `` g`it ``-like text, an `if (...) {` snippet) is data, not PowerShell (F1-44).
  */
-function walkAlts(text: string, depth: number, out: Collector): void {
+function walkAlts(text: string, depth: number, out: Collector, plain = text): void {
   const alts = altTexts(text);
   if (alts.truncated) out.truncated = true;
   for (const alt of alts.texts) {
@@ -76,10 +83,17 @@ function walkAlts(text: string, depth: number, out: Collector): void {
     for (const simple of readShell(alt)) walk(simple, depth, out);
   }
   // PowerShell's backtick escapes read out (powershellAlt, R3-41): `g`it push` is a git push there.
-  const ps = powershellAlt(text);
+  const ps = powershellAlt(text, plain);
   if (ps !== null && out.add(ps)) {
     for (const simple of readShell(ps)) walk(simple, depth, out);
     if (looksWindows(ps)) for (const simple of readShell(ps, true)) walk(simple, depth, out);
+  }
+  // A PowerShell statement's block that bash reads as part of a word (`if($x){git push}`, `& {git push}`): the line
+  // with every brace a command break (psStatementBlocks, F1-41).
+  const blocks = plain === text || PS_STATEMENT_BLOCK.test(plain) ? psStatementBlocks(text) : null;
+  if (blocks !== null && out.add(blocks)) {
+    for (const simple of readShell(blocks)) walk(simple, depth, out);
+    if (looksWindows(blocks)) for (const simple of readShell(blocks, true)) walk(simple, depth, out);
   }
 }
 
@@ -92,6 +106,8 @@ class Collector {
   readonly texts: string[] = [];
   /** Set when a text was dropped because the list was full, or a nested wrapper was past MAX_DEPTH. */
   truncated = false;
+  /** Set when a text was dropped because the list held MAX_TEXTS already (many texts, however shallow; F1-77). */
+  crowded = false;
   /**
    * Variables set or exported by earlier commands of the text (`export GIT_CONFIG_PARAMETERS=...; git p`, `P=push;
    * git --config-env=alias.p=P p`): git's aliases read them (gitAliasInner, R2-34). A child shell shares them too (fail
@@ -113,6 +129,7 @@ class Collector {
     if (!t || this.seen.has(t)) return false;
     if (this.full) {
       this.truncated = true;
+      this.crowded = true;
       return false;
     }
     this.seen.add(t);
@@ -138,8 +155,8 @@ interface BraceAt {
 const SEQ_NUM = /^([-+]?\d+)\.\.([-+]?\d+)(?:\.\.([-+]?\d+))?$/;
 const SEQ_CHAR = /^([A-Za-z])\.\.([A-Za-z])(?:\.\.([-+]?\d+))?$/;
 
-/** The words of a bash sequence expression (`1..3`, `a..e`, `01..10..2`), at most BRACE_WORDS_MAX; null when it is none. */
-function braceSequence(inner: string): string[] | null {
+/** The words of a bash sequence expression (`1..3`, `a..e`, `01..10..2`), at most `max`; null when it is none. */
+function braceSequence(inner: string, max = BRACE_WORDS_MAX): string[] | null {
   const n = SEQ_NUM.exec(inner);
   const ch = n ? null : SEQ_CHAR.exec(inner);
   const m = n ?? ch;
@@ -152,7 +169,7 @@ function braceSequence(inner: string): string[] | null {
   const out: string[] = [];
   const dir = from <= to ? 1 : -1;
   for (let v = from; dir > 0 ? v <= to : v >= to; v += dir * step) {
-    if (out.length >= BRACE_WORDS_MAX) break;
+    if (out.length >= max) break;
     if (!n) out.push(String.fromCharCode(v));
     else out.push(width ? `${v < 0 ? "-" : ""}${String(Math.abs(v)).padStart(width, "0")}` : String(v));
   }
@@ -164,7 +181,7 @@ function braceSequence(inner: string): string[] | null {
  * level, a comma (a list) or a sequence. A `${...}` is a parameter, not a list. `raw`: quotes and backslashes are
  * followed, so a quoted brace or comma counts for nothing.
  */
-function firstBrace(w: string, raw: boolean): BraceAt | null {
+function firstBrace(w: string, raw: boolean, max = BRACE_WORDS_MAX): BraceAt | null {
   // Unquoted characters of the word, by index: what counts as syntax.
   const plain: boolean[] = new Array(w.length).fill(true);
   if (raw) {
@@ -240,7 +257,7 @@ function firstBrace(w: string, raw: boolean): BraceAt | null {
       }
       return { start: i, end, alts };
     }
-    const seq = braceSequence(w.slice(i + 1, end));
+    const seq = braceSequence(w.slice(i + 1, end), max);
     if (seq) return { start: i, end, alts: seq };
   }
   return null;
@@ -256,26 +273,57 @@ function firstBrace(w: string, raw: boolean): BraceAt | null {
  * which can only show it more commands). At most BRACE_WORDS_MAX results.
  */
 export function braceExpand(word: string, raw = false): string[] | null {
+  return braceWords(word, raw, BRACE_WORDS_MAX)?.words ?? null;
+}
+
+/**
+ * braceExpand with whether it stopped before bash would (`truncated`): past BRACE_WORDS_MAX words (a word that makes
+ * exactly BRACE_WORDS_MAX words is complete, F1-3 and F1-25), or with a brace list still unexpanded past
+ * BRACE_DEPTH_MAX lists or BRACE_STEPS_MAX steps (`{,{,{,...cmd}}}` 33 deep, F1-12; bash expands any depth). A cut
+ * word is kept as far as it was expanded. Null as braceExpand.
+ */
+export function braceExpandInfo(word: string, raw = false): { words: string[]; truncated: boolean } | null {
+  const all = braceWords(word, raw, BRACE_WORDS_MAX + 1);
+  if (!all) return null;
+  return all.words.length > BRACE_WORDS_MAX ? { words: all.words.slice(0, BRACE_WORDS_MAX), truncated: true } : { words: all.words, truncated: all.cut };
+}
+
+/**
+ * Expansion steps braceWords takes for one word. A word whose lists make only empty words (`{,}{,}{,}...`, every
+ * result dropped) would otherwise take 2^BRACE_DEPTH_MAX steps; BRACE_WORDS_MAX words BRACE_DEPTH_MAX lists deep take
+ * about 2,100.
+ */
+const BRACE_STEPS_MAX = 4096;
+
+/** The body of braceExpand: at most `max` words, and whether a list was left unexpanded (depth or step cap). */
+function braceWords(word: string, raw: boolean, max: number): { words: string[]; cut: boolean } | null {
   if (typeof word !== "string" || !word.includes("{")) return null;
-  const first = firstBrace(word, raw);
+  const first = firstBrace(word, raw, max);
   if (!first) return null;
   const out: string[] = [];
+  let steps = 0;
+  let cut = false;
   const expand = (w: string, at: BraceAt | null, depth: number): void => {
-    if (out.length >= BRACE_WORDS_MAX) return;
-    if (!at || depth >= BRACE_DEPTH_MAX) {
+    if (out.length >= max) return;
+    // Past either cap the word is kept as far as it was expanded, and the reading says it was cut.
+    if (at && (depth >= BRACE_DEPTH_MAX || ++steps > BRACE_STEPS_MAX)) {
+      cut = true;
+      at = null;
+    }
+    if (!at) {
       if (w !== "") out.push(w);
       return;
     }
     const pre = w.slice(0, at.start);
     const post = w.slice(at.end + 1);
     for (const alt of at.alts) {
-      if (out.length >= BRACE_WORDS_MAX) return;
+      if (out.length >= max || steps > BRACE_STEPS_MAX) return;
       const next = pre + alt + post;
-      expand(next, firstBrace(next, raw), depth + 1);
+      expand(next, firstBrace(next, raw, max), depth + 1);
     }
   };
   expand(word, first, 0);
-  return out;
+  return { words: out, cut };
 }
 
 // ---- Reading a shell command line ----------------------------------------------------------------------------------
@@ -294,6 +342,18 @@ interface Simple {
   group?: Simple[];
   /** Read inside arithmetic (`(( ... ))`, `for (( ... ))`): bash evaluates its words as an expression (arithInners). */
   arith?: true;
+  /**
+   * Read inside a `[[ ... ]]`, which readShell splits at its `&&`, `||` and parentheses: each of its words is an operand
+   * of the test (arithInners, F1-54).
+   */
+  cond?: true;
+  /**
+   * Read where the readers that split a line into commands (splitOps, gateSegments) do not split it: inside a backtick
+   * substitution, a `$(...)` within double quotes, a funsub `${ ...; }`, a backtick in a `${...}`, or a substitution in
+   * a heredoc body, and anything inside those (F1-33). sourcedTexts leaves these out, so its k-th entry is the k-th
+   * `source` command such a reader sees.
+   */
+  hidden?: true;
 }
 
 /** Commands of one `{ ...; }` group readShell keeps for its output. */
@@ -340,6 +400,10 @@ interface Frame {
   subs: number[];
   /** The commands of a subshell that just closed, for a `|` right after its `)`: they make the pipe's input (R3-53). */
   closed: Simple[] | null;
+  /** `[[ ... ]]` tests open in this frame: the commands read until their `]]` are its operands (Simple.cond, F1-54). */
+  cond: number;
+  /** The commands of this frame are Simple.hidden: a `$(...)` opened within double quotes, or inside such a frame. */
+  hidden: boolean;
 }
 
 /** What readShell could not read the way every shell does; nestedCommandsInfo then also reads each line on its own. */
@@ -350,6 +414,34 @@ interface ReadInfo {
    * line break (shells read it differently), or a quote or substitution still open at the end.
    */
   open: boolean;
+  /**
+   * Where the heredoc bodies of the text read at depth 0 lie, each placed body from its first line through its
+   * terminator line ([start, end) in the text), when the caller wants them: a body is data unless a program reads it,
+   * so a Windows-looking line inside one (a markdown span or fence that ends in a backtick) does not make the whole
+   * text read the Windows way (bodiesOut, F1-44).
+   */
+  bodies?: [number, number][];
+}
+
+/**
+ * `text` with the spans of its placed heredoc bodies (ReadInfo.bodies, from readShell(text, false, 0, info)) taken out,
+ * or as written when a heredoc was not placed the way every shell reads it (ReadInfo.open, heredocUnsure): fail closed.
+ */
+function withoutBodies(text: string, info: ReadInfo): string {
+  return info.open || heredocUnsure(text) ? text : bodiesOut(text, info.bodies);
+}
+
+/** `text` with the spans of placed heredoc bodies (ReadInfo.bodies) taken out. */
+function bodiesOut(text: string, spans: readonly [number, number][] | undefined): string {
+  if (!spans?.length) return text;
+  let out = "";
+  let at = 0;
+  for (const [s, e] of [...spans].sort((a, b) => a[0] - b[0])) {
+    if (s < at) continue;
+    out += text.slice(at, s);
+    at = e;
+  }
+  return out + text.slice(at);
 }
 
 interface PendingHeredoc {
@@ -540,6 +632,8 @@ interface ExpansionFrame {
    * closes at a `}` in command position; `brace`: `${...}`; `tick`: a backtick substitution; `bracket`: `$[...]`.
    */
   kind: "paren" | "funsub" | "brace" | "tick" | "bracket";
+  /** The index of its `$` (or backtick): where the memo records its end (TextMemo, F1-1). */
+  start: number;
   quote: null | "'" | '"';
   depth: number;
   track: CaseTrack | null;
@@ -578,41 +672,56 @@ export function funsubText(text: string, at: number, end: number): string {
  * `$[1<<2]`) is a shift. A backtick substitution ends at the next backtick that is not escaped, as bash reads it.
  * bash 5.3's `${ cmd; }` and `${| cmd; }` (funsubAt) are read as a `$(...)` that ends at a `}` in command position
  * (R3-8). `text.length` when it never closes (bash refuses such a line).
+ *
+ * Every expansion that closes is recorded in the text's memo (TextMemo), with the heredocs it hands up, and a later
+ * reading of the same text skips one it already read: an expansion's reading depends on nothing outside it. Without
+ * that, each nesting level read all the levels inside it again (F1-1).
  */
 export function expansionEnd(text: string, at: number): number {
+  const memo = textMemo(text);
+  const known = memo.ends.get(at);
+  if (known !== undefined) return known.end;
   const stack: ExpansionFrame[] = [];
-  const open = (kind: ExpansionFrame["kind"]): ExpansionFrame => {
+  const open = (kind: ExpansionFrame["kind"], start: number): ExpansionFrame => {
     const command = kind === "paren" || kind === "funsub";
-    const f: ExpansionFrame = { kind, quote: null, depth: 0, track: command ? newCaseTrack() : null, arith: 0, heredocs: [], braces: 0 };
+    const f: ExpansionFrame = { kind, start, quote: null, depth: 0, track: command ? newCaseTrack() : null, arith: 0, heredocs: [], braces: 0 };
     stack.push(f);
     return f;
   };
-  /** Close the frame on top; its heredocs not read yet move to a `$(...)` around it (bash reads them at that one's line break). */
-  const close = (): void => {
+  /**
+   * Close the frame on top, whose closing character is at `end`; its heredocs not read yet move to a `$(...)` around it
+   * (bash reads them at that one's line break). The memo keeps where it closed and what it handed up.
+   */
+  const close = (end: number): void => {
     const done = stack.pop() as ExpansionFrame;
+    memo.ends.set(done.start, { end, heredocs: [...done.heredocs] });
+    handUp(done.heredocs);
+  };
+  /** Heredocs of a closed frame to the frame on top, when that is a `$(...)` or a funsub. */
+  const handUp = (heredocs: readonly ExpansionHeredoc[]): void => {
     const up = stack[stack.length - 1];
-    if (up && (up.kind === "paren" || up.kind === "funsub") && done.heredocs.length) up.heredocs.push(...done.heredocs);
+    if (up && (up.kind === "paren" || up.kind === "funsub") && heredocs.length) up.heredocs.push(...heredocs);
   };
   /** Open the substitution or expansion whose `$` (or backtick) is at `k`; returns the index after its opening characters. */
   const openAt = (k: number): number => {
     if (text[k] === "`") {
-      open("tick");
+      open("tick", k);
       return k + 1;
     }
     const n = text[k + 1];
     if (funsubAt(text, k)) {
-      open("funsub");
+      open("funsub", k);
       return k + (text[k + 2] === "|" ? 3 : 2);
     }
     if (n === "{") {
-      open("brace");
+      open("brace", k);
       return k + 2;
     }
     if (n === "[") {
-      open("bracket");
+      open("bracket", k);
       return k + 2;
     }
-    const f = open("paren");
+    const f = open("paren", k);
     // `$((`: arithmetic (a `<<` inside is a shift); its parentheses are counted as before. One bash does not close with
     // `))` is a `$(` whose first command is a subshell (arithmeticAt, R3-25).
     if (text[k + 2] === "(" && arithmeticAt(text, k + 1)) {
@@ -659,7 +768,7 @@ export function expansionEnd(text: string, at: number): number {
       if (c === "\\") i += 2;
       else {
         if (c === "`") {
-          close();
+          close(i);
           if (!stack.length) return i;
         }
         i++;
@@ -676,7 +785,7 @@ export function expansionEnd(text: string, at: number): number {
       // `{ ...; }` group opened inside it.
       if (f.kind === "funsub" && f.track.cmdPos && c === "}") {
         if (f.braces === 0) {
-          close();
+          close(i);
           if (!stack.length) return i;
           i++;
           continue;
@@ -694,6 +803,13 @@ export function expansionEnd(text: string, at: number): number {
       continue;
     }
     if (c === "`" || (c === "$" && (text[i + 1] === "(" || text[i + 1] === "{" || text[i + 1] === "["))) {
+      // One already read (by arithmeticAt, or an earlier call): skipped as if read again, its heredocs handed up.
+      const seen = memo.ends.get(i);
+      if (seen !== undefined) {
+        handUp(seen.heredocs);
+        i = seen.end + 1;
+        continue;
+      }
       i = openAt(i);
       continue;
     }
@@ -750,7 +866,7 @@ export function expansionEnd(text: string, at: number): number {
         if (f.arith > 0) f.arith--;
         if (f.depth > 0) f.depth--;
         else if (f.kind === "paren") {
-          close();
+          close(i);
           if (!stack.length) return i;
         }
       }
@@ -759,12 +875,12 @@ export function expansionEnd(text: string, at: number): number {
       else if (c === "]") {
         if (f.depth > 0) f.depth--;
         else {
-          close();
+          close(i);
           if (!stack.length) return i;
         }
       }
     } else if (c === "}") {
-      close();
+      close(i);
       if (!stack.length) return i;
     }
     i++;
@@ -778,8 +894,47 @@ export function expansionEnd(text: string, at: number): number {
  * another `)` comes right after it. Otherwise it is two subshells (`((echo a); cat <<EOF`) or, after a `$`, a command
  * substitution that starts with a subshell (`$((rm -rf ~) )`), and a `<<` inside is a heredoc opener (R3-23, R3-25).
  * True when the text ends first (bash refuses the line; read as arithmetic, as before).
+ *
+ * arithmeticAt and expansionEnd call each other (an expansion inside the `((` is skipped with expansionEnd, whose
+ * `$((` asks arithmeticAt again), so without a memo each nested `$((` doubled the work: 22 levels took seconds, past
+ * the hook's time limit, and the hook let the call through (F1-1). Each answer is kept in the text's memo (TextMemo).
  */
 export function arithmeticAt(text: string, at: number): boolean {
+  const memo = textMemo(text);
+  const known = memo.arith.get(at);
+  if (known !== undefined) return known;
+  const answer = arithmeticScan(text, at);
+  memo.arith.set(at, answer);
+  return answer;
+}
+
+/**
+ * What arithmeticAt and expansionEnd found in one text, by index: whether the `((` there is arithmetic, and where the
+ * expansion that starts there closes with the heredocs it hands up when it closes. Both are pure functions of the text,
+ * so an answer never goes stale.
+ */
+interface TextMemo {
+  readonly arith: Map<number, boolean>;
+  readonly ends: Map<number, { readonly end: number; readonly heredocs: readonly ExpansionHeredoc[] }>;
+}
+/** Texts whose memo is kept: a reading nests in one text, and a few readers alternate between texts. */
+const MEMO_TEXTS = 8;
+/** The memo of each text read last; the oldest text is dropped first. */
+const textMemos = new Map<string, TextMemo>();
+
+/** The memo of `text`, made empty when it is not kept. */
+function textMemo(text: string): TextMemo {
+  let memo = textMemos.get(text);
+  if (memo === undefined) {
+    if (textMemos.size >= MEMO_TEXTS) textMemos.delete(textMemos.keys().next().value as string);
+    memo = { arith: new Map(), ends: new Map() };
+    textMemos.set(text, memo);
+  }
+  return memo;
+}
+
+/** arithmeticAt without its memo. */
+function arithmeticScan(text: string, at: number): boolean {
   let depth = 1;
   let quote: null | "'" | '"' = null;
   for (let k = at + 2; k < text.length; k++) {
@@ -941,6 +1096,111 @@ const ALT_LEADS: ReadonlySet<string> = new Set(["if", "then", "elif", "else", "d
 const ZSH_HEADS: ReadonlySet<string> = new Set(["while", "until", "if", "elif", "for", "foreach", "select", "repeat"]);
 /** The closing delimiter of a zsh glob qualifier `e` string for an opening one (any other character closes itself). */
 const QUAL_CLOSE: Readonly<Record<string, string>> = { "[": "]", "{": "}", "<": ">", "(": ")" };
+/** Reserved words whose condition zsh may end with a `[[ ... ]]` and follow with the body directly (`if [[ c ]] cmd`, F1-9). */
+const ZSH_COND_HEADS: ReadonlySet<string> = new Set(["if", "elif", "while", "until"]);
+
+/** The index after the quote, escape or nothing at `j` in `s`: a quoted string is skipped whole (unclosed: to the end). */
+function skipQuoted(s: string, j: number): number {
+  const c = s[j];
+  if (c === "\\") return Math.min(j + 2, s.length);
+  if (c === "'") {
+    const e = s.indexOf("'", j + 1);
+    return e < 0 ? s.length : e + 1;
+  }
+  if (c === '"') {
+    let k = j + 1;
+    while (k < s.length && s[k] !== '"') k += s[k] === "\\" ? 2 : 1;
+    return Math.min(k + 1, s.length);
+  }
+  return j;
+}
+
+/**
+ * The index of the `)` that closes the zsh glob qualifier opened at `at` in `text`, as zsh's lexer ends the word: quoted
+ * strings and escapes are skipped and inner parentheses counted, so code holding a `)` (`*(e:'reply=(x)':)`, the zsh
+ * manual's own form) stays inside (F1-10). -1 when it does not close.
+ */
+function qualifierEnd(text: string, at: number): number {
+  let depth = 1;
+  for (let j = at + 1; j < text.length; ) {
+    const c = text[j];
+    if (c === "\\" || c === "'" || c === '"') {
+      j = skipQuoted(text, j);
+      continue;
+    }
+    if (c === "(") depth++;
+    else if (c === ")" && --depth === 0) return j;
+    j++;
+  }
+  return -1;
+}
+
+/** `s` with one layer of shell quoting removed, as zsh removes it from a glob qualifier's code before it runs it. */
+function unquoteOnce(s: string): string {
+  let out = "";
+  for (let j = 0; j < s.length; ) {
+    const c = s[j];
+    if (c === "\\") {
+      out += s.slice(j + 1, j + 2);
+      j += 2;
+    } else if (c === "'") {
+      const e = skipQuoted(s, j);
+      out += s.slice(j + 1, s[e - 1] === "'" && e - 1 > j ? e - 1 : e);
+      j = e;
+    } else if (c === '"') {
+      let k = j + 1;
+      for (; k < s.length && s[k] !== '"'; k++) {
+        if (s[k] === "\\" && k + 1 < s.length && '"\\$`'.includes(s[k + 1])) k++;
+        out += s[k];
+      }
+      j = k + 1;
+    } else {
+      out += c;
+      j++;
+    }
+  }
+  return out;
+}
+
+/**
+ * The code of every `e` (and `oe`/`Oe`) string in the text of one zsh glob qualifier (between its parentheses), in
+ * order: the first character after the `e` opens it, and it ends at the matching delimiter outside quotes (the last one
+ * when no unquoted one follows, fail closed), with one layer of quoting removed (F1-10). Several strings in one
+ * qualifier (`*(e:a:e:b:)`) are each read.
+ */
+function qualifierCodes(q: string): string[] {
+  const codes: string[] = [];
+  for (let j = 0; j < q.length; ) {
+    const c = q[j];
+    if (c === "\\" || c === "'" || c === '"') {
+      j = skipQuoted(q, j);
+      continue;
+    }
+    const d = q[j + 1];
+    if (c !== "e" || d === undefined || /[\sA-Za-z0-9'"\\]/.test(d)) {
+      j++;
+      continue;
+    }
+    const shut = QUAL_CLOSE[d] ?? d;
+    let end = -1;
+    for (let k = j + 2; k < q.length; ) {
+      if (q[k] === "\\" || q[k] === "'" || q[k] === '"') {
+        k = skipQuoted(q, k);
+        continue;
+      }
+      if (q[k] === shut) {
+        end = k;
+        break;
+      }
+      k++;
+    }
+    if (end < 0) end = q.lastIndexOf(shut) > j + 1 ? q.lastIndexOf(shut) : q.length;
+    const code = unquoteOnce(q.slice(j + 2, end));
+    if (code.trim()) codes.push(code);
+    j = end + 1;
+  }
+  return codes;
+}
 
 /**
  * The other readings of a command line a gate must also judge, as texts (none when they read as the line does):
@@ -967,7 +1227,48 @@ export function altTexts(cmd: string): { texts: string[]; truncated: boolean } {
     const zsh = altRewrite(cmd, true, 0, state);
     if (zsh !== cmd && zsh !== bash) texts.push(zsh);
   }
+  const heredocs = zshHeredocText(cmd);
+  if (heredocs !== null && !texts.includes(heredocs)) texts.push(heredocs);
   return { texts, truncated: state.truncated };
+}
+
+/** Heredoc openers zshHeredocText follows in one text; the ones after it are left as written. */
+const ZSH_HEREDOCS_MAX = 64;
+
+/**
+ * The text read the way zsh and bash 3.2 end a heredoc inside `$( )`: only at a line that is exactly its delimiter.
+ * bash 5 also ends one at a body line that starts with the delimiter and has a `)` later on it (`EOF)"; it's`), and the
+ * readers here follow bash 5 (expansionEnd, readShell, the outbound and gate readers); zsh keeps that line as body
+ * text and runs what follows the exact delimiter line (`EOF` then `)" && git push`, F1-24). Each such line that comes
+ * before a line exactly the delimiter is given a leading blank: no shell ends a body there then, and on a command line
+ * a leading blank changes nothing, so the readers read the body as zsh does. Null when no line changes. A `<<` inside
+ * quotes counts as an opener too, which only adds a reading.
+ */
+function zshHeredocText(cmd: string): string | null {
+  if (!cmd.includes("<<") || !cmd.includes("\n") || !cmd.includes(")")) return null;
+  const lines = cmd.split("\n");
+  const marked = new Set<number>();
+  let openers = 0;
+  for (let li = 0; li < lines.length && openers < ZSH_HEREDOCS_MAX; li++) {
+    const line = lines[li];
+    for (let i = line.indexOf("<<"); i >= 0 && openers < ZSH_HEREDOCS_MAX; i = line.indexOf("<<", i + 2)) {
+      if (line[i + 2] === "<") {
+        i++;
+        continue;
+      }
+      const w = heredocWord(line, i + 2);
+      if (w === null || w.unsure || !w.delim) continue;
+      openers++;
+      const body = (s: string): string => (w.dash ? s.replace(/^\t+/, "") : s);
+      let end = -1;
+      for (let k = li + 1; k < lines.length && end < 0; k++) if (body(lines[k]) === w.delim) end = k;
+      for (let k = li + 1; k < end; k++) {
+        const s = body(lines[k]);
+        if (s.startsWith(w.delim) && s.includes(")", w.delim.length)) marked.add(k);
+      }
+    }
+  }
+  return marked.size ? lines.map((l, k) => (marked.has(k) ? ` ${l}` : l)).join("\n") : null;
 }
 
 /** One pass of altTexts over `text`: `zsh` reads a `${...}` inside double quotes the zsh way. */
@@ -978,6 +1279,11 @@ function altRewrite(text: string, zsh: boolean, depth: number, state: { braces: 
   let head = false;
   let skipCount = false;
   let redirTarget = false;
+  // zsh's short if, while and until (F1-9): `condHead` after the reserved word, `inCond` inside its `[[ ... ]]`,
+  // `condEnd` right after the `]]`, where a word that is not `;`, a newline, `&&` or `||` starts the body.
+  let condHead = false;
+  let inCond = false;
+  let condEnd = false;
   const pending: { delim: string; dash: boolean; quoted: boolean }[] = [];
   const inner = (body: string): string => (depth < ALT_DEPTH_MAX ? altRewrite(body, zsh, depth + 1, state) : body);
   /** A double-quoted string from `at` (its opening quote): copied, a zsh `${...}` rewritten, `$(...)` rewritten. Returns the index after it. */
@@ -1105,6 +1411,9 @@ function altRewrite(text: string, zsh: boolean, depth: number, state: { braces: 
       cmdPos = true;
       head = false;
       redirTarget = false;
+      condHead = false;
+      inCond = false;
+      condEnd = false;
       if (pending.length) {
         // Heredoc bodies are copied as they are, each up to a line that is exactly its delimiter. One with no
         // terminator is no body Align can place: the lines after it are read as commands.
@@ -1147,24 +1456,25 @@ function altRewrite(text: string, zsh: boolean, depth: number, state: { braces: 
       continue;
     }
     if (c === "(" && i > 0 && !WORD_BREAK.has(text[i - 1])) {
-      // A zsh glob qualifier glued to a word (`*(e:'cmd':)`, `*(.e[cmd])`): its `e` string is code zsh runs.
-      const close = text.indexOf(")", i + 1);
-      const q = close < 0 ? "" : text.slice(i + 1, close);
-      const m = /^[^'"e]*e([^\sA-Za-z0-9])/.exec(q);
-      if (m) {
-        const open = q.indexOf(m[1], q.indexOf("e"));
-        const shut = QUAL_CLOSE[m[1]] ?? m[1];
-        let end = q.indexOf(shut, open + 1);
-        // The code may hold the closing delimiter inside quotes (`e:'a:b':`): take the last one before the `)`.
-        if (shut === m[1]) end = q.lastIndexOf(shut);
-        if (end > open) {
-          let code = q.slice(open + 1, end);
-          if (/^'[^']*'$/.test(code) || /^"[^"]*"$/.test(code)) code = code.slice(1, -1);
-          out += ` ; ${code} ; `;
-          i = close + 1;
-          continue;
-        }
+      // A zsh glob qualifier glued to a word (`*(e:'cmd':)`, `*(.e[cmd])`): each `e` string in it is code zsh runs. The
+      // qualifier ends where zsh's lexer ends it, past quotes and inner parentheses (qualifierEnd, F1-10).
+      const close = qualifierEnd(text, i);
+      const codes = close < 0 ? [] : qualifierCodes(text.slice(i + 1, close));
+      if (codes.length) {
+        out += ` ; ${codes.map((code) => inner(code)).join(" ; ")} ; `;
+        i = close + 1;
+        continue;
       }
+    }
+    // `&&` and `||` keep a zsh condition going (`if [[ a ]] && [[ b ]] cmd`); inside `[[ ... ]]` they are test operators.
+    if ((c === "&" || c === "|") && text[i + 1] === c) {
+      out += c + c;
+      i += 2;
+      cmdPos = true;
+      head = false;
+      redirTarget = false;
+      condEnd = false;
+      continue;
     }
     if (c === ";" || c === "&" || c === "|" || c === "(" || c === ")") {
       out += c;
@@ -1172,6 +1482,12 @@ function altRewrite(text: string, zsh: boolean, depth: number, state: { braces: 
       cmdPos = true;
       head = false;
       redirTarget = false;
+      condEnd = false;
+      // A parenthesis inside `[[ ... ]]` groups the test; any other operator ends the condition.
+      if (!(inCond && (c === "(" || c === ")"))) {
+        condHead = false;
+        inCond = false;
+      }
       continue;
     }
     if (c === "<" || c === ">") {
@@ -1194,6 +1510,19 @@ function altRewrite(text: string, zsh: boolean, depth: number, state: { braces: 
       out += " ".repeat(raw.length);
       continue;
     }
+    // zsh's short if, while and until: a word right after the `]]` that ends the condition starts the body (`if [[ c ]]
+    // cmd`, `while [[ c ]] cmd`, `if [[ c ]] then cmd; fi`), which bash would read as more words of the test (F1-9).
+    if (condEnd) {
+      condEnd = false;
+      condHead = false;
+      head = false;
+      out += "; ";
+      cmdPos = true;
+    }
+    if (inCond && w.raw === "]]") {
+      inCond = false;
+      condEnd = true;
+    } else if (cmdPos && condHead && w.raw === "[[") inCond = true;
     if (cmdPos) {
       if (ZSH_PRECOMMANDS.has(raw)) {
         out += " ".repeat(raw.length);
@@ -1218,17 +1547,20 @@ function altRewrite(text: string, zsh: boolean, depth: number, state: { braces: 
     }
     if (w.masked.includes("{") && raw !== "{" && raw !== "}") {
       const m = w.masked;
-      const alts = state.braces < ALT_BRACE_WORDS_MAX ? braceExpand(m, true) : null;
-      if (alts && !(alts.length === 1 && alts[0] === m)) {
+      const info = state.braces < ALT_BRACE_WORDS_MAX ? braceExpandInfo(m, true) : null;
+      const alts = info?.words ?? null;
+      if (info && alts && !(alts.length === 1 && alts[0] === m)) {
         state.braces++;
-        // Cut at BRACE_WORDS_MAX: a list may hide a word past it; a sequence makes more of the same pattern only.
-        if (alts.length >= BRACE_WORDS_MAX && braceExpand(m.replace(/\{[-+]?\w+\.\.[-+]?\w+(?:\.\.[-+]?\d+)?\}/g, "0"), true) !== null) state.truncated = true;
+        // Cut past BRACE_WORDS_MAX words (exactly that many is complete, F1-25) or with a list left unexpanded past
+        // the depth or step cap (F1-12): a list may hide a word there; a sequence makes more of the same pattern only.
+        if (info.truncated && braceExpand(m.replace(/\{[-+]?\w+\.\.[-+]?\w+(?:\.\.[-+]?\d+)?\}/g, "0"), true) !== null) state.truncated = true;
         raw = alts.map((a) => a.replace(/\u0001(\d+)\u0002/g, (_, n: string) => w.subs[Number(n)] ?? "")).join(" ");
       } else if (state.braces >= ALT_BRACE_WORDS_MAX && braceExpand(m, true) !== null) state.truncated = true;
     }
     out += raw;
     const plain = w.raw;
     if (cmdPos && ZSH_HEADS.has(plain)) head = true;
+    if (cmdPos && ZSH_COND_HEADS.has(plain)) condHead = true;
     cmdPos = cmdPos && (ALT_LEADS.has(plain) || ASSIGN.test(plain));
   }
   return out;
@@ -1361,13 +1693,14 @@ function looksWindows(text: string): boolean {
  * one is (a heredoc body's or a `${...}`'s substitution is read as a text of its own); past MAX_READ_DEPTH it throws, and
  * nestedCommandsInfo reports the walk as truncated (fail closed).
  */
-function readShell(text: string, literal = false, depth = 0, info: ReadInfo | null = null): Simple[] {
+function readShell(text: string, literal = false, depth = 0, info: ReadInfo | null = null, hide = false): Simple[] {
   if (depth > MAX_READ_DEPTH) throw new Error("substitutions nested too deep to read");
   const done: Simple[] = [];
   const newCmd = (pipeIn: Simple | null = null): Simple => ({ words: [], raws: [], stdin: null, pipeIn });
-  const frame = (kind: Frame["kind"], open: number, arith = 0): Frame => ({
+  // `hidden`: the frame's commands are Simple.hidden (a `$(...)` in double quotes, or one inside a hidden frame).
+  const frame = (kind: Frame["kind"], open: number, arith = 0, hidden = false): Frame => ({
     cmd: newCmd(), word: "", started: false, quote: null, kind, open, hereString: false, skipTarget: false, made: [], wstart: open + 1, arith, track: newCaseTrack(), own: [], moved: [],
-    subs: [], closed: null,
+    subs: [], closed: null, cond: 0, hidden: hide || hidden,
   });
   /** Close the substitution frame `f` and return the one around it; heredocs it has not read move up (R3-19). */
   const closeFrame = (): Frame => {
@@ -1394,8 +1727,16 @@ function readShell(text: string, literal = false, depth = 0, info: ReadInfo | nu
         f.cmd.stdin = f.word;
         f.hereString = false;
       } else {
+        const raw = text.slice(f.wstart, Math.max(f.wstart, pos));
+        // An unquoted `[[` where a command starts opens a test whose operands run to its `]]`, across the `&&`, `||`
+        // and parentheses that split it here (F1-54).
+        if (f.cond > 0) f.cmd.cond = true;
+        if (raw === "[[" && f.cmd.words.every((w) => KEYWORDS.has(w))) {
+          f.cond++;
+          f.cmd.cond = true;
+        } else if (raw === "]]" && f.cond > 0) f.cond--;
         f.cmd.words.push(f.word);
-        f.cmd.raws?.push(text.slice(f.wstart, Math.max(f.wstart, pos)));
+        f.cmd.raws?.push(raw);
       }
     }
     f.word = "";
@@ -1434,6 +1775,7 @@ function readShell(text: string, literal = false, depth = 0, info: ReadInfo | nu
     f.closed = null;
     if (had) {
       if (f.arith > 0) f.cmd.arith = true;
+      if (f.hidden) f.cmd.hidden = true;
       done.push(f.cmd);
       f.made.push(f.cmd);
     }
@@ -1452,6 +1794,7 @@ function readShell(text: string, literal = false, depth = 0, info: ReadInfo | nu
     while (due.length) {
       const h = due.shift()!;
       const lines: string[] = [];
+      const bodyStart = i;
       let closed = false;
       let resume = -1;
       while (i <= text.length) {
@@ -1484,9 +1827,10 @@ function readShell(text: string, literal = false, depth = 0, info: ReadInfo | nu
         if (read.next > text.length) break;
       }
       if (!closed && info) info.open = true;
+      else if (closed && resume < 0 && depth === 0 && info?.bodies) info.bodies.push([bodyStart, i]);
       h.target.stdin = lines.join("\n");
       // An unquoted delimiter: bash runs the body's substitutions, whatever quotes it holds (`don't`, then `$(cmd)`).
-      if (h.expands && !literal) for (const inner of heredocSubstitutions(h.target.stdin)) done.push(...readShell(inner, literal, depth + 1, info));
+      if (h.expands && !literal) for (const inner of heredocSubstitutions(h.target.stdin)) done.push(...readShell(inner, literal, depth + 1, info, true));
       if (resume >= 0) {
         // The rest of the line is shell text of this frame; heredocs still due wait for its next line break.
         f.moved.unshift(...due.splice(0));
@@ -1502,21 +1846,24 @@ function readShell(text: string, literal = false, depth = 0, info: ReadInfo | nu
    */
   const tick = (at: number, dquoted: boolean): { value: string; end: number } => {
     const end = Math.min(expansionEnd(text, at), text.length);
-    const made = readShell(backtickText(text.slice(at + 1, end), dquoted), literal, depth + 1, info);
+    const made = readShell(backtickText(text.slice(at + 1, end), dquoted), literal, depth + 1, info, true);
     done.push(...made);
     const out = made.length === 1 ? staticOutput(made[0]) : null;
     return { value: out === null ? text.slice(at, end + 1) : out.replace(/\n+$/, ""), end };
   };
   /**
    * A `${...}` or `$[...]` at `at`: the commands of the substitutions inside it are read (they run); a funsub's own text
-   * is a command line (`${ cmd; }`, R3-8). Returns the index of its `}` or `]`.
+   * is a command line (`${ cmd; }`, R3-8). Returns the index of its `}` or `]`. `dquoted`: it is within double quotes,
+   * where the line splitters split none of its substitutions (Simple.hidden).
    */
-  const param = (at: number): number => {
+  const param = (at: number, dquoted: boolean): number => {
     const end = Math.min(expansionEnd(text, at), text.length);
     const inner = (k: number, close: number): string => (text[k] === "`" ? text.slice(k + 1, close) : funsubAt(text, k) ? funsubText(text, k, close) : text.slice(k + 2, close));
-    if (funsubAt(text, at)) done.push(...readShell(inner(at, end), literal, depth + 1, info));
+    if (funsubAt(text, at)) done.push(...readShell(inner(at, end), literal, depth + 1, info, true));
     else {
-      for (const k of expansionStarts(text, at + 2, end)) done.push(...readShell(inner(k, expansionEnd(text, k)), literal, depth + 1, info));
+      for (const k of expansionStarts(text, at + 2, end)) {
+        done.push(...readShell(inner(k, expansionEnd(text, k)), literal, depth + 1, info, dquoted || f.hidden || text[k] === "`" || funsubAt(text, k)));
+      }
     }
     return end;
   };
@@ -1541,14 +1888,14 @@ function readShell(text: string, literal = false, depth = 0, info: ReadInfo | nu
         } else f.word += c;
       } else if (c === "$" && (text[i + 1] === "{" || text[i + 1] === "[") && !literal) {
         // `"${x:-"it's"}"`: a `${...}` has quotes of its own; `$[...]` is arithmetic, where `<<` is a shift (R3-16).
-        const end = param(i);
+        const end = param(i, true);
         f.word += text.slice(i, end + 1);
         i = end;
       } else if (c === "$" && text[i + 1] === "(" && stack.length < MAX_FRAMES) {
         stack.push(f);
         // `"$((1<<2))"`: arithmetic, where `<<` is a shift.
         const arith = text[i + 2] === "(" && arithmeticAt(text, i + 1) ? 1 : 0;
-        f = frame("paren", i, arith);
+        f = frame("paren", i, arith, true);
         i += 1 + arith;
       } else if (c === "`") {
         const t = tick(i, true);
@@ -1596,7 +1943,7 @@ function readShell(text: string, literal = false, depth = 0, info: ReadInfo | nu
     if (c === "$" && (text[i + 1] === "{" || text[i + 1] === "[") && !literal) {
       // `${...}` and `$[...]` are one word; a `<<` inside is no heredoc (`${a[1<<2]}`, `$[1<<2]`, R3-16), and their
       // substitutions run.
-      const end = param(i);
+      const end = param(i, false);
       f.word += text.slice(i, end + 1);
       f.started = true;
       i = end;
@@ -1606,13 +1953,13 @@ function readShell(text: string, literal = false, depth = 0, info: ReadInfo | nu
       stack.push(f);
       // `$((...))` is arithmetic: a `<<` inside is a shift (`echo $((1<<2))`), never a heredoc.
       const arith = text[i + 2] === "(" && arithmeticAt(text, i + 1) ? 1 : 0;
-      f = frame("paren", i, arith);
+      f = frame("paren", i, arith, f.hidden);
       i += 1 + arith;
       continue;
     }
     if ((c === "<" || c === ">") && text[i + 1] === "(" && !f.word && !f.arith && stack.length < MAX_FRAMES) {
       stack.push(f);
-      f = frame("paren", i);
+      f = frame("paren", i, 0, f.hidden);
       i++;
       continue;
     }
@@ -1627,7 +1974,7 @@ function readShell(text: string, literal = false, depth = 0, info: ReadInfo | nu
     // substitution. Each still ends a command (fail closed: `((cmd); cmd)` is subshells when it is not arithmetic).
     // Case syntax (caseOp): a pattern's `)` and `;;`, `;&` or `;;&` end a command and close nothing; the `(` that may
     // open a pattern and a `|` between patterns separate words (R3-17).
-    if (f.arith === 0 && (c === ";" || c === "&" || c === "|" || c === "(" || c === ")" || c === "\n")) {
+    if (f.arith === 0 && (c === ";" || (c === "&" && text[i + 1] !== ">") || c === "|" || c === "(" || c === ")" || c === "\n")) {
       const skip = caseOp(text, i, f.track);
       if (skip) {
         if (c === "(" || c === "|") endWord();
@@ -1660,9 +2007,10 @@ function readShell(text: string, literal = false, depth = 0, info: ReadInfo | nu
       f.started = true;
       continue;
     }
-    // Redirections: `>`, `>>`, `<`, `2>&1`, `&>`, `<<EOF`, `<<<word`. The digits of an fd belong to the operator.
-    if (c === "<" || c === ">" || (c === "&" && text[i + 1] === ">" && !f.word)) {
-      const fd = /^\d+$/.test(f.word) && !f.started;
+    // Redirections: `>`, `>>`, `<`, `2>&1`, `&>`, `<<EOF`, `<<<word`. The digits of an fd belong to the operator. `&>`
+    // is one after a word too (`git&>/dev/null push` is `git push &>/dev/null` in bash and zsh, F1-6); its word is no fd.
+    if (c === "<" || c === ">" || (c === "&" && text[i + 1] === ">")) {
+      const fd = c !== "&" && /^\d+$/.test(f.word) && !f.started;
       const fdText = fd ? f.word : null;
       if (f.word && !fd) endWord();
       else {
@@ -2016,7 +2364,14 @@ function walk(simple: Simple, depth: number, out: Collector): void {
   const args = words.slice(at + 1);
   if (ENV_SETTERS.has(name)) out.noteEnv(args);
   const raws = rawList && rawList.length === words.length ? rawList.slice(at + 1) : null;
-  let inners = [...innerOf(name, args, simple, raws, words.slice(0, at), out.env), ...arithInners(words, at, simple.arith === true)];
+  let inners = [...innerOf(name, args, simple, raws, words.slice(0, at), out.env), ...arithInners(words, at, simple.arith === true, simple.cond === true)];
+  // A script block glued to the program word (`%{ git push }`, `ForEach-Object{`, `try{`): also read as the program
+  // given the block (psGluedBlock, F1-41).
+  const glued = psGluedBlock(words[at], rawList && rawList.length === words.length ? rawList[at] : null);
+  if (glued) {
+    const gRaws = raws && glued.restRaw !== null ? [glued.restRaw, ...raws] : null;
+    inners = [...inners, ...innerOf(progName(glued.name), [glued.rest, ...args], simple, gRaws, words.slice(0, at), out.env)];
+  }
   // A text read from stdin is read again with a plain echo's escapes decoded, as zsh prints them (stdinAlt, R2-36).
   const alt = inners.length ? stdinAlt(simple) : null;
   if (alt !== null) {
@@ -2025,7 +2380,7 @@ function walk(simple: Simple, depth: number, out: Collector): void {
   }
   if (out.full) {
     // Nothing more is collected: anything this command hands on is dropped, so say so.
-    if (inners.length) out.truncated = true;
+    if (inners.length) out.truncated = out.crowded = true;
     return;
   }
   if (depth >= MAX_DEPTH) {
@@ -2057,7 +2412,7 @@ function walk(simple: Simple, depth: number, out: Collector): void {
   try {
     for (const inner of inners) {
       if (out.full) {
-        out.truncated = true;
+        out.truncated = out.crowded = true;
         return;
       }
       if (inner.kind === "argv") {
@@ -2066,8 +2421,9 @@ function walk(simple: Simple, depth: number, out: Collector): void {
         walk({ words: inner.words, stdin: simple.stdin, pipeIn: simple.pipeIn }, depth + 1, out);
       } else if (inner.kind === "shell") {
         out.add(inner.text);
-        for (const s of readShell(inner.text)) walk(s, depth + 1, out);
-        walkAlts(inner.text, depth + 1, out);
+        const info: ReadInfo = { open: false, bodies: [] };
+        for (const s of readShell(inner.text, false, 0, info)) walk(s, depth + 1, out);
+        walkAlts(inner.text, depth + 1, out, withoutBodies(inner.text, info));
       } else {
         out.add(inner.text);
         for (const command of codeCommands(inner.text, inner.lang)) {
@@ -2105,19 +2461,23 @@ const SUBSCRIPTED = /^[A-Za-z_][A-Za-z0-9_]*\[/;
  * `[[ -v 'a[$(cmd)]' ]]`, `declare -i x='$(cmd)'`, `read 'a[$(cmd)]'`, `printf -v 'a[$(cmd)]' x`, `a['$(cmd)']=1` and
  * `(( 'a[$(cmd)]' ))` (`arith`: the command was read inside arithmetic) run cmd although its quotes keep it from the
  * shell's own reading. Each is a shell text of its own. The words have their
- * quotes removed: an unquoted substitution is read twice (the texts are kept once).
+ * quotes removed: an unquoted substitution is read twice (the texts are kept once). `cond`: the command is a piece of
+ * a `[[ ... ]]` that readShell split at `&&`, `||` or a parenthesis, so every word of it is an operand of the test
+ * (`[[ 1 -eq 1 && 'a[$(cmd)]' -gt 0 ]]`, F1-54).
  */
-function arithInners(words: readonly string[], at: number, arith = false): Inner[] {
+function arithInners(words: readonly string[], at: number, arith = false, cond = false): Inner[] {
   const name = progName(words[at] ?? "");
   const args = words.slice(at + 1);
   const scan: string[] = [];
   if (arith) scan.push(...words);
   else if (name === "let") scan.push(...args);
   // `[[ x -eq y ]]` evaluates both operands; `[[ -v name ]]`, `test -v name` and `[ -v name ]` a subscript.
-  if (name === "[[" || name === "test" || name === "[") {
-    args.forEach((a, j) => {
-      if (name === "[[" && ARITH_TESTS.has(a)) scan.push(args[j - 1] ?? "", args[j + 1] ?? "");
-      else if (a === "-v") scan.push(args[j + 1] ?? "");
+  if (name === "[[" || name === "test" || name === "[" || cond) {
+    const test = name === "[[" || cond;
+    const list = cond && name !== "[[" ? words : args;
+    list.forEach((a, j) => {
+      if (test && ARITH_TESTS.has(a)) scan.push(list[j - 1] ?? "", list[j + 1] ?? "");
+      else if (a === "-v") scan.push(list[j + 1] ?? "");
     });
   }
   // `printf -v name`: the name.
@@ -2184,7 +2544,10 @@ function innerOf(name: string, args: string[], simple: Simple, raws: string[] | 
     case "screen": return screenInner(args);
     case "eval": return args.length ? [{ kind: "shell", text: args.join(" ") }] : [];
     case "trap": return trapInner(args);
-    case "source": case ".": return psBlockAt(args, raws) ?? sourceInner(args, simple);
+    // `. { ... }` runs a PowerShell script block only when the block is its first argument; any other `.` or source
+    // reads a file, stdin included (`. /dev/stdin {x} <<'EOF'` sources the heredoc in bash, F1-8). A block first is read
+    // both ways.
+    case "source": case ".": return psBlockFirst(args, raws) ? [...(psBlockAt(args, raws) ?? []), ...sourceInner(args, simple)] : sourceInner(args, simple);
     case "watch": return watchInner(args);
     case "su": case "runuser": return suInner(args);
     case "at": case "batch": return atInner(args, simple);
@@ -2195,7 +2558,9 @@ function innerOf(name: string, args: string[], simple: Simple, raws: string[] | 
     case "powershell": case "pwsh": return powershellInner(args, name, raws, simple);
     case "iex": case "invoke-expression": return iexInner(args, simple, raws);
     case "foreach-object": case "%": case "foreach": case "where-object": case "?": case "where": case "invoke-command": case "icm":
-    case "start-job": case "sajb": case "start-threadjob": return psBlockAt(args, raws) ?? [];
+    case "start-job": case "sajb": case "start-threadjob":
+    // PowerShell's language blocks and the cmdlets that time or trace a block run it here (F1-41).
+    case "try": case "catch": case "finally": case "measure-command": case "trace-command": return psBlockAt(args, raws) ?? [];
     case "wsl": return wslInner(args);
     case "start": return startInner(args, raws);
     case "start-process": case "saps": return startProcessInner(args, raws);
@@ -2216,21 +2581,30 @@ const GIT_GLOBAL_VALUES = set("-C", "-c", "--git-dir", "--work-tree", "--namespa
 /**
  * git's own commands. git ignores an alias with one of these names (an alias named push never replaces the push), so
  * only another name is looked up as an alias. The outbound reader holds any other name as a possible push (R3-29).
+ * The list is `git --list-cmds=main` (git 2.50) less the commands that reach another host or serve the repository and
+ * are not read as such (`daemon`, `imap-send`, `p4`, `shell`, `web--browse`, `remote-ext`, `remote-fd`): those stay
+ * held. The credential helpers git ships (`credential-store`, `credential-cache`, `credential-osxkeychain`) are local
+ * programs; one git does not ship (`credential-manager`, a `git-credential-NAME` on the PATH) stays held, as any other
+ * `git-NAME` program does (F1-50).
  */
 export const GIT_COMMANDS = set(
   "add", "am", "annotate", "apply", "archive", "backfill", "bisect", "blame", "branch", "bugreport", "bundle", "cat-file", "check-attr",
-  "check-ignore", "check-mailmap", "check-ref-format", "checkout", "checkout-index", "cherry", "cherry-pick", "citool", "clean", "clone",
-  "column", "commit", "commit-graph", "commit-tree", "config", "count-objects", "credential", "describe", "diagnose", "diff", "diff-files",
-  "diff-index", "diff-tree", "difftool", "fast-export", "fast-import", "fetch", "fetch-pack", "filter-branch", "fmt-merge-msg",
-  "for-each-ref", "for-each-repo", "format-patch", "fsck", "gc", "get-tar-commit-id", "grep", "gui", "hash-object", "help", "hook",
-  "http-backend", "index-pack", "init", "init-db", "instaweb", "interpret-trailers", "log", "ls-files", "ls-remote", "ls-tree", "mailinfo",
-  "mailsplit", "maintenance", "merge", "merge-base", "merge-file", "merge-index", "merge-tree", "mergetool", "mktag", "mktree",
-  "multi-pack-index", "mv", "name-rev", "notes", "pack-objects", "pack-redundant", "pack-refs", "prune", "prune-packed", "pull", "push",
-  "range-diff", "read-tree", "rebase", "reflog", "refs", "remote", "repack", "replace", "replay", "request-pull", "rerere", "reset",
-  "restore", "rev-list", "rev-parse", "revert", "rm", "scalar", "send-email", "send-pack", "shortlog", "show", "show-branch", "show-index",
-  "show-ref", "sparse-checkout", "stage", "stash", "status", "stripspace", "submodule", "switch", "symbolic-ref", "tag", "unpack-file",
-  "unpack-objects", "update-index", "update-ref", "update-server-info", "upload-archive", "upload-pack", "var", "verify-commit",
-  "verify-pack", "verify-tag", "version", "whatchanged", "worktree", "write-tree",
+  "check-ignore", "check-mailmap", "check-ref-format", "checkout", "checkout--worker", "checkout-index", "cherry", "cherry-pick", "citool",
+  "clean", "clone", "column", "commit", "commit-graph", "commit-tree", "config", "count-objects", "credential", "credential-cache",
+  "credential-cache--daemon", "credential-osxkeychain", "credential-store", "describe", "diagnose", "diff", "diff-files", "diff-index",
+  "diff-pairs", "diff-tree", "difftool", "difftool--helper", "fast-export", "fast-import", "fetch", "fetch-pack", "filter-branch",
+  "fmt-merge-msg", "for-each-ref", "for-each-repo", "format-patch", "fsck", "fsck-objects", "fsmonitor--daemon", "gc", "get-tar-commit-id",
+  "grep", "gui", "gui--askpass", "hash-object", "help", "hook", "http-backend", "http-fetch", "index-pack", "init", "init-db", "instaweb",
+  "interpret-trailers", "log", "ls-files", "ls-remote", "ls-tree", "mailinfo", "mailsplit", "maintenance", "merge", "merge-base",
+  "merge-file", "merge-index", "merge-octopus", "merge-one-file", "merge-ours", "merge-recursive", "merge-recursive-ours",
+  "merge-recursive-theirs", "merge-resolve", "merge-subtree", "merge-tree", "mergetool", "mktag", "mktree", "multi-pack-index", "mv",
+  "name-rev", "notes", "pack-objects", "pack-redundant", "pack-refs", "patch-id", "pickaxe", "prune", "prune-packed", "pull", "push",
+  "quiltimport", "range-diff", "read-tree", "rebase", "receive-pack", "reflog", "refs", "remote", "repack", "replace", "replay",
+  "request-pull", "rerere", "reset", "restore", "rev-list", "rev-parse", "revert", "rm", "scalar", "send-email", "send-pack",
+  "sh-i18n--envsubst", "shortlog", "show", "show-branch", "show-index", "show-ref", "sparse-checkout", "stage", "stash", "status",
+  "stripspace", "submodule", "submodule--helper", "switch", "symbolic-ref", "tag", "unpack-file", "unpack-objects", "update-index",
+  "update-ref", "update-server-info", "upload-archive", "upload-archive--writer", "upload-pack", "var", "verify-commit", "verify-pack",
+  "verify-tag", "version", "whatchanged", "worktree", "write-tree",
 );
 /** How many values of one alias gitAliasInner reads (every one is read: which one wins is not always known). */
 const GIT_ALIAS_VALUES_MAX = 4;
@@ -2238,10 +2612,14 @@ const GIT_ALIAS_VALUES_MAX = 4;
  * git settings (lower case, as gitAliasInner keeps them) whose value git runs as a command line: the file system
  * monitor hook (`status`, `diff`, `add` run it), ssh, the pager, the editors, credential helpers, diff and merge
  * drivers, filters, the askpass and proxy programs, gpg, the remote side programs of a local transport, and the tool
- * commands of difftool, mergetool, help and send-email (R3-10).
+ * commands of difftool, mergetool, help and send-email (R3-10); the trailer commands of interpret-trailers and commit
+ * --trailer, the alternate refs command of a fetch, gpg's default ssh key command, the IMAP tunnel, the archive
+ * filters of `git archive --format`, the git gui tools, instaweb's server and browser, and send-email's settings of
+ * one identity (F1-11). A submodule's `update` setting is a command only when it starts with `!` (gitAliasInner).
+ * A command key set on disk (`git config KEY VALUE`) and run by a later git call is not read (Known limit 7).
  */
 const GIT_COMMAND_KEYS =
-  /^(?:core\.(?:fsmonitor|sshcommand|pager|editor|askpass|gitproxy)|sequence\.editor|pager\..+|diff\.external|diff\..+\.(?:command|textconv)|merge\..+\.driver|filter\..+\.(?:clean|smudge|process)|credential(?:\..+)?\.helper|gpg(?:\..+)?\.program|remote\..+\.(?:uploadpack|receivepack)|uploadpack\.packobjectshook|interactive\.difffilter|(?:difftool|mergetool|man|browser)\..+\.(?:cmd|path)|sendemail\.(?:smtpserver|tocmd|cccmd|headercmd|sendmailcmd))$/;
+  /^(?:core\.(?:fsmonitor|sshcommand|pager|editor|askpass|gitproxy|alternaterefscommand)|sequence\.editor|pager\..+|diff\.external|diff\..+\.(?:command|textconv)|merge\..+\.driver|filter\..+\.(?:clean|smudge|process)|credential(?:\..+)?\.helper|gpg(?:\..+)?\.program|gpg\.ssh\.defaultkeycommand|remote\..+\.(?:uploadpack|receivepack)|uploadpack\.packobjectshook|interactive\.difffilter|(?:difftool|mergetool|man|browser)\..+\.(?:cmd|path)|sendemail\.(?:.+\.)?(?:smtpserver|tocmd|cccmd|headercmd|sendmailcmd)|trailer\..+\.(?:cmd|command)|imap\.tunnel|tar\..+\.command|guitool\..+\.cmd|instaweb\.(?:httpd|browser)|submodule\..+\.update)$/;
 /** Variables in git's environment whose value git (or ssh under it) runs as a command (R3-10). */
 const GIT_COMMAND_VARS: readonly string[] = ["GIT_SSH_COMMAND", "GIT_SSH", "GIT_PAGER", "PAGER", "GIT_EDITOR", "VISUAL", "EDITOR", "GIT_SEQUENCE_EDITOR",
   "GIT_EXTERNAL_DIFF", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_PROXY_COMMAND"];
@@ -2315,9 +2693,15 @@ function gitAliasInner(args: string[], lead: readonly string[], env: ReadonlyMap
   const runs = (value: string, key: string): void => {
     const v = value.trim();
     if (!v || GIT_BOOL.test(v)) return;
+    // `submodule.NAME.update=!cmd` runs cmd; `checkout`, `rebase`, `merge` and `none` are modes (F1-11).
+    if (/^submodule\..+\.update$/.test(key) && !v.startsWith("!")) return;
     if (/^credential(?:\..+)?\.helper$/.test(key) && !v.startsWith("!")) {
-      // A helper by name runs `git credential-NAME`, by path the program itself, through the shell either way.
-      out.push({ kind: "shell", text: /^(?:\/|~|[A-Za-z]:[\\/])/.test(v) ? v : `git credential-${v}` });
+      // A helper by name runs `git credential-NAME`, by path the program itself, through the shell either way. A helper
+      // git ships (`store`, `cache`, `osxkeychain`: GIT_COMMANDS) given as plain words (`cache --timeout=60`) is its
+      // own local program, with nothing to read; any other name may be an alias or a `git-credential-NAME` on the PATH,
+      // and is handed on (held as one, F1-50), as is any value with shell syntax (`store --file=$(cmd)`).
+      if (/^(?:\/|~|[A-Za-z]:[\\/])/.test(v)) out.push({ kind: "shell", text: v });
+      else if (!(/^[\w.-]+(?:[ \t]+[\w.,:=/@+%-]+)*$/.test(v) && GIT_COMMANDS.has(`credential-${v.split(/[ \t]/)[0]}`))) out.push({ kind: "shell", text: `git credential-${v}` });
     } else out.push({ kind: "shell", text: v.startsWith("!") ? v.slice(1) : v });
   };
   for (const { key, value } of values) if (GIT_COMMAND_KEYS.test(key)) runs(value, key);
@@ -2393,7 +2777,10 @@ export function sourcedText(seg: string): string | null | undefined {
 /**
  * sourcedText for every `source` or `.` command of a whole command line, in the order they are written. The readers
  * that split a line at `<(` (splitOps) see `. <` as one command and the substitution as the next: they take the k-th
- * entry for their k-th source command. A line Align cannot read gives one null.
+ * entry for their k-th source command. A source command those readers do not see as a command of its own (inside
+ * backticks, a `$(...)` within double quotes, a funsub or a heredoc body: Simple.hidden) is left out, so the k-th entry
+ * stays the k-th one they see (F1-33); a reader that counts a different number of source commands than this gives reads
+ * none of them (sourceCountsDiffer). A line Align cannot read gives one null.
  */
 export function sourcedTexts(text: string): (string | null | undefined)[] {
   if (typeof text !== "string" || !SOURCE_WORD.test(` ${text}`)) return [];
@@ -2405,6 +2792,7 @@ export function sourcedTexts(text: string): (string | null | undefined)[] {
   }
   const out: (string | null | undefined)[] = [];
   for (const simple of made) {
+    if (simple.hidden) continue;
     const words = [...simple.words];
     const at = programAt(words);
     if (at < 0) continue;
@@ -2489,6 +2877,12 @@ function staticOutput(p: Simple, alt = false): string | null {
     return decodeShellEscapes(s, "printf");
   }
   if (name === "cat" && !args.some((a) => !a.startsWith("-"))) return p.stdin;
+  // PowerShell's Write-Output (and its alias write) prints each argument on a line of its own (`Write-Output 'git push'
+  // | iex`, F1-41); the words -NoEnumerate and -InputObject are its parameters, not text.
+  if (name === "write-output" || name === "write") {
+    const out = args.filter((a) => !/^-(?:noenumerate|inputobject):?$/i.test(a));
+    return out.length ? out.map((a) => `${a}\n`).join("") : null;
+  }
   return null;
 }
 
@@ -3105,10 +3499,14 @@ function iexInner(args: string[], simple: Simple, raws: string[] | null = null):
   const words: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const quoted = own !== null && /^["']/.test(own[i]);
-    // A parameter name (`-Command`, `-C:`, `-Verbose`) is not part of the string; its value is (`-C:'git push'`).
-    const param = quoted ? null : /^-[A-Za-z]+:?([\s\S]*)$/.exec(args[i]);
+    // A parameter name (`-Command`, `-C:`, `-Verbose`) is not part of the string; the -Command value is (`-C:'git
+    // push'`). A common parameter's value is not either (`-ErrorAction Stop`, `-ev:err`, F1-41).
+    const param = quoted ? null : /^-([A-Za-z]+)(:?)([\s\S]*)$/.exec(args[i]);
     if (param) {
-      if (param[1] !== "" && args[i].includes(":")) words.push(param[1]);
+      const pname = param[1].toLowerCase();
+      if ("command".startsWith(pname)) {
+        if (param[2] === ":" && param[3] !== "") words.push(param[3]);
+      } else if (psCommonValue(pname) && param[2] === "" && param[3] === "") i++;
       continue;
     }
     words.push(args[i]);
@@ -3123,10 +3521,45 @@ function iexInner(args: string[], simple: Simple, raws: string[] | null = null):
 }
 
 /**
+ * PowerShell's common parameters that take a value (every cmdlet has them), and their aliases: Invoke-Expression's
+ * string is not their value (`iex -ErrorAction Stop 'git push'` runs `git push`, F1-41).
+ */
+const PS_COMMON_VALUES: readonly string[] = ["erroraction", "warningaction", "informationaction", "progressaction", "errorvariable", "warningvariable",
+  "informationvariable", "outvariable", "outbuffer", "pipelinevariable"];
+const PS_COMMON_ALIASES = set("ea", "wa", "infa", "proga", "ev", "wv", "iv", "ov", "ob", "pv");
+
+/**
+ * Whether a parameter name (lower case, no dash) is a common parameter that takes a value: an alias, or a prefix of
+ * one's full name. A prefix two of them share (`-e`) is refused by PowerShell, so the call runs nothing either way.
+ */
+function psCommonValue(name: string): boolean {
+  return PS_COMMON_ALIASES.has(name) || (name.length > 0 && PS_COMMON_VALUES.some((full) => full.startsWith(name)));
+}
+
+/** Whether the first argument opens a PowerShell script block (`. { ... }`, `. {x}`), as written or with quotes removed. */
+function psBlockFirst(args: readonly string[], raws: readonly string[] | null = null): boolean {
+  const own = raws && raws.length === args.length ? raws : args;
+  return args.length > 0 && (args[0].startsWith("{") || own[0].startsWith("{"));
+}
+
+/**
+ * A program word with a script block glued to it (`%{`, `?{`, `ForEach-Object{`, `.{`, `try{Remove-Item`): the name
+ * before the brace and the rest, which starts with it, or null. PowerShell reads `1..3 | %{ git push }` as `%` given a
+ * block; bash reads a program named `%{`, so this is a reading of its own (F1-41). Only a name with no quote or
+ * expansion in it is split; `raw` is the word as written, when known.
+ */
+function psGluedBlock(word: string, raw: string | null): { name: string; rest: string; restRaw: string | null } | null {
+  const m = /^([A-Za-z][A-Za-z0-9_.-]*|[%?.&])\{/.exec(raw ?? word);
+  if (!m || !word.startsWith(`${m[1]}{`)) return null;
+  return { name: m[1], rest: word.slice(m[1].length), restRaw: raw === null ? null : raw.slice(m[1].length) };
+}
+
+/**
  * The script blocks of a PowerShell command that runs one (R3-41): `ForEach-Object { ... }` (and `%`, `foreach`),
  * `Where-Object` (`?`, `where`), `Invoke-Command` (`icm`, `-ScriptBlock`), `Start-Job` (`sajb`), `Start-ThreadJob`,
- * and `. { ... }`. The words from the first one that opens a block are joined as written, and every brace outside
- * quotes and outside a `${...}` variable becomes a command break, so each block's commands (and those of a block inside
+ * `. { ... }`, and the language blocks `try`, `catch` and `finally` and the cmdlets `Measure-Command` and
+ * `Trace-Command` (F1-41). The words from the first one that opens a block are joined as written, and every brace outside
+ * quotes and outside a `${...}` variable becomes a command break (psBraceBreaks), so each block's commands (and those of a block inside
  * one: `if (x) { Remove-Item y }`) are read as typed. A `;` inside a block ends the shell's own command there, and the
  * words after it are read as a command of their own anyway. Null when no word opens a block.
  */
@@ -3134,7 +3567,15 @@ function psBlockAt(args: string[], raws: string[] | null = null): Inner[] | null
   const own = raws && raws.length === args.length ? raws : args;
   const k = args.findIndex((a, i) => a.startsWith("{") || own[i].startsWith("{"));
   if (k < 0) return null;
-  const joined = own.slice(k).join(" ");
+  const text = psBraceBreaks(own.slice(k).join(" "));
+  return text ? [{ kind: "shell", text }] : [];
+}
+
+/**
+ * PowerShell text with every brace outside quotes and outside a `${...}` variable made a command break (` ; `), so the
+ * commands of each script block are read as typed: psBlockAt's reading of a block, and psStatementBlocks' of a line.
+ */
+function psBraceBreaks(joined: string): string {
   const pieces: string[] = [];
   let cur = "";
   let quote: string | null = null;
@@ -3159,8 +3600,22 @@ function psBlockAt(args: string[], raws: string[] | null = null): Inner[] | null
     } else cur += c;
   }
   pieces.push(cur);
-  const text = pieces.map((t) => t.trim()).filter((t) => t !== "").join(" ; ");
-  return text ? [{ kind: "shell", text }] : [];
+  return pieces.map((t) => t.trim()).filter((t) => t !== "").join(" ; ");
+}
+
+/**
+ * A PowerShell statement header followed by its block (`if($x){git push}`, `foreach ($f in $files){Remove-Item $f}`,
+ * `switch ($x) { a { git push } }`, `while ($true) {git push}`), or the call operator given a block glued to its first
+ * command (`& {git push}`): bash reads such a brace as part of a word, not as a group, so no reader saw the block's
+ * commands (F1-41).
+ */
+const PS_STATEMENT_BLOCK = /(?:^|[\s;|&{}(])(?:if|elseif|while|foreach|for|switch|until)\s*\([\s\S]*?\)\s*\{|&\s*\{(?=[^\s}])/i;
+
+/** The line read with every brace a command break (psBraceBreaks), when it holds PS_STATEMENT_BLOCK; else null. */
+function psStatementBlocks(text: string): string | null {
+  if (!text.includes("{") || !PS_STATEMENT_BLOCK.test(text)) return null;
+  const read = psBraceBreaks(text);
+  return read && read !== text ? read : null;
 }
 
 /**
@@ -3168,10 +3623,10 @@ function psBlockAt(args: string[], raws: string[] | null = null): Inner[] | null
  * after it (`` g`it `` is `git`, `` Re`move-Item `` is `Remove-Item`), and one at a line end continues the line. Null
  * when the text has no backtick PowerShell would take as an escape there: none at all, or a line that looks like
  * neither Windows (looksWindows) nor a word with a backtick inside it. bash reads such a backtick as a substitution, so
- * this is a reading of its own.
+ * this is a reading of its own. `plain`: the text the tests run on (walkAlts: without its placed heredoc bodies, F1-44).
  */
-function powershellAlt(text: string): string | null {
-  if (!text.includes("`") || !(looksWindows(text) || /[A-Za-z0-9_-]`[A-Za-z0-9_-]/.test(text))) return null;
+function powershellAlt(text: string, plain = text): string | null {
+  if (!plain.includes("`") || !(looksWindows(plain) || /[A-Za-z0-9_-]`[A-Za-z0-9_-]/.test(plain))) return null;
   let out = "";
   let quote: string | null = null;
   for (let i = 0; i < text.length; i++) {
