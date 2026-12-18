@@ -2,7 +2,7 @@
 
 [Align README](../../README.md) · [README translations](../../docs/i18n/) · [Getting started](../../docs/user/getting-started.md) · [Operations](../../docs/OPERATIONS.md) · [Wire contract](../../docs/v2/WIRE.md) · [Harness facts](HARNESS_FACTS.md)
 
-The local CLI and coding-app integration for Align (`0.3.0`): the `align` CLI, offline hooks across Claude Code, Codex, Antigravity, Cursor, Gemini CLI, and OpenCode, local transcript metering, multi-provider BYOK reviews (Anthropic, OpenAI, or local OpenAI-compatible endpoints), zero-Docker (`patch_worktree`) and sealed-container undoable sandbox edits with macOS Touch ID or Linux/SSH Ed25519 TTY approval, Teammate inbox coordination (`/app/inbox` and `/app/h/<token>`), and the optional Align background service.
+The local CLI and coding-app integration for Align (`0.4.0`): the `align` CLI, offline hooks across Claude Code, Codex, Antigravity, Cursor, Gemini CLI, and OpenCode, local transcript metering, multi-provider BYOK reviews (Anthropic, OpenAI, or local OpenAI-compatible endpoints), zero-Docker (`patch_worktree`) and sealed-container undoable sandbox edits with macOS Touch ID or Linux/SSH Ed25519 TTY approval, Teammate inbox coordination (`/app/inbox` and `/app/h/<token>`), and the optional Align background service.
 
 - **Zero runtime dependencies** (Node.js 24+: `node:sqlite`, `node:crypto`, `fetch`).
 - **No daemon required for workspace sync:** hooks read only local files and, at most every 10 to 30 seconds, start a short `align sync` in the background that makes one pass and exits. The optional Align background service (`align supervise`) runs in the foreground or as an opt-in background user service.
@@ -96,7 +96,7 @@ Every transfer and action is confirmed locally via macOS Touch ID (Secure Enclav
 | `align on [--provider <openai\|anthropic\|openai-compatible>] [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]` | Turn on macOS Touch ID or Linux/SSH Ed25519 TTY approval, BYOK provider, zero-Docker or sealed-container sandbox, and Teammate inbox |
 | `align off [--forget-keys]` | End every saved permission and stop running sandboxes |
 | `align pause` / `align resume` | Immediately pause or resume new requests and sandboxes |
-| `align ask <email> <cwd> <prompt> [--change]` | Send a redacted review or edit request to a teammate or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link |
+| `align ask <email> <cwd> <prompt> [--change]` | Send a redacted review or edit request to a teammate or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link. The person at the computer approves each one in the Align window first |
 | `align sent [--since <hours>h\|<days>d] [--conversation <id>] [--json]` | List everything sent off your computer (alias: `align receipt`) |
 | `align sent --show <sha256>` | Print the exact bytes of one transfer |
 | `align sent --share-card <id>` | Print a zero-code Markdown PR safety receipt for a transfer |
@@ -150,6 +150,7 @@ Every transfer and action is confirmed locally via macOS Touch ID (Secure Enclav
 | `align data-sharing` | Inspect and manage local analysis, decision model, and excerpt opt-ins |
 | `align analysis show\|delete <session> [--json]` | Inspect or delete local turn analysis and limit findings |
 | `align doctor` | Health checks plus hook latency |
+| `align audit [--last <n> \| --days <n>] [--show-text] [--json]` | Read your own recent sessions locally and print what you keep repeating and where you may have corrected the agent, with one change to try |
 
 ### Inline session commands
 
@@ -182,10 +183,13 @@ The same `align` build can keep a local execution ledger and show session briefs
 
 ### Guardrails, steering, pause, and wake
 
-- **Guardrails (`--guardrails`):** Pass to `align supervise up` or `align supervise install` to enforce local rules in Claude Code, Codex, Antigravity, and OpenCode. Workspace stops and goal holds take precedence. Manage rules via `align supervise guardrail list|add|remove|check`, for example:
+- **Guardrails (`--guardrails`):** Pass to `align supervise up` or `align supervise install` to enforce local rules in Claude Code, Codex, Cursor, Gemini CLI, Antigravity, and OpenCode. Workspace stops and goal holds take precedence. Manage rules via `align supervise guardrail list|add|remove|check`, for example:
   ```sh
   align supervise guardrail add '{"scope":"session","target_id":"SESSION_ID","enforcement":"block","rule_type":"deny_git_push"}'
   ```
+  Before a tool call that a `block` rule could cover, the hook waits for the Align background service inside its 300 ms deadline. If the service is off, too slow, or gives a reply the hook cannot read, the action is not run, and the agent is told that Align could not check the rule, not that the rule was broken. So an allowed action is sometimes blocked while the service is busy or stopped; `align supervise doctor` shows whether it is running, and `align supervise guardrail remove` works without it. If the database cannot be opened, stop the service and run `align supervise uninstall`: it turns block rules off and keeps the history. Rules with `"enforcement":"observe"`, and sessions no block rule names, are never blocked this way. A custom adapter follows this when its app obeys the `deny` the adapter prints. A custom adapter that sends no session id is checked by its folder, and is blocked when a block rule names one of that app's sessions.
+
+  Block rules guide an agent; they are not a security boundary. An agent runs as you, so a process it starts can remove a rule, stop the service, or change the files this check reads (`block-rules.json` in the supervision folder). Codex hosted tools, such as web search, never reach this hook, so no rule covers them.
 - **Local steering (`--steering`):** Queue local messages via `align supervise steer '{"target":"SESSION_ID","mode":"next_turn","message":"Confirm the result before continuing."}'`. Modes: `next_turn`, `mid_turn_advisory`, `mid_turn_interrupt` (can deny a tool call; Antigravity and OpenCode can also deliver in next-turn context), and `stop_gate` (can continue once; OpenCode uses its local plugin client's asynchronous prompt). Receipts record hook output or client acceptance; if a hook times out or a receipt is lost, a later eligible hook can deliver it. Workspace stops and holds retain precedence.
 - **Local pause and control:** Pause a known session with `align supervise control '{"session_id":"SESSION_ID","action":"pause","reason":"Review the result"}'`; use `resume` or `cancel_pending_steer` to reverse. A local pause blocks tools even while the background service is offline (Claude Code and Codex also block prompt submission; Antigravity and OpenCode show the pause in prompt context). A managed installation adopts the previous service's private pause records.
 - **Wake (`--wake`):** After queuing steering, run `align supervise wake <message-id>`. Delivers when safe after checking workspace stops, goal holds, and local pauses; otherwise returns a receipt explaining why it remains queued. Live Claude relay requires the target app to accept incoming session messages; OpenCode uses its recorded loopback server; Antigravity receives queued messages at its hooks.
@@ -204,6 +208,42 @@ The same `align` build can keep a local execution ledger and show session briefs
 3. To roll back, stop the Align background service, run `align supervise uninstall` (and `align uninstall` if workspace hooks were installed as part of cutover; pairing key is kept), then `align supervise rollback-legacy`. Rollback refuses registrations modified since cutover.
 
 ---
+
+## Local audit (`align audit`)
+
+`align audit` reads the Claude Code and Codex session logs already on your machine and prints the instructions you keep repeating and the turns where you may have corrected the agent. It needs no workspace, no pairing and no background service.
+
+```bash
+align audit               # the 10 sessions you spoke in most recently
+align audit --last 25     # the 25 most recent (1 to 200)
+align audit --days 14     # every session with a turn of yours in the last 14 days (1 to 365)
+align audit --show-text   # also print your own repeated instructions and project folder names
+align audit --json        # counts, code-written labels and the change to try, as JSON on stdout
+```
+
+It reads your turns, not what the agent did. It keeps two things apart and reports no third:
+
+- **Repeated instruction:** you stated the same instruction in 3 or more sessions.
+- **Possible correction:** a short turn of yours that comes after the agent produced something and opens by rejecting or redirecting ("no, undo that change"). A question ("did you run the tests?"), an acknowledgement ("no problem, thanks") and an instruction for the future ("do not push without approval") are not counted. This is a pattern match on the opening words of your turn, so it is wrong in both directions: a plain "no" that answers the agent's own question is counted, and a correction phrased another way ("that broke the build, put it back") is missed. Treat the count as a prompt to look, not a measurement.
+- It never reports that a rule was broken. Nothing in your turns can establish that.
+
+What it reports, all computed in code:
+
+- Sessions read, the dates your turns in them span, and logs not counted, with the reason: subagent, automated, forked replay, no human turn, outside the window, older than requested, duplicate, unreadable, or no timestamps. Claude Code's nested subagent logs are never opened, and symbolic links under the Codex sessions folder are not followed.
+- Which sessions are recent is decided by your own turns recorded inside each log, never by file times, which a copy or a restore changes. Every log is read on every run for that reason. With `--last`, each session kept is read whole, however long it ran.
+- Copies of one session count once. Two files are copies only when they carry the same tool and session id and the turns of one are the start of the other's. Files that share an id and then differ, such as two forks of one session, are separate sessions, and their shared opening turns are counted in each.
+- Possible corrections by kind, and an estimate of session activity after them in minutes. That figure includes time the agent worked on its own, and sessions that ran at the same time are each counted. It is not your time and not a cost.
+- Instructions you repeated in 3 or more sessions, and how many later turns may have been corrections about each.
+- For the one instruction it points at, whether lines matching its keywords are in your instruction files, as a count of lines and files out of the files it checked. It looks only at the sessions you stated that instruction in. It checks the global Claude Code `CLAUDE.md` and the global Codex `AGENTS.md`; then, for each folder one of those sessions ran in, `CLAUDE.md` and `AGENTS.md` in that folder and in each folder above it up to one level above the project root, plus `CLAUDE.local.md` and `.claude/CLAUDE.md` at the project root. Instruction files in folders below the one a session ran in are not checked.
+- One change to try, chosen from a fixed table and worded as something to test. No model is asked.
+
+Boundaries:
+
+- **Nothing leaves the machine and nothing is written.** The command opens no network connection, starts no child process and creates or changes no file, including `ALIGN_HOME`. Tests load and run the audit module with network and child-process modules blocked, and compare a content hash of every file before and after a run.
+- **Counts and code-written labels by default.** A rule in your own words is counted, not quoted, unless you pass `--show-text`. Output goes to stdout only, so it stays on your screen unless you redirect it. `--json` never contains your words or folder names. Before printing, the command checks its own JSON three ways and stops if any fails: every key is on a fixed list, every text value is a code-written label, and no sentence of yours appears in any value. The change to try can carry only a label from a fixed list and numbers.
+- **Which instruction files it reads.** Only the working folder a session itself recorded is used, never a folder named inside the agent's commands. A working folder whose real location is on a mounted volume (which may be a network share) is not looked in, nor are folders beyond the first 50. A project's instruction file that is a link is read only when it leads to a regular file inside the folder it was found in; a link that leads anywhere else is left unread. The two global files are your own configuration and may be links to any regular file that is not on a mounted volume, as when they live in a dotfiles folder. A session run in a worktree under `.claude/worktrees/` or `.worktrees/` also checks the repository it belongs to. Anything that is not a regular file, or is over 1 MB, is left unread. The report says how many files and folders were left out. Working out where a folder really is reads link targets along its path, so this keeps instruction files on a mount from being read; it is not a promise that a mount is never touched.
+- **A log it cannot read does not stop it.** Logs are read a line at a time, so a large log costs time, not memory; every log is parsed on every run, with no progress shown (about 7 seconds for 3.4 GB on the machine it was built on). A single line over 32 million characters is dropped as it is read and counted. Unreadable logs and folders, unreadable lines and turns without a usable timestamp are counted and shown in the report and in `--json`, so a thin result can be told from a real one. On an unexpected error it prints only the kind of error; run it again with `ALIGN_DEBUG=1` for the details, which can include file paths.
+- **Limits.** Rule discovery and the correction patterns were tuned on very few people's logs: they may miss instructions you state in your own way, and may count a turn that was not a correction. The instruction-file check is a keyword match: it does not show that a file states the rule the same way, that it applied to those sessions, or that the agent loaded it. Automated and subagent sessions are not read, so the audit describes your own exchanges with an agent, not a whole agent hierarchy. It reads coding session logs and the instruction files listed above, nothing else, and it does not read git history.
 
 ## Session analysis
 

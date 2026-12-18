@@ -117,10 +117,10 @@ const deliver = (id) => exec("UPDATE v3_handoffs SET state='deliverable', payloa
 const state = (id) => row("SELECT state, payload FROM v3_handoffs WHERE id=?", id);
 
 test("relay and schema ceiling defaults are mode-aware, explicit flags win, and typos fail closed", () => {
-  assert.equal(SCHEMA_VERSION, 39);
+  assert.equal(SCHEMA_VERSION, 40);
   assert.equal(STABLE_SCHEMA_VERSION, 36);
   assert.equal(policy.LIVE_RELAY_SCHEMA, 39);
-  assert.equal(row("PRAGMA user_version").user_version, 39);
+  assert.equal(row("PRAGMA user_version").user_version, 40);
   // Local mode (HOSTED !== "1"): relay on by default, ALIGN_V3_RELAY=0 disables, typos fail closed.
   assert.equal(policy.isV3LiveRelayOn({}), true);
   assert.equal(policy.isV3LiveRelayOn({ ALIGN_V3_RELAY: "" }), true);
@@ -134,7 +134,7 @@ test("relay and schema ceiling defaults are mode-aware, explicit flags win, and 
   assert.equal(policy.isV3LiveRelayOn({ HOSTED: "1", ALIGN_V3_RELAY: "0" }), false);
   assert.equal(policy.isV3LiveRelayOn({ HOSTED: "1", ALIGN_V3_RELAY: "1" }), true);
   assert.equal(policy.isV3LiveRelayOn({ HOSTED: "1", ALIGN_V3_RELAY: "true" }), false);
-  // Schema ceiling defaults: SCHEMA_VERSION (38) in local mode, STABLE_SCHEMA_VERSION (36) when hosted.
+  // Schema ceiling defaults: SCHEMA_VERSION (40) in local mode, STABLE_SCHEMA_VERSION (36) when hosted.
   assert.equal(defaultSchemaMax({}), SCHEMA_VERSION);
   assert.equal(defaultSchemaMax({ HOSTED: "" }), SCHEMA_VERSION);
   assert.equal(defaultSchemaMax({ HOSTED: "1" }), STABLE_SCHEMA_VERSION);
@@ -327,6 +327,12 @@ test("the server builds the same statement, byte for byte, as the local agent", 
   assert.equal(createHash("sha256").update(fixed.statement, "utf8").digest("hex"), server.sha256Hex(fixed.statement));
   const send = server.personRuleStatement({ person: "Bo (bo@example.test)", workspace: "One [ws_one]", direction: "send", actions: ["message"], draftBranch: false });
   assert.equal(send.statement, "You may send requests to Bo (bo@example.test) in the workspace One [ws_one].\nKinds of request: message.\nA request may not create a draft branch.");
+  for (const email of ["bo@example.test", "zoë@example.test", "x\u202ey@example.test"]) {
+    assert.equal(server.inviteePerson(email), agentStatement.inviteePerson(email));
+    assert.equal(server.inviteeLabel(email), agentStatement.inviteeLabel(email));
+  }
+  assert.equal(server.inviteePerson("bo@example.test"), "invite:bo@example.test");
+  assert.equal(server.inviteeLabel("bo@example.test"), "bo@example.test, by invite link (accepting adds them to the workspace)");
   for (const value of [null, true, 0, -5, "a b", [1, [2, { b: 1, a: [] }]], { z: 1, a: { "é": "x", e: null }, "": [] }]) {
     assert.equal(server.canonicalJson(value), agentCanonical.canonicalJson(value));
   }
@@ -975,4 +981,62 @@ test("relay registration persists key_alg and assurance, rejects ed25519 claimin
   assert.equal(accepted.state, "accepted");
   const decRow = row("SELECT approval_assurance FROM v3_relay_decisions WHERE key_id = ? AND used_for = ?", edKeyId, `accept:${h.id}`);
   assert.equal(decRow.approval_assurance, "software-key");
+});
+
+test("an email code makes an account for an outsider only on an invite that can be accepted", async () => {
+  const { createJiti } = await import(createRequire(import.meta.url).resolve("jiti"));
+  const jiti = createJiti(import.meta.url, { alias: { "@/": new URL("../", import.meta.url).pathname } });
+  const { mayCreateByEmailCode } = await jiti.import(new URL("../lib/v2/auth.ts", import.meta.url).pathname);
+  const { checkMemberCap } = await jiti.import(new URL("../lib/v2/creation.ts", import.meta.url).pathname);
+  const before = { HOSTED: process.env.HOSTED, ALIGN_CREATION: process.env.ALIGN_CREATION, ALIGN_MAX_MEMBERS: process.env.ALIGN_MAX_MEMBERS };
+  process.env.HOSTED = "1";
+  process.env.ALIGN_CREATION = "codes";
+  const [now, later] = [Date.now(), Date.now() + 3_600_000];
+  const invite = (id, by, email) => {
+    exec("INSERT INTO v2_invites(id,ws_id,token_hash,email,role,created_by,created_at,expires_at) VALUES (?,'ws_one',?,?,'member',?,?,?)",
+      `inv_${id}`, `hash_${id}`, email, by, new Date(now).toISOString(), new Date(later).toISOString());
+  };
+  const handoffInvite = (id, by, email) => {
+    invite(id, by, email);
+    exec(`INSERT INTO v3_handoff_invites(id,invite_id,ws_id,sender_id,sender_device_id,correlation_id,action,summary,payload_digest,payload_bytes,expires_at,created_at)
+      VALUES (?,?,'ws_one',?,'dev',?,'review','look',?,5,?,?)`, `hi_${id}`, `inv_${id}`, by, `corr_${id}`, DIGEST, later, now);
+    exec("INSERT INTO v3_relay_decisions(key_id,challenge_id,user_id,used_for,used_at,approval_assurance) VALUES (?,?,?,?,?,'touch-id')",
+      "k".repeat(32), `ch_${id}`, by, `invite:hi_${id}`, now);
+  };
+  const setting = (on) => exec("UPDATE v2_workspaces SET members_may_send_handoff_invites = ? WHERE id = 'ws_one'", on);
+  try {
+    assert.equal(row("SELECT members_may_send_handoff_invites AS x FROM v2_workspaces WHERE id = 'ws_one'").x, 0);
+    assert.equal(mayCreateByEmailCode("nobody@example.test"), false);
+    invite("plain", "ann", "plain@example.test");
+    assert.equal(mayCreateByEmailCode("plain@example.test"), true);
+    handoffInvite("owner", "ann", "fromowner@example.test");
+    assert.equal(mayCreateByEmailCode("fromowner@example.test"), true);
+
+    // Two members and two waiting invites: a member's invite takes a place only while it can be accepted.
+    process.env.ALIGN_MAX_MEMBERS = "5";
+    handoffInvite("member", "bo", "frommember@example.test");
+    assert.equal(mayCreateByEmailCode("frommember@example.test"), false);
+    assert.doesNotThrow(() => checkMemberCap("ws_one", true));
+    setting(1);
+    assert.throws(() => checkMemberCap("ws_one", true), /limit of 5 members/);
+    assert.equal(mayCreateByEmailCode("frommember@example.test"), true);
+    // Before migration 40 the setting is not read: owners only.
+    db.exec("PRAGMA user_version = 39");
+    assert.equal(mayCreateByEmailCode("frommember@example.test"), false);
+    assert.equal(mayCreateByEmailCode("fromowner@example.test"), true);
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    exec("DELETE FROM v3_relay_decisions WHERE used_for = 'invite:hi_member'");
+    assert.equal(mayCreateByEmailCode("frommember@example.test"), false);
+    // An owner's own invite to the same address is enough.
+    invite("also", "ann", "frommember@example.test");
+    assert.equal(mayCreateByEmailCode("frommember@example.test"), true);
+  } finally {
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    setting(0);
+    db.exec("DELETE FROM v2_invites WHERE ws_id = 'ws_one'; DELETE FROM v3_relay_decisions WHERE used_for LIKE 'invite:%'");
+    for (const [key, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });

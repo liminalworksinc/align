@@ -1,5 +1,46 @@
 # Changelog
 
+## 2026-12-17: align CLI 0.4.0 is the published release
+
+- `agent-v0.4.0` is published, built from `main` at `50d12f69` with attested provenance, and the Homebrew formula installs it. The Apps tab's install line, `scripts/install.sh` and the public page now name 0.4.0 and its checksums. Update the CLI: `align ask` from 0.3.0 does not work with an updated server.
+
+## 2026-12-17: A late deny is remembered
+
+- When a stopped or held session's tool call is denied because the hook ran out of time, Align records that the agent was told, as it does for any other deny. The agent is then told when the stop or hold is lifted.
+
+## 2026-12-17: Work signals in chat need a person
+
+- Work signals in chat need a person, like the terminal command. `::align share --signals` and `::align share --dir --signals` turn them on only where Align can tell that a person is typing. Elsewhere, including in Codex, they change nothing and name the terminal command. Sharing without work signals, existing shares and folder rules, and turning work signals off are unchanged.
+
+## 2026-12-16: Block rules when the service does not answer
+
+- Where an `align supervise` block rule could cover an action, the action runs only after Align has checked it. The hook waits for the local service inside its 300 ms deadline; with no usable answer the action is not run, and the agent is told that Align could not check it and what to do. Rules that only warn, and sessions no block rule names, are not held up.
+- Block rules cover Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode and custom adapters. Restart the Align background service after upgrading.
+
+## 2026-12-16: Owners invite people from outside
+
+- Only workspace owners can invite people who are not in the workspace. An owner can let members do it too, on the People page (**Members may invite people from outside**). It is off until an owner turns it on, which needs a sign-in from the last 15 minutes. Turning it off does not.
+- A waiting invite follows the same rule: it can be accepted, and can open a new account, only while its sender may invite people from outside.
+- Members can use `align ask` with people already in the workspace.
+- The setting needs schema 40 (`ALIGN_SCHEMA_MAX`).
+
+## 2026-12-15: Invites by email need the sender's approval
+
+- `align ask` now shows the sender an approval window before it makes an invite link. The window names the recipient's address, the workspace and the kind of request. **View exact content** adds the size and the file names. The approval is good for that one request. Nothing is stored or sent if the person cancels.
+- `align ask` refuses a file whose name or folder has a line break or another hidden character, so the window shows every name as it is.
+- The server accepts an invite only from a paired computer, with that signed approval, and checks it again when the recipient accepts and when the files arrive. Waiting invites with no approval on record stop working. Replacing a computer's approval key ends the invites the old key approved.
+- `align ask` in `agent-v0.3.0` and earlier needs an update to work with an updated server. Update the server before the CLI.
+- `align ask` now needs requests between people to be set up on the computer (`align on`).
+
+## 2026-12-14: align CLI 0.4.0
+
+- Bumped the `align` CLI to `0.4.0`. It adds `align audit` (below). The published release, the Homebrew formula, the pinned installer version and the site's release links still point at `agent-v0.3.0` until `agent-v0.4.0` is published with its checksums.
+- Fixed building and running the CLI from a folder whose path has spaces.
+
+## 2026-12-11: Local audit
+
+- Added `align audit`: reads your own recent Claude Code and Codex sessions on your machine and prints the instructions you keep repeating, the turns where you may have corrected the agent, whether wording like the instruction it points at is already in your instruction files, and one change to try from a fixed table. It reads your turns, not what the agent did, so it never reports that a rule was broken. Recent sessions are chosen by your recorded turns, not file times, and copies of one session count once. No network connection, no model, no child process, and nothing written. Output is counts and code-written labels on stdout by default; `--show-text` adds your own repeated instructions, and `--json` never contains your words. Logs it cannot read are counted, not fatal.
+
 ## 2026-12-06: Human-first CLI, Teammate inbox, and codebase cleanup
 
 - Promoted local coordination commands to top-level `align` verbs (`align on`, `align off`, `align status`, `align pause`, `align resume`, `align sent`, `align undo`, `align inbox`, `align approve`, `align decline`, `align withdraw`, `align drafts`, `align permissions`, and `align limit`), while keeping `align v3 <subcommand>` as a compatibility alias.

@@ -5,10 +5,15 @@ import { deleteWorkspace, enter, updateWorkspace, workspaceDetail } from "@/lib/
 // GET /api/v2/workspaces/:ws (cookie): name, steering, my role, members, teams.
 export const GET = route<{ ws: string }>(async (req, params) => workspaceDetail(enter(await webAuth(req), idParam(params.ws, ID_RE))));
 
-// PATCH (owners) { name?, steering?: "on" | "off" }: rename the workspace, turn steering on or off.
+// PATCH (owners) { name?, steering?: "on" | "off", members_may_send_handoff_invites? }: rename the workspace, turn steering
+// on or off, let members invite people from outside. Letting them needs a sign-in from the last 15 minutes (403
+// reauth_required, and nothing in the request is saved); stopping them does not.
 export const PATCH = route<{ ws: string }>(async (req, params) => {
-  const pp = enter(await webWrite(req), idParam(params.ws, ID_RE));
-  return updateWorkspace(pp, await readJson(req, 4096));
+  const p = await webWrite(req);
+  const pp = enter(p, idParam(params.ws, ID_RE));
+  const body = await readJson(req, 4096);
+  if (pp.wsRole === "owner" && body.members_may_send_handoff_invites === true) requireRecentSignIn(p, "let members invite people from outside");
+  return updateWorkspace(pp, body);
 });
 
 // DELETE (owners): delete the workspace and everything in it. An owner needs a sign-in from the last 15 minutes (403

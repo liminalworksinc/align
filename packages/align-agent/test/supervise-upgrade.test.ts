@@ -177,7 +177,7 @@ test("custom adapters receive restricted MCP and hook routes and keep unrelated 
     assert.deepEqual(stdioResult.result.tools.map((tool: { name: string }) => tool.name), names);
     const event = { run: { id: "custom-fixture" }, call: { id: "read", name: "Read", args: { file_path: path.join(home, "sample") } } };
     const args = ["dist/cli.js", "supervise", "adapter-hook", "fixture-stdio"];
-    // The hook gives the supervisor 75 ms and then carries on without it, so on a busy machine an event may not be
+    // Where no block rule applies, the hook gives the supervisor 75 ms and then carries on without it, so on a busy machine an event may not be
     // recorded. Each event is reported until the supervisor has it, as a harness reports every call.
     const recorded = () => daemon.ctx.db.prepare("SELECT status FROM exec_events WHERE session_id = ? AND call_id = ?").get("custom-fixture", "read")?.status;
     for (let tries = 0; tries < 20 && recorded() === undefined; tries++) assert.equal(await input(process.execPath, [...args, "Before"], event), "{}");
@@ -186,7 +186,7 @@ test("custom adapters receive restricted MCP and hook routes and keep unrelated 
     assert.equal(recorded(), "ok");
     run("guardrail", "add", JSON.stringify({ scope: "session", target_id: "custom-fixture", enforcement: "block", rule_type: "deny_path_glob", rule_spec: { globs: [path.join(home, "sample")], ops: ["read"] } }));
     let blocked: { decision?: string; reason?: string } = {};
-    for (let tries = 0; tries < 20 && blocked.decision === undefined; tries++) blocked = JSON.parse(await input(process.execPath, [...args, "Before"], { ...event, call: { ...event.call, id: "blocked" } }));
+    for (let tries = 0; tries < 20 && !/Align guardrail/.test(blocked.reason ?? ""); tries++) blocked = JSON.parse(await input(process.execPath, [...args, "Before"], { ...event, call: { ...event.call, id: "blocked" } }));
     assert.equal(blocked.decision, "deny");
     assert.match(blocked.reason!, /Align guardrail/);
     const queued = JSON.parse(run("steer", JSON.stringify({ target: "custom-fixture", mode: "next_turn", message: "A custom fixture note." })));
@@ -418,4 +418,5 @@ test("the unified installer keeps hosted MCP and registers passive hooks for Ant
   assert.equal(fs.existsSync(pluginFile), false);
   assert.equal(fs.existsSync(record.service.file), false);
   assert.equal(fs.existsSync(path.join(supervisor, "align.db")), true);
+  assert.equal(fs.existsSync(path.join(supervisor, "block-rules.json")), false);
 });
