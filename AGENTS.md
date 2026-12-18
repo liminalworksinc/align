@@ -26,7 +26,7 @@ node scripts/check-docs.mjs                               # verify markdown link
 
 ## Hard invariants
 
-- **Never mutate historical SQL migrations `1..39`** in `lib/v2/migrations/`. Always add a new numbered migration and update `SCHEMA_VERSION` in `lib/v2/core.mts`.
+- **Never mutate historical SQL migrations `1..40`** in `lib/v2/migrations/`. Always add a new numbered migration and update `SCHEMA_VERSION` in `lib/v2/core.mts`.
 - **Never commit secrets or local paths.** Keep `.env` files, keys, credentials, machine-local home directory paths, and local file-scheme URLs out of tracked files.
 - **No AI attribution or em dashes.** Do not include `Co-Authored-By`, AI tool names, or em dashes in commit messages, docs, or user-facing text.
 - **Next.js 16 conventions.** This repository uses Next.js 16 (`proxy.ts`, `cacheComponents`, Turbopack). Check `node_modules/next/dist/docs/` before relying on older Next.js patterns.

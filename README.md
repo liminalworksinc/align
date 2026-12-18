@@ -90,7 +90,7 @@ Coding agents move fast, and plans change faster. Without a shared control layer
   </tr>
   <tr>
     <td><b>Multiplayer Teammate Inbox &amp; <code>/app/h/&lt;token&gt;</code> handoffs</b></td>
-    <td>Send and receive code reviews and edit requests across teammates with <code>align ask</code>, <code>/app/inbox</code>, or <code>align inbox</code>. Share zero-bytes-at-rest <code>/app/h/&lt;token&gt;</code> handoff invite links with teammates who are not yet in your workspace (zero source bytes upload until both sides confirm), approve once, save a repo/teammate permission, decline, or land incoming edits onto a fresh draft branch (<code>align drafts</code>) without touching your working tree.</td>
+    <td>Send and receive code reviews and edit requests across teammates with <code>align ask</code>, <code>/app/inbox</code>, or <code>align inbox</code>. Share zero-bytes-at-rest <code>/app/h/&lt;token&gt;</code> handoff invite links with teammates who are not yet in your workspace, if you own it or an owner lets members invite (zero source bytes upload until both sides confirm), approve once, save a repo/teammate permission, decline, or land incoming edits onto a fresh draft branch (<code>align drafts</code>) without touching your working tree.</td>
   </tr>
   <tr>
     <td><b>Agent-time allocation &amp; team budgets</b></td>
@@ -172,7 +172,7 @@ Top-level commands for local coordination, privacy, budgets, and teammate workfl
 | `align doctor` | Verify local state stores, harness hook probes, approval key status, and optional online connectivity (`--fix`, `--online`) |
 | `align audit` | Read your own recent coding sessions on this machine and print what you keep repeating and where you may have corrected the agent, with one change to try (`--last <n>`, `--days <n>`, `--show-text`, `--json`). Nothing is sent or written |
 | `align on` | Configure cross-OS approval (macOS Touch ID or Linux/SSH Ed25519 TTY), BYOK provider (Anthropic / OpenAI / local), zero-Docker or sealed-container sandbox, and Teammate Inbox |
-| `align ask <email> <cwd> <prompt>` | Send a redacted review or `--change` request to a teammate or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link |
+| `align ask <email> <cwd> <prompt>` | Send a redacted review or `--change` request to a teammate or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link. You approve each one in the Align window first |
 | `align sent` | List every payload sent off your computer (`align sent --show <sha256>` prints exact bytes; `align sent --share-card` prints a zero-code Markdown PR safety receipt) |
 | `align undo` | Reverse the most recent sandbox edit applied in the current repository |
 | `align inbox` | View incoming and outgoing teammate code reviews and edit requests (mirrors `/app/inbox`) |

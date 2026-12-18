@@ -222,6 +222,8 @@ for (const mode of ["deadline", "failure"] as const) {
       assert.equal(readContextCost(t.home, lid).context_added.characters, out.hookSpecificOutput.permissionDecisionReason.length);
       assert.equal(readContextCost(t.home, lid).context_added.additions, 1);
       assert.equal(fs.existsSync(layout.contextCost(broken, lid)), false);
+      // However late the deny, the model's being told it is stopped is recorded, so the lifting is told too.
+      assert.equal(readJson<{ stop_told?: boolean }>(layout.injected(t.home, lid))?.stop_told, true);
     } finally { t.cleanup(); }
   });
 }

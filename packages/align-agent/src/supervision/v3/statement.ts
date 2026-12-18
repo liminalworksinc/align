@@ -256,6 +256,14 @@ export function personSubject(workspace: string, person: string, direction: "sen
   return `${workspace}\0${person}\0${direction}`;
 }
 
+/**
+ * Someone invited by email address, who may have no account yet. They stand where a person's id would in the rule
+ * subject. No account id has this form, so an approval for an address is never good for a person, or the other way.
+ */
+export const inviteePerson = (email: string): string => `invite:${email}`;
+/** How that person is named in the statement. It says what accepting does, because the server adds them on accept. */
+export const inviteeLabel = (email: string): string => `${email}, by invite link (accepting adds them to the workspace)`;
+
 /** One request between two people. `id` is the sender's own id when sending, and the server's id after that. */
 export function relayItem(input: { purpose: "send" | "accept" | "release"; id: string; action: string; digest: string; bytes: number }): string {
   return canonicalJson({ action: input.action, bytes: input.bytes, digest: input.digest, id: input.id, purpose: input.purpose });

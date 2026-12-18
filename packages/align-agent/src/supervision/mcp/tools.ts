@@ -4,6 +4,7 @@ import type { Db } from "../db/open.ts";
 import { brief } from "../engine/brief.ts";
 import { fileCollisions, detectorConfig } from "../engine/detectors.ts";
 import { filterSql, projectSql, resolveCwd, type Filter } from "../engine/filter.ts";
+import { refreshBlockRecord } from "../engine/block-record.ts";
 import { addGuardrail, checkGuardrails, listGuardrails, removeGuardrail, type AddGuardrailInput } from "../engine/guardrails.ts";
 import { ingestEvent, touchSession, KINDS } from "../engine/ingest.ts";
 import { control, drain, formatMessages, guardrailContext, latchFor, openEscalation, steer, type Mode, type SteerInput } from "../engine/mailbox.ts";
@@ -352,6 +353,7 @@ const alignSteer: Tool = {
       a = { ...a, target: !known && a.target.includes("@") ? { workstream_id: a.target } : { session_id: a.target } };
     }
     const r = steer(ctx.db, { ...(a as SteerInput), from_session_id: workerSession(ctx) ?? undefined }, ctx.now);
+    if (r.guardrails.length && ctx.home) refreshBlockRecord(ctx.db, ctx.home);
     // Delivery ladder: busy targets get it at their next hook; idle ones are woken through their harness's transport.
     const receipts = await Promise.all(
       r.messages.map((m) => {
@@ -404,13 +406,17 @@ const alignGuardrail: Tool = {
       case "add": {
         if (!a.scope || !a.target_id || !a.rule_type) throw new Error("add needs scope, target_id and rule_type");
         const g = addGuardrail(ctx.db, a as AddGuardrailInput, ctx.now);
+        if (ctx.home) refreshBlockRecord(ctx.db, ctx.home);
         return { added: { ...g, rule_spec: JSON.parse(g.rule_spec_json), rule_spec_json: undefined } };
       }
       case "list":
         return { guardrails: listGuardrails(ctx.db, a).map((g) => ({ ...g, rule_spec: JSON.parse(g.rule_spec_json), rule_spec_json: undefined, active: !!g.active, created_at: iso(g.created_at) })) };
-      case "remove":
+      case "remove": {
         if (!a.guardrail_id) throw new Error("remove needs guardrail_id");
-        return { removed: removeGuardrail(ctx.db, a.guardrail_id) };
+        const removed = removeGuardrail(ctx.db, a.guardrail_id);
+        if (ctx.home) refreshBlockRecord(ctx.db, ctx.home);
+        return { removed };
+      }
       case "check": {
         if (!a.event) throw new Error("check needs event");
         const e = a.event;

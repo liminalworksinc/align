@@ -838,7 +838,13 @@ try {
   const localRun = await mustStart({ ALIGN_DATA_DIR: localDir, ALIGN_LOCAL_CODES_PER_HOUR: String(LOCAL_CEILING) });
   dbFile = path.join(localDir, "v2", "align.sqlite");
   const routes = v2Routes();
-  const probes = await Promise.all(routes.flatMap((r) => [call("anon", "GET", r), call("anon", "POST", r, { body: {} })]));
+  // 20 routes at a time (40 connections). call() sends `connection: close`, so every probe is a new TCP connection; all
+  // routes at once (288 connections for 144 routes) overflows macOS's accept queue (kern.ipc.somaxconn, 128) and the run
+  // dies here with `fetch failed` (ECONNRESET on connect) while the server is healthy. The order of `probes` is unchanged.
+  const probes = [];
+  for (let i = 0; i < routes.length; i += 20) {
+    probes.push(...await Promise.all(routes.slice(i, i + 20).flatMap((r) => [call("anon", "GET", r), call("anon", "POST", r, { body: {} })])));
+  }
   // The old flag answered {"error":"Not found"} from proxy.ts; a route's own 404 is {"error":"not_found"} (or Better Auth's).
   const closed = routes.filter((_, i) => [probes[2 * i], probes[2 * i + 1]].some((r) => r.status === 404 && r.json?.error === "Not found"));
   check(`local: all ${routes.length} v2 paths (/app pages and /api/v2 routes) are served with no flag set`, routes.length >= 40 && closed.length === 0, `closed: ${closed.join(" ")}`);
@@ -1195,10 +1201,10 @@ try {
     "v2_excerpt_share_ids", "v2_excerpt_storage_cleanup", "v2_model_send_windows", "v2_model_check_blocks",
     "ba_user", "ba_passkey",
   ];
-  // Local mode (Mode L) defaults to SCHEMA_VERSION (39) so Teammate Inbox works out of the box; hosted mode
+  // Local mode (Mode L) defaults to SCHEMA_VERSION (40) so Teammate Inbox works out of the box; hosted mode
   // remains pinned at STABLE_SCHEMA_VERSION (36) unless ALIGN_SCHEMA_MAX is set explicitly.
-  check(`storage: WAL, migrated to local schema ceiling (user_version ${pragmas.uv} = ${SCHEMA_VERSION}; lib/v2/core.mts SCHEMA_VERSION ${SCHEMA_VERSION} = 39), v2 tables and Better Auth tables, limits on goals and goal versions`,
-    SCHEMA_VERSION === 39 && pragmas.jm === "wal" && pragmas.uv === SCHEMA_VERSION &&
+  check(`storage: WAL, migrated to local schema ceiling (user_version ${pragmas.uv} = ${SCHEMA_VERSION}; lib/v2/core.mts SCHEMA_VERSION ${SCHEMA_VERSION} = 40), v2 tables and Better Auth tables, limits on goals and goal versions`,
+    SCHEMA_VERSION === 40 && pragmas.jm === "wal" && pragmas.uv === SCHEMA_VERSION &&
     requiredTables.every((table) => pragmas.tables.includes(table)) && limitCols.every(Boolean), `${JSON.stringify(pragmas)} ${limitCols}`);
   const launchCols = withDb((d) => [["v2_change_requests", ["launch", "approved_json", "launch_by", "launch_at"]], ["v2_change_request_revisions", ["condition", "acknowledged_by", "acknowledged_at"]]].every(([t, cols]) => cols.every((c) => d.prepare(`PRAGMA table_info(${t})`).all().some((x) => x.name === c))));
   const budgetIndexes = withDb((d) => [
@@ -9281,16 +9287,19 @@ try {
     await s2.next((e) => e.event === "hello");
     const mMark = sM.events.length;
     const vMark = sV.events.length;
+    // On a failure the detail shows any event that should not have come, the two before it, and when each write was sent.
+    const tElse = Date.now();
     const x2 = await la(LX, "POST", "/goals", { title: "Elsewhere goal", visibility: "workspace" }, LW2);
     const xSees = await s2.next((e) => e.event === "change", 3000);
     const oPrivMark = sO.events.length;
+    const tPriv = Date.now();
     const priv = await la(LO, "POST", "/goals", { title: "Owner's private plan", visibility: "private" });
     const oPriv = await sO.next((e) => e.event === "change" && e.data.views.includes("goals"), 3000, oPrivMark);
     await sleep(1200);
     check(
       "live: writes in another workspace reach that workspace's streams and none of this one's; a private goal reaches its owner's stream but no member's or viewer's (their reads didn't move, so nothing is sent)",
       x2.status === 201 && !!xSees && priv.status === 201 && !!oPriv && sM.events.length === mMark && sV.events.length === vMark && !JSON.stringify(s2.events).includes(LW) && !JSON.stringify(sM.events).includes(LW2),
-      `${x2.status} ${!!xSees} ${priv.status} ${!!oPriv} m+${sM.events.length - mMark} v+${sV.events.length - vMark}`,
+      `${x2.status} ${!!xSees} ${priv.status} ${!!oPriv} m+${sM.events.length - mMark} v+${sV.events.length - vMark} ${JSON.stringify({ t: { approved: t0, elsewhere: tElse, private: tPriv }, m: sM.events.slice(Math.max(0, mMark - 2)), v: sV.events.slice(Math.max(0, vMark - 2)) }).slice(0, 2000)}`,
     );
     s2.close();
 
@@ -15381,16 +15390,29 @@ try {
               if (window.__linkFirst || !document.body) return;
               if (![...document.querySelectorAll("a")].some((a) => a.textContent.trim() === "Review the goal list")) return;
               window.__linkFirst = { reading: !!document.querySelector("[data-needs-loading]"), rows: document.querySelectorAll("[data-needs] ol > li").length };
+              // Where the link is in the next frames: whatever is above it must already be in place.
+              const top = () => Math.round([...document.querySelectorAll("a")].find((a) => a.textContent.trim() === "Review the goal list")?.getBoundingClientRect().top ?? -1);
+              window.__linkTops = [top()];
+              const until = performance.now() + 1000;
+              const frame = () => {
+                if (window.__linkTops.at(-1) !== top()) window.__linkTops.push(top());
+                if (performance.now() < until) requestAnimationFrame(frame);
+                else window.__linkDone = true;
+              };
+              requestAnimationFrame(frame);
             };
             new MutationObserver(seen).observe(document, { childList: true, subtree: true });
           });
-          await page.setViewport({ width: 1280, height: 844 });
-          await page.goto(app, { waitUntil: "domcontentloaded" });
-          await find("a", "Review the goal list");
-          const first = await page.evaluate(() => window.__linkFirst ?? null);
+          for (const width of [1280, 390]) {
+            await page.setViewport({ width, height: 844 });
+            await page.goto(app, { waitUntil: "domcontentloaded" });
+            await find("a", "Review the goal list");
+            await page.waitForFunction(() => window.__linkDone === true);
+            const { first, tops } = await page.evaluate(() => ({ first: window.__linkFirst ?? null, tops: window.__linkTops }));
+            check(`LIM-2525 (Home, ${width}px): Review the goal list first appears once the Needs list and the first-run card above it have been read, so it does not move under a click`,
+              !!first && first.reading === false && first.rows > 0 && tops.length === 1, JSON.stringify({ first, tops }));
+          }
           await page.removeScriptToEvaluateOnNewDocument(probe.identifier);
-          check("LIM-2525 (Home): Review the goal list first appears once the Needs list above it has been read, with its rows in place, so it does not move under a click",
-            !!first && first.reading === false && first.rows > 0, JSON.stringify(first));
         }
         for (const width of [1280, 390]) {
           await page.setViewport({ width, height: 844 });
