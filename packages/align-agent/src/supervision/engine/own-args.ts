@@ -1,0 +1,84 @@
+// How the Mission Control CLI reads the arguments of `align mode` and `align boundary` (locks-cli.ts parse), and which
+// `align` commands loosen a lock (D34). The mission guard's own-command matcher (engine/guard-text.ts) and the v3 gate
+// (v3/gate.ts) both read a command line with this module, so a word that is an option's value (`--reason off`,
+// `--terms remove`) is never read as the mode or the subcommand: the CLI consumes it as that option's value, and the
+// command it runs only tightens. This module imports nothing, so every hook process can load it.
+
+/**
+ * The options `align mode` takes, by bare name: the single-value ones and the flags. locks-cli.ts modeCommand parses its
+ * arguments with this table, and the matchers read a command line with it, so both read an option the same way. The CLI
+ * takes one or two leading dashes (`-allow-docs` is `--allow-docs`), so both strip them before matching.
+ */
+export const MODE_OPTIONS: { readonly one: readonly string[]; readonly flags: readonly string[] } = Object.freeze({
+  one: Object.freeze(["scope", "target", "ttl", "reason"]),
+  flags: Object.freeze(["allow-docs", "no-protect-main", "allow-software-key"]),
+});
+
+/** The options `align boundary add` takes (locks-cli.ts boundaryAdd parses with this table). */
+export const BOUNDARY_ADD_OPTIONS: { readonly one: readonly string[]; readonly many: readonly string[] } = Object.freeze({
+  one: Object.freeze(["enforcement", "ttl", "soft-secrets"]),
+  many: Object.freeze(["terms", "channels", "repos", "missions", "surfaces", "protected-branches", "rm-allow"]),
+});
+
+/**
+ * The positional words of `args` as locks-cli.ts parse reads them: a word that starts with "-" (other than "-" itself)
+ * is an option, and an option named in `valued` without an inline `=value` takes the next word as its value, whatever
+ * that word is. Any other option is read as a flag, so the word after it stays positional (the CLI refuses an unknown
+ * option outright, so this reading only ever finds more positionals than the CLI would run).
+ */
+export function positionalWords(args: readonly string[], valued: readonly string[]): string[] {
+  const pos: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (!a.startsWith("-") || a === "-") {
+      pos.push(a);
+      continue;
+    }
+    const eq = a.indexOf("=");
+    const name = (eq > 0 ? a.slice(0, eq) : a).replace(/^--?/, "");
+    if (eq < 0 && valued.includes(name)) i++;
+  }
+  return pos;
+}
+
+/** The Mission Control commands that loosen a lock, as the words after `align`. */
+export const LOCK_OWN = ["approve-action", "mission pass", "mission enable", "mode off", "mode unrestricted", "boundary remove",
+  "fleet call off", "fleet resume-all", "remote slack setup"] as const;
+export type LockOwn = (typeof LOCK_OWN)[number];
+
+/**
+ * The Mission Control command these `align` arguments (the words after `align`) run that loosens a lock, or null. The
+ * command word is the first word that is not an option. `mode` is read as locks-cli.ts modeCommand reads it: the first
+ * positional after the option values are consumed (`align mode --scope repo off` is `mode off`; `align mode draft-only
+ * --reason off` sets draft-only). `boundary` is read as boundaryCommand reads it: the subcommand is the word right after
+ * `boundary`, so `align boundary add deny_outbound_terms --terms remove` adds a boundary. Pure.
+ */
+export function lockOwnCommand(args: readonly string[]): LockOwn | null {
+  const at = args.findIndex((a) => !a.startsWith("-") || a === "-");
+  if (at < 0) return null;
+  const sub = args.slice(at + 1);
+  const pos = args.filter((a) => !a.startsWith("-"));
+  const a1 = pos[1];
+  switch (args[at]) {
+    case "approve-action":
+      return "approve-action";
+    case "mission":
+      if (a1 === "enable") return "mission enable";
+      if (a1 === "pass" && !pos.slice(2).some((x) => x === "off" || x === "status")) return "mission pass";
+      return null;
+    case "mode": {
+      const word = (positionalWords(sub, MODE_OPTIONS.one)[0] ?? "").replace(/_/g, "-");
+      return word === "off" ? "mode off" : word === "unrestricted" ? "mode unrestricted" : null;
+    }
+    case "boundary":
+      return sub[0] === "remove" || sub[0] === "rm" ? "boundary remove" : null;
+    case "fleet":
+      if (a1 === "call" && pos.slice(2).includes("off")) return "fleet call off";
+      if (a1 === "resume-all") return "fleet resume-all";
+      return null;
+    case "remote":
+      return a1 === "slack" && pos.slice(2).includes("setup") ? "remote slack setup" : null;
+    default:
+      return null;
+  }
+}

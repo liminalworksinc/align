@@ -16,6 +16,8 @@ const LOOK_ALIKES: Record<string, string> = {
   "\u0430": "a", "\u0435": "e", "\u0451": "e", "\u0455": "s", "\u0456": "i", "\u0457": "i", "\u0458": "j", "\u043a": "k", "\u043c": "m",
   "\u043d": "h", "\u043e": "o", "\u043f": "n", "\u0440": "p", "\u0441": "c", "\u0442": "t", "\u0443": "y", "\u0445": "x", "\u04cf": "l",
   "\u0501": "d", "\u051b": "q", "\u051d": "w",
+  // Cyrillic straight u (capital and small) and shha, from the engine/text-checks.ts term fold
+  "\u04ae": "y", "\u04af": "y", "\u04bb": "h",
   // Greek
   "\u0391": "a", "\u0392": "b", "\u0395": "e", "\u0396": "z", "\u0397": "h", "\u0399": "i", "\u039a": "k", "\u039c": "m", "\u039d": "n",
   "\u039f": "o", "\u03a1": "p", "\u03a4": "t", "\u03a5": "y", "\u03a7": "x", "\u03b1": "a", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
