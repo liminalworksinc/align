@@ -122,12 +122,13 @@ export async function uploadStamps(ctx: Ctx): Promise<number> {
   const offset = clockOffset(ctx.home);
   let sent = 0;
   for (const s of shares) {
-    if (commitsAccepted(ctx.home, s.workspace_id) === null) continue;
     const waits = [`stamps_wait:${s.workspace_id}`, `stamps_wait:${s.workspace_id}:${s.local_id}`];
     if (waits.some((k) => Number(kvGet(ctx.db, k) || 0) > Date.now())) continue;
     if (ctx.db.prepare("SELECT 1 FROM outbox WHERE local_id=? AND kind IN ('put_session','post_epoch','receipt') LIMIT 1").get(s.local_id)) continue;
     let size = MAX_BATCH;
     for (;;) {
+      // Read before every batch: a person turning it off during a pass stops the rest of that pass.
+      if (commitsAccepted(ctx.home, s.workspace_id) === null) break;
       const rows = ctx.db
         .prepare(
           `SELECT t.*, e.wire_offset FROM stamps t JOIN epochs e ON e.epoch_id=t.epoch_id
@@ -159,6 +160,7 @@ export async function uploadStamps(ctx: Ctx): Promise<number> {
         else {
           ctx.log("stamps: the server can't take one; it stays on this machine");
           mark.run(2, s.local_id, rows[0].commit_sha);
+          size = MAX_BATCH;
         }
         continue;
       }

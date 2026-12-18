@@ -1,5 +1,6 @@
 // Whether the person accepted the notice about commits (LIM-2510), kept on this machine for each workspace. Until they
 // do, nothing about a commit is recorded for a stamp, not even here. Hook-safe: no process, no database.
+import fs from "node:fs";
 import path from "node:path";
 import { readJson, writeJsonAtomic } from "./fsx.ts";
 import { layout } from "./layout.ts";
@@ -19,6 +20,30 @@ interface AnswersFile { v: 1; workspaces: Record<string, Answer>; shown?: Record
 const SHOWN_MS = 10 * 60_000;
 
 const file = (home: string): string => path.join(home, "commits-notice.json");
+
+/** One writer at a time, so an answer is never overwritten by a write that read the file before it. Held only for a
+ *  read and a write. A lock left by a process that died is taken over after a moment, so an answer is never lost. */
+function locked(home: string, write: () => void): void {
+  const dir = `${file(home)}.lock`;
+  for (const until = Date.now() + 2_000; ; ) {
+    try {
+      fs.mkdirSync(dir, { mode: 0o700 });
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") break;
+      if (Date.now() > until) {
+        fs.rmSync(dir, { recursive: true, force: true });
+        continue;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
+  try {
+    write();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
 const user = (home: string): string | null => readJson<MeFile>(layout.me(home))?.user?.id ?? null;
 
 /** The signed-in person's answer for one workspace, or null when they have not answered this notice. Another person's
@@ -50,14 +75,16 @@ export const commitsUnanswered = (home: string, ws: string): boolean => user(hom
 export function answerCommits(home: string, ws: string, yes: boolean): boolean {
   const who = user(home);
   if (!who) return false;
-  if (answer(home, ws)?.yes === yes) return true; // an earlier yes keeps its time
-  const all = readJson<AnswersFile>(file(home));
-  const { [ws]: _read, ...shown } = all?.shown ?? {};
-  writeJsonAtomic(file(home), {
-    v: 1,
-    workspaces: { ...all?.workspaces, [ws]: { notice: COMMITS_NOTICE, yes, at: new Date().toISOString(), user: who } },
-    ...(Object.keys(shown).length ? { shown } : {}),
-  } satisfies AnswersFile);
+  locked(home, () => {
+    if (answer(home, ws)?.yes === yes) return; // an earlier yes keeps its time
+    const all = readJson<AnswersFile>(file(home));
+    const { [ws]: _read, ...shown } = all?.shown ?? {};
+    writeJsonAtomic(file(home), {
+      v: 1,
+      workspaces: { ...all?.workspaces, [ws]: { notice: COMMITS_NOTICE, yes, at: new Date().toISOString(), user: who } },
+      ...(Object.keys(shown).length ? { shown } : {}),
+    } satisfies AnswersFile);
+  });
   return true;
 }
 
@@ -65,8 +92,10 @@ export function answerCommits(home: string, ws: string, yes: boolean): boolean {
 export function noteCommitsShown(home: string, ws: string): void {
   const who = user(home);
   if (!who) return;
-  const all = readJson<AnswersFile>(file(home));
-  writeJsonAtomic(file(home), { v: 1, workspaces: all?.workspaces ?? {}, shown: { ...all?.shown, [ws]: { notice: COMMITS_NOTICE, at: new Date().toISOString(), user: who } } } satisfies AnswersFile);
+  locked(home, () => {
+    const all = readJson<AnswersFile>(file(home));
+    writeJsonAtomic(file(home), { v: 1, workspaces: all?.workspaces ?? {}, shown: { ...all?.shown, [ws]: { notice: COMMITS_NOTICE, at: new Date().toISOString(), user: who } } } satisfies AnswersFile);
+  });
 }
 
 /** Whether a typed yes answers a notice this person has just seen. */

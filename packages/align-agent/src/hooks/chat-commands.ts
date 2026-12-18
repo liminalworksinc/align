@@ -467,8 +467,9 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
         return `Align: ${COMMITS_ON} ${name}. \`::align commits no\` turns it off.`;
       }
       if (choice === "no") {
-        // Turning it off always works; a question no person has answered stays open.
-        if (!runByProgram() || !commitsUnanswered(home, ws.id)) answerCommits(home, ws.id, false);
+        // Turning it off always works. A question nobody has answered becomes a lasting no only where a person is
+        // known to be typing; elsewhere (a program, Codex) it stays open, and nothing is recorded meanwhile.
+        if (here || !commitsUnanswered(home, ws.id)) answerCommits(home, ws.id, false);
         return `Align: ${COMMITS_OFF} ${name}. What you share otherwise is unchanged. ${COMMITS_KEPT}`;
       }
       if (choice && choice !== "yes") return "Align: usage is `::align commits`, `::align commits yes` or `::align commits no`.";

@@ -365,9 +365,11 @@ while True:
 sys.stdout.write(out.decode(errors="replace").replace("\\r\\n", "\\n"))
 sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 `;
-function personAnswers(t: TestEnv, args: string[], answers: string[]): { out: string; code: number | null } {
+/** Runs the CLI in a terminal and answers each [y/N]. `agent`: a coding agent's own terminal (CLAUDECODE=1). */
+function personAnswers(t: TestEnv, args: string[], answers: string[], agent = false): { out: string; code: number | null } {
   const env: NodeJS.ProcessEnv = { ...t.env };
   for (const k of ["CLAUDECODE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID"]) delete env[k];
+  if (agent) env.CLAUDECODE = "1";
   const r = spawnSync("python3", ["-c", PTY, answers.join(","), process.execPath, CLI, ...args], { env, encoding: "utf8", timeout: 60_000 });
   return { out: r.stdout + r.stderr, code: r.status };
 }
@@ -473,6 +475,31 @@ describe("the notice about commits", () => {
     assert.equal(again.code, 0, again.out);
     assert.doesNotMatch(again.out, /Also record commits/, "asked once for this workspace on this computer");
     assert.equal(rules(t).length, 2);
+  });
+
+  test("an answer waits for another writer, and a lock left by a process that died never loses it", async () => {
+    const { t } = await world();
+    const lock = path.join(t.home, "commits-notice.json.lock");
+    fs.mkdirSync(lock);
+    const started = Date.now();
+    assert.equal(answerCommits(t.home, "ws_acme", true), true);
+    assert.ok(Date.now() - started >= 1_900, "it waited for the other writer first");
+    assert.equal(answers(t).workspaces.ws_acme.yes, true);
+    assert.equal(fs.existsSync(lock), false);
+    answerCommits(t.home, "ws_acme", false);
+    assert.equal(answers(t).workspaces.ws_acme.yes, false, "the next answer is not held up");
+  });
+
+  test("an agent confirming a share in a terminal of its own is never asked, and leaves no answer", async () => {
+    const { t } = await world();
+    const dir = repoIn(t, "agent-tty");
+    // It answers y to the share and would answer y to anything after it.
+    const r = personAnswers(t, ["share", "--dir", dir, "--workspace", "Acme", "--goal", "Ship the v2"], ["y", "y", "y"], true);
+    assert.equal(r.code, 0, r.out);
+    assert.ok(rules(t).some((x) => x.dir === dir), "the share went through");
+    assert.doesNotMatch(r.out, /Also record commits/);
+    assert.match(r.out, /None of this is recorded until a person accepts it with `align data-sharing commits on`/);
+    assert.equal(fs.existsSync(path.join(t.home, "commits-notice.json")), false, "no yes, and no lasting no");
   });
 
   test("a yes to that question covers a folder rule made before the notice: nothing before it, a stamp after", async () => {
@@ -626,7 +653,7 @@ describe("the notice about commits", () => {
     assert.equal(answers(t).workspaces.ws_acme.yes, false, "turning off what is on always works");
   });
 
-  test("in Codex, or where Claude Code does not say it is a person at the keyboard, a typed yes accepts nothing and names the terminal command", async () => {
+  test("in Codex, or where Claude Code does not say it is a person at the keyboard, a typed yes accepts nothing and names the terminal command, and a typed no leaves the question open", async () => {
     const { t } = await world();
     const repo = repoIn(t, "codex");
     oldRule(t, repo);
@@ -640,6 +667,8 @@ describe("the notice about commits", () => {
       assert.match(shown, /run `align data-sharing commits on --workspace ws_acme`/);
       assert.doesNotMatch(shown, /::align commits yes/);
       for (let i = 0; i < 2; i++) assert.match(say("::align commits yes"), /nothing changed.*in your own terminal/);
+      // A no records nothing either: the question stays open for a person, rather than a lasting no.
+      assert.match(say("::align commits no"), /Nothing about commits is recorded/);
       assert.equal(fs.existsSync(path.join(t.home, "commits-notice.json")), false);
     }
   });
@@ -685,6 +714,33 @@ describe("a queue that can't get stuck", () => {
     await sync(t);
     assert.ok(fake.stamps.some((x) => x.commit === free));
     assert.equal(rows(t).filter((r) => r.uploaded === 0).length, 1);
+  });
+
+  test("turning it off during a pass stops that pass's later batches", async () => {
+    const { fake, t } = await world();
+    const a = await session(t, repoIn(t, "off-mid-pass"));
+    ["a", "b", "c"].forEach((f) => commit(t, a, `${f}.txt`, `Add ${f}`));
+    let calls = 0;
+    // The person says no while the first batch is on its way; the server can't take that batch, which halves it.
+    fake.stampsRefuse = () => {
+      if (++calls === 1) answerCommits(t.home, "ws_acme", false);
+      return 400;
+    };
+    await sync(t);
+    assert.equal(calls, 1, "no batch is sent after the no");
+    assert.deepEqual(fake.stamps, []);
+  });
+
+  test("after one stamp is set aside, the rest go up in full batches again", async () => {
+    const { fake, t } = await world();
+    const a = await session(t, repoIn(t, "batch-size"));
+    const shas = ["a", "b", "c", "d", "e"].map((f) => commit(t, a, `${f}.txt`, `Add ${f}`));
+    const sizes: number[] = [];
+    fake.stampsRefuse = (stamps) => (sizes.push(stamps.length), stamps.some((x) => x.commit === shas[0]) ? 400 : null);
+    await sync(t);
+    // 5 refused, 3 refused, 2 refused, 1 set aside, then the other 4 in one batch.
+    assert.deepEqual(sizes, [5, 3, 2, 1, 4]);
+    assert.deepEqual(fake.stamps.map((x) => x.commit).sort(), shas.slice(1).sort());
   });
 
   test("a commit made before the computer slept for a day is still found", async () => {
