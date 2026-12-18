@@ -4,6 +4,30 @@
 
 - Added `align audit --since <YYYY-MM-DD>`: compares equal periods before and after the day you changed something and says whether you repeated an instruction in a smaller or larger share of sessions, or that it is too close to call. It gives no result when old logs are missing or either period has fewer than 5 sessions, and never says the change caused a difference. It reads only logs on your machine, sends nothing and writes nothing.
 
+## 2026-12-17: Work signals in chat need a person
+
+- Work signals in chat need a person, like the terminal command. `::align share --signals` and `::align share --dir --signals` turn them on only where Align can tell that a person is typing. Elsewhere, including in Codex, they change nothing and name the terminal command. Sharing without work signals, existing shares and folder rules, and turning work signals off are unchanged.
+
+## 2026-12-16: Block rules when the service does not answer
+
+- Where an `align supervise` block rule could cover an action, the action runs only after Align has checked it. The hook waits for the local service inside its 300 ms deadline; with no usable answer the action is not run, and the agent is told that Align could not check it and what to do. Rules that only warn, and sessions no block rule names, are not held up.
+- Block rules cover Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode and custom adapters. Restart the Align background service after upgrading.
+
+## 2026-12-16: Owners invite people from outside
+
+- Only workspace owners can invite people who are not in the workspace. An owner can let members do it too, on the People page (**Members may invite people from outside**). It is off until an owner turns it on, which needs a sign-in from the last 15 minutes. Turning it off does not.
+- A waiting invite follows the same rule: it can be accepted, and can open a new account, only while its sender may invite people from outside.
+- Members can use `align ask` with people already in the workspace.
+- The setting needs schema 40 (`ALIGN_SCHEMA_MAX`).
+
+## 2026-12-15: Invites by email need the sender's approval
+
+- `align ask` now shows the sender an approval window before it makes an invite link. The window names the recipient's address, the workspace and the kind of request. **View exact content** adds the size and the file names. The approval is good for that one request. Nothing is stored or sent if the person cancels.
+- `align ask` refuses a file whose name or folder has a line break or another hidden character, so the window shows every name as it is.
+- The server accepts an invite only from a paired computer, with that signed approval, and checks it again when the recipient accepts and when the files arrive. Waiting invites with no approval on record stop working. Replacing a computer's approval key ends the invites the old key approved.
+- `align ask` in `agent-v0.3.0` and earlier needs an update to work with an updated server. Update the server before the CLI.
+- `align ask` now needs requests between people to be set up on the computer (`align on`).
+
 ## 2026-12-14: align CLI 0.4.0
 
 - Bumped the `align` CLI to `0.4.0`. It adds `align audit` (below). The published release, the Homebrew formula, the pinned installer version and the site's release links still point at `agent-v0.3.0` until `agent-v0.4.0` is published with its checksums.
