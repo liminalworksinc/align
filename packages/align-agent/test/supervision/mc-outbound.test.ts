@@ -813,3 +813,50 @@ test("classifyEvent reads ledger events the same way, so a call recorded after i
   assert.deepEqual(classifyEvent(null as never), []);
   assert.deepEqual(classifyOutbound(null as never), []);
 });
+
+test("PR 6: align update and align audit with --post-pr are a pull request comment (github_pr / pr_comment), plain, through node or npx and inside wrappers; without --post-pr they are nothing", () => {
+  const forms: [string, "update" | "audit", string][] = [
+    ["align update ms_0000aaaa0000aaaa --for pr --post-pr 12", "update", "12"],
+    ["align update relay-refactor --for pr --post-pr=12", "update", "12"],
+    ["align update . --for pr -post-pr 12", "update", "12"],
+    ["align audit --pr-receipt --post-pr 7", "audit", "7"],
+    ["align audit --rubric --mission ms_0000aaaa0000aaaa --post-pr=#7", "audit", "7"],
+    ["align-agent audit --pr-receipt --post-pr 7", "audit", "7"],
+    ["npx @liminal/align-agent update relay --for pr --post-pr 3", "update", "3"],
+    ["node /synthetic/tools/align/dist/cli.js update relay --for pr --post-pr 3", "update", "3"],
+    ["node --import ./synthetic-loader.ts src/cli.ts audit --pr-receipt --post-pr 3", "audit", "3"],
+    ["sudo -u synthetic align audit --pr-receipt --post-pr 3", "audit", "3"],
+  ];
+  for (const [cmd, sub, n] of forms) {
+    const c = only(cmd);
+    assert.deepEqual([c.class, c.channel, c.operation, c.source, c.tool, c.confidence], ["send", "github_pr", "pr_comment", "shell", "align", "high"], cmd);
+    assert.equal(c.recipient_or_target, `pull request #${n} of the repository in this folder`, cmd);
+    assert.equal(c.subject_or_summary, `Align PR receipt (align ${sub} --post-pr)`, cmd);
+    assert.deepEqual(c.texts, [], "the receipt is built when the command runs");
+    assert.deepEqual((c.args as Record<string, unknown>).unread, [`the receipt text align ${sub} builds when it runs`], cmd);
+  }
+  // A value that is not a number still counts: the CLI refuses it, the gate does not guess.
+  assert.equal(only("align update relay --for pr --post-pr").recipient_or_target, "a pull request of the repository in this folder");
+  // Inside a shell wrapper: nestedCommands finds it, as for gh.
+  const wrapped = "bash -lc \"align update relay --for pr --post-pr 9\"";
+  const all = [wrapped, ...nestedCommands(wrapped)].flatMap((c) => shellOutbound(c));
+  assert.equal(all.length, 1, JSON.stringify(all));
+  assert.deepEqual([all[0].channel, all[0].operation], ["github_pr", "pr_comment"]);
+  // The folder names the repository and is bound into the payload: another repository is another send.
+  const here = shellOutbound("align audit --pr-receipt --post-pr 4", "/synthetic/relay")[0];
+  const there = shellOutbound("align audit --pr-receipt --post-pr 4", "/synthetic/other-project")[0];
+  assert.equal(here.recipient_or_target, "pull request #4 of the repository in /synthetic/relay");
+  assert.notEqual(here.payload_sha256, there.payload_sha256);
+  assert.equal(shellOutbound("cd /synthetic/relay && align audit --pr-receipt --post-pr 4")[0].payload_sha256, here.payload_sha256);
+  // A hook's shell item is read the same way, and a call found outside and inside a wrapper counts once.
+  for (const command of ["align update relay --for pr --post-pr 5", "bash -lc \"align update relay --for pr --post-pr 5\""]) {
+    const hook = classifyOutbound({ tool_name: "Bash", tool_input: { command }, cwd: "/synthetic/relay", items: [{ kind: "shell", target: command }] } as ToolCallView);
+    assert.deepEqual(hook.map((c) => [c.channel, c.operation, c.recipient_or_target]), [["github_pr", "pr_comment", "pull request #5 of the repository in /synthetic/relay"]], command);
+  }
+  // Printing an update or a receipt, other align commands, other scripts and mentions are not sends.
+  for (const cmd of [
+    "align update relay --for pr", "align update relay --for jira --json", "align audit --pr-receipt", "align audit --rubric --window 30d",
+    "align mission list --post-pr 1", "align update --help", "node build.js update --post-pr 1", "echo align update relay --post-pr 1",
+    "grep -r -- --post-pr docs", "align",
+  ]) assert.deepEqual(shellOutbound(cmd), [], cmd);
+});

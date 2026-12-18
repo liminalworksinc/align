@@ -5,7 +5,7 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import net from "node:net";
+import type net from "node:net";
 import { loadManifests, type Manifest } from "./adapters/manifest.ts";
 import { listenAdapterBridge, readAdapterBridge } from "./adapters/mcp-bridge.ts";
 import { handleHook, parseHookInput, denyOutput, isDenyOutput, releaseHeldStop, type HookSink } from "./hooks/handler.ts";
@@ -45,6 +45,10 @@ import { sweep } from "./engine/compactor.ts";
 import { CODEX_DISCOVER_MS, MISSION_LOOP_MS, RESOURCES_INTERVAL_MS } from "./engine/mc-thresholds.ts";
 import { resourcesSnapshot, writeResourcesSnapshot } from "./engine/resources.ts";
 import { platformAdapter, type PlatformDeps } from "./platform/os.ts";
+import { ensureIpcSalt, listenIpc } from "./platform/ipc.ts";
+import { checkSupervisionHome, checkSupervisionHomePlace, permsFor, type PermsPort } from "./platform/perms.ts";
+import type { UiConfirmPort } from "./ui/confirm.ts";
+import type { UiRuntime } from "./ui/routes.ts";
 import { foldBackfillSlice, KEEP_FREE_PAGES, vacuumSlice } from "./engine/maintenance.ts";
 import { loadPolicy, newRetentionState, retentionSlice, type RetentionPolicy, type RetentionState } from "./engine/retention.ts";
 import { ensureHome, layout, lockFile, type Layout } from "./paths.ts";
@@ -89,6 +93,17 @@ export interface DaemonContext {
   lockWatch: LockWatch;
   /** The Mission Control worker (watches, the notification drain, the remote transports), or null when it is off (B13). */
   missionControl: MissionControl | null;
+  /**
+   * Mission Control's /ui routes and loopback listener (ui/routes.ts): present on the private endpoint unless
+   * DaemonOptions.ui is false; null on the TCP test daemon.
+   */
+  ui: UiRuntime | null;
+  /** How this align-d runs, as the /ui state shows it: guardrail rules enforced, --steering, active push (wake). */
+  service: { guardrails: boolean; steering: boolean; wake: boolean };
+  /** The OS align-d runs as (DaemonOptions.platform.platform, default process.platform). */
+  platform: NodeJS.Platform;
+  /** Adds async work to the set close() waits for before it closes the ledger. */
+  track: <T>(p: Promise<T>) => Promise<T>;
 }
 
 /** What a paused session is told when the hook itself fails: the call text when On a Call paused it. */
@@ -136,8 +151,28 @@ export interface DaemonOptions {
   env?: NodeJS.ProcessEnv;
   /** How often the resources guard writes a snapshot (temp burn, disk, caches when low; default RESOURCES_INTERVAL_MS). Workers only. */
   resourcesMs?: number;
-  /** OS facts for the resources guard (platform, statfs, temp folders). Default: this machine. Tests pass fakes. */
+  /**
+   * OS facts. `platform.platform` is the OS align-d runs as (default process.platform): the Windows start order (the
+   * home check, ipc-salt, the named pipe), the /ui confirmation mode and the Windows rules. The rest (statfs, temp
+   * folders, home folder) is for the resources guard. Default: this machine. Tests pass fakes.
+   */
   platform?: PlatformDeps;
+  /** Private folders and files, and the Windows home access list (default platform/perms.ts permsFor). Tests pass fakes. */
+  perms?: PermsPort;
+  /**
+   * The Windows home check before anything else runs (DECISIONS-RUN2 D41, D42), called twice: stage "place" before
+   * the home folder is made (default platform/perms.ts checkSupervisionHomePlace, so a refused home is never created),
+   * then stage "secure" on the made folder (default checkSupervisionHome with `perms`: the place again, then the access
+   * list and its read-back). Only on win32 with privateSocket. Tests pass a fake, because the real check accepts only a
+   * Windows drive path inside the user profile.
+   */
+  checkHome?: (home: string, stage: "place" | "secure") => { ok: true } | { ok: false; message: string };
+  /**
+   * Mission Control's /ui routes on the private endpoint (on by default with privateSocket, never on the TCP daemon);
+   * false turns them off. Tests pass a fake confirmation port, the idle time of the loopback listener, the life of a
+   * launch code, the random source and the clock.
+   */
+  ui?: { confirm?: UiConfirmPort; idleMs?: number; codeTtlMs?: number; random?: (n: number) => Buffer; now?: () => number } | false;
   /** How often the tailer looks for new Codex rollouts in the recent day folders (default CODEX_DISCOVER_MS, 2 s). Workers only. */
   codexDiscoverMs?: number;
   /** How often align-d rebuilds stale handoff packets and runs the dispatch tick (default MISSION_LOOP_MS, 2 s). Workers only. */
@@ -241,7 +276,11 @@ function routeTable(
     if (req.method !== "POST") return sendJson(res, 405, { error: "POST only" });
     const token = /^\/steering\/ack\/([a-f0-9-]{36})$/.exec(url.pathname)?.[1];
     const now = Date.now();
-    if (!token || !(delivery?.acknowledge(ctx.db, token, now) || ctx.handoff.acknowledge(ctx.db, token, now))) {
+    const key = req.headers["x-align-retry-key"];
+    if (key !== undefined && (typeof key !== "string" || !/^[a-f0-9-]{36}$/.test(key))) {
+      return sendJson(res, 400, { error: "invalid retry key" });
+    }
+    if (!token || !(delivery?.acknowledge(ctx.db, token, now) || ctx.handoff.acknowledge(ctx.db, token, now, key))) {
       return sendJson(res, 404, { error: "offer unavailable" });
     }
     sendJson(res, 200, { delivered: true });
@@ -375,41 +414,43 @@ function routeTable(
 // Moved to workers/transcripts.ts, so the audit reads the same folders as the tailer; re-exported for existing importers.
 export { defaultRoots };
 
-async function listenPrivate(server: http.Server, socketPath: string): Promise<void> {
-  try {
-    const existing = fs.lstatSync(socketPath);
-    if (!existing.isSocket() || (process.getuid && existing.uid !== process.getuid())) {
-      throw new Error(`Refusing to replace non-supervision socket path ${socketPath}`);
-    }
-    // Recover after an unclean shutdown only if nothing is listening and the
-    // exact stale filesystem entry is still there after the probe.
-    if (await isListening(socketPath)) throw new Error(`Supervision is already running at ${socketPath}`);
-    const current = fs.lstatSync(socketPath, { throwIfNoEntry: false });
-    if (current) {
-      if (!current.isSocket() || current.ino !== existing.ino || current.ctimeMs !== existing.ctimeMs) {
-        throw new Error(`Supervision socket changed while checking ${socketPath}`);
-      }
-      fs.unlinkSync(socketPath);
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(socketPath, () => {
-      server.off("error", reject);
-      resolve();
-    });
-  });
-  fs.chmodSync(socketPath, 0o600);
-}
-
+/**
+ * Start align-d. With privateSocket it serves on the endpoint platform/ipc.ts gives for its home: the Unix socket in
+ * the home on macOS and Linux, the salted named pipe on Windows. Windows start order (PLAN PR 6 task 13, DECISIONS-RUN2
+ * D41): the home's place is checked (inside the user profile or local app data) before the folder is made, so a
+ * refused home is never created; then the home is made; then checked again with its access list secured and read
+ * back (D42), and align-d refuses to start when either check fails; then ipc-salt is made; only then is the pipe name
+ * worked out, once, and that one name is used for the pid check, the listen, /health and Daemon.socketPath (a name
+ * computed before the salt existed would be the "unset" one, which listenIpc refuses).
+ */
 export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   process.umask(0o077);
   const env = opts.env ?? process.env;
-  const lay = layout(opts.home);
-  ensureHome(lay.home);
-  if (opts.privateSocket && !fs.existsSync(lay.socket)) {
+  const platform = (opts.platform?.platform ?? process.platform) as NodeJS.Platform;
+  const perms = opts.perms ?? permsFor(platform, undefined, env);
+  const first = layout(opts.home, platform);
+  const winChecked = opts.privateSocket && platform === "win32";
+  const checkHome = opts.checkHome ??
+    ((home: string, stage: "place" | "secure") => stage === "place" ? checkSupervisionHomePlace(home, platform, env) : checkSupervisionHome(home, platform, perms, env));
+  if (winChecked) {
+    const placed = checkHome(first.home, "place");
+    if (!placed.ok) throw new Error(placed.message);
+  }
+  ensureHome(first.home, platform);
+  if (winChecked) {
+    const checked = checkHome(first.home, "secure");
+    if (!checked.ok) throw new Error(checked.message);
+    ensureIpcSalt(first.home, perms);
+  }
+  // On Windows the endpoint depends on ipc-salt, so it is worked out again now that the salt exists.
+  const lay: Layout = opts.privateSocket && platform === "win32" ? layout(first.home, platform) : first;
+  const endpoint = lay.socket;
+  // An earlier align-d that never made the endpoint (an old version) still holds the ledger while its pid lives. That
+  // version never ran on Windows, and there the pid file is no sign of a running align-d: Task Scheduler's /End, a
+  // logoff, a shutdown or a crash leave it behind without close(), and Windows soon gives its pid to another program.
+  // So Windows skips this check; listenIpc finds a running align-d there (EADDRINUSE, then the D40 proof: "already
+  // running") before the pid file is written again.
+  if (opts.privateSocket && platform !== "win32" && !fs.existsSync(endpoint)) {
     try {
       const previous = Number(fs.readFileSync(lay.pidFile, "utf8").trim());
       if (Number.isSafeInteger(previous) && previous > 0) {
@@ -453,6 +494,17 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   // process (missionOn, the MCP listing) goes through this check.
   setMissionModeCheck(lay.home, missionModeCheck(db, lay.home, verifier, (line) => process.stderr.write(`${line}\n`)));
   const missionOn = (now: number = Date.now()): boolean => missionEnabled(lay.home, now);
+  // Background async work in flight; close() waits for it so nothing touches the database after it is closed. Set up
+  // before the server exists, so a request that comes in while start-up still awaits finds both.
+  let stopped = false;
+  const inflight = new Set<Promise<unknown>>();
+  const track = <T>(p: Promise<T>): Promise<T> => {
+    inflight.add(p);
+    p.finally(() => inflight.delete(p)).catch(() => {});
+    return p;
+  };
+  const guardrails = !!opts.privateSocket && !!opts.guardrails;
+  const steering = !!opts.privateSocket && !!opts.steering;
   const ctx: DaemonContext = {
     db, layout: lay, startedAt: Date.now(), manifests: loaded.manifests, manifestErrors: loaded.errors, tailer: null, prices: loadPrices(), wake,
     maintenance: { fold_started: null, retention: null, vacuum: null },
@@ -461,6 +513,10 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     verifier,
     lockWatch,
     missionControl: null,
+    ui: null,
+    service: { guardrails, steering, wake: wake !== null },
+    platform,
+    track,
   };
   // The mission guard and the mission tools read proofs with align-d's verifier (B4.2), and the hook clients' offline
   // copy of the locks starts from the ledger as it is now.
@@ -468,14 +524,43 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   writeLockMirror(db, lay.home, verifier, Date.now());
   // The stop hooks wait for the Proof Gate only while some mission has a check command (lock-refusal.ts PROOF_GATE_FLAG).
   syncProofGateFlag(db, lay.home);
-  const guardrails = !!opts.privateSocket && !!opts.guardrails;
-  const steering = !!opts.privateSocket && !!opts.steering;
   const mcpToken = opts.privateSocket ? null : (opts.mcpToken ?? env.ALIGN_MCP_TOKEN?.trim() ?? null) || null;
   const wakeHome = opts.privateSocket && wake ? workspaceHome : null;
   const delivery = steeringDeliveryFor(!!opts.privateSocket, steering, wakeHome);
   // The /wake route's checks (workspace stop or hold, local pause, waiting for input), for every other push align-d makes.
   const gate: WakeGate = (target) => wakeBlock(ctx, workspaceHome, target);
-  const routes = new Map([...routeTable(!!opts.privateSocket, guardrails, steering, wakeHome, mcpToken, delivery, gate), ...(opts.routes ?? new Map())]);
+  const table = [...routeTable(!!opts.privateSocket, guardrails, steering, wakeHome, mcpToken, delivery, gate)];
+  // Mission Control's /ui routes (PLAN PR 6 task 13): on the private endpoint only, never on the TCP test daemon (its
+  // loopback guard checks no Origin), and after /hook so the hook route is matched as before. The module loads only here.
+  const uiOpts = opts.privateSocket && opts.ui !== false ? (opts.ui ?? {}) : null;
+  if (uiOpts) {
+    const [{ createUiRuntime, handleUi }, { daemonConfirmPort }] = await Promise.all([import("./ui/routes.ts"), import("./ui/confirm.ts")]);
+    // Messages a loosening queued (a call that ended, an approved send) are pushed the way /wake pushes them.
+    const wakeMessages = (ids: readonly string[], now: number): void => {
+      const w = ctx.wake;
+      if (!w || stopped) return;
+      for (const id of ids) {
+        const m = db.prepare("SELECT * FROM mailbox_messages WHERE message_id = ?").get(id) as MessageRow | undefined;
+        if (!m || (delivery && !delivery.beginWake(m, now))) continue;
+        void track(pushMessage(db, m, w, now, gate).finally(() => delivery?.endWake(m.message_id))).catch(() => {});
+      }
+    };
+    ctx.ui = createUiRuntime({
+      confirm: uiOpts.confirm ?? daemonConfirmPort(ctx, platform, { env }),
+      home: lay.home,
+      perms,
+      userHome: env.HOME || os.homedir(),
+      packetHome: packetHome(env),
+      wakeMessages,
+      ...(uiOpts.idleMs !== undefined ? { idleMs: uiOpts.idleMs } : {}),
+      ...(uiOpts.codeTtlMs !== undefined ? { codeTtlMs: uiOpts.codeTtlMs } : {}),
+      ...(uiOpts.random ? { random: uiOpts.random } : {}),
+      ...(uiOpts.now ? { now: uiOpts.now } : {}),
+    });
+    const ui: Handler = (req, res, url, c) => handleUi(req, res, url, c, "socket");
+    table.splice(table.findIndex(([prefix]) => prefix === "/hook") + 1, 0, ["/ui", ui]);
+  }
+  const routes = new Map([...table, ...(opts.routes ?? new Map())]);
   if (opts.privateSocket) {
     routes.delete("/proxy");
     routes.delete("/v1/traces");
@@ -519,6 +604,8 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         return sendJson(res, 200, {
           ok: true, version: VERSION, pid: process.pid, journal_mode: journalMode(db), uptime_s: Math.round((Date.now() - ctx.startedAt) / 1000),
           ...(opts.privateSocket ? { guardrails, steering } : {}),
+          // Whether the browser listener is open and its port: never its token or a launch code.
+          ...(ctx.ui ? { ui: { listening: ctx.ui.listener !== null, port: ctx.ui.listener?.port ?? null } } : {}),
           ...(ingress ? { ingress: { ...opts.ingress, port: ingress.port } } : {}),
           adapters: [...ctx.manifests.keys()], adapter_errors: ctx.manifestErrors, tailer: ctx.tailer ? ctx.tailer.stats : null,
           prices: { file: ctx.prices.file, loaded: ctx.prices.loaded, version: ctx.prices.version, models: ctx.prices.models, errors: ctx.prices.errors, repriced: ctx.prices.repriced },
@@ -547,7 +634,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   const port = opts.port ?? (Number(env.ALIGN_PORT) || DEFAULT_PORT);
   let adapterServer: http.Server | null = null;
   try {
-    if (opts.privateSocket) await listenPrivate(server, lay.socket);
+    if (opts.privateSocket) await listenIpc(server, endpoint, platform);
     else {
       await new Promise<void>((resolve, reject) => {
         server.once("error", reject);
@@ -559,6 +646,9 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     }
     if (guardrails) writeBlockRecord(db, lay.home);
     else if (opts.privateSocket) removeBlockRecord(lay.home);
+    // This align-d owns the endpoint now, so launch files left by an earlier one (a crash, a stop while a code was
+    // live) are no one's: remove them (D43).
+    if (ctx.ui) (await import("./ui/server.ts")).sweepLaunchFiles(lay.home);
     if (bridge) adapterServer = await listenAdapterBridge(db, lay.home, bridge);
     if (opts.privateSocket && opts.ingress && (opts.ingress.proxy || opts.ingress.otlp)) ingress = await listenIngress(db, lay.home, opts.ingress, env);
   } catch (error) {
@@ -579,7 +669,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   }
   const bound = opts.privateSocket ? 0 : (server.address() as net.AddressInfo).port;
   fs.writeFileSync(lay.pidFile, `${process.pid}\n`, { mode: 0o600 });
-  lockFile(lay.pidFile);
+  lockFile(lay.pidFile, platform);
   const timers: NodeJS.Timeout[] = [];
   if (lockWatch.timer) timers.push(lockWatch.timer);
   // Live v3, when `align v3 on` turned it on for this home: recover interrupted work, keep one sealed container
@@ -604,14 +694,6 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   }
 
   const closers: (() => void)[] = [];
-  // Background async work in flight; close() waits for it so nothing touches the database after it is closed.
-  let stopped = false;
-  const inflight = new Set<Promise<unknown>>();
-  const track = <T>(p: Promise<T>): Promise<T> => {
-    inflight.add(p);
-    p.finally(() => inflight.delete(p)).catch(() => {});
-    return p;
-  };
   const slow = (name: string, started: number) => {
     const ms = performance.now() - started;
     if (ms > 500) process.stderr.write(`align-d: ${new Date().toISOString()} slow ${name}: ${Math.round(ms)} ms\n`);
@@ -842,18 +924,26 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     ctx,
     server,
     port: bound,
-    ...(opts.privateSocket ? { socketPath: lay.socket } : {}),
+    ...(opts.privateSocket ? { socketPath: endpoint } : {}),
     ...(ingress ? { ingressPort: ingress.port } : {}),
     async close() {
       stopped = true;
       for (const t of timers) clearInterval(t);
       for (const c of closers) c();
+      // /ui first (PLAN PR 6 task 13): the browser listener answers 503 from now on, and a confirmation still waiting
+      // for the person ends now, so nothing it would loosen is written after this. Then the tracked work, then the
+      // listener closes (below).
+      if (ctx.ui) (await import("./ui/routes.ts")).stopUi(ctx.ui);
       // Sealed containers and the request poll of the live v3 path end with the daemon. If v3 was never loaded or on
       // while this daemon ran, this imports nothing.
       if (v3Started || v3EnabledAt(lay.home) || hasLoadedV3()) {
         try { (await import("./v3/tools.ts")).stopV3Runtime(); } catch { /* reported at the next start */ }
       }
       await Promise.allSettled([...inflight]);
+      if (ctx.ui) {
+        await ctx.ui.opening?.catch(() => null);
+        await ctx.ui.listener?.close();
+      }
       server.closeAllConnections?.();
       adapterServer?.closeAllConnections?.();
       if (adapterServer) await new Promise<void>((r) => adapterServer!.close(() => r()));

@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { put, tmpDb, tmpHome, daemon, hook, T0, MIN } from "./helpers.ts";
 import { addGuardrail } from "../../src/supervision/engine/guardrails.ts";
+import { endOpenCalls } from "../../src/supervision/engine/ingest.ts";
 import { foldBackfillSlice, scheduleFoldBackfill } from "../../src/supervision/engine/maintenance.ts";
 import { Tailer } from "../../src/supervision/workers/tailer.ts";
 
@@ -170,4 +171,92 @@ test("ambiguous completions or conflicting identities do not absorb a delayed st
   }
   assert.equal(startedRollup(db), 3);
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM open_calls").get()?.n, 3);
+});
+
+const sharedCall = { call_id: "reused-between-repos", kind: "file_edit" as const, target: "/synthetic/shared/a.ts" };
+
+function* permutations(remaining: string): Generator<string> {
+  if (!remaining) yield "";
+  for (const digit of remaining) {
+    for (const tail of permutations(remaining.replace(digit, ""))) yield digit + tail;
+  }
+}
+
+for (const order of permutations("0123")) {
+  test("a reused call ID stays in its workspace, arrival order " + order, (t) => {
+    const { db } = tmpDb();
+    t.after(() => db.close());
+    addGuardrail(db, { scope: "session", target_id: "s1", enforcement: "observe", rule_type: "deny_path_glob",
+      rule_spec: { globs: ["**/a.ts"], ops: ["edit"] } });
+    for (const digit of order) {
+      const index = Number(digit);
+      const name = index < 2 ? "a" : "b";
+      const start = index % 2 === 0;
+      put(db, {
+        ...sharedCall, at: T0 + 10 * index, repo_root: "/synthetic/" + name,
+        status: start ? "started" : "ok",
+        ...(start ? { file_hash_before: name } : { file_hash_after: name + "2" }),
+      });
+      if (order === "0231" && index === 3) {
+        assert.equal(db.prepare("SELECT ts FROM open_calls").get()?.ts, T0);
+      }
+    }
+    const calls = rows(db).sort((a, b) => a.ts - b.ts);
+    assert.deepEqual(calls.map(r => [r.repo_root, r.file_hash_before, r.file_hash_after, r.duration_ms]), [
+      ["/synthetic/a", "a", "a2", 10], ["/synthetic/b", "b", "b2", 10],
+    ]);
+    const hits = db.prepare("SELECT event_id, workstream_id FROM guardrail_hits ORDER BY event_id").all();
+    assert.equal(hits.length, 2);
+    for (const call of calls) {
+      assert.ok(hits.some(h => h.event_id === call.event_id && h.workstream_id === call.workstream_id));
+    }
+    assert.equal(startedRollup(db), 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM open_calls").get()?.n, 0);
+  });
+}
+
+test("backfill skips a terminal row from a different branch with the same call ID", (t) => {
+  const { db } = tmpDb();
+  t.after(() => db.close());
+  put(db, { ...sharedCall, status: "started", file_hash_before: "main-only" });
+  // Seed old pairs directly so ingestion cannot do the repair for the backfill.
+  const insert = db.prepare(`INSERT INTO exec_events (ts, session_id, harness, workstream_id, repo_root, call_id, kind, target, status)
+    SELECT ?, session_id, harness, ?, repo_root, call_id, kind, target, 'ok' FROM exec_events WHERE status = 'started'`);
+  const workstream = rows(db)[0].workstream_id;
+  insert.run(T0 + 2, workstream + "-other");
+  insert.run(T0 + 5, workstream);
+  scheduleFoldBackfill(db);
+  assert.equal(foldBackfillSlice(db, 1000).folded, 1);
+  assert.deepEqual(rows(db).map(r => [r.file_hash_before, r.duration_ms]), [[null, null], ["main-only", 5]]);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM open_calls").get()?.n, 0);
+});
+
+for (const late of [false, true]) {
+  test(`a cleared call cannot reopen or borrow another workspace's check (late terminal: ${late})`, (t) => {
+    const { db } = tmpDb();
+    t.after(() => db.close());
+    addGuardrail(db, { scope: "session", target_id: "s1", enforcement: "observe", rule_type: "deny_path_glob",
+      rule_spec: { globs: ["**/a.ts"], ops: ["edit"] } });
+    const other = { ...sharedCall, repo_root: "/synthetic/elsewhere" };
+    put(db, { ...sharedCall, at: T0, status: "started" });
+    endOpenCalls(db, "s1");
+    const current = put(db, { ...other, at: T0 + 10, status: "started" });
+    if (late) {
+      const completion = put(db, { ...sharedCall, at: T0 + 5 });
+      assert.ok(completion.guardrail?.matches.length);
+      assert.equal(db.prepare("SELECT event_id FROM open_calls").get()?.event_id, current.event_id);
+    }
+    put(db, { ...other, at: T0 + 20 });
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM open_calls").get()?.n, 0);
+  });
+}
+
+test("a pending call stored with the legacy key closes by its original event", (t) => {
+  const { db } = tmpDb();
+  t.after(() => db.close());
+  put(db, { ...sharedCall, at: T0, status: "started" });
+  db.prepare("UPDATE open_calls SET call_id = ?").run(sharedCall.call_id);
+  put(db, { ...sharedCall, at: T0 + 1 });
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM open_calls").get()?.n, 0);
+  assert.equal(rows(db)[0].duration_ms, 1);
 });

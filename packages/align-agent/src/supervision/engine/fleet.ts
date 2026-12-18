@@ -118,6 +118,18 @@ export const AGENT_CALL_BODY =
   "A session ran align fleet call on. Sessions doing network-heavy work are paused until the call ends. Your alerts are not held: only a call you turn on yourself holds them. To end it, run align fleet call off.";
 
 /**
+ * The notice queued once when a call is turned on from Mission Control (the browser page or align top, ui/routes.ts):
+ * any program running as the person can reach those, so align-d cannot tell the person from one, and such a call
+ * holds no alert, as an agent's call does not.
+ */
+export const UI_CALL_TITLE = "On a Call was turned on from Mission Control";
+export const UI_CALL_BODY =
+  "Sessions doing network-heavy work are paused until the call ends. Your alerts are not held: Mission Control cannot tell you from a program running as you, so only a call you turn on in your own terminal (align fleet call on) holds them. To end it, run align fleet call off.";
+
+/** Where a call was turned on from, for the notice an unproven call queues: an agent's shell or Mission Control. */
+export type CallOrigin = "cli" | "ui";
+
+/**
  * Active sessions that ran network-heavy work in the last NETWORK_WINDOW_MS (shell and git commands, browser MCP
  * calls). Reads at most NETWORK_SCAN_MAX_ROWS event rows in all, shared out across the active sessions (newest first),
  * and stops reading a session at its first heavy row.
@@ -167,9 +179,10 @@ export const FLEET_WIN32_TEXT =
  * Turn On a Call on: pause each active session with network-heavy work in the last 5 minutes (origin "on_a_call",
  * paused_by `by`), and record the call (on_a_call, its start, the paused ids). A session that is already paused, for
  * any reason, is not a candidate and keeps its own pause. Calling it again during a call pauses newcomers and keeps the
- * start time. Throws FLEET_WIN32_TEXT on win32 (D21: it could never end there).
+ * start time. Throws FLEET_WIN32_TEXT on win32 (D21: it could never end there). A call that no person turned on queues
+ * one notice, worded for where it came from (origin: an agent's shell, or Mission Control).
  */
-export function callOn(db: Db, home: string | null, now: number, by: Actor, platform: NodeJS.Platform = process.platform): { paused: string[]; since: number } {
+export function callOn(db: Db, home: string | null, now: number, by: Actor, platform: NodeJS.Platform = process.platform, origin: CallOrigin = "cli"): { paused: string[]; since: number } {
   if (platform === "win32") throw new Error(FLEET_WIN32_TEXT);
   return tx(db, () => {
     const fleet = readFleet(db);
@@ -190,7 +203,7 @@ export function callOn(db: Db, home: string | null, now: number, by: Actor, plat
       // One notice per call (the key carries its start). It is delivered at once: this call holds nothing.
       enqueueNotification(db, {
         dedupe_key: `fleet:agent_call:${since}`, source_type: "attention", severity: "high",
-        title: AGENT_CALL_TITLE, body: AGENT_CALL_BODY, channels: ["desktop", "terminal"],
+        title: origin === "ui" ? UI_CALL_TITLE : AGENT_CALL_TITLE, body: origin === "ui" ? UI_CALL_BODY : AGENT_CALL_BODY, channels: ["desktop", "terminal"],
       }, now);
     }
     return { paused: todo, since };

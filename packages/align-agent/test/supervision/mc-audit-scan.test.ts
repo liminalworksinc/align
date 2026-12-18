@@ -11,7 +11,7 @@ import { openDbReadOnly } from "../../src/supervision/db/open.ts";
 import {
   inlineRunner, mergeScanResults, scanFile, settleScanRows, splitBySize, workerRunner, type ScanFile, type ScanResult, type ScanRunner,
 } from "../../src/supervision/engine/audit-scan.ts";
-import { AUDIT_DELTA_BUDGET_MS, runAudit } from "../../src/supervision/engine/audit.ts";
+import { AUDIT_DELTA_BUDGET_MS, renderAuditReceipt, renderAuditRubric, runAudit } from "../../src/supervision/engine/audit.ts";
 import { rebuildRollups } from "../../src/supervision/engine/rollup.ts";
 import { platformAdapter } from "../../src/supervision/platform/os.ts";
 import { Tailer } from "../../src/supervision/workers/tailer.ts";
@@ -117,6 +117,79 @@ test("a deadline in the past reads nothing and lists every file as not read with
   assert.equal(r.coverage.files_unread, 2);
   assert.ok(r.coverage.notes.some((n) => n.includes("not read within the time limit")), r.coverage.notes.join(" | "));
   assert.ok(r.actions.some((a) => a.command === "align audit --cold --window 7d"));
+});
+
+test("a limited audit that leaves out transcript requests of sessions the ledger never recorded says so in the receipt and the rubric", async () => {
+  const base = tmpHome();
+  // Real folders (git files only, no git run): the receipt's repository, another repository, and folders that are gone.
+  const work = path.join(base, "work");
+  const repoA = path.join(work, "repo-a");
+  const repoB = path.join(work, "repo-b");
+  for (const r of [repoA, repoB]) {
+    fs.mkdirSync(path.join(r, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(r, ".git", "HEAD"), "ref: refs/heads/main\n");
+  }
+  const commonA = fs.realpathSync.native(path.join(repoA, ".git"));
+  const sessions: [string, string | null, number][] = [
+    ["syn-unrecorded", repoA, 3], // in the receipt's repository: left out, and said so
+    ["syn-lane-gone", path.join(work, "repo-a.worktrees", "lane-gone"), 2], // a removed lane worktree of it: said so
+    ["syn-no-folder", null, 1], // no folder at all: cannot be placed anywhere, said so
+    ["syn-other-repo", repoB, 4], // another repository: not this receipt's, not counted at all
+    ["syn-gone-elsewhere", path.join(work, "elsewhere", "gone"), 5], // a removed folder outside the repository: not counted
+  ];
+  for (const [sid, cwd, n] of sessions) {
+    const asks = Array.from({ length: n }, (_, i) => asst(sid, at(30 - i - 1), `${sid}-${i}`, 50_000, 100));
+    claudeFile(base, sid, cwd ? [user(sid, cwd, at(30)), ...asks] : asks);
+  }
+  const deps = { db: null, dbFile: "", pricesFile: "", roots: roots(base), platform: pa, readTranscripts: true };
+  // Unlimited: every request counts, and nothing is said about left-out requests.
+  const all = await runAudit({ window: "7d", now: NOW, cold: true }, deps);
+  assert.equal(all.models.reduce((n, m) => n + m.requests, 0), 15);
+  assert.equal(all.coverage.unplaced_requests, undefined);
+  assert.equal(renderAuditReceipt(all, { title: "relay" }).includes("Not counted"), false);
+  // Limited to a repository's sessions (as align audit --pr-receipt builds it): only the 6 that may be this
+  // repository's are said to be left out; the other repository's 4 and the 5 from elsewhere are not this receipt's.
+  const r = await runAudit({ window: "7d", now: NOW, cold: true, sessions: ["syn-recorded-elsewhere"], repo: commonA }, deps);
+  assert.deepEqual(r.models, []);
+  assert.equal(r.totals.priced_usd, 0);
+  assert.equal(r.coverage.unplaced_requests, 6);
+  const sentence = "6 requests read from transcripts could not be matched to this repository's sessions (the Align ledger has not recorded them), so the figures here leave them out.";
+  const receipt = renderAuditReceipt(r, { title: "relay" });
+  assert.ok(receipt.includes(`**Agent spend:** $0.00 priced across 0 sessions.\n\n**Not counted:** ${sentence}\n`), receipt);
+  const rubric = renderAuditRubric(r, { title: "relay" });
+  const unresolved = rubric.slice(rubric.indexOf("### Unresolved"));
+  assert.ok(unresolved.includes(`- ${sentence}`), rubric);
+  assert.equal(unresolved.includes("Nothing found in this window."), false, "the review does not read as complete");
+  // The other repository's receipt counts only its own 4 and the folderless 1.
+  const other = await runAudit({ window: "7d", now: NOW, cold: true, sessions: [], repo: fs.realpathSync.native(path.join(repoB, ".git")) }, deps);
+  assert.equal(other.coverage.unplaced_requests, 5);
+  // One request: singular words.
+  const one = { ...r, coverage: { ...r.coverage, unplaced_requests: 1 } };
+  assert.ok(renderAuditReceipt(one, { title: "relay" }).includes("**Not counted:** 1 request read from transcripts could not be matched to this repository's sessions (the Align ledger has not recorded them), so the figures here leave it out."));
+});
+
+test("a mission receipt places unrecorded transcript requests by the mission's own sessions' folders", async () => {
+  const { db, home } = tmpDb();
+  const base = tmpHome();
+  const repoA = path.join(base, "work", "repo-a");
+  const repoB = path.join(base, "work", "repo-b");
+  for (const r of [repoA, repoB]) {
+    fs.mkdirSync(path.join(r, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(r, ".git", "HEAD"), "ref: refs/heads/main\n");
+  }
+  const t0 = NOW - 3_600_000;
+  db.prepare("INSERT INTO missions (mission_id, title, repo_root, created_at, updated_at) VALUES ('ms_00000000000000aa', 'Synthetic mission', ?, ?, ?)").run(repoA, t0, t0);
+  db.prepare("INSERT INTO sessions (session_id, harness, capture_tier, cwd, repo_root, workstream_id, mission_id, started_at, last_active_at, status) VALUES ('syn-mission-1', 'claude-code', 'native', ?, ?, 'ws_syn', 'ms_00000000000000aa', ?, ?, 'idle')").run(repoA, repoA, t0, t0);
+  for (const [sid, cwd, n] of [["syn-unrec-a", repoA, 2], ["syn-unrec-b", repoB, 3]] as const) {
+    claudeFile(base, sid, [user(sid, cwd, at(30)), ...Array.from({ length: n }, (_, i) => asst(sid, at(29 - i), `${sid}-${i}`))]);
+  }
+  const ro = openDbReadOnly(path.join(home, "align.db"));
+  try {
+    const r = await runAudit({ window: "7d", now: NOW, cold: true, mission: "ms_00000000000000aa" }, { db: ro, dbFile: path.join(home, "align.db"), pricesFile: "", roots: roots(base), platform: pa, readTranscripts: true });
+    assert.equal(r.coverage.unplaced_requests, 2, "only the requests in the mission's repository");
+  } finally {
+    ro.close();
+  }
 });
 
 test("the delta read stops 12,000 ms after the audit starts by default, budgetMs moves it, cold has none, and files left are time_limit", async () => {

@@ -15,6 +15,10 @@ import { BRIDGE_MISSION_QUERY, bridgeFile, bridgeUrl, createAdapterBridge, readA
 import { DEFAULT_PORT } from "../version.ts";
 import { ingressEnvironment, ingressOverridesFile, type IngressOptions } from "../ingress.ts";
 import { readMissionMode } from "../mission-mode.ts";
+import { ensureIpcSalt, probeIpc } from "../platform/ipc.ts";
+import { checkSupervisionHome, checkSupervisionHomePlace, permsFor, type HomeCheck, type RunSync } from "../platform/perms.ts";
+import { isPrivateDirStat, isPrivateFileStat } from "../platform/private-file.ts";
+import { servicePortFor, writeTaskRunFiles } from "./service.ts";
 
 const NAME = "align-supervise";
 const BEGIN = "# >>> align-supervise managed block >>>";
@@ -132,10 +136,16 @@ function adapterEntryFor(entry: Record<string, unknown>, profile: McpProfile): R
   return map(entry) as Record<string, unknown>;
 }
 
-/** The stdio shim custom adapters start; the mission profile is runStdio's 5th argument. */
-function adapterShimText(home: string, profile: McpProfile): string {
-  const call = "await runStdio(" + JSON.stringify(layout(home).socket) + (profile === "mission" ? ', false, process.cwd(), undefined, "mission"' : "") + ");\n";
-  return '#!/usr/bin/env node\nimport { runStdio } from "./supervision/mcp-stdio.js";\n' + call;
+/**
+ * The stdio shim custom adapters start; the mission profile is runStdio's 5th argument. It bakes layout(home).socket
+ * (the socket path on macOS and Linux, the salted pipe name on Windows). On Windows only, the shim first reads the
+ * home's ipc-salt through ipcEndpoint, so its connection can check align-d's D40 proof (platform/ipc.ts); the macOS
+ * and Linux text is unchanged.
+ */
+function adapterShimText(home: string, profile: McpProfile, platform: NodeJS.Platform = process.platform): string {
+  const call = "await runStdio(" + JSON.stringify(layout(home, platform).socket) + (profile === "mission" ? ', false, process.cwd(), undefined, "mission"' : "") + ");\n";
+  const salt = platform === "win32" ? 'import { ipcEndpoint } from "./supervision/platform/ipc.js";\nipcEndpoint(' + JSON.stringify(home) + ', "win32");\n' : "";
+  return '#!/usr/bin/env node\nimport { runStdio } from "./supervision/mcp-stdio.js";\n' + salt + call;
 }
 
 function same(a: unknown, b: unknown): boolean {
@@ -259,10 +269,10 @@ export function inspectUnified(home: string, env: NodeJS.ProcessEnv) {
     const file = ingressOverridesFile(home);
     const bytes = regular(file);
     const stat = bytes && fs.statSync(file);
-    checks.push({ name: "ingress config", file, present: !!stat && !(stat.mode & 0o077) && sha(bytes!) === record.ingressOverridesSha });
+    checks.push({ name: "ingress config", file, present: !!stat && isPrivateFileStat(stat, process.platform) && sha(bytes!) === record.ingressOverridesSha });
   }
   if (record.service) {
-    const file = serviceFile(paths.home, process.platform, UNIFIED_LABEL).file;
+    const file = serviceFile(paths.home, process.platform, UNIFIED_LABEL, home).file;
     const bytes = file && file === record.service.file ? regular(file) : null;
     checks.push({ name: "service", file: record.service.file, present: !!bytes && sha(bytes) === record.service.sha256 });
   }
@@ -311,7 +321,7 @@ const profileLabel = (profile: McpProfile): RegistrationProfile => (profile === 
  * stopped. A registration that is missing is reported and skipped; one that was changed after install, or cannot be
  * read, stops the plan (an Error naming the file) so nothing is half switched.
  */
-function profileScan(home: string, env: NodeJS.ProcessEnv, target: McpProfile | undefined): McpProfilePlan {
+function profileScan(home: string, env: NodeJS.ProcessEnv, target: McpProfile | undefined, platform: NodeJS.Platform): McpProfilePlan {
   const record = readManagedInstall(home);
   if (!record) return { installed: false, recorded: null, registrations: [], writes: [] };
   const p = harnessPaths(env);
@@ -387,12 +397,13 @@ function profileScan(home: string, env: NodeJS.ProcessEnv, target: McpProfile | 
     const file = adapterShim(record);
     const before = regular(file);
     const text = before?.toString("utf8");
-    const state: RegistrationProfile = !before ? "missing" : text === adapterShimText(home, null) ? "default" : text === adapterShimText(home, "mission") ? "mission" : "changed";
+    const state: RegistrationProfile = !before ? "missing"
+      : text === adapterShimText(home, null, platform) ? "default" : text === adapterShimText(home, "mission", platform) ? "mission" : "changed";
     let written = false;
     return (shim = { state, apply: () => {
       if (written) return;
       written = true;
-      other.push({ file, before: before!, after: Buffer.from(adapterShimText(home, target!)) });
+      other.push({ file, before: before!, after: Buffer.from(adapterShimText(home, target!, platform)) });
     } });
   };
   for (const adapter of record.adapters ?? []) {
@@ -422,9 +433,12 @@ function profileScan(home: string, env: NodeJS.ProcessEnv, target: McpProfile | 
   return { installed: true, recorded, registrations, writes };
 }
 
-/** Each managed MCP registration and which profile it carries now. Reads only; an unreadable file is reported. */
-export function mcpProfileStatus(home: string, env: NodeJS.ProcessEnv): McpProfilePlan {
-  return profileScan(home, env, undefined);
+/**
+ * Each managed MCP registration and which profile it carries now. Reads only; an unreadable file is reported.
+ * `platform` (default this machine's) picks the stdio shim text compared against (adapterShimText).
+ */
+export function mcpProfileStatus(home: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): McpProfilePlan {
+  return profileScan(home, env, undefined, platform);
 }
 
 /**
@@ -433,8 +447,8 @@ export function mcpProfileStatus(home: string, env: NodeJS.ProcessEnv): McpProfi
  * first, and restores every file if a write fails. This is the registrations-only path: installUnified refuses an
  * existing install and always writes the runtime and the service definition.
  */
-export function planMcpProfile(home: string, env: NodeJS.ProcessEnv, profile: McpProfile): McpProfilePlan {
-  return profileScan(home, env, profile);
+export function planMcpProfile(home: string, env: NodeJS.ProcessEnv, profile: McpProfile, platform: NodeJS.Platform = process.platform): McpProfilePlan {
+  return profileScan(home, env, profile, platform);
 }
 
 /**
@@ -459,8 +473,20 @@ export async function installUnified(home: string, env: NodeJS.ProcessEnv, dist:
   mcp: boolean; start: boolean; guardrails: boolean; steering: boolean; wake: boolean; workspaceHome: string; ingress: IngressOptions;
   /** false: the service runs without Mission Control (watches, alerts, the Slack remote). Default on. */
   missionControl?: boolean;
+  /**
+   * The OS to install for (default process.platform) and, on win32, the D41 home check (stage "place" before the home
+   * is made, "secure" after it: default platform/perms.ts checkSupervisionHomePlace and checkSupervisionHome) and the
+   * program run for icacls and schtasks (default their full System32 paths). Tests pass fakes, so the Windows install
+   * runs on macOS and Linux without running a Windows program.
+   */
+  os?: {
+    platform: NodeJS.Platform;
+    checkHome?: (home: string, stage: "place" | "secure") => HomeCheck;
+    run?: RunSync;
+  };
 }): Promise<string[]> {
-  if (regular(layout(home).installManifest)) {
+  const platform = opts.os?.platform ?? process.platform;
+  if (regular(layout(home, platform).installManifest)) {
     throw new Error("An old supervision install is still recorded. Use align supervise install --dry-run before retiring it.");
   }
   if (regular(statePath(home))) throw new Error("Supervision is already installed. Remove it before installing a new build.");
@@ -474,7 +500,7 @@ export async function installUnified(home: string, env: NodeJS.ProcessEnv, dist:
     geminiCliMcp: opts.mcp && found["gemini-cli"],
     opencode: found.opencode, service: null,
   };
-  const service = serviceFile(p.home, process.platform, UNIFIED_LABEL);
+  const service = serviceFile(p.home, platform, UNIFIED_LABEL, home);
   if (service.file && regular(service.file)) throw new Error("Service path already exists: " + service.file);
   const codex = path.join(p.codexHome, "config.toml");
   const claudeBefore = next.claude ? regular(p.claudeJson) : null;
@@ -524,10 +550,27 @@ export async function installUnified(home: string, env: NodeJS.ProcessEnv, dist:
   if (!regular(path.join(dist, "cli.js")) || !regular(path.join(dist, "supervision", "daemon.js"))) {
     throw new Error("Install from a built Align distribution.");
   }
+  // D41 on Windows: the place check runs before the home is made, so a home outside the profile (and any missing
+  // folder above it) is refused without being created. Its access list can only be secured and read back (D42) once
+  // the folder exists, so that half runs after the mkdir; a refusal there leaves only the empty home.
+  const perms = platform === "win32" ? permsFor("win32", opts.os?.run, env) : null;
+  const checkHome = opts.os?.checkHome ??
+    ((h: string, stage: "place" | "secure") => stage === "place" ? checkSupervisionHomePlace(h, "win32", env) : checkSupervisionHome(h, "win32", perms!, env));
+  if (platform === "win32") {
+    const placed = checkHome(home, "place");
+    if (!placed.ok) throw new Error(placed.message);
+  }
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
   const entry = fs.lstatSync(home);
-  if (!entry.isDirectory() || (entry.mode & 0o077) || (process.getuid && entry.uid !== process.getuid())) {
+  if (!isPrivateDirStat(entry, platform)) {
     throw new Error("Supervision requires an owned private directory.");
+  }
+  if (platform === "win32") {
+    // Then the salt the pipe name and the D40 proof come from, before the adapter shim bakes the pipe name
+    // (adapterShimText).
+    const checked = checkHome(home, "secure");
+    if (!checked.ok) throw new Error(checked.message);
+    ensureIpcSalt(home, perms!);
   }
   const flags = [
     ...(opts.guardrails ? ["--guardrails"] : []), ...(opts.steering ? ["--steering"] : []), ...(opts.wake ? ["--wake"] : []),
@@ -547,7 +590,7 @@ export async function installUnified(home: string, env: NodeJS.ProcessEnv, dist:
     log: path.join(home, "supervise.log"),
   };
   const overrides = ingressEnvironment(opts.ingress, env);
-  const custom = opts.mcp ? [...loadManifests(layout(home).adapters, p.home).manifests.values()].filter((m) => m.mcp_config && detected(m)) : [];
+  const custom = opts.mcp ? [...loadManifests(layout(home, platform).adapters, p.home).manifests.values()].filter((m) => m.mcp_config && detected(m)) : [];
   const created: { file: string; before: Buffer | null; after: Buffer; beforeMode?: number }[] = [];
   const set = (file: string, before: Buffer | null, after: Buffer, mode?: number) => {
     if (!same(regular(file), before)) throw new Error("Install configuration changed: " + file);
@@ -647,7 +690,7 @@ export async function installUnified(home: string, env: NodeJS.ProcessEnv, dist:
       (next.adapters ??= []).push({ id: adapter.id, file: config.file, key: config.key, entry, createdContainer, createdFile: before === null, originalMode });
     }
     if (custom.length) {
-      writeAtomic(adapterShim(next), adapterShimText(home, recordProfile(next)), 0o700);
+      writeAtomic(adapterShim(next), adapterShimText(home, recordProfile(next), platform), 0o700);
     }
     if (adapterBridge) {
       const data = Buffer.from(jsonText(adapterBridge));
@@ -660,7 +703,10 @@ export async function installUnified(home: string, env: NodeJS.ProcessEnv, dist:
       next.ingressOverridesSha = sha(data);
     }
     if (service.file) {
-      const text = service.kind === "launchd" ? launchdPlist(spec) : systemdUnit(spec);
+      // Windows: the Task Scheduler file (UTF-16LE) and the host script and launcher it runs, which sit in the runtime
+      // folder (removed with it on a failed install and at uninstall).
+      const text = service.kind === "task_scheduler" ? servicePortFor("win32", opts.os?.run, { env }).render(spec) : service.kind === "launchd" ? launchdPlist(spec) : systemdUnit(spec);
+      if (service.kind === "task_scheduler") writeTaskRunFiles(spec);
       const after = Buffer.from(text);
       set(service.file, null, after);
       next.service = { file: service.file, sha256: sha(after) };
@@ -688,11 +734,37 @@ export async function installUnified(home: string, env: NodeJS.ProcessEnv, dist:
   }
   if (opts.start && service.file) {
     if (sha(regular(service.file)!) !== next.service!.sha256) throw new Error("Service definition changed before activation.");
-    lines.push(...installService(spec, { load: true, dryRun: false }).lines);
+    lines.push(...installService(spec, { load: true, dryRun: false }, servicePortFor(platform, opts.os?.run, { env })).lines);
   } else {
     lines.push("Start with " + ["align", "supervise", "up", ...flags].join(" ") + ".");
   }
   return lines;
+}
+
+/**
+ * The Windows refusal while align-d answers on its pipe: how to stop it. schtasks /End stops the task's wscript.exe,
+ * and the node it started closes on its own within a few seconds (install/service.ts serviceLauncher, parent watch).
+ */
+export const WIN32_STOP_FIRST_TEXT = "Stop supervision before removing it: run schtasks /End /TN align-supervise (or close the window running align supervise up), wait a few seconds, then try again.";
+
+/**
+ * Throws while align-d may be running for home. macOS and Linux: any entry at the socket path, as before. Windows: a
+ * pipe is not a file, so probeIpc asks the pipe; only "absent" lets the caller go on. A holder that fails the D40
+ * proof ("unproven") gets its own message, saying another process holds the Align pipe name.
+ */
+export async function refuseWhileRunning(home: string, platform: NodeJS.Platform = process.platform): Promise<void> {
+  const endpoint = layout(home, platform).socket;
+  if (platform !== "win32") {
+    if (fs.lstatSync(endpoint, { throwIfNoEntry: false })) throw new Error("Stop supervision before removing it.");
+    return;
+  }
+  const seen = await probeIpc(endpoint);
+  if (seen === "absent") return;
+  if (seen === "listening") throw new Error(WIN32_STOP_FIRST_TEXT);
+  if (seen === "unproven") {
+    throw new Error(`Another process holds the Align pipe name ${endpoint} and could not prove it belongs to this Align home. Stop that process, or restart the computer, before removing supervision.`);
+  }
+  throw new Error(`Align could not check whether supervision is running at ${endpoint}. Stop it before removing it.`);
 }
 
 /** Remove owned registrations after the service is stopped. Keep the ledger for reinstallation. */
@@ -700,14 +772,15 @@ export async function uninstallUnified(home: string, env: NodeJS.ProcessEnv): Pr
   const p = harnessPaths(env);
   const manifest = statePath(home);
   const record = readManagedInstall(home);
-  if (await isListening(layout(home).socket)) throw new Error("Stop supervision before removing it.");
+  if (process.platform === "win32") await refuseWhileRunning(home);
+  else if (await isListening(layout(home).socket)) throw new Error("Stop supervision before removing it.");
   if (!record) {
     // A service that was only run in the foreground has nothing installed, but its block rules hold while it is stopped.
     removeBlockRecord(home);
     return;
   }
   const unit = record.service;
-  const expected = serviceFile(p.home, process.platform, UNIFIED_LABEL);
+  const expected = serviceFile(p.home, process.platform, UNIFIED_LABEL, home);
   if (unit) {
     const bytes = unit.file === expected.file ? regular(unit.file) : null;
     if (unit.file !== expected.file || (bytes && sha(bytes) !== unit.sha256)) throw new Error("Service definition changed after install.");

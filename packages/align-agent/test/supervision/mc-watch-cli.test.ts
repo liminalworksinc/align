@@ -18,7 +18,7 @@ import { addWatch, watchCancelBinding, watchCancelRequest, watchHealConfirmed, w
 import { PERSON_ONLY_HINT, personOnlyText } from "../../src/supervision/mc-person.ts";
 import { mcCommand } from "../../src/supervision/mc-cli.ts";
 import { GH_OTHER_HOST_NOTE } from "../../src/supervision/platform/gh.ts";
-import { OTHER_DEVICE_NOTE, AGENT_SESSION_HINT, CANCEL_CHANGED_TEXT, CANCEL_LEASE_WATCH, CANCEL_PERSON_WATCH, GH_MISSING_TEXT, SERVICE_NOT_RUNNING_NOTE, SERVICE_NO_WATCHES_NOTE, SERVICE_WINDOWS_NOTE, WATCH_USAGE, watchCommand, type WatchCliDeps } from "../../src/supervision/watch-cli.ts";
+import { OTHER_DEVICE_NOTE, AGENT_SESSION_HINT, CANCEL_CHANGED_TEXT, CANCEL_LEASE_WATCH, CANCEL_PERSON_WATCH, GH_MISSING_TEXT, SERVICE_NOT_RUNNING_NOTE, SERVICE_NO_WATCHES_NOTE, WATCH_USAGE, watchCommand, type WatchCliDeps } from "../../src/supervision/watch-cli.ts";
 import { clearCommonDirCache, clearRepoCache } from "../../src/supervision/workstream.ts";
 import { needsKeyText, notEnrolledHint, relaxWhat, v3ApprovalPort, windowsOverrideText } from "../../src/supervision/engine/confirm.ts";
 import { fakeGithub } from "./mc-support/fake-ports.ts";
@@ -152,10 +152,10 @@ test("add --pr --repo --auto-heal as a person: one pull request row, set by a pe
     { kind: second.kind, created_by: second.created_by, auto_heal: Number(second.auto_heal), poll: Number(second.poll_interval_ms), target: JSON.parse(second.target_json) },
     { kind: "github_pr", created_by: "human_cli", auto_heal: 1, poll: 60_000, target: { repo: REPO, pr: 13 } },
   );
-  // On Windows the note says the service does not run there yet.
+  // On Windows align-d runs too (PR 6): nothing answers at its named pipe here, so the note says it is not running.
   const win = await watch(l, ["add", "--ci", "4242", "--repo", REPO], { platform: "win32" });
   assert.equal(win.code, 0, win.err);
-  assert.equal(win.out.trimEnd().split("\n").at(-1), SERVICE_WINDOWS_NOTE);
+  assert.equal(win.out.trimEnd().split("\n").at(-1), SERVICE_NOT_RUNNING_NOTE);
   assert.deepEqual(JSON.parse(l.rows().find((w) => w.kind === "github_ci")!.target_json), { repo: REPO, run_id: 4242 });
 });
 

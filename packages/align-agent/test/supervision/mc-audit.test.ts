@@ -12,7 +12,8 @@ import { DatabaseSync } from "node:sqlite";
 import { openDbReadOnly, type Db } from "../../src/supervision/db/open.ts";
 import { setFocusTargets } from "../../src/supervision/engine/attribution.ts";
 import {
-  AUDIT_ACTION_VERBS, AUDIT_SPEND_SLICE_ROWS, fitAudit, renderAuditText, runAudit, spendSlices, type AuditDeps, type AuditReport, type Leak,
+  AUDIT_ACTION_VERBS, AUDIT_SPEND_SLICE_ROWS, fitAudit, renderAuditReceipt, renderAuditRubric, renderAuditText, runAudit, spendSlices, type AuditDeps, type AuditReport,
+  type Leak,
 } from "../../src/supervision/engine/audit.ts";
 import { TEMP_BURN_USD_PER_DAY } from "../../src/supervision/engine/mc-thresholds.ts";
 import { tempBurn } from "../../src/supervision/engine/resources.ts";
@@ -274,6 +275,33 @@ test("polling and repeated edits from raw exec events; a passing test between ed
     const r = await audit(home);
     assert.deepEqual(leaksOf(r, "file_thrash"), [], "a passing test after edit 5 leaves runs of 5 and 1");
     assert.deepEqual(leaksOf(r, "polling"), [], "9 polls is below the alert");
+  }
+});
+
+test("the receipt and the rubric name a leak's place by its last folder, also for a session with no priced spend (no focus row) and nothing shipped", async () => {
+  const { db, home } = tmpDb();
+  const repo = "/syn/clients/acme-synthetic/relay";
+  seedSession(db, { session_id: "s-thrash", cwd: repo, repo_root: repo, workstream_id: "relay@main" });
+  spend(db, { session_id: "s-thrash", model: "claude-sonnet-4-5", ts: NOW - HOUR, force_unpriced: "unknown_model", repo_root: repo });
+  for (let i = 0; i < 6; i++) put(db, { at: NOW - 30 * 60_000 + i * 1000, session_id: "s-thrash", repo_root: repo, cwd: repo, kind: "file_edit", target: `${repo}/src/x.ts` });
+  // Nothing shipped there either: its stretches list no edited file, commit or test (the leak reads the raw edits).
+  db.prepare("UPDATE exec_spans SET files_edited_json = '[]', stats_json = '{}', git_milestones_json = NULL WHERE session_id = 's-thrash'").run();
+  db.close();
+  const r = await audit(home);
+  const [t] = leaksOf(r, "file_thrash");
+  assert.ok(t, JSON.stringify(r.leaks));
+  const label = String(t.evidence.label);
+  assert.ok(/[\\/]/.test(label) && t.text.includes(label), `the leak names a folder path (${label})`);
+  assert.ok(!r.focus.some((f) => f.label === label), "an unpriced session has no focus row");
+  assert.ok(!r.shipped.some((x) => x.label === label), "nothing shipped from that place");
+  const receipt = renderAuditReceipt(r, { title: "relay" });
+  const rubric = renderAuditRubric(r, { title: "relay" });
+  for (const text of [receipt, rubric]) {
+    const line = text.split("\n").find((l) => l.includes("was edited 6 times"));
+    assert.ok(line, text);
+    assert.ok(line.includes("src/x.ts in relay was edited"), line);
+    assert.ok(!line.includes(label), line);
+    assert.doesNotMatch(text, /acme-synthetic|clients\//);
   }
 });
 

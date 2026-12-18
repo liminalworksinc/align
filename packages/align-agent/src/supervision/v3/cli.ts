@@ -7,6 +7,8 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentMayRead } from "../../hooks/siblings.ts";
+import { requestOptions } from "../endpoint.ts";
+import { ipcEndpoint } from "../platform/ipc.ts";
 import { ensurePrivateDir, writeFileAtomic, writeJsonAtomic } from "../../shared/fsx.ts";
 import { recordSupervisionHome } from "./armed.ts";
 import { dollars, repoFolder, usd } from "./ask.ts";
@@ -212,7 +214,8 @@ export function promptSecret(question: string): Promise<string | null> {
 
 function daemonHealth(alignHomeDir: string): Promise<{ readonly guardrails?: boolean } | null> {
   return new Promise(resolve => {
-    const req = http.request({ socketPath: path.join(alignHomeDir, "supervise.sock"), path: "/health", method: "GET", timeout: 1500 }, res => {
+    // The socket on macOS and Linux, the salted pipe on Windows (requestOptions runs the D40 proof there).
+    const req = http.request({ ...requestOptions(ipcEndpoint(alignHomeDir)), path: "/health", method: "GET", timeout: 1500 }, res => {
       let text = "";
       res.setEncoding("utf8");
       res.on("data", chunk => { text += chunk; });

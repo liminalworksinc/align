@@ -235,7 +235,7 @@ scripts/test-image.sh                   # the hosted Docker image (needs Docker)
 
 | Path | What |
 | --- | --- |
-| `app/app/` | The web app (`/app`), including **Teammate inbox** (`/app/inbox`), shareable handoff invites (`/app/h/<token>`), **Goal proposals** (`/app/w/<ws>/requests`), **Your computers** (`/app/devices`), and approval-key confirmation (`/app/approval-key`) |
+| `app/app/` | The web app (`/app`), including **Teammate inbox** (`/app/inbox`), shareable links for a person (`/app/h/<token>`), **Goal proposals** (`/app/w/<ws>/requests`), **Your computers** (`/app/devices`), and approval-key confirmation (`/app/approval-key`) |
 | `app/api/v2/` | The HTTP API; [docs/v2/WIRE.md](v2/WIRE.md) is the wire contract the CLI uses |
 | `app/api/mcp`, `lib/mcp/` | The read-only MCP endpoint (plus the opt-in evidence tool) |
 | `app/oauth/`, `app/api/oauth/`, `app/.well-known/`, `lib/oauth/` | The OAuth authorization server for AI apps |

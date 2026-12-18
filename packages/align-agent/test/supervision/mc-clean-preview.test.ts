@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { CLEAN_ONLY_PREVIEW, CLEAN_SNAPSHOT_MAX_AGE_MS, cleanCommand } from "../../src/supervision/clean-cli.ts";
+import { CLEAN_NEEDS_FLAG, CLEAN_SNAPSHOT_MAX_AGE_MS, CLEAN_USAGE, cleanCommand } from "../../src/supervision/clean-cli.ts";
 import { openDb, openDbReadOnly } from "../../src/supervision/db/open.ts";
 import { renderAuditText, runAudit, type AuditReport } from "../../src/supervision/engine/audit.ts";
 import { latestResourcesSnapshot, resourcesSnapshotFrom, writeResourcesSnapshot, type CacheScan } from "../../src/supervision/engine/resources.ts";
@@ -252,20 +252,34 @@ test("a forged resources snapshot row: no terminal escape reaches align clean --
   for (const k of ["label", "path", "root", "git_root"] as const) assert.match(String(f[k]), /^<untrusted-text source="audit">/, k);
 });
 
-test("--caches, --archive-to, a bare align clean and extra words exit 2; no ledger exits 1", async (t) => {
+test("a bare align clean, two flags at once, extra words and unknown options exit 2 with the usage; no ledger exits 1", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "align-mc-clean-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const env = { ALIGN_HOME: path.join(root, "sup") };
-  for (const argv of [[], ["--caches"], ["--archive-to", "/synthetic/archive"], ["--preview", "--caches"], ["--preview", "extra"], ["--json"]]) {
+  const cases: [string[], RegExp][] = [
+    [[], /^align clean needs --preview, --caches or --archive-to <folder>\.\n/],
+    [["--preview", "--caches"], /^Use one of --preview and --caches at a time\.\n/],
+    [["--caches", "--archive-to", "/synthetic/archive"], /^Use one of --caches and --archive-to at a time\.\n/],
+    [["--preview", "extra"], /^align clean takes no other words \(got extra\)\.\n/],
+    [["--json"], /^Unknown option --json\.\n/],
+    [["--archive-to"], /^--archive-to needs a value\.\n/],
+    [["--preview", "--allow-software-key"], /^--allow-software-key works with --caches or --archive-to\.\n/],
+  ];
+  for (const [argv, re] of cases) {
     const r = io();
     assert.equal(await cleanCommand(argv, env, { io: r.io }), 2, argv.join(" "));
-    assert.ok(r.o.err.startsWith(`${CLEAN_ONLY_PREVIEW}\n`), r.o.err);
+    assert.match(r.o.err, re, argv.join(" "));
+    assert.ok(r.o.err.endsWith(`${CLEAN_USAGE}\n`), r.o.err);
     assert.equal(r.o.out, "");
   }
-  assert.equal(CLEAN_ONLY_PREVIEW, "Only --preview is available in this build.");
+  assert.equal(CLEAN_NEEDS_FLAG, "align clean needs --preview, --caches or --archive-to <folder>.");
+  const help = io();
+  assert.equal(await cleanCommand(["--help"], env, { io: help.io }), 0);
+  assert.equal(help.o.out, `${CLEAN_USAGE}\n`);
+  assert.match(CLEAN_USAGE, /^usage: align clean --preview \| --caches \| --archive-to <folder> \[--allow-software-key\]\n/);
   const viaRegistry = io();
-  assert.equal(await mcCommand("clean", ["--caches"], env, viaRegistry.io), 2);
-  assert.match(viaRegistry.o.err, /^Only --preview is available in this build\./);
+  assert.equal(await mcCommand("clean", [], env, viaRegistry.io), 2);
+  assert.match(viaRegistry.o.err, /^align clean needs --preview, --caches or --archive-to <folder>\./);
   const missing = io();
   assert.equal(await cleanCommand(["--preview"], env, { io: missing.io }), 1);
   assert.match(missing.o.err, /^No Align ledger yet at .*align\.db\./);
@@ -295,7 +309,12 @@ test("routed: node src/cli.ts clean --preview and a bare clean", async (t) => {
   assert.match(ok.stdout, /repo-a\/\.next/);
   const bare = await run("clean");
   assert.equal(bare.code, 2);
-  assert.match(bare.stderr, /^Only --preview is available in this build\.\n/);
+  assert.match(bare.stderr, /^align clean needs --preview, --caches or --archive-to <folder>\.\n/);
+  // A spawned --caches is not a person at a terminal (no TTY): refused before anything is read, and nothing deleted.
+  const agent = await run("clean", "--caches");
+  assert.equal(agent.code, 1);
+  assert.equal(agent.stdout, "");
+  assert.match(agent.stderr, /^align: align clean --caches can only be run by a person in their own terminal\./);
   assert.ok(fs.existsSync(path.join(s.repo, ".next", "cache", "chunk-1.bin")));
   assert.equal(fs.existsSync(path.join(home, ".align")), false);
   assertNoShimRun();

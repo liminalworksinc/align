@@ -42,7 +42,6 @@ import { getMission, MISSION_ID, missionForFolder } from "./engine/missions.ts";
 import { effectiveRows, modeStatus, planModeRelax, revokePass, setMode, type ModeName, type ModeRow, type ScopeLevel, type Targets } from "./engine/modes.ts";
 import { applyRelaxAction, relaxRequestFor, type RelaxAction } from "./engine/relax.ts";
 import { redactSecrets, stripUnsafeText } from "./engine/text-checks.ts";
-import { serviceRunsOn } from "./lock-refusal.ts";
 import { McStop, personPresentIn, requirePersonFor } from "./mc-person.ts";
 import { layout } from "./paths.ts";
 import { gitCommonDirFor, resolveRepo } from "./workstream.ts";
@@ -77,23 +76,18 @@ export const LOCK_COMMANDS: ReadonlySet<string> = new Set(["mode", "boundary", "
 /** Printed (exit 2) when a Windows lock is set without --ttl (D21). */
 export const WIN32_TTL_TEXT = "On Windows a lock needs an end time. Add --ttl, for example --ttl 8h.";
 /**
- * Printed after a boundary is added on Windows: align-d does not run there yet (no named pipe until PR 6), so the
- * hooks' offline check refuses every send and push an agent makes while any boundary lasts (its text scans need align-d).
+ * Printed after a gated lock is set on Windows. align-d runs there (PR 6: the named pipe and the Task Scheduler
+ * service), so a call the lock holds is held for approval as elsewhere; but Windows has no approval key (D21), so the
+ * person cannot approve it on this computer, and the lock cannot be ended sooner. design_only and draft_only refuse
+ * those calls everywhere, so they need no note.
  */
-export const WIN32_BOUNDARY_TEXT = "Until Align's background service runs on Windows, every send and push an agent makes is refused while this boundary lasts.";
+export const WIN32_GATED_TEXT =
+  "On Windows Align cannot take your approval on this computer yet, so a draft, send or push this lock holds for approval does not go out from here while it lasts, and the lock cannot be ended sooner.";
 /**
- * Printed after a gated lock is set on Windows: with no align-d there, nothing can hold a call for the person's
- * approval, so the hooks' offline check refuses every draft, send and push the lock would hold, and the lock cannot be
- * ended sooner (D21). design_only and draft_only refuse those calls everywhere, so they need no note.
+ * Printed on stderr when the lock mirror could not be written after this command changed a lock. align-d enforces the
+ * change from the ledger while it runs (on every platform, Windows included from PR 6); only the file the hooks read
+ * while it is stopped is behind, so the command goes on.
  */
-export const WIN32_GATED_TEXT = "Until Align's background service runs on Windows, every draft, send and push this lock would hold for approval is refused while it lasts, and it cannot be ended sooner.";
-/**
- * Printed when the lock mirror could not be written after this command changed a lock. Where align-d cannot run
- * (Windows), that file is all the hooks read, so the command stops with exit 1; running it again writes the file again.
- */
-export const MIRROR_UNWRITTEN_TEXT = "Align saved the change, but could not write the file your coding apps read, so they do not see it yet. Run the command again.";
-export const MIRROR_UNWRITTEN_HINT = "If it keeps failing, close any program that may hold files in the Align folder open (an antivirus scan, a search indexer).";
-/** The same where align-d runs: it enforces the change from the ledger; only the fallback for when it is stopped is behind. */
 export const MIRROR_UNWRITTEN_SERVICE_TEXT =
   "Align saved the change, but could not write the file your coding apps read while its background service is stopped. The service enforces the change while it runs; run the command again to update that file.";
 
@@ -201,12 +195,11 @@ class Run {
 
   /**
    * Rewrite the lock mirror after a write this command made itself (applyRelaxAction rewrites it on its own). When the
-   * file cannot be written: where align-d cannot run (Windows) the hooks would not see the change, so the command stops
-   * with exit 1 (MIRROR_UNWRITTEN_TEXT); elsewhere it says so on stderr and goes on.
+   * file cannot be written, it says so on stderr (MIRROR_UNWRITTEN_SERVICE_TEXT) and goes on: align-d enforces the
+   * change from the ledger.
    */
   mirror(db: Db): void {
     if (writeLockMirror(db, this.home, this.verifier(), this.now, { platform: this.platform, report: false, ...(this.deps.writeMirror ? { write: this.deps.writeMirror } : {}) })) return;
-    if (!serviceRunsOn(this.platform)) throw new McStop(MIRROR_UNWRITTEN_TEXT, 1, MIRROR_UNWRITTEN_HINT);
     this.err(`${MIRROR_UNWRITTEN_SERVICE_TEXT}\n`);
   }
 
@@ -496,7 +489,7 @@ async function modeCommand(r: Run, args: readonly string[]): Promise<number> {
     r.out(`Lock set: ${modeLine(db, row).trim()}.`);
     // On Windows nothing can end a lock early (D21: no approval key there), so align mode off is not offered.
     if (agent) r.out(r.platform === "win32" ? AGENT_LOCK_WINDOWS_TEXT : AGENT_LOCK_TEXT);
-    // And nothing can hold a call for approval there yet: a gated lock refuses what it would hold.
+    // And no one can approve a held call on that computer (D21): say so when the lock is set.
     if (r.platform === "win32" && row.mode === "gated") r.out(WIN32_GATED_TEXT);
     return 0;
   }
@@ -606,7 +599,6 @@ function boundaryAdd(r: Run, args: readonly string[]): number {
   }
   r.mirror(db);
   r.out(`Boundary added: ${line}`);
-  if (r.platform === "win32" && row.enforcement !== "observe") r.out(WIN32_BOUNDARY_TEXT);
   return 0;
 }
 

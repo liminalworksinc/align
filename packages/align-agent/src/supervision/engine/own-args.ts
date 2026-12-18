@@ -58,10 +58,14 @@ export function positionalWords(args: readonly string[], valued: readonly string
  * harness, and spend there, with nobody asked; `--auto off` and a switch the person asks for now are not in the list.
  * `watch add --auto-heal` (PR 5) makes Align send its own forced message to a session and wake it when a check fails,
  * and opens the person's approval window; a watch without `--auto-heal`, `watch list` and `watch cancel` are not in
- * the list.
+ * the list. `update --post-pr` and `audit --post-pr` (PR 6) post a receipt to a GitHub pull request from the person's
+ * own GitHub account: an outbound send an agent must not make in their name. Printing an update or a receipt without
+ * --post-pr is not in the list. `clean --caches` and `clean --archive-to` (PR 6) delete folders, or pack and then
+ * remove them, after the person approves the printed list; `clean --preview` only reads and is not in the list.
  */
 export const LOCK_OWN = ["approve-action", "mission pass", "mission enable", "mission failover --auto on", "mode off", "mode unrestricted", "boundary remove",
-  "fleet call off", "fleet resume-all", "fleet quiet-hours", "remote slack setup", "watch add --auto-heal", "lane land --unverified", "lane drop --force"] as const;
+  "fleet call off", "fleet resume-all", "fleet quiet-hours", "remote slack setup", "watch add --auto-heal", "lane land --unverified", "lane drop --force",
+  "update --post-pr", "audit --post-pr", "clean --caches", "clean --archive-to"] as const;
 export type LockOwn = (typeof LOCK_OWN)[number];
 
 /**
@@ -78,7 +82,12 @@ export type LockOwn = (typeof LOCK_OWN)[number];
  * would take it for another option's value or refuse it, which only errs toward denying). `lane` is read as lane-cli.ts
  * reads it: the subcommand is the first positional once LANE_OPTIONS values are consumed, and `--unverified` (land) or
  * `--force` (drop) anywhere after it, with one or two dashes and with or without an inline value (the CLI refuses a
- * value on a flag, so reading one as the flag only errs toward denying). Pure.
+ * value on a flag, so reading one as the flag only errs toward denying). `update` and `audit` count when `--post-pr`
+ * is anywhere after them, with one or two dashes and with or without an inline value (`--post-pr 12`,
+ * `--post-pr=12`, `-post-pr 12`); an option's value spelled `--post-pr` is read as the option too, which only errs
+ * toward denying. `clean` counts when `--caches` or `--archive-to` is anywhere after it, with one or two dashes and with
+ * or without an inline value (`--archive-to /x`, `--archive-to=/x`); `--caches` is named when both are given (the CLI
+ * refuses that pair, so either name only errs toward denying). Pure.
  */
 export function lockOwnCommand(args: readonly string[]): LockOwn | null {
   const at = args.findIndex((a) => !a.startsWith("-") || a === "-");
@@ -127,6 +136,13 @@ export function lockOwnCommand(args: readonly string[]): LockOwn | null {
       if (word === "land" && flag("unverified")) return "lane land --unverified";
       if (word === "drop" && flag("force")) return "lane drop --force";
       return null;
+    }
+    case "update":
+    case "audit":
+      return sub.some((a) => a.startsWith("-") && a !== "-" && a.split("=")[0].replace(/^--?/, "") === "post-pr") ? `${args[at] as "update" | "audit"} --post-pr` : null;
+    case "clean": {
+      const flag = (name: string) => sub.some((a) => a.startsWith("-") && a !== "-" && a.split("=")[0].replace(/^--?/, "") === name);
+      return flag("caches") ? "clean --caches" : flag("archive-to") ? "clean --archive-to" : null;
     }
     default:
       return null;

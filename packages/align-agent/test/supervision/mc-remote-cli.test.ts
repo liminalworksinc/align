@@ -31,7 +31,7 @@ import {
 } from "../../src/supervision/mission-cli.ts";
 import { SLACK_APPROVERS_MAX, SLACK_SETUP_UNCONFIRMED_TEXT, readSlackConfig, remoteDir, slackConfigFile, slackSetupSha256, writeSlackConfig } from "../../src/supervision/remote/config.ts";
 import {
-  APP_TOKEN_REFUSED_TEXT, BOT_TOKEN_REFUSED_TEXT, NO_PROMPT_TEXT, REMOTE_USAGE, SERVICE_DOWN_TEXT, SERVICE_WINDOWS_TEXT, SETUP_DONE_TEXT, SLACK_APP_STEPS, SLACK_UNREACHABLE_TEXT,
+  APP_TOKEN_REFUSED_TEXT, BOT_TOKEN_REFUSED_TEXT, NO_PROMPT_TEXT, REMOTE_USAGE, SERVICE_DOWN_TEXT, SETUP_DONE_TEXT, SLACK_APP_STEPS, SLACK_UNREACHABLE_TEXT,
   daemonHealth, remoteCommand, setupRequest, type RemoteCliDeps, type SlackSetup,
 } from "../../src/supervision/remote-cli.ts";
 import { slackFactory } from "../../src/supervision/remote/slack.ts";
@@ -528,7 +528,9 @@ test("status: one line for the settings with the tokens shown only as set, and o
     [{ health: health([]) }, "Background service: not using Slack.\n"],
     [{ health: health(undefined) }, "Background service: running, without watches, alerts and the Slack remote. It is an earlier version, or it was started with --no-mission-control or ALIGN_MISSION_CONTROL=0. Stop it and start it again with `align supervise up`.\n"],
     [{ health: async () => { throw new Error("synthetic"); } }, "Background service: not running. Start it with `align supervise up`.\n"],
-    [{ platform: "win32", health: health(slackState("connected")) }, "Background service: does not run on Windows yet, so nothing is sent to Slack from this computer.\n"],
+    // align-d runs on Windows too (PR 6): status asks it there as elsewhere.
+    [{ platform: "win32", health: health(slackState("connected")) }, "Background service: connected to Slack.\n"],
+    [{ platform: "win32", health: async () => null }, "Background service: not running. Start it with `align supervise up`.\n"],
   ];
   for (const [deps, service] of cases) {
     // An agent may read the status too.
@@ -648,8 +650,12 @@ test("test: with no background service it exits 1 and says how to start it; othe
   }
   const odd = await remote(l, ["slack", "test"], { post: answer(500, null) });
   assert.deepEqual(odd, { code: 1, out: "", err: "align: The Align background service could not post a test card.\n" });
+  // On Windows the test card is asked of align-d over its named pipe, as elsewhere.
   const win = await remote(l, ["slack", "test"], { platform: "win32", post: answer(200, { ok: true, result: "synthetic" }) });
-  assert.deepEqual(win, { code: 1, out: "", err: `align: ${SERVICE_WINDOWS_TEXT}\n` });
+  assert.equal(win.code, 0, win.err);
+  assert.equal(win.err, "");
+  const winDown = await remote(l, ["slack", "test"], { platform: "win32", post: async () => { throw new Error("synthetic: nothing at the pipe"); } });
+  assert.deepEqual(winDown, { code: 1, out: "", err: `align: ${SERVICE_DOWN_TEXT}\n` });
 });
 
 test("status and test against a running background service over its private socket", posixOnly, async (t) => {
@@ -1147,9 +1153,7 @@ test("help: align remote --help and align mission --help print the new lines, an
   assert.deepEqual([setup.status, setup.stdout, setup.stderr], [1, "", PERSON_ONLY("align remote slack setup")]);
   const status = run("remote", "slack", "status");
   assert.equal(status.status, 0, status.stderr);
-  assert.equal(status.stdout, process.platform === "win32"
-    ? "Slack: not set up. Run `align remote slack setup --channel <id> --allow <user-id>`.\nBackground service: does not run on Windows yet, so nothing is sent to Slack from this computer.\n"
-    : "Slack: not set up. Run `align remote slack setup --channel <id> --allow <user-id>`.\nBackground service: not running. Start it with `align supervise up`.\n");
+  assert.equal(status.stdout, "Slack: not set up. Run `align remote slack setup --channel <id> --allow <user-id>`.\nBackground service: not running. Start it with `align supervise up`.\n");
   const off = run("remote", "slack", "off");
   assert.deepEqual([off.status, off.stdout], [0, "Slack is not set up on this computer, so there was nothing to turn off.\n"]);
   const bad = run("remote", "slack", "setup", "--token", "x");

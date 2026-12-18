@@ -1,5 +1,16 @@
 // `align supervise doctor`: checks Node, ~/.align permissions, align-d health and WAL mode, the MCP endpoint, every installed
 // hook and MCP registration, and lists one-time harness steps (Codex /hooks trust).
+//
+// Permissions by platform: on macOS and Linux the home must be 0700 and align.db (with -wal and -shm) 0600. Windows has
+// no mode bits (Node reports 0o666 or 0o777 there whatever the access list says), so on win32 doctor reports the D41
+// and D42 verdict instead: platform/perms.ts inspectSupervisionHome, the place check and the access list read back
+// (`icacls <home> /T /L`, which also covers every file in the home), changing nothing.
+//
+// One line per platform port (pr6.md 2.4, PLAN B9), built through platform/index.ts platformPorts: the endpoint (socket
+// or salted pipe), the service manager (and on win32 whether Task Scheduler lists the task, when the install has a
+// service), the browser opener, the desktop notifier, the disk and the archive tool. Building the ports starts nothing,
+// and doctor only calls methods that start no program, except the two read-only Windows queries (icacls /T /L and
+// schtasks /Query). Its opener refuses to start a browser: doctor asks only the opener's plan.
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -9,6 +20,10 @@ import { DEFAULT_PORT } from "../version.ts";
 import { alignHomeFor, harnessPaths, readRecord } from "./install.ts";
 import { sha256File } from "./fsx.ts";
 import { toolsFor } from "../mcp/server.ts";
+import { platformPorts, type PlatformPorts } from "../platform/index.ts";
+import { PIPE_PREFIX } from "../platform/ipc.ts";
+import { inspectSupervisionHome, type HomeCheck } from "../platform/perms.ts";
+import { UNIFIED_LABEL } from "./service.ts";
 
 export type Level = "ok" | "warn" | "fail" | "action";
 export interface Check {
@@ -40,13 +55,77 @@ function req(port: Endpoint, method: string, p: string, body?: unknown, headers:
   });
 }
 
-export async function doctor(o: { env?: NodeJS.ProcessEnv; port?: number; socketPath?: string } = {}): Promise<Check[]> {
+export interface DoctorOptions {
+  env?: NodeJS.ProcessEnv;
+  port?: number;
+  socketPath?: string;
+  /** Which platform's rules apply. Default process.platform. */
+  platform?: NodeJS.Platform;
+  /** The platform ports for the per-port lines. Default platformPorts(platform) with an opener that starts nothing. */
+  ports?: PlatformPorts;
+  /** The win32 home verdict. Default platform/perms.ts inspectSupervisionHome with ports.perms (reads only). */
+  checkHome?: (home: string) => HomeCheck;
+}
+
+/** The opener's run for doctor's ports: doctor asks only the opener's plan and never starts a browser. */
+async function noBrowser(): Promise<void> {
+  throw new Error("align supervise doctor does not open a browser.");
+}
+
+/** Bytes as a short plain figure (GB with one decimal, else MB). */
+function sizeText(bytes: number): string {
+  return bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.round(bytes / 1024 ** 2)} MB`;
+}
+
+/**
+ * One line per platform port (see the header). The perms port's line is the "align home" check, which doctor makes
+ * before this. service is set when an install record names a service file (then a win32 task is asked about).
+ */
+function portChecks(ports: PlatformPorts, home: string, service: boolean, add: (level: Level, name: string, detail: string) => void): void {
+  const win32 = ports.platform === "win32";
+  const endpoint = ports.ipc.endpoint(home);
+  if (win32 && endpoint === PIPE_PREFIX + "unset") {
+    add("warn", "endpoint", `no ipc-salt in ${home} yet, so the named pipe has no name; start align-d once (align supervise up or install --start)`);
+  } else add("ok", "endpoint", `${win32 ? "named pipe" : "socket"} ${endpoint}`);
+
+  const kind = ports.service.kind;
+  if (kind === "none") add("warn", "service manager", `no background service support on ${ports.platform}; run align supervise up yourself`);
+  else if (service && ports.service.registered) {
+    const q = ports.service.registered(UNIFIED_LABEL);
+    if (q.registered) add("ok", "service manager", `${kind} lists ${UNIFIED_LABEL}`);
+    else add("warn", "service manager", `${kind} does not list ${UNIFIED_LABEL}${q.note ? ` (${q.note})` : ""}, so align-d does not start when you sign in; run align supervise uninstall, then align supervise install --start`);
+  } else add("ok", "service manager", kind);
+
+  const plan = ports.opener.plan();
+  if ("program" in plan) add("ok", "browser", `align open starts ${plan.program}`);
+  else add("warn", "browser", `align open prints the link: ${plan.printed}`);
+
+  if (ports.notify.available()) add("ok", "notify", `desktop notices through ${ports.notify.name}`);
+  else add("warn", "notify", "no desktop notifier here; alerts still reach align top and the status badge");
+
+  let disk: ReturnType<PlatformPorts["disk"]["status"]> = null;
+  try {
+    disk = ports.disk.status(home);
+  } catch {
+    disk = null;
+  }
+  if (!disk) add("warn", "disk", `could not read the free space of ${ports.disk.root(home)}`);
+  else add(disk.low ? "warn" : "ok", "disk", `${disk.root}: ${sizeText(disk.free_bytes)} free (${disk.free_pct.toFixed(0)} percent)${disk.low ? "; low" : ""}`);
+
+  const tool = ports.archive.tool;
+  if (tool === "none") add("warn", "archive", `no archive tool on ${ports.platform}, so align clean --archive-to cannot run`);
+  else add("ok", "archive", `align clean --archive-to packs with ${tool === "bsdtar" ? "tar.exe (bsdtar)" : "tar"}`);
+}
+
+export async function doctor(o: DoctorOptions = {}): Promise<Check[]> {
   const env = o.env ?? process.env;
+  const platform = o.platform ?? process.platform;
   const p = harnessPaths(env);
   const alignHome = alignHomeFor(env);
-  const lay = layout(alignHome);
+  const lay = layout(alignHome, platform);
   const rec = readRecord(alignHome);
   const port = o.socketPath ?? o.port ?? rec?.port ?? (Number(env.ALIGN_PORT) || DEFAULT_PORT);
+  const ports = o.ports ?? platformPorts(platform, { env, opener: { run: noBrowser } });
   const checks: Check[] = [];
   const add = (level: Level, name: string, detail: string) => checks.push({ level, name, detail });
 
@@ -54,17 +133,36 @@ export async function doctor(o: { env?: NodeJS.ProcessEnv; port?: number; socket
   add(major >= 24 ? "ok" : "fail", "node", `Node ${process.versions.node}${major >= 24 ? "" : " (Align needs Node 24 or newer)"}`);
   if (rec && !fs.existsSync(rec.node)) add("fail", "node path", `hooks run ${rec.node}, which no longer exists; run align supervise install again`);
 
+  let homeExists = true;
   try {
+    fs.statSync(alignHome);
+  } catch {
+    homeExists = false;
+  }
+  if (!homeExists) add("fail", "align home", `${alignHome} does not exist; run align supervise install`);
+  else if (platform === "win32") {
+    // Mode bits mean nothing on Windows: report what align-d checks at start (D41, D42), reading only.
+    const verdict = (o.checkHome ?? ((home: string) => inspectSupervisionHome(home, platform, ports.perms, env)))(alignHome);
+    add(verdict.ok ? "ok" : "fail", "align home", verdict.ok ? `${alignHome} access list: only you, SYSTEM and Administrators` : verdict.message);
+  } else {
     const mode = fs.statSync(alignHome).mode & 0o777;
     add(mode === 0o700 ? "ok" : "fail", "align home", `${alignHome} mode ${mode.toString(8)}${mode === 0o700 ? "" : " (expected 700)"}`);
-  } catch {
-    add("fail", "align home", `${alignHome} does not exist; run align supervise install`);
+    for (const f of [lay.db, `${lay.db}-wal`, `${lay.db}-shm`]) {
+      if (!fs.existsSync(f)) continue;
+      const mode = fs.statSync(f).mode & 0o777;
+      if (mode !== 0o600) add("fail", "db permissions", `${f} mode ${mode.toString(8)} (expected 600)`);
+    }
   }
-  for (const f of [lay.db, `${lay.db}-wal`, `${lay.db}-shm`]) {
-    if (!fs.existsSync(f)) continue;
-    const mode = fs.statSync(f).mode & 0o777;
-    if (mode !== 0o600) add("fail", "db permissions", `${f} mode ${mode.toString(8)} (expected 600)`);
+  let serviceRecorded = !!rec?.service?.file;
+  if (!serviceRecorded && o.socketPath && !rec) {
+    try {
+      const { inspectUnified } = await import("./unified.ts");
+      serviceRecorded = !!inspectUnified(alignHome, env)?.some((c) => c.name === "service");
+    } catch {
+      /* an unreadable install record is reported by the install checks below */
+    }
   }
+  portChecks(ports, alignHome, serviceRecorded, add);
 
   try {
     const h = await req(port, "GET", "/health");
@@ -119,7 +217,7 @@ export async function doctor(o: { env?: NodeJS.ProcessEnv; port?: number; socket
           const { mcpProfileStatus } = await import("./unified.ts");
           let off: { name: string }[] = [];
           try {
-            off = mcpProfileStatus(alignHome, env).registrations.filter((r) => r.profile === "default");
+            off = mcpProfileStatus(alignHome, env, platform).registrations.filter((r) => r.profile === "default");
           } catch {
             /* a changed or unreadable registration is already reported by the checks above */
           }

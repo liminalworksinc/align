@@ -4,6 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import type { Db } from "../db/open.ts";
 import { handleMcp } from "../mcp/server.ts";
+import { isPrivateFileStat } from "../platform/private-file.ts";
 
 export interface AdapterBridge {
   port: number;
@@ -20,7 +21,8 @@ export function readAdapterBridge(home: string): AdapterBridge | null {
   const file = bridgeFile(home);
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat) return null;
-  if (!stat.isFile() || stat.size > 1024 * 1024 || (stat.mode & 0o077) || (process.getuid && stat.uid !== process.getuid())) {
+  // POSIX: a regular file, at most 1 MB, no group or other bits, owned by this user. Windows: type and size (B9).
+  if (!isPrivateFileStat(stat, process.platform, 1024 * 1024)) {
     throw new Error("Adapter MCP bridge settings must be a private regular file.");
   }
   const record = JSON.parse(fs.readFileSync(file, "utf8")) as AdapterBridge;
@@ -32,8 +34,7 @@ export function readAdapterBridge(home: string): AdapterBridge | null {
 }
 
 function privateConfig(file: string): boolean {
-  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-  return !!stat?.isFile() && !(stat.mode & 0o077) && (process.getuid === undefined || stat.uid === process.getuid());
+  return isPrivateFileStat(fs.lstatSync(file, { throwIfNoEntry: false }), process.platform);
 }
 
 /** The query that selects the mission profile on the bridge, as `align mission enable` writes it. */

@@ -21,7 +21,7 @@ import { isCodeFile } from "./codefiles.ts";
 import { compactEvent, hasLaterSpan, markWaste } from "./compactor.ts";
 import { checkGuardrails, recordHits, type CheckResult } from "./guardrails.ts";
 import { bumpEvent, detectCollision } from "./rollup.ts";
-import { copyStartFields, foldStartedFor, terminalForLateStart } from "./maintenance.ts";
+import { copyStartFields, openCall, pendingCompletion, terminalForLateStart } from "./maintenance.ts";
 import { reopenArchived, resolveMission } from "./missions.ts";
 import { laneWorkstreamFor } from "./lanes.ts";
 import { bloatTokens, breakerSafely, checkContextBloat, updateBreakers } from "./breakers.ts";
@@ -272,16 +272,13 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
     const error = status === "error" && ev.status !== "error" ? judged?.reason : ev.error;
     const steering = ev.steering_snapshot_id ?? session.current_steering_id ?? null;
 
-    // A terminal event for a call we saw start is a completion: it closes the open call and is not re-checked
-    // against guardrails (the started event already was).
-    const completion = !!ev.call_id && ev.status !== "started" && Number(
-      stmt(db, "DELETE FROM open_calls WHERE session_id = ? AND call_id = ? AND ts <= ?").run(ev.session_id, ev.call_id, ts).changes,
-    ) > 0;
-
     const checkInput = {
       session_id: ev.session_id, workstream_id: session.workstream_id, repo_root: session.repo_root, harness: ev.harness,
       model: ev.model ?? session.model, kind: ev.kind, tool_name: ev.tool_name ?? null, target,
     };
+    const pending = ev.call_id && ev.status !== "started"
+      ? pendingCompletion(db, { ...checkInput, ts, call_id: ev.call_id }) : null;
+    const completion = pending?.active ?? false;
     const guardrail = !completion && !NO_GUARDRAIL_KINDS.has(ev.kind) ? checkGuardrails(db, checkInput) : null;
 
     // A delayed start can fill gaps in an existing completion. Its guardrail
@@ -323,13 +320,9 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
       );
     const event_id = Number(res.lastInsertRowid);
     if (ev.call_id && ev.status === "started") {
-      stmt(db, `INSERT INTO open_calls (session_id, call_id, event_id, ts) VALUES (?,?,?,?)
-        ON CONFLICT(session_id, call_id) DO UPDATE SET event_id = excluded.event_id, ts = excluded.ts
-        WHERE excluded.ts >= open_calls.ts`)
-        .run(ev.session_id, ev.call_id, event_id, ts);
-    } else if (ev.call_id) {
-      // One row per call: the started row of this call is folded into this terminal row.
-      foldStartedFor(db, ev.session_id, ev.call_id, { event_id, ts });
+      openCall(db, { ...checkInput, call_id: ev.call_id }, event_id, ts);
+    } else {
+      pending?.finish(event_id);
     }
     if (guardrail) recordHits(db, guardrail, checkInput, event_id, ts, ev.status === "denied");
     const is_commit = isCommand && gitSubcommands(full).includes("commit");

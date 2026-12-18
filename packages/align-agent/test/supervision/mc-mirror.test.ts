@@ -16,7 +16,7 @@ import { missionStateLive, ownCommandText } from "../../src/supervision/engine/m
 import { setMode } from "../../src/supervision/engine/modes.ts";
 import { clearMissionCaches } from "../../src/supervision/engine/missions.ts";
 import {
-  BOUNDARY_SEND_OFFLINE_TEXT, CORE_SPECIFIERS, DESTRUCTIVE_OFFLINE_TEXT, FALLBACK_TEXT, localMissionDenial, missionCallFromBody, mirrorHoldsLock, offlineRefusal, readLockMirror, WINDOWS_OFFLINE_TEXT, type CoreLoader,
+  CORE_SPECIFIERS, FALLBACK_TEXT, LATE_TEXT, localMissionDenial, missionCallFromBody, mirrorHoldsLock, offlineRefusal, readLockMirror, type CoreLoader,
 } from "../../src/supervision/mission-lock.ts";
 import { defaultSupervisionHome, lockMirrorPresent } from "../../src/supervision/lock-refusal.ts";
 import { resolvePaths } from "../../src/paths.ts";
@@ -511,7 +511,7 @@ test("a hook client finds the supervision home where the CLI writes it, also wit
   }
 });
 
-test("on Windows the offline check says what a lock stops and still allows, and says it cannot check only where it cannot", posixOnly, async () => {
+test("on Windows the offline check refuses what a lock would stop with the text that says to start align-d, as everywhere (it runs there from PR 6)", posixOnly, async () => {
   const { db, home } = tmpDb();
   const cwd = tmpDir("align-mc-work-");
   const ses = "ses_synthetic_win_design";
@@ -520,34 +520,27 @@ test("on Windows the offline check says what a lock stops and still allows, and 
   addBoundary(db, "deny_destructive_shell", {}, "block", "human_cli", T, T + 4 * HOUR);
   addBoundary(db, "require_approval_external_send", {}, "approve", "human_cli", T, T + 4 * HOUR);
   writeLockMirror(db, home, V, T);
-  const deny = (call: Record<string, unknown>) => localMissionDenial(home, "claude", call, T + MIN, "win32").then((t) => offlineRefusal(t, false, "win32"));
-  // Docs are allowed under --allow-docs; code is refused with the mode's own words.
-  assert.equal(await deny(edit(path.join(cwd, "docs", "plan.md"), cwd, ses)), null);
-  const code = await deny(edit(path.join(cwd, "src", "a.ts"), cwd, ses));
-  // The mode's own words, with the lock's end in place of a loosening Windows cannot do yet.
-  assert.equal(code, "Align: this session is set to design only, so editing code is not allowed. You can read, run local commands and plan, and edit docs files. Align cannot loosen a lock on Windows yet; it ends at the time it was set to end (--ttl).");
-  assert.notEqual(code, WINDOWS_OFFLINE_TEXT);
-  assert.doesNotMatch(code ?? "", /align_mode with action request|supervise up/);
-  // A gated lock says local changes need a Mission Pass, which cannot be granted there.
-  assert.equal(await deny(edit(path.join(cwd, "src", "a.ts"), cwd, "ses_synthetic_win_gated")),
-    "Align: this session is set to gated, so editing code is not allowed. Local changes need a Mission Pass, which Align cannot grant on Windows yet. Align cannot loosen a lock on Windows yet; it ends at the time it was set to end (--ttl).");
-  // A destructive command under the boundary says so.
-  assert.equal(await deny(bash("rm -rf ~", cwd, "ses_synthetic_win_other")), DESTRUCTIVE_OFFLINE_TEXT);
-  // A send under a boundary needs align-d's text scans: refused while the boundary lasts, and the text says why.
-  assert.equal(await deny(send(cwd, "ses_synthetic_win_other")), BOUNDARY_SEND_OFFLINE_TEXT);
-  for (const t of [code, DESTRUCTIVE_OFFLINE_TEXT, BOUNDARY_SEND_OFFLINE_TEXT]) assert.doesNotMatch(t ?? "", /[\u2013\u2014]|cannot check this call/);
-  // Elsewhere align-d can run, so the offline refusal stays the one that says to start it.
-  assert.equal(await localMissionDenial(home, "claude", edit(path.join(cwd, "src", "a.ts"), cwd, ses), T + MIN, "linux"), FALLBACK_TEXT);
-  assert.equal(await localMissionDenial(home, "claude", bash("rm -rf ~", cwd, "ses_synthetic_win_other"), T + MIN, "linux"), FALLBACK_TEXT);
-  assert.equal(await localMissionDenial(home, "claude", send(cwd, "ses_synthetic_win_other"), T + MIN, "linux"), FALLBACK_TEXT);
+  const deny = (call: Record<string, unknown>, platform: NodeJS.Platform) => localMissionDenial(home, "claude", call, T + MIN, platform).then((t) => offlineRefusal(t, false));
+  for (const platform of ["win32", "linux"] as const) {
+    // Docs are allowed under --allow-docs; code, a destructive command and a send under a boundary are refused, and
+    // the person is told to start align-d, which checks them (on Windows over its named pipe).
+    assert.equal(await deny(edit(path.join(cwd, "docs", "plan.md"), cwd, ses), platform), null, platform);
+    assert.equal(await deny(edit(path.join(cwd, "src", "a.ts"), cwd, ses), platform), FALLBACK_TEXT, platform);
+    assert.equal(await deny(edit(path.join(cwd, "src", "a.ts"), cwd, "ses_synthetic_win_gated"), platform), FALLBACK_TEXT, platform);
+    assert.equal(await deny(bash("rm -rf ~", cwd, "ses_synthetic_win_other"), platform), FALLBACK_TEXT, platform);
+    assert.equal(await deny(send(cwd, "ses_synthetic_win_other"), platform), FALLBACK_TEXT, platform);
+    // A late align-d answer still reads as late.
+    assert.equal(offlineRefusal(await localMissionDenial(home, "claude", send(cwd, "ses_synthetic_win_other"), T + MIN, platform), true), LATE_TEXT, platform);
+  }
+  assert.doesNotMatch(FALLBACK_TEXT, /[\u2013\u2014]|on Windows/);
 
-  // A gated lock alone (no boundary): a send it would hold for approval is refused on Windows, and says so.
+  // A gated lock alone (no boundary): a send it would hold for approval needs align-d to hold it, on Windows too.
   const other = tmpDb();
   setMode(other.db, { scope: "session", target_id: "ses_synthetic_win_hold", mode: "gated", allow_docs: false, protect_main: true, expires_at: T + 4 * HOUR, reason: null, set_by: "human_cli" }, T, "win32");
   writeLockMirror(other.db, other.home, V, T);
-  assert.equal(await localMissionDenial(other.home, "claude", send(cwd, "ses_synthetic_win_hold"), T + MIN, "win32"),
-    "Align: this session is set to gated, so sending outside this computer needs the person's approval, which Align cannot ask for on Windows yet, so the call was not run. The person can run it themselves. Align cannot loosen a lock on Windows yet; it ends at the time it was set to end (--ttl).");
-  assert.equal(await localMissionDenial(other.home, "claude", send(cwd, "ses_synthetic_win_hold"), T + MIN, "linux"), FALLBACK_TEXT);
+  for (const platform of ["win32", "linux"] as const) {
+    assert.equal(await localMissionDenial(other.home, "claude", send(cwd, "ses_synthetic_win_hold"), T + MIN, platform), FALLBACK_TEXT, platform);
+  }
 });
 
 test("offline, a session lock matches its session by target even when the mirror dropped the session lists", posixOnly, async () => {

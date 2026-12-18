@@ -19,7 +19,7 @@ import {
 } from "./shared";
 import { notifyRelayChange } from "./wakeup";
 
-// Zero-bytes-at-rest shareable handoff invites (/app/h/<token>).
+// Zero-bytes-at-rest shareable links for a person (/app/h/<token>).
 //
 // A sender creates a metadata-only invite (action, summary, SHA-256 digest, byte count, <=72h expiry; zero code bytes
 // stored on the server) bound 1:1 to a v2_invites row. When the invited recipient authenticates and consents in a
@@ -132,7 +132,7 @@ function inviteState(row: JoinedInviteRow, now: number): HandoffInviteState {
 }
 
 /**
- * Create a metadata-only shareable handoff invite (/app/h/<token>).
+ * Create a metadata-only shareable link for a person (/app/h/<token>).
  * Stores zero code bytes on the server and binds a v2_invites row to a v3_handoff_invites row atomically.
  */
 export async function createHandoffInvite(p: DevicePrincipal, input: CreateHandoffInviteInput) {
@@ -323,7 +323,7 @@ export interface RespondHandoffInviteInput {
 }
 
 /**
- * Authenticated recipient accepts or declines a shareable handoff invite in ONE atomic SQLite transaction.
+ * Authenticated recipient accepts or declines a shareable link for a person (/app/h/<token>) in ONE atomic SQLite transaction.
  * On accept: accepts v2_invites, joins workspace (if not already a member), opts into v3_relay_accounts,
  * materializes v3_handoffs (with draft_branch defaulting true for `change`), and issues the single-use
  * v3_delivery_grants row bound to the exact payload_digest.

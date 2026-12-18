@@ -102,3 +102,14 @@ test("a quoted wrapper, a different handler type and an observer are never works
   assert.equal(stripHooks(hooks, path), 2);
   assert.deepEqual(hooks.Stop, [{ hooks: other }]);
 });
+
+test("health and uninstall agree on non-command entries with a matching string", () => {
+  const expected = hooksObject(node, script, "antigravity");
+  const [stop] = expected.Stop;
+  assert.ok("command" in stop);
+  const unrelated = [{ ...stop, type: "other" }, { ...stop, hooks: null }];
+  const installed = { ...expected, Stop: [...unrelated, stop] };
+  assert.equal(hasCommandHooks(installed, expected), true);
+  stripHooks(installed, script);
+  assert.deepEqual(installed, { Stop: unrelated });
+});

@@ -20,11 +20,6 @@ export const FALLBACK_TEXT = "Align could not reach its background service to ch
  * running, so starting it is not the fix).
  */
 export const LATE_TEXT = "Align's background service did not answer in time to check this call, and a lock is set here, so the call was not run. Try again in a moment.";
-/**
- * What the agent is told instead of FALLBACK_TEXT where align-d cannot run (Windows until its named pipe and service
- * land, PR 6): `align supervise up` cannot start it there, and a Windows lock cannot be ended early (D21).
- */
-export const WINDOWS_OFFLINE_TEXT = "A lock is set here, and Align cannot check this call on Windows yet because its background service does not run there, so the call was not run. The lock ends at the time it was set to end (--ttl).";
 
 /**
  * How long a PreToolUse call waits for align-d while a lock is live (align-d keeps the lock mirror only then). A reply
@@ -53,19 +48,14 @@ export function defaultSupervisionHome(env: NodeJS.ProcessEnv = process.env, hom
   return home ? path.join(home, ".align-local") : path.join(os.tmpdir(), "align-no-home", ".align-local");
 }
 
-/** Whether align-d can run on this platform in this build (no Windows named pipe yet; PR 6 brings it). */
-export function serviceRunsOn(platform: NodeJS.Platform): boolean {
-  return platform !== "win32";
-}
-
 /**
- * The offline check's refusal as the agent reads it: LATE_TEXT for FALLBACK_TEXT when align-d answered too late, and
- * WINDOWS_OFFLINE_TEXT for it where align-d cannot run. Any other text is returned as is.
+ * The offline check's refusal as the agent reads it: LATE_TEXT for FALLBACK_TEXT when align-d answered too late. Any
+ * other text is returned as is. align-d runs on every platform Align supports (on Windows from PR 6, over its named
+ * pipe and Task Scheduler service), so FALLBACK_TEXT's advice to start it holds everywhere.
  */
-export function offlineRefusal(text: string | null, late: boolean | undefined, platform: NodeJS.Platform = process.platform): string | null {
-  if (text !== FALLBACK_TEXT) return text;
-  if (late === true) return LATE_TEXT;
-  return serviceRunsOn(platform) ? text : WINDOWS_OFFLINE_TEXT;
+export function offlineRefusal(text: string | null, late: boolean | undefined): string | null {
+  if (text === FALLBACK_TEXT && late === true) return LATE_TEXT;
+  return text;
 }
 
 /**
@@ -95,8 +85,8 @@ const LIVE_UNTIL_PREFIX_BYTES = 40;
  * most MIRROR_MAX_BYTES (one lstat, the same test mission-lock.ts readLockMirror makes, so the two never disagree about
  * a mirror another program widened; align-d writes it only while a lock is live and removes it when nothing is), and
  * the end time written first in it (`live_until`, engine/lock-mirror.ts) has not passed. That end time covers a mirror
- * nobody rewrote after its last lock ended (Windows has no align-d to remove it). A mirror whose first bytes do not
- * give one reads as live. False when there is none or it cannot be found.
+ * nobody rewrote after its last lock ended (align-d was stopped then, so it could not remove it). A mirror whose first
+ * bytes do not give one reads as live. False when there is none or it cannot be found.
  */
 export function lockMirrorPresent(home: string, now: number = Date.now(), platform: NodeJS.Platform = process.platform): boolean {
   const file = path.join(home, MIRROR_FILE);

@@ -8,13 +8,18 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
-import type http from "node:http";
+import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isPrivateSocket } from "../../src/supervision/endpoint.ts";
-import { PIPE_PREFIX, ensureIpcSalt, ipcEndpoint, isPrivateEndpoint, listenIpc, probeIpc } from "../../src/supervision/platform/ipc.ts";
-import { permsFor } from "../../src/supervision/platform/perms.ts";
+import { isPrivateSocket, requestOptions } from "../../src/supervision/endpoint.ts";
+import { upStopSignals } from "../../src/supervision/cli.ts";
+import { startDaemon } from "../../src/supervision/daemon.ts";
+import { refuseWhileRunning } from "../../src/supervision/install/unified.ts";
+import {
+  IPC_PROOF_CLI_TIMEOUT_MS, IPC_PROOF_TIMEOUT_MS, PIPE_PREFIX, connectIpc, ensureIpcSalt, ipcEndpoint, ipcProofLimit, isPrivateEndpoint, listenIpc, probeIpc,
+} from "../../src/supervision/platform/ipc.ts";
+import { permsFor, type PermsPort } from "../../src/supervision/platform/perms.ts";
 import { tmpDir } from "./helpers.ts";
 
 const posixOnly = { skip: process.platform === "win32" ? "Unix sockets and mode bits are POSIX only (no Windows runner)" : false };
@@ -77,6 +82,66 @@ function spyFs(t: test.TestContext): () => Record<string, number> {
   return () => ({ ...Object.fromEntries(spies.map(([name, spy]) => [name, spy.mock.callCount()])), "realpathSync.native": native.mock.callCount() });
 }
 const noCalls = { ...Object.fromEntries(FS_CALLS.map((name) => [name, 0])), "realpathSync.native": 0 };
+
+// ---- D40 helpers: a Windows pipe name is redirected to a real Unix socket, so the proof runs over a real connection.
+
+/** net.createConnection with a pipe name connects to `to` (a Unix socket path) instead; every other path is unchanged. */
+function redirectPipe(t: test.TestContext, pipe: string, to: string): void {
+  const real = net.createConnection;
+  t.mock.method(net, "createConnection", ((p: unknown, ...rest: unknown[]) => (real as (...a: unknown[]) => net.Socket).call(net, p === pipe ? to : p, ...rest)) as typeof net.createConnection);
+}
+
+/** The listenIpc error when the pipe's holder does not prove itself (ipc.ts squatterMessage). */
+const squatter = (pipe: string): string =>
+  `Another process holds the Align pipe name ${pipe} and could not prove it belongs to this Align home, so it is not ` +
+  "Align's background service. Align did not start. Restart the computer, or ask an administrator to find the " +
+  "process that holds the pipe, then start Align again.";
+
+type PeerMode = "right" | "wrong" | "never" | "close" | "extra";
+
+/**
+ * A process at the other end of the pipe, on a real Unix socket: it reads the 32-byte nonce and answers as told
+ * (right: HMAC-SHA256(salt, nonce); wrong: 32 random bytes; never: nothing; close: ends the connection; extra: the right
+ * answer plus one more byte). It records every byte it receives.
+ */
+async function proofPeer(salt: string, mode: PeerMode): Promise<{ path: string; received: () => Buffer }> {
+  const p = path.join(sockDir(), "peer.sock");
+  const chunks: Buffer[] = [];
+  const server = net.createServer((sock) => {
+    sock.on("error", () => {});
+    let answered = false;
+    const mine: Buffer[] = [];
+    sock.on("data", (d: Buffer) => {
+      chunks.push(d);
+      mine.push(d);
+      const all = Buffer.concat(mine);
+      if (answered || all.length < 32) return;
+      answered = true;
+      const right = crypto.createHmac("sha256", salt).update(all.subarray(0, 32)).digest();
+      if (mode === "right") sock.write(right);
+      else if (mode === "wrong") sock.write(crypto.randomBytes(32));
+      else if (mode === "extra") sock.write(Buffer.concat([right, Buffer.from("x")]));
+      else if (mode === "close") sock.end();
+    });
+  });
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(p, resolve));
+  return { path: p, received: () => Buffer.concat(chunks) };
+}
+
+/** One HTTP request over requestOptions(endpoint); resolves [status, body] or rejects with the transport error. */
+function httpCall(endpoint: string, route: string, body?: string, o: { proofTimeoutMs?: number } = {}): Promise<[number, string]> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ ...requestOptions(endpoint, o), method: body === undefined ? "GET" : "POST", path: route }, (res) => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (c: string) => (text += c));
+      res.on("end", () => resolve([res.statusCode ?? 0, text]));
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+}
 
 test("ipcEndpoint on darwin and linux is path.join(home, 'supervise.sock') for a home that does not exist, with no file system call", (t) => {
   const counts = spyFs(t);
@@ -501,31 +566,49 @@ class FakeServer extends EventEmitter {
 const asServer = (f: FakeServer): http.Server => f as unknown as http.Server;
 const errno = (code: string): NodeJS.ErrnoException => Object.assign(new Error(`synthetic ${code}`), { code });
 
-test("listenIpc on win32 listens on the pipe with no lstat, unlink or chmod", async (t) => {
+test("listenIpc on win32 listens on the pipe with no lstat, unlink or chmod, with the D40 proof in front of connections", async (t) => {
   const counts = spyFs(t);
   const pipe = PIPE_PREFIX + "0123456789abcdef";
   const fake = new FakeServer();
-  await listenIpc(asServer(fake), pipe, "win32");
+  const original = () => {};
+  fake.on("connection", original);
+  await listenIpc(asServer(fake), pipe, "win32", { salt: SALT_A });
   assert.deepEqual(fake.listened, [pipe]);
   assert.equal(fake.listenerCount("error"), 0, "the error listener is removed after listening");
+  assert.equal(fake.listenerCount("connection"), 1, "one gate listener");
+  assert.notEqual(fake.listeners("connection")[0], original, "the server's own connection listener runs only after the proof");
   assert.deepEqual(counts(), noCalls);
 });
 
-test("listenIpc on win32 turns EADDRINUSE into 'Supervision is already running at <pipe>' and passes other errors on", async (t) => {
-  const counts = spyFs(t);
+test("listenIpc on win32: EADDRINUSE with nothing that proves itself is the squatter error; other errors pass on; the gate is undone", async (t) => {
+  const missing = path.join(sockDir(), "nothing-here.sock");
   const pipe = PIPE_PREFIX + "a1b2c3d4e5f60789";
+  redirectPipe(t, pipe, missing);
+  const counts = spyFs(t);
   const busy = new FakeServer();
   busy.failWith = errno("EADDRINUSE");
-  await assert.rejects(listenIpc(asServer(busy), pipe, "win32"), (err: Error) => {
-    assert.equal(err.message, `Supervision is already running at ${pipe}`);
+  await assert.rejects(listenIpc(asServer(busy), pipe, "win32", { salt: SALT_A }), (err: Error) => {
+    assert.equal(err.message, squatter(pipe));
     assert.equal((err.cause as NodeJS.ErrnoException).code, "EADDRINUSE");
     return true;
   });
+  assert.equal(busy.listenerCount("connection"), 0, "a failed listen takes the gate off again");
   const denied = new FakeServer();
   const eacces = errno("EACCES");
   denied.failWith = eacces;
-  await assert.rejects(listenIpc(asServer(denied), pipe, "win32"), (err: unknown) => err === eacces);
+  await assert.rejects(listenIpc(asServer(denied), pipe, "win32", { salt: SALT_A }), (err: unknown) => err === eacces);
   assert.deepEqual(counts(), noCalls);
+});
+
+test("listenIpc on win32 refuses a pipe whose salt it has not read, and never calls listen", async () => {
+  const fake = new FakeServer();
+  const pipe = PIPE_PREFIX + "00112233445566ff";
+  await assert.rejects(listenIpc(asServer(fake), pipe, "win32"), {
+    message: `Align cannot listen on ${pipe}: it has not read the ipc-salt for this pipe name. Run align supervise install again.`,
+  });
+  await assert.rejects(listenIpc(asServer(fake), pipe, "win32", { salt: "not-a-salt" }), /has not read the ipc-salt/);
+  assert.deepEqual(fake.listened, []);
+  assert.equal(fake.listenerCount("connection"), 0);
 });
 
 test("listenIpc on win32 refuses the unset name with a message that names the missing salt file", async (t) => {
@@ -551,6 +634,95 @@ test("an endpoint computed before ensureIpcSalt is the unset name; computed afte
   await listenIpc(asServer(fake), after, "win32");
   assert.deepEqual(fake.listened, [after]);
   await assert.rejects(listenIpc(asServer(new FakeServer()), before, "win32"), /no pipe name to listen on yet/);
+});
+
+/**
+ * align-d's Windows start on a fresh home, with a fake listen: http.Server's listen records the name and calls back
+ * (nothing listens on a real pipe name on this host), and the home check and permission port are fakes that record
+ * when they run (the real check accepts only a Windows drive path inside the user profile).
+ */
+function win32Start(t: test.TestContext, check: (stage: "place" | "secure") => { ok: true } | { ok: false; message: string } = () => ({ ok: true })) {
+  const sup = path.join(saltHome(), "sup");
+  const order: string[] = [];
+  const listened: string[] = [];
+  t.mock.method(http.Server.prototype, "listen", function (this: http.Server, ...args: unknown[]) {
+    listened.push(String(args[0]));
+    order.push("listen");
+    const cb = args.find((a) => typeof a === "function") as (() => void) | undefined;
+    if (cb) queueMicrotask(cb);
+    return this;
+  });
+  const perms: PermsPort = {
+    secureDir: (dir) => void fs.mkdirSync(dir, { recursive: true, mode: 0o700 }),
+    secureFile: (file) => void order.push(`secureFile ${path.basename(file)}`),
+    secureHomeAcl: () => ({ ok: true, message: null }),
+  };
+  const start = () => startDaemon({
+    home: sup, workers: false, privateSocket: true, wake: null, platform: { platform: "win32" }, perms,
+    checkHome: (home, stage) => {
+      order.push(stage === "place" ? `checkHome place home=${fs.existsSync(home)}` : `checkHome salt=${fs.existsSync(path.join(home, "ipc-salt"))}`);
+      return check(stage);
+    },
+  });
+  return { sup, order, listened, start };
+}
+
+test("align-d on a fresh Windows home: the home check, then ipc-salt, then one pipe name for the pid check, the listen and socketPath", async (t) => {
+  const w = win32Start(t);
+  fs.mkdirSync(w.sup, { recursive: true, mode: 0o700 });
+  assert.equal(ipcEndpoint(w.sup, "win32"), UNSET, "before the start, the name is the unset one");
+  const d = await w.start();
+  try {
+    const salt = fs.readFileSync(path.join(w.sup, "ipc-salt"), "utf8").trim();
+    assert.match(salt, /^[a-f0-9]{64}$/);
+    assert.deepEqual(w.order, ["checkHome place home=true", "checkHome salt=false", "secureFile ipc-salt", "listen"]);
+    assert.match(d.socketPath!, PIPE_SHAPE);
+    assert.equal(d.socketPath, expectedPipe(w.sup, salt));
+    assert.deepEqual(w.listened, [d.socketPath], "one listen, on the salted name and never the unset one");
+    assert.equal(ipcEndpoint(w.sup, "win32"), d.socketPath, "every client works out the same name");
+    assert.equal(d.ctx.platform, "win32");
+    assert.equal(d.ctx.ui?.confirm.mode(), "none", "Windows without the phone remote cannot approve (D21)");
+    assert.equal(fs.readFileSync(path.join(w.sup, "align-d.pid"), "utf8"), `${process.pid}\n`);
+  } finally {
+    await d.close();
+  }
+  // A pid file left behind (a forced stop, a logoff, a reboot) that names a live process which is not align-d (here
+  // the test runner): on Windows the pid file is no sign of a running align-d, so the start goes on, listens, and
+  // writes its own pid. A running align-d is found by the listen instead (EADDRINUSE, then the D40 proof).
+  const other = process.ppid > 1 ? process.ppid : process.pid;
+  fs.writeFileSync(path.join(w.sup, "align-d.pid"), `${other}\n`, { mode: 0o600 });
+  w.listened.length = 0;
+  const again = await w.start();
+  try {
+    assert.equal(w.listened.length, 1, "it listened");
+    assert.equal(fs.readFileSync(path.join(w.sup, "align-d.pid"), "utf8"), `${process.pid}\n`);
+  } finally {
+    await again.close();
+  }
+});
+
+test("align supervise up stops cleanly on SIGHUP on Windows (a closed console window), and on SIGINT and SIGTERM everywhere", () => {
+  assert.deepEqual(upStopSignals("win32"), ["SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"]);
+  assert.deepEqual(upStopSignals("darwin"), ["SIGINT", "SIGTERM"]);
+  assert.deepEqual(upStopSignals("linux"), ["SIGINT", "SIGTERM"]);
+});
+
+test("align-d refuses to start on Windows when the home check fails, before ipc-salt, the ledger or a listen", async (t) => {
+  const w = win32Start(t, (stage) => (stage === "secure" ? { ok: false, message: "Align cannot use this folder as its supervision home on Windows: synthetic reason." } : { ok: true }));
+  await assert.rejects(w.start(), { message: "Align cannot use this folder as its supervision home on Windows: synthetic reason." });
+  assert.deepEqual(w.order, ["checkHome place home=false", "checkHome salt=false"]);
+  assert.deepEqual(w.listened, []);
+  assert.deepEqual(fs.readdirSync(w.sup), [], "no ipc-salt, no align.db, no pid file");
+});
+
+test("align-d on Windows checks the home's place before making the folder: a refused home is never created", async (t) => {
+  const w = win32Start(t, (stage) => (stage === "place" ? { ok: false, message: "Align cannot use this folder as its supervision home on Windows: synthetic place." } : { ok: true }));
+  assert.equal(fs.existsSync(path.dirname(w.sup)), true);
+  fs.rmSync(w.sup, { recursive: true, force: true });
+  await assert.rejects(w.start(), { message: "Align cannot use this folder as its supervision home on Windows: synthetic place." });
+  assert.deepEqual(w.order, ["checkHome place home=false"], "the access list check never ran");
+  assert.equal(fs.existsSync(w.sup), false, "the refused home was not created");
+  assert.deepEqual(w.listened, []);
 });
 
 test("listenIpc on win32 refuses a pipe name Align did not make and never calls listen", async (t) => {
@@ -722,4 +894,261 @@ test("an ipc-salt that cannot be read is never replaced: the unset name, and ens
   assert.deepEqual(fs.readdirSync(home).filter((name) => SALT_TEMP.test(name)), [], "no temp file is left");
   fs.chmodSync(file, 0o600);
   assert.equal(fs.readFileSync(file, "utf8"), SALT_A, "the salt is still the one that was there");
+});
+
+// ---- D40: the salted pipe proves itself before any request byte is sent ------------------------------------------------
+
+test("D40 limits: the hook limit fits the 75 ms hook budget, the CLI limit is 1 s, ipcProofLimit leaves 25 ms of a total", () => {
+  assert.equal(IPC_PROOF_TIMEOUT_MS, 50);
+  assert.ok(IPC_PROOF_TIMEOUT_MS < 75);
+  assert.equal(IPC_PROOF_CLI_TIMEOUT_MS, 1000);
+  assert.equal(ipcProofLimit(75), 50);
+  assert.equal(ipcProofLimit(1000), 975);
+  assert.equal(ipcProofLimit(10), 50, "never below the hook limit");
+  const header = fs.readFileSync(IPC_SRC, "utf8").split("\nimport ")[0];
+  assert.match(header, /50 ms/, "the ipc.ts header states the hook limit");
+  assert.match(header, /75 ms/, "and the budget it fits in");
+});
+
+test("D40 connectIpc: a peer that answers HMAC-SHA256(salt, nonce) is accepted; the first bytes sent are a fresh 32-byte nonce", posixOnly, async (t) => {
+  const pipe = PIPE_PREFIX + "0a1b2c3d4e5f6a7b";
+  const peer = await proofPeer(SALT_A, "right");
+  redirectPipe(t, pipe, peer.path);
+  const nonces: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    const socket = await connectIpc(pipe, { salt: SALT_A, timeoutMs: 2000 });
+    socket.destroy();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    nonces.push(peer.received().subarray(i * 32, i * 32 + 32).toString("hex"));
+  }
+  assert.equal(peer.received().length, 64, "each connection sent exactly the nonce and nothing else");
+  assert.notEqual(nonces[0], nonces[1], "a new nonce per connection");
+});
+
+test("D40 connectIpc: wrong, extra, closed and missing proofs are refused as unreachable (ECONNREFUSED) and nothing else is sent", posixOnly, async (t) => {
+  for (const [mode, proof] of [["wrong", "wrong"], ["extra", "wrong"], ["close", "missing"]] as const) {
+    const pipe = PIPE_PREFIX + crypto.randomBytes(8).toString("hex");
+    const peer = await proofPeer(SALT_A, mode);
+    redirectPipe(t, pipe, peer.path);
+    await assert.rejects(connectIpc(pipe, { salt: SALT_A, timeoutMs: 2000 }), (err: NodeJS.ErrnoException & { proof?: string }) => {
+      assert.equal(err.code, "ECONNREFUSED", mode);
+      assert.equal(err.proof, proof, mode);
+      assert.equal(err.message.startsWith(`Align is not running at ${pipe}: `), true, mode);
+      return true;
+    });
+    assert.equal(peer.received().length, 32, `${mode}: only the nonce reached the peer`);
+    t.mock.restoreAll();
+  }
+});
+
+test("D40 connectIpc: a peer that never answers fails as 'late' at the client's own limit, not the peer's", posixOnly, async (t) => {
+  const pipe = PIPE_PREFIX + "1111222233334444";
+  const peer = await proofPeer(SALT_A, "never");
+  redirectPipe(t, pipe, peer.path);
+  const started = performance.now();
+  await assert.rejects(connectIpc(pipe, { salt: SALT_A, timeoutMs: IPC_PROOF_TIMEOUT_MS }), { code: "ECONNREFUSED", proof: "late" });
+  assert.ok(performance.now() - started < 1000, "the hook limit (50 ms) ends the wait");
+  assert.equal(peer.received().length, 32);
+});
+
+test("D40 connectIpc: with no salt known for the name nothing is sent, and a name that is not Align's is refused before connecting", posixOnly, async (t) => {
+  const pipe = PIPE_PREFIX + "5555666677778888";
+  const peer = await proofPeer(SALT_A, "right");
+  redirectPipe(t, pipe, peer.path);
+  await assert.rejects(connectIpc(pipe, { timeoutMs: 2000 }), { code: "ECONNREFUSED", proof: "no-salt" });
+  await assert.rejects(connectIpc(pipe, { salt: "short", timeoutMs: 2000 }), { code: "ECONNREFUSED", proof: "no-salt" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(peer.received().length, 0, "no nonce and no payload");
+  await assert.rejects(connectIpc(UNSET), { code: "ENOENT" });
+  await assert.rejects(connectIpc("\\\\.\\pipe\\other"), { code: "ENOENT" });
+});
+
+test("D40 requestOptions: a pipe name that is not a proven Align pipe (the unset name, another program's) never gets a bare socketPath, and nothing reaches it", posixOnly, async (t) => {
+  // mcp-stdio, brief, doctor and v3 health call requestOptions with no isPrivateEndpoint check first. With the salt gone
+  // the endpoint is the fixed unset name, which another account could create; a bare { socketPath } would send it the
+  // request (MCP messages, ALIGN_MCP_TOKEN) with no proof.
+  const unset = ipcEndpoint(saltHome(), "win32");
+  assert.equal(unset, UNSET);
+  // A squatter at that literal name: on this POSIX host a bare { socketPath } reaches it as a socket file in the
+  // current folder, the way Windows would reach the pipe.
+  const dir = sockDir();
+  const cwd = process.cwd();
+  process.chdir(dir);
+  t.after(() => process.chdir(cwd));
+  const got: Buffer[] = [];
+  const squat = net.createServer((sock) => {
+    sock.on("error", () => {});
+    sock.on("data", (c: Buffer) => got.push(c));
+  });
+  servers.push(squat);
+  await new Promise<void>((resolve) => squat.listen(UNSET, resolve));
+  for (const name of [UNSET, "\\\\.\\pipe\\other-program", "\\\\server\\pipe\\align-supervise-0123456789abcdef", PIPE_PREFIX + "0123456789ABCDEF"]) {
+    const o = requestOptions(name);
+    assert.ok(o.agent instanceof http.Agent, `${name}: the proving agent, never a bare socketPath`);
+    await assert.rejects(httpCall(name, "/health"), (err: NodeJS.ErrnoException) => err.code === "ENOENT" && /Not an Align pipe name/.test(err.message), name);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(Buffer.concat(got).length, 0, "the squatter got nothing");
+  // On win32 any string endpoint is a pipe name; a POSIX socket path elsewhere is unchanged, and a port is TCP.
+  assert.ok(requestOptions("C:\\Users\\sampleuser\\.align-local\\supervise.sock", { platform: "win32" }).agent instanceof http.Agent);
+  assert.deepEqual(requestOptions("/tmp/align-mc-synthetic/supervise.sock", { platform: "darwin" }), { socketPath: "/tmp/align-mc-synthetic/supervise.sock" });
+  assert.deepEqual(requestOptions(4100), { host: "127.0.0.1", port: 4100 });
+});
+
+test("D40: ipcEndpoint remembers the salt it read, so a client proves the pipe without being given the salt", posixOnly, async (t) => {
+  const home = saltHome(SALT_B);
+  const pipe = ipcEndpoint(home, "win32");
+  const peer = await proofPeer(SALT_B, "right");
+  redirectPipe(t, pipe, peer.path);
+  (await connectIpc(pipe)).destroy();
+  assert.equal(await probeIpc(pipe), "listening");
+});
+
+test("D40 probeIpc: proven is 'listening'; a wrong, late or missing proof is 'unproven'; nothing there is 'absent'", posixOnly, async (t) => {
+  const cases: [PeerMode | "none", string][] = [["right", "listening"], ["wrong", "unproven"], ["never", "unproven"], ["close", "unproven"], ["none", "absent"]];
+  for (const [mode, want] of cases) {
+    const pipe = PIPE_PREFIX + crypto.randomBytes(8).toString("hex");
+    const to = mode === "none" ? path.join(sockDir(), "missing.sock") : (await proofPeer(SALT_A, mode)).path;
+    redirectPipe(t, pipe, to);
+    assert.equal(await probeIpc(pipe, 200, { salt: SALT_A }), want, mode);
+    t.mock.restoreAll();
+  }
+  const pipe = PIPE_PREFIX + "9999aaaabbbbcccc";
+  redirectPipe(t, pipe, (await proofPeer(SALT_A, "right")).path);
+  assert.equal(await probeIpc(pipe, 200), "unproven", "no salt known for the name: it cannot be checked");
+});
+
+test("D40 listenIpc EADDRINUSE: a holder that proves itself is 'already running'; one that fails the proof is the squatter error", posixOnly, async (t) => {
+  for (const [mode, running] of [["right", true], ["wrong", false], ["never", false], ["close", false]] as const) {
+    const pipe = PIPE_PREFIX + crypto.randomBytes(8).toString("hex");
+    redirectPipe(t, pipe, (await proofPeer(SALT_A, mode)).path);
+    const busy = new FakeServer();
+    busy.failWith = errno("EADDRINUSE");
+    await assert.rejects(listenIpc(asServer(busy), pipe, "win32", { salt: SALT_A }), (err: Error) => {
+      assert.equal(err.message, running ? `Supervision is already running at ${pipe}` : squatter(pipe), mode);
+      assert.notEqual(squatter(pipe), `Supervision is already running at ${pipe}`);
+      return true;
+    });
+    t.mock.restoreAll();
+  }
+});
+
+test("D40 end to end: a real http.Server behind listenIpc answers proven requests; the proof is HMAC(salt, nonce); a silent client never reaches it", posixOnly, async (t) => {
+  const home = saltHome(SALT_A);
+  const pipe = ipcEndpoint(home, "win32");
+  const sock = path.join(sockDir(), "align.sock");
+  redirectPipe(t, pipe, sock);
+  const seen: string[] = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c: Buffer) => (body += c));
+    req.on("end", () => {
+      seen.push(`${req.method} ${req.url} ${body}`);
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  // The pipe name is listened on as the Unix socket (listen is the only call replaced).
+  (server as unknown as { listen: (p: string, cb: () => void) => void }).listen = (_p, cb) => {
+    net.Server.prototype.listen.call(server, sock, cb);
+  };
+  await listenIpc(server, pipe, "win32");
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  assert.deepEqual(await httpCall(pipe, "/hook", "synthetic-body"), [200, '{"ok":true}']);
+  assert.deepEqual(await httpCall(pipe, "/health"), [200, '{"ok":true}']);
+  assert.deepEqual(seen, ["POST /hook synthetic-body", "GET /health "]);
+  assert.equal(await probeIpc(pipe), "listening");
+  assert.equal(await probeIpc(pipe, 500, { salt: SALT_B }), "unproven", "a client with another salt does not accept it");
+
+  // The server's answer is exactly HMAC-SHA256 keyed with the salt text over the nonce.
+  const nonce = crypto.randomBytes(32);
+  const raw = net.createConnection(sock);
+  const answer = await new Promise<Buffer>((resolve) => {
+    const got: Buffer[] = [];
+    raw.on("data", (d: Buffer) => {
+      got.push(d);
+      if (Buffer.concat(got).length >= 32) resolve(Buffer.concat(got));
+    });
+    raw.write(nonce);
+  });
+  raw.destroy();
+  assert.equal(answer.toString("hex"), crypto.createHmac("sha256", SALT_A).update(nonce).digest("hex"));
+
+  // A second listen on the same name: the holder proves itself, so this is the already-running error.
+  const second = http.createServer();
+  (second as unknown as { listen: (p: string, cb: () => void) => void }).listen = (_p, cb) => {
+    net.Server.prototype.listen.call(second, sock, cb);
+  };
+  await assert.rejects(listenIpc(second, pipe, "win32"), { message: `Supervision is already running at ${pipe}` });
+
+  // A client that sends no nonce is dropped by the server and never reaches the HTTP handler.
+  const before = seen.length;
+  const silent = net.createConnection(sock);
+  silent.on("error", () => {});
+  const started = performance.now();
+  await new Promise((resolve) => silent.once("close", resolve));
+  assert.ok(performance.now() - started >= 900, "the server waits about 1 s for the nonce");
+  assert.equal(seen.length, before);
+});
+
+test("D40 requestOptions: against a squatter the request fails before any request byte is sent", posixOnly, async (t) => {
+  const home = saltHome(SALT_A);
+  const pipe = ipcEndpoint(home, "win32");
+  const peer = await proofPeer(SALT_A, "wrong");
+  redirectPipe(t, pipe, peer.path);
+  await assert.rejects(httpCall(pipe, "/hook", "synthetic-secret"), { code: "ECONNREFUSED", proof: "wrong" });
+  assert.equal(peer.received().length, 32, "only the nonce");
+  assert.doesNotMatch(peer.received().toString("latin1"), /synthetic-secret|POST/);
+});
+
+test("requestOptions on darwin and linux is { socketPath } exactly as before (no agent, so the POSIX bytes are unchanged)", () => {
+  assert.deepEqual(requestOptions("/tmp/align-mc-synthetic/supervise.sock"), { socketPath: "/tmp/align-mc-synthetic/supervise.sock" });
+  assert.deepEqual(requestOptions("/tmp/align-mc-synthetic/supervise.sock", { proofTimeoutMs: 50 }), { socketPath: "/tmp/align-mc-synthetic/supervise.sock" });
+  const pipeOpts = requestOptions(PIPE_PREFIX + "0123456789abcdef");
+  assert.equal(pipeOpts.socketPath, PIPE_PREFIX + "0123456789abcdef");
+  assert.ok(pipeOpts.agent instanceof http.Agent, "an Align pipe gets the proving agent");
+});
+
+test("refuseWhileRunning on win32: no pipe is fine, a proven service and a squatter are refused with different messages", posixOnly, async (t) => {
+  assert.equal(await refuseWhileRunning(saltHome(), "win32"), undefined, "no salt: align-d never listened");
+  const cases: [PeerMode | "none", RegExp | null][] = [
+    ["none", null],
+    ["right", /^Stop supervision before removing it: run schtasks \/End \/TN align-supervise \(or close the window running align supervise up\), wait a few seconds, then try again\.$/],
+    ["wrong", /^Another process holds the Align pipe name .* could not prove it belongs to this Align home\. Stop that process, or restart the computer, before removing supervision\.$/],
+  ];
+  for (const [mode, refused] of cases) {
+    const home = saltHome(SALT_A);
+    const pipe = ipcEndpoint(home, "win32");
+    redirectPipe(t, pipe, mode === "none" ? path.join(sockDir(), "missing.sock") : (await proofPeer(SALT_A, mode)).path);
+    if (refused) await assert.rejects(refuseWhileRunning(home, "win32"), { message: refused });
+    else assert.equal(await refuseWhileRunning(home, "win32"), undefined);
+    t.mock.restoreAll();
+  }
+});
+
+// ---- B4.6 static checks -----------------------------------------------------------------------------------------------
+
+const SRC_ROOT = path.resolve(path.dirname(IPC_SRC), "../..");
+
+function sourceFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...sourceFiles(p));
+    else if (/\.(ts|mts|js|mjs)$/.test(entry.name)) out.push(p);
+  }
+  return out;
+}
+
+test("B4.6: the string 'supervise.sock' appears in src/ only in platform/ipc.ts (every client asks ipcEndpoint)", () => {
+  const hits = sourceFiles(SRC_ROOT).filter((f) => fs.readFileSync(f, "utf8").includes("supervise.sock")).map((f) => path.relative(SRC_ROOT, f));
+  assert.deepEqual(hits, [path.join("supervision", "platform", "ipc.ts")]);
+});
+
+test("private-file.ts imports only node: builtins (hooks load it)", () => {
+  const src = fs.readFileSync(path.join(path.dirname(IPC_SRC), "private-file.ts"), "utf8");
+  const { staticSpecs, dynamicCalls, problems } = loadedModules(src);
+  assert.deepEqual(problems, []);
+  assert.ok(staticSpecs.length >= 1, "the scan finds the import lines");
+  for (const spec of staticSpecs) assert.match(spec, /^node:[a-z_/]+$/, `import ${spec}`);
+  assert.deepEqual(dynamicCalls, []);
 });

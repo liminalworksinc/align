@@ -14,12 +14,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { LockMirrorV1, MirrorMode, MirrorPlace } from "./engine/lock-mirror.ts";
-import { FALLBACK_TEXT, MIRROR_FILE, MIRROR_MAX_BYTES, serviceRunsOn } from "./lock-refusal.ts";
+import { FALLBACK_TEXT, MIRROR_FILE, MIRROR_MAX_BYTES } from "./lock-refusal.ts";
 import { CALL_PAUSE_TEXT } from "./pause.ts";
 import { isPrivateFileStat } from "./platform/private-file.ts";
 
 // The refusal texts live in lock-refusal.ts, which src/hook.ts reads without loading this module.
-export { FALLBACK_TEXT, LATE_TEXT, WINDOWS_OFFLINE_TEXT, offlineRefusal } from "./lock-refusal.ts";
+export { FALLBACK_TEXT, LATE_TEXT, offlineRefusal } from "./lock-refusal.ts";
 
 
 /** One tool call as the offline check reads it. */
@@ -214,24 +214,6 @@ export function mirrorHoldsLock(home: string, now: number = Date.now(), platform
   return m !== null && anythingLive(m, now);
 }
 
-/**
- * The refusal of a send or public push under a boundary where align-d cannot run (Windows): the boundary's text scans
- * and approvals run in align-d, so the call is refused for as long as the boundary lasts (WIN32_BOUNDARY_TEXT).
- */
-export const BOUNDARY_SEND_OFFLINE_TEXT =
-  "Align: a boundary is set here, and on Windows Align cannot yet run the checks it makes on sends and pushes, so this call was not run. The person can run it themselves; the boundary ends at the time it was set to end (--ttl).";
-
-/** The refusal of a destructive command under a boundary where align-d cannot run (its own text names the rule). */
-export const DESTRUCTIVE_OFFLINE_TEXT =
-  "Align blocked this command because it is a destructive command. The person set a boundary against destructive commands; ask them to run it themselves if it is really needed.";
-
-/**
- * Where align-d cannot run, told when a call writes in more folders than Align places while a lock is set on a
- * repository (the same refusal as mission-guard.ts TOO_MANY_WRITE_FOLDERS_TEXT).
- */
-export const TOO_MANY_WRITE_FOLDERS_OFFLINE_TEXT =
-  "Align: this call writes in more folders than Align checks at once, and a lock is set on a repository, so it was not run. Write in fewer folders per call.";
-
 /** The row an incomplete mirror adds to every call: design only, no docs, no end. */
 const INCOMPLETE_ROW: MirrorMode = Object.freeze({
   mode_id: "sm_incomplete_mirror", scope: "session", target_id: "", mode: "design_only", allow_docs: 0, protect_main: 1, created_at: 0, expires_at: null,
@@ -356,7 +338,7 @@ function decide(k: Cores, mirror: LockMirrorV1, home: string, harness: string, c
   // Boundaries: any send or public push while one is in force (its text scans cannot run here), and destructive commands.
   const boundaries = mirror.boundaries.filter((b) => b.enforcement !== "observe" && notEnded(b, now));
   if (boundaries.length && outbound.some((o) => o.class === "send" || o.class === "public_push")) {
-    return serviceRunsOn(platform) ? FALLBACK_TEXT : BOUNDARY_SEND_OFFLINE_TEXT;
+    return FALLBACK_TEXT;
   }
   const repo = k.workstream.resolveRepo(cwd, now);
   for (const b of boundaries) {
@@ -366,8 +348,7 @@ function decide(k: Cores, mirror: LockMirrorV1, home: string, harness: string, c
       const hits = k.destructive.destructiveShell(text, {
         cwd, repo_root: repo.repo_root, home: userHome, protectedBranches, rmAllow: b.rm_allow ?? k.destructive.DEFAULT_RM_ALLOW, branch: repo.git_branch, platform,
       });
-      // Where align-d cannot run, the refusal it would give is the only one there is: say what stopped the call.
-      if (hits.length) return serviceRunsOn(platform) ? FALLBACK_TEXT : DESTRUCTIVE_OFFLINE_TEXT;
+      if (hits.length) return FALLBACK_TEXT;
     }
   }
   // Scope modes that cover this session or where it works.
@@ -406,11 +387,11 @@ function decide(k: Cores, mirror: LockMirrorV1, home: string, harness: string, c
   });
   // A push, commit or destructive command in a folder Align cannot place may land in any locked repository.
   if (unplaced.size && placeRows.some((r) => r.mode !== "unrestricted" && k.modes.modeVerdict(r, unplaced, false).decision !== "allow")) {
-    return serviceRunsOn(platform) ? FALLBACK_TEXT : k.modes.UNPLACED_WRITE_TEXT;
+    return FALLBACK_TEXT;
   }
   if (writes.length) {
     const read = k.modes.writesElsewhere(writes, key, now);
-    if (read.truncated) return serviceRunsOn(platform) ? FALLBACK_TEXT : TOO_MANY_WRITE_FOLDERS_OFFLINE_TEXT;
+    if (read.truncated) return FALLBACK_TEXT;
     for (const place of read.places) {
       const there = k.workstream.resolveRepo(place.folder, now);
       const atThere = (ps: readonly MirrorPlace[]) => ps.some((p) => p.repo_key === place.key && (p.git_branch === null || p.git_branch === there.git_branch));
@@ -419,12 +400,7 @@ function decide(k: Cores, mirror: LockMirrorV1, home: string, harness: string, c
       const live = k.modes.effectiveRows(hold as unknown as Parameters<Modes["effectiveRows"]>[0], () => true);
       if (!live.length) continue;
       const passThere = live.some((r) => r.mode === "gated") && mirror.passes.some((p) => p.until > now && atThere(p.places));
-      for (const r of live) {
-        const v = k.modes.modeVerdict(r, place.caps, passThere);
-        if (v.decision === "allow") continue;
-        if (v.capability && !serviceRunsOn(platform)) return k.modes.elsewhereDenyText(r, v.capability, passThere, there.repo_root ?? place.folder, true);
-        return FALLBACK_TEXT;
-      }
+      if (live.some((r) => k.modes.modeVerdict(r, place.caps, passThere).decision !== "allow")) return FALLBACK_TEXT;
     }
   }
   if (!rows.length) return null;
@@ -450,17 +426,8 @@ function decide(k: Cores, mirror: LockMirrorV1, home: string, harness: string, c
   }
   const pass = effective.some((r) => r.mode === "gated")
     && mirror.passes.some((p) => p.until > now && ((sid !== null && p.session_ids.includes(sid)) || at(p.places)));
-  for (const r of effective) {
-    const v = k.modes.modeVerdict(r, caps, pass);
-    // Where align-d cannot run (Windows until PR 6), a mode's refusal is the one align-d would give: what the lock
-    // stops and what it still allows, never "cannot check". The stand-in row of an incomplete mirror is no lock the
-    // person set, so that one keeps the generic text.
-    if (v.decision !== "allow" && v.capability && r.mode_id !== INCOMPLETE_ROW.mode_id && !serviceRunsOn(platform)) {
-      return v.decision === "deny" ? k.modes.modeDenyText(r, v.capability, pass, true) : k.modes.modeHoldOfflineText(r, v.capability);
-    }
-    // A held call needs align-d to record and approve it, so offline a call a lock would hold is stopped too.
-    if (v.decision !== "allow") return FALLBACK_TEXT;
-  }
+  // A held call needs align-d to record and approve it, so offline a call a lock would hold is stopped too.
+  for (const r of effective) if (k.modes.modeVerdict(r, caps, pass).decision !== "allow") return FALLBACK_TEXT;
   return null;
 }
 

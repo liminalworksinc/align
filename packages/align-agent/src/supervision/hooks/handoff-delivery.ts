@@ -4,7 +4,7 @@
 // record it. The hook never builds a packet (D2): align-d's refresh loop does, and a missing packet means no offer yet.
 //
 // This module is the only writer of sessions.handoff_sha and sessions.handoff_at.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { stmt, tx, type Db } from "../db/open.ts";
 import { hasSubstance, readPacket, type HandoffPacketV1, type StoredPacket } from "../engine/handoff.ts";
 import { ingestEvent } from "../engine/ingest.ts";
@@ -14,6 +14,12 @@ import type { SteeringOffer } from "../workspace-hook.ts";
 import type { HookInput } from "./handler.ts";
 
 export const HANDOFF_OFFER_TTL_MS = 2000;
+
+// Keep only a digest for the latest delivery per session. A retry proves possession
+// of both the original offer and a separate key generated once by its recipient.
+function retryDigest(token: string, key: string): string {
+  return createHash("sha256").update(JSON.stringify([token, key])).digest("hex");
+}
 /**
  * Events that repeat on every model call (pre_invocation, system_transform): Antigravity and OpenCode carry context on
  * one, and so does a manifest adapter that maps its per-turn hook to pre_invocation. Only a session this young gets a
@@ -196,16 +202,22 @@ export class HandoffDelivery {
   /**
    * The client showed the packet to the session: record the packet's sha on the session, the exact injected text as
    * an align_injection steering source, and one control event (tool_name "handoff"). False for an unknown or expired
-   * token, or when the session already has this packet.
+   * token, except for a matching retry within a minute of the last commit. A retry
+   * only reads the earlier result, including across a daemon restart.
    */
-  acknowledge(db: Db, token: string, now: number): boolean {
+  acknowledge(db: Db, token: string, now: number, retryKey?: string): boolean {
     this.purge(now);
+    const digest = retryKey ? retryDigest(token, retryKey) : null;
     const r = this.reservations.get(token);
-    if (!r) return false;
+    if (!r) {
+      return digest !== null && !!stmt(db,
+        "SELECT 1 FROM sessions WHERE handoff_retry_hash = ? AND handoff_at > ? AND handoff_at <= ?",
+      ).get(digest, now - MIN, now);
+    }
     const recorded = tx(db, () => {
       const changed = Number(
-        stmt(db, "UPDATE sessions SET handoff_sha = ?, handoff_at = ? WHERE session_id = ? AND (handoff_sha IS NULL OR handoff_sha <> ?)")
-          .run(r.sha, now, r.session_id, r.sha).changes,
+        stmt(db, "UPDATE sessions SET handoff_sha = ?, handoff_at = ?, handoff_retry_hash = ? WHERE session_id = ? AND (handoff_sha IS NULL OR handoff_sha <> ?)")
+          .run(r.sha, now, digest, r.session_id, r.sha).changes,
       );
       if (changed === 0) return false;
       updateSessionSteering(db, r.session_id, {
