@@ -13,6 +13,10 @@ export interface Layout {
   pidFile: string;
   socket: string;
   prices: string;
+  /** The status badge, `<home>/status.json`, mode 0600 (engine/notify.ts statusBadge writes it). */
+  status: string;
+  /** The settings of the remote transports, `<home>/remote`, mode 0700 (remote/config.ts keeps slack.json in it). */
+  remote: string;
 }
 
 /** The home an installed entry point lives in: <home>/bin/current/<file>.js, else null. */
@@ -38,6 +42,8 @@ export function layout(home = alignHome()): Layout {
     pidFile: path.join(home, "align-d.pid"),
     socket: path.join(home, "supervise.sock"),
     prices: path.join(home, "prices.json"),
+    status: path.join(home, "status.json"),
+    remote: path.join(home, "remote"),
   };
 }
 

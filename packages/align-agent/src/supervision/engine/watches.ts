@@ -8,11 +8,12 @@
 //   session_idle watches. A file watch must point inside the session's repository or working folder and never under
 //   Align's own folders or the credential and agent-configuration folders (agentDenyDirs: ~/.ssh, ~/.aws,
 //   ~/.config/gcloud, ~/.claude, ~/.codex and others), checked when the watch is added and again before every read
-//   (openWatchedFile); agents match literal text (`contains`) only, never a regular expression. A pull request or CI
-//   watch must name a repository that a git remote of the agent's repository or working folder names, so align-d's
-//   `gh` login is not pointed at a repository the agent's work is not in. An agent's watch wakes only its own session or another
-//   session of its own mission, and automatic CI fixes an agent asks for go to its own session only (stored as the
-//   wake target).
+//   (openWatchedFile); a file with more than one hard link is refused, because it can be a file outside the repository
+//   under a second name; agents match literal text (`contains`) only, never a regular expression. A pull request or CI
+//   watch must name a repository that a github.com git remote of the agent's repository or working folder names, so
+//   align-d's `gh` login is not pointed at a repository the agent's work is not in. An agent's watch wakes only its own
+//   session or another session of its own mission, and automatic CI fixes an agent asks for go to its own session only
+//   (stored as the wake target).
 // - People (human_cli, human_ui, human_remote) may add the same kinds anywhere, and may use a regular expression that
 //   passes safeRegex.
 // - cloud_vm_lease and colab_lease rows are registered by Align itself (auto_watcher) from commands it saw.
@@ -21,7 +22,11 @@
 // created_by, status and the heal_* counters never come from a caller's request: the surface (CLI, MCP, worker) names
 // the creator, and the counters start at zero.
 //
-// Wiring for PR 5 (this module is wired by nothing yet):
+// wake_target_mission_id is always NULL: no code reads it, a watch names the session it wakes (wake_target_session_id),
+// and the watchdog falls back to the newest live session of the row's own mission_id. The column stays for a later
+// build that wakes a whole mission.
+//
+// How the watchdog (workers/watchdog.ts) and the surfaces use this module:
 // - workers/watchdog.ts reads a watched file only through openWatchedFile (file_regex: read the tail from its fd) or
 //   fileWatchState (file_mtime), never by path with fs.statSync or fs.readFileSync, so an agent's row is checked against
 //   the path actually opened. It matches a person's regular expression one line per slice (see safeRegex for the cost).
@@ -48,6 +53,8 @@ import { stmt, tx } from "../db/open.ts";
 import { scrubText } from "../scrub.ts";
 import { DAY, HOUR, MIN } from "../time.ts";
 import { platformAdapter, type PlatformAdapter } from "../platform/os.ts";
+import { canonicalJson } from "../v3/canonical.ts";
+import { confirmationCovers, newestBoundConfirmation, relaxWhat, type ProofVerifier, type RelaxRequest } from "./confirm.ts";
 import { AUTO_HEAL_MAX_PER_SHA, AUTO_HEAL_MAX_TOTAL } from "./mc-thresholds.ts";
 
 export type WatchKind = "pid" | "file_mtime" | "file_regex" | "cmd_exit" | "github_pr" | "github_ci" | "session_done" | "session_idle" | "cloud_vm_lease" | "colab_lease";
@@ -80,6 +87,8 @@ export interface WatchTarget {
   repo?: string; pr?: number; run_id?: number;
   session_id?: string; idle_minutes?: number;
   provider?: "gcp"; resource?: "instance" | "tpu"; names?: string[]; zone?: string; project?: string | null;
+  /** cloud_vm_lease: when the command that created the machines started, in epoch milliseconds (engine/leases.ts). */
+  since_ms?: number;
   colab_url_sha?: string;
 }
 
@@ -166,7 +175,7 @@ const KIND_FIELDS: Record<WatchKind, readonly string[]> = {
   github_ci: ["repo", "run_id"],
   session_done: ["session_id"],
   session_idle: ["session_id", "idle_minutes"],
-  cloud_vm_lease: ["provider", "resource", "names", "zone", "project"],
+  cloud_vm_lease: ["provider", "resource", "names", "zone", "project", "since_ms"],
   colab_lease: ["colab_url_sha"],
 };
 
@@ -1140,7 +1149,8 @@ function statState(p: string): string {
  * The state of an agent's watch file by stat, for a file the open could not read (no read permission): the checked
  * real path must name a regular file (not a symlink, as O_NOFOLLOW would refuse), the watched path must still resolve
  * to that real path afterwards, and the real path must still name the same file (device and inode), so a folder above
- * it swapped for a symlink around the stat is "refused", as it is around an open.
+ * it swapped for a symlink around the stat is "refused", as it is around an open. A file with more than one hard link
+ * is "refused" too (see openWatchedFile).
  */
 function statChecked(rule: PathRule, abs: string, real: string): string {
   const look = (): fs.Stats | undefined | null => {
@@ -1155,6 +1165,7 @@ function statChecked(rule: PathRule, abs: string, real: string): string {
   if (!first) return "absent";
   if (first.isSymbolicLink()) return "refused";
   if (!first.isFile()) return "unreadable";
+  if (first.nlink > 1) return "refused";
   let again: string;
   try {
     again = rule.realpath(abs);
@@ -1168,7 +1179,7 @@ function statChecked(rule: PathRule, abs: string, real: string): string {
   // Without an open descriptor, a replacement can reuse the inode between these two stats.
   // Only report a stable sample. A changing file can be sampled again on the next poll.
   if (now.size !== first.size || now.mtimeMs !== first.mtimeMs || now.ctimeMs !== first.ctimeMs || now.birthtimeMs !== first.birthtimeMs) return "refused";
-  if (now.dev !== first.dev || now.ino !== first.ino) return "refused";
+  if (now.dev !== first.dev || now.ino !== first.ino || now.nlink > 1) return "refused";
   return mtimeState(now);
 }
 
@@ -1194,6 +1205,9 @@ function openChecked(db: Db, row: Pick<WatchRow, "kind" | "created_by" | "repo_r
     closeQuietly(opened.fd);
     return { opened: { ok: false, state }, statOnly: null };
   };
+  // More than one hard link: the opened file has another name, which can be outside the repository (a key file linked
+  // into it), and no path check can tell. The count comes from the opened file itself (fstat), so it cannot be swapped.
+  if (opened.stat.nlink > 1) return fail("refused");
   let again: string;
   try {
     again = rule.realpath(abs);
@@ -1220,12 +1234,14 @@ function openChecked(db: Db, row: Pick<WatchRow, "kind" | "created_by" | "repo_r
  * 3. exactly that checked real path is opened, without blocking and without following a symlink in its last component
  *    (a symlink swapped in there is "refused"), and must be a regular file;
  * 4. after the open, the path must still resolve to the same real path, and that path must still name the opened file
- *    (same device and inode), so a folder above it swapped for a symlink around the open is "refused".
+ *    (same device and inode), so a folder above it swapped for a symlink around the open is "refused";
+ * 5. the opened file must have exactly one hard link (fstat of the opened file). A file with a second name is
+ *    "refused": a hard link inside the repository to a file elsewhere is the same file under an allowed name, and no
+ *    path check can tell the two apart. This also refuses a harmless file that happens to have two names (a package
+ *    manager's linked store, for example); a person can watch such a file.
  * The caller reads from fd and must close it. State "absent" when nothing is there, "refused" when the path rules say
- * no, "unreadable" otherwise (a folder, a pipe, no permission). Known limits: a hard link inside the repository to a
- * file elsewhere is the same file under an allowed name and is read; a folder above the file swapped for a symlink and
- * swapped back again between the open and the re-check can name a different file only if that file is also hard
- * linked at the checked path.
+ * no, "unreadable" otherwise (a folder, a pipe, no permission). Known limit: a file system that does not report link
+ * counts (some network and FUSE mounts report 1 for every file) gets no protection from rule 5.
  */
 export function openWatchedFile(db: Db, row: Pick<WatchRow, "kind" | "created_by" | "repo_root" | "target_json">, host: WatchPathHost = {}): OpenedWatchFile {
   const { opened } = openChecked(db, row, host);
@@ -1291,6 +1307,17 @@ function intIn(v: unknown, lo: number, hi: number, what: string): number {
   return v as number;
 }
 
+/**
+ * True when `v` is a GitHub repository as a watch accepts it: "owner/name" with the owner and name rules above
+ * (GH_OWNER, GH_NAME; a name is never "." or ".."). platform/gh.ts checks every repository with this again before it
+ * reaches a command line, so the rule lives in one place.
+ */
+export function isGithubRepo(v: unknown): v is string {
+  if (typeof v !== "string") return false;
+  const parts = v.split("/");
+  return parts.length === 2 && GH_OWNER.test(parts[0]) && GH_NAME.test(parts[1]) && parts[1] !== "." && parts[1] !== "..";
+}
+
 function checkRepo(v: unknown): string {
   if (typeof v !== "string") return invalid("repo must be owner/name, for example sample-org/demo-repo.");
   const parts = (v as string).split("/");
@@ -1347,24 +1374,46 @@ function gitConfigPath(dir: string): string | null {
   return null;
 }
 
-/** "owner/name" (lower case) of a remote URL (https, ssh, git, or scp form `git@host:owner/name.git`), or null. */
-function remoteRepo(url: string): string | null {
+/** The remote URL schemes read, and the only hosts that count: github.com, and its SSH host on port 443. */
+const REMOTE_SCHEMES = new Set(["https", "http", "ssh", "git", "git+ssh", "ssh+git"]);
+const GITHUB_HOSTS = new Set(["github.com", "ssh.github.com"]);
+
+/**
+ * "owner/name" (lower case) of a github.com remote URL, or null. Forms: `https://github.com/owner/name(.git)`,
+ * `ssh://git@github.com/owner/name`, `git://github.com/owner/name`, and the scp form `git@github.com:owner/name.git`.
+ * The host is compared whole and without regard to letter case (a port may follow it), so `github.com.example.test`,
+ * `notgithub.com`, `www.github.com`, a GitHub Enterprise host, and a URL whose user part is `github.com@` all give
+ * null: the watchdog asks github.com through `gh`, so only a remote on github.com says the agent's work is in that
+ * repository there.
+ */
+export function remoteRepo(url: string): string | null {
   const u = url.trim().replace(/^"(.*)"$/, "$1");
-  const m = /^[a-z][a-z0-9+.-]*:\/\/(?:[^@/]*@)?[^/]+\/(.+)$/i.exec(u) ?? (/^(?:[^@/:]+@)?[^/:]+:(?!\/\/)(.+)$/.exec(u));
-  if (!m) return null;
-  const parts = m[1].replace(/\/+$/, "").replace(/\.git$/i, "").split("/").filter(Boolean);
+  const full = /^([a-z][a-z0-9+.-]*):\/\/(?:[^@/]*@)?([^/]+)\/(.+)$/i.exec(u);
+  const scp = full ? null : /^(?:[^@/:]+@)?([^/:]+):(?!\/\/)(.+)$/.exec(u);
+  let host: string, rest: string;
+  if (full) {
+    if (!REMOTE_SCHEMES.has(full[1].toLowerCase())) return null;
+    host = full[2].replace(/:\d{1,5}$/, "");
+    rest = full[3];
+  } else if (scp) {
+    host = scp[1];
+    rest = scp[2];
+  } else return null;
+  if (!GITHUB_HOSTS.has(host.toLowerCase())) return null;
+  const parts = rest.replace(/\/+$/, "").replace(/\.git$/i, "").split("/").filter(Boolean);
   if (parts.length < 2) return null;
   const [owner, name] = parts.slice(-2);
   return GH_OWNER.test(owner) && GH_NAME.test(name) && name !== "." && name !== ".." ? `${owner}/${name}`.toLowerCase() : null;
 }
 
 /**
- * The repositories ("owner/name", lower case) that the git remotes (url and pushurl of every [remote ...] section) of
- * the repositories holding these folders name. Any remote counts, so a pull request against the upstream of a fork is
- * allowed. Known limits: `[include]` files and `url.<base>.insteadOf` rewrites are not read; and an agent that can
- * write its own repository's git config (any agent with a shell there) can add a remote first, so this check stops
- * an agent from naming an unrelated repository in passing but is no sandbox (the person's `gh` login still decides
- * what can be read).
+ * The repositories ("owner/name", lower case) that the github.com git remotes (url and pushurl of every [remote ...]
+ * section) of the repositories holding these folders name. Any github.com remote counts, so a pull request against the
+ * upstream of a fork is allowed; a remote on any other host counts for nothing (remoteRepo). Known limits: `[include]`
+ * files and `url.<base>.insteadOf` rewrites are not read, so a remote written with a rewritten short form is not
+ * seen; and an agent that can write its own repository's git config (any agent with a shell there) can add a
+ * github.com remote first, so this check stops an agent from naming an unrelated repository in passing but is no
+ * sandbox (the person's `gh` login still decides what can be read).
  */
 function remoteRepos(dirs: (string | null)[]): Set<string> {
   const out = new Set<string>();
@@ -1427,7 +1476,8 @@ function pollFor(kind: WatchKind): number {
  * its real path; the root the path was accepted under is stored as the row's repo_root, for the read-time check), the
  * label, the notify channels and the lifetime; enforces the limits (100 active, 20 from agents, 20 GitHub, 30 from
  * Align itself); and inserts one active row with id "wt_" + 16 hex. A file_mtime watch records the file's current
- * state as its baseline. A cloud_vm_lease target may leave out the zone (the gcloud default zone was used).
+ * state as its baseline. A cloud_vm_lease target may leave out the zone (the gcloud default zone was used) and may
+ * carry since_ms, the time its create command started.
  * mission_id defaults to the mission of the creating session (else the wake session, else the watched session).
  * Agents (not_allowed otherwise): a pull request or CI watch must name a repository a git remote of their repository
  * or working folder names; the wake session must be their own session or another session of their own mission; and
@@ -1435,6 +1485,67 @@ function pollFor(kind: WatchKind): number {
  * Throws WatchError.
  */
 export function addWatch(db: Db, w: AddWatchInput, now: number): WatchRow {
+  return storeWatch(db, prepareWatch(db, w, now));
+}
+
+/**
+ * A watch that passed every check of addWatch and is not stored yet: `row` is the row exactly as storeWatch will
+ * insert it (its id, target, session and mission are final). Made only by prepareWatch.
+ */
+export interface PreparedWatch { readonly row: WatchRow }
+
+/** The watches prepareWatch made and storeWatch has not stored: storeWatch takes no other object, and each one once. */
+const prepared = new WeakSet<PreparedWatch>();
+
+function activeCounts(db: Db, at: number): { total: number; agent: number; github: number; auto: number } {
+  const c = stmt(db,
+    `SELECT COUNT(*) AS total,
+            COALESCE(SUM(created_by IN ('agent_mcp','agent_cli')), 0) AS agent,
+            COALESCE(SUM(kind IN ('github_pr','github_ci')), 0) AS github,
+            COALESCE(SUM(created_by = 'auto_watcher'), 0) AS auto
+       FROM watches WHERE status = 'active' AND expires_at > ?`).get(at) as { total: number; agent: number; github: number; auto: number };
+  return { total: Number(c.total), agent: Number(c.agent), github: Number(c.github), auto: Number(c.auto) };
+}
+
+/** The limits of addWatch (100 active, 20 from agents, 20 GitHub, 30 from Align itself) for one more row of this kind and creator. */
+function checkLimits(db: Db, kind: WatchKind, by: WatchCreator, at: number): void {
+  const counts = activeCounts(db, at);
+  if (counts.total >= MAX_ACTIVE_WATCHES) throw new WatchError("limit", `There are already ${MAX_ACTIVE_WATCHES} active watches. Cancel one first.`);
+  if (isAgent(by) && counts.agent >= MAX_AGENT_WATCHES) throw new WatchError("limit", `Agents already have ${MAX_AGENT_WATCHES} active watches. Cancel one first.`);
+  if (GITHUB_KINDS.includes(kind) && counts.github >= MAX_GITHUB_WATCHES) throw new WatchError("limit", `There are already ${MAX_GITHUB_WATCHES} active GitHub watches. Cancel one first.`);
+  if (by === "auto_watcher" && counts.auto >= MAX_AUTO_WATCHES) throw new WatchError("limit", `Align already tracks ${MAX_AUTO_WATCHES} cloud VMs and notebooks. Cancel one first.`);
+}
+
+/**
+ * Store a watch prepareWatch made: one active row, inserted as prepared, with the limits checked again in the same
+ * transaction. Each prepared watch is stored once; anything else is refused (invalid). A caller that needs the
+ * person's approval for the row (`align watch add --auto-heal`) asks between prepareWatch and storeWatch, and binds
+ * the approval in the transaction that stores the row, so the watchdog never sees the row without it.
+ */
+export function storeWatch(db: Db, p: PreparedWatch): WatchRow {
+  if (!p || typeof p !== "object" || !prepared.has(p)) invalid("A watch is stored once, from prepareWatch.");
+  const r = p.row;
+  return tx(db, () => {
+    checkLimits(db, r.kind, r.created_by, r.created_at);
+    stmt(db,
+      `INSERT INTO watches (watch_id, mission_id, kind, label, target_json, repo_root, workstream_id, created_by, created_session_id,
+                            poll_interval_ms, status, last_state_hash, last_state_summary, last_checked_at, trigger_reason, auto_heal,
+                            heal_attempts, heal_sha, heal_sha_attempts, notify_channels_json, wake_target_mission_id, wake_target_session_id,
+                            created_at, triggered_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, NULL, NULL, NULL, ?, 0, NULL, 0, ?, NULL, ?, ?, NULL, ?)`, // wake_target_mission_id: always NULL, see the header
+    ).run(r.watch_id, r.mission_id, r.kind, r.label, r.target_json, r.repo_root, r.workstream_id, r.created_by, r.created_session_id, r.poll_interval_ms, r.last_state_hash,
+      r.auto_heal, r.notify_channels_json, r.wake_target_session_id, r.created_at, r.expires_at);
+    prepared.delete(p);
+    return stmt(db, "SELECT * FROM watches WHERE watch_id = ?").get(r.watch_id) as unknown as WatchRow;
+  });
+}
+
+/**
+ * Every check of addWatch, with nothing written: the row as it would be stored (storeWatch stores it). The limits are
+ * checked here too, so a caller that asks the person for something in between hears about a full table first.
+ * Throws WatchError.
+ */
+export function prepareWatch(db: Db, w: AddWatchInput, now: number): PreparedWatch {
   if (!w || typeof w !== "object") invalid("A watch needs a kind and a target.");
   if (!Number.isFinite(now)) invalid("now must be a time.");
   const at = Math.trunc(now);
@@ -1499,6 +1610,8 @@ export function addWatch(db: Db, w: AddWatchInput, now: number): WatchRow {
         st = undefined;
       }
       if (st && !st.isFile()) invalid("A file watch needs a file, not a folder or a device.");
+      // The same rule openWatchedFile applies at every read, answered now so the agent hears it once.
+      if (st && !isHuman(by) && st.nlink > 1) throw new WatchError("forbidden_path", HARD_LINK_REFUSED);
       if (kind === "file_mtime") {
         // The same read the watchdog makes, so its first check compares like with like.
         baseline = fileWatchState(db, { kind, created_by: by, repo_root: confinedRoot, target_json: JSON.stringify({ path: resolved }) });
@@ -1552,6 +1665,9 @@ export function addWatch(db: Db, w: AddWatchInput, now: number): WatchRow {
       Object.assign(t, { provider: "gcp", resource: given.resource, names: [...new Set(names as string[])] });
       if (present("zone")) t.zone = given.zone as string;
       t.project = project as string | null;
+      // When the command that created the machines started (never later than the row itself). The watchdog's probe
+      // counts a running machine as this lease's only when it was created at or after this time.
+      if (present("since_ms")) t.since_ms = intIn(given.since_ms, 1, at, "since_ms");
       break;
     }
     case "colab_lease":
@@ -1564,7 +1680,10 @@ export function addWatch(db: Db, w: AddWatchInput, now: number): WatchRow {
   const autoHeal = w.auto_heal === true;
   if (autoHeal && !GITHUB_KINDS.includes(kind)) invalid("Automatic fixes apply only to pull request and CI watches.");
   // An automatic fix is a forced, high-priority steer. One an agent asks for goes to that agent's own session only, so
-  // the row names it as the wake target and the watchdog never picks another session for it.
+  // the row names it as the wake target and the watchdog never picks another session for it. This function takes
+  // `created_session_id` as given: the caller must know it for certain. The align_watch tool passes it for an
+  // automatic fix only when the session's own hook recorded the call (engine/dispatch.ts provenCaller); a session
+  // guessed from the client's harness and folder is not enough, since any client can name another session's.
   let wakeTarget = wake?.session_id ?? null;
   if (autoHeal && isAgent(by)) {
     if (!created || (wake && wake.session_id !== created.session_id)) {
@@ -1579,6 +1698,9 @@ export function addWatch(db: Db, w: AddWatchInput, now: number): WatchRow {
       invalid("notify must list one or more of desktop, terminal, slack.");
     }
     channels = CHANNELS.filter((c) => (w.notify as string[]).includes(c));
+    // Slack is where the person approves held sends and answers Align's own prompts. A watch an agent adds carries a
+    // label the agent wrote, so its notices stay on this computer.
+    if (isAgent(by) && channels.includes("slack")) throw new WatchError("not_allowed", AGENT_SLACK_REFUSED);
   }
 
   const ttlMax = by === "agent_mcp" ? MCP_TTL_MAX_MS : TTL_MAX_MS;
@@ -1603,29 +1725,21 @@ export function addWatch(db: Db, w: AddWatchInput, now: number): WatchRow {
   }
   if (!label) label = cleanText(defaultLabel(kind, t), LABEL_MAX) || "Watch";
 
-  const id = `wt_${crypto.randomBytes(8).toString("hex")}`;
-  return tx(db, () => {
-    const counts = stmt(db,
-      `SELECT COUNT(*) AS total,
-              COALESCE(SUM(created_by IN ('agent_mcp','agent_cli')), 0) AS agent,
-              COALESCE(SUM(kind IN ('github_pr','github_ci')), 0) AS github,
-              COALESCE(SUM(created_by = 'auto_watcher'), 0) AS auto
-         FROM watches WHERE status = 'active' AND expires_at > ?`).get(at) as { total: number; agent: number; github: number; auto: number };
-    if (Number(counts.total) >= MAX_ACTIVE_WATCHES) throw new WatchError("limit", `There are already ${MAX_ACTIVE_WATCHES} active watches. Cancel one first.`);
-    if (isAgent(by) && Number(counts.agent) >= MAX_AGENT_WATCHES) throw new WatchError("limit", `Agents already have ${MAX_AGENT_WATCHES} active watches. Cancel one first.`);
-    if (GITHUB_KINDS.includes(kind) && Number(counts.github) >= MAX_GITHUB_WATCHES) throw new WatchError("limit", `There are already ${MAX_GITHUB_WATCHES} active GitHub watches. Cancel one first.`);
-    if (by === "auto_watcher" && Number(counts.auto) >= MAX_AUTO_WATCHES) throw new WatchError("limit", `Align already tracks ${MAX_AUTO_WATCHES} cloud VMs and notebooks. Cancel one first.`);
-    stmt(db,
-      `INSERT INTO watches (watch_id, mission_id, kind, label, target_json, repo_root, workstream_id, created_by, created_session_id,
-                            poll_interval_ms, status, last_state_hash, last_state_summary, last_checked_at, trigger_reason, auto_heal,
-                            heal_attempts, heal_sha, heal_sha_attempts, notify_channels_json, wake_target_mission_id, wake_target_session_id,
-                            created_at, triggered_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, NULL, NULL, NULL, ?, 0, NULL, 0, ?, NULL, ?, ?, NULL, ?)`,
-    ).run(id, mission, kind, label, JSON.stringify(t), confinedRoot ?? repoRoot, workstream, by, created?.session_id ?? null, pollFor(kind), baseline,
-      autoHeal ? 1 : 0, JSON.stringify(channels), wakeTarget, at, at + ttl);
-    return stmt(db, "SELECT * FROM watches WHERE watch_id = ?").get(id) as unknown as WatchRow;
-  });
+  checkLimits(db, kind, by, at);
+  const row = {
+    watch_id: `wt_${crypto.randomBytes(8).toString("hex")}`, mission_id: mission, kind, label, target_json: JSON.stringify(t), repo_root: confinedRoot ?? repoRoot,
+    workstream_id: workstream, created_by: by, created_session_id: created?.session_id ?? null, poll_interval_ms: pollFor(kind), status: "active",
+    last_state_hash: baseline, last_state_summary: null, last_checked_at: null, trigger_reason: null, auto_heal: autoHeal ? 1 : 0, heal_attempts: 0, heal_sha: null,
+    heal_sha_attempts: 0, notify_channels_json: JSON.stringify(channels), wake_target_mission_id: null, wake_target_session_id: wakeTarget, created_at: at,
+    triggered_at: null, expires_at: at + ttl,
+  } satisfies WatchRow;
+  const out: PreparedWatch = Object.freeze({ row: Object.freeze(row) });
+  prepared.add(out);
+  return out;
 }
+
+/** Why an agent's watch of a file with more than one hard link is refused (addWatch), in words safe to show an agent. */
+export const HARD_LINK_REFUSED = "Agents cannot watch a file that has more than one hard link, because it can be a file outside their repository under a second name.";
 
 /** Why a cmd_exit watch is refused, and the reason the watchdog gives a cmd_exit row it finds (failWatch). */
 export const CMD_EXIT_UNSUPPORTED = "Command watches are not supported yet.";
@@ -1652,10 +1766,116 @@ export function listWatches(db: Db, f: { status?: string[]; created_by?: WatchCr
   return stmt(db, sql).all(...args) as unknown as WatchRow[];
 }
 
+// ---- A person's automatic fix: the approval behind it (D34, verify on read) ---------------------------------------------
+//
+// A watch a person adds with auto_heal makes Align send a failing check's log to a session as Align's own forced
+// message, and wake that session when active push is on (paid work), with none of the limits an agent's watch has
+// (own session only, labelled as agent text, never pushed). `created_by = human_cli` says only that the command ran
+// at a terminal with no agent marker, which an agent can arrange, and a program that writes the ledger can write the
+// column itself. So the fix request needs the person's signed approval: `align watch add --auto-heal` asks for one
+// (kind cli_override, command watch_auto_heal), binds it to "watch_auto_heal:<watch id>", and the watchdog sends a
+// person's fix request only while watchHealConfirmed holds for the row as it now is. Without it the watch still
+// tells the person about the failure; it asks no session for anything.
+
+/** The cli_override command of `align watch add --auto-heal` run by a person, and what its confirmation is bound to. */
+export const WATCH_HEAL_COMMAND = "watch_auto_heal";
+export const watchHealBinding = (watch_id: string): string => `${WATCH_HEAL_COMMAND}:${watch_id}`;
+
+type HealFields = Pick<WatchRow, "watch_id" | "kind" | "target_json" | "wake_target_session_id" | "mission_id">;
+
+/** The SHA-256 the approval carries: this watch, what it watches, and the session or mission its fix requests go to. */
+export function watchHealSha256(row: HealFields): string {
+  return crypto.createHash("sha256").update(canonicalJson({
+    v: 1, watch_id: row.watch_id, kind: row.kind, target: row.target_json, session: row.wake_target_session_id ?? null, mission: row.mission_id ?? null,
+  })).digest("hex");
+}
+
+/** What the person is asked to confirm. The statement is fixed words plus the watch's own validated target. */
+export function watchHealRequest(row: HealFields): RelaxRequest {
+  let what = "a CI run";
+  try {
+    const t = JSON.parse(row.target_json) as WatchTarget;
+    what = row.kind === "github_pr" ? `pull request ${Number(t.pr)} of ${String(t.repo)}` : `CI run ${Number(t.run_id)} of ${String(t.repo)}`;
+  } catch {
+    /* the fixed words above */
+  }
+  const to = row.wake_target_session_id ? `session ${cleanText(row.wake_target_session_id, 80)}` : "the newest session of this folder's mission";
+  return {
+    kind: "cli_override",
+    what: relaxWhat("cli_override", { command: WATCH_HEAL_COMMAND, target: row.watch_id, sha256: watchHealSha256(row) }),
+    statement: `Let Align ask a session to fix failing checks on ${what}? Align sends the failing check's log to ${to} as its own message and may wake that session, which uses your plan or credit, `
+      + `at most ${AUTO_HEAL_MAX_PER_SHA} times per commit and ${AUTO_HEAL_MAX_TOTAL} times in all.`,
+  };
+}
+
+/**
+ * Verify on read: whether the person's signed approval stands behind this row's automatic fix as the row now is (its
+ * target, its session and its mission are in the signed hash, so a row edited afterwards is not covered). False with
+ * no verifier. Never throws.
+ */
+export function watchHealConfirmed(db: Db, verifier: ProofVerifier | null, row: HealFields): boolean {
+  if (!verifier || typeof row?.watch_id !== "string" || !WATCH_ID.test(row.watch_id)) return false;
+  try {
+    const id = newestBoundConfirmation(db, "cli_override", watchHealBinding(row.watch_id));
+    if (!id) return false;
+    const sha = watchHealSha256(row);
+    return confirmationCovers(db, verifier, id, "cli_override", (w) => {
+      const o = w as { command?: unknown; target?: unknown; sha256?: unknown };
+      return o.command === WATCH_HEAL_COMMAND && o.target === row.watch_id && o.sha256 === sha;
+    });
+  } catch {
+    return false;
+  }
+}
+
+// ---- Cancelling a watch a person set, or a lease: the approval behind it (D46) ---------------------------------------
+//
+// Cancelling a watch a person set, or one Align keeps on a cloud VM or a notebook (auto_watcher), removes a protection
+// the person relies on: nothing tells them about that pull request, file or paid machine any more, and nothing
+// registers a lease again. A terminal alone is not proof of a person (an agent passes it under a pseudo-terminal with
+// its markers removed), so `align watch cancel` asks for the person's signed approval for such a row (kind cli_override,
+// command watch_cancel), bound to "watch_cancel:<watch id>" in the transaction that cancels it. No command shortens a
+// watch, so cancelling is the only way to loosen one. An agent's own watch, and a watch that already ended or is past
+// its end time, takes no approval.
+
+/** The cli_override command of `align watch cancel` for a watch a person set or a lease, and what its confirmation is bound to. */
+export const WATCH_CANCEL_COMMAND = "watch_cancel";
+export const watchCancelBinding = (watch_id: string): string => `${WATCH_CANCEL_COMMAND}:${watch_id}`;
+
+type CancelFields = Pick<WatchRow, "watch_id" | "kind" | "label" | "target_json" | "created_by" | "created_at">;
+
+/** Whether a person cancelling this row needs their approval key as well as the terminal (D46): an active, unexpired row an agent did not add. */
+export function cancelNeedsKey(row: Pick<WatchRow, "created_by" | "status" | "expires_at">, now: number): boolean {
+  return row.status === "active" && Number(row.expires_at) > now && !isAgent(row.created_by);
+}
+
+/** The SHA-256 the cancel approval carries: this watch, what it watches, who set it and when. */
+export function watchCancelSha256(row: CancelFields): string {
+  return crypto.createHash("sha256").update(canonicalJson({
+    v: 1, watch_id: row.watch_id, kind: row.kind, target: row.target_json, created_by: row.created_by, created_at: Math.trunc(Number(row.created_at)),
+  })).digest("hex");
+}
+
+/** What the person is asked to confirm. Fixed words plus the watch's own id and its label, cleaned and clipped. */
+export function watchCancelRequest(row: CancelFields): RelaxRequest {
+  const label = cleanText(String(row.label ?? ""), 80) || "a watch";
+  const statement = row.created_by === "auto_watcher"
+    ? `Cancel the watch Align keeps on "${label}" (${row.watch_id})? Align will no longer tell you when that machine or notebook is left running.`
+    : `Cancel the watch "${label}" (${row.watch_id}) that a person set? Align will no longer check it or tell you when it changes.`;
+  return { kind: "cli_override", what: relaxWhat("cli_override", { command: WATCH_CANCEL_COMMAND, target: row.watch_id, sha256: watchCancelSha256(row) }), statement };
+}
+
+/** Why an agent's watch cannot name Slack. */
+export const AGENT_SLACK_REFUSED = "A watch an agent adds can notify on the desktop and in the terminal only, not on Slack.";
+/** Why an agent cannot cancel a watch a person set, or one Align keeps on a cloud VM or a notebook. */
+export const CANCEL_PERSON_ONLY = "A watch a person set can only be cancelled by a person.";
+export const CANCEL_LEASE_PERSON_ONLY = "Align keeps this watch on a cloud VM or a notebook so that you hear when one is left running. Only a person can cancel it.";
+
 /**
  * Cancel an active watch and return the row (a finished watch is returned unchanged). People may cancel any watch;
- * agents only watches added by agents or by Align itself, because cancelling a person's watch removes oversight; Align
- * (auto_watcher) only its own.
+ * agents only watches agents added. Cancelling a person's watch removes oversight, and so does cancelling a watch
+ * Align keeps on a paid machine (auto_watcher): it is what tells the person a VM is still running after the work
+ * stopped, and nothing registers it again. Align (auto_watcher) cancels only its own.
  */
 export function cancelWatch(db: Db, watch_id: string, by: WatchCreator, now: number): WatchRow {
   if (!CREATORS.includes(by)) invalid("Unknown watch creator.");
@@ -1664,8 +1884,8 @@ export function cancelWatch(db: Db, watch_id: string, by: WatchCreator, now: num
   return tx(db, () => {
     const row = stmt(db, "SELECT * FROM watches WHERE watch_id = ?").get(watch_id) as unknown as WatchRow | undefined;
     if (!row) throw new WatchError("not_found", `No watch ${watch_id}.`);
-    if (isAgent(by) && !(isAgent(row.created_by) || row.created_by === "auto_watcher")) {
-      throw new WatchError("not_allowed", "A watch a person set can only be cancelled by a person.");
+    if (isAgent(by) && !isAgent(row.created_by)) {
+      throw new WatchError("not_allowed", row.created_by === "auto_watcher" ? CANCEL_LEASE_PERSON_ONLY : CANCEL_PERSON_ONLY);
     }
     if (by === "auto_watcher" && row.created_by !== "auto_watcher") throw new WatchError("not_allowed", "Align can only cancel watches it added itself.");
     if (row.status !== "active") return row;
