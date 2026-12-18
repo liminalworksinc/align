@@ -63,7 +63,8 @@ const CHANNELS: ReadonlySet<string> = new Set<OutboundChannel>(["email", "slack"
 const HUMAN_ACTORS: ReadonlySet<string> = new Set<HumanActor>(["human_cli", "human_ui", "human_remote"]);
 const REMOTES: ReadonlySet<string> = new Set<RemoteKind>(["slack", "teams", "telegram"]);
 
-const CHANNEL_LABELS: Readonly<Record<OutboundChannel, string>> = {
+/** A channel as a person names it ("Email", "GitHub pull request"); also ui/state.ts receipts. */
+export const CHANNEL_LABELS: Readonly<Record<OutboundChannel, string>> = {
   email: "Email",
   slack: "Slack",
   chat: "Chat",
@@ -1090,6 +1091,24 @@ export function recordExternalAction(
 }
 
 // ---- Reading and housekeeping ----------------------------------------------------------------------------------------
+
+/**
+ * When a row's outcome happened. A send, draft or failure is dated by its result (updated_at): a held send keeps its
+ * hold time in ts when its approved retry is sent (recordActionResult updates the held row), so a send held yesterday
+ * and sent today is today's send. Any other row by ts. Readers that list results by when they happened (the update's
+ * window, Mission Control's receipts) read from RESULT_LOOKBACK_MS before their start and filter on this.
+ */
+export function resultAt(r: Pick<ActionRow, "status" | "ts" | "updated_at">): number {
+  const ts = Number(r.ts);
+  return r.status === "sent" || r.status === "drafted" || r.status === "failed" ? Math.max(ts, Number(r.updated_at) || 0) : ts;
+}
+
+/**
+ * How long before its result a held row is made, in the usual course: a hold waits up to PENDING_TTL_MS, its approval is
+ * used within APPROVED_TTL_MS, and the retry's result is read within RETRY_MATCH_MS. (A result read much later for an
+ * `unconfirmed` row can fall outside it; such a row then shows under the window of its hold.)
+ */
+export const RESULT_LOOKBACK_MS = PENDING_TTL_MS + APPROVED_TTL_MS + RETRY_MATCH_MS;
 
 export type ActionFilter = { mission_id?: string; session_id?: string; repo_root?: string; since: number; status?: ActionStatus[]; channel?: OutboundChannel; limit: number };
 

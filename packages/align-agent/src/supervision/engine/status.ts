@@ -38,14 +38,16 @@ export const STUCK_WINDOW_MS = 15 * MIN;
  */
 export function verificationFor(db: Db, where: Where, win: ResolvedWindow, now: number): Verification {
   // Newest first, stopping at the first counted edit (an index range scan, not a MAX over every edit).
+  // A set filter (Where.set) sorts the set's own rows (+ts keeps SQLite from walking a global ts index instead).
+  const ts = where.set ? "+ts" : "ts";
   const lastEdit =
     (
-      stmt(db, `SELECT ts FROM exec_events WHERE ${where.sql} AND kind = 'file_edit' AND ts >= ? AND ts < ? AND status IN ('ok','unconfirmed') AND ${codeFileSql()} ORDER BY ts DESC LIMIT 1`)
+      stmt(db, `SELECT ts FROM exec_events WHERE ${where.sql} AND kind = 'file_edit' AND ts >= ? AND ts < ? AND status IN ('ok','unconfirmed') AND ${codeFileSql()} ORDER BY ${ts} DESC LIMIT 1`)
         .get(...where.args, win.from, win.to) as { ts: number } | undefined
     )?.ts ?? null;
   const check = stmt(db,
       `SELECT ts, status, exit_code, cmd_prefix, target, span_id FROM exec_events WHERE ${where.sql} AND is_verify = 1 AND status IN ('ok','error') AND ts >= ? AND ts < ?
-       ORDER BY ts DESC, event_id DESC LIMIT 1`,
+       ORDER BY ${ts} DESC, event_id DESC LIMIT 1`,
     )
     .get(...where.args, win.from, win.to) as { ts: number; status: "ok" | "error"; exit_code: number | null; cmd_prefix: string | null; target: string | null; span_id: string | null } | undefined;
   const loop = stmt(db, `SELECT waste_reason FROM exec_spans WHERE ${where.sql} AND is_waste = 1 AND is_open = 1 AND ended_at >= ? ORDER BY ended_at DESC LIMIT 1`)
@@ -88,6 +90,12 @@ export interface Intent {
 export interface Where {
   sql: string;
   args: (string | number | null)[];
+  /**
+   * The filter names a set of groups through IN lists (a mission's sessions and workstreams). verificationFor then
+   * finds the newest matching row by sorting the set's rows, read through an index on the set, instead of walking an
+   * index on ts until a row of the set turns up, which reads every row in the window when the set has none.
+   */
+  set?: boolean;
 }
 
 /** The latest user prompt among the group's sessions active in the window. */
