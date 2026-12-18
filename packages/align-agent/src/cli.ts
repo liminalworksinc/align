@@ -74,6 +74,17 @@ function helpForCommand(cmd: string): string {
   return base;
 }
 
+/** A custom adapter's tool call on a Node too old to check it: refused where a block rule could cover it. */
+async function denyOnOldNode(args: string[], why: string): Promise<boolean> {
+  const [{ denyUnreadCall }, { uncheckedOnOldNode }, { supervisionEnv }, { resolvePaths }] = await Promise.all([
+    import("./supervision/adapters/unread-call.ts"), import("./supervision/block-rules.ts"), import("./supervision/cli.ts"), import("./paths.ts"),
+  ]);
+  const at = args.indexOf("--home");
+  const home = supervisionEnv(at < 0 ? process.env : { ...process.env, ALIGN_SUPERVISION_HOME: args[at + 1] }).ALIGN_HOME!;
+  const fix = `Install Node ${MIN_NODE} or later, then run \`align install\` with it.`;
+  return denyUnreadCall(home, resolvePaths(process.env).home, args, uncheckedOnOldNode(why, fix));
+}
+
 export async function main(argv: string[]): Promise<void> {
   const [cmd, ...rest] = argv;
   if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") return out(CLI_HELP);
@@ -85,6 +96,7 @@ export async function main(argv: string[]): Promise<void> {
   // One clear message on an unsupported Node, before anything else runs (and before node:sqlite loads).
   const old = unsupportedNode(process.env);
   if (old) {
+    if (cmd === "supervise" && rest[0] === "adapter-hook" && await denyOnOldNode(rest.slice(1), old)) return;
     process.exitCode = 1;
     return err(`align: ${old}. Install Node ${MIN_NODE} or later, then run \`align install\` with it so the hooks use it too.`);
   }
