@@ -26,7 +26,7 @@ import os from "node:os";
 import path from "node:path";
 import { stmt, tx, type Db } from "../db/open.ts";
 import { scrubText } from "../scrub.ts";
-import { gitCommonDirFor, workstreamId } from "../workstream.ts";
+import { gitCommonDirFor, resolveRepo, workstreamId } from "../workstream.ts";
 import { liveBoundaries, type BoundaryKind } from "./boundaries.ts";
 import {
   bindConfirmation, confirmationCovers, confirmationDecidedAt, endConfirmationCovers, nullProofVerifier, RELAX_FRESH_MS, relaxWhat, revokeConfirmation, v3ProofVerifier,
@@ -34,12 +34,13 @@ import {
 } from "./confirm.ts";
 import { readFleet } from "./fleet.ts";
 import { AGENT_MODE_ROWS_MAX, AGENT_MODE_TTL_DEFAULT_MS, AGENT_MODE_TTL_MAX_MS, MISSION_PASS_MAX_MS, WIN32_LOCK_TTL_MAX_MS } from "./mc-thresholds.ts";
-import { getMission, MISSION_ID } from "./missions.ts";
+import { getMission, missionForFolder, MISSION_ID } from "./missions.ts";
 import {
-  atLeastAsStrict, CAP_WORDS, effectiveRows, insidePath, MODE_NAMES, MODE_REASON_MAX, MODE_TARGET_MAX, MODE_WORDS, modeDenyText, modeVerdict, SCOPE_LEVELS, SCOPE_WORDS,
+  atLeastAsStrict, CAP_WORDS, effectiveRows, insidePath, lockedRemoteKeys, MODE_NAMES, MODE_REASON_MAX, MODE_TARGET_MAX, MODE_WORDS, modeDenyText, modeVerdict, SCOPE_LEVELS, SCOPE_WORDS,
   strictHandoffText, strictLocalRow, type Capability, type Decision, type ModeRow, type ModeSetBy, type Targets,
 } from "./mode-rules.ts";
 import { stripUnsafeText } from "./text-checks.ts";
+import { alignCommandArgs, alignPositionals } from "./guard-text.ts";
 
 export * from "./mode-rules.ts";
 
@@ -93,6 +94,7 @@ function toRow(r: Raw): ModeRow {
   const str = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
   return {
     mode_id: String(r.mode_id),
+    ...(r.remote_keys_json == null ? {} : { remote_keys_json: String(r.remote_keys_json) }),
     scope: String(r.scope) as ScopeLevel,
     target_id: String(r.target_id),
     mode: String(r.mode) as ModeName,
@@ -156,6 +158,11 @@ function rowLive(db: Db, verifier: ProofVerifier, r: ModeRow, now: number): bool
 
 // For the lock watch (engine/lock-watch.ts, D33): it reads rows by SQL, judges them with the same rules as every
 // reader, and puts a row back only through restoreModeRow below.
+
+function remoteSnapshot(scope: ScopeLevel, target: string, mode: ModeName): string | null {
+  if (scope !== "repo" || (mode !== "design_only" && mode !== "draft_only")) return null;
+  return JSON.stringify(lockedRemoteKeys(target, process.env.HOME ?? process.env.USERPROFILE ?? null));
+}
 
 /** A scope_modes row as read by `SELECT *`, typed. */
 export function modeRowOf(raw: Record<string, unknown>): ModeRow {
@@ -353,12 +360,17 @@ export function laneCreateText(mode: ModeName, named: boolean): string {
 }
 
 /**
- * Whether a shell command line runs `align lane create` (also through npx, a path to the align script, or a node
- * runner of cli.ts). Text only and best effort (Known limits 7): the mission guard refuses such a command from a
- * session under strictLocalRow, where it knows the session for certain.
+ * Whether a shell command line runs `align lane create`, read from its shell words as the CLI receives them
+ * (guard-text.ts alignCommandArgs: quotes removed, npx and the package runners, a path to the align script, a node
+ * runner of cli.ts, nested texts), so a mention in another program's words (`grep -rn 'align lane create' docs/`) is
+ * not one and a quoted `align "lane" create` is (F1-14). Best effort (Known limits 7): the mission guard refuses such a
+ * command from a session under strictLocalRow, where it knows the session for certain.
  */
 export function laneCreateCommand(text: string): boolean {
-  return typeof text === "string" && /(?:^|[^A-Za-z0-9_.-])(?:align|cli)(?:\.[cm]?[jt]s)?['"]?\s+lane\s+create(?![A-Za-z0-9_-])/.test(text);
+  return alignCommandArgs(text).some((args) => {
+    const [a0, a1] = alignPositionals(args);
+    return a0 === "lane" && a1 === "create";
+  });
 }
 
 /** A folder in the forms laneCallerSessions compares: resolved and realpath, folded on darwin and win32. */
@@ -389,6 +401,8 @@ function commonOf(folder: string | null, now: number): string | null {
   }
 }
 
+type FolderSession = { session_id: string; cwd: string | null; repo_root: string | null };
+
 /**
  * The live sessions active within LANE_CALLER_RECENT_MS that may be running a command in `cwd` (at most
  * LANE_CALLER_ROWS, newest first): those whose folder or repository root is `cwd`, is inside it, or holds it, and those
@@ -400,13 +414,16 @@ function laneCallerSessions(db: Db, cwd: string | null, now: number): string[] {
   const rows = stmt(db,
     `SELECT session_id, cwd, repo_root FROM sessions WHERE last_active_at >= ? AND status IN ${LIVE_SESSION_SQL}
      ORDER BY last_active_at DESC, session_id LIMIT ${LANE_CALLER_ROWS}`,
-  ).all(now - LANE_CALLER_RECENT_MS) as { session_id: string; cwd: string | null; repo_root: string | null }[];
-  if (!cwd) return rows.map((r) => r.session_id);
+  ).all(now - LANE_CALLER_RECENT_MS) as FolderSession[];
+  return (cwd ? rows.filter(inCallerFolder(cwd, now)) : rows).map(r => r.session_id);
+}
+
+function inCallerFolder(cwd: string, now: number): (row: FolderSession) => boolean {
   const mine = folderForms(cwd);
   const homes = folderForms(os.homedir());
   const broad = (d: string): boolean => path.parse(d).root === d || homes.some((h) => h === d || path.dirname(h) === d);
   const common = commonOf(cwd, now);
-  return rows.filter((r) => {
+  return r => {
     for (const f of [r.cwd, r.repo_root]) {
       if (!f) continue;
       for (const theirs of folderForms(f)) {
@@ -416,7 +433,33 @@ function laneCallerSessions(db: Db, cwd: string | null, now: number): string[] {
       }
     }
     return common !== null && commonOf(r.repo_root ?? r.cwd, now) === common;
-  }).map((r) => r.session_id);
+  };
+}
+
+/** A folder identifies possible senders, never a person. Include direct folder locks even
+ * when no recent session is available. An unrelated session elsewhere cannot block the call. */
+export function strictSenderFolder(db: Db, cwd: string, now: number, verifier: ProofVerifier): ModeRow | null {
+  const repo = resolveRepo(cwd, now);
+  const rows = liveModes(db, verifier, {
+    session_id: null, mission_id: missionForFolder(db, cwd, now)?.mission_id ?? null,
+    workstream_id: repo.workstream_id, repo_root: repo.repo_root,
+  }, now);
+  const direct = effectiveRows(rows, () => true).find(r => r.mode === "design_only" || r.mode === "draft_only");
+  if (direct) return direct;
+  // Identity hints expire after two minutes. Locks do not. Start with live
+  // sessions with a potentially matching lock, then verify that lock normally.
+  const candidates = stmt(db,
+    `SELECT session_id, cwd, repo_root FROM sessions WHERE status IN ${LIVE_SESSION_SQL}
+     AND (session_id IN (SELECT target_id FROM scope_modes WHERE scope = 'session' AND mode IN ('design_only','draft_only') AND (expires_at IS NULL OR expires_at > ?))
+       OR workstream_id IN (SELECT target_id FROM scope_modes WHERE scope = 'workstream' AND mode IN ('design_only','draft_only') AND (expires_at IS NULL OR expires_at > ?)))`,
+  ).all(now, now) as FolderSession[];
+  const matches = inCallerFolder(cwd, now);
+  for (const candidate of candidates) {
+    if (!matches(candidate)) continue;
+    const row = strictLocalMode(db, candidate.session_id, now, verifier);
+    if (row) return row;
+  }
+  return null;
 }
 
 /** The refusal text for `align lane create --mission` naming another mission than one under a strict mission lock. */
@@ -667,9 +710,9 @@ export function setMode(
     reason,
   };
   stmt(db,
-    `INSERT INTO scope_modes (mode_id, scope, target_id, mode, allow_docs, protect_main, set_by, set_via, proof_id, reason, active, created_at, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, 1, ?, ?)`,
-  ).run(row.mode_id, req.scope, target, req.mode, row.allow_docs, row.protect_main, req.set_by, row.reason, now, expires);
+    `INSERT INTO scope_modes (mode_id, scope, target_id, mode, allow_docs, protect_main, set_by, set_via, proof_id, reason, active, created_at, expires_at, remote_keys_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, 1, ?, ?, ?)`,
+  ).run(row.mode_id, req.scope, target, req.mode, row.allow_docs, row.protect_main, req.set_by, row.reason, now, expires, remoteSnapshot(req.scope, target, req.mode));
   return getModeRow(db, row.mode_id) as ModeRow;
 }
 
@@ -845,9 +888,9 @@ export function applyModeRelax(db: Db, verifier: ProofVerifier, plan: Pick<ModeR
     let inserted: ModeRow | null = null;
     if (ins) {
       stmt(db,
-        `INSERT INTO scope_modes (mode_id, scope, target_id, mode, allow_docs, protect_main, set_by, set_via, proof_id, reason, active, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)`,
-      ).run(ins.mode_id, ins.scope, ins.target_id, ins.mode, ins.allow_docs, ins.protect_main, by.actor, by.via ?? null, by.confirmation_id, now, ins.expires_at);
+        `INSERT INTO scope_modes (mode_id, scope, target_id, mode, allow_docs, protect_main, set_by, set_via, proof_id, reason, active, created_at, expires_at, remote_keys_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?, ?)`,
+      ).run(ins.mode_id, ins.scope, ins.target_id, ins.mode, ins.allow_docs, ins.protect_main, by.actor, by.via ?? null, by.confirmation_id, now, ins.expires_at, remoteSnapshot(ins.scope, ins.target_id, ins.mode));
       inserted = getModeRow(db, ins.mode_id);
     }
     return { ok: true as const, ended: end, inserted };
@@ -912,15 +955,15 @@ export function revokePass(db: Db, mission_id: string, now: number): boolean {
 export function restoreModeRow(db: Db, r: ModeRow): void {
   stmt(db,
     `INSERT INTO scope_modes (mode_id, scope, target_id, mode, allow_docs, protect_main, set_by, set_via, proof_id, reason, active, created_at, expires_at,
-       ended_at, ended_by, ended_proof_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ended_at, ended_by, ended_proof_id, remote_keys_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(mode_id) DO UPDATE SET scope = excluded.scope, target_id = excluded.target_id, mode = excluded.mode, allow_docs = excluded.allow_docs,
        protect_main = excluded.protect_main, set_by = excluded.set_by, set_via = excluded.set_via, proof_id = excluded.proof_id, reason = excluded.reason,
        active = excluded.active, created_at = excluded.created_at, expires_at = excluded.expires_at, ended_at = excluded.ended_at,
-       ended_by = excluded.ended_by, ended_proof_id = excluded.ended_proof_id`,
+       ended_by = excluded.ended_by, ended_proof_id = excluded.ended_proof_id, remote_keys_json = excluded.remote_keys_json`,
   ).run(
     r.mode_id, r.scope, r.target_id, r.mode, r.allow_docs, r.protect_main, r.set_by, r.set_via, r.proof_id, r.reason, r.active, r.created_at, r.expires_at,
-    r.ended_at, r.ended_by, r.ended_proof_id,
+    r.ended_at, r.ended_by, r.ended_proof_id, r.remote_keys_json ?? null,
   );
 }
 

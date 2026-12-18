@@ -5,19 +5,23 @@
 // and the hook clients' offline lock check (S/mission-lock.ts) loads this module alone, so the check never pulls in
 // the ledger (node:sqlite) or the approval store.
 import fs from "node:fs";
+import { unreadPart, unreadReason } from "./strict-read.ts";
 import path from "node:path";
-import { gitCommonDirFor, resolveRepo } from "../workstream.ts";
-import { CD_PROGRAMS, cdOperand, gateReadings, gateText, looksWindowsLine, LOOP_WORDS_MAX, loopWords, programSplit, programWords, shellWriteInfo, substitutionTexts } from "./commands.ts";
+import { landingPath, withLandingPaths } from "./landing-path.ts";
+export { landingPath } from "./landing-path.ts";
+import { gitCommonDirFor, gitDirFor, resolveRepo } from "../workstream.ts";
+import { BRACKET_GLOB, bracketKeptAsWritten, CD_PROGRAMS, cdStep, pipeFilter, copyDirStack, type DirStack, gateReadings, newDirStack, gateText, looksWindowsLine, LOOP_WORDS_MAX, loopWords, programSplit, programWords, shellWriteInfo, substitutionTexts, type GateReading, type ShellRedirect } from "./commands.ts";
 import type { ModeName, RemoteKind, ScopeLevel } from "./confirm.ts";
 import { DEFAULT_PROTECTED_BRANCHES, DEFAULT_RM_ALLOW, TOO_LONG_SEGMENT, destructiveShell, rmLong, type DestructiveHit } from "./destructive.ts";
 import type { ToolItem } from "./normalize.ts";
 import { normalizeToolName, READ_VERBS, type OutboundCall } from "./outbound.ts";
-import { BRACE_WORDS_MAX, braceExpand, nestedCommandsInfo, shellJoin, sourcedTexts } from "./shell-unwrap.ts";
+import { braceExpand, braceExpandInfo, nestedCommandsInfo, shellJoin, sourcedTexts } from "./shell-unwrap.ts";
 import {
   archiveExtracts, extractDir, findDeletes, findRoots, fixerPaths, fixerWrites, gnuBase, INFLATERS, optionWrites, PS_COPIERS, PS_DELETERS, PS_MOVERS, psWriterName, psWrittenPaths,
   unwrapRunner,
 } from "./tree-writers.ts";
 import { executorLaunched } from "../v3/gate.ts";
+import { alignCommandArgs, alignPositionals } from "./guard-text.ts";
 
 export type { ModeDraft, ModeName, ScopeLevel } from "./confirm.ts";
 
@@ -25,6 +29,7 @@ export type Capability = "read" | "run_local" | "edit_docs" | "edit_code" | "git
 export type ModeSetBy = "human_cli" | "human_ui" | "human_remote" | "agent_mcp" | "agent_cli" | "auto_policy";
 
 export interface ModeRow {
+  remote_keys_json?: string | null;
   mode_id: string;
   scope: ScopeLevel;
   target_id: string;
@@ -91,6 +96,7 @@ export interface CapabilityContext {
    * another name (a hard link) and is in no repository itself (a temp folder), as edit_code: that name may be in any
    * repository (R2-22).
    */
+  readonly onUnread?: (part: string) => void;
   readonly onUnplaced?: ((cap: Capability) => void) | null;
   /**
    * Told each file or folder a shell or git command writes, deletes or moves (R1-27): its absolute path as written and,
@@ -100,6 +106,13 @@ export interface CapabilityContext {
    * Align cannot name (a variable, a substitution, the files a diff names) are not reported.
    */
   readonly onPath?: ((abs: string, tree: boolean) => void) | null;
+  /**
+   * Read a commit or branch move whose branch Align cannot tell (after a `cd`, source or eval it cannot follow, a
+   * checkout earlier in the line, --git-dir or GIT_DIR, a branch named by a variable) as one on an unprotected branch.
+   * The mode layer reads a call it refuses for git_main again with this set: when git_main is gone, the refusal says
+   * that Align could not tell the branch (branchUnsureText, F1-57). Never set for a decision.
+   */
+  readonly unsureBranchFree?: boolean;
 }
 
 /** Told when a push, commit or destructive command runs in a folder Align cannot place while a repository is locked. */
@@ -157,7 +170,47 @@ const GIT_READ: ReadonlySet<string> = new Set([
   "status", "log", "diff", "show", "blame", "grep", "rev-parse", "ls-files", "describe", "shortlog", "ls-remote", "ls-tree",
   "cat-file", "show-ref", "for-each-ref", "merge-base", "rev-list", "name-rev", "cherry", "count-objects", "verify-commit", "verify-tag",
   "whatchanged", "version", "help", "check-ignore", "check-attr", "diff-tree", "diff-files", "diff-index", "var", "annotate",
+  "show-branch", "range-diff", "verify-pack",
 ]);
+/** `git config` options that only choose what is read or how it prints (any other option may write: fail closed, F1-49). */
+const GIT_CONFIG_READ_OPTIONS: ReadonlySet<string> = new Set([
+  "--global", "--system", "--local", "--worktree", "--file", "-f", "--blob", "--show-origin", "--show-scope", "--null", "-z", "--name-only",
+  "--includes", "--no-includes", "--type", "--bool", "--int", "--bool-or-int", "--path", "--expiry-date", "--no-type", "--default",
+]);
+/** `git config` options that take the next word as their value (when not written `--name=value`). */
+const GIT_CONFIG_VALUES: ReadonlySet<string> = new Set(["--file", "-f", "--blob", "--type", "--default", "--comment", "--value"]);
+/** Subcommands of `git reflog` that change the reflog; any other first word is `show` (F1-49). */
+const GIT_REFLOG_WRITES: ReadonlySet<string> = new Set(["expire", "delete", "drop"]);
+
+/** The words of `rest` that are not options, without the values of the options in `valued` (`--ref x`, `-f x.cfg`). */
+function gitPositionals(rest: readonly string[], valued: ReadonlySet<string>): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === "--") {
+      out.push(...rest.slice(i + 1));
+      break;
+    }
+    if (a.startsWith("-") && a !== "-") {
+      if (!a.includes("=") && valued.has(a)) i++;
+      continue;
+    }
+    out.push(a);
+  }
+  return out;
+}
+
+/**
+ * Whether a `git config` command only reads (F1-49): a --get or --list form, the get or list subcommand, or one key with
+ * no value (`git config user.email`, `git config --global user.email`) and no option outside GIT_CONFIG_READ_OPTIONS.
+ */
+function gitConfigReads(rest: readonly string[]): boolean {
+  if (rest.some((a) => /^(--get|--get-all|--get-regexp|--get-urlmatch|--list|-l|--get-color|--get-colorbool)(=.*)?$/.test(a))) return true;
+  const pos = gitPositionals(rest, GIT_CONFIG_VALUES);
+  if (pos[0] === "get" || pos[0] === "list") return true;
+  if (rest.some((a) => a.startsWith("-") && a !== "--" && !GIT_CONFIG_READ_OPTIONS.has(a.includes("=") ? a.slice(0, a.indexOf("=")) : a))) return false;
+  return pos.length === 1 && !["set", "unset", "rename-section", "remove-section", "edit"].includes(pos[0]);
+}
 /** Subcommands that write a commit onto the checked-out branch. */
 const GIT_COMMIT_LIKE: ReadonlySet<string> = new Set(["commit", "merge", "rebase", "cherry-pick", "revert", "am", "pull"]);
 const GIT_BRANCH_WRITES = /^(-d|-D|-m|-M|-c|-C|-f|-u|--delete|--move|--copy|--force|--set-upstream-to(=.*)?|--unset-upstream|--edit-description)$/;
@@ -179,6 +232,34 @@ function branchLong(a: string): string {
   return hits.length === 1 ? hits[0] + (eq < 0 ? "" : a.slice(eq)) : a;
 }
 
+/** `git branch` options that make it list branches, so a word after them is a pattern or a commit, never a new branch. */
+const GIT_BRANCH_LISTS = /^(--list|--all|--remotes|--verbose|--show-current|--contains|--no-contains|--merged|--no-merged|--points-at)(=.*)?$/;
+/** `git branch` options that take the next word as their value. */
+const GIT_BRANCH_VALUES: ReadonlySet<string> = new Set(["--sort", "--format", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "-u"]);
+
+/**
+ * Whether `git branch` (with no option that deletes, moves, copies or forces) creates a branch (F1-61): it names one
+ * (`git branch topic`, `git branch --track topic main`) and no option makes it list instead (--list, -l, -a, -r, -v,
+ * --show-current, --contains, --merged, --points-at and their kin).
+ */
+function branchCreates(rest: readonly string[]): boolean {
+  let named = false;
+  for (let i = 0; i < rest.length; i++) {
+    const a = branchLong(rest[i]);
+    if (a === "--") {
+      named ||= i + 1 < rest.length;
+      break;
+    }
+    if (GIT_BRANCH_LISTS.test(a) || (/^-[a-zA-Z]+$/.test(a) && /[lavr]/.test(a))) return false;
+    if (GIT_BRANCH_VALUES.has(a)) {
+      i++;
+      continue;
+    }
+    if (!a.startsWith("-")) named = true;
+  }
+  return named;
+}
+
 /** A global `-c key=value` (value null for `--config-env key=VAR`, whose value Align does not read). */
 interface GitConfigOption {
   readonly key: string;
@@ -190,17 +271,33 @@ function gitReadOnly(sub: string, rest: readonly string[], configs: readonly Git
   const first = rest.find((a) => !a.startsWith("-"));
   switch (sub) {
     case "branch":
-      return !rest.map(branchLong).some((a) => GIT_BRANCH_WRITES.test(a) || /^-[a-zA-Z]*[dDmMcCf]/.test(a) && !a.startsWith("--"));
+      return !rest.map(branchLong).some((a) => GIT_BRANCH_WRITES.test(a) || /^-[a-zA-Z]*[dDmMcCf]/.test(a) && !a.startsWith("--")) && !branchCreates(rest);
     case "remote":
       return first === undefined || first === "show" || first === "get-url";
     case "worktree":
       return first === "list";
     case "config":
-      return rest.some((a) => /^(--get|--get-all|--get-regexp|--get-urlmatch|--list|-l|--get-color|--get-colorbool)(=.*)?$/.test(a)) || first === "get" || first === "list";
+      return gitConfigReads(rest);
     case "stash":
       return first === "list" || first === "show";
     case "reflog":
-      return first === undefined || first === "show";
+      // `git reflog -n 20` and `git reflog main` are `show`: options and their values are not a subcommand (F1-49).
+      return !gitPositionals(rest, new Set()).some((a) => GIT_REFLOG_WRITES.has(a));
+    case "submodule": {
+      const sub = gitPositionals(rest, new Set())[0];
+      return sub === undefined || sub === "status" || sub === "summary";
+    }
+    case "notes": {
+      const sub = gitPositionals(rest, new Set(["--ref"]))[0];
+      return sub === undefined || sub === "list" || sub === "show" || sub === "get-ref";
+    }
+    case "bisect": {
+      const sub = gitPositionals(rest, new Set())[0];
+      return sub === "log" || sub === "view" || sub === "visualize" || sub === "terms";
+    }
+    case "fsck":
+      // --lost-found (or a prefix git reads as it) writes the dangling objects into .git/lost-found.
+      return !rest.some((a) => a.length >= 3 && "--lost-found".startsWith(a));
     case "tag":
       return rest.length === 0 || rest.some((a) => /^(-l|--list|-v|--verify|--contains|--points-at)$/.test(a));
     case "fetch":
@@ -436,7 +533,7 @@ function branchMoves(sub: string, rest: readonly string[], dir: string | null, c
       if (dashdash && tail.length) return none;
       if (words.length !== 1 || words[0] === "HEAD" || words[0] === "@") return none;
       const w = words[0];
-      if (!dashdash && dir && !/[$`*?{}]/.test(w)) {
+      if (!dashdash && dir && !/[$`*?{}[]/.test(w)) {
         try {
           if (fs.existsSync(path.resolve(dir, w))) return none;
         } catch {
@@ -550,13 +647,49 @@ export const FILE_WRITERS: ReadonlySet<string> = new Set(["cp", "mv", "rm", "rmd
 const NAME_TAKING_SHELLS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "busybox"]);
 
 /**
+ * The option letters of perl and ruby that take a value. `next`: the rest of their cluster, or the next word when last
+ * (perl -I, -M, -m, -x; ruby -I, -r, -C, -E, -F, -x: `-Mstrict`, `-M strict`, `-rtime`). `attached`: only the rest of
+ * their cluster, which may be empty (perl -F, -C, -D, -d, -V; ruby -K, -T, -W: `-Fi`, `-Ci`, `-d:NYTProf`, `-Ku`).
+ */
+const INPLACE_VALUES: Readonly<Record<string, { readonly next: string; readonly attached: string }>> = {
+  perl: { next: "IMmx", attached: "FCDdV" },
+  ruby: { next: "IrCEFx", attached: "KTW" },
+};
+const NO_VALUES = { next: "", attached: "" };
+
+/**
+ * Whether `perl` or `ruby` edits the files it names in place: an `-i` among the letters of an option cluster, read as
+ * inPlaceOperands reads clusters, so an `i` inside a value (`-Mstrict`, `-MList::Util`, `-Mlib=.`, `-rtime`) or inside
+ * -e code is not one (F1-58).
+ */
+export function inPlaceEdits(prog: string, args: readonly string[]): boolean {
+  const code = prog === "perl" ? "eE" : "e";
+  const values = INPLACE_VALUES[prog] ?? NO_VALUES;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") return false;
+    if (!a.startsWith("-") || a.length < 2 || a.startsWith("--")) continue;
+    for (let k = 1; k < a.length; k++) {
+      const c = a[k];
+      if (c === "i") return true;
+      if (code.includes(c) || values.next.includes(c)) {
+        if (k === a.length - 1) i++;
+        break;
+      }
+      if (values.attached.includes(c)) break;
+    }
+  }
+  return false;
+}
+
+/**
  * The files `perl -i` or `ruby -i` edits in place (R3-36): its operands after its options, less the script when no
  * -e names the code. A cluster's -e/-E (perl) or -e (ruby) takes the rest of the cluster or the next word as code;
- * -i takes the rest as the backup suffix; -I, -M, -m (perl) and -I, -r, -C, -E, -F (ruby) take a value the same way.
+ * -i takes the rest as the backup suffix; the letters of INPLACE_VALUES take a value the same way.
  */
 function inPlaceOperands(prog: string, args: readonly string[]): string[] {
   const code = prog === "perl" ? "eE" : "e";
-  const values = prog === "perl" ? "IMmx" : "IrCEFx";
+  const values = INPLACE_VALUES[prog] ?? NO_VALUES;
   const operands: string[] = [];
   let sawCode = false;
   for (let i = 0; i < args.length; i++) {
@@ -578,10 +711,11 @@ function inPlaceOperands(prog: string, args: readonly string[]): string[] {
         break;
       }
       if (c === "i") break;
-      if (values.includes(c)) {
+      if (values.next.includes(c)) {
         if (last) i++;
         break;
       }
+      if (values.attached.includes(c)) break;
     }
   }
   return sawCode ? operands : operands.slice(1);
@@ -591,14 +725,20 @@ function inPlaceOperands(prog: string, args: readonly string[]): string[] {
  * Whether a command handed file names by find -exec, xargs or parallel writes them (R3-36): a file writer, sed, perl
  * or ruby -i, tee, a formatter or fixer, or a shell that may do anything with them.
  */
-function writesGivenFiles(words: readonly string[]): boolean {
+function writesGivenFiles(words: readonly string[], slot = "{}"): boolean {
   const toks = unwrapCommand(words).words;
   if (!toks.length) return false;
   const prog = progName(toks[0]);
   const args = toks.slice(1);
   if (FILE_WRITERS.has(prog) || prog === "tee" || NAME_TAKING_SHELLS.has(prog)) return true;
   if (prog === "sed" && args.some((a) => /^-[a-zA-Z]*i/.test(a) || a.startsWith("--in-place"))) return true;
-  if ((prog === "perl" || prog === "ruby") && args.some((a) => /^-[a-zA-Z]*i/.test(a))) return true;
+  if ((prog === "perl" || prog === "ruby") && inPlaceEdits(prog, args)) return true;
+  // A program that edits the files it names in place, or writes a file an operand names (awk -i inplace, sponge, yq -i,
+  // sd, gzip, vim -es: optionWrites), writes a given name when the name lands where it writes (F1-59). The names go
+  // where `slot` is written, or after the words when it is not.
+  const given = args.some((a) => a.includes(slot)) ? args : [...args, slot];
+  const named = optionWrites(prog, given);
+  if (named && (named.unknown || named.paths.some((p) => p.includes(slot)))) return true;
   const run = unwrapRunner(toks);
   return !!run && fixerWrites(run.prog, run.args);
 }
@@ -614,6 +754,60 @@ function findExecWrites(args: readonly string[]): boolean {
     i = j;
   }
   return false;
+}
+
+/** fd's options that run a command on what it finds (`fd x.ts -x sed -i ...`), up to a `;` or the end. */
+const FD_EXEC = /^(?:-x|-X|--exec|--exec-batch)$/;
+/** fd's options that take the next word as their value. */
+const FD_VALUES: ReadonlySet<string> = new Set([
+  "-e", "--extension", "-t", "--type", "-d", "--max-depth", "--maxdepth", "--min-depth", "--exact-depth", "-E", "--exclude", "-j", "--threads", "-S", "--size",
+  "--changed-within", "--change-newer-than", "--newer", "--changed-before", "--change-older-than", "--older", "-o", "--owner", "--base-directory",
+  "--path-separator", "--search-path", "-c", "--color", "--max-results", "--ignore-file", "--format", "--batch-size", "--max-buffer-time", "--and",
+]);
+/** fd's placeholders: where it puts each path it found (`{}`, `{/}`, `{//}`, `{.}`, `{/.}`); with none it appends the path. */
+const FD_SLOT = /\{(?:\/|\/\/|\.|\/\.)?\}/;
+
+/**
+ * fd's command line read (F1-59): the commands its -x/--exec and -X/--exec-batch options run, and the folders it
+ * searches (its operands after the pattern, and --search-path values; the folder it runs in when none is named), each
+ * joined to --base-directory when that is given.
+ */
+function fdRead(args: readonly string[]): { execs: string[][]; roots: string[] } {
+  const execs: string[][] = [];
+  const operands: string[] = [];
+  const search: string[] = [];
+  let base: string | null = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (FD_EXEC.test(a)) {
+      let j = i + 1;
+      while (j < args.length && args[j] !== ";" && args[j] !== "\\;") j++;
+      execs.push(args.slice(i + 1, j));
+      i = j;
+      continue;
+    }
+    const eq = /^(--[a-z-]+)=([\s\S]*)$/.exec(a);
+    const name = eq ? eq[1] : a;
+    if (FD_VALUES.has(name)) {
+      const v = eq ? eq[2] : args[++i];
+      if (v !== undefined && name === "--search-path") search.push(v);
+      if (v !== undefined && name === "--base-directory") base = v;
+      continue;
+    }
+    if (a === "--") {
+      operands.push(...args.slice(i + 1));
+      break;
+    }
+    if (!a.startsWith("-")) operands.push(a);
+  }
+  const named = [...operands.slice(1), ...search];
+  const roots = named.length ? named : ["."];
+  return { execs, roots: base === null ? roots : roots.map((r) => (path.isAbsolute(r) || r.startsWith("~") ? r : path.join(base!, r))) };
+}
+
+/** Whether an fd run hands what it finds to a command that writes it (`fd x.ts -x sed -i s/a/b/`, F1-59). */
+function fdExecWrites(args: readonly string[]): boolean {
+  return fdRead(args).execs.some((words) => words.length > 0 && writesGivenFiles(words.some((w) => FD_SLOT.test(w)) ? words.map((w) => w.replace(FD_SLOT, "{}")) : words));
 }
 
 /**
@@ -632,7 +826,8 @@ function producerRoots(words: readonly string[]): { tree: string[]; files: strin
       return { tree: findRoots(args), files: [] };
     case "fd":
     case "fdfind":
-      return { tree: plain.length > 1 ? plain.slice(1) : ["."], files: [] };
+      // Its option values and an -x/-X command are not folders it searches (fdRead, F1-59).
+      return { tree: fdRead(args).roots, files: [] };
     case "grep":
     case "egrep":
     case "fgrep":
@@ -666,6 +861,108 @@ function producerRoots(words: readonly string[]): { tree: string[]; files: strin
     default:
       return null;
   }
+}
+
+/**
+ * Where the names fed to an xargs or parallel may be (R3-36, F1-34): the command before it, read back through line
+ * filters that print some of their input lines as they came (`find <repo> | grep -v test | sort | xargs sed -i ...`:
+ * pipeFilter's "pass") to the command that printed them, with the folder it ran in. A filter that changes the lines
+ * (`grep -n`, `uniq -c`, `cut`, `awk`) gives names Align cannot place (null). A filter with nothing before it is read
+ * as the producer itself (a grep with no path searches the folder, as producerRoots reads it).
+ */
+function fedNames(chain: readonly { words: string[]; cwd: string | null; piped?: boolean }[]): { from: { tree: string[]; files: string[] } | null; base: string | null } {
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const toks = unwrapCommand(chain[i].words).words;
+    const kind = toks.length ? pipeFilter(progName(toks[0]), toks.slice(1)) : null;
+    if (kind === "transform") return { from: null, base: null };
+    // A filter reads the command before it only through a pipe (`find <repo> | grep x | xargs ...`, F1-56).
+    if (kind === "pass" && i > 0 && chain[i].piped !== false) continue;
+    return { from: producerRoots(chain[i].words), base: chain[i].cwd };
+  }
+  return { from: null, base: null };
+}
+
+/** How many of a reading's segments run `source` or `.` (the program after unwrapCommand), as shellTextCaps reads them. */
+function sourceSegments(reading: GateReading): number {
+  let n = 0;
+  for (const seg of reading.segs) {
+    const toks = unwrapCommand(reading.split ? reading.split(seg).words : reading.words(seg)).words;
+    const prog = toks.length ? progName(toks[0]) : "";
+    if (prog === "source" || prog === ".") n++;
+  }
+  return n;
+}
+
+/** GNU xargs' long options that require a value (getopt takes the next word for them). */
+const XARGS_VALUE_LONGS: ReadonlySet<string> = new Set(["--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars", "--process-slot-var"]);
+
+/**
+ * The options of the xargs among `lead` (the words before the program it runs, unwrapCommand) that change where its
+ * names come from and where they go (F1-56): `argFile` (-a, --arg-file: read from a file), `slot` (the replace string of
+ * -I, -i, --replace or BSD -J; `{}` when none, the names then go after the words), `split` (false for -0, --null, -d or
+ * --delimiter: names are not split at blanks).
+ */
+function xargsOpts(lead: readonly string[]): { argFile: boolean; slot: string; split: boolean } {
+  const res = { argFile: false, slot: "{}", split: true };
+  let at = -1;
+  for (let k = lead.length - 1; k >= 0 && at < 0; k--) if (progName(lead[k]) === "xargs") at = k;
+  if (at < 0) return res;
+  const words = lead.slice(at + 1);
+  for (let k = 0; k < words.length; k++) {
+    const a = longPrefix(words[k], XARGS_LONGS);
+    if (a === "--") break;
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const name = eq < 0 ? a : a.slice(0, eq);
+      const val = eq < 0 ? undefined : a.slice(eq + 1);
+      if (name === "--arg-file") res.argFile = true;
+      else if (name === "--replace") res.slot = val || "{}";
+      else if (name === "--null" || name === "--delimiter") res.split = false;
+      if (val === undefined && XARGS_VALUE_LONGS.has(name)) k++;
+      continue;
+    }
+    if (!/^-./.test(a)) continue;
+    for (let j = 1; j < a.length; j++) {
+      const c = a[j];
+      const rest = a.slice(j + 1);
+      if (c === "0") {
+        res.split = false;
+        continue;
+      }
+      if (c === "i" || c === "e" || c === "l") {
+        if (c === "i") res.slot = rest || "{}";
+        break;
+      }
+      if (c === "a" || c === "d") {
+        if (c === "a") res.argFile = true;
+        else res.split = false;
+      } else if (c === "I" || c === "J") res.slot = rest || words[k + 1] || "{}";
+      else if (!"LnPsERS".includes(c)) continue;
+      if (!rest) k++;
+      break;
+    }
+  }
+  return res;
+}
+
+/**
+ * Where the names an xargs or parallel reads come from when it is given none as words (F1-56): `file` when they come
+ * from a file or input Align does not read (xargs -a/--arg-file, parallel -a/--arg-file or `::::`, an input
+ * redirection from a file, a heredoc, a descriptor, a here-string holding a variable or a substitution), the words of a
+ * here-string (`xargs sed -i ... <<< <repo>/src/x.ts`, split at blanks, which may make more names than xargs -I does
+ * but never fewer folders; the last input redirection wins, as in the shell), or null when it reads its standard input
+ * as given (the command before it through a pipe, or the shell's own input). `redirects`: the command's redirections,
+ * null for a reading that keeps them in `words`.
+ */
+function feedInput(fedBy: "xargs" | "parallel", lead: readonly string[], args: readonly string[], redirects: readonly ShellRedirect[] | null, words: readonly string[]): string[] | "file" | null {
+  const opts = fedBy === "xargs" ? xargsOpts(lead) : null;
+  if (opts ? opts.argFile : args.some((a) => a === "::::" || a === "-a" || /^--arg-file(?:=|$)/.test(a) || a === "--arg-file-sep")) return "file";
+  if (redirects === null) return words.some((w) => /^0?<(?!\()/.test(w)) ? "file" : null;
+  let last: ShellRedirect | null = null;
+  for (const r of redirects) if (/^0?(?:<<<|<<-|<<|<>|<&|<)$/.test(r.op)) last = r;
+  if (last === null) return null;
+  if (!last.op.endsWith("<<<") || last.target === null || /[$`'"\\]/.test(last.target) || (opts !== null && !opts.split)) return "file";
+  return last.target.split(fedBy === "xargs" ? /\s+/ : /\n/).filter((w) => w !== "");
 }
 
 /** GNU parallel's options that take the next word as their value (`parallel -j 4 sed -i ... ::: f`). */
@@ -780,66 +1077,6 @@ function rawAbsolute(arg: string, cwd: string | null, home: string | null): stri
   return cwd && path.isAbsolute(cwd) ? `${cwd}${path.sep}${arg}` : null;
 }
 
-/** Most links followed while reading one path (the kernel's own limit is about as many). */
-const LINK_HOPS_MAX = 40;
-
-/**
- * Where a write to `raw` (absolute, `..` not yet resolved) lands: each symbolic link along it followed as the kernel
- * follows it, a `..` taken from the folder a link led to, and the part that does not exist yet appended as written.
- * `followLast` false: the last part is not followed (rm, rmdir and mv act on a link itself). Null when Align cannot tell
- * (a link loop, a part it may not read). Reads the file system (lstat and readlink only).
- */
-export function landingPath(raw: string, followLast = true): string | null {
-  if (typeof raw !== "string" || !path.isAbsolute(raw) || raw.includes("\0")) return null;
-  if (followLast) {
-    try {
-      return fs.realpathSync.native(raw);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== "ENOENT" && code !== "ENOTDIR") return null;
-    }
-  }
-  const split = (s: string): string[] => s.split(/[\\/]+/).filter((x) => x !== "" && x !== ".");
-  const root = path.parse(raw).root;
-  let rest = split(raw.slice(root.length));
-  let cur = root;
-  let hops = 0;
-  while (rest.length) {
-    const part = rest.shift() as string;
-    if (part === "..") {
-      cur = path.dirname(cur);
-      continue;
-    }
-    const next = path.join(cur, part);
-    if (!rest.length && !followLast) return next;
-    let st: fs.Stats | undefined;
-    try {
-      st = fs.lstatSync(next, { throwIfNoEntry: false });
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== "ENOTDIR") return null;
-      st = undefined;
-    }
-    // Not there yet: the write creates it (or fails), so the rest lands as written.
-    if (!st) return path.join(next, ...rest);
-    if (st.isSymbolicLink()) {
-      if (++hops > LINK_HOPS_MAX) return null;
-      let target: string;
-      try {
-        target = fs.readlinkSync(next);
-      } catch {
-        return null;
-      }
-      const troot = path.isAbsolute(target) ? path.parse(target).root : "";
-      if (troot) cur = troot;
-      rest = [...split(target.slice(troot.length)), ...rest];
-      continue;
-    }
-    cur = next;
-  }
-  return cur;
-}
-
 /** Whether `real` is a regular file with another name somewhere (a hard link): writing it writes that name too. */
 function hardLinked(real: string): boolean {
   try {
@@ -897,8 +1134,11 @@ interface PathPlace {
   readonly braced?: boolean;
 }
 
-/** The characters that make a path argument something the shell fills in: a variable, a substitution, a glob or a brace list. */
-const UNNAMED_PATH = /[$`*?{}]/;
+/**
+ * The characters that make a path argument something the shell fills in: a variable, a substitution, a glob (`[ab]` too,
+ * F1-38) or a brace list.
+ */
+const UNNAMED_PATH = /[$`*?{}[]/;
 
 /**
  * The capabilities one argument path of a file-writing program needs (none for /tmp and /dev). `home` places a `~/`
@@ -920,10 +1160,11 @@ function pathCaps(
   // A brace list is expanded first, as the shell does, and each path it makes is placed (`tee {<repo>/src/x.ts,
   // /dev/null}` writes <repo>/src/x.ts, R3-35); one too long to expand in full is also told unplaced.
   if (!place.braced && arg.includes("{")) {
-    const forms = braceExpand(arg);
-    if (forms !== null) {
-      for (const f of forms) pathCaps(f, cwd, root, out, home, onWrite, tree, onPath, pathTree, { ...place, braced: true });
-      if (forms.length >= BRACE_WORDS_MAX) {
+    // A list of exactly BRACE_WORDS_MAX words is read in full (braceExpandInfo, F1-3).
+    const info = braceExpandInfo(arg);
+    if (info !== null) {
+      for (const f of info.words) pathCaps(f, cwd, root, out, home, onWrite, tree, onPath, pathTree, { ...place, braced: true });
+      if (info.truncated) {
         out.add("edit_code");
         place.unplaced?.("edit_code");
       }
@@ -938,6 +1179,13 @@ function pathCaps(
       if (lex !== null) onPath(path.resolve(lex), pathTree);
     }
     if (onWrite) placePattern(arg, cwd, home, onWrite, place.patternTree ?? (tree || place.intoTree === true), place.carry === true);
+    // In a git directory (`cp /tmp/m .git/refs/heads/mai?`, `cp /tmp/m .git/refs/head?/main`): the files it may name
+    // under the literal folder before the pattern, main's ref among them, rated as folderWriteCaps rates them (F1-39).
+    const git = patternGitFolder(arg, cwd, home, place.branches);
+    if (git !== null) {
+      out.add(git.cap);
+      onWrite?.(git.at, git.cap, true);
+    }
     return;
   }
   const tilde = arg === "~" || arg.startsWith("~/");
@@ -997,6 +1245,24 @@ function placePattern(arg: string, cwd: string | null, home: string | null, onWr
     return;
   }
   onWrite(real ?? abs, "edit_code", tree || deep, carry);
+}
+
+/**
+ * For a path the shell fills in (a glob, a bracket expression, a brace list or a variable after a literal folder): the
+ * capability gitFolderCap gives the literal folder before the pattern when that folder is in a git directory, and the
+ * folder (links followed), or null outside one or for a path that starts with a variable (F1-39).
+ */
+function patternGitFolder(arg: string, cwd: string | null, home: string | null, branches: readonly string[] | null | undefined): { cap: Capability; at: string } | null {
+  const k = arg.search(UNNAMED_PATH);
+  if (k < 0 || (k === 0 && (arg[0] === "$" || arg[0] === "`"))) return null;
+  const head = arg.slice(0, k);
+  const cut = head.lastIndexOf("/");
+  if (cut < 0 && head.startsWith("~")) return null;
+  const raw = rawAbsolute(cut < 0 ? "." : head.slice(0, cut + 1), cwd, home);
+  if (raw === null) return null;
+  const at = landingPath(raw) ?? path.resolve(raw);
+  const cap = gitFolderCap(at, branches);
+  return cap === null ? null : { cap, at };
 }
 
 /**
@@ -1072,15 +1338,25 @@ const DELETERS: ReadonlySet<string> = new Set(["rm", "rmdir", "unlink", "shred"]
 const TARGET_DIR_WRITERS: ReadonlySet<string> = new Set(["cp", "mv", "ln", "install"]);
 
 /**
- * The destination folder named by -t / --target-directory (also `-tDIR`, `--target-directory=DIR`, and a short group
- * ending in t, `-Rt DIR`), or null. `attached`: the value is inside the option word, so it is not among the plain words.
+ * Whether `name` (an option word before any `=`) is --target-directory as GNU getopt reads it: the option or any prefix
+ * of it from `--t`, which is unambiguous for cp, mv, ln and install (F1-23).
+ */
+function targetDirOption(name: string): boolean {
+  return name.length >= 3 && "--target-directory".startsWith(name);
+}
+
+/**
+ * The destination folder named by -t / --target-directory (also `-tDIR`, `--target-directory=DIR`, a prefix of the
+ * long option such as `--target-dir DIR`, and a short group ending in t, `-Rt DIR`), or null. `attached`: the value is
+ * inside the option word, so it is not among the plain words.
  */
 function targetDirectory(args: readonly string[]): { dir: string; attached: boolean } | null {
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--") return null;
-    if (a === "-t" || a === "--target-directory" || /^-[a-zA-Z]+t$/.test(a)) return args[i + 1] !== undefined ? { dir: args[i + 1], attached: false } : null;
-    if (a.startsWith("--target-directory=")) return { dir: a.slice("--target-directory=".length), attached: true };
+    if (a === "-t" || targetDirOption(a) || /^-[a-zA-Z]+t$/.test(a)) return args[i + 1] !== undefined ? { dir: args[i + 1], attached: false } : null;
+    const eq = a.indexOf("=");
+    if (eq > 0 && targetDirOption(a.slice(0, eq))) return { dir: a.slice(eq + 1), attached: true };
     if (/^-t./.test(a)) return { dir: a.slice(2), attached: true };
   }
   return null;
@@ -1133,7 +1409,8 @@ function lnLinkFolder(
   const raw = absOf(word);
   if (raw === null) return null;
   const opts = args.filter((a) => /^-[a-zA-Z]+$/.test(a)).map((a) => a.slice(1)).join("");
-  const noTarget = opts.includes("T") || args.includes("--no-target-directory") || (platform !== "linux" && opts.includes("F"));
+  // GNU ln reads any unambiguous prefix of a long option: `--no-t` already names --no-target-directory (F1-67).
+  const noTarget = opts.includes("T") || args.some((a) => a.length >= 6 && "--no-target-directory".startsWith(a)) || (platform !== "linux" && opts.includes("F"));
   const noDeref = opts.includes("n") || opts.includes("h") || args.some((a) => a.startsWith("--no-d") && "--no-dereference".startsWith(a));
   if (!noTarget) {
     if (/[\\/]$/.test(word)) return raw.replace(/[\\/]+$/, "") || raw;
@@ -1180,13 +1457,26 @@ function linkSourceFolder(word: string, cwd: string | null, home: string | null)
   return real !== null && isFolder(real);
 }
 
-/** Where a `cd` or `git -C` word leads from `from`, or null when Align cannot follow it (a variable, `-`, no base). */
+/**
+ * Where a `cd`, `git -C`, `--git-dir` or `--work-tree` word leads from `from`, or null when Align cannot follow it (a
+ * variable, `-`, no base). `~+` is the shell's folder; `~-` (OLDPWD), `~N`, `~+N` and `~-N` (the folder stack) and
+ * `~name` (another user's home) are folders Align does not know, never a folder of that name here (F1-22).
+ */
 function followDir(word: string | undefined, from: string | null, home: string | null): string | null {
   if (word === undefined) return home;
   if (word === "-" || /[$`*?{}]/.test(word)) return null;
-  if (word === "~" || word.startsWith("~/")) return home ? path.join(home, word.slice(1)) : null;
-  if (path.isAbsolute(word)) return path.resolve(word);
-  return from ? path.resolve(from, word) : null;
+  // The folder as written, joined but not yet normalized (a bracket glob is read before a `..` after it).
+  let joined: string | null;
+  if (word === "~" || word.startsWith("~/")) joined = home ? `${home}${word.slice(1)}` : null;
+  else if (word === "~+" || word.startsWith("~+/")) joined = from ? `${from}${word.slice(2)}` : null;
+  else if (word.startsWith("~")) joined = null;
+  else if (path.isAbsolute(word)) joined = word;
+  else joined = from ? `${from}${path.sep}${word}` : null;
+  if (joined === null) return null;
+  // A bracket glob (`cd app/[slug]`, `git -C /work/[ab]`) is followed only when it matches nothing on disk, so the
+  // shell keeps it as written whether or not it was quoted (bracketKeptAsWritten, F1-38).
+  if (BRACKET_GLOB.test(word) && !bracketKeptAsWritten(joined)) return null;
+  return path.resolve(joined);
 }
 
 interface ShellState {
@@ -1206,6 +1496,22 @@ interface ShellState {
    * they lead to (the source's real path): a `cd` or `git -C` into the new name goes there (R3-38).
    */
   links?: Map<string, string>;
+  /**
+   * Set by capabilitiesOf for a command with nested texts or substitutions: the folder each command holding one runs
+   * in is added (null for a folder Align cannot follow), in the text itself and in the texts eval and source run in
+   * this shell, so capabilitiesOf reads every nested text from each of them (F1-31). At most PLACES_MAX folders; past
+   * that, null.
+   */
+  places?: Set<string | null>;
+}
+
+/** How many folders ShellState.places holds before it adds null instead (a folder Align no longer tells apart). */
+const PLACES_MAX = 8;
+
+/** Add `folder` to a places set, or null once it holds PLACES_MAX folders. */
+function notePlace(places: Set<string | null>, folder: string | null): void {
+  if (places.has(folder)) return;
+  places.add(places.size >= PLACES_MAX ? null : folder);
 }
 
 /** An assignment that moves git to another repository or work tree. */
@@ -1282,13 +1588,29 @@ function branchIn(folder: string | null): string | null {
   }
 }
 
+/** GNU xargs' long options, for the unique prefixes getopt accepts (`--max-a` is --max-args). */
+const XARGS_LONGS: readonly string[] = [
+  "--null", "--arg-file", "--delimiter", "--eof", "--replace", "--max-lines", "--max-args", "--open-tty", "--interactive", "--no-run-if-empty",
+  "--max-chars", "--verbose", "--show-limits", "--exit", "--max-procs", "--process-slot-var", "--version", "--help",
+];
+
+/** A long option `a` written out in full when it is a unique prefix of one of `longs` (`=value` kept); as given otherwise. */
+function longPrefix(a: string, longs: readonly string[] | undefined): string {
+  if (!longs || !a.startsWith("--") || a === "--") return a;
+  const eq = a.indexOf("=");
+  const name = eq < 0 ? a : a.slice(0, eq);
+  if (longs.includes(name)) return a;
+  const hits = longs.filter((o) => o.startsWith(name));
+  return hits.length === 1 ? hits[0] + (eq < 0 ? "" : a.slice(eq)) : a;
+}
+
 /**
  * Wrappers whose options come before the program they run: the options that take a value, the ones that move the
  * program to another folder (`env -C dir`, `sudo -D dir`, as the outbound reader's CHDIR_OPTIONS), and how many leading
  * durations they take (`timeout 60`). programSplit drops only the wrapper word of env, sudo, doas, nice, time, exec,
  * command, nohup and xargs; timeout, stdbuf, ionice, caffeinate, chronic and genv it does not know.
  */
-const OPTION_WRAPPERS: Readonly<Record<string, { readonly values: ReadonlySet<string>; readonly chdir?: ReadonlySet<string>; readonly durations?: number }>> = {
+const OPTION_WRAPPERS: Readonly<Record<string, { readonly values: ReadonlySet<string>; readonly chdir?: ReadonlySet<string>; readonly durations?: number; readonly longs?: readonly string[] }>> = {
   env: { values: new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]), chdir: new Set(["-C", "--chdir"]) },
   genv: { values: new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]), chdir: new Set(["-C", "--chdir"]) },
   sudo: {
@@ -1301,7 +1623,13 @@ const OPTION_WRAPPERS: Readonly<Record<string, { readonly values: ReadonlySet<st
   exec: { values: new Set(["-a"]) },
   command: { values: new Set() },
   nohup: { values: new Set() },
-  xargs: { values: new Set(["-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a"]) },
+  // GNU xargs' long options that require a value take the next word (`xargs --max-args 1 sed -i ...`, F1-59); --eof,
+  // --replace and --max-lines take one only after `=`. A unique prefix names its option (`--max-a 1`). BSD xargs (macOS)
+  // also takes a value after -J, -R and -S.
+  xargs: {
+    values: new Set(["-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a", "-J", "-R", "-S", "--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars", "--process-slot-var"]),
+    longs: XARGS_LONGS,
+  },
   timeout: { values: new Set(["-s", "--signal", "-k", "--kill-after"]), durations: 1 },
   gtimeout: { values: new Set(["-s", "--signal", "-k", "--kill-after"]), durations: 1 },
   stdbuf: { values: new Set(["-i", "-o", "-e"]) },
@@ -1359,7 +1687,7 @@ function unwrapCommand(all: readonly string[]): { lead: string[]; words: string[
           continue;
         }
         if (t.startsWith("--")) {
-          i += spec.values.has(t) ? 2 : 1;
+          i += spec.values.has(longPrefix(t, spec.longs)) ? 2 : 1;
           continue;
         }
         // A short cluster (`-iC dir`, `-Cdir`, `-Eu root`): a value letter takes the rest of the cluster, or the next
@@ -1487,6 +1815,19 @@ function gitCaps(args: readonly string[], ctx: CapabilityContext, st: ShellState
     if (p) ctx.onWrite?.(p, "git_local");
     else if (envMoved) ctx.onUnplaced?.("git_local");
   };
+  if (sub === "config") {
+    // A file-scoped configuration write belongs to the repository containing that file.
+    for (let j = 0; j < rest.length && rest[j] !== "--"; j++) {
+      const option = rest[j];
+      const file = option === "-f" || option === "--file" ? rest[++j] :
+        option.startsWith("--file=") ? option.slice(7) : option.startsWith("-f") ? option.slice(2) : null;
+      if (file == null || file === "-") continue;
+      const raw = rawAbsolute(file, at, home);
+      const target = raw && !/[$`]/.test(raw) ? landingPath(raw) : null;
+      if (target) local(path.dirname(target));
+      else ctx.onUnplaced?.("git_local");
+    }
+  }
   local(repoAt);
   if (treeAt !== repoAt) local(treeAt);
   if (treeAt && ctx.onPath) for (const p of gitPaths(sub, rest, treeAt)) ctx.onPath(path.resolve(treeAt, p), true);
@@ -1494,7 +1835,8 @@ function gitCaps(args: readonly string[], ctx: CapabilityContext, st: ShellState
   const refs = branchMoves(sub, rest, treeAt ?? at ?? dir, configs);
   // A branch the command names and moves (`git checkout -B main x`, `git fetch . x:main`): git_main when it is a
   // protected branch, or one Align cannot read (a variable), in the repository where the command runs.
-  if (refs.names.some((n) => !n || /[$`*?{}]/.test(n) || branchProtected(n, list))) {
+  const free = ctx.unsureBranchFree === true;
+  if (refs.names.some((n) => (!n || /[$`*?{}[]/.test(n) ? !free : branchProtected(n, list)))) {
     out.add("git_main");
     placeCap(ctx, repoAt, moved, "git_main");
   }
@@ -1505,9 +1847,11 @@ function gitCaps(args: readonly string[], ctx: CapabilityContext, st: ShellState
     // files): `cd ../<main checkout> && git commit` from a feature worktree commits on main. Unknown after
     // --git-dir/--work-tree or GIT_DIR (placed in that repository), after a checkout or switch earlier in the line, and
     // in a folder Align cannot place or read.
-    const onProtected = (b: string | null): boolean => !b || branchProtected(b, list);
-    const here = st.branchUnknown || onProtected(ctx.git_branch || null);
-    const there = moved && (st.branchUnknown || envMoved || onProtected(branchIn(repoAt)));
+    // `free` (unsureBranchFree): only a branch Align knows is protected counts.
+    const onProtected = (b: string | null): boolean => (!b ? !free : branchProtected(b, list));
+    const unknown = !free && st.branchUnknown;
+    const here = unknown || (!(free && st.branchUnknown) && onProtected(ctx.git_branch || null));
+    const there = moved && (unknown || (!free && envMoved) || (!(free && (st.branchUnknown || envMoved)) && onProtected(branchIn(repoAt))));
     if (here || there) out.add("git_main");
     if (there) placeCap(ctx, repoAt, moved, "git_main");
     else if (here && !moved && repoAt) ctx.onWrite?.(repoAt, "git_main");
@@ -1547,7 +1891,9 @@ const INLINE_DEPTH_MAX = 4;
  * the folder the line leaves later commands in (after its `cd`s), as its first reading follows them; null when Align
  * cannot follow one. `depth`: how many `eval` or wrapper texts this one is read inside.
  */
-function shellTextCaps(text: string, ctx: CapabilityContext, st: ShellState, out: Set<Capability>, start: string | null = ctx.cwd ?? null, depth = 0): string | null {
+function shellTextCaps(
+  text: string, ctx: CapabilityContext, st: ShellState, out: Set<Capability>, start: string | null = ctx.cwd ?? null, depth = 0, stack: DirStack | null = null,
+): string | null {
   const root = ctx.repo_root ?? null;
   const home = ctx.home ?? null;
   // A Windows machine, or a line that looks like Windows text: cmd.exe's and PowerShell's short writer names count.
@@ -1561,22 +1907,38 @@ function shellTextCaps(text: string, ctx: CapabilityContext, st: ShellState, out
   // and `builtin`, so `if true; then git commit; fi` reads `git commit`.
   // What each `source` or `.` command of the line runs in this shell, in order (a reading splits `. <(...)` at `<(`).
   const sourced = sourcedTexts(text);
+  // The pushd stack (cdStep, F1-28): an eval or sourced text moves its caller's (the first reading's folder is the one
+  // returned, so that reading changes it); every other reading starts from a copy.
+  const stackAtStart = stack ? copyDirStack(stack) : null;
+  let readingNo = 0;
   for (const reading of gateReadings(text)) {
     // The folder each segment runs in: the call's cwd, moved by each `cd` Align can follow (null after one it cannot).
     let folder = start;
+    const dirStack = readingNo++ === 0 && stack ? stack : stackAtStart ? copyDirStack(stackAtStart) : newDirStack();
     let sourcedNext = 0;
+    // A reading that sees a different number of source commands than sourcedTexts lists cannot tell which text each
+    // runs: it reads none of them, so each leaves the folder unknown (F1-33).
+    const readingSourced = sourced.length && sourceSegments(reading) !== sourced.length ? [] : sourced;
     // `for NAME in WORDS`: a later `$NAME` path is each of the words (R2-18).
     const loops = new Map<string, string[]>();
-    // The command before this one and its folder: what an xargs or parallel after it may be fed (R3-36).
-    let prev: { words: string[]; cwd: string | null } | null = null;
-    let current: { words: string[]; cwd: string | null } | null = null;
-    for (const seg of reading.segs) {
+    // The command before this one and its folder: what an xargs or parallel after it may be fed (R3-36). `chain` holds
+    // every command before this one, in order, for a feed read back through line filters (fedNames, F1-34).
+    // `piped`: the command reads the one before it through a pipe (GateReading.piped, F1-56).
+    let prev: { words: string[]; cwd: string | null; piped: boolean } | null = null;
+    let current: { words: string[]; cwd: string | null; piped: boolean } | null = null;
+    const chain: { words: string[]; cwd: string | null; piped: boolean }[] = [];
+    for (let segNo = 0; segNo < reading.segs.length; segNo++) {
+      const seg = reading.segs[segNo];
       prev = current;
+      if (current !== null) chain.push(current);
       current = null;
+      // A command holding a nested text or a substitution runs it from this folder (capabilitiesOf, F1-31).
+      if (st.places && (nestedCommandsInfo(seg).texts.length || substitutionTexts(seg).texts.length)) notePlace(st.places, folder);
       // The words without their redirections (`cd <dir>>/dev/null`, `cd 2>/dev/null <dir>`, `touch src/a.ts>/dev/null`):
       // a redirection is neither the folder nor a path the program writes (R3-32). shellWriteInfo reads its target.
-      const all = reading.split ? reading.split(seg).words : reading.words(seg);
-      current = { words: all, cwd: folder };
+      const splitSeg = reading.split ? reading.split(seg) : null;
+      const all = splitSeg ? splitSeg.words : reading.words(seg);
+      current = { words: all, cwd: folder, piped: reading.piped?.[segNo] === true };
       // unwrapCommand: the program after assignments, wrappers (with their options) and reserved words, with a brace
       // word in its place expanded (`{git,push,origin,main}`); `lead` holds what came before it (`GIT_DIR=x git ...`),
       // `chdir` the folders `env -C` and `sudo -D` move the program to (R2-13).
@@ -1597,10 +1959,11 @@ function shellTextCaps(text: string, ctx: CapabilityContext, st: ShellState, out
         // `pushd +1`, zsh's two-operand cd, a CDPATH name) leaves the folder unknown, so later writes and commits are
         // reported unplaced instead of placed in the starting repository (R3-13, R3-32).
         if (!chdir.length) {
-          // On a Windows line cmd's `/d` drive switch is no operand.
-          const op = cdOperand(prog, windowsLine ? args.filter((a) => !/^\/d$/i.test(a)) : args, st.cdpath === true);
-          // Into a link made earlier in the call (`ln -s ../<repo> x && cd x`): where the link leads (R3-38).
-          folder = op === null ? null : op === "stay" ? cwd : op === "home" ? home : throughLinks(followDir(op.word, cwd, home), st);
+          // On a Windows line cmd's `/d` drive switch is no operand. A popd goes back to the folder a pushd of the line
+          // saved (cdStep, F1-28). Into a link made earlier in the call (`ln -s ../<repo> x && cd x`): where the link
+          // leads (R3-38).
+          const cdArgs = windowsLine ? args.filter((a) => !/^\/d$/i.test(a)) : args;
+          folder = cdStep(prog, cdArgs, st.cdpath === true, cwd, home, dirStack, (w, at) => throughLinks(followDir(w, at, home), st));
         }
         out.add("run_local");
         continue;
@@ -1615,8 +1978,11 @@ function shellTextCaps(text: string, ctx: CapabilityContext, st: ShellState, out
       // <repo> && git commit`), so the text is read here, in order, from this folder (R2-13).
       if (prog === "eval") {
         out.add("run_local");
-        if (depth < INLINE_DEPTH_MAX && args.length) folder = shellTextCaps(args.join(" "), ctx, st, out, cwd, depth + 1);
-        else folder = null;
+        if (depth < INLINE_DEPTH_MAX && args.length) folder = shellTextCaps(args.join(" "), ctx, st, out, cwd, depth + 1, dirStack);
+        else {
+          folder = null;
+          dirStack.lost = true;
+        }
         continue;
       }
       // source and `.` of stdin (a here-string, heredoc or static pipe) or of a static `<(...)` run that text in this
@@ -1624,9 +1990,11 @@ function shellTextCaps(text: string, ctx: CapabilityContext, st: ShellState, out
       // cannot read leaves the folder unknown. A script file on disk is not read (Known limits 7).
       if (prog === "source" || prog === ".") {
         out.add("run_local");
-        const body = sourcedNext < sourced.length ? sourced[sourcedNext++] : null;
-        if (body === null) folder = null;
-        else if (body !== undefined && body.trim()) folder = depth < INLINE_DEPTH_MAX ? shellTextCaps(body, ctx, st, out, cwd, depth + 1) : null;
+        const body = sourcedNext < readingSourced.length ? readingSourced[sourcedNext++] : null;
+        if (body === null) {
+          folder = null;
+          dirStack.lost = true;
+        } else if (body !== undefined && body.trim()) folder = depth < INLINE_DEPTH_MAX ? shellTextCaps(body, ctx, st, out, cwd, depth + 1, dirStack) : null;
         continue;
       }
       const gitLead = lead.some((a) => GIT_ENV.test(a));
@@ -1673,6 +2041,8 @@ function shellTextCaps(text: string, ctx: CapabilityContext, st: ShellState, out
       // find -exec handing what it matches to a writer (`find <repo> -name x.ts -exec sed -i ... {} +`) may write
       // anything under each folder it starts from (R3-36).
       if ((prog === "find" || prog === "gfind") && findExecWrites(args)) for (const r of findRoots(args)) folderWriteCaps(r, cwd, ctx, out, true);
+      // fd -x/-X handing what it finds to a writer (`fd x.ts <repo> -x sed -i ...`), likewise (F1-59).
+      if ((prog === "fd" || prog === "fdfind") && fdExecWrites(args)) for (const r of fdRead(args).roots) folderWriteCaps(r, cwd, ctx, out, true);
       // A writer fed names by xargs or parallel (`grep -rl x <repo>/src | xargs sed -i ...`) writes what the command
       // before it printed: under its roots when Align can read them, else somewhere it cannot place (R3-36).
       const fedBy = lead.some((w) => progName(w) === "xargs") ? "xargs" : prog === "parallel" ? "parallel" : null;
@@ -1683,9 +2053,15 @@ function shellTextCaps(text: string, ctx: CapabilityContext, st: ShellState, out
         if (fedBy === "parallel") while (first < args.length && args[first].startsWith("-")) first += PARALLEL_VALUES.has(args[first]) ? 2 : 1;
         const cmd = fedBy === "parallel" ? args.slice(first, cut < 0 ? args.length : cut) : toks;
         const given = fedBy === "parallel" && cut >= 0 ? args.slice(cut + 1).filter((a) => a !== ":::") : null;
-        if (writesGivenFiles(cmd)) {
-          const from = given !== null ? { tree: [], files: given } : prev === null ? null : producerRoots(prev.words);
-          const base = given !== null ? cwd : prev?.cwd ?? null;
+        if (writesGivenFiles(cmd, fedBy === "xargs" ? xargsOpts(lead).slot : "{}")) {
+          // Its names (F1-56): parallel's `:::` words; else a here-string's words, or a file or input Align does not
+          // read (feedInput); else what the command before it printed, only when it reads that one through a pipe (`echo
+          // hi; xargs ...` reads the shell's own input, which Align cannot place).
+          const input = given !== null ? given : feedInput(fedBy, lead, args.includes("::::") ? [...args.slice(0, first), "::::"] : args.slice(0, first), splitSeg ? splitSeg.redirects : null, all);
+          const fed = Array.isArray(input)
+            ? { from: { tree: [], files: input }, base: cwd }
+            : input === null && prev !== null && current.piped ? fedNames(chain) : { from: null, base: null };
+          const { from, base } = fed;
           if (from === null) {
             out.add("edit_code");
             ctx.onUnplaced?.("edit_code");
@@ -1830,8 +2206,10 @@ function shellTextCaps(text: string, ctx: CapabilityContext, st: ShellState, out
           });
         });
         // A recursive copy of a folder by name into a folder writes <dest>/<name>: when that is an existing folder (a
-        // repository of the same name), the copy writes anything under it (R2-6).
-        if (ctx.onWrite && recursive && !links && COPY_WRITERS.has(prog) && paths.length >= 2 && destAt >= 0) {
+        // repository of the same name), the copy writes anything under it (R2-6). One in a git directory may hold main's
+        // ref (`cp -R /tmp/heads .git/refs/` merges into refs/heads): rated as gitFolderCap rates it, with or without
+        // anyone told where writes land (F1-39).
+        if (recursive && !links && COPY_WRITERS.has(prog) && paths.length >= 2 && destAt >= 0) {
           const destWord = paths[destAt];
           const base = cwd ?? null;
           const unplaceable = UNNAMED_PATH.test(destWord) || (base === null && !path.isAbsolute(destWord) && !destWord.startsWith("~/"));
@@ -1841,7 +2219,10 @@ function shellTextCaps(text: string, ctx: CapabilityContext, st: ShellState, out
             for (const src of sources) {
               if (UNNAMED_PATH.test(src) || /[\\/]$/.test(src)) continue;
               const inside = path.join(destReal, path.basename(src));
-              if (isFolder(inside)) ctx.onWrite(inside, "edit_code", true);
+              if (!isFolder(inside)) continue;
+              const git = gitFolderCap(inside, ctx.protectedBranches);
+              if (git !== null) out.add(git);
+              ctx.onWrite?.(inside, git ?? "edit_code", true);
             }
           }
         }
@@ -1850,7 +2231,7 @@ function shellTextCaps(text: string, ctx: CapabilityContext, st: ShellState, out
         if (ctx.onPath && paths.length >= 2 && !moveTarget && (prog === "mv" || COPY_WRITERS.has(prog))) {
           const dest = paths[paths.length - 1];
           const base = cwd ?? ctx.cwd ?? null;
-          const destAbs = /[$`*?{}]/.test(dest) ? null : rawAbsolute(dest, base, home);
+          const destAbs = /[$`*?{}[]/.test(dest) ? null : rawAbsolute(dest, base, home);
           if (destAbs !== null && (/[\\/]$/.test(dest) || isFolder(destAbs))) {
             for (const src of paths.slice(0, -1)) {
               if (!/[$`]/.test(src)) ctx.onPath(path.join(path.resolve(destAbs), path.basename(src)), prog === "mv" || recursive);
@@ -1860,7 +2241,7 @@ function shellTextCaps(text: string, ctx: CapabilityContext, st: ShellState, out
         continue;
       }
       // perl -i and ruby -i edit the files they name in place: each is placed, a git file rated as one (R3-36, R3-39).
-      if ((prog === "perl" || prog === "ruby") && args.some((a) => /^-[a-zA-Z]*i/.test(a))) {
+      if ((prog === "perl" || prog === "ruby") && inPlaceEdits(prog, args)) {
         out.add("edit_code");
         for (const p of inPlaceOperands(prog, args)) {
           const placed = cwd !== null || path.isAbsolute(p) || p === "~" || p.startsWith("~/");
@@ -1925,7 +2306,10 @@ function shellTextCaps(text: string, ctx: CapabilityContext, st: ShellState, out
   }
   // A redirection, tee or sed -i into a file Align cannot name (`> "$OUT"`, `tee src/*.ts`, `sed -i s/a/b/ "$f"`) may
   // write any file: it needs edit_code, as a file writer given such a path does (pathCaps).
-  if (writes.unknown > 0) out.add("edit_code");
+  if (writes.unknown > 0) {
+    ctx.onUnread?.("unresolved file destination");
+    out.add("edit_code");
+  }
   return endFolder === undefined ? start : endFolder;
 }
 
@@ -1935,11 +2319,44 @@ function shellTextCaps(text: string, ctx: CapabilityContext, st: ShellState, out
  * folder), reported at the folder itself (`tree`: the write may reach anything under it, a repository inside it
  * included); not placed when Align cannot follow the folder (edits are not reported unplaced, as for pathCaps).
  */
-function folderWriteCaps(dir: string | undefined, cwd: string | null, ctx: CapabilityContext, out: Set<Capability>, tree: boolean, lease = true): void {
+function folderWriteCaps(dir: string | undefined, cwd: string | null, ctx: CapabilityContext, out: Set<Capability>, tree: boolean, lease = true, braced = false): void {
   const home = ctx.home ?? null;
+  // A folder the shell fills in (F1-35): a brace list is expanded and each folder it makes is written, as pathCaps
+  // does; a glob, a bracket expression or a variable after a literal folder (`find src/*/ -delete`, `tar -xf a.tar -C
+  // src/[ab]`, `prettier --write "src/$d"`) is placed at the literal folder before it, as a write of everything under
+  // it (placePattern). One that starts with a variable is not placed (Known limits 7).
+  if (dir !== undefined && dir !== "" && UNNAMED_PATH.test(dir)) {
+    if (!braced && dir.includes("{")) {
+      const info = braceExpandInfo(dir);
+      if (info !== null) {
+        for (const d of info.words) folderWriteCaps(d, cwd, ctx, out, tree, lease, true);
+        if (info.truncated) out.add("edit_code");
+        return;
+      }
+    }
+    out.add("edit_code");
+    if (/^[$`]/.test(dir)) return;
+    if (ctx.onWrite) placePattern(dir, cwd, home, ctx.onWrite, true, false);
+    // Into a git directory (`find .git/refs/* -delete`): the refs under the literal folder, main's among them (R3-39).
+    const head = dir.slice(0, dir.search(UNNAMED_PATH));
+    const cut = head.lastIndexOf("/");
+    const lit = cut < 0 ? (head.startsWith("~") ? null : rawAbsolute(".", cwd, home)) : rawAbsolute(head.slice(0, cut + 1), cwd, home);
+    const litReal = lit === null ? null : (landingPath(lit) ?? path.resolve(lit));
+    const git = litReal === null ? null : gitFolderCap(litReal, ctx.protectedBranches);
+    if (git !== null) {
+      out.add(git);
+      ctx.onWrite?.(litReal!, git, true);
+    }
+    // A glob is reported to the lease reader as written, wildcards and all (pathCaps).
+    if (lease && !/[$`]/.test(dir)) {
+      const lex = rawAbsolute(dir, cwd, home);
+      if (lex !== null) ctx.onPath?.(path.resolve(lex), true);
+    }
+    return;
+  }
   const lexical = dir === undefined ? cwd : dir === "" ? null : followDir(dir, cwd, home);
   // The folder its links lead to (a temp folder that links into a repository is that repository: R1-20).
-  const raw = lexical === null ? null : dir === undefined || dir === "" ? lexical : /[$`*?{}]/.test(dir) ? null : rawAbsolute(dir, cwd, home) ?? lexical;
+  const raw = lexical === null ? null : dir === undefined || dir === "" ? lexical : rawAbsolute(dir, cwd, home) ?? lexical;
   const real = raw === null ? null : landingPath(raw);
   if (lexical !== null && DEV_PATH.test(lexical)) return;
   // A temp folder needs nothing, but a write that may reach anything under it is still checked against the
@@ -2008,6 +2425,10 @@ const MCP_WRITE_VERBS = /(^|_)(write|edit|create|delete|remove|move|rename|patch
  * commit a `cd` or `-C` moved; otherwise pure.
  */
 export function capabilitiesOf(items: readonly ToolItem[], outbound: readonly OutboundCall[], ctx: CapabilityContext): ReadonlySet<Capability> {
+  return withLandingPaths(() => capabilitiesRun(items, outbound, ctx));
+}
+
+function capabilitiesRun(items: readonly ToolItem[], outbound: readonly OutboundCall[], ctx: CapabilityContext): ReadonlySet<Capability> {
   const out = new Set<Capability>();
   const st: ShellState = { branchUnknown: false };
   const dctx = {
@@ -2052,21 +2473,34 @@ export function capabilitiesOf(items: readonly ToolItem[], outbound: readonly Ou
           out.add("run_local");
           break;
         }
-        shellTextCaps(text, ctx, st, out);
-        // A nested command (bash -c '...') may run after a `cd` in the outer text: its relative writes are not placed.
+        // A nested command (bash -c '...') and a command substitution (`echo "$(git commit -am x)"`, backticks, which
+        // runs before the command that holds it) run in the folder of the command holding them. The text is read with
+        // ShellState.places set, so the folder each such command runs in is noted as the shell itself follows it (a
+        // quoted, escaped, eval'd or sourced cd included), and each nested text is then read from every one of those
+        // folders and from the call's own (F1-31). Nested texts come outermost first, so one inside another is read
+        // from the folders the outer one moved to as well. A folder Align cannot follow is read as null: relative
+        // writes there are not placed (edits are not reported unplaced, Known limits 7), a commit or push is.
         const nested = nestedCommandsInfo(text);
-        const outerMoves = /(?:^|[\s;&|(])(?:cd|pushd|popd|chdir)\b/.test(text);
-        for (const t of nested.texts) shellTextCaps(t, ctx, st, out, outerMoves ? null : ctx.cwd ?? null);
-        // A command substitution runs before the command that holds it (`echo "$(git commit -am x)"`, backticks): its
-        // text is read like a nested one, in the outer text and in every nested text.
         let subsTruncated = false;
         const subs = new Set<string>();
+        // A heredoc body whose delimiter is quoted is data bash never expands: when every heredoc of a text was placed,
+        // its code spans and template literals are no command (quotedBodies: false, as the Proof Gate reads it; F1-43).
         for (const t of [text, ...nested.texts]) {
-          const s = substitutionTexts(t);
+          const s = substitutionTexts(t, { quotedBodies: false });
           if (s.truncated) subsTruncated = true;
           for (const inner of s.texts) subs.add(inner);
         }
-        for (const t of subs) shellTextCaps(t, ctx, st, out, outerMoves ? null : ctx.cwd ?? null);
+        const start = ctx.cwd ?? null;
+        const places = new Set<string | null>([start]);
+        if (nested.texts.length || subs.size) st.places = places;
+        try {
+          shellTextCaps(text, ctx, st, out);
+          for (const t of nested.texts) for (const p of [...places]) shellTextCaps(t, ctx, st, out, p);
+          for (const t of subs) for (const p of [...places]) shellTextCaps(t, ctx, st, out, p);
+        } finally {
+          st.places = undefined;
+        }
+        if (nested.truncated || nested.crowded || subsTruncated) ctx.onUnread?.("nested command limit");
         if (nested.truncated || subsTruncated) {
           out.add("edit_code");
           out.add("git_local");
@@ -2214,6 +2648,18 @@ export function modeDenyText(r: Pick<ModeRow, "scope" | "mode" | "allow_docs"> &
     default:
       return `${head} ${ask}`;
   }
+}
+
+/**
+ * modeDenyText for a git_main refusal of a commit whose folder or branch Align could not tell (capabilitiesOf with
+ * unsureBranchFree, F1-57): a sentence saying so follows its first, so the agent is not told it commits to a protected
+ * branch when Align only could not see the branch. Pure.
+ */
+export function branchUnsureText(text: string): string {
+  const cut = text.indexOf(" is not allowed. ");
+  if (cut < 0) return text;
+  const at = cut + " is not allowed.".length;
+  return `${text.slice(0, at)} Align cannot tell which folder or branch a commit in this command runs in (after a cd, source or eval it cannot follow, a checkout earlier in the line, or --git-dir), so it reads it as a protected branch; run the commit as a command of its own.${text.slice(at)}`;
 }
 
 /**
@@ -2455,15 +2901,20 @@ export function strictLaunchText(mode: ModeName, program: string): string {
 }
 
 /**
- * Whether a shell command line runs `align supervise steer` or `align supervise wake`, and which (D50): in the forms
- * modes.ts laneCreateCommand reads `align lane create` (the align binary, npx and the package name, a path to the align
- * script, a node runner of cli.ts). Null when it runs neither. Text only and best effort (Known limits 7): the mission
- * guard refuses such a command from a session under strictLocalRow, as it refuses `align lane create`.
+ * Whether a shell command line runs `align supervise steer` or `align supervise wake`, and which (D50): read from its
+ * shell words as the CLI receives them (guard-text.ts alignCommandArgs: quotes and backslashes removed, the align
+ * binary, align.cmd or align.exe, npx and versioned package specs, the package runners, a path to the align script, a
+ * node runner of cli.ts, and nested texts), as modes.ts laneCreateCommand reads `align lane create`. A mention in
+ * another program's words (`grep -rn "align supervise steer" docs`, a commit message) is not one (F1-14). Null when it
+ * runs neither. Best effort (Known limits 7): the mission guard refuses such a command from a session under
+ * strictLocalRow, as it refuses `align lane create`.
  */
 export function supervisorSteerCommand(text: string): "steer" | "wake" | null {
-  if (typeof text !== "string") return null;
-  const m = /(?:^|[^A-Za-z0-9_.-])(?:align(?:-agent)?|cli)(?:\.[cm]?[jt]s)?['"]?\s+supervise\s+(steer|wake)(?![A-Za-z0-9_-])/.exec(text);
-  return m ? (m[1] as "steer" | "wake") : null;
+  for (const args of alignCommandArgs(text)) {
+    const [a0, a1] = alignPositionals(args);
+    if (a0 === "supervise" && (a1 === "steer" || a1 === "wake")) return a1;
+  }
+  return null;
 }
 
 /** The deny text for `align supervise steer` or `align supervise wake` from a session under strictLocalRow (D50). */
@@ -2582,23 +3033,24 @@ export function escapeCommand(cmd: string, ctx: EscapeContext): string | null {
   if (ctx.common_dir && P.basename(ctx.common_dir) === ".git") roots.push(P.dirname(ctx.common_dir));
   const origin = ctx.origin_url ? normalizeRemoteUrl(ctx.origin_url) : null;
   const texts = [cmd, ...nestedCommandsInfo(cmd).texts];
-  // Command substitutions run too (`echo "$(git worktree add ../x)"`).
-  for (const t of [...texts]) for (const s of substitutionTexts(t).texts) if (!texts.includes(s)) texts.push(s);
+  // Command substitutions run too (`echo "$(git worktree add ../x)"`); a quoted heredoc body's code spans do not (F1-43).
+  for (const t of [...texts]) for (const s of substitutionTexts(t, { quotedBodies: false }).texts) if (!texts.includes(s)) texts.push(s);
   // Each text is read as shellTextCaps reads a line (gateReadings): comments, continuations, `$'...'`, a background
   // `&`, quotes removed, and reserved words, wrappers and `builtin` skipped (`if true; then git worktree add ../x; fi`,
   // `builtin cd ..`); a line that looks like Windows is read the literal way too.
-  // A cd follows as in shellTextCaps (cdOperand): popd, `cd ~-`, `pushd +1`, two operands and a CDPATH name are not
-  // followed, and redirections are not the folder (R3-13, R3-32).
+  // A cd follows as in shellTextCaps (cdStep): `cd ~-`, `pushd +1`, two operands, a CDPATH name and a popd past the
+  // line's own pushd are not followed, and redirections are not the folder (R3-13, R3-32, F1-28).
   const cdpath = texts.some((t) => /CDPATH/.test(t));
   for (const reading of texts.flatMap((t) => gateReadings(t))) {
     let cwd: string | null = ctx.cwd ?? null;
+    // A popd goes back to the folder a pushd of the line saved (cdStep, F1-28); a bare cd is not placed here.
+    const dirStack = newDirStack();
     for (const seg of reading.segs) {
       const toks = programWords(reading.split ? reading.split(seg).words : reading.words(seg));
       if (!toks.length) continue;
       const prog = progName(toks[0]);
       if (CD_PROGRAMS.has(prog)) {
-        const op = cdOperand(prog, toks.slice(1), cdpath);
-        cwd = op === "stay" ? cwd : op === null || op === "home" ? null : placePath(op.word, cwd, P);
+        cwd = cdStep(prog, toks.slice(1), cdpath, cwd, null, dirStack, (w, at) => placePath(w, at, P));
         continue;
       }
       if (prog !== "git" && prog !== "hub") continue;
@@ -2760,6 +3212,49 @@ function rootsFor(common: string | null, repo_root: string | null, now: number):
   return roots;
 }
 
+type ReadLock = Pick<ModeRow, "scope" | "mode" | "target_id">;
+
+/** The same scope test for the daemon and the offline lock mirror. Resolve other
+ * repositories only if a command actually needs the strict grammar. */
+export function unreadCommandDenial(
+  items: readonly ToolItem[], local: readonly ReadLock[], other: () => readonly ReadLock[],
+  cwd: string | null, home: string | null, now: number, missed: string | null,
+): string | null {
+  const strict = (row: ReadLock) => row.mode === "design_only" || row.mode === "draft_only";
+  const direct = local.find(r => r.mode === "design_only") ?? local.find(strict);
+  let repos: readonly ReadLock[] | undefined;
+  for (const item of items) {
+    if ((item.kind !== "shell" && item.kind !== "git") || !item.target) continue;
+    const bad = unreadPart(item.target) ?? missed;
+    if (!bad) continue;
+    if (direct) return unreadReason(direct.mode, bad);
+    repos ??= other().filter(r => r.scope === "repo" && strict(r));
+    if (!repos.length) break;
+    const text = home ? item.target.replace(/(^|[\s"'=:])(?:~|\$HOME|\$\{HOME\})(?=\/)/g, (_, prefix) => prefix + home) : item.target;
+    const fold = process.platform === "darwin" || process.platform === "win32";
+    const normalize = (s: string) => fold ? s.toLowerCase() : s;
+    const line = normalize(text);
+    for (const repo of repos) {
+      const common = repo.target_id;
+      const main = path.basename(common) === ".git" ? path.dirname(common) : common;
+      const roots = rootsFor(common, main, now);
+      // macOS reports /var and /tmp through their /private realpaths in git.
+      const aliases = process.platform === "darwin" ? roots.filter(r => /^\/private\/(?:var|tmp|etc)\//.test(r)).map(r => r.slice(8)) : [];
+      for (const root of [...roots, ...aliases]) {
+        if (cwd && insidePath(cwd, root, fold)) return unreadReason(repo.mode, bad);
+        const name = normalize(root);
+        for (let i = line.indexOf(name); i >= 0; i = line.indexOf(name, i + name.length)) {
+          const end = i + name.length;
+          if ((i === 0 || /[\s"'=:;(]/.test(line[i - 1])) && (end === line.length || /[\s"'\\/;|&)<>]/.test(line[end]))) {
+            return unreadReason(repo.mode, bad);
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
 /** The EscapeContext of the repository at repo_root, read from files: its common dir, worktrees and origin URL. */
 export function escapeContextFor(mode: ModeName, cwd: string | null, repo_root: string | null, now: number, platform: NodeJS.Platform | null = process.platform): EscapeContext {
   const common = repo_root ? gitCommonDirFor(repo_root, now) : null;
@@ -2769,91 +3264,268 @@ export function escapeContextFor(mode: ModeName, cwd: string | null, repo_root: 
 
 // ---- Where a push or a pull request reaches (D49) -------------------------------------------------------------------
 
-/** How large a git config file the remote reader reads. */
+/** How large a git config file the remote reader reads; a larger one is not read, and what git reads is unknown. */
 const GIT_CONFIG_MAX_BYTES = 1024 * 1024;
-/** At most this many comparable remote forms are kept per repository (the mirror carries them). */
-export const REMOTE_KEYS_MAX = 16;
+/** At most this many comparable remote forms are kept per locked repository (the mirror carries them). */
+export const REMOTE_KEYS_MAX = 64;
+/** At most this many url and pushurl values are kept per remote: a remote with more is unknown, never cut (F1-17). */
+const REMOTE_URLS_MAX = 64;
+/** At most this many remotes, URL rewrites and branch settings are kept; past any of them the config is unknown. */
+const GIT_CONFIG_ITEMS_MAX = 256;
+/** git's own limit on nested include files (config.c MAX_INCLUDE_DEPTH): past it git refuses to run. */
+const GIT_INCLUDE_DEPTH_MAX = 10;
+/** At most this many config files, include files counted, are read for one folder; past it the config is unknown. */
+const GIT_CONFIG_FILES_MAX = 64;
 
-/** The remotes and URL rewrites of one git config file, read from the file only (include files are not followed). */
+/**
+ * The system config files git builds read (`$(prefix)/etc/gitconfig` of the usual prefixes, and the one Apple's git
+ * reads first). Every one that exists is read, whichever build runs: reading one too many only adds remotes and rewrites
+ * (fail closed).
+ */
+const SYSTEM_GIT_CONFIGS: readonly string[] = process.platform === "win32"
+  ? [path.join(process.env.ProgramFiles ?? "C:\\Program Files", "Git", "etc", "gitconfig"), path.join(process.env.ProgramData ?? "C:\\ProgramData", "Git", "config")]
+  : [
+    "/etc/gitconfig", "/usr/local/etc/gitconfig", "/opt/homebrew/etc/gitconfig",
+    ...(process.platform === "darwin"
+      ? ["/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig", "/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig"]
+      : []),
+  ];
+
+/**
+ * The remote settings git push and gh read for a folder, from every config file git reads there (gitRemoteConfig):
+ * system, global, the repository's own and its worktree config, with their include files (F1-17).
+ */
 interface GitRemoteConfig {
-  /** Remote name to its url and pushurl values, as written. */
+  /** Remote name to its url and pushurl values, as written, from every file. */
   readonly remotes: ReadonlyMap<string, readonly string[]>;
   /** `url.<base>.insteadOf` and `pushInsteadOf` values: a URL starting with `prefix` is read with `base` in its place. */
   readonly rewrites: readonly { readonly base: string; readonly prefix: string }[];
+  /** `branch.<name>.pushRemote` and `branch.<name>.remote` values per branch: where a push with no remote goes (F1-63). */
+  readonly branches: ReadonlyMap<string, { readonly pushRemote: readonly string[]; readonly remote: readonly string[] }>;
+  /** `remote.pushDefault` values. */
+  readonly pushDefault: readonly string[];
+  /**
+   * True when part of what git reads was not read: a file Align may not read or one too large, an include path it
+   * cannot place, includes nested past git's limit, a line git refuses, a remote setting with no value, more values than
+   * are kept. A push or pull request from such a folder may reach any remote.
+   */
+  readonly unknown: boolean;
 }
 
-/** A git config value: quotes dropped, escapes read, a comment after it cut. */
-function gitConfigValue(v: string): string {
-  let out = "";
-  let quoted = false;
-  for (let i = 0; i < v.length; i++) {
-    const ch = v[i];
-    if (ch === "\\" && i + 1 < v.length) {
-      const n = v[++i];
-      out += n === "n" ? "\n" : n === "t" ? "\t" : n;
+/** One setting of a git config file: section and key in lower case, the subsection as written, the value (null: none). */
+interface GitConfigEntry {
+  readonly section: string;
+  readonly sub: string | null;
+  readonly key: string;
+  readonly value: string | null;
+}
+
+/**
+ * The settings of a git config file's text, read as git's own parser reads it (config.c): `[section]`, `[section
+ * "subsection"]` and the old `[section.subsection]`, a key alone or `key = value` with quotes, the escapes git knows,
+ * whitespace inside a value kept and around it dropped, a comment after `#` or `;`, and a value continued on the next
+ * line after a backslash (F1-17). `bad` when git would refuse the file at a line: the settings after it are not read.
+ */
+function parseGitConfig(text: string): { entries: GitConfigEntry[]; bad: boolean } {
+  const s = text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  const n = s.length;
+  const entries: GitConfigEntry[] = [];
+  const bad = { entries, bad: true };
+  const space = (c: string | undefined): boolean => c === " " || c === "\t" || c === "\v" || c === "\f" || c === "\r";
+  const keyChar = (c: string | undefined): boolean => c !== undefined && /[A-Za-z0-9-]/.test(c);
+  // The variable stem of the last section header (`remote.origin`, `url.<base>`), as git keeps it.
+  let stem: string | null = null;
+  let i = 0;
+  while (i < n) {
+    const c = s[i];
+    if (c === "\n" || space(c)) {
+      i++;
       continue;
     }
-    if (ch === '"') {
-      quoted = !quoted;
+    if (c === "#" || c === ";") {
+      while (i < n && s[i] !== "\n") i++;
       continue;
     }
-    if (!quoted && (ch === "#" || ch === ";")) break;
-    out += ch;
+    if (c === "[") {
+      i++;
+      let name = "";
+      for (;;) {
+        const h = s[i++];
+        if (h === undefined || h === "\n") return bad;
+        if (h === "]") break;
+        if (space(h)) {
+          // `[section "subsection"]`: the subsection as written, `\x` read as x.
+          while (space(s[i])) i++;
+          if (s[i++] !== '"') return bad;
+          let sub = "";
+          for (;;) {
+            let x = s[i++];
+            if (x === undefined || x === "\n") return bad;
+            if (x === '"') break;
+            if (x === "\\") {
+              x = s[i++];
+              if (x === undefined || x === "\n") return bad;
+            }
+            sub += x;
+          }
+          if (s[i++] !== "]") return bad;
+          name = `${name}.${sub}`;
+          break;
+        }
+        if (!keyChar(h) && h !== ".") return bad;
+        name += h.toLowerCase();
+      }
+      if (!name) return bad;
+      stem = name;
+      continue;
+    }
+    if (!/[A-Za-z]/.test(c)) return bad;
+    let key = "";
+    while (i < n && keyChar(s[i])) key += s[i++].toLowerCase();
+    while (s[i] === " " || s[i] === "\t") i++;
+    let value: string | null = null;
+    if (i < n && s[i] !== "\n") {
+      if (s[i] !== "=") return bad;
+      i++;
+      let out = "";
+      let quote = false;
+      let comment = false;
+      let spaces = 0;
+      for (;;) {
+        const v = s[i++];
+        if (v === undefined || v === "\n") {
+          if (quote) return bad;
+          break;
+        }
+        if (comment) continue;
+        if (space(v) && !quote) {
+          if (out) spaces++;
+          continue;
+        }
+        if (!quote && (v === "#" || v === ";")) {
+          comment = true;
+          continue;
+        }
+        out += " ".repeat(spaces);
+        spaces = 0;
+        if (v === "\\") {
+          const e = s[i++];
+          // A backslash at the end of a line continues the value on the next one.
+          if (e === "\n" || e === undefined) continue;
+          if (e === "t") out += "\t";
+          else if (e === "b") out += "\b";
+          else if (e === "n") out += "\n";
+          else if (e === "\\" || e === '"') out += e;
+          else return bad;
+          continue;
+        }
+        if (v === '"') {
+          quote = !quote;
+          continue;
+        }
+        out += v;
+      }
+      value = out;
+    }
+    if (stem === null) continue;
+    // git's parse_config_key: the section up to the first dot, the key after the last, the subsection between.
+    const full = `${stem}.${key}`;
+    const first = full.indexOf(".");
+    const last = full.lastIndexOf(".");
+    entries.push({ section: full.slice(0, first), sub: first === last ? null : full.slice(first + 1, last), key: full.slice(last + 1), value });
   }
-  return out.trim();
+  return { entries, bad: false };
 }
 
-/** The remotes and URL rewrites of the git config file `file`, or null when it is missing, too large or unreadable. */
-function readGitRemoteConfig(file: string | null): GitRemoteConfig | null {
-  if (!file) return null;
+/** What gitRemoteConfig gathers while it reads files. */
+interface GitConfigAcc {
+  remotes: Map<string, string[]>;
+  rewrites: { base: string; prefix: string }[];
+  branches: Map<string, { pushRemote: string[]; remote: string[] }>;
+  pushDefault: string[];
+  unknown: boolean;
+  files: number;
+}
+
+/**
+ * Read one git config file into `acc`, and the files it includes (`include.path`, and `includeIf.<condition>.path`
+ * with every condition read as true: fail closed), as git reads them: a relative include path from the including
+ * file's folder, `~/` from the user's home. A file that does not exist is skipped, as git skips it.
+ */
+function readGitConfigFile(file: string, userHome: string | null, depth: number, acc: GitConfigAcc): void {
+  if (depth > GIT_INCLUDE_DEPTH_MAX || acc.files >= GIT_CONFIG_FILES_MAX) {
+    acc.unknown = true;
+    return;
+  }
+  acc.files++;
   let text: string;
   try {
     const st = fs.statSync(file, { throwIfNoEntry: false });
-    if (!st || !st.isFile() || st.size > GIT_CONFIG_MAX_BYTES) return null;
+    if (!st) return;
+    if (!st.isFile() || st.size > GIT_CONFIG_MAX_BYTES) {
+      acc.unknown = true;
+      return;
+    }
     text = fs.readFileSync(file, "utf8");
-  } catch {
-    return null;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") acc.unknown = true;
+    return;
   }
-  const remotes = new Map<string, string[]>();
-  const rewrites: { base: string; prefix: string }[] = [];
-  let section: { name: string; sub: string | null } | null = null;
-  for (const raw of text.split(/\r?\n/)) {
-    let line = raw.trim();
-    if (!line || line.startsWith("#") || line.startsWith(";")) continue;
-    const sec = /^\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\](.*)$/.exec(line);
-    if (sec) {
-      let name = sec[1].toLowerCase();
-      let sub = sec[2] !== undefined ? sec[2].replace(/\\(.)/g, "$1") : null;
-      // The old spelling `[remote.origin]` names the subsection in lower case.
-      if (sub === null && name.includes(".")) {
-        sub = name.slice(name.indexOf(".") + 1);
-        name = name.slice(0, name.indexOf("."));
+  const { entries, bad } = parseGitConfig(text);
+  if (bad) acc.unknown = true;
+  const add = (list: string[], v: string | null, max: number): void => {
+    if (v === null) acc.unknown = true;
+    else if (list.length >= max) acc.unknown = true;
+    else list.push(v);
+  };
+  for (const e of entries) {
+    if (e.key === "path" && (e.section === "include" || (e.section === "includeif" && e.sub !== null))) {
+      const p = e.value;
+      let to: string | null = null;
+      if (p && (p === "~" || p.startsWith("~/"))) to = userHome ? path.join(userHome, p.slice(1)) : null;
+      else if (p && !p.startsWith("~") && !p.startsWith("%(")) to = path.isAbsolute(p) ? p : path.resolve(path.dirname(file), p);
+      if (to === null) acc.unknown = true;
+      else readGitConfigFile(to, userHome, depth + 1, acc);
+    } else if (e.section === "remote" && e.sub !== null && (e.key === "url" || e.key === "pushurl")) {
+      if (!acc.remotes.has(e.sub) && acc.remotes.size >= GIT_CONFIG_ITEMS_MAX) acc.unknown = true;
+      else {
+        const list = acc.remotes.get(e.sub) ?? [];
+        acc.remotes.set(e.sub, list);
+        add(list, e.value, REMOTE_URLS_MAX);
       }
-      section = { name, sub };
-      line = sec[3].trim();
-      if (!line) continue;
-    }
-    if (!section || section.sub === null) continue;
-    const kv = /^([A-Za-z][A-Za-z0-9-]*)\s*(?:=\s*(.*))?$/.exec(line);
-    if (!kv) continue;
-    const key = kv[1].toLowerCase();
-    const value = gitConfigValue(kv[2] ?? "");
-    if (!value) continue;
-    if (section.name === "remote" && (key === "url" || key === "pushurl")) {
-      const list = remotes.get(section.sub) ?? [];
-      if (list.length < REMOTE_KEYS_MAX) list.push(value);
-      remotes.set(section.sub, list);
-    } else if (section.name === "url" && (key === "insteadof" || key === "pushinsteadof") && rewrites.length < 256) {
-      rewrites.push({ base: section.sub, prefix: value });
+    } else if (e.section === "remote" && e.sub === null && e.key === "pushdefault") {
+      add(acc.pushDefault, e.value, GIT_CONFIG_ITEMS_MAX);
+    } else if (e.section === "branch" && e.sub !== null && (e.key === "pushremote" || e.key === "remote")) {
+      if (!acc.branches.has(e.sub) && acc.branches.size >= GIT_CONFIG_ITEMS_MAX) acc.unknown = true;
+      else {
+        const b = acc.branches.get(e.sub) ?? { pushRemote: [], remote: [] };
+        acc.branches.set(e.sub, b);
+        add(e.key === "pushremote" ? b.pushRemote : b.remote, e.value, GIT_CONFIG_ITEMS_MAX);
+      }
+    } else if (e.section === "url" && e.sub !== null && (e.key === "insteadof" || e.key === "pushinsteadof")) {
+      if (e.value === null || acc.rewrites.length >= GIT_CONFIG_ITEMS_MAX) acc.unknown = true;
+      else acc.rewrites.push({ base: e.sub, prefix: e.value });
     }
   }
-  return { remotes, rewrites };
 }
 
-/** The URL rewrites of the user's own git config files (~/.gitconfig and ~/.config/git/config). */
-function userGitRewrites(userHome: string | null): GitRemoteConfig["rewrites"] {
-  if (!userHome) return [];
-  return [path.join(userHome, ".gitconfig"), path.join(userHome, ".config", "git", "config")].flatMap((f) => readGitRemoteConfig(f)?.rewrites ?? []);
+/**
+ * The remote settings of every config file git reads for a repository (`git`: its common dir and git dir; null for a
+ * folder in none, where only the system and global files apply): the system files (SYSTEM_GIT_CONFIGS), the user's
+ * ~/.gitconfig, $XDG_CONFIG_HOME/git/config and ~/.config/git/config, the repository's config and config.worktree, each
+ * with its include files (F1-17). Files only, no subprocess.
+ */
+function gitRemoteConfig(git: { readonly common: string; readonly gitDir: string } | null, userHome: string | null): GitRemoteConfig {
+  const acc: GitConfigAcc = { remotes: new Map(), rewrites: [], branches: new Map(), pushDefault: [], unknown: false, files: 0 };
+  const files: string[] = [...SYSTEM_GIT_CONFIGS];
+  const xdg = process.env.XDG_CONFIG_HOME;
+  if (userHome) files.push(path.join(userHome, ".gitconfig"));
+  if (xdg && path.isAbsolute(xdg)) files.push(path.join(xdg, "git", "config"));
+  if (userHome) files.push(path.join(userHome, ".config", "git", "config"));
+  if (git) files.push(path.join(git.common, "config"), path.join(git.gitDir, "config.worktree"), path.join(git.common, "config.worktree"));
+  for (const f of [...new Set(files)]) readGitConfigFile(f, userHome, 0, acc);
+  return acc;
 }
 
 /**
@@ -2878,16 +3550,39 @@ function remoteForms(url: string, rewrites: GitRemoteConfig["rewrites"]): string
 }
 
 /**
- * The comparable forms (remoteForms) of the origin remote of the repository whose git common dir is `commonDir`: its
- * url and pushurl, read from <commonDir>/config with that file's and the user's URL rewrites. No subprocess.
+ * The comparable forms (remoteForms) of all remotes of the repository whose git common dir is `commonDir`: its
+ * url and pushurl values with the URL rewrites, from every config file git reads for it (gitRemoteConfig, F1-17). No
+ * subprocess.
  */
 export function lockedRemoteKeys(commonDir: string | null, userHome: string | null): string[] {
   if (!commonDir) return [];
-  const cfg = readGitRemoteConfig(path.join(commonDir, "config"));
-  const urls = cfg?.remotes.get("origin") ?? [];
+  const cfg = gitRemoteConfig({ common: commonDir, gitDir: commonDir }, userHome);
+  const urls = [...cfg.remotes.values()].flat();
   if (!urls.length) return [];
-  const rewrites = [...(cfg?.rewrites ?? []), ...userGitRewrites(userHome)];
-  return [...new Set(urls.flatMap((u) => remoteForms(u, rewrites)))].slice(0, REMOTE_KEYS_MAX);
+  const keys = new Set<string>();
+  for (const url of urls) {
+    for (const form of remoteForms(url.split(/[?#]/, 1)[0], cfg.rewrites)) {
+      keys.add(form);
+      // An oversized set cannot be represented safely by silently dropping destinations.
+      if (keys.size > REMOTE_KEYS_MAX) return [ALL_REMOTES];
+    }
+  }
+  return [...keys];
+}
+
+const ALL_REMOTES = "*";
+
+/** Keep the lock's original destinations even when a remote is renamed, removed or repointed. */
+export function protectedRemoteKeys(row: Pick<ModeRow, "target_id" | "remote_keys_json">, home: string | null): string[] {
+  const current = lockedRemoteKeys(row.target_id, home);
+  if (row.remote_keys_json == null) return current;
+  try {
+    const recorded: unknown = JSON.parse(row.remote_keys_json);
+    if (Array.isArray(recorded) && recorded.every(k => typeof k === "string")) return [...new Set([...recorded, ...current])];
+  } catch {
+    // An unreadable snapshot cannot establish that a destination is unrelated.
+  }
+  return [ALL_REMOTES];
 }
 
 /** Where a push or a pull request call may reach (remoteReach). */
@@ -2902,18 +3597,88 @@ export interface RemoteReach {
   readonly unknown: boolean;
 }
 
+/**
+ * Whether `dir` is itself a git directory, as git tests a folder while it looks for its repository: a HEAD file, an
+ * objects folder and a refs folder (a bare repository, or a `cp -R repo/.git x.git` copy, F1-7), or a linked worktree's
+ * git directory with a commondir file.
+ */
+function isGitDirectory(dir: string): boolean {
+  try {
+    if (!fs.statSync(path.join(dir, "HEAD")).isFile()) return false;
+    if (fs.existsSync(path.join(dir, "commondir"))) return true;
+    return fs.statSync(path.join(dir, "objects")).isDirectory() && fs.statSync(path.join(dir, "refs")).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The git common dir (canonical) and git dir a git command run in `folder` uses (remoteReach): walking up from the
+ * folder, at each level a `.git` in it (gitCommonDirFor), else the folder itself when it is a git directory
+ * (isGitDirectory, F1-7), as git looks. Null when neither is found. Reads files only.
+ */
+function remoteGitDir(folder: string): { common: string; gitDir: string } | null {
+  try {
+    for (let dir = path.resolve(folder), n = 0; n < 256; n++) {
+      if (fs.existsSync(path.join(dir, ".git"))) {
+        const common = gitCommonDirFor(dir);
+        return common === null ? null : { common, gitDir: gitDirFor(dir) ?? common };
+      }
+      if (isGitDirectory(dir)) {
+        let common = dir;
+        try {
+          const rel = fs.readFileSync(path.join(dir, "commondir"), "utf8").trim();
+          if (rel) common = path.resolve(dir, rel);
+        } catch {
+          /* not a linked worktree's git directory */
+        }
+        return { common: fs.realpathSync.native(common), gitDir: dir };
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) return null;
+      dir = parent;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 /** gh operations that name no repository's remote: a gist, a new repository, a call to the web API (D49 Known limits). */
 const GH_NOT_REMOTE = /^(?:gist_create|repo_create|api_.*)$/;
+/** gh repo subcommands whose first operand is the repository they change (`gh repo delete OWNER/REPO`, F1-65). */
+const GH_REPO_OPERAND: ReadonlySet<string> = new Set(["edit", "delete", "archive", "unarchive", "sync"]);
+/**
+ * Options of those subcommands (and of gh pr and gh issue writes) that take the next word as their value, so the value
+ * is not read as the repository operand: gh repo edit's text and branch options, gh repo sync's --branch and --source,
+ * and the common text options of gh pr and gh issue.
+ */
+const GH_OPERAND_VALUES: ReadonlySet<string> = new Set(("-d --description -h --homepage --default-branch --add-topic --remove-topic --visibility " +
+  "-b --branch -s --source -t --title --body -F --body-file -c --comment -m --message -l --label -a --assignee -B --base -H --head " +
+  "--subject --match-head-commit --author-email --milestone -p --project -r --reviewer").split(" "));
 /** Environment a git or gh call may set to read another config, repository or account: its remotes are not read. */
 const REMOTE_ENV_MOVES = /^(?:GIT_DIR|GIT_COMMON_DIR|GIT_CONFIG\w*|HOME|XDG_CONFIG_HOME)=/;
+/**
+ * git's global options that take the next word as their value (GIT_OPTS_WITH_ARG and the newer ones): skipped when
+ * remoteReach finds the subcommand, so a `-c` after `--work-tree .` is still read as before it (F1-18).
+ */
+const GIT_REACH_VALUES: ReadonlySet<string> = new Set([...GIT_OPTS_WITH_ARG, "--attr-source", "--list-cmds"]);
 
 /**
  * Where an outbound call reaches when it pushes to or opens a pull request against a git remote (D49), or null when it
- * is no such call. A git push (`git push`, `git subtree push`, `git lfs push`, a git alias or program Align does not
- * read) reaches the remote it names: a remote of the folder it runs in (its url and pushurl from the folder's git
- * config), else a URL or a local path; with none named, every remote of that folder. A gh call (gh pr create and the
- * other repository commands) reaches the repository -R, --repo or GH_REPO names, else every remote of its folder (gh
- * picks one of them). The folder is the call's (args.cwd, after `cd` and `git -C`). Files only, no subprocess.
+ * is no such call. A git push (`git push`, `git send-pack`, `git subtree push`, `git lfs push`, a git alias or program
+ * Align does not read) reaches the remote it names: a remote of the folder it runs in (its url and pushurl values from
+ * every config file git reads there, gitRemoteConfig, F1-17), else a URL or a local path. With none named, git push
+ * reaches the remote any branch of the folder pushes to (branch.<b>.pushRemote, remote.pushDefault, branch.<b>.remote,
+ * else origin, F1-63): every branch, not only the one checked out now, since the call may switch branches first; an
+ * alias or program reaches every remote of the folder. A gh call (gh pr create and the other repository commands)
+ * reaches the repository -R, --repo or GH_REPO names, else every remote of its folder (gh picks one of them). The
+ * environment read is the call's own and what the line exported before it (OutboundCall.reach_env, F1-18). The
+ * folder is the call's (args.cwd, after `cd` and `git -C`); its repository is found as git finds it, a folder that is
+ * itself a git directory included (remoteGitDir, F1-7). What Align cannot place is unknown (F1-7): a remote whose URL
+ * is no URL, scp form or absolute path Align reads, a remote word that is none of these, no remote of the folder and no
+ * folder that exists, a folder that does not exist yet, and a config it could not read in full. Files only, no
+ * subprocess.
  */
 export function remoteReach(c: OutboundCall, userHome: string | null): RemoteReach | null {
   if (!c || typeof c !== "object") return null;
@@ -2924,60 +3689,148 @@ export function remoteReach(c: OutboundCall, userHome: string | null): RemoteRea
   if (gh && GH_NOT_REMOTE.test(c.operation)) return null;
   const a = c.args && typeof c.args === "object" && !Array.isArray(c.args) ? (c.args as Record<string, unknown>) : {};
   const argv = Array.isArray(a.argv) ? a.argv.filter((w): w is string => typeof w === "string") : [];
-  const env = Array.isArray(a.env) ? a.env.filter((w): w is string => typeof w === "string") : [];
+  // What the line exported, then the command's own assignments (which win when read last, as GH_REPO is).
+  const env = [...(Array.isArray(c.reach_env) ? c.reach_env : []), ...(Array.isArray(a.env) ? a.env : [])].filter((w): w is string => typeof w === "string");
   const folder = typeof a.cwd === "string" && path.isAbsolute(a.cwd) ? a.cwd : null;
   const unknown: RemoteReach = { keys: [], names: [], paths: [], unknown: true };
   // A git -c or --config-env before the subcommand, or a moved config, repository or home: remotes are not read.
-  const sub = argv.findIndex((w, i) => i > 0 && !w.startsWith("-") && argv[i - 1] !== "-c" && argv[i - 1] !== "-C");
+  let sub = -1;
+  for (let i = 1; i < argv.length; i++) {
+    if (!argv[i].startsWith("-")) {
+      sub = i;
+      break;
+    }
+    if (GIT_REACH_VALUES.has(argv[i])) i++;
+  }
   const lead = sub < 0 ? argv : argv.slice(0, sub);
   if (env.some((e) => REMOTE_ENV_MOVES.test(e)) || (!gh && lead.some((w) => w === "-c" || w.startsWith("--config-env") || /^-c./.test(w)))) return unknown;
-  const common = folder ? gitCommonDirFor(folder) : null;
-  const cfg = common ? readGitRemoteConfig(path.join(common, "config")) : null;
-  const rewrites = [...(cfg?.rewrites ?? []), ...userGitRewrites(userHome)];
+  const git = folder ? remoteGitDir(folder) : null;
+  const cfg = gitRemoteConfig(git, userHome);
+  if (cfg.unknown) return unknown;
+  const rewrites = cfg.rewrites;
+  // The forms of a remote's URLs, or null when one of them is no URL, scp form or absolute path Align reads (`zz:`): the
+  // call may reach anywhere (F1-7).
+  const formsOf = (urls: readonly string[]): string[] | null => {
+    const out: string[] = [];
+    for (const u of urls) {
+      const f = remoteForms(u, rewrites);
+      if (!f.length) return null;
+      out.push(...f);
+    }
+    return [...new Set(out)];
+  };
+  // A folder that does not exist yet (made earlier in the call: `git clone URL y && cd y && git push`): its remotes are
+  // not on disk to read.
+  const unborn = (): boolean => folder === null || (git === null && !fs.existsSync(folder));
   const allRemotes = (): RemoteReach => {
-    if (folder === null) return unknown;
-    const keys = [...(cfg?.remotes.values() ?? [])].flat().flatMap((u) => remoteForms(u, rewrites));
-    return { keys: [...new Set(keys)], names: [], paths: [], unknown: false };
+    if (unborn()) return unknown;
+    const keys = formsOf([...cfg.remotes.values()].flat());
+    return keys === null ? unknown : { keys, names: [], paths: [], unknown: false };
   };
   if (gh) {
     let repo: string | null = null;
-    for (let i = 0; i < argv.length; i++) {
+    // The words that are not options, in order (group, subcommand, operands); a word after `--` is one.
+    const words: string[] = [];
+    for (let i = 1; i < argv.length; i++) {
       const w = argv[i];
-      if (w === "--") break;
+      if (w === "--") {
+        words.push(...argv.slice(i + 1));
+        break;
+      }
       if ((w === "-R" || w === "--repo") && i + 1 < argv.length) repo = argv[++i];
       else if (w.startsWith("--repo=")) repo = w.slice("--repo=".length);
       else if (/^-R./.test(w)) repo = w.slice(2);
+      else if (GH_OPERAND_VALUES.has(w)) i++;
+      else if (!w.startsWith("-") || w === "-") words.push(w);
     }
     repo ??= /^GH_REPO=(.*)$/s.exec([...env].reverse().find((e) => e.startsWith("GH_REPO=")) ?? "")?.[1] || null;
-    if (repo === null) return allRemotes();
-    if (/[$`]/.test(repo)) return unknown;
-    if (repo.includes("://") || repo.includes("@")) return { keys: remoteForms(repo, rewrites), names: [], paths: [], unknown: false };
-    const parts = repo.replace(/\.git$/i, "").split("/").filter(Boolean);
-    if (parts.length === 2) return { keys: [], names: [parts.join("/").toLowerCase()], paths: [], unknown: false };
-    return { keys: [parts.join("/").toLowerCase()], names: [], paths: [], unknown: false };
+    // The repository a command names as its operand (F1-65): `gh repo edit|delete|archive|unarchive|sync OWNER/REPO`
+    // (or HOST/OWNER/REPO, or its URL), and the repository of a pull request or issue URL (`gh pr merge
+    // https://HOST/OWNER/REPO/pull/7`). It acts there, not on the folder's remotes.
+    const [group, sub, operand] = words;
+    const named: string[] = [];
+    if (group === "repo" && GH_REPO_OPERAND.has(sub ?? "") && operand !== undefined) named.push(operand);
+    if (group === "pr" || group === "issue") {
+      for (const w of words.slice(2)) {
+        const m = /^(https?:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+)\/(?:pull|pulls|issues)\/\d+/i.exec(w);
+        if (m) named.push(m[1]);
+      }
+    }
+    if (repo !== null) named.push(repo);
+    if (!named.length) return allRemotes();
+    const out = { keys: new Set<string>(), names: new Set<string>() };
+    for (const r of named) {
+      if (/[$`]/.test(r)) return unknown;
+      if (r.includes("://") || r.includes("@")) {
+        for (const k of remoteForms(r, rewrites)) out.keys.add(k);
+        continue;
+      }
+      const parts = r.replace(/\.git$/i, "").split("/").filter(Boolean);
+      if (parts.length === 2) out.names.add(parts.join("/").toLowerCase());
+      else out.keys.add(parts.join("/").toLowerCase());
+    }
+    return { keys: [...out.keys], names: [...out.names], paths: [], unknown: false };
   }
-  const word = c.operation === "git_alias_or_program" ? null : c.remote;
-  if (word === null || word === undefined || word === "") return allRemotes();
-  if (/[$`]/.test(word)) return unknown;
-  const named = cfg?.remotes.get(word);
-  if (named) return { keys: [...new Set(named.flatMap((u) => remoteForms(u, rewrites)))], names: [], paths: [], unknown: false };
-  const keys = remoteForms(word, rewrites);
-  if (keys.length) return { keys, names: [], paths: [], unknown: false };
-  // A relative path remote: read from the folder the push runs in.
-  if (folder === null) return unknown;
-  return { keys: [], names: [], paths: [path.resolve(folder, word.replace(/^file:\/\//i, ""))], unknown: false };
+  // Where one remote word reaches: a remote of the folder, else a URL or an absolute path, else a relative path from the
+  // folder the push runs in. A word that is none of these (`zz:`, `origin` where no such remote is set) is not placed
+  // (F1-7). `implicit`: git's own default `origin` for a push with no remote set anywhere, which git refuses to push to
+  // when no such remote exists (it reaches nothing).
+  const reachOf = (word: string, implicit: boolean): RemoteReach => {
+    if (/[$`]/.test(word)) return unknown;
+    const named = cfg.remotes.get(word);
+    if (named) {
+      const keys = formsOf(named);
+      return keys === null ? unknown : { keys, names: [], paths: [], unknown: false };
+    }
+    if (implicit) return { keys: [], names: [], paths: [], unknown: false };
+    const keys = remoteForms(word, rewrites);
+    if (keys.length) return { keys, names: [], paths: [], unknown: false };
+    if (folder === null) return unknown;
+    const local = path.resolve(folder, word.replace(/^file:\/\//i, ""));
+    if (!fs.existsSync(local)) return unknown;
+    return { keys: [], names: [], paths: [local], unknown: false };
+  };
+  if (c.operation === "git_alias_or_program") return allRemotes();
+  if (c.remote) return reachOf(c.remote, false);
+  // No remote named (F1-63): the remote each branch pushes to, in git's order (branch.<b>.pushRemote, then
+  // remote.pushDefault, then branch.<b>.remote, then origin), over every branch the config names and a branch it does
+  // not (one made in the call): the call may switch branches before it pushes.
+  if (unborn()) return unknown;
+  const targets = new Map<string, boolean>();
+  if (cfg.pushDefault.length) for (const d of cfg.pushDefault) targets.set(d, false);
+  else targets.set("origin", true);
+  for (const b of cfg.branches.values()) for (const r of b.pushRemote.length ? b.pushRemote : cfg.pushDefault.length ? [] : b.remote) if (r) targets.set(r, false);
+  const out = { keys: new Set<string>(), paths: new Set<string>() };
+  for (const [name, implicit] of targets) {
+    const r = reachOf(name, implicit);
+    if (r.unknown) return unknown;
+    for (const k of r.keys) out.keys.add(k);
+    for (const p of r.paths) out.paths.add(p);
+  }
+  return { keys: [...out.keys], names: [], paths: [...out.paths], unknown: false };
+}
+
+/**
+ * The git common dir of the repository a push to the local path `p` writes, as git's receive side looks for it (the
+ * folder, else `<p>.git`), or null.
+ */
+function pushedRepoCommon(p: string): string | null {
+  const at = fs.existsSync(p) ? p : fs.existsSync(`${p}.git`) ? `${p}.git` : null;
+  return at === null ? null : (remoteGitDir(at)?.common ?? null);
 }
 
 /**
  * Whether a reach (remoteReach) meets the origin of a locked repository: one of its forms (lockedRemoteKeys), an
- * `owner/repo` name at the end of one, or a local path in that repository (its git common dir) or named as its origin.
+ * `owner/repo` name at the end of one, or a local path (a relative one, or an absolute path or file URL read as
+ * `path:<folder>`, F1-20) in that repository (its git common dir) or named as its origin.
  */
 export function reachesRemote(reach: RemoteReach, locked: { readonly keys: readonly string[]; readonly common_dir: string | null }): boolean {
+  if (locked.keys.includes(ALL_REMOTES)) return true;
   if (reach.keys.some((k) => locked.keys.includes(k))) return true;
   if (reach.names.some((n) => locked.keys.some((k) => !k.startsWith("path:") && k.endsWith(`/${n}`)))) return true;
-  for (const p of reach.paths) {
+  for (const p of [...reach.paths, ...reach.keys.filter((k) => k.startsWith("path:")).map((k) => k.slice("path:".length))]) {
     if (locked.keys.includes(`path:${path.resolve(p)}`)) return true;
-    const c = gitCommonDirFor(p);
+    const c = pushedRepoCommon(p);
     if (c !== null && locked.common_dir !== null && c === locked.common_dir) return true;
   }
   return false;

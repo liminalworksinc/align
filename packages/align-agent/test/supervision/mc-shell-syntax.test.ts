@@ -283,8 +283,8 @@ test("R1-14: GNU rm long-option prefixes count as the full option", () => {
     ["rm --r -f /", "rm_recursive_force(/)"],
     ["rm --recursive --force ~", "rm_recursive_force(~)"],
     ["rm --rec --inter=never ~", "rm_recursive_force(~)"],
-    ["find . -name src -exec rm --rec {} +", "rm_recursive_force(src)"],
-    ["find . -name src -exec rm --recu --forc {} \\;", "rm_recursive_force(src)"],
+    ["find . -name src -exec rm --rec {} +", "rm_recursive_force(./**/src)"],
+    ["find . -name src -exec rm --recu --forc {} \\;", "rm_recursive_force(./**/src)"],
     // Prefixes of other options stay what they are.
     ["rm --rec -i ~"],
     ["rm --verb notes.txt"],

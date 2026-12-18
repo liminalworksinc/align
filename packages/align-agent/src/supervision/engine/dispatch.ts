@@ -55,7 +55,7 @@ import {
 import { answerWithin, pushMessage, type DeliveryState, type Receipt, type WakeDeps, type WakeGate } from "./wake.ts";
 import { gitCommonDirFor, gitDirFor, nogitFolder, workstreamId } from "../workstream.ts";
 import type { ProofVerifier } from "./confirm.ts";
-import { dbProofVerifier, homeProofVerifier, MODE_WORDS, setMode, strictHandoffText, strictLocalMode, type ModeName } from "./modes.ts";
+import { dbProofVerifier, homeProofVerifier, MODE_WORDS, setMode, strictHandoffText, strictLocalMode, strictSenderFolder, type ModeName } from "./modes.ts";
 import { enqueueNotification } from "./notify.ts";
 import { claimLaneForDelegate, createLane, DELEGATE_LANE_PREFIX, LaneRefusal, releaseDelegateLane, type LaneDeps, type LaneRow } from "./lanes.ts";
 import { writeLockMirror } from "./lock-mirror.ts";
@@ -619,6 +619,19 @@ export interface PushTarget {
   last_active_at: number;
 }
 
+function pushTarget(db: Db, id: string): PushTarget | undefined {
+  return stmt(db, "SELECT session_id, mission_id, status, last_active_at FROM sessions WHERE session_id = ?").get(id) as PushTarget | undefined;
+}
+
+/** A manual retry still carries the original sender. Both sessions may have
+ * moved since the message was queued, so check the current rows at delivery. */
+export function peerWakeHold(db: Db, message: MessageRow, now: number): string | null {
+  if (message.origin !== "agent_peer") return null;
+  const target = message.to_session_id && pushTarget(db, message.to_session_id);
+  if (!target || !LIVE_STATUSES.includes(target.status)) return "no live target session";
+  return pushHold(db, message.from_session_id, target, now, true);
+}
+
 /**
  * Why a peer message must not be pushed to `target` (a push starts a turn in that session, which may cost money), or
  * null when it may: only when Align knows the sending session (callerSession) and that session works on the target's
@@ -691,6 +704,13 @@ export function strictUnnamedSenderText(mode: ModeName): string {
  * a session that is itself under a strict mode is delivered: modes apply to that session's own tool calls.
  */
 function refuseStrictSender(db: Db, caller: Caller | undefined, now: number, verifier: ProofVerifier): void {
+  if (caller?.cwd && !caller.session_id && !caller.harness) {
+    const row = strictSenderFolder(db, caller.cwd, now, verifier);
+    if (row && (row.scope === "session" || row.scope === "workstream")) throw new SteerError("strict_mode", strictUnnamedSenderText(row.mode));
+    if (row) throw new SteerError("strict_mode",
+      `Align could not identify the sender in a folder limited to ${MODE_WORDS[row.mode]}. Ask the person to confirm and send this handoff.`);
+    return;
+  }
   const { ids, named } = senderCandidates(db, caller, now);
   for (const id of ids) {
     const row = strictLocalMode(db, id, now, verifier);
@@ -865,7 +885,7 @@ export async function steerSessions(db: Db, input: SessionSteerInput, ctx: PeerS
   let targets: PushTarget[];
   if ("session_id" in input.target) {
     const id = String(input.target.session_id ?? "");
-    const row = stmt(db, "SELECT session_id, mission_id, status, last_active_at FROM sessions WHERE session_id = ?").get(id) as PushTarget | undefined;
+    const row = pushTarget(db, id);
     if (!row) throw new SteerError("unknown_session", `no session "${shownId(id)}"`);
     if (!LIVE_STATUSES.includes(row.status) || Number(row.last_active_at) < now - MISSION_LIVE_WINDOW_MS) {
       throw new SteerError(

@@ -16,7 +16,7 @@ import { HandoffDelivery } from "./hooks/handoff-delivery.ts";
 import type { SteeringOffer } from "./workspace-hook.ts";
 import { missionEnabled, setMissionModeCheck } from "./mission-mode.ts";
 import { packetHome, refreshPackets } from "./engine/handoff.ts";
-import { dispatchTick, reapSpawned, type PushChecks } from "./engine/dispatch.ts";
+import { dispatchTick, peerWakeHold, reapSpawned, type PushChecks } from "./engine/dispatch.ts";
 import { backfillMissionSlice, BACKFILL_WINDOW_MS } from "./engine/missions.ts";
 import { CALL_PAUSE_TEXT, localPauseReason } from "./pause.ts";
 import { anyVerifier, v3ProofVerifier, type ClosableProofVerifier, type ProofVerifier } from "./engine/confirm.ts";
@@ -297,7 +297,8 @@ function routeTable(
     }
     if (!delivery.beginWake(msg, now)) return sendJson(res, 409, { error: "A delivery is already in progress." });
     try {
-      const receipt = await pushMessage(ctx.db, msg, ctx.wake, now, (target) => wakeBlock(ctx, wakeHome, target));
+      const receipt = await pushMessage(ctx.db, msg, ctx.wake, now, (target) =>
+        wakeBlock(ctx, wakeHome, target) ?? peerWakeHold(ctx.db, msg, Date.now()));
       return sendJson(res, 200, receipt);
     } finally {
       delivery.endWake(id);

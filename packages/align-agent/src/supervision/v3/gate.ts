@@ -20,7 +20,7 @@ import os from "node:os";
 import path from "node:path";
 import { redirectWords, scanHeredocs, shellLeadEnd } from "../engine/commands.ts";
 import { lockOwnCommand, PACKAGE_RUNNERS, packageRunnerAt, runnerScriptAt } from "../engine/own-args.ts";
-import { decodeShellEscapes, dollarQuoteEnd, expansionEnd, funsubAt, funsubText, nestedCommands } from "../engine/shell-unwrap.ts";
+import { backtickText, caseOp, caseWord, decodeShellEscapes, dollarQuoteEnd, expansionEnd, funsubAt, funsubText, nestedCommands, newCaseTrack, WORD_BREAK, type CaseTrack } from "../engine/shell-unwrap.ts";
 
 /** Added to the MCP server's instructions while v3 is on, so "have a review model review, fix or build" maps to the tools. */
 export const V3_INSTRUCTIONS = " To have the configured review model review, fix or build something in the repository you are working in, call align_review " +
@@ -62,7 +62,7 @@ const DURATION = /^\d+(\.\d+)?[smhd]?$/;
  * double quotes. A `${...}` is one piece of its word, read with its own quoting (shell-unwrap.ts expansionEnd), so a
  * quote inside it (`"${x:-"it's"}"`) opens nothing over the commands after it; the commands of the substitutions inside
  * it, and of a bash 5.3 `${ cmd; }`, are read too (R3-48). A `&` or `|` right after a `<` or `>` belongs to the
- * redirection (`>&2`, `2>&1`, `>|`), not a new command.
+ * redirection (`>&2`, `2>&1`, `>|`), not a new command, and so does a `&` right before a `>` (`x&>y`, F1-6).
  */
 /** Stands for the words before a command substitution, so the words after it are not read as a new program. */
 const CONTINUED = "\u0000";
@@ -73,8 +73,9 @@ export function simpleCommands(command: string): string[][] {
   let word = "";
   let started = false;
   let quote: string | null = null;
-  // One frame per open command substitution: the quote state around it, and whether a backtick opened it.
-  const outer: { quote: string | null; tick: boolean }[] = [];
+  // One frame per open `$(...)`: the quote state around it, and the case statements open in it (caseWord, caseOp), so
+  // a pattern's `)` (`$(case x in a) ...;; esac)`) does not close it and leave the quotes out of step (F1-51).
+  const outer: { quote: string | null; track: CaseTrack }[] = [];
   const endWord = (): void => { if (started || word) words.push(word); word = ""; started = false; };
   const endCommand = (): void => { endWord(); if (words.length) commands.push(words); words = []; };
   // Just after a substitution closed: the next character continues its word (`$(x)#y` holds no comment).
@@ -84,7 +85,24 @@ export function simpleCommands(command: string): string[][] {
     const afterSubstitution = glued;
     glued = false;
     if (quote === "'") { if (c === "'") quote = null; else word += c; continue; }
-    if (c === "$" && command[i + 1] === "(") { endCommand(); outer.push({ quote, tick: false }); quote = null; i++; continue; }
+    const frame = outer.at(-1);
+    if (frame && quote === null) {
+      // A word starts: case statements are followed (a plain word is taken whole), as the other readers do.
+      if (!started && !word && !afterSubstitution && c !== "#" && !WORD_BREAK.has(c)) {
+        const j = caseWord(command, i, frame.track);
+        if (j > i) { word = command.slice(i, j); started = true; i = j - 1; continue; }
+      }
+      // Case syntax: a pattern list's `(`, `|` and `)` open and close nothing, and its words are no command; `;;`,
+      // `;&` and `;;&` end the item's last command.
+      const skip = caseOp(command, i, frame.track);
+      if (skip) {
+        if (c === ";") endCommand();
+        else { word = ""; started = false; words = []; }
+        i += skip - 1;
+        continue;
+      }
+    }
+    if (c === "$" && command[i + 1] === "(") { endCommand(); outer.push({ quote, track: newCaseTrack() }); quote = null; i++; continue; }
     if (c === "$" && command[i + 1] === "{") {
       const end = expansionEnd(command, i);
       if (end < command.length) {
@@ -97,10 +115,17 @@ export function simpleCommands(command: string): string[][] {
       }
     }
     if (c === "`") {
-      endCommand();
-      const top = outer.at(-1);
-      if (top?.tick && quote === null) { quote = top.quote; outer.pop(); words = [CONTINUED]; glued = true; }
-      else { outer.push({ quote, tick: true }); quote = null; }
+      // A backtick substitution runs to the next backtick that is not escaped, whatever quotes it holds: bash reads its
+      // text as a string first, so a quote inside it covers nothing after it (`` echo `echo '`; cmd; echo `'` ``, R3-9,
+      // F1-51). Its commands are read from that text after bash's unescaping (backtickText), and it is a piece of the
+      // word it is in, as a `${...}` is. One that never closes is an ordinary character (a PowerShell line continuation).
+      const end = expansionEnd(command, i);
+      if (end < command.length) {
+        commands.push(...simpleCommands(backtickText(command.slice(i + 1, end), quote === "\"")));
+        word += command.slice(i, end + 1);
+        i = end;
+      } else word += c;
+      started = true;
       continue;
     }
     if (quote === "\"") {
@@ -109,7 +134,7 @@ export function simpleCommands(command: string): string[][] {
       else word += c;
       continue;
     }
-    if (c === ")" && outer.at(-1)?.tick === false) { endCommand(); quote = outer.pop()!.quote; words = [CONTINUED]; glued = true; continue; }
+    if (c === ")" && outer.length) { endCommand(); quote = outer.pop()!.quote; words = [CONTINUED]; glued = true; continue; }
     // `$'...'` (ANSI-C quoting) is one word with its escapes decoded: `$'\''` is a quote character, not a quote.
     if (c === "$" && command[i + 1] === "'") { const j = dollarQuoteEnd(command, i + 2); word += decodeShellEscapes(command.slice(i + 2, j), "dollar"); started = true; i = j; continue; }
     // A comment runs to the end of the line: a `#` that starts a word. A quote inside it opens nothing. A `#` after
@@ -118,6 +143,9 @@ export function simpleCommands(command: string): string[][] {
     if (c === "'" || c === "\"") { quote = c; started = true; }
     else if (c === "\\" && i + 1 < command.length) { if (command[++i] !== "\n") { word += command[i]; started = true; } } // a backslash-newline joins the lines
     else if ((c === "&" || c === "|") && /[<>]$/.test(word) && /[<>]/.test(command[i - 1] ?? "") && command[i - 2] !== "\\") word += c;
+    // `&>` and `&>>` are a redirection after a word too: `align&>/dev/null mode off` is `align mode off &>/dev/null`
+    // in bash and zsh (F1-6). The word before ends; the redirection is a word of its own.
+    else if (c === "&" && command[i + 1] === ">") { endWord(); word = c; }
     else if (c === ";" || c === "|" || c === "&" || c === "\n" || c === "(" || c === ")") endCommand();
     else if (/\s/.test(c)) endWord();
     else word += c;

@@ -14,6 +14,14 @@ export interface ToolItem {
   target: string | null;
   /** "shell": a file the command writes (redirection, tee, sed -i), confirmed by content, not by the tool's status. */
   via?: "shell";
+  /**
+   * A shell or git item whose tool was told the folder to run its command in (commandFolder: OpenCode's workdir,
+   * Gemini CLI's directory or dir_path, Antigravity's Cwd, a Codex code-mode workdir): that folder, made absolute
+   * against the call's folder when it is relative and that folder is known; null when the arguments name a folder Align
+   * cannot read (two different ones, or one that is not text). Absent when they name none. Only the lock check reads it
+   * (withCommandFolders, F1-2); the recorded event keeps the command as the model wrote it.
+   */
+  folder?: string | null;
 }
 
 export interface NormalizedTool {
@@ -121,14 +129,69 @@ function isGitCommand(cmd: string): boolean {
   return !!main && gitSubcommands(main.join(" ")).length > 0;
 }
 
-/** A shell command plus a file_edit item for every file it writes. */
-function shellItems(cmd: string | null, cwd?: string | null): ToolItem[] {
-  const items: ToolItem[] = [{ kind: cmd && isGitCommand(cmd) ? "git" : "shell", target: cmd }];
-  for (const f of shellWriteTargets(cmd, cwd)) {
-    const p = f.startsWith("~/") ? path.join(process.env.HOME ?? "", f.slice(2)) : resolvePath(f, cwd);
-    if (p && !items.some((it) => it.target === p)) items.push({ kind: "file_edit", target: p, via: "shell" });
+/**
+ * A shell command plus a file_edit item for every file it writes. `folder` (commandFolder): the folder the tool was told
+ * to run the command in. Given, its files are read from there, the shell item carries it, and when it cannot be read
+ * (null) a relative file the command writes is left out, since Align cannot tell where it is.
+ */
+function shellItems(cmd: string | null, cwd?: string | null, folder?: string | null): ToolItem[] {
+  const shell: ToolItem = { kind: cmd && isGitCommand(cmd) ? "git" : "shell", target: cmd };
+  // A folder that is the call's own folder moves nothing: the item stays as it was.
+  if (folder !== undefined && !(folder !== null && cwd && path.isAbsolute(cwd) && path.resolve(cwd) === path.resolve(folder))) shell.folder = folder;
+  const items: ToolItem[] = [shell];
+  const from = folder === undefined ? cwd : folder !== null && path.isAbsolute(folder) ? folder : null;
+  for (const f of shellWriteTargets(cmd, from)) {
+    const p = f.startsWith("~/") ? path.join(process.env.HOME ?? "", f.slice(2)) : resolvePath(f, from);
+    if (p && (folder === undefined || path.isAbsolute(p)) && !items.some((it) => it.target === p)) items.push({ kind: "file_edit", target: p, via: "shell" });
   }
   return items;
+}
+
+/**
+ * Argument keys under which a shell tool takes the folder its command runs in, lowercased: OpenCode's bash `workdir`,
+ * Gemini CLI's run_shell_command `directory` and `dir_path`, Antigravity's run_command `Cwd`, and the other spellings
+ * the verify gate (WORKDIR_KEYS) and the v3 gate (COMMAND_DIR) read. Codex's own hook sends no workdir (Known limits).
+ */
+const COMMAND_FOLDER_KEYS: ReadonlySet<string> = new Set(["workdir", "cwd", "directory", "dir_path", "working_directory", "workingdirectory", "working_dir", "workingdir"]);
+
+/**
+ * The folder a shell tool's arguments tell it to run its command in (F1-2), or undefined when they name none (an empty
+ * value names none, as the tools read it). A relative folder is made absolute against `cwd` when that is absolute.
+ * Null when Align cannot tell which folder the tool uses: two keys with different folders (the tool reads one of them,
+ * and Align does not know which), or a value that is not text.
+ */
+export function commandFolder(input: unknown, cwd?: string | null): string | null | undefined {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return undefined;
+  let found: string | null | undefined;
+  for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+    if (!COMMAND_FOLDER_KEYS.has(k.toLowerCase()) || v === undefined || v === null || v === "") continue;
+    if (typeof v !== "string") return null;
+    const abs = cwd && path.isAbsolute(cwd) && !path.isAbsolute(v) ? path.resolve(cwd, v) : v;
+    if (found !== undefined && found !== abs) return null;
+    found = abs;
+  }
+  return found;
+}
+
+/**
+ * The items the lock check reads (F1-2): each shell or git item whose tool was told another folder to run in (ToolItem
+ * `folder`) gets `cd '<folder>' && ` in front of its command, so every reader the guard uses (writes, pushes, commits,
+ * destructive commands, tamper, escapes, D49 remotes) places the command where it runs, as it places `cd <folder> &&
+ * <command>` written out. A folder Align cannot read, or one whose name holds a line break or another control character
+ * (which line readers could split), becomes `cd "$ALIGN_UNREAD_FOLDER" && `: a folder Align cannot follow, where a push,
+ * a commit or a destructive command is held as unplaced. On Windows a name with a quote is unread too (PowerShell quotes
+ * differently). Items without a folder, or whose folder is `cwd`, are returned as they are.
+ */
+export function withCommandFolders(items: readonly ToolItem[], cwd: string | null | undefined, platform: NodeJS.Platform = process.platform): ToolItem[] {
+  return items.map((it) => {
+    if (!it || it.folder === undefined || (it.kind !== "shell" && it.kind !== "git") || typeof it.target !== "string" || !it.target.trim()) return it;
+    const folder = it.folder !== null && cwd && path.isAbsolute(cwd) && !path.isAbsolute(it.folder) ? path.resolve(cwd, it.folder) : it.folder;
+    if (folder !== null && cwd && path.resolve(cwd) === path.resolve(folder) && path.isAbsolute(folder)) return it;
+    // eslint-disable-next-line no-control-regex
+    const readable = folder !== null && folder !== "" && !/[\u0000-\u001f\u007f]/.test(folder) && !(platform === "win32" && folder.includes("'"));
+    const word = readable ? `'${(path.isAbsolute(folder) || folder.startsWith(".") ? folder : `./${folder}`).replace(/'/g, "'\\''")}'` : `"$ALIGN_UNREAD_FOLDER"`;
+    return { ...it, target: `cd ${word} && ${it.target}` };
+  });
 }
 
 /** Read a JS string literal (or array of them) that starts at text[i]. Template literals are kept raw. */
@@ -187,7 +250,16 @@ export function codeModeItems(script: string, cwd?: string | null): ToolItem[] {
     const name = m[1];
     const rest = script.slice((m.index ?? 0) + m[0].length, (m.index ?? 0) + m[0].length + 20_000);
     if (name === "exec_command" || name === "shell" || name === "local_shell") {
-      items.push(...shellItems(literalFor(rest, ["cmd", "command"]), literalFor(rest, ["workdir", "cwd"]) ?? cwd));
+      // The call's own folder (workdir, or cwd), read as commandFolder reads a tool's arguments (F1-2).
+      // A key whose value is not a literal Align reads (a variable) names a folder it cannot tell: unread, not absent.
+      const named: Record<string, unknown> = {};
+      const end = rest.indexOf("})");
+      const scope = end >= 0 ? rest.slice(0, end + 1) : rest.slice(0, 4000);
+      for (const k of ["workdir", "cwd"]) {
+        const at = new RegExp(`(?:^|[{,])\\s*["']?${k}["']?\\s*:\\s*`).exec(scope);
+        if (at) named[k] = readLiteral(scope, at.index + at[0].length) ?? { unread: true };
+      }
+      items.push(...shellItems(literalFor(rest, ["cmd", "command"]), cwd, commandFolder(named, cwd)));
     } else if (name === "view_image" || /read/.test(name)) {
       items.push({ kind: "file_read", target: resolvePath(literalFor(rest, ["path", "file_path"]), cwd) });
     } else if (/^web|search|find/.test(name)) {
@@ -274,7 +346,8 @@ export function normalizeTool(toolName: string | null | undefined, rawInput: unk
 
   if (/(^|_)(bash|shell|sh|exec|exec_command|local_shell|run_command|run_terminal_cmd|terminal|command|execute_command)$|^bash$|^shell/.test(lower)) {
     const cmd = commandText(input);
-    return { items: shellItems(cmd, cwd), escalation: null };
+    // The folder the tool runs the command in, when its arguments name one (F1-2).
+    return { items: shellItems(cmd, cwd, commandFolder(input, cwd)), escalation: null };
   }
 
   if (/(^|_)(task|agent|subagent|spawn_agent|dispatch_agent|delegate)$/.test(lower)) {

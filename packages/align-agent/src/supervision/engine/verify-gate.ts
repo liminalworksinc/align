@@ -52,15 +52,16 @@ import { redactSecrets } from "./text-checks.ts";
 import { untrusted } from "../untrusted.ts";
 import { workstreamId } from "../workstream.ts";
 import { codeFileSql, isCodeFile } from "./codefiles.ts";
-import { commandWords, dropRedirects, gateReadings, isVerifyCommand, maskedVerify, programWords, scanHeredocs, segments, splitOps, stripHeredocs, stripWrappers, substitutionTexts, tokens, type GateReading } from "./commands.ts";
+import { commandWords, dropRedirects, gateReadings, isVerifyCommand, maskedVerify, programWords, scanHeredocs, segments, shellWriteInfo, splitOps, stripHeredocs, stripWrappers, substitutionTexts, tokens, type GateReading } from "./commands.ts";
 import { confirmationCovers, type ProofVerifier } from "./confirm.ts";
 import { nestedCommandsInfo } from "./shell-unwrap.ts";
+import { commandText } from "./normalize.ts";
 import { markSourceVerified } from "./handoff.ts";
 import { markVerified, type LaneRow } from "./lanes.ts";
 import { openEscalation, steer } from "./mailbox.ts";
 import { PROOF_GATE_IDLE_RESET_MS, PROOF_GATE_MAX_BOUNCES, VERIFY_TAIL_BYTES, VERIFY_TAIL_LINES } from "./mc-thresholds.ts";
 import { configuredGuardVerifier } from "./mission-guard.ts";
-import { COPY_WRITERS, FILE_WRITERS } from "./mode-rules.ts";
+import { COPY_WRITERS, FILE_WRITERS, inPlaceEdits } from "./mode-rules.ts";
 import { archiveExtracts, findDeletes, fixerWrites, INFLATERS, optionWrites, PS_DELETERS, psWriterRun, psWrittenPaths, unwrapRunner } from "./tree-writers.ts";
 import { dbProofVerifier } from "./modes.ts";
 import { enqueueNotification } from "./notify.ts";
@@ -1678,30 +1679,51 @@ const BOUNCED: ReadonlySet<string> = new Set(["bounced", "bounced_unconfirmed"])
 const FIRST_EDIT_AFTER_SQL = `SELECT ts FROM exec_events WHERE ${EDITS_WHERE} AND ts > ? ORDER BY ts LIMIT 1`;
 /** A resume of this session (a pause or latch lifted, mailbox.ts control) after a time. */
 const RESUMED_AFTER_SQL = "SELECT 1 FROM latches WHERE session_id = ? AND paused = 0 AND updated_at > ? LIMIT 1";
-/** The session's tool activity between two times (a model step, a steer or a control row is not a tool call). */
-const ACTIVITY_SQL = `SELECT ts, duration_ms FROM exec_events WHERE session_id = ? AND ts > ? AND ts < ?
-  AND kind IN ('file_edit','file_read','shell','mcp','git','search','subagent_spawn') ORDER BY ts LIMIT ?`;
+/**
+ * The session's tool activity between two times. A model step, a steer, a turn's end or provider error (target `turn`)
+ * and a handoff Align delivered are not tool calls; a tool call stored as a control row (Claude Code's BashOutput,
+ * TaskOutput and Monitor polls, normalize.ts) is (F1-16).
+ */
+const ACTIVITY_SQL = `SELECT ts, duration_ms, status FROM exec_events WHERE session_id = ? AND ts > ? AND ts < ?
+  AND (kind IN ('file_edit','file_read','shell','mcp','git','search','subagent_spawn')
+    OR (kind = 'control' AND tool_name IS NOT NULL AND tool_name <> 'handoff' AND COALESCE(target, '') <> 'turn'))
+  ORDER BY ts LIMIT ?`;
 /** Rows ACTIVITY_SQL reads per page, and pages before idleBefore gives up (no reset: the count is kept). */
 const ACTIVITY_PAGE = 500, ACTIVITY_PAGES_MAX = 20;
 
 /**
  * Whether the session sat with no tool activity for PROOF_GATE_IDLE_RESET_MS or more between `from` (the last hold)
- * and `to` (its next code edit): a gap between `from`, the end of each tool call (ts plus duration_ms) and `to`.
+ * and `to` (its next code edit). A stored row's ts is the end of the call when ingest folded a hook's started row into
+ * its terminal row (maintenance.ts copyStartFields: duration_ms = end - start), and its start for an OTLP span, so each
+ * call counts as busy from ts - duration_ms to ts + duration_ms; a started row with no terminal yet is a call still
+ * running, busy to `to` (F1-16). The busy spans are swept in order of their start, so a long call that ended after a
+ * short one still covers the time before it.
  */
 function idleBefore(db: Db, session_id: string, from: number, to: number): boolean {
-  let lastEnd = from;
+  const spans: [number, number][] = [];
   let after = from;
+  let complete = false;
   for (let page = 0; page < ACTIVITY_PAGES_MAX; page++) {
-    const rows = stmt(db, ACTIVITY_SQL).all(session_id, after, to, ACTIVITY_PAGE) as { ts: number; duration_ms: number | null }[];
+    const rows = stmt(db, ACTIVITY_SQL).all(session_id, after, to, ACTIVITY_PAGE) as { ts: number; duration_ms: number | null; status: string | null }[];
     for (const r of rows) {
       const ts = Number(r.ts);
-      if (ts - lastEnd >= PROOF_GATE_IDLE_RESET_MS) return true;
-      lastEnd = Math.max(lastEnd, ts + Math.max(0, Number(r.duration_ms) || 0));
+      const d = Math.max(0, Number(r.duration_ms) || 0);
+      spans.push([ts - d, r.status === "started" && r.duration_ms === null ? to : ts + d]);
     }
-    if (rows.length < ACTIVITY_PAGE) return to - lastEnd >= PROOF_GATE_IDLE_RESET_MS;
+    if (rows.length < ACTIVITY_PAGE) {
+      complete = true;
+      break;
+    }
     after = Number(rows[rows.length - 1].ts);
   }
-  return false;
+  if (!complete) return false;
+  spans.sort((a, b) => a[0] - b[0]);
+  let lastEnd = from;
+  for (const [start, end] of spans) {
+    if (start - lastEnd >= PROOF_GATE_IDLE_RESET_MS) return true;
+    lastEnd = Math.max(lastEnd, end);
+  }
+  return to - lastEnd >= PROOF_GATE_IDLE_RESET_MS;
 }
 
 /**
@@ -1924,13 +1946,18 @@ const TREE_CHANGING_GIT: ReadonlySet<string> = new Set([
 const TREE_WRITING_PROGRAMS: ReadonlySet<string> = new Set([...FILE_WRITERS].filter((p) => p !== "mkdir" && p !== "chown" && p !== "chgrp").concat([...INFLATERS]));
 /** How many of a lane's newest git and shell rows lastTreeChange reads (and of a session's shell rows, sessionTreeChange). */
 const TREE_CHANGES_SCANNED = 200;
-const TREE_CHANGE_SQL = `SELECT ts, kind, target, repo_root FROM exec_events WHERE workstream_id = ? AND kind IN ('git','shell') AND status IN ('ok','error','unconfirmed')
+/**
+ * The stored tool arguments of a row whose target ingest cut (newestTreeChange reads the whole command from them,
+ * F1-71); null for every other row, so the scan reads no more than before.
+ */
+const CUT_ARGS = `CASE WHEN substr(target, -${CUT_MARKER.length}) = '${CUT_MARKER}' OR length(CAST(target AS BLOB)) > ${TARGET_MAX_BYTES} THEN args_redacted END AS args_redacted`;
+const TREE_CHANGE_SQL = `SELECT ts, kind, target, repo_root, ${CUT_ARGS} FROM exec_events WHERE workstream_id = ? AND kind IN ('git','shell') AND status IN ('ok','error','unconfirmed')
   AND ts >= ? ORDER BY ts DESC LIMIT ${TREE_CHANGES_SCANNED}`;
 /**
  * One session's git and shell rows after its last code edit in its workstream, newest first (index ev_session_ts:
  * `+kind` keeps the planner on the time range, so only the rows after the edit are read).
  */
-const SESSION_TREE_SQL = `SELECT ts, kind, target, repo_root FROM exec_events WHERE session_id = ? AND ts > ? AND +kind IN ('git','shell') AND workstream_id = ?
+const SESSION_TREE_SQL = `SELECT ts, kind, target, repo_root, ${CUT_ARGS} FROM exec_events WHERE session_id = ? AND ts > ? AND +kind IN ('git','shell') AND workstream_id = ?
   AND status IN ('ok','error','unconfirmed') ORDER BY ts DESC LIMIT ${TREE_CHANGES_SCANNED}`;
 
 /** git options before the subcommand that take the next word as their value. */
@@ -1970,6 +1997,12 @@ function gitCalls(cmd: string): { calls: { sub: string; rest: string[] }[]; trun
     }
   };
   readText(cmd, false);
+  // The whole line's nested texts too: a shell fed its commands on stdin (`bash <<'EOF'` then `git stash pop`, `echo
+  // 'git stash pop' | sh`, `'git stash pop' | iex`) has them in a heredoc body or a pipe, which no single segment holds
+  // (F1-42).
+  const whole = nestedCommandsInfo(cmd);
+  if (whole.truncated) truncated = true;
+  for (const t of whole.texts) readText(t, true);
   const subs = substitutionTexts(cmd, { quotedBodies: false });
   if (subs.truncated) truncated = true;
   for (const t of subs.texts) readText(t, true);
@@ -2182,6 +2215,12 @@ function shellWritesTree(cmd: string, repoRoot: string | null = null): boolean {
       if (runWritesTree(run, repoRoot)) return true;
     }
   }
+  // The whole line's nested texts too: a shell fed its commands on stdin (`bash <<'EOF'` then `rm src/a.ts`, `echo 'rm
+  // src/a.ts' | bash`, `'Remove-Item src\a.ts' | iex`, `pwsh -Command - <<'EOF'`) has them in a heredoc body or a pipe,
+  // which no single segment above holds (F1-42). A heredoc fed to a program that is no shell stays data. Past the caps,
+  // what was not read counts as a change.
+  const whole = nestedCommandsInfo(cmd);
+  if (whole.truncated || whole.texts.some((t) => segmentsWriteTree(t, repoRoot))) return true;
   // A command substitution runs too (`echo "$(rm src/a.ts)"`); past the cap, what was not read counts as a change. The
   // body of a heredoc whose delimiter is quoted is not read as one (R3-22).
   const subs = substitutionTexts(cmd, { quotedBodies: false });
@@ -2205,7 +2244,12 @@ function proofReadings(text: string): GateReading[] {
  */
 const SHELL_HOSTS: ReadonlySet<string> = new Set(["bash", "sh", "zsh", "dash", "ksh", "mksh", "powershell", "pwsh", "cmd", "wsl", "unbuffer"]);
 
-/** shellWritesTree for one text nestedCommands found: its segments, without looking into shells again. */
+/**
+ * shellWritesTree for one text nestedCommands found: its segments, without looking into shells again, and the files it
+ * names as written by a redirection, tee or sed -i (shellWriteInfo). Ingest makes those writes code edits only for the
+ * line as typed (normalize.ts shellItems), never for text a shell is given (`bash <<'EOF'` then `sed -i ... src/a.ts`,
+ * `bash -c 'echo x > src/a.ts'`), so they are read here (F1-42), on the same terms as ingest: a file it names.
+ */
 function segmentsWriteTree(text: string, repoRoot: string | null): boolean {
   for (const reading of proofReadings(text)) {
     for (const seg of reading.segs) {
@@ -2213,7 +2257,8 @@ function segmentsWriteTree(text: string, repoRoot: string | null): boolean {
       if (run && runWritesTree(run, repoRoot)) return true;
     }
   }
-  return false;
+  const named = shellWriteInfo(text, repoRoot).targets;
+  return named.length > 0 && !pathsWriteNoCode("touch", named, repoRoot);
 }
 
 /** Whether one program run (unwrapRunner) changes code in the checkout: the rules shellWritesTree lists. */
@@ -2232,7 +2277,8 @@ function runWritesTree(run: { prog: string; args: string[] }, repoRoot: string |
   // An archive extracted or copied into a folder (tar -x, bsdtar -x, 7z x, unar, pax -r, cpio -i: archiveExtracts, R3-51).
   if (archiveExtracts(prog, args)) return true;
   if (prog === "find" && findDeletes(args)) return true;
-  if ((prog === "perl" || prog === "ruby") && args.some((t) => /^-[a-zA-Z]*i/.test(t))) return true;
+  // An `-i` in an option cluster, not an `i` inside a value (`perl -Mstrict -ne ...` only reads: inPlaceEdits, F1-58).
+  if ((prog === "perl" || prog === "ruby") && inPlaceEdits(prog, args)) return true;
   return fixerWrites(prog, args);
 }
 
@@ -2254,7 +2300,30 @@ function lastTreeChange(db: Db, workstream_id: string, since: number, spec: Veri
   return rows.length >= TREE_CHANGES_SCANNED ? rows[rows.length - 1].ts : null;
 }
 
-interface TreeRow { ts: number; kind: string; target: string | null; repo_root: string | null }
+interface TreeRow { ts: number; kind: string; target: string | null; repo_root: string | null; args_redacted?: string | null }
+
+/**
+ * The whole command of a row whose target ingest cut at its size limit (cleanTarget: TARGET_MAX_BYTES, then
+ * CUT_MARKER), read back from the row's stored tool arguments, which keep up to 2 KB (scrub.ts ARGS_MAX_BYTES; a commit
+ * message or a pull request body of 1 to 2 KB fits), or null when they cannot show it: absent, cut too, not a JSON
+ * object with a command (normalize.ts commandText), holding a scrubber replacement (what it stood in for may be a path
+ * that is written), or not starting with the part of the target that was kept (another text than the one stored).
+ */
+function wholeCutCommand(r: TreeRow): string | null {
+  const args = r.args_redacted;
+  if (typeof args !== "string" || args === "" || args.endsWith(CUT_MARKER) || typeof r.target !== "string" || !r.target.endsWith(CUT_MARKER)) return null;
+  let obj: unknown;
+  try {
+    obj = JSON.parse(args);
+  } catch {
+    return null;
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+  const cmd = commandText(obj as Record<string, unknown>);
+  const kept = r.target.slice(0, -CUT_MARKER.length);
+  if (typeof cmd !== "string" || cmd.includes(REDACTED) || !cmd.startsWith(kept) || cmd.length <= kept.length) return null;
+  return cmd;
+}
 
 /**
  * The newest row (rows newest first) that changed the files: TREE_CHANGING_GIT or shellWritesTree. A run of the mission
@@ -2267,13 +2336,20 @@ function newestTreeChange(rows: readonly TreeRow[], spec: VerifySpec | null, sto
   for (const r of rows) {
     if (typeof r.target !== "string") continue;
     if (spec !== null && matchMemo(spec, r.target, r.repo_root)) continue;
-    // A command ingest cut at its size limit (cleanTarget: TARGET_MAX_BYTES, then CUT_MARKER) may write files in the
-    // part that was not stored, so it counts as a change (fail closed, R3-43). A run of the check is never cut and
-    // matched (matchClean refuses a cut text), so such a row is always read here.
-    if (r.target.endsWith(CUT_MARKER) || Buffer.byteLength(r.target, "utf8") > TARGET_MAX_BYTES) return r.ts;
+    // A command ingest cut at its size limit (cleanTarget: TARGET_MAX_BYTES, then CUT_MARKER) is read whole from its
+    // stored arguments when they hold it (wholeCutCommand: a `git commit -F - <<'EOF'` message or a `gh pr create
+    // --body-file -` body of 1 to 2 KB is no change, F1-71). Otherwise the part that was not stored may write files, so
+    // it counts as a change (fail closed, R3-43). A run of the check is never cut and matched (matchClean refuses a cut
+    // text), so such a row is always read here.
+    let text = r.target;
+    if (r.target.endsWith(CUT_MARKER) || Buffer.byteLength(r.target, "utf8") > TARGET_MAX_BYTES) {
+      const whole = wholeCutCommand(r);
+      if (whole === null) return r.ts;
+      text = whole;
+    }
     // The git commands of any row (a git row, or `npm run build && git stash pop`), then its shell writes.
-    if (gitChangesTree(r.target, r.repo_root, stop && { branch: workstreamBranch(stop.workstream_id, r.repo_root) })) return r.ts;
-    if (shellWritesTree(r.target, r.repo_root)) return r.ts;
+    if (gitChangesTree(text, r.repo_root, stop && { branch: workstreamBranch(stop.workstream_id, r.repo_root) })) return r.ts;
+    if (shellWritesTree(text, r.repo_root)) return r.ts;
   }
   return null;
 }

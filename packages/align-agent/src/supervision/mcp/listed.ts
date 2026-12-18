@@ -136,3 +136,13 @@ export const MISSION_LISTED: Record<string, { description: string; inputSchema: 
   },
 };
 export const MISSION_TOOL_NAMES = ["align_audit", "align_handoff", "align_delegate", "align_mode", "align_sent_log", "align_watch"];
+
+// D50 applies to every MCP profile. The default endpoint accepts legacy inputs but advertises
+// only the controls a peer can use. Keep the original LISTED catalog for compatibility checks.
+export const SUPERVISOR_LISTED: typeof LISTED = {
+  ...LISTED,
+  align_steer: {
+    description: "Send a message from another agent session to a session or workstream (target: session_id or {session_id}|{workstream_id}). Use mid_turn_advisory for the next tool call or next_turn for the next prompt. Interrupts become advisories and stop gates become next-turn messages. Only a person can set guardrails, force delivery or answer escalations. Returns delivery_state. Review it before assuming it arrived.",
+    inputSchema: MISSION_LISTED.align_steer.inputSchema,
+  },
+};

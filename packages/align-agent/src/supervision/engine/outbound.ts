@@ -9,8 +9,8 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { canonicalJson } from "../v3/canonical.ts";
-import { braceExpand, scanHeredocs, shellLeadEnd } from "./commands.ts";
-import { mcpCall, type McpCall, type ToolItem } from "./normalize.ts";
+import { BRACKET_GLOB, braceExpand, bracketKeptAsWritten, cdOperand, cdStep, copyDirStack, type DirStack, newDirStack, scanHeredocs, shellLeadEnd } from "./commands.ts";
+import { commandFolder, mcpCall, withCommandFolders, type McpCall, type ToolItem } from "./normalize.ts";
 import type { ExecEventInput } from "./ingest.ts";
 import type { HookInput } from "../hooks/handler.ts";
 import { arithmeticAt, backtickText, caseOp, caseWord, commandSubAt, decodeShellEscapes, dollarQuoteEnd, expansionEnd, expansionStarts, funsubAt, funsubText, GIT_COMMANDS, heredocLine, heredocSubstitutions, heredocUnsure, heredocWord, nestedCommandsInfo, newCaseTrack, WORD_BREAK } from "./shell-unwrap.ts";
@@ -46,6 +46,13 @@ export interface OutboundCall {
    * approval would bind only the draft id, and the draft can be changed after the person approves. Added in PR 3 review.
    */
   readonly by_reference?: true;
+  /**
+   * The variables a shell git or gh call runs with that move where it pushes or opens a pull request (GIT_DIR,
+   * GIT_COMMON_DIR, GIT_CONFIG*, HOME, XDG_CONFIG_HOME, GH_REPO), as NAME=value: what the line exported before it, then
+   * the command's own assignments. remoteReach reads them (D49, F1-18). Not part of args, so not of the payload hash.
+   * Absent when there are none. Added in the follow-up review.
+   */
+  readonly reach_env?: readonly string[];
 }
 
 /** One tool call as the boundaries see it (plans/pr3.md:71-79). */
@@ -697,7 +704,7 @@ function lex(text: string, start: number, nested: boolean, all: Cmd[], depth: nu
     }
     // Case syntax (caseOp): a pattern's `)` and `;;`, `;&` or `;;&` end a command and close nothing; the `(` that may
     // open a pattern and a `|` between patterns separate words (R3-17).
-    if (!literal && !inArith() && (c === ";" || c === "&" || c === "|" || c === "(" || c === ")" || c === "\n")) {
+    if (!literal && !inArith() && (c === ";" || (c === "&" && text[i + 1] !== ">") || c === "|" || c === "(" || c === ")" || c === "\n")) {
       const skip = caseOp(text, i, track);
       if (skip) {
         if (c === "(" || c === "|") endWord();
@@ -722,8 +729,10 @@ function lex(text: string, start: number, nested: boolean, all: Cmd[], depth: nu
       i = r.end;
       continue;
     }
-    if (c === "<" || c === ">" || (c === "&" && text[i + 1] === ">" && !word)) {
-      const fd = /^\d+$/.test(word) && !started;
+    // `&>` and `&>>` are a redirection wherever they stand: bash and zsh read `git&>/dev/null push` as `git push
+    // &>/dev/null`, so the word before ends there and is never a descriptor (F1-6).
+    if (c === "<" || c === ">" || (c === "&" && text[i + 1] === ">")) {
+      const fd = c !== "&" && /^\d+$/.test(word) && !started;
       const fdNum = fd ? word : null;
       if (word && !fd) endWord();
       else {
@@ -1218,6 +1227,8 @@ interface Found {
    * the sha256 of that text in args.stdin_sha256, so an approval binds the body and not only the argv.
    */
   readsStdin?: boolean;
+  /** OutboundCall.reach_env, set by classify for git and gh calls. */
+  reachEnv?: string[];
 }
 
 /** A value that is only a variable or a command substitution (`"$BODY"`, `$(cat body.md)`): its text is not known. */
@@ -1296,6 +1307,7 @@ function finish(f: Found, dir: string | null = null, dirText: string | null = nu
     force: f.force ?? false,
     remote: f.remote ?? null,
     branch: f.branch ?? null,
+    ...(f.reachEnv?.length ? { reach_env: [...f.reachEnv] } : {}),
   };
 }
 
@@ -1356,22 +1368,25 @@ function resolveDir(base: string | null, d: string, home: string | null = null):
     if (!home) return null;
     d = home + d.slice(tilde[0].length);
   }
-  // Variables of every shell: `$NAME`, `$(...)`, backticks, and cmd.exe's `%NAME%`.
-  if (/^[~$`-]/.test(d) || d.includes("$(") || /[$`]/.test(d) || /%[A-Za-z_][A-Za-z0-9_()-]*%/.test(d)) return null;
+  // Variables of every shell: `$NAME`, `$(...)`, backticks, and cmd.exe's `%NAME%`. A glob or a brace list names a
+  // folder the shell picks (F1-38); a bracket expression is followed only when the shell keeps it as written (it
+  // matches nothing on disk: bracketKeptAsWritten).
+  if (/^[~$`-]/.test(d) || d.includes("$(") || /[$`*?{}]/.test(d) || /%[A-Za-z_][A-Za-z0-9_()-]*%/.test(d)) return null;
   const win = isWinPath(d) || (base !== null && isWinPath(base)) || (home !== null && isWinPath(home) && /^\/(?:cygdrive\/)?[A-Za-z](?:\/|$)/.test(d));
   if (win) {
     const drive = /^\/(?:cygdrive\/)?([A-Za-z])(?=\/|$)(.*)$/.exec(d);
     if (drive) d = `${drive[1].toUpperCase()}:\\${drive[2].replace(/^\//, "")}`;
   }
   const api = win ? path.win32 : path.posix;
-  if (isWinPath(d) || (!win && api.isAbsolute(d))) return api.normalize(d);
+  const bracket = (joined: string): boolean => !BRACKET_GLOB.test(d) || bracketKeptAsWritten(joined, win ? "win32" : "linux");
+  if (isWinPath(d) || (!win && api.isAbsolute(d))) return bracket(d) ? api.normalize(d) : null;
   // path.resolve falls back to this process's own folder when the base is not absolute, or (win32) when the folder is
   // on another drive (`D:x` from `C:\...`): that would put a folder of the machine running Align into the call. Those
   // folders are unknown instead.
   if (!base || (win ? !isWinPath(base) : !api.isAbsolute(base))) return null;
   const driveOf = (p: string) => /^([A-Za-z]):/.exec(p)?.[1].toUpperCase() ?? null;
   if (win && driveOf(d) !== null && driveOf(d) !== driveOf(base)) return null;
-  return api.resolve(base, d);
+  return bracket(`${base}${api.sep}${d}`) ? api.resolve(base, d) : null;
 }
 
 /** The place after moving to `d`: resolved, or the text as written (appended to an earlier unresolved one). */
@@ -1385,17 +1400,28 @@ function moveTo(from: Place, d: string, home: string | null): Place {
 const CD_NAMES = new Set(["cd", "pushd", "popd", "chdir", "set-location", "sl", "push-location", "pop-location"]);
 
 /**
- * For `cd`, `pushd`, `popd`, `chdir` and PowerShell's Set-Location family (also after `builtin` or `command`): the
- * place after it. Undefined for any other command.
+ * For `cd`, `pushd`, `popd`, `chdir` and PowerShell's Set-Location family (also after `builtin` or `command`, and
+ * after assignments in front of it): the place after it. Undefined for any other command. The folder word is read as
+ * the other readers read it (commands.ts cdOperand, F1-29): `cd ~-`, `cd -`, a folder stack entry (`pushd +1`), zsh's
+ * two-operand cd and a relative name while CDPATH is set (`cdpath`: named anywhere in the command line, or in front of
+ * the cd) leave the place unknown, and a popd goes back to the folder a pushd of the line saved in `stack` (cdStep,
+ * F1-28), unknown past them.
  */
-function cdTarget(c: Cmd, place: Place, home: string | null): Place | undefined {
+function cdTarget(c: Cmd, place: Place, home: string | null, cdpath = false, stack: DirStack = newDirStack()): Place | undefined {
   // After shell syntax in front of a command (`if cd x; then`, `{ cd x; }`, shellLeadEnd), as the program readers.
   let k = shellLeadEnd(c.words, 0);
+  // Assignments in front of it (`LC_ALL=C cd x`, `CDPATH=/base cd x`) apply to that command alone, and a CDPATH there
+  // is the one its cd searches (F1-29).
+  let ownCdpath = false;
+  while (k < c.words.length && ASSIGN.test(c.words[k])) {
+    if (/^CDPATH\+?=/.test(c.words[k])) ownCdpath = true;
+    k++;
+  }
   if ((c.words[k] === "builtin" || c.words[k] === "command") && c.words.length > k + 1) k++;
   const name = (c.words[k] ?? "").toLowerCase();
   // eval runs its text in this shell: `eval cd dir` (or `eval "cd dir"`) moves later commands like a cd; an eval whose
   // text holds any other cd leaves them in a folder Align cannot name (R2-13).
-  if (name === "eval" && c.words.length > k + 1) return inlineCd(c.words.slice(k + 1).join(" "), c, place, home, "eval");
+  if (name === "eval" && c.words.length > k + 1) return inlineCd(c.words.slice(k + 1).join(" "), c, place, home, "eval", cdpath, stack);
   // source and `.` of stdin (a here-string, heredoc or static pipe) or of a static `<(...)` run that text in this
   // shell, as eval does (`source /dev/stdin <<< 'cd dir'; git push`, R3-33). One whose text Align cannot read (stdin
   // from elsewhere, `<(curl ...)`) leaves later commands in a folder Align cannot name; a script file is not read.
@@ -1403,16 +1429,28 @@ function cdTarget(c: Cmd, place: Place, home: string | null): Place | undefined 
     const file = c.words[k + 1] === "--" ? c.words[k + 2] : c.words[k + 1];
     if (file === undefined || (!STDIN_NAMES.has(file) && !file.startsWith(PROCESS_FILE) && !file.startsWith("<("))) return undefined;
     const body = file.startsWith("<(") ? null : fileText(file, c).text;
-    if (body === null) return { dir: null, text: `a folder ${name} moved to` };
-    return inlineCd(body, c, place, home, name);
+    if (body === null) {
+      stack.lost = true;
+      return { dir: null, text: `a folder ${name} moved to` };
+    }
+    return inlineCd(body, c, place, home, name, cdpath, stack);
   }
   if (!CD_NAMES.has(name)) return undefined;
-  if (name === "popd" || name === "pop-location") return { dir: null, text: name };
+  if (name === "pop-location") return { dir: null, text: name };
   // Options (`-P`, `-Path`, `-LiteralPath`) and cmd's `/d` drive switch are not the folder.
-  const arg = c.words.slice(k + 1).find((w) => !/^-[LPe@]+$/.test(w) && !/^-(?:path|literalpath|lp)$/i.test(w) && !/^\/d$/i.test(w));
-  if (arg === undefined) return home ? { dir: home, text: null } : { dir: null, text: "~" };
-  if (arg === "-") return { dir: null, text: "-" };
-  return moveTo(place, arg, home);
+  const args = c.words.slice(k + 1).filter((w) => !/^\/d$/i.test(w));
+  const search = cdpath || ownCdpath;
+  const unknown = (): Place => ({ dir: null, text: [name, ...args].join(" ") });
+  if (name === "pushd" || name === "popd") {
+    const dir = cdStep(name, args, search, place.dir, home, stack, (w, from) => resolveDir(from, w, home));
+    return dir !== null ? { dir, text: null } : unknown();
+  }
+  // cd, chdir and PowerShell's Set-Location, sl and Push-Location take one folder (or none: the home).
+  const op = cdOperand(name === "chdir" ? "chdir" : "cd", args, search);
+  if (op === null) return unknown();
+  if (op === "stay") return place;
+  if (op === "home") return home ? { dir: home, text: null } : { dir: null, text: "~" };
+  return moveTo(place, op.word, home);
 }
 
 /**
@@ -1420,10 +1458,13 @@ function cdTarget(c: Cmd, place: Place, home: string | null): Place | undefined 
  * followed like one; a text that holds any other cd leaves later commands in a folder Align cannot name (R2-13,
  * R3-33); undefined when it moves nothing.
  */
-function inlineCd(text: string, c: Cmd, place: Place, home: string | null, what: string): Place | undefined {
+function inlineCd(text: string, c: Cmd, place: Place, home: string | null, what: string, cdpath: boolean, stack: DirStack): Place | undefined {
   const inner = text.trim().split(/\s+/);
-  if (CD_NAMES.has((inner[0] ?? "").toLowerCase()) && !/[;&|<>()`$\n]/.test(text.trim())) return cdTarget({ ...c, words: inner }, place, home);
-  if (/(?:^|[\s;&|(])(?:cd|pushd|popd|chdir)(?:\s|$|;)/i.test(text)) return { dir: null, text: `a folder ${what} moved to` };
+  if (CD_NAMES.has((inner[0] ?? "").toLowerCase()) && !/[;&|<>()`$\n]/.test(text.trim())) return cdTarget({ ...c, words: inner }, place, home, cdpath, stack);
+  if (/(?:^|[\s;&|(])(?:cd|pushd|popd|chdir)(?:\s|$|;)/i.test(text)) {
+    stack.lost = true;
+    return { dir: null, text: `a folder ${what} moved to` };
+  }
   return undefined;
 }
 
@@ -1487,6 +1528,45 @@ function gitPush(argv: readonly string[], rest: string[]): Found[] {
   const remote = p.positionals[0] ?? valueOf(p, "--repo");
   const specs = p.positionals.slice(1);
   const every = has(p, "--all", "--branches", "--mirror") ? "all branches" : has(p, "--tags") ? "all tags" : null;
+  return pushCalls(argv, remote, specs, forceFlag, deleting, every, "push");
+}
+
+/** Options of `git send-pack` that take a value (its parse_options table; `--remote` names the remote for tracking refs). */
+const SEND_PACK_VALUES = new Set(["--receive-pack", "--exec", "--remote", "--push-option"]);
+/** git send-pack's long options, read with any unambiguous prefix as git's option parser reads them. */
+const SEND_PACK_LONG: readonly string[] = [
+  "--receive-pack", "--exec", "--remote", "--all", "--dry-run", "--mirror", "--force", "--signed", "--push-option", "--progress", "--thin",
+  "--atomic", "--stateless-rpc", "--stdin", "--helper-status", "--force-with-lease", "--force-if-includes", "--quiet", "--verbose",
+];
+/** git's transport programs that push when fed `push` lines on stdin: `git remote-https <remote> [<url>]`. */
+const GIT_REMOTE_HELPERS: ReadonlySet<string> = new Set(["remote-http", "remote-https", "remote-ftp", "remote-ftps"]);
+
+/**
+ * The lower-level ways git pushes (F1-21), read as the push they are: `git send-pack [options] <repository> [<ref>...]`
+ * (git push's own sending half: it updates the refs named, every ref with --all or --mirror, the refs on stdin with
+ * --stdin), `git http-push [options] <url> <ref>...`, and a transport helper (`git remote-https <remote> [<url>]`, refs
+ * on stdin). Each is a public push to the repository word, as gitPush reports one; a dry run is not.
+ */
+function gitSendPack(argv: readonly string[], sub: string, rest: readonly string[]): Found[] {
+  const pack = sub === "send-pack";
+  const helper = GIT_REMOTE_HELPERS.has(sub);
+  const p = parseArgs(pack ? expandLongOptions(rest, SEND_PACK_LONG) : rest, pack ? SEND_PACK_VALUES : NONE);
+  if (!helper && dryRun(p, "-n", "--dry-run")) return [];
+  const forceFlag = p.opts.some((o) => o.name === "-f" || o.name === "--force" || o.name.startsWith("--force-with-lease") || o.name === "--force-if-includes" || o.name === "--mirror");
+  const deleting = !pack && has(p, "-d", "-D");
+  const remote = helper ? (p.positionals[1] ?? p.positionals[0] ?? null) : (p.positionals[0] ?? null);
+  const specs = helper ? [] : p.positionals.slice(1);
+  const every = has(p, "--all", "--mirror") ? "all branches" : helper || has(p, "--stdin") ? "the refs it reads on stdin" : null;
+  return pushCalls(argv, remote, specs, forceFlag, deleting, every, sub);
+}
+
+/**
+ * One public push call per refspec (or one with none) to `remote`: the branch each refspec updates and whether it
+ * forces (`+src:dst`, an empty source deletes). `label` names the git command in the subject when it is not push.
+ */
+function pushCalls(
+  argv: readonly string[], remote: string | null, specs: readonly string[], forceFlag: boolean, deleting: boolean, every: string | null, label: string,
+): Found[] {
   const make = (spec: string | null): Found => {
     let force = forceFlag || deleting;
     let branch: string | null = null;
@@ -1513,7 +1593,7 @@ function gitPush(argv: readonly string[], rest: string[]): Found[] {
       source: "git",
       tool: "git",
       recipient: where,
-      subject: `${force ? "force push" : "push"} to ${where}`,
+      subject: `${label === "push" ? "" : `git ${label}: `}${force ? "force push" : "push"} to ${where}`,
       texts: [],
       args: { argv: [...argv], refspec: spec },
       confidence: "high",
@@ -1626,6 +1706,7 @@ const GH_VALUES: Readonly<Record<string, string>> = {
   "release delete": "-R --repo",
   "repo create": "-d --description -h --homepage --license -g --gitignore -s --source -r --remote -t --team -p --template",
   "gist create": "-d --desc -f --filename",
+  "gist edit": "-a --add -d --desc -f --filename -r --remove",
   api: "-X --method -f --raw-field -F --field -H --header --input -q --jq -t --template --cache --hostname --preview",
 };
 
@@ -1686,13 +1767,25 @@ function ghCalls(argv: readonly string[], args: string[], c: Cmd, env: readonly 
   }
   if (group === "release") {
     const title = valueOf(p, "-t", "--title");
-    const texts = [title, ...body("-n", "--notes"), ...bodyFile("-F", "--notes-file")];
+    // The asset files `gh release create TAG FILE...` and `gh release upload TAG FILE...` send (a `#label` after the
+    // name is the asset's display name). Align opens no file here, so each is unread unless it is stdin or a static
+    // `<(...)`, as `gh gist create FILE` is (F1-27).
+    const assets = sub === "create" || sub === "upload" ? p.positionals.slice(1).map((v) => read("asset", v.replace(/#[^/\\]*$/, ""))) : [];
+    const texts = [title, ...body("-n", "--notes"), ...bodyFile("-F", "--notes-file"), ...assets];
     const draft = has(p, "-d", "--draft") && sub === "create";
     return done([{ ...common, class: draft ? "draft" : "public_push", channel: "github_push", operation: `release_${sub}`, recipient: [repo ?? "this repository", p.positionals[0]].filter(Boolean).join(" "), subject: title ?? `gh release ${sub}`, texts }]);
   }
   if (group === "repo") {
     const pub = has(p, "--public");
     return done([{ ...common, class: pub ? "public_push" : "send", channel: "github_push", operation: "repo_create", recipient: p.positionals[0] ?? "a new repository", subject: `gh repo create${pub ? " (public)" : ""}`, texts: [valueOf(p, "-d", "--description")] }]);
+  }
+  if (group === "gist" && sub === "edit") {
+    // `gh gist edit ID [FILE] [--add FILE]`: the local FILE replaces a gist file and each --add file is added, so their
+    // text leaves the machine like `gh gist create FILE` (F1-27). The gist is the recipient; -f names a file in the gist.
+    const id = p.positionals[0];
+    const source = p.positionals[1];
+    const texts = [valueOf(p, "-d", "--desc"), ...valuesOf(p, "-a", "--add").map((v) => read("--add", v)), ...(source === undefined ? [] : [read("file", source)])];
+    return done([{ ...common, class: "send", channel: "other", operation: "gist_edit", recipient: id === undefined ? "gist.github.com" : /^https?:\/\//i.test(id) ? id : `gist.github.com ${id}`, subject: valueOf(p, "-d", "--desc") ?? "gh gist edit", texts }]);
   }
   if (group === "gist") {
     const pub = has(p, "-p", "--public");
@@ -1810,8 +1903,9 @@ function ghOtherWrite(argv: readonly string[], args: readonly string[], k: numbe
   };
   const field = (opt: string, v: string): void => {
     const value = v.slice(v.indexOf("=") + 1);
-    // `-F key=@file` sends a file's text (gh api's rule; `@-` is stdin).
-    if (opt === "-F" && value.startsWith("@")) readFile(opt, value.slice(1) || "-");
+    // `-F key=@file` and `--field key=@file` send a file's text (gh api's rule; `@-` is stdin). `-f` and --raw-field
+    // send the value as written.
+    if ((opt === "-F" || opt === "--field") && value.startsWith("@")) readFile(opt, value.slice(1) || "-");
     else {
       texts.push(value);
       if (isExpansion(value)) unread.push(`${opt} ${v}`);
@@ -1820,7 +1914,11 @@ function ghOtherWrite(argv: readonly string[], args: readonly string[], k: numbe
   // gh secret and gh variable: `-f` is --env-file, a file of values; elsewhere `-f` is a field.
   const values = group === "secret" || group === "variable";
   if (values) for (const v of valuesOf(p, "-f", "--env-file")) readFile("--env-file", v);
-  else for (const v of valuesOf(p, "-f", "--raw-field", "--field")) field("-f", v);
+  else {
+    for (const v of valuesOf(p, "-f", "--raw-field")) field("-f", v);
+    // --field is the long form of the field `-F` (gh workflow run), never a body file (F1-27).
+    for (const v of valuesOf(p, "--field")) field("--field", v);
+  }
   // `-F` is a field (`key=value`) in gh workflow run and gh api, a body file elsewhere.
   for (const v of valuesOf(p, "-F")) (/^[^=/\\]+=/.test(v) && !STDIN_NAMES.has(v) ? field("-F", v) : readFile("-F", v));
   for (const opt of ["--body-file", "--notes-file"]) for (const v of valuesOf(p, opt)) readFile(opt, v);
@@ -2241,10 +2339,13 @@ function classify(c: Cmd, place: Place = { dir: null, text: null }, home: string
   // `env -C dir`, `sudo -D dir`: the command runs in that folder.
   let at = place;
   for (const d of prog.chdir) at = moveTo(at, d, home);
-  const found = classifyProgram(c, name, args, exported.length ? [...exported, ...env] : env, at, home);
+  const callEnv = exported.length ? [...exported, ...env] : env;
+  const found = classifyProgram(c, name, args, callEnv, at, home);
   if (!found.length) return found;
   // Environment changes before the program are part of what was approved (GH_REPO, GIT_DIR, a proxy or a token).
   const envArgs = env.length ? { env: [...env] } : {};
+  // What moves a git or gh call's remote, exported earlier in the line included (remoteReach, F1-18).
+  const reachEnv = callEnv.filter((e) => REACH_ENV.test(e));
   const sha = found.some((f) => f.readsStdin) ? stdinOf(c) : null;
   return found.map((f) => {
     const extra: Record<string, unknown> = { ...envArgs };
@@ -2252,7 +2353,8 @@ function classify(c: Cmd, place: Place = { dir: null, text: null }, home: string
     const args = Object.keys(extra).length && f.args && typeof f.args === "object" && !Array.isArray(f.args) ? { ...(f.args as Record<string, unknown>), ...extra } : f.args;
     // A folder a wrapper moved to applies unless the call names its own (git -C).
     const folder = f.folder !== undefined ? f : at === place ? {} : { folder: at.dir, folderText: at.text };
-    return { ...f, ...folder, args };
+    const reach = reachEnv.length && (f.source === "git" || f.tool === "gh") ? { reachEnv } : {};
+    return { ...f, ...folder, args, ...reach };
   });
 }
 
@@ -2263,6 +2365,7 @@ function classifyProgram(c: Cmd, name: string, args: string[], env: readonly str
     if (!g) return [];
     const at = gitFolder(args, place, home, env);
     const found = g.sub === "push" ? gitPush(argv, g.rest) : g.sub === "send-email" ? gitSendEmail(argv, g.rest) : g.sub === "subtree" || g.sub === "lfs" ? gitOtherPush(argv, g.sub, g.rest)
+      : g.sub === "send-pack" || g.sub === "http-push" || GIT_REMOTE_HELPERS.has(g.sub) ? gitSendPack(argv, g.sub, g.rest)
       : GIT_COMMANDS.has(g.sub) || inlineGitAlias(args, g.sub, env) || BRACE_LIST.test(g.sub) ? [] : gitUnknownCall(argv, g.sub);
     return found.map((f) => ({ ...f, folder: at.dir, folderText: at.text }));
   }
@@ -2301,7 +2404,9 @@ export function shellOutbound(cmd: string, cwd: string | null = null, home: stri
   const start: Place = { dir: typeof cwd === "string" && cwd ? cwd : null, text: null };
   const homeDir = typeof home === "string" && home ? home : null;
   const fault: ParseFault = { fault: false };
-  const posix = readCalls(parseShell(cmd, false, fault), start, homeDir);
+  // CDPATH named anywhere in the line: a relative cd may go to any folder it lists (cdOperand, F1-29).
+  const cdpath = /CDPATH/.test(cmd);
+  const posix = readCalls(parseShell(cmd, false, fault), start, homeDir, cdpath);
   const out = posix.map((r) => r.call);
   // A command line the reader could not finish may hide a send past the point it stopped: one unread call stands for
   // the rest, so a boundary holds it instead of letting it through unchecked.
@@ -2315,13 +2420,17 @@ export function shellOutbound(cmd: string, cwd: string | null = null, home: stri
   // On a Windows machine (the starting folder or the home is a Windows path) every line is read that way too: a
   // relative `cd sub\dir` or `git -C ..\other push` holds no drive letter for WIN_PATH to see.
   const windowsHost = (start.dir !== null && isWinPath(start.dir)) || (homeDir !== null && isWinPath(homeDir));
-  if (windowsHost || WIN_PATH.test(cmd) || WIN_PROGRAM.test(cmd) || /`\r?\n/.test(cmd)) {
+  // The lines of a placed heredoc body do not make the line Windows: a markdown code span or fence that ends a body line
+  // in a backtick, or a drive path in a README, is data (F1-44). A body Align could not place stays in (keepOpen).
+  const scan = cmd.includes("<<") && cmd.includes("\n") ? scanHeredocs(cmd, true) : null;
+  const winText = scan ? scan.text : cmd;
+  if (windowsHost || WIN_PATH.test(winText) || WIN_PROGRAM.test(winText) || /`\r?\n/.test(winText)) {
     const onWindows = start.dir !== null && isWinPath(start.dir);
     const seen = new Set(out.map((c) => c.payload_sha256));
     const byKey = new Map<string, number[]>();
     posix.forEach((r, i) => byKey.set(r.key, [...(byKey.get(r.key) ?? []), i]));
     const used = new Map<string, number>();
-    for (const r of readCalls(parseShell(cmd, true), start, homeDir)) {
+    for (const r of readCalls(parseShell(cmd, true), start, homeDir, cdpath)) {
       const n = used.get(r.key) ?? 0;
       const twin = byKey.get(r.key)?.[n];
       if (twin !== undefined) {
@@ -2342,10 +2451,10 @@ export function shellOutbound(cmd: string, cwd: string | null = null, home: stri
   // of): the lines after it are read as commands, and a quote in a body line (`it's`) would cover the rest. Each line is
   // read on its own too, in order (so a `cd` still moves the calls after it), and a call found only that way is added
   // (R2-29).
-  if (cmd.includes("\n") && cmd.includes("<<") && (heredocUnsure(cmd) || scanHeredocs(cmd, true).open)) {
+  if (scan && (heredocUnsure(cmd) || scan.open)) {
     const seen = new Set(out.map((c) => c.payload_sha256));
     const lines = cmd.split("\n").flatMap((line) => (line.trim() ? parseShell(line) : []));
-    for (const r of readCalls(lines, start, homeDir)) {
+    for (const r of readCalls(lines, start, homeDir, cdpath)) {
       if (seen.has(r.call.payload_sha256)) continue;
       seen.add(r.call.payload_sha256);
       out.push(r.call);
@@ -2387,9 +2496,17 @@ const WIN_PATH = /(^|[\s"'=,])[A-Za-z]:\\/;
 const WIN_PROGRAM = /(?:^|[\s;&|("'])(?:powershell|pwsh|cmd|invoke-restmethod|invoke-webrequest|irm|iwr|send-mailmessage|set-location|push-location)(?:\.exe)?(?=[\s"']|$)/i;
 
 /** The variables an export earlier in the line changes for the calls readCalls reads: where git runs, and gh's repository. */
-const EXPORT_TRACKED: ReadonlySet<string> = new Set(["GIT_DIR", "GIT_WORK_TREE", "GH_REPO"]);
-/** EXPORT_TRACKED, and git's config variables, which may set an alias a later git command runs (inlineGitAlias). */
-const exportTracked = (name: string): boolean => EXPORT_TRACKED.has(name) || /^GIT_CONFIG_(?:PARAMETERS|COUNT|KEY_\d+|VALUE_\d+)$/.test(name);
+const EXPORT_TRACKED: ReadonlySet<string> = new Set(["GIT_DIR", "GIT_WORK_TREE", "GH_REPO", "GIT_COMMON_DIR", "HOME", "XDG_CONFIG_HOME"]);
+/**
+ * EXPORT_TRACKED, and git's config variables, which may set an alias a later git command runs (inlineGitAlias) or move
+ * the remote a push reaches (GIT_CONFIG, GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG_NOSYSTEM; remoteReach, F1-18).
+ */
+const exportTracked = (name: string): boolean =>
+  EXPORT_TRACKED.has(name) || /^GIT_CONFIG(?:_(?:PARAMETERS|COUNT|KEY_\d+|VALUE_\d+|GLOBAL|SYSTEM|NOSYSTEM))?$/.test(name);
+/** Variables every shell already exports, so a plain assignment (`HOME=/x; git push`) changes what later commands see. */
+const ALWAYS_EXPORTED: ReadonlySet<string> = new Set(["HOME"]);
+/** The variables OutboundCall.reach_env keeps: the ones remoteReach reads (mode-rules REMOTE_ENV_MOVES and GH_REPO). */
+const REACH_ENV = /^(?:GIT_DIR|GIT_COMMON_DIR|GIT_CONFIG\w*|HOME|XDG_CONFIG_HOME|GH_REPO)=/;
 /** Builtins that set, export or drop a variable. */
 const EXPORT_BUILTINS: ReadonlySet<string> = new Set(["export", "declare", "typeset", "local", "readonly", "unset"]);
 
@@ -2425,7 +2542,7 @@ function exportStep(c: Cmd, st: { vars: Map<string, string>; env: Map<string, st
       if (!exportTracked(name)) continue;
       const v = value(name, w.slice(eq + 1));
       st.vars.set(name, v);
-      if (st.allexport || st.env.has(name)) st.env.set(name, v);
+      if (st.allexport || st.env.has(name) || ALWAYS_EXPORTED.has(name)) st.env.set(name, v);
     }
     return true;
   }
@@ -2507,7 +2624,7 @@ function constructStep(c: Cmd, st: Constructs): boolean {
  * comes with a key that leaves out its folder (operation, recipient as found, subject), to match one call read two ways.
  * A cd or an export in code that may not run (constructStep) leaves the folder of the calls after it unknown (R3-50).
  */
-function readCalls(cmds: Cmd[], start: Place, home: string | null): { call: OutboundCall; key: string }[] {
+function readCalls(cmds: Cmd[], start: Place, home: string | null, cdpath = false): { call: OutboundCall; key: string }[] {
   const out: { call: OutboundCall; key: string }[] = [];
   // Per subshell: the folder, and while a cd may not have run (`a && cd x`, `a || cd x`), the folder without it. A cd
   // inside `( ... )` or `$( ... )` does not move the commands after the subshell. After `a && cd x`, the commands
@@ -2519,18 +2636,20 @@ function readCalls(cmds: Cmd[], start: Place, home: string | null): { call: Outb
     place: Place;
     alt: Place | null;
     and: boolean;
+    /** The pushd stack (cdStep, F1-28). */
+    stack: DirStack;
     vars: Map<string, string>;
     env: Map<string, string>;
     allexport: boolean;
   }
-  const states = new Map<string, At>([["", { place: start, alt: null, and: false, vars: new Map(), env: new Map(), allexport: false, open: [], header: false }]]);
+  const states = new Map<string, At>([["", { place: start, alt: null, and: false, stack: newDirStack(), vars: new Map(), env: new Map(), allexport: false, open: [], header: false }]]);
   const stateIn = (scope: string): At => {
     const known = states.get(scope);
     if (known) return known;
     const parent = scope.includes("/") ? scope.slice(0, scope.lastIndexOf("/")) : "";
     const from = stateIn(parent);
     // A subshell runs as a whole or not at all: its own commands start with no construct open.
-    const made: At = { place: from.place, alt: from.alt, and: from.and, vars: new Map(from.vars), env: new Map(from.env), allexport: from.allexport, open: [], header: false };
+    const made: At = { place: from.place, alt: from.alt, and: from.and, stack: copyDirStack(from.stack), vars: new Map(from.vars), env: new Map(from.env), allexport: from.allexport, open: [], header: false };
     states.set(scope, made);
     return made;
   };
@@ -2543,12 +2662,15 @@ function readCalls(cmds: Cmd[], start: Place, home: string | null): { call: Outb
       if (at.alt !== null && !(at.and && c.before === "&&")) {
         at.place = { dir: null, text: `${shown(at.alt)} or ${shown(at.place)}` };
         at.alt = null;
+        // A pushd that may not have run: what a later popd goes back to is not known.
+        at.stack.lost = true;
       }
       const place = at.place;
-      const moved = cdTarget(c, place, home);
+      // A cd in a pipeline or in the background runs in a subshell of its own and moves nothing (its stack neither).
+      const sub = c.pipeIn !== null || c.after === "|" || c.after === "&";
+      const moved = cdTarget(c, place, home, cdpath, sub ? copyDirStack(at.stack) : at.stack);
       if (moved !== undefined) {
-        // A cd in a pipeline or in the background runs in a subshell of its own and moves nothing.
-        if (c.pipeIn !== null || c.after === "|" || c.after === "&") continue;
+        if (sub) continue;
         if (++cds > MAX_CDS) {
           at.place = { dir: null, text: "too many cd steps" };
           at.alt = null;
@@ -2616,7 +2738,9 @@ export function commitMessageSources(cmd: string): { text: string | null; unread
   const cmds = parseShell(cmd, false, fault);
   // A Windows command line (`C:\Program Files\Git\bin\git.exe commit -m ...`) is read the literal way too; a message
   // found both ways is kept once.
-  if (WIN_PATH.test(cmd) || WIN_PROGRAM.test(cmd) || /`\r?\n/.test(cmd)) cmds.push(...parseShell(cmd, true, fault));
+  // A placed heredoc body does not make it one: a commit message line that ends in a code span is data (F1-44).
+  const winText = cmd.includes("<<") && cmd.includes("\n") ? scanHeredocs(cmd, true).text : cmd;
+  if (WIN_PATH.test(winText) || WIN_PROGRAM.test(winText) || /`\r?\n/.test(winText)) cmds.push(...parseShell(cmd, true, fault));
   if (fault.fault) unread.push("the rest of the command line");
   for (const c of cmds) {
     const prog = programOf(c.words);
@@ -2928,6 +3052,18 @@ export function classifyOutbound(view: ToolCallView, home: string | null = null)
   return classifyParts({ tool_name: view.tool_name, tool_input: view.tool_input, cwd: view.cwd, items: Array.isArray(view.items) ? view.items : [] }, home);
 }
 
+/** Tool arguments as an object: the object itself, or a JSON object text (as stored); else null. */
+function argsObject(args: unknown): Record<string, unknown> | null {
+  if (args && typeof args === "object" && !Array.isArray(args)) return args as Record<string, unknown>;
+  if (typeof args !== "string" || !args.startsWith("{")) return null;
+  try {
+    const v = JSON.parse(args) as unknown;
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The outbound calls of one ledger event (the ingest path, PR 4): a shell or git event from its command line in
  * `target`, an mcp event from its tool name and `args` (or, with no tool name, the `server/tool` in `target`). The
@@ -2938,7 +3074,11 @@ export function classifyEvent(ev: Pick<ExecEventInput, "kind" | "target" | "tool
   if (!ev || typeof ev !== "object") return [];
   try {
     if (ev.kind === "shell" || ev.kind === "git") {
-      return classifyParts({ tool_name: null, tool_input: null, cwd: ev.cwd ?? null, items: [{ kind: ev.kind, target: ev.target ?? null }] }, home);
+      // The folder the tool was told to run the command in (workdir, directory, Cwd), read as the hook's lock check read
+      // it (withCommandFolders, F1-2), so the call gets the payload hash it was held and approved under.
+      const folder = commandFolder(argsObject(ev.args), ev.cwd ?? null);
+      const item: ToolItem = folder === undefined ? { kind: ev.kind, target: ev.target ?? null } : { kind: ev.kind, target: ev.target ?? null, folder };
+      return classifyParts({ tool_name: null, tool_input: null, cwd: ev.cwd ?? null, items: withCommandFolders([item], ev.cwd ?? null) }, home);
     }
     if (ev.kind !== "mcp") return [];
     if (mcpCall(ev.tool_name, ev.args)) return classifyParts({ tool_name: ev.tool_name, tool_input: ev.args, cwd: ev.cwd ?? null, items: [] }, home);

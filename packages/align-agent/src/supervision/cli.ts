@@ -223,6 +223,12 @@ export function supervisionEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 export interface SuperviseDeps {
   /** The approval window for the D34 confirmation (default v3ApprovalPort over <supervision home>/approvals). */
   approvalPort?: ApprovalPort;
+  /**
+   * The person check's answer for `control` and `steer` (mc-person.ts personPresentIn's override), so a test can run
+   * the person route and the agent route in process (D50, F1-76). Unset: the real check (both ends a terminal, no agent
+   * shell marker).
+   */
+  personPresent?: boolean;
 }
 
 export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = process.env, deps: SuperviseDeps = {}): Promise<number> {
@@ -395,11 +401,11 @@ async function superviseCommand(argv: string[], parentEnv: NodeJS.ProcessEnv, de
       // refused here either way (control(), D3 amendment 4). A steer from a shell that fails the check is sent as a
       // message from another agent session, with no interrupt, stop gate, guardrails, force or escalation answer (D50);
       // the check is best effort (an agent can pass it under `script`, PLAN Known limits), so the label is a hint.
-      const actor = cmd === "control" || cmd === "steer" ? ((await import("./mc-person.ts")).personPresentIn(parentEnv) ? "human_cli" : "agent_cli") : undefined;
+      const actor = cmd === "control" || cmd === "steer" ? ((await import("./mc-person.ts")).personPresentIn(parentEnv, deps.personPresent) ? "human_cli" : "agent_cli") : undefined;
       const db = openDb(lay.db);
       try {
         const result = await callTool(
-          { db, home: lay.home, mcp_session_id: null, now: Date.now(), wake: null, localTerminal: true, ...(actor ? { actor } : {}) },
+          { db, home: lay.home, mcp_session_id: null, now: Date.now(), wake: null, localTerminal: true, ...(actor ? { actor, session_cwd: process.cwd() } : {}) },
           "align_" + cmd,
           guardrail ? { ...args, action: rest[0] } : args,
         );

@@ -122,17 +122,20 @@ test("R3-45: align lane land of a lane whose landing a lock holds is denied from
     "align lane land relay-b",
     "script -q /dev/null env -u CLAUDECODE align lane land relay-b",
     "bash -lc 'align lane land relay-b'",
-    "align lane land",
-    "align lane land --all",
     'align lane land "$LANE"',
+    // A folder change in the call: the lane of the folder it lands from is not known, so any held lane counts (F1-40).
+    "cd /synthetic/relay-free.worktrees/relay-free && align lane land",
+    "cd /synthetic/relay-free && align lane land --all",
   ]) {
     const { out, session } = run(line);
     assert.equal(out.exit_code, 2, line);
     assert.equal(JSON.parse(out.stdout).hookSpecificOutput.permissionDecisionReason, ownCommandText("align lane land"), line);
     assert.deepEqual(recorded(db, session), [{ status: "denied", error_summary: "own command" }], line);
   }
-  // A lane no lock holds lands from an agent's shell as before: it opens no approval window.
-  for (const line of ["align lane land relay-free", "align lane list"]) assert.equal(run(line).out.exit_code, 0, line);
+  // A lane no lock holds lands from an agent's shell as before: it opens no approval window. With no name or --all, the
+  // CLI lands only the lane of its folder or the lanes of its repository (lane-cli.ts landCommand), so a hold on a lane
+  // elsewhere does not refuse it (F1-40); from a folder in no lane or repository it lands nothing.
+  for (const line of ["align lane land relay-free", "align lane list", "align lane land", "align lane land --all"]) assert.equal(run(line).out.exit_code, 0, line);
 });
 
 test("R3-63: a budget resume whose session id is not literal counts as any session, as the failover and watch forms do", () => {

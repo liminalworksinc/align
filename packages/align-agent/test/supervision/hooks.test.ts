@@ -202,3 +202,21 @@ test("legacy hook calls (no PostToolUse) enforce guardrails but leave the record
     await d.close();
   }
 });
+
+test("all rows of a multi-file hook share scrubbed arguments only for that call", async (t) => {
+  const d = await daemon();
+  t.after(() => d.close());
+  for (const id of ["first", "second"]) {
+    const session = "multiple-edits";
+    const tool_input = { command: `echo ${id} > a.ts && echo ${id} > b.ts`, password: "synthetic-value" };
+    const call = claude(session, { tool_name: "Bash", tool_use_id: id, tool_input });
+    await hook(d.port, "claude", "PreToolUse", call);
+    await hook(d.port, "claude", "PostToolUse", { ...call, hook_event_name: "PostToolUse", tool_response: { exit_code: 0 } });
+    const rows = d.ctx.db.prepare("SELECT args_redacted FROM exec_events WHERE session_id = ? AND call_id LIKE ?").all(session, id + "%");
+    assert.ok(rows.length >= 3);
+    const args = rows.map(row => String(row.args_redacted));
+    assert.equal(new Set(args).size, 1);
+    assert.ok(args[0].includes(id));
+    assert.doesNotMatch(args[0], /synthetic-value/);
+  }
+});

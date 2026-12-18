@@ -178,8 +178,9 @@ test("R3-13: popd, pushd +N, cd ~- and cd -, and a CDPATH name leave the folder 
   for (const cmd of [
     `cd ${B}; cd ${A}; cd ~-; git commit -m x`,
     `cd ${B}; cd ${A}; cd -; git commit -m x`,
-    `pushd ${B} && pushd ${A} && popd && git commit -m x`,
+    `popd && git commit -m x`,
     `pushd ${B} && pushd +1 && git commit -m x`,
+    `pushd ${B} && pushd +1 && popd && git commit -m x`,
     `CDPATH=/synthetic/r cd relay-b && git commit -m x`,
     `export CDPATH=/synthetic/r; cd relay-b && git commit -m x`,
     `cd ~synthuser && git commit -m x`,
@@ -187,8 +188,11 @@ test("R3-13: popd, pushd +N, cd ~- and cd -, and a CDPATH name leave the folder 
     assert.ok(placed(cmd, A).includes("?:git_main"), cmd);
     assert.ok(!placed(cmd, A).includes(`${A}:git_main`), cmd);
   }
-  // Followed as before: a plain cd, `pushd -n` (the folder stays), and a CDPATH line with a ./ name.
+  // Followed as before: a plain cd, `pushd -n` (the folder stays), and a CDPATH line with a ./ name. A popd goes back to
+  // the folder a pushd of the same line saved (F1-28): B here, never A.
   assert.ok(placed(`cd ${B} && git commit -m x`, A).includes(`${B}:git_main`));
+  assert.ok(placed(`pushd ${B} && pushd ${A} && popd && git commit -m x`, A).includes(`${B}:git_main`));
+  assert.ok(!placed(`pushd ${B} && pushd ${A} && popd && git commit -m x`, A).includes(`${A}:git_main`));
   assert.deepEqual(placed(`pushd -n ${B} && git commit -m x`, A), [`${A}:git_local`]);
   assert.ok(placed(`CDPATH=/synthetic/r cd ./sub && git commit -m x`, A).includes(`${A}/sub:git_main`));
   // The destructive reader agrees: a deletion after such a cd has no known folder.

@@ -71,6 +71,10 @@ export const HELP = `align ${VERSION}: Align local agent
                                end a saved permission (alias: align revoke)
   align audit --spend [--window 7d] [--cold] [--json] [--mission <mission id>]
                                what your agents spent, where, on which models, and what to change; reads local files only
+  align audit [--last <n> | --days <n>] [--show-text] [--json]
+                               read your own recent coding sessions on this machine and print what you keep
+                               repeating and where you may have corrected the agent, with one change to try
+                               (nothing is sent or written)
   align mission enable|disable|status|list|show|archive|pass
                                turn mission mode on or off (enable is for a person only), or show it; list, show and
                                archive missions; pass lets agents on a gated mission work without asking for a while
@@ -90,10 +94,6 @@ export const HELP = `align ${VERSION}: Align local agent
                                request receipt as one comment (a person only, with their approval key; on Linux with
                                no key yet, --allow-software-key sets one up)
                                Approve only what you started. An agent can run this command too.
-  align audit [--last <n> | --days <n>] [--show-text] [--json]
-                               read your own recent coding sessions on this machine and print what you keep
-                               repeating and where you may have corrected the agent, with one change to try
-                               (nothing is sent or written)
 
   align advanced               workspace sharing, goals, budgets, data-sharing, excerpts, and supervision commands`;
 

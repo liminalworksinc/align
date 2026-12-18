@@ -12,6 +12,7 @@
 // output (the same 3x relaxation with CI set; the earlier limits are unchanged).
 import "../mc-support/no-network.ts";
 import { test } from "node:test";
+import { unreadPart } from "../../../src/supervision/engine/strict-read.ts";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
@@ -624,4 +625,13 @@ test("2,000 shell results with output: the outbound ledger plus the pending-chec
   console.log(`[bench] ingestEvent shell with output (hooks included): ${fmt(whole)}`);
   assert.ok(recorded >= 1_000, `the ledger recorded the outbound calls (${recorded})`);
   assert.ok(pct(hooks, 99) < 1 * SLACK, `ledger plus verify hooks p99 ${pct(hooks, 99).toFixed(3)} ms`);
+});
+
+test("the strict command reader checks the final step of a 50 KB script within the hook budget", () => {
+  const body = "git status --short | head -5\n".repeat(1800);
+  assert.equal(unreadPart(body), null);
+  const input = body + "eval text";
+  const samples = timeCalls(50, 5, () => { assert.equal(unreadPart(input), "eval"); });
+  console.log(`[bench] strict shell reader: ${fmt(samples)}`);
+  assert.ok(pct(samples, 99) < 25 * SLACK, fmt(samples));
 });

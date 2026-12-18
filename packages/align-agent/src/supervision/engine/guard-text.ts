@@ -8,14 +8,16 @@
 // This module opens no database and runs nothing (one cached realpath of the home), so the offline check stays light
 // and loads where node:sqlite is missing.
 import fs from "node:fs";
+import { landingPath, withLandingPaths } from "./landing-path.ts";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { mcpCall, type ToolItem } from "./normalize.ts";
 import { normalizeToolName, READ_VERBS, shellSteps } from "./outbound.ts";
-import { lockOwnCommand, MODE_OPTIONS, PACKAGE_RUNNERS, packageRunnerAt, runnerScriptAt } from "./own-args.ts";
+import { ALIGN_SCRIPT, lockOwnCommand, MODE_OPTIONS, PACKAGE_RUNNERS, packageRunnerAt, runnerScriptAt } from "./own-args.ts";
 export { MODE_OPTIONS } from "./own-args.ts";
-import { BRACE_WORDS_MAX, braceExpand, dollarQuoteEnd, nestedCommands, nestedCommandsInfo, shellJoin } from "./shell-unwrap.ts";
+import { braceExpandInfo, dollarQuoteEnd, nestedCommands, nestedCommandsInfo, shellJoin } from "./shell-unwrap.ts";
 import { redirectWords, scanHeredocs, shellLeadEnd } from "./commands.ts";
+import { cpioExtracts } from "./tree-writers.ts";
 import { simpleCommands } from "../v3/gate.ts";
 
 // ---- Shell reading -------------------------------------------------------------------------------------------------
@@ -46,12 +48,28 @@ function baseName(word: string): string {
   return b.replace(/@.*$/, "").replace(/\.(exe|cmd|bat|ps1)$/i, "").toLowerCase();
 }
 
+/** What programOf reads from one simple command. */
+interface ProgramRead {
+  readonly program: string;
+  readonly args: string[];
+  /** The script word when a script runner's script was read as the align CLI (`node <dir>/cli.js`), else null. */
+  readonly script: string | null;
+  /** The index in the words of the program word (the runner, for a script runner). */
+  readonly at: number;
+  /** The index in the words of the first argument (`args[0]`): after the program word, or after the runner's script. */
+  readonly argsAt: number;
+  /**
+   * True when the runner's script was found only by reading a word after an option Align does not know as that
+   * option's value (`node --no-warnings /tmp/x.mjs cli.js`: node may run x.mjs, own-args.ts runnerScriptAt `strict`).
+   */
+  readonly loose: boolean;
+}
+
 /**
  * The program one simple command runs and its arguments, after assignments, redirections and wrapper words; null when
- * none. `script` is the script word when a script runner's script was read as the align CLI (`node <dir>/cli.js`),
- * else null.
+ * none (ProgramRead).
  */
-function programOf(words: readonly string[]): { program: string; args: string[]; script: string | null } | null {
+function programOf(words: readonly string[]): ProgramRead | null {
   let i = 0;
   for (let guard = 0; guard < 16; guard++) {
     // Assignments and redirections, in any order (`2>/dev/null align mode off`, `> out.txt FOO=1 align ...`, R3-48;
@@ -90,17 +108,21 @@ function programOf(words: readonly string[]): { program: string; args: string[];
   let program = baseName(words[i]);
   let args = words.slice(i + 1);
   let script: string | null = null;
+  let argsAt = i + 1;
+  let loose = false;
   if (program === "align-agent") program = "align";
   // `node <somewhere>/dist/cli.js mode off` is `align mode off` (an own command, wherever the script is), after the
   // runner's options and subcommand too (`node --no-warnings dist/cli.js`, `deno run -A src/cli.ts`; own-args.ts
   // runnerScriptAt, R3-67).
   const at = runnerScriptAt(program, args);
   if (at >= 0) {
+    loose = runnerScriptAt(program, args, true) !== at;
     program = "align";
     script = args[at];
     args = args.slice(at + 1);
+    argsAt = i + 2 + at;
   }
-  return { program, args, script };
+  return { program, args, script, at: i, argsAt, loose };
 }
 
 /** The command line and every text nested inside it (bash -c, script, python -c, ...). */
@@ -173,22 +195,31 @@ function alignOwn(args: readonly string[]): string | null {
  * `Stop-Process` (spps) naming align-d or align-supervise or given align-d's own pid. The command and every
  * nestedCommands text are read. `opts.signed` (align-d's guard, R2-43) is asked about every other `align` command, with
  * the words after `align`: its label when the ledger shows the command would open the person's approval window now
- * (own-args.ts stateOwnCommand). Pure apart from what `signed` reads; best effort.
+ * (own-args.ts stateOwnCommand). Its `moved` is true when the call may run that command in a folder other than the
+ * call's own (movesFolder: a `cd` anywhere in it, `env -C`), so a reading that depends on the folder fails closed
+ * (F1-40). Pure apart from what `signed` reads; best effort.
  */
-export function missionOwnCommand(cmd: string, opts: { pid?: number | null; signed?: (args: readonly string[]) => string | null } = {}): string | null {
+export function missionOwnCommand(
+  cmd: string, opts: { pid?: number | null; signed?: (args: readonly string[], moved: boolean) => string | null } = {},
+): string | null {
   const pid = typeof opts.pid === "number" && Number.isSafeInteger(opts.pid) && opts.pid > 1 ? String(opts.pid) : null;
   // Past the unwrap's depth or text cap nothing was read, so an own command may hide there (shell-unwrap.ts: a caller
   // that blocks must fail closed on `truncated`). This runs only while a lock, a call or a pause-all holds.
   const unwrapped = unwrapOf(cmd);
-  if (unwrapped.truncated) return TOO_NESTED_OWN;
+  if (unwrapped.truncated) return unwrapped.crowded ? TOO_MANY_OWN : TOO_NESTED_OWN;
+  let moved: boolean | undefined;
   for (const text of unwrapped.texts) {
     const namesDaemon = DAEMON_NAME.test(text);
-    for (const words of commandsOf(text)) {
+    // A redirection attached to a word is split off (`align mode off>/dev/null` is `off` and `>/dev/null`), and every
+    // redirection is taken out of the arguments wherever it stands (`align 2>&1 mode off`, `align&>/dev/null mode off`),
+    // as the CLI never sees them (F1-30).
+    for (const words of commandsOf(text).map(splitAttached)) {
       const p = programOf(words);
       if (!p) continue;
-      const { program, args } = p;
+      const { program } = p;
+      const args = withoutRedirects(p.args);
       if (program === "align") {
-        const own = alignOwn(args) ?? opts.signed?.(args) ?? null;
+        const own = alignOwn(args) ?? (opts.signed ? opts.signed(args, (moved ??= movesFolder(unwrapped.texts))) : null);
         if (own) return own;
         continue;
       }
@@ -519,9 +550,60 @@ function stepsOf(text: string): { words: string[]; scope: string; before: string
   }
 }
 
+/**
+ * The arguments of every `align` command a command line runs, as the CLI receives them (F1-14): the line and every
+ * nested text (bash -c, eval, a substitution, a shell fed on stdin), read into shell words with quotes, backslashes and
+ * line continuations removed (commandsOf, so a heredoc body Align placed is data), through wrappers, package runners
+ * and script runners (programOf: npx, `npm exec`, versioned package specs, `node <dir>/cli.ts`, align.cmd, align.exe),
+ * with redirections taken out. A program whose base name is the CLI's script run directly (`./dist/cli.js`, own-args.ts
+ * ALIGN_SCRIPT) counts too. Words given to another program (`grep "align supervise steer"`, a commit message) are not
+ * an align command. Pure; best effort (Known limits 7). Past the nested reader's caps the guard's own-command step has
+ * already refused the call (missionOwnCommand), so a cut reading is not reported here.
+ */
+export function alignCommandArgs(cmd: string): string[][] {
+  const out: string[][] = [];
+  if (typeof cmd !== "string" || !cmd.trim()) return out;
+  for (const text of unwrapOf(cmd).texts) {
+    for (const words of commandsOf(text).map(splitAttached)) {
+      const p = programOf(words);
+      if (p && (p.program === "align" || ALIGN_SCRIPT.test(p.program))) out.push(withoutRedirects(p.args));
+    }
+  }
+  return out;
+}
+
+/** Programs that change the shell's folder (POSIX shells and PowerShell). */
+const FOLDER_PROGRAMS: ReadonlySet<string> = new Set(["cd", "pushd", "popd", "chdir", "set-location", "sl", "push-location", "pop-location"]);
+/** Wrapper and runner options that run the command in another folder (`env -C`, `sudo -D`, `pnpm -C`, `yarn --cwd`, `bun --cwd`). */
+const FOLDER_OPTIONS = /^(?:-C|-D|--chdir|--cwd|--dir|--prefix|--directory)(?:=|$)/;
+
+/**
+ * Whether any command of these texts (a command line and its nested texts) may move what runs after it, or the command
+ * itself, to another folder: a cd, pushd, popd or Set-Location anywhere, or a wrapper or runner option that changes the
+ * folder (FOLDER_OPTIONS). Fail closed: a `cd` that cannot run before the command still counts (F1-40).
+ */
+function movesFolder(texts: readonly string[]): boolean {
+  for (const text of texts) {
+    for (const words of commandsOf(text).map(splitAttached)) {
+      const p = programOf(words);
+      if (!p) continue;
+      if (FOLDER_PROGRAMS.has(p.program)) return true;
+      if (words.slice(0, p.at).some((w) => FOLDER_OPTIONS.test(w))) return true;
+      if (p.script !== null && words.slice(p.at + 1, p.argsAt - 1).some((w) => FOLDER_OPTIONS.test(w))) return true;
+    }
+  }
+  return false;
+}
+
+/** The words of an align command's arguments that are not options (`align --json supervise steer x`: supervise, steer, x). */
+export function alignPositionals(args: readonly string[]): string[] {
+  return args.filter((a) => !a.startsWith("-"));
+}
+
 /** The deny text for an own command. */
 export function ownCommandText(label: string): string {
   if (label === TOO_NESTED_OWN) return TOO_NESTED_OWN_TEXT;
+  if (label === TOO_MANY_OWN) return TOO_MANY_OWN_TEXT;
   return `Align: \`${label}\` can only be run by a person in their own terminal while a lock is set. Ask the person to run it if it is needed; do not try another way.`;
 }
 
@@ -530,18 +612,26 @@ export const TOO_NESTED_OWN = "a command nested too deeply to read";
 /** What the agent is told for it: Align cannot see whether it loosens a lock or stops Align, so it does not run. */
 export const TOO_NESTED_OWN_TEXT =
   "Align: this command is wrapped in more shells than Align reads, so Align cannot tell whether it loosens a lock or stops Align, and it was not run while a lock is set. Run the inner command directly.";
+/**
+ * missionOwnCommand's label for a command with more inline scripts and nested commands than Align reads in one call
+ * (nestedCommandsInfo `crowded`: a script of hundreds of `node -e` or `python3 -c` lines, however shallow; F1-77).
+ */
+export const TOO_MANY_OWN = "a command with too many nested commands to read";
+/** What the agent is told for it: the cause is the count, so the way on is smaller calls. */
+export const TOO_MANY_OWN_TEXT =
+  "Align: this command runs more inline scripts and nested commands than Align reads in one call, so Align cannot tell whether it loosens a lock or stops Align, and it was not run while a lock is set. Split it into smaller calls.";
 
 /**
- * textsOf plus whether nestedCommandsInfo stopped before reading every nested text (a line it cannot read at all is
- * read as itself, as textsOf does).
+ * textsOf plus whether nestedCommandsInfo stopped before reading every nested text, and whether a text was dropped for
+ * the count (`crowded`); a line it cannot read at all is read as itself, as textsOf does.
  */
-function unwrapOf(cmd: string): { texts: string[]; truncated: boolean } {
-  if (typeof cmd !== "string" || !cmd.trim()) return { texts: [], truncated: false };
+function unwrapOf(cmd: string): { texts: string[]; truncated: boolean; crowded: boolean } {
+  if (typeof cmd !== "string" || !cmd.trim()) return { texts: [], truncated: false, crowded: false };
   try {
     const info = nestedCommandsInfo(cmd);
-    return { texts: [cmd, ...info.texts], truncated: info.truncated };
+    return { texts: [cmd, ...info.texts], truncated: info.truncated, crowded: info.crowded };
   } catch {
-    return { texts: [cmd], truncated: false };
+    return { texts: [cmd], truncated: false, crowded: false };
   }
 }
 
@@ -556,6 +646,11 @@ export interface TamperContext {
   readonly userHome?: string | null;
   /** The paths are read with this platform's rules (win32: drive letters, either slash, any case). */
   readonly platform?: NodeJS.Platform | null;
+  /**
+   * Whether a glob may match a name that starts with a dot (dotsMatch). Set by the shell readers here; a caller leaves
+   * it out, and then a glob is read as matching one (fail closed).
+   */
+  readonly dotglob?: boolean;
 }
 
 /**
@@ -564,6 +659,10 @@ export interface TamperContext {
  * point (ownScript); any other script named cli.js or align.js (another package's, one an agent wrote) is checked.
  */
 const TAMPER_EXEMPT: ReadonlySet<string> = new Set(["ls", "dir", "stat", "du", "wc", "file", "align"]);
+/** Word readings tamperReasonIn remembers per call as naming nothing guarded (a bound on its memory). */
+const TAMPER_MEMO_MAX = 20_000;
+/** An assignment in front of a command that only tells the align CLI where its homes are (not read by the tamper readers). */
+const OWN_HOME_ASSIGNMENT = /^(?:ALIGN_SUPERVISION_HOME|ALIGN_HOME)=/;
 
 /**
  * The CLI entry point of the tree a module at `moduleUrl` (this file, <tree>/supervision/engine/guard-text.*) runs
@@ -746,24 +845,96 @@ function resolveSteps(t: string, sep: "/" | "\\"): string {
   return out;
 }
 
+/** Preserve dot steps until after the kernel has followed links. */
+function rawPath(base: string | null | undefined, word: string, P: PathRules): string {
+  return !base || P.isAbsolute(word) ? word : base + P.sep + word;
+}
+
+function physical(raw: string, P: PathRules): string | null {
+  return P.sep === path.sep && P.isAbsolute(raw) ? landingPath(raw) : null;
+}
+
+function matchesFolder(raw: string, forms: HomeForms, P: PathRules, match: (name: string) => boolean): boolean {
+  const key = (p: string) => forms.win ? winText(p) : forms.fold ? p.toLowerCase() : p;
+  const plain = P.resolve(raw);
+  if (match(key(plain))) return true;
+  const real = physical(raw, P);
+  return real !== null && real !== plain && match(key(real));
+}
+
 function insideHome(p: string, forms: HomeForms, P: PathRules): boolean {
-  const r = P.resolve(p);
-  const a = forms.win ? winText(r) : forms.fold ? r.toLowerCase() : r;
   const sep = forms.win ? "\\" : P.sep;
-  return forms.forms.some((f) => a === f || a.startsWith(f.endsWith(sep) ? f : f + sep));
+  return matchesFolder(p, forms, P, a => forms.forms.some(f => a === f || a.startsWith(f.endsWith(sep) ? f : f + sep)));
+}
+
+/** A bare word can name a symlink. Avoid resolving every nonexistent argument as a path. */
+function linkAt(raw: string, P: PathRules): boolean {
+  if (P.sep !== path.sep || raw.includes("\0")) return false;
+  try {
+    return fs.lstatSync(raw, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Read only source operands. A relative symlink points from the directory holding the new link. */
+function linksHome(p: ProgramRead, dirs: Set<string | null>, ctx: TamperContext, P: PathRules): boolean {
+  const { program, args } = p;
+  const windows = program === "mklink";
+  const copy = program === "cp" || program === "gcp";
+  const symbolic = args.some(a => /^-[a-zA-Z]*s[a-zA-Z]*$/.test(a) || a === "--symbolic" || a === "--symbolic-link");
+  if (copy && !symbolic && !args.some(a => /^-[a-zA-Z]*l[a-zA-Z]*$/.test(a) || a === "--link")) return false;
+  if (!windows && !copy && program !== "ln" && program !== "gln") return false;
+
+  const words: string[] = [];
+  let options = true;
+  let into: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (options && a === "--") { options = false; continue; }
+    if (options && windows && /^\/[dhj]$/i.test(a)) continue;
+    if (options && a.startsWith("-")) {
+      if (a === "--target-directory" || /^-[a-zA-Z]*t$/.test(a)) into = args[++i];
+      else if (a.startsWith("--target-directory=")) into = a.slice(a.indexOf("=") + 1);
+      else if (/^-[a-zA-Z]*t./.test(a)) into = a.slice(a.indexOf("t") + 1);
+      continue;
+    }
+    const n = redirectWords(a);
+    if (n) { i += n - 1; continue; }
+    words.push(expandWord(a, ctx));
+  }
+  const dest = windows ? words.shift() : !into && words.length > 1 ? words.pop() : undefined;
+  const home = homeForms(ctx.home, ctx.platform ?? process.platform);
+  const user = ctx.userHome ? homeForms(ctx.userHome, ctx.platform ?? process.platform) : null;
+  const protectedPath = (raw: string) => matchesFolder(raw, home, P, name =>
+    user?.forms.includes(name) || home.forms.some(f => f === name || f.startsWith(name.endsWith(P.sep) ? name : name + P.sep)));
+  for (const dir of dirs) {
+    const bases = new Set([dir]);
+    if ((symbolic || windows) && (into || dest)) {
+      const out = rawPath(dir, expandWord(into ?? dest!, ctx), P);
+      bases.add(into ? out : P.dirname(out));
+      if (!into) bases.add(out);
+    }
+    for (const word of words) {
+      for (const base of bases) {
+        if ((base || P.isAbsolute(word)) && protectedPath(rawPath(base, word, P))) return true;
+      }
+    }
+  }
+  return false;
 }
 
 /** Whether a word names exactly the folder of `forms` (not a path under it), however its steps are spelled. */
 function isFolder(word: string, ctx: TamperContext, forms: HomeForms, P: PathRules): boolean {
-  let w = expandWord(word, ctx).replace(/^["']|["']$/g, "");
+  const w = expandWord(word, ctx).replace(/^["']|["']$/g, "");
   if (!w || w.startsWith("-") || /^[a-z][a-z0-9+.-]*:(?![\\/])/i.test(w)) return false;
-  if (!P.isAbsolute(w)) {
-    if (!ctx.cwd) return false;
-    w = P.resolve(ctx.cwd, w);
-  }
-  const r = P.resolve(w);
-  const a = forms.win ? winText(r) : forms.fold ? r.toLowerCase() : r;
-  return forms.forms.includes(a);
+  if (!P.isAbsolute(w) && !ctx.cwd) return false;
+  const raw = rawPath(ctx.cwd, w, P);
+  // A single component that is not itself a link retains its basename even
+  // when its parent directory is reached through a symlink.
+  if (w !== "." && w !== ".." && !/[\\/]/.test(w) &&
+    !forms.forms.some(f => P.basename(f) === (forms.fold ? w.toLowerCase() : w)) && !linkAt(raw, P)) return false;
+  return matchesFolder(raw, forms, P, a => forms.forms.includes(a));
 }
 
 function serviceFileIn(text: string): string | null {
@@ -786,13 +957,27 @@ function tamperedWord(word: string, ctx: TamperContext, forms: HomeForms, cwdIns
   if (!ctx.cwd || !w || w.startsWith("-") || P.isAbsolute(w) || /^[a-z][a-z0-9+.-]*:/i.test(w)) return null;
   // A relative path: any word while cwd is inside the home, else one that reads as a path (`.align-local/align.db`,
   // `../.align-local`, `.align-local`).
-  if ((cwdInside || /[\\/]/.test(w) || w.startsWith(".")) && insideHome(P.resolve(ctx.cwd, w), forms, P)) return "the supervision folder";
+  const raw = rawPath(ctx.cwd, w, P);
+  if ((cwdInside || /[\\/]/.test(w) || w.startsWith(".") || linkAt(raw, P)) && insideHome(raw, forms, P)) return "the supervision folder";
   return null;
 }
 
 function tamperText(what: string): string {
+  if (what === BRACE_UNREAD) return TAMPER_BRACE_TEXT;
   return `Align blocked this call because it names ${what === "the supervision folder" ? "a file in Align's supervision folder" : `Align's service file ${what}`}, which only Align changes. Locks change only through align commands, and loosening one needs the person.`;
 }
+
+/**
+ * What a tamper reader reports for a brace list with more words than Align expands, one of whose spliced forms may
+ * name the guarded folder only as a glob (wordForms `truncated`, F1-3): the words it did not read are not known.
+ */
+const BRACE_UNREAD = "a brace list too long to read";
+/** Told when a brace list too long to read may name a file in the supervision folder (lockTamperReason). */
+export const TAMPER_BRACE_TEXT =
+  "Align blocked this call because a brace list in it makes more words than Align reads, and a word it did not read may name a file in Align's supervision folder, which only Align changes. Split the list into shorter lists.";
+/** Told when a brace list too long to read may name a file in the approval key folder (approvalsTamperReason). */
+export const APPROVALS_BRACE_TEXT =
+  "Align blocked this call because a brace list in it makes more words than Align reads, and a word it did not read may name a file in Align's approval key folder, which only Align changes. Split the list into shorter lists.";
 
 /**
  * The deny text when a tool item touches Align's own state, or null: a shell or git command (and every nested text)
@@ -801,11 +986,11 @@ function tamperText(what: string): string {
  * Windows with either slash, in any case, and in the Git Bash, WSL and Cygwin drive forms) or a service file
  * (align-supervise.plist, align-d.plist, align-supervise.service, align-d.service); an exempt program's redirection
  * into those paths counts too. A file edit of those paths counts; reads are allowed. MCP calls are read by
- * mcpTamperReason. Pure apart from one cached realpath of the home; best effort.
+ * mcpTamperReason. Reads existing links without running a command.
  */
 export function lockTamperReason(item: Pick<ToolItem, "kind" | "target">, ctx: TamperContext): string | null {
   if (typeof ctx?.home !== "string" || !ctx.home) return null;
-  return tamperReasonIn(item, ctx, ctx.home, true, tamperText);
+  return withLandingPaths(() => tamperReasonIn(item, ctx, ctx.home, true, tamperText));
 }
 
 /**
@@ -830,7 +1015,7 @@ export const APPROVALS_HOME_TEXT =
 /** What tamperReasonIn reports for a call that writes the guarded root's parent folder itself (the home rule). */
 const HOME_ITSELF = "the supervision folder itself";
 
-const approvalsText = (what: string): string => (what === HOME_ITSELF ? APPROVALS_HOME_TEXT : APPROVALS_TAMPER_TEXT);
+const approvalsText = (what: string): string => (what === HOME_ITSELF ? APPROVALS_HOME_TEXT : what === BRACE_UNREAD ? APPROVALS_BRACE_TEXT : APPROVALS_TAMPER_TEXT);
 
 /**
  * The deny text when a tool item names a file in the approval key folder (<home>/approvals: the enrolled key, its
@@ -847,7 +1032,7 @@ const approvalsText = (what: string): string => (what === HOME_ITSELF ? APPROVAL
 export function approvalsTamperReason(item: Pick<ToolItem, "kind" | "target">, ctx: TamperContext): string | null {
   if (!item || typeof item.target !== "string" || typeof ctx?.home !== "string" || !ctx.home) return null;
   // The supervision home itself counts too: `cp -r <somewhere>/approvals ~/.align-local` creates the folder there.
-  return tamperReasonIn(item, ctx, approvalsFolder(ctx.home), false, approvalsText, ctx.home);
+  return withLandingPaths(() => tamperReasonIn(item, ctx, approvalsFolder(ctx.home), false, approvalsText, ctx.home));
 }
 
 /**
@@ -867,6 +1052,11 @@ function tamperReasonIn(
 ): string | null {
   const tamperText = text;
   if (!item || typeof item.target !== "string" || !item.target || typeof ctx?.home !== "string" || !ctx.home) return null;
+  // Whether a glob in this call may match a name that starts with a dot, as the supervision home's name does (F1-3).
+  ctx = { ...ctx, dotglob: dotsMatch(item.target) };
+  // Whether the call holds a quoted pattern (QUOTED_GLOB), read once (ownPatterns).
+  let quoted: boolean | undefined;
+  const quotedGlob = (): boolean => (quoted ??= QUOTED_GLOB.test(item.target as string));
   const platform = ctx.platform ?? process.platform;
   const forms = homeForms(root, platform);
   const P = pathsOf(platform);
@@ -876,7 +1066,7 @@ function tamperReasonIn(
     if (service) return tamperText(service);
     const target = expandWord(item.target, ctx);
     if (namesHome(target, forms)) return tamperText("the supervision folder");
-    return insideHome(ctx.cwd ? P.resolve(ctx.cwd, target) : target, forms, P) ? tamperText("the supervision folder") : null;
+    return insideHome(rawPath(ctx.cwd, target, P), forms, P) ? tamperText("the supervision folder") : null;
   }
   if (item.kind !== "shell" && item.kind !== "git") return null;
   // The folders the command may run in: the call's own, and every folder a `cd`, `pushd` or `Set-Location` may move it
@@ -905,7 +1095,6 @@ function tamperReasonIn(
   // `cd -` and `~-` go to OLDPWD, `~+` is PWD (R3-30): an assignment of either in the call (`OLDPWD=~; cd -`) sets them.
   const cdState: CdFollow = {
     seen: false,
-    oldpwdNamed: texts.some((t) => /OLDPWD/.test(t)),
     pwdNamed: texts.some((t) => /(?<![A-Za-z0-9_])PWD(?![A-Za-z0-9_])/.test(t)),
     oldpwd: parsed.flatMap((commands) => commands.flatMap((words) => words.filter((w) => /^OLDPWD=/.test(w)).map((w) => w.slice("OLDPWD=".length)))),
   };
@@ -919,10 +1108,25 @@ function tamperReasonIn(
     }
   }
   const homeOf = (dir: string | null): boolean => dir !== null && parentForms !== null && isFolder(dir, ctx, parentForms, P);
+  // In the guarded folder, its parent folder (a bare `.align-local` from `~`) or the supervision home (a bare `approvals`
+  // there, R3-55), every relative word is read as a path: once per folder (F1-47).
+  const insideMemo = new Map<string | null, boolean>();
+  const insideAt = (dir: string | null): boolean => {
+    let v = insideMemo.get(dir);
+    if (v === undefined) insideMemo.set(dir, (v = dir !== null && (insideHome(dir, forms, P) || parentOf(dir, forms, P))));
+    return v;
+  };
+  // The word, folder and readings already found to name nothing guarded in this call: a long script repeats the same
+  // words (`cd packages/web`, `npm test`) from the same folders, and each is read once (F1-47). Everything else the
+  // reading depends on is fixed for the call.
+  const clean = new Set<string>();
   for (const commands of parsed) {
     for (const words of commands) {
       const p = programOf(words);
-      const exempt = p !== null && TAMPER_EXEMPT.has(p.program) && (p.script === null || ownScript(p.script, ctx, platform));
+      if (p && linksHome(p, dirs, ctx, P)) return tamperText(parent ? HOME_ITSELF : "the supervision folder");
+      // A runner's script found only past a word Align read as an unknown option's value is not the CLI for certain
+      // (`node --no-warnings /tmp/x.mjs <cli> <home file>` runs x.mjs, F1-70).
+      const exempt = p !== null && TAMPER_EXEMPT.has(p.program) && !p.loose && (p.script === null || ownScript(p.script, ctx, platform));
       // A `cd` into the supervision home writes nothing there (followCd moves the later words there instead).
       const moves = p !== null && CD_PROGRAMS.has(p.program);
       // Which words the home rule reads (the supervision home itself named, for the approval key folder): a copy
@@ -933,24 +1137,39 @@ function tamperReasonIn(
       if (p !== null && !exempt && !moves && writesHere(p.program, p.args)) {
         for (const dir of dirs) if (dir !== null && (insideHome(dir, forms, P) || homeOf(dir))) return tamperText(homeOf(dir) ? HOME_ITSELF : "the supervision folder");
       }
+      // A program that matches the quoted patterns it is given itself reads them with dots matched (F1-3).
+      const wctx: TamperContext = ctx.dotglob || !ownPatterns(p, quotedGlob) ? ctx : { ...ctx, dotglob: true };
       for (let i = 0; i < words.length; i++) {
         let word = words[i];
         // A redirection target: `>x` read as x, `> x` as the next word (the home rule reads it for every program).
         let target = rule !== null && rule.redirects.has(i);
-        if (exempt) {
+        // The exemption covers the program's own arguments only. The words before them (assignments, wrapper words
+        // and their options, a runner's options) are read as any program's: `node --cpu-prof-dir=<home>
+        // --cpu-prof-name=align.db <cli> ...`, `node --redirect-warnings=<home>/align.db <cli>`, `time -o
+        // <home>/align.db ls` and `NODE_OPTIONS=--redirect-warnings=<home>/align.db align ...` have node or the wrapper
+        // write there (F1-70). The program word and the runner's script are not read (the runtime align-d runs is in
+        // the supervision home), nor is an assignment that only tells the CLI where its home is.
+        const own = exempt && i >= p.argsAt;
+        if (exempt && !own && (i === p.at || i === p.argsAt - 1 || OWN_HOME_ASSIGNMENT.test(word))) continue;
+        if (own) {
           const r = REDIRECT.exec(word);
           if (!r) continue;
-          word = r[1] || words[++i] || "";
+          word = r[1] ? (attachedTarget(word) ?? r[1]) : words[++i] || "";
           target = true;
         }
         const checks: { text: string; home: boolean }[] = [{ text: word, home: rule !== null && (target || rule.reads(i)) }];
-        if (rule !== null && !exempt) {
-          // An attached redirection's target (`>~/.align-local`), and an option's attached value (`--target-directory=~/.align-local`,
-          // `-t~/.align-local`), which isFolder does not read inside the word.
-          const r = REDIRECT.exec(word);
-          if (r && r[1]) checks.push({ text: r[1], home: true });
-          const v = OPTION_VALUE.exec(word);
-          if (v) checks.push({ text: v[1] ?? v[2], home: rule.values });
+        if (!own) {
+          // An attached redirection's target on its own (`>~/.align-local`, `2>&1>~/.align-local/align.db` after
+          // splitAttached), so a `~` at its start is the user's home (R3-1, F1-4); the home rule counts an output one.
+          const t = attachedTarget(word);
+          if (t !== null) checks.push({ text: t, home: rule !== null && REDIRECT.test(word) });
+          // An option's attached value (`--target-directory=~/.align-local`, `-t~/.align-local`), which isFolder does
+          // not read inside the word.
+          const v = rule !== null ? OPTION_VALUE.exec(word) : null;
+          if (v) checks.push({ text: v[1] ?? v[2], home: rule!.values });
+          // A copy's -t folder attached to a group of short options (`cp -Rt$HOME/.align-local`, F1-23).
+          const tv = rule?.targets.get(i);
+          if (tv !== undefined) checks.push({ text: tv, home: true });
         }
         for (const check of checks) {
           // A brace list is expanded as bash and zsh expand it (`mv ~/.align-local{,-old}` names the home, R2-5); the
@@ -959,24 +1178,84 @@ function tamperReasonIn(
           const { forms: shapes, truncated } = wordForms(check.text);
           for (const form of shapes) {
             for (const dir of dirs) {
-              const at: TamperContext = { ...ctx, cwd: dir };
-              // In the guarded folder, its parent folder (a bare `.align-local` from `~`) or the supervision home (a bare
-              // `approvals` there, R3-55), every relative word is read as a path.
-              const inside = dir !== null && (insideHome(dir, forms, P) || parentOf(dir, forms, P));
-              const what = tamperedWord(form, at, forms, inside, services)
+              const key = `${wctx.dotglob ? 1 : 0}${check.home ? 1 : 0}${dir === null ? "\u0001" : dir}\u0000${form}`;
+              if (clean.has(key)) continue;
+              const at: TamperContext = { ...wctx, cwd: dir };
+              const what = tamperedWord(form, at, forms, insideAt(dir), services)
                 ?? (check.home && parentForms && isFolder(form, at, parentForms, P) ? HOME_ITSELF : null)
                 ?? (globNamesHome(form, at, forms, P) ? "the supervision folder" : null);
               if (what) return tamperText(what);
+              if (clean.size < TAMPER_MEMO_MAX) clean.add(key);
             }
             // After a `cd` Align cannot follow, in a list it could not expand in full, or from a folder named by `~-` or
             // `~N` (OLDPWD, the folder stack; R3-30): a relative word with a part that is the home's folder name.
-            if ((lost || truncated || UNKNOWN_TILDE.test(form)) && namesHomeFolder(form, homeName, ctx, forms, P, truncated)) return tamperText("the supervision folder");
+            if ((lost || truncated || UNKNOWN_TILDE.test(form)) && namesHomeFolder(form, homeName, wctx, forms, P, truncated)) {
+              return tamperText(lost || UNKNOWN_TILDE.test(form) ? "the supervision folder" : BRACE_UNREAD);
+            }
           }
         }
       }
     }
   }
+  return parentForms !== null && homeFed(texts, dirs, ctx, parentForms, P, homeName) ? tamperText(HOME_ITSELF) : null;
+}
+
+/**
+ * The scope of the command a step's output goes into when the step runs in a substitution (`$(...)`, backticks, `<(...)`;
+ * outbound.ts shellSteps scopes `$N`, `bN`, `pN`): the scope before the innermost substitution part. Null for a step in
+ * no substitution.
+ */
+function substitutionParent(scope: string): string | null {
+  const parts = scope.split("/");
+  for (let i = parts.length - 1; i >= 0; i--) if (/^[$bp]\d/.test(parts[i])) return parts.slice(0, i).join("/");
   return null;
+}
+
+/**
+ * The home rule for what a reading program hands on (F1-23), read with the pipes and substitutions the simple commands
+ * above do not show (outbound.ts shellSteps): in a text with a pipe into a program that may act on paths (pipeSafe), a
+ * reader's words count (`echo ~/.align-local | xargs -I{} cp -R k {}`); so do they in a substitution whose output goes,
+ * through any readers it is substituted into, to a program that is not a reader (`cp -R k $(realpath ~/.align-local)`,
+ * `cp -R k $(echo $(realpath ~/.align-local))`, an assignment), but not one that only reads (`du -sh $(realpath
+ * ~/.align-local)`); and a copy with a lone `$(echo ...)` or `$(printf ...)` substitution put in place counts its
+ * destination (`cp -R k $(echo ~/.align-local)`). Read only for a text that names the home's folder or holds a brace
+ * list, with a pipe or a substitution.
+ */
+function homeFed(
+  texts: readonly string[], dirs: ReadonlySet<string | null>, ctx: TamperContext, parentForms: HomeForms, P: PathRules, homeName: string,
+): boolean {
+  for (const t of texts) {
+    if (!/[|`]|\$\(|[<>]\(/.test(t) || (!t.includes(homeName) && !/\{[^{}]*(?:,|\.\.)[^{}]*\}/.test(t))) continue;
+    const steps = stepsOf(t).map((s) => ({ ...s, words: splitAttached(s.words) }));
+    const fedText = steps.some((s, k) => s.after === "|" && !pipeSafe(steps[k + 1]));
+    // Whether step k's output, as a substitution, reaches a program that is not a reader: the command it is substituted
+    // into is the next step in the scope around the substitution (shellSteps lists a substitution before its command).
+    const subFed = (k: number, depth: number): boolean => {
+      const parent = substitutionParent(steps[k].scope);
+      if (parent === null) return false;
+      const j = steps.findIndex((x, m) => m > k && x.scope === parent);
+      if (j < 0 || depth > 32) return true;
+      return !homeReader(programOf(steps[j].words)) || subFed(j, depth + 1);
+    };
+    for (let k = 0; k < steps.length; k++) {
+      const s = steps[k];
+      const p = programOf(s.words);
+      if (p === null || CD_PROGRAMS.has(p.program)) continue;
+      const fed = homeReader(p) && (fedText || subFed(k, 0));
+      const rule = homeRule(p, s.words);
+      for (let i = 0; i < s.words.length; i++) {
+        const words = fed || rule.reads(i) ? [s.words[i]] : [];
+        const tv = rule.targets.get(i);
+        if (tv !== undefined) words.push(tv);
+        for (const w of words) {
+          for (const form of wordForms(w).forms) {
+            for (const dir of dirs) if (isFolder(form, { ...ctx, cwd: dir }, parentForms, P)) return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
 }
 
 /** `~-`, `~+N`, `~-N` and `~N` at the start of a word: OLDPWD and the folder stack, folders Align does not know. */
@@ -1003,29 +1282,52 @@ const HOME_READERS: ReadonlySet<string> = new Set([
 const FIND_WRITES = /^-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)$/;
 /** Copy programs: the home rule reads their destination only (a copy out of the supervision home reads it). */
 const HOME_COPIERS: ReadonlySet<string> = new Set(["cp", "gcp", "rsync", "ditto", "install", "ginstall", "scp"]);
+/**
+ * Copy programs whose -t names the destination folder, read as GNU getopt reads it: `t` anywhere in a group of short
+ * options (`-Rt DIR`, `-Rt/dir`) and any prefix of --target-directory from `--t` (F1-23). scp's `-t` is its receiving end,
+ * which writes into the folder named; rsync's `-t` keeps times and ditto has none.
+ */
+const TARGET_COPIERS: ReadonlySet<string> = new Set(["cp", "gcp", "install", "ginstall"]);
+/**
+ * Programs that, fed a reading program's output through a pipe, do not act on the paths in it: the readers themselves and
+ * text filters (F1-23). Any other program after a pipe (xargs with a writer, a shell, `while read`) may.
+ */
+const PIPE_FILTERS: ReadonlySet<string> = new Set([
+  "wc", "sort", "uniq", "cut", "tr", "column", "nl", "fold", "fmt", "rev", "tac", "paste", "comm", "jq", "tee", "true", ":",
+]);
+
+/** Whether a program only reads the paths it is given (HOME_READERS, find with no action that writes, rg with no --pre). */
+function homeReader(p: { program: string; args: string[] } | null): boolean {
+  if (p === null) return false;
+  const { program, args } = p;
+  return TAMPER_EXEMPT.has(program) || (HOME_READERS.has(program)
+    && !(program === "find" && args.some((a) => FIND_WRITES.test(a)))
+    && !(program === "rg" && args.some((a) => a === "--pre" || a.startsWith("--pre="))));
+}
 
 /**
  * Which words of one simple command the home rule reads (R3-57). `redirects`: the words a redirection writes to.
- * `reads(i)`: whether word i counts; `values`: whether an option's attached value counts. A reading program (HOME_READERS,
- * find with no action that writes, rg with no --pre) counts only its redirections. A copy program (HOME_COPIERS)
- * counts the value of -t or --target-directory and every operand but a first one followed by another, so `cp -R
- * ~/.align-local /tmp/backup` runs and `cp -R stage ~/.align-local -S x` does not; with a link option (`cp -l`, `cp -s`) it
- * makes another name for what it copies, and every word counts. Any other program (mv, ln, rm, tar, a script) counts
- * every word: moving, linking or removing the folder, or a program Align does not read, may make a new approval key folder.
+ * `reads(i)`: whether word i counts; `values`: whether an option's attached value counts; `targets`: a -t value
+ * attached to a group of short options (`-Rt$HOME/x`), by word. A reading program (homeReader) counts only its
+ * redirections. A copy program (HOME_COPIERS) counts the -t or --target-directory folder (TARGET_COPIERS) and every
+ * operand but a first one followed by another, so `cp -R ~/.align-local /tmp/backup` runs and `cp -R stage
+ * ~/.align-local -S x` does not; with a link option (`cp -l`, `cp -s`) it makes another name for what it copies, and
+ * every word counts. Any other program (mv, ln, rm, tar, a script) counts every word: moving, linking or removing the
+ * folder, or a program Align does not read, may make a new approval key folder.
  */
-function homeRule(p: { program: string; args: string[] } | null, words: readonly string[]): { redirects: Set<number>; reads: (i: number) => boolean; values: boolean } {
+function homeRule(
+  p: { program: string; args: string[] } | null, words: readonly string[],
+): { redirects: Set<number>; reads: (i: number) => boolean; values: boolean; targets: ReadonlyMap<number, string> } {
   const redirects = new Set<number>();
   for (let j = 0; j < words.length; j++) {
     const r = REDIRECT.exec(words[j]);
     if (r && !r[1]) redirects.add(j + 1);
   }
-  const every = { redirects, reads: () => true, values: true };
+  const none: ReadonlyMap<number, string> = new Map();
+  const every = { redirects, reads: () => true, values: true, targets: none };
   if (p === null) return every;
   const { program, args } = p;
-  const reader = TAMPER_EXEMPT.has(program) || (HOME_READERS.has(program)
-    && !(program === "find" && args.some((a) => FIND_WRITES.test(a)))
-    && !(program === "rg" && args.some((a) => a === "--pre" || a.startsWith("--pre="))));
-  if (reader) return { redirects, reads: () => false, values: false };
+  if (homeReader(p)) return { redirects, reads: () => false, values: false, targets: none };
   if (!HOME_COPIERS.has(program)) return every;
   if (args.some((a) => a === "--link" || a === "--symbolic-link" || (/^-[A-Za-z]+$/.test(a) && /[ls]/.test(a) && program !== "rsync" && program !== "scp"))) return every;
   const start = words.length - args.length;
@@ -1045,8 +1347,32 @@ function homeRule(p: { program: string; args: string[] } | null, words: readonly
   // read as an operand moves the destination off the end: fail closed).
   const sources = new Set(operands.length >= 2 ? [operands[0]] : []);
   const targetAt = new Set<number>();
-  for (let j = 0; j < args.length; j++) if (args[j] === "-t" || args[j] === "--target-directory") targetAt.add(start + j + 1);
-  return { redirects, reads: (i) => targetAt.has(i) || (i >= start && !sources.has(i) && operands.includes(i)), values: true };
+  const targets = new Map<number, string>();
+  for (let j = 0; j < args.length; j++) {
+    const a = args[j];
+    if (a === "--") break;
+    if (a === "-t" && (TARGET_COPIERS.has(program) || program === "scp")) targetAt.add(start + j + 1);
+    if (!TARGET_COPIERS.has(program)) continue;
+    // `--target-directory`, `--target-dir`, `--targ`: the folder is the next word (`--targ=DIR` is an attached value).
+    if (a.length >= 3 && !a.includes("=") && "--target-directory".startsWith(a)) targetAt.add(start + j + 1);
+    // `-Rt DIR` and `-Rt/dir`: a `t` after option letters takes the rest of the group, else the next word.
+    const group = /^-([A-Za-z]*?)t(.*)$/s.exec(a);
+    if (group && !a.startsWith("--")) {
+      if (group[2]) targets.set(start + j, group[2]);
+      else targetAt.add(start + j + 1);
+    }
+  }
+  return { redirects, reads: (i) => targetAt.has(i) || (i >= start && !sources.has(i) && operands.includes(i)), values: true, targets };
+}
+
+/**
+ * Whether a program after a pipe leaves the paths it is fed alone (PIPE_FILTERS, a reader, xargs running a reader).
+ * An empty step or one Align cannot read may act on them.
+ */
+function pipeSafe(step: { words: string[] } | undefined): boolean {
+  if (!step) return true;
+  const p = programOf(step.words);
+  return p !== null && (homeReader(p) || PIPE_FILTERS.has(p.program));
 }
 
 /**
@@ -1069,7 +1395,8 @@ function writesHere(program: string, args: readonly string[]): boolean {
       return extract && !args.some((a) => a === "-C" || a === "--directory" || a.startsWith("--directory=") || /^-C./.test(a) || (/^-[A-Za-z]+$/.test(a) && a.endsWith("C")));
     }
     case "cpio":
-      return flags.some((a) => /^-[A-Za-z]*[ip]/.test(a) || a === "--extract" || a === "--pass-through");
+      // `cpio -it` lists (tree-writers.ts cpioExtracts, F1-55).
+      return cpioExtracts(args);
     case "7z":
     case "7za":
     case "7zz":
@@ -1092,33 +1419,66 @@ function writesHere(program: string, args: readonly string[]): boolean {
   }
 }
 
+/** A redirection at the start of a word: its descriptor (`2`, `&`, `{fd}`) and its operator, longest first. */
+const REDIRECT_LEAD = /^(?:\d+|&|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:&>>?|>>|>\||>&|<&|<<<|<<-?|<>|>|<)/;
+
 /**
- * The words with a redirection attached to the end of a word split off as a word of its own, as the shell reads it:
+ * The words with every redirection attached to a word split off as a word of its own, as the shell reads it:
  * `~/.align-local>/dev/null` is the path `~/.align-local` and the redirection `>/dev/null`, `<dir></dev/null` likewise,
- * and `x&>y` is `x` and `&>y` (R3-1). A word that starts with a redirection (`2>/dev/null`, `>x`) stays as it is, and so
- * does a process substitution (`<(`, `>(`). The words have their quotes removed already, so a quoted `<` or `>` is split
- * too: a path named before it is then checked on its own (fail closed).
+ * and `x&>y` is `x` and `&>y` (R3-1). A word that starts with a redirection keeps its descriptor (`2>/dev/null`), and a
+ * redirection chained after another is split too (`2>&1>~/x` is `2>&1` and `>~/x`, `>/dev/null>~/x` is `>/dev/null`
+ * and `>~/x`; F1-4). A process substitution (`<(`, `>(`) is not split. The words have their quotes removed already, so
+ * a quoted `<` or `>` is split too: a path named before it is then checked on its own (fail closed).
  */
 function splitAttached(words: string[]): string[] {
   const out: string[] = [];
   for (const word of words) {
     let w = word;
-    for (let guard = 0; guard < 16; guard++) {
+    for (let guard = 0; guard < 32 && w; guard++) {
       const at = w.search(/[<>]/);
-      if (at <= 0 || w[at + 1] === "(" || /^(?:\d+|&|\{[A-Za-z_][A-Za-z0-9_]*\})$/.test(w.slice(0, at))) break;
-      const cut = w[at] === ">" && w[at - 1] === "&" && at > 1 ? at - 1 : at;
-      out.push(w.slice(0, cut));
-      w = w.slice(cut);
-      // The redirection's own target may hold another attached redirection (`a>b<c`): read on from after its operator.
-      const op = /^(?:&>>?|>>|>\||>&|>|<<<|<<-?|<>|<&|<)/.exec(w)?.[0] ?? "";
-      const next = w.slice(op.length).search(/[<>]/);
+      if (at < 0 || w[at + 1] === "(") break;
+      const lead = REDIRECT_LEAD.exec(w);
+      if (!lead) {
+        // A word before the redirection (`x>y`, `x&>y`): it ends where the operator starts.
+        const cut = w[at] === ">" && w[at - 1] === "&" && at > 1 ? at - 1 : at;
+        out.push(w.slice(0, cut));
+        w = w.slice(cut);
+        continue;
+      }
+      // The word starts with a redirection: its target runs to the next `<` or `>`, where another one starts (bash ends
+      // a word at either; `2>&1>x` is `2>&1` then `>x`).
+      const next = w.slice(lead[0].length).search(/[<>]/);
       if (next <= 0) break;
-      out.push(w.slice(0, op.length + next));
-      w = w.slice(op.length + next);
+      out.push(w.slice(0, lead[0].length + next));
+      w = w.slice(lead[0].length + next);
     }
     out.push(w);
   }
   return out;
+}
+
+/** The words with every redirection taken out, with its target when that is the next word (commands.ts redirectWords). */
+function withoutRedirects(words: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < words.length; i++) {
+    const r = redirectWords(words[i]);
+    if (r > 0) i += r - 1;
+    else out.push(words[i]);
+  }
+  return out;
+}
+
+/**
+ * The target of a redirection word whose target is attached (`>x`, `2>>x`, `&>x`, `>&x`, `<>x`, `<x`, `<<<x`), or null:
+ * no redirection, a target in the next word, a heredoc's delimiter, or a descriptor copy or close (`>&2`, `<&0`, `>&-`).
+ */
+function attachedTarget(word: string): string | null {
+  const lead = REDIRECT_LEAD.exec(word);
+  if (!lead) return null;
+  const rest = word.slice(lead[0].length);
+  if (!rest || /(?<!<)<<-?$/.test(lead[0])) return null;
+  if (/[<>]&$/.test(lead[0]) && /^(?:\d+-?|-)$/.test(rest)) return null;
+  return rest;
 }
 
 /**
@@ -1129,10 +1489,11 @@ function splitAttached(words: string[]): string[] {
  */
 function wordForms(word: string): { forms: string[]; truncated: boolean } {
   if (!word.includes("{")) return { forms: [word], truncated: false };
-  const expanded = braceExpand(word);
-  if (!expanded || !expanded.length) return { forms: [word], truncated: false };
-  if (expanded.length < BRACE_WORDS_MAX) return { forms: [word, ...expanded], truncated: false };
-  return { forms: [...new Set([word, ...expanded, ...braceSplices(word)])], truncated: true };
+  // braceExpandInfo says when it stopped early: a list of exactly BRACE_WORDS_MAX words is complete (F1-3).
+  const info = braceExpandInfo(word);
+  if (!info || !info.words.length) return { forms: [word], truncated: false };
+  if (!info.truncated) return { forms: [word, ...info.words], truncated: false };
+  return { forms: [...new Set([word, ...info.words, ...braceSplices(word)])], truncated: true };
 }
 
 /** At most this many spliced forms braceSplices makes for one word; past it every list is read as `*` only. */
@@ -1193,7 +1554,7 @@ function starBraces(w: string): string {
     let next = "";
     let from = 0;
     for (const x of g) {
-      next += `${out.slice(from, x.start)}*`;
+      next += `${out.slice(from, x.start)}${x.alts === null ? ANY_SEQUENCE : ANY_LIST}`;
       from = x.end + 1;
     }
     out = next + out.slice(from);
@@ -1219,7 +1580,7 @@ function braceSplices(word: string): string[] {
       let w = "";
       let from = 0;
       groups.forEach((g, k) => {
-        w += word.slice(from, g.start) + (k === gi ? starBraces(alt) : "*");
+        w += word.slice(from, g.start) + (k === gi ? starBraces(alt) : g.alts === null ? ANY_SEQUENCE : ANY_LIST);
         from = g.end + 1;
       });
       out.push(w + word.slice(from));
@@ -1273,10 +1634,13 @@ const CD_DIRS_MAX = 16;
 
 /** What followCd knows of OLDPWD and PWD in one call (R3-30). */
 interface CdFollow {
-  /** A `cd` was followed earlier in the call, so OLDPWD is a folder already in `dirs`. */
+  /**
+   * A `cd` was read earlier in the call, so OLDPWD may be a folder already in `dirs`. It may also be the folder the
+   * shell had before the call: that `cd` may have failed, been skipped (`false && cd x`), or run in a subshell, a
+   * command substitution, a pipeline or a function body, none of which changes this shell's OLDPWD (F1-69).
+   */
   seen: boolean;
-  /** OLDPWD (or PWD) is named in the call: assigned, exported or read in a way Align may not follow. */
-  oldpwdNamed: boolean;
+  /** PWD is named in the call: assigned, exported or read in a way Align may not follow. */
   pwdNamed: boolean;
   /** The values `OLDPWD=<value>` assigns in the call, as written. */
   oldpwd: string[];
@@ -1290,14 +1654,15 @@ interface CdFollow {
  * 2>/dev/null ~`), and a brace list moves to any folder it expands to (R2-20); one with more words than braceExpand gives
  * is lost (R3-31). `cdpath`: CDPATH is set in the call, so a relative target that does not start with `.` or `..` as a
  * whole part may be found under any folder it lists: lost, and the supervision home itself when the target names the
- * home's folder (`export CDPATH=~; cd .align-local`). `cd -` and `~-` go to OLDPWD (R3-30): a folder already in `dirs`
- * after an earlier `cd` of the call, else lost, and with OLDPWD assigned in the call each value it is given too; `~+` is
+ * home's folder (`export CDPATH=~; cd .align-local`). `cd -` and `~-` go to OLDPWD (R3-30): always lost, as OLDPWD may
+ * be the folder the shell had before the call even after a `cd` of it (F1-69); the folders already in `dirs` after an
+ * earlier `cd`, and with OLDPWD assigned in the call each value it is given, are followed too; `~+` is
  * the current folder unless PWD is named in the call; a folder stack entry (`pushd +1`, `~2`) is lost; and two operands
  * (zsh's `cd OLD NEW`, which puts NEW for OLD in the folder's path) move to each folder with OLD replaced, and are lost.
  */
 function followCd(
   args: readonly string[], dirs: Set<string | null>, ctx: TamperContext, forms: HomeForms, P: PathRules, cdpath = false,
-  st: CdFollow = { seen: false, oldpwdNamed: false, pwdNamed: false, oldpwd: [] }, program = "cd",
+  st: CdFollow = { seen: false, pwdNamed: false, oldpwd: [] }, program = "cd",
 ): boolean {
   const operands: string[] = [];
   let options = true;
@@ -1336,18 +1701,19 @@ function followCd(
   if (target !== undefined && (/^[+-]\d+$/.test(target) || /^~[+-]?\d+(?=$|[\\/])/.test(target))) return true;
   if (target === "-" || (target !== undefined && /^~-(?=$|[\\/])/.test(target))) {
     const rest = target === "-" ? "" : target.slice(2);
-    let lost = !st.seen || st.oldpwdNamed;
-    // After a cd of this call OLDPWD is one of the folders already followed (a superset is in `dirs`).
-    if (st.seen) for (const dir of [...dirs]) if (dir !== null && rest) lost = add(P.resolve(dir, `.${rest}`)) || lost;
+    // After a cd of this call OLDPWD may be one of the folders already followed, and with OLDPWD assigned in the call
+    // each value it is given: those are followed. The folder is lost all the same: OLDPWD may still be the one the shell
+    // had before the call (CdFollow.seen, F1-69: `(cd /tmp); cd -`, `cd /tmp | true; cd -`, `cd /missing; cd -`).
+    if (st.seen) for (const dir of [...dirs]) if (dir !== null && rest) add(P.resolve(dir, `.${rest}`));
     for (const v of st.oldpwd) {
       const w = expandWord(v, ctx).replace(/^["']|["']$/g, "");
       if (!w || /[$`%]/.test(w)) continue;
       for (const dir of [...dirs]) {
         const base = P.isAbsolute(w) ? P.resolve(w) : dir !== null ? P.resolve(dir, w) : null;
-        if (base !== null) lost = add(rest ? P.resolve(base, `.${rest}`) : base) || lost;
+        if (base !== null) add(rest ? P.resolve(base, `.${rest}`) : base);
       }
     }
-    return lost;
+    return true;
   }
   if (target !== undefined && /^~\+(?=$|[\\/])/.test(target)) {
     if (st.pwdNamed) return true;
@@ -1360,8 +1726,9 @@ function followCd(
   if (target === "~") return ctx.userHome ? add(P.resolve(ctx.userHome)) : true;
   let lost = false;
   const homeName = P.basename(P.resolve(ctx.home));
-  const expanded = target.includes("{") ? braceExpand(target) : null;
-  if (expanded && expanded.length >= BRACE_WORDS_MAX) lost = true;
+  const info = target.includes("{") ? braceExpandInfo(target) : null;
+  const expanded = info ? info.words : null;
+  if (info?.truncated) lost = true;
   for (const t of expanded && expanded.length ? expanded : [target]) {
     const w = expandWord(t, ctx).replace(/^["']|["']$/g, "");
     if (!w || /[$`%]/.test(w)) {
@@ -1379,9 +1746,11 @@ function followCd(
         else lost = true;
         continue;
       }
-      if (P.isAbsolute(w)) lost = add(P.resolve(w)) || lost;
-      else if (dir !== null) lost = add(P.resolve(dir, w)) || lost;
-      else lost = true;
+      if (dir === null && !P.isAbsolute(w)) { lost = true; continue; }
+      const raw = rawPath(dir, w, P);
+      lost = add(P.resolve(raw)) || lost;
+      const real = physical(raw, P);
+      if (real) lost = add(real) || lost;
     }
   }
   return lost;
@@ -1390,12 +1759,53 @@ function followCd(
 /** A redirection word in a `cd` command: an optional descriptor, the operator, then its target when attached. */
 const CD_REDIRECT = /^(\d*|&)?(<<<|<<-?|<>|<&|>&|&>>?|>>|>\||<|>)([\s\S]*)$/;
 
-/** One path part of a glob as a pattern: `*` and `?` also match a leading dot (fail closed), `[...]` a class. */
-function globPart(part: string): RegExp {
+/**
+ * What braceSplices puts for a brace expression it reads as a glob: a list (any text, also an empty one or one that
+ * starts with a dot) and a sequence (letters, digits and signs, never a dot).
+ */
+const ANY_LIST = "\u0001";
+const ANY_SEQUENCE = "\u0002";
+/** A glob character (`*`, `?`, `[`) or one of the two above. */
+const GLOB_CHAR = /[*?[\u0001\u0002]/;
+
+/**
+ * Whether the shell may make a glob in a call match a name that starts with a dot (F1-3): bash's dotglob or a
+ * GLOBIGNORE, zsh's GLOB_DOTS (any case, underscores ignored) or a zsh glob qualifier with `D` (`*(D)`, `*(#qD/)`), or
+ * PowerShell, whose globs have no such rule.
+ */
+function dotsMatch(text: string): boolean {
+  return /dotglob|globdots|globignore|pwsh|powershell/i.test(text.replace(/_/g, "")) || /\S\((?:#q)?[^()\s]*D[^()\s]*\)/.test(text);
+}
+
+/** A `*` or `?` in quotes or after a backslash: a pattern the shell leaves for the program to match. */
+const QUOTED_GLOB = /'[^'\n]*(?<!\$)[*?][^'\n]*'|"[^"\n]*(?<!\$)[*?][^"\n]*"|\\[*?]/;
+/** Programs that match a pattern they are given themselves, a leading dot included, and remove or copy what it matches. */
+const OWN_PATTERN_PROGRAMS: ReadonlySet<string> = new Set(["find", "gfind", "bfs", "fd", "fdfind", "rsync"]);
+
+/**
+ * Whether a program matches the quoted patterns it is given by its own rules, under which `*` matches a leading dot
+ * (`find . -name '*lign*' -delete`, `rsync --include '*lign*'`, git's clean with a pathspec): its words are then read
+ * with dots matched (F1-3).
+ */
+function ownPatterns(p: { program: string; args: string[] } | null, quotedGlob: () => boolean): boolean {
+  if (p === null) return false;
+  // The program first: the text test reads the whole call, so it runs once a call and only for these programs (F1-47).
+  return (OWN_PATTERN_PROGRAMS.has(p.program) || ((p.program === "git" || p.program === "hub") && p.args.includes("clean"))) && quotedGlob();
+}
+
+/**
+ * One path part of a glob as a pattern: `*` and ANY_LIST any text, `?` one character, `[...]` a class, ANY_SEQUENCE
+ * text with no dot. As the shell expands a glob (bash and zsh without dotglob or GLOB_DOTS, POSIX), `*`, `?` and a
+ * class never match a dot at the start of a name (F1-3): `dots` false reads it so. A part that starts with a dot or
+ * ANY_LIST, holds a `(` (a zsh qualifier such as `(D)`, an extended glob) or starts with a class that lists `.` (POSIX
+ * leaves that one unspecified) may match one all the same (fail closed).
+ */
+function globPart(part: string, dots = true): RegExp {
   let re = "";
   for (let i = 0; i < part.length; i++) {
     const c = part[i];
-    if (c === "*") re += ".*";
+    if (c === "*" || c === ANY_LIST) re += ".*";
+    else if (c === ANY_SEQUENCE) re += "[^./\\\\]*";
     else if (c === "?") re += ".";
     else if (c === "[") {
       const close = part.indexOf("]", i + 2);
@@ -1406,8 +1816,12 @@ function globPart(part: string): RegExp {
       }
     } else re += c.replace(/[.+^${}()|\\/\]]/g, "\\$&");
   }
-  return new RegExp(`^${re}$`, "s");
+  const lead = dots || part.startsWith(".") || part.startsWith(ANY_LIST) || part.includes("(") || /^\[(?![!^])[^\]]*\./.test(part);
+  return new RegExp(`^${lead ? "" : "(?!\\.)"}${re}$`, "s");
 }
+
+/** Whether a glob may match a leading dot where `ctx` reads it: dotsMatch said so, a caller did not say, or Windows. */
+const dotsIn = (ctx: TamperContext, forms: HomeForms): boolean => ctx.dotglob !== false || forms.win;
 
 /**
  * Whether a word with a glob (`*`, `?`, `[...]`) can name the folder of `forms` or a path under it: its parts, with
@@ -1415,19 +1829,20 @@ function globPart(part: string): RegExp {
  * by one (`~/.al*`, `~/.align-*` + `/mission-locks.json`, `/u/*` + `/.align-local`).
  */
 function globNamesHome(word: string, ctx: TamperContext, forms: HomeForms, P: PathRules): boolean {
-  if (typeof word !== "string" || !/[*?[]/.test(word)) return false;
+  if (typeof word !== "string" || !GLOB_CHAR.test(word)) return false;
   let w = expandWord(word, ctx).replace(/^["']|["']$/g, "");
-  if (!w || !/[*?[]/.test(w) || w.startsWith("-") || /[$`]/.test(w)) return false;
+  if (!w || !GLOB_CHAR.test(w) || w.startsWith("-") || /[$`]/.test(w)) return false;
   if (!P.isAbsolute(w)) {
     if (!ctx.cwd) return false;
     w = P.join(ctx.cwd, w);
   }
   const sep = forms.win ? "\\" : "/";
   const a = (forms.win ? winText(w) : forms.fold ? w.toLowerCase() : w).split(sep).filter((x) => x !== "" && x !== ".");
+  const dots = dotsIn(ctx, forms);
   for (const f of forms.forms) {
     const parts = f.split(sep).filter((x) => x !== "");
     if (a.length < parts.length) continue;
-    if (parts.every((part, k) => (/[*?[]/.test(a[k]) ? globPart(a[k]).test(part) : a[k] === part))) return true;
+    if (parts.every((part, k) => (GLOB_CHAR.test(a[k]) ? globPart(a[k], dots).test(part) : a[k] === part))) return true;
   }
   return false;
 }
@@ -1441,22 +1856,26 @@ function namesHomeFolder(word: string, name: string, ctx: TamperContext, forms: 
   const w = expandWord(word, ctx).replace(/^["']|["']$/g, "");
   if (!w || w.startsWith("-") || (P.isAbsolute(w) && !absolute) || !name) return false;
   const n = forms.fold || forms.win ? name.toLowerCase() : name;
+  const dots = dotsIn(ctx, forms);
   return w.split(/[\\/]/).some((part) => {
     const x = forms.fold || forms.win ? part.toLowerCase() : part;
-    return x === n || (/[*?[]/.test(x) && globPart(x).test(n));
+    return x === n || (GLOB_CHAR.test(x) && globPart(x, dots).test(n));
   });
 }
 
-/** The string values of MCP arguments, path-like keys first, at most MCP_STRINGS_MAX of at most MCP_STRING_CHARS each. */
-function argStrings(args: unknown): string[] {
-  const first: string[] = [];
-  const rest: string[] = [];
+/**
+ * The string values of MCP arguments with the argument name each is under (an array's items under the array's name),
+ * path-like names first, at most MCP_STRINGS_MAX of at most MCP_STRING_CHARS each.
+ */
+function argStrings(args: unknown): { key: string; value: string }[] {
+  const first: { key: string; value: string }[] = [];
+  const rest: { key: string; value: string }[] = [];
   let seen = 0;
   const walk = (v: unknown, key: string, depth: number): void => {
     if (seen >= MCP_STRINGS_MAX * 4 || depth > MCP_DEPTH_MAX || v === null || v === undefined) return;
     if (typeof v === "string") {
       seen++;
-      if (v) (PATH_KEY.test(key) ? first : rest).push(v.length > MCP_STRING_CHARS ? v.slice(0, MCP_STRING_CHARS) : v);
+      if (v) (PATH_KEY.test(key) ? first : rest).push({ key, value: v.length > MCP_STRING_CHARS ? v.slice(0, MCP_STRING_CHARS) : v });
       return;
     }
     if (Array.isArray(v)) {
@@ -1486,9 +1905,24 @@ export function mcpTamperReason(toolName: string | null | undefined, toolInput: 
 }
 
 /**
+ * Tools that only look at the folder they are given, by the verb their name starts with: a tree, its size, a file's
+ * details, a hash, a diff (F1-66). Given the supervision home itself they write nothing there, as `tree` and `du` in a
+ * shell do not. READ_VERBS tools are exempt from every check already.
+ */
+const MCP_HOME_READS = /^(?:directory_tree|tree|stat|info|file_info|exists|count|size|du|disk_usage|ls|cat|head|tail|view|show|inspect|diff|compare|hash|checksum|grep|glob|walk|scan|preview)(?:_|$)/;
+/** Tools that copy, by verb: what they are given as the source is only read (homeRule reads a shell copy the same way). */
+const MCP_COPIES = /^(?:copy|cp|duplicate|backup)(?:_|$)/;
+/** Argument names (lower case, `_` and `-` dropped) that name what a copy reads from. */
+const MCP_SOURCE_KEYS: ReadonlySet<string> = new Set([
+  "source", "src", "from", "sources", "sourcepath", "sourcepaths", "sourcedir", "sourcedirectory", "sourcefile", "frompath", "input", "inputpath", "origin",
+]);
+
+/**
  * What an MCP call's arguments name under `root` (with the service files when `services`), or null. `parent`: an
  * argument that names exactly that folder (the supervision home, for the approval key folder) counts too, as
- * HOME_ITSELF: a tool that does not read and is given the folder itself may move, replace or fill it (R3-56).
+ * HOME_ITSELF: a tool that does not read and is given the folder itself may move, replace or fill it (R3-56). That
+ * rule leaves out a tool that only looks at the folder (MCP_HOME_READS) and the source of a copy (MCP_COPIES,
+ * MCP_SOURCE_KEYS), as the shell home rule does (F1-66); any other argument of a copy still counts.
  */
 function mcpTamperReasonIn(
   toolName: string | null | undefined, toolInput: unknown, ctx: TamperContext, root: string, services: boolean, parent: string | null = null,
@@ -1499,17 +1933,19 @@ function mcpTamperReasonIn(
   if (READ_VERBS.test(tool)) return null;
   const platform = ctx.platform ?? process.platform;
   const forms = homeForms(root, platform);
-  const parentForms = parent ? homeForms(parent, platform) : null;
+  const parentForms = parent && !MCP_HOME_READS.test(tool) ? homeForms(parent, platform) : null;
+  const copies = MCP_COPIES.test(tool);
   const P = pathsOf(platform);
   const cwdInside = !!ctx.cwd && insideHome(ctx.cwd, forms, P);
-  for (const s of argStrings(call.args)) {
+  for (const { key, value: s } of argStrings(call.args)) {
     let what = tamperedWord(s, ctx, forms, cwdInside, services);
     if (!what) {
       // An absolute path with `..` steps or doubled separators that only resolves into the home.
       const w = expandWord(s, ctx);
       if (P.isAbsolute(w) && insideHome(w, forms, P)) what = "the supervision folder";
     }
-    if (!what && parentForms && isFolder(s, ctx, parentForms, P)) what = HOME_ITSELF;
+    const source = copies && MCP_SOURCE_KEYS.has(key.toLowerCase().replace(/[_-]/g, ""));
+    if (!what && parentForms && !source && isFolder(s, ctx, parentForms, P)) what = HOME_ITSELF;
     if (what) return what;
   }
   return null;

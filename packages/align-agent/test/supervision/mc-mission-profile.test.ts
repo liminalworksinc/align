@@ -62,7 +62,7 @@ const rpc = (id: number, method: string, params?: object) => ({ jsonrpc: "2.0" a
 const bytesOf = (v: unknown): number => Buffer.byteLength(JSON.stringify(v));
 
 /** initialize then tools/list over HTTP on a daemon port: names and the listing's bytes (as v02 and v3-mcp measure it). */
-async function listOver(port: number, p: string): Promise<{ names: string[]; bytes: number; tools: { name: string }[] }> {
+async function listOver(port: number, p: string): Promise<{ names: string[]; bytes: number; tools: { name: string; description: string; inputSchema: unknown }[] }> {
   const init = await request(port, "POST", p, rpc(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "synthetic-client", version: "1" } }));
   const r = await request(port, "POST", p, rpc(2, "tools/list"), { "mcp-session-id": init.headers["mcp-session-id"] as string });
   return { names: r.json.result.tools.map((t: { name: string }) => t.name), bytes: bytesOf(r.json.result), tools: r.json.result.tools };
@@ -150,7 +150,7 @@ test("the default and worker endpoints never load the mission tools; the first m
 
 // ---- listings and their byte budgets -------------------------------------------------------------------------------
 
-test("ALIGN_V3=0: the mission listing is the supervisor tools plus the mission tools, within budget; the default listing is unchanged", async (t) => {
+test("ALIGN_V3=0: the mission listing is the supervisor tools plus the mission tools, within budget; the default listing offers peer controls within budget", async (t) => {
   const entryBytes = (name: string, entry: object) => Buffer.byteLength(JSON.stringify({ name, ...entry })) + 1;
   for (const name of MISSION_TOOL_NAMES) {
     const entry = entryBytes(name, MISSION_LISTED[name]);
@@ -206,7 +206,12 @@ test("ALIGN_V3=0: the mission listing is the supervisor tools plus the mission t
     const shared = mission.tools.slice(0, SUPERVISOR_TOOL_NAMES.length);
     assert.deepEqual(shared.filter((x) => x.name !== "align_steer"), def.tools.filter((x) => x.name !== "align_steer"));
     assert.deepEqual(shared.find((x) => x.name === "align_steer"), { name: "align_steer", ...MISSION_LISTED.align_steer });
-    assert.equal(def.bytes, 4399, "the default listing is byte-identical");
+    assert.equal(def.bytes, 4399, "the default listing retains its byte budget");
+    const peer = def.tools.find((x) => x.name === "align_steer");
+    assert.deepEqual(peer?.inputSchema, MISSION_LISTED.align_steer.inputSchema);
+    assert.match(String(peer?.description), /from another agent session/);
+    assert.match(String(peer?.description), /Only a person/);
+    assert.doesNotMatch(String(peer?.description), /mission_id|idle targets are woken/);
     for (const name of MISSION_TOOL_NAMES) assert.equal(def.names.includes(name), false, `the default listing never has ${name}`);
     assert.deepEqual(def.names, SUPERVISOR_TOOL_NAMES);
     // Unknown profile values are the default endpoint.

@@ -158,9 +158,9 @@ test("commands inside wrappers, substitutions, ssh and pipes are judged as if ty
     ["ssh host.example.test 'rm -rf /'", "rm_recursive_force(/)"],
     ["ssh host.example.test 'rm -rf ~/x'", "rm_recursive_force(~/x)"],
     ["ssh host.example.test 'rm -rf node_modules'"],
-    // Names read from stdin are unknown.
+    // Names read from stdin are unknown, unless find, fd, echo or printf printed them (placed under find's root, F1-36).
     ["ls | xargs rm -rf", "rm_recursive_force(null)"],
-    ["find . -name x | xargs -0 rm -rf", "rm_recursive_force(null)"],
+    ["find . -name x | xargs -0 rm -rf", "rm_recursive_force(./**)"],
     ["xargs -0 sh -c 'rm -rf \"$@\"' _", "rm_recursive_force($@)"],
   ]);
 });
@@ -561,8 +561,8 @@ test("find: a negated or alternative test does not narrow, nor a glob that match
     ["find . -name '[!.]*' -delete", "find_delete_root(.)"],
     ["find . -name '[a-z]*.log' -delete"],
     // `-exec rm -rf` deletes every folder the literal -name finds.
-    ["find . -name src -exec rm -rf {} +", "rm_recursive_force(src)"],
-    ["find . -type d -name .git -execdir rm -r {} \\;", "rm_recursive_force(.git)"],
+    ["find . -name src -exec rm -rf {} +", "rm_recursive_force(./**/src)"],
+    ["find . -type d -name .git -execdir rm -r {} \\;", "rm_recursive_force(./**/.git)"],
     ["find . -name node_modules -exec rm -rf {} +"],
     ["find . -name '*.pyc' -exec rm -f {} +"],
   ]);

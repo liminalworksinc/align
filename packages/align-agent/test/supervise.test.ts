@@ -536,8 +536,11 @@ test("explicit terminal wake respects private delivery, holds, and races with ot
       await request(socket, "/hook/" + harness + "/Stop", { session_id: session });
     }
     async function queue(session: string): Promise<string> {
-      const args = { target: session, mode: "next_turn", message: "Synthetic steering for the named session.", force: true };
-      return (await run("steer", JSON.stringify(args))).messages[0].message_id;
+      // This fixture exercises the terminal wake of a person's message. A piped CLI
+      // process is an unidentified agent and its peer message must stay queued.
+      return steer(daemon.ctx.db, {
+        target: { session_id: session }, mode: "next_turn", message: "Synthetic steering for the named session.", force: true,
+      }).messages[0].message_id;
     }
     async function control(session_id: string, action: string) {
       return run("control", JSON.stringify({ session_id, action, reason: "Fixture control" }));

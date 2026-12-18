@@ -162,7 +162,8 @@ export function lockOwnCommand(args: readonly string[]): LockOwn | null {
  * - `lane land [<name>] [--all]` without `--unverified` (`--unverified` is in LOCK_OWN): a lane whose landing a lock
  *   holds (modes.ts laneLandHold: the lane's mission, repository, workstream and owner session, the repository's other
  *   locked missions, and any session that may be running the command), for which lane-cli.ts asks for the key (R3-45).
- *   No name (the lane of the folder it runs in) and `--all` count as any live lane.
+ *   No name is the lane of the folder it runs in and `--all` the lanes of its repository, as lane-cli.ts reads them;
+ *   either counts as any live lane when the call may run it in another folder (mission-guard.ts landingLanes, F1-40).
  * `id` is the target as written ("" when none is given, or the JSON cannot be read); the guard counts a target that is
  * not a literal id (a variable, a substitution, a glob, an escape: literalTarget) as any target, for every kind, which
  * only errs toward denying (R3-63). The hook clients' offline check (mission-lock.ts) reads no ledger, so it does not
@@ -245,9 +246,10 @@ function runnerBase(word: string): string {
  * reading, unless it follows an option Align does not know without a `=` (it may be that option's value). An eval
  * option (`-e`, `--print`) ends it too. Pure. Shared by the mission guard's and the v3 gate's own-command readers
  * (engine/guard-text.ts programOf, v3/gate.ts ownCommand), so `node --no-warnings dist/cli.js mode off`, `node --import
- * tsx src/cli.ts mode off` and `deno run -A src/cli.ts mode off` are `align mode off` (R3-67).
+ * tsx src/cli.ts mode off` and `deno run -A src/cli.ts mode off` are `align mode off` (R3-67). `strict`: a word read
+ * only as an unknown option's possible value ends the reading too (-1), for a reader that exempts the CLI (F1-70).
  */
-export function runnerScriptAt(runner: string, args: readonly string[]): number {
+export function runnerScriptAt(runner: string, args: readonly string[], strict = false): number {
   if (!SCRIPT_RUNNERS.has(runner)) return -1;
   let j = args[0] !== undefined && RUNNER_SUBCOMMANDS[runner]?.has(args[0]) ? 1 : 0;
   let maybeValue = false;
@@ -262,7 +264,9 @@ export function runnerScriptAt(runner: string, args: readonly string[]): number 
       j += valued ? 2 : 1;
       continue;
     }
-    if (!maybeValue) return -1;
+    // `strict` (the tamper reader's exemption, F1-70): a word after an option Align does not know may be the script
+    // the runner runs (`node --no-warnings /tmp/x.mjs cli.js`), so the CLI's script is not found past it.
+    if (!maybeValue || strict) return -1;
     maybeValue = false;
     j++;
   }

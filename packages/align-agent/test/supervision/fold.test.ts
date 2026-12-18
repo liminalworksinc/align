@@ -3,14 +3,27 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import type { Db } from "../../src/supervision/db/open.ts";
 import { put, tmpDb, tmpHome, daemon, hook, T0, MIN } from "./helpers.ts";
 import { addGuardrail } from "../../src/supervision/engine/guardrails.ts";
 import { endOpenCalls } from "../../src/supervision/engine/ingest.ts";
 import { foldBackfillSlice, scheduleFoldBackfill } from "../../src/supervision/engine/maintenance.ts";
 import { Tailer } from "../../src/supervision/workers/tailer.ts";
 
-const rows = (db: any, where = "1 = 1") => db.prepare(`SELECT * FROM exec_events WHERE ${where} ORDER BY event_id`).all() as any[];
-const startedRollup = (db: any) => (db.prepare("SELECT COALESCE(SUM(n), 0) AS n FROM rollup_events WHERE status = 'started'").get() as any).n;
+type EventRow = {
+  event_id: number;
+  ts: number;
+  workstream_id: string;
+  repo_root: string | null;
+  status: string;
+  args_redacted: string | null;
+  duration_ms: number | null;
+  file_hash_before: string | null;
+  file_hash_after: string | null;
+};
+
+const rows = (db: Db, where = "1 = 1") => db.prepare(`SELECT * FROM exec_events WHERE ${where} ORDER BY event_id`).all() as unknown as EventRow[];
+const startedRollup = (db: Db) => db.prepare("SELECT COALESCE(SUM(n), 0) AS n FROM rollup_events WHERE status = 'started'").get()?.n;
 
 test("a hooked call ends as one row: arguments, hash before, duration and guardrail hits survive the fold", async () => {
   const d = await daemon();
@@ -29,11 +42,11 @@ test("a hooked call ends as one row: arguments, hash before, duration and guardr
     const r = rows(db, "call_id = 'tu1'");
     assert.equal(r.length, 1);
     assert.equal(r[0].status, "ok");
-    assert.match(r[0].args_redacted, /old_string/);
+    assert.match(r[0].args_redacted ?? "", /old_string/);
     assert.ok(r[0].file_hash_before && r[0].file_hash_after && r[0].file_hash_before !== r[0].file_hash_after);
-    assert.ok(r[0].duration_ms >= 0);
+    assert.ok(r[0].duration_ms !== null && r[0].duration_ms >= 0);
     assert.equal(startedRollup(db), 0);
-    const hits = db.prepare("SELECT event_id FROM guardrail_hits").all() as any[];
+    const hits = db.prepare("SELECT event_id FROM guardrail_hits").all();
     assert.ok(hits.length >= 1 && hits.every((h) => h.event_id === r[0].event_id));
     // A call still running keeps its started row (the stalled-session detector reads it).
     await hook(d.port, "claude", "PreToolUse", { session_id: "f1", cwd: dir, tool_name: "Bash", tool_use_id: "tu2", tool_input: { command: "sleep 600" } });
@@ -56,7 +69,7 @@ test("the backfill folds stored pairs in time-boxed slices, keeps unmatched star
     if (i % 10 !== 9) ins.run(T0 + i * 1000 + 500, `c${i}`, null, i % 7 ? "ok" : "error", 0);
   }
   db.prepare("INSERT INTO rollup_events (day, workstream_id, repo_root, harness, kind, status, n) VALUES (?, 'repo@main', '/synthetic/repo', 'synthetic-test', 'shell', 'started', 300)").run(Math.floor(T0 / 86_400_000));
-  const hitFor = (rows(db, "call_id = 'c1' AND status = 'started'")[0] as any).event_id;
+  const hitFor = rows(db, "call_id = 'c1' AND status = 'started'")[0].event_id;
   db.prepare("INSERT INTO guardrail_hits (ts, event_id, guardrail_id, session_id, workstream_id, enforcement, decision) VALUES (?, ?, 'g', 'old', 'repo@main', 'observe', 'observed')").run(T0, hitFor);
   scheduleFoldBackfill(db);
   let slices = 0;
@@ -74,7 +87,7 @@ test("the backfill folds stored pairs in time-boxed slices, keeps unmatched star
   assert.equal(c1.length, 1);
   assert.equal(c1[0].args_redacted, '{"command":"npm test"}');
   assert.equal(c1[0].duration_ms, 500);
-  assert.equal((db.prepare("SELECT event_id FROM guardrail_hits").get() as any).event_id, c1[0].event_id);
+  assert.equal(db.prepare("SELECT event_id FROM guardrail_hits").get()?.event_id, c1[0].event_id);
   const again = foldBackfillSlice(db);
   assert.deepEqual([again.done, again.folded], [true, 0]);
 });
@@ -125,7 +138,7 @@ test("a start delivered after its completion enriches the terminal row without r
   assert.equal(row.duration_ms, 40);
   assert.equal(row.file_hash_before, "before");
   assert.equal(row.file_hash_after, "after");
-  assert.match(row.args_redacted, /a\.ts/);
+  assert.match(row.args_redacted ?? "", /a\.ts/);
 });
 
 test("a reused call ID in a new session or after a prior completion stays open", (t) => {
@@ -259,4 +272,68 @@ test("a pending call stored with the legacy key closes by its original event", (
   put(db, { ...sharedCall, at: T0 + 1 });
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM open_calls").get()?.n, 0);
   assert.equal(rows(db)[0].duration_ms, 1);
+});
+
+for (const [field, mismatch] of [
+  ["subagent", { subagent_id: "two" }],
+  ["tool", { tool_name: "Other" }],
+  ["path", { target: "/synthetic/repo/b.ts" }],
+  ["kind", { kind: "file_edit" as const }],
+] as const) {
+  test(`a conflicting ${field} cannot consume a start during ingest or backfill`, (t) => {
+    const { db } = tmpDb();
+    t.after(() => db.close());
+    const call = { call_id: "same", kind: "file_read" as const, target: "/synthetic/repo/a.ts",
+      tool_name: "Read", subagent_id: "one" };
+    const start = put(db, { ...call, at: T0, status: "started", file_hash_before: "first" });
+    const other = put(db, { ...call, ...mismatch, at: T0 + 5 });
+    assert.equal(startedRollup(db), 1);
+    scheduleFoldBackfill(db);
+    assert.equal(foldBackfillSlice(db, 1000).folded, 0);
+    assert.equal(db.prepare("SELECT event_id FROM open_calls").get()?.event_id, start.event_id);
+    assert.equal(rows(db).find(r => r.event_id === other.event_id)?.file_hash_before, null);
+    const own = put(db, { ...call, at: T0 + 10 });
+    assert.equal(startedRollup(db), 0);
+    assert.equal(rows(db).find(r => r.event_id === own.event_id)?.file_hash_before, "first");
+  });
+}
+
+test("overlapping calls from different workers keep separate starts under one provider ID", (t) => {
+  const { db } = tmpDb();
+  t.after(() => db.close());
+  const call = { call_id: "overlap", tool_name: "Read", target: "/synthetic/file" };
+  const first = put(db, { ...call, at: T0, status: "started", subagent_id: "one", file_hash_before: "a" });
+  put(db, { ...call, at: T0 + 1, status: "started", subagent_id: "two", file_hash_before: "b" });
+  put(db, { ...call, at: T0 + 2, subagent_id: "two" });
+  assert.equal(db.prepare("SELECT event_id FROM open_calls").get()?.event_id, first.event_id);
+  put(db, { ...call, at: T0 + 4, subagent_id: "one" });
+  assert.deepEqual(rows(db).map(r => [r.file_hash_before, r.duration_ms]), [["b", 1], ["a", 4]]);
+});
+
+test("one ambiguous completion cannot collapse two possible starts, including after backfill", (t) => {
+  const { db } = tmpDb();
+  t.after(() => db.close());
+  const call = { call_id: "ambiguous", target: "/synthetic/file" };
+  put(db, { ...call, at: T0, status: "started", file_hash_before: "a" });
+  put(db, { ...call, at: T0 + 1, status: "started", file_hash_before: "b" });
+  put(db, { ...call, at: T0 + 2 });
+  assert.equal(startedRollup(db), 2);
+  scheduleFoldBackfill(db);
+  assert.equal(foldBackfillSlice(db, 1000).folded, 0);
+  assert.deepEqual(rows(db).map(r => r.file_hash_before), ["a", "b", null]);
+});
+
+test("a late start cannot claim an already ambiguous terminal", (t) => {
+  const { db } = tmpDb();
+  t.after(() => db.close());
+  const call = { call_id: "late-overlap", target: "/synthetic/file" };
+  put(db, { ...call, at: T0, status: "started", subagent_id: "one" });
+  put(db, { ...call, at: T0 + 1, status: "started", subagent_id: "two" });
+  const terminal = put(db, { ...call, at: T0 + 10 });
+  const late = put(db, { ...call, at: T0 + 2, status: "started", subagent_id: "three", file_hash_before: "c" });
+  assert.notEqual(late.event_id, terminal.event_id);
+  assert.equal(startedRollup(db), 3);
+  scheduleFoldBackfill(db);
+  assert.equal(foldBackfillSlice(db, 1000).folded, 0);
+  assert.equal(rows(db).find(row => row.event_id === terminal.event_id)?.file_hash_before, null);
 });
