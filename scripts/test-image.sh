@@ -52,7 +52,7 @@ docker run -d --name "$NAME" -p "127.0.0.1:$PORT:8080" -v "$VOL:/data" \
   -e ALIGN_HOSTS=align.test -e ALIGN_PUBLIC_ORIGIN=https://align.test \
   -e ALIGN_SECRET="$(openssl rand -hex 24)" -e BETTER_AUTH_SECRET="$(openssl rand -hex 24)" \
   -e GITHUB_CLIENT_ID=image-test-id -e GITHUB_CLIENT_SECRET=image-test-secret \
-  -e ALIGN_V3_RELAY=1 -e ALIGN_SCHEMA_MAX=39 \
+  -e ALIGN_V3_RELAY=1 -e ALIGN_SCHEMA_MAX=40 \
   "$TAG" >/dev/null
 EDGE=(-H 'host: align.test' -H 'x-forwarded-proto: https' -H 'fly-client-ip: 192.0.2.1')
 B="http://127.0.0.1:$PORT"
@@ -69,7 +69,7 @@ loc="$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "${EDGE[@]}" "$B/n
 [ "$(st "${EDGE[@]}" "$B/app/sign-in")" = 200 ]; ok $? "the sign-in page is served"
 [ "$(st "${EDGE[@]}" "$B/app/h/nonexistent-token")" = 200 ]; ok $? "ALIGN_V3_RELAY=1: /app/h/<token> handoff route is served (200)"
 schema_ver="$(docker exec -u node "$NAME" node -e 'const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync("/data/v2/align.sqlite", { readOnly: true }); console.log(db.prepare("PRAGMA user_version").get().user_version); db.close();' 2>&1)"
-[ "$schema_ver" = 39 ]; ok $? "ALIGN_V3_RELAY=1 + ALIGN_SCHEMA_MAX=39: database migrated to schema 39" "user_version=$schema_ver"
+[ "$schema_ver" = 40 ]; ok $? "ALIGN_V3_RELAY=1 + ALIGN_SCHEMA_MAX=40: database migrated to schema 40" "user_version=$schema_ver"
 # The trust pages are built from docs/trust in the build stage; the runtime image has no docs/ and still serves them.
 trust="$(st "${EDGE[@]}" "$B/privacy") $(st "${EDGE[@]}" "$B/trust") $(st "${EDGE[@]}" "$B/trust/security")"
 [ "$trust" = "200 200 404" ]; ok $? "/privacy and /trust are served from the build (nothing under /trust)" "$trust"

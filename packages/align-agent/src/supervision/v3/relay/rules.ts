@@ -73,6 +73,8 @@ export interface About {
   readonly purpose: "send" | "accept" | "release"; readonly id: string; readonly action: RelayAction; readonly digest: string; readonly bytes: number;
   /** The id the person knows the request by, when it is not the server's. */
   readonly shownId?: string;
+  /** The files the request carries, by their names in the folder it was made in. */
+  readonly files?: readonly string[];
 }
 const KIND_WORDS: Record<RelayAction, string> = { message: "a message", review: "a review request", change: "a change request" };
 /**
@@ -83,7 +85,8 @@ const KIND_WORDS: Record<RelayAction, string> = { message: "a message", review: 
 function aboutText(about: About): string {
   const what = `${KIND_WORDS[about.action]} of ${about.bytes} bytes, request ${about.shownId ?? about.id}`;
   if (about.purpose === "release") return `This releases one request only: ${what}.`;
-  return `Allow once ${about.purpose === "send" ? "sends" : "accepts"} this one request only: ${what}.`;
+  const files = about.files?.length ? `\nFiles in it (${about.files.length}): ${about.files.join(", ")}.` : "";
+  return `Allow once ${about.purpose === "send" ? "sends" : "accepts"} this one request only: ${what}.${files}`;
 }
 
 /**
@@ -94,10 +97,12 @@ function aboutText(about: About): string {
  */
 export async function askPersonRule(relay: Relay, input: {
   workspace: Named; person: Named; direction: RelayDirection; draftBranch: boolean; choices: readonly DecisionChoice[]; about: About | null;
+  /** The kinds of request the statement names. Every kind unless given. */
+  actions?: readonly RelayAction[];
 }): Promise<RuleRecord | RefusalCode> {
   const { rt } = relay;
   const { statement, binding } = personRuleStatement({
-    person: input.person.label, workspace: input.workspace.label, direction: input.direction, actions: ALL_ACTIONS, draftBranch: input.draftBranch,
+    person: input.person.label, workspace: input.workspace.label, direction: input.direction, actions: input.actions ?? ALL_ACTIONS, draftBranch: input.draftBranch,
   });
   const about = input.about;
   const made = await oneWindow(relay, async () => {

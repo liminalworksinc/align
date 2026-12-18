@@ -218,10 +218,20 @@ themselves. When the CLI runs inside an agent (the environment markers `agentMay
 command SHALL refuse with a message naming the person who must approve it. Preview or confirmation codes SHALL NOT be
 printed to a non-terminal output.
 
+Typed in a session, `::align share --signals` and `::align share --dir --signals` SHALL turn work signals on only where
+Align can tell that a person is typing, as the terminal command requires a person. Elsewhere, including in Codex, they
+SHALL change nothing and name the terminal command. Sharing without work signals, existing shares and folder rules, and
+turning work signals off SHALL work as before.
+
 #### Scenario: An agent tries to enable excerpts
 
 - **WHEN** Claude Code runs `align data-sharing excerpts on` through Bash
 - **THEN** the CLI exits non-zero without a request, and a direct `PUT /api/v2/devices/self/data-sharing {tier:4, enabled:true}` with the device token returns `403 consent_requires_person`
+
+#### Scenario: Work signals from chat in a session a program started
+
+- **WHEN** a person previews `::align share --signals` in Claude Code, and a program-run session of it then types the confirmation, or a Codex session types `::align share --dir --signals`
+- **THEN** each reply says nothing changed and names the terminal command, no share or folder rule is saved, and `::align share confirm` without `--signals` still shares the session
 
 ### Requirement: Consent changes apply in order
 

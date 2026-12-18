@@ -11,9 +11,10 @@ import { clientNet } from "../ratelimit";
 import { captchaPlugin } from "./captcha";
 import { creationMode, emailSignInEnabled, githubConfigured, googleConfigured, localCodesPerHour, localOwnerEmail, publicOrigin, RECENT_SIGN_IN_MS, sessionMaxDays, testIdpEnabled, testOAuthUrl, trustedIpHeader } from "./config";
 import { liveCodeFor } from "./core.mts";
-import { audit, authDb, dbDir, get, LIVE_WS, run, sql, tx } from "./db";
+import { audit, authDb, dbDir, get, run, sql, tx } from "./db";
 import { isDisposable } from "./disposable";
 import { nowIso, rand32 } from "./ids";
+import { hasUsableInvite } from "./invite-policy";
 import { durableCount, durableRetryAfterMs, durableRoom, otpEmailKey, retryAfterMs, takeAll } from "./limits";
 import { sendSignInCode } from "./mail";
 
@@ -100,7 +101,7 @@ const DISABLED_PATHS = [
 export function mayCreateByEmailCode(email: string): boolean {
   if (!config().hosted) return true;
   const now = new Date().toISOString();
-  if (get(`SELECT 1 AS x FROM v2_invites WHERE email = ? AND accepted_at IS NULL AND expires_at > ? AND ${LIVE_WS("ws_id")}`, email, now)) return true;
+  if (hasUsableInvite(email, now)) return true;
   if (creationMode() === "open" && !isDisposable(email)) return true;
   if (liveCodeFor(sql, email)) return true; // an approved access request (lib/v2/core.mts)
   const first = (process.env.ALIGN_FIRST_OWNER_EMAIL || "").trim().toLowerCase();
@@ -201,14 +202,18 @@ const beforeHook = createAuthMiddleware(async (ctx) => {
     // Hosted, also 5 per address per hour, stored so a restart doesn't reset it. Keyed by an HMAC of the address, so
     // the table holds no email. All of these count only if all of them allow the send.
     const durable = config().hosted ? [{ key: otpEmailKey(email), max: 5, windowMs: 60 * 60 * 1000 }] : [];
-    const wait = await tx(() => {
-      if (!durableRoom(durable) || !takeAll(limits)) return Math.max(durableRetryAfterMs(durable), retryAfterMs(limits));
-      durableCount(durable);
-      return 0;
+    // One clock reading for the whole check: the waits below are compared, and a millisecond between two readings would
+    // make the ceiling's wait look shorter than itself.
+    const { wait, ceilingWait } = await tx(() => {
+      const now = Date.now();
+      if (!durableRoom(durable, now) || !takeAll(limits, now)) {
+        return { wait: Math.max(durableRetryAfterMs(durable, now), retryAfterMs(limits, now)), ceilingWait: ceiling ? retryAfterMs([ceiling], now) : 0 };
+      }
+      durableCount(durable, now);
+      return { wait: 0, ceilingWait: 0 };
     });
     if (wait > 0) {
       // The machine's ceiling, when it is what keeps this send waiting longest, says so in its own words.
-      const ceilingWait = ceiling ? retryAfterMs([ceiling]) : 0;
       throw tooMany(wait, ceiling && ceilingWait > 0 && ceilingWait >= wait ? machineCeilingMessage(wait, ceiling.max) : undefined);
     }
     return;

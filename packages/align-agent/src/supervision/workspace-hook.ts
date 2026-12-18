@@ -12,13 +12,18 @@ export interface SteeringOffer {
 }
 
 interface HookReply {
+  /** The service checked this call against the guardrails. Without it, nothing is known about them. */
+  checked?: boolean;
   denial?: string;
   offer?: SteeringOffer;
 }
 /** Why the hook client itself stopped the tool call: the workspace agent, a local pause, or the v3 gate. */
 export type HookDenial = "workspace" | "pause" | "gate" | null;
 
-/** Forward an observation and optionally read a local guardrail denial or steering offer. */
+/**
+ * Forward an observation and optionally read a local guardrail denial or steering offer. Null or undefined when the
+ * service gave no usable answer within `waitMs`.
+ */
 export function observeHook(
   socketPath: string,
   harness: string,
@@ -28,6 +33,7 @@ export function observeHook(
   postToolInstalled = true,
   evaluateGuardrails = false,
   steering = false,
+  waitMs = OBSERVATION_TIMEOUT_MS,
 ): Promise<HookReply | null> | undefined {
   if (!isPrivateSocket(socketPath)) return;
   const length = Buffer.byteLength(body);
@@ -41,7 +47,7 @@ export function observeHook(
         socketPath,
         method: "POST",
         path: "/hook/" + encodeURIComponent(harness) + "/" + encodeURIComponent(event) + query,
-        signal: AbortSignal.timeout(OBSERVATION_TIMEOUT_MS),
+        signal: AbortSignal.timeout(waitMs),
         headers: {
           "content-type": "application/json",
           "content-length": length,
@@ -69,21 +75,27 @@ export function observeHook(
             try {
               const result = JSON.parse(raw);
               const output = result.stdout && JSON.parse(result.stdout);
+              const checked = evaluateGuardrails && result.guardrails_checked === true;
               if (evaluateGuardrails && (harness === "claude" || harness === "codex")) {
                 const decision = output?.hookSpecificOutput;
                 if (result.exit_code === 2 && decision?.hookEventName === "PreToolUse" && decision.permissionDecision === "deny"
                   && typeof decision.permissionDecisionReason === "string" && decision.permissionDecisionReason) {
-                  return resolve({ denial: decision.permissionDecisionReason });
+                  return resolve({ checked, denial: decision.permissionDecisionReason });
+                }
+              } else if (evaluateGuardrails && harness === "cursor") {
+                if (result.exit_code === 0 && output?.permission === "deny" && typeof output.agent_message === "string" && output.agent_message) {
+                  return resolve({ checked, denial: output.agent_message });
                 }
               } else if (evaluateGuardrails && result.exit_code === 0 && output?.decision === "deny" && typeof output.reason === "string" && output.reason) {
-                return resolve({ denial: output.reason });
+                return resolve({ checked, denial: output.reason });
               }
               const offer = result.offer;
               if (steering && offer && /^[a-f0-9-]{36}$/.test(offer.token)
                 && ["next_turn", "mid_turn_advisory", "mid_turn_interrupt", "stop_gate"].includes(offer.mode)
                 && typeof offer.text === "string" && offer.text.length > 0 && offer.text.length <= 9500) {
-                return resolve({ offer });
+                return resolve({ checked, offer });
               }
+              if (checked) return resolve({ checked });
             } catch {
               /* A malformed reply has no authority over the workspace decision. */
             }
