@@ -40,6 +40,8 @@ export const MISSION_PASS_MAX_MS = 24 * 3_600_000;
 
 /** Scope modes an agent sets: default and longest lifetime. */
 export const AGENT_MODE_TTL_DEFAULT_MS = 2 * 3_600_000, AGENT_MODE_TTL_MAX_MS = 24 * 3_600_000;
+/** Live scope mode rows agents (agent_mcp, agent_cli) may hold at one target; setMode refuses one more. */
+export const AGENT_MODE_ROWS_MAX = 16;
 
 /** A held send waits this long for approval; an approval is good for one retry within APPROVED_TTL_MS. */
 export const PENDING_TTL_MS = 24 * 3_600_000, APPROVED_TTL_MS = 30 * 60_000;
@@ -55,6 +57,12 @@ export const SPAWN_MAX_PER_DAY = 10, SPAWN_MAX_LIVE_PER_MISSION = 2;
 
 /** How often align-d checks that no lock row was removed or changed outside Align. */
 export const LOCK_WATCH_INTERVAL_MS = 1_000;
+
+/**
+ * A scope_modes row that ended (inactive, ended, or past its own end time) this long ago is pruned (compactor.ts), and
+ * the lock watch lets such a row leave its snapshot when it is gone instead of putting it back.
+ */
+export const SCOPE_MODE_RETENTION_MS = 90 * 24 * 60 * 60_000;
 
 /** Messages one agent session sends another: longest steer text, and the per-sender rate limit. */
 export const PEER_STEER_MAX_CHARS = 4_000, PEER_MSG_PER_WINDOW = 10, PEER_MSG_WINDOW_MS = 10 * 60_000;

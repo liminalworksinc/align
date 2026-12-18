@@ -775,6 +775,29 @@ export function crossOverlap(
 }
 
 /**
+ * Environment variables that a coding agent's shell sets and a person's terminal does not. This is the single list:
+ * agentMayRead checks it and the tests' person runner (test/helpers.ts runCliAsPerson) removes every name in it.
+ * Claude Code sets CLAUDECODE; Codex sets CODEX_SANDBOX, CODEX_SANDBOX_NETWORK_DISABLED and CODEX_THREAD_ID; Cursor
+ * sets CURSOR_AGENT; Antigravity sets ANTIGRAVITY_CONVERSATION_ID and ANTIGRAVITY_PROJECT_ID; AI_AGENT is set by
+ * several agent shells. GEMINI_CLI and OPENCODE are candidates for Gemini CLI and OpenCode that were not seen on a
+ * real machine; the terminal test below still applies to both.
+ */
+export const AGENT_ENV_MARKERS: readonly string[] = Object.freeze([
+  "CLAUDECODE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID",
+  "CURSOR_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_PROJECT_ID", "AI_AGENT", "GEMINI_CLI", "OPENCODE",
+]);
+
+/**
+ * Whether an agent may be reading a command's output: it is not written to a terminal (agents' shells pipe it), or it
+ * runs inside a coding agent's shell (any name in AGENT_ENV_MARKERS is set to a non-empty value).
+ */
+export function agentMayRead(tty: boolean, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!tty) return true;
+  for (const name of AGENT_ENV_MARKERS) if (env[name]) return true;
+  return false;
+}
+
+/**
  * Plain-text view of work in flight toward this goal and related ones, for `::align team` (user only) and `align team`.
  * Reads local files only and marks nothing as seen. An agent may still run `align team` itself, so other people appear
  * as they do in model context (first name, letters only; paths only when made of path characters) and their free text
@@ -783,15 +806,6 @@ export function crossOverlap(
  * the in-flight part is cut first (A1-cross-7). `openAsks` false (`align team` where an agent may be reading) leaves
  * the open asks out, so they never reach a model (A2-cross-8).
  */
-/**
- * Whether an agent may be reading a command's output: it is not written to a terminal (agents' shells pipe it), or it
- * runs inside Claude Code's (`CLAUDECODE`) or Codex's (`CODEX_SANDBOX`, `CODEX_SANDBOX_NETWORK_DISABLED`,
- * `CODEX_THREAD_ID`) shell.
- */
-export function agentMayRead(tty: boolean, env: NodeJS.ProcessEnv = process.env): boolean {
-  return !tty || !!(env.CLAUDECODE || env.CODEX_SANDBOX || env.CODEX_SANDBOX_NETWORK_DISABLED || env.CODEX_THREAD_ID);
-}
-
 export function podReport(home: string, lid: string | null, ws: string, goalId: string, cwd: string | null, max = 1500, now = Date.now(), everyLocal = false, openAsks = true): string {
   const related = relatedGoals(home, ws, goalId);
   const news = siblingNews(home, lid || "", goalId, {}, cwd, now, ws, everyLocal).summaries;

@@ -19,6 +19,7 @@ import { SteeringDelivery } from "../../src/supervision/hooks/steering-delivery.
 import { MC_T0, missionIdFor, seedMission, seedSession } from "./mc-support/fixtures.ts";
 import { plantedCorpus } from "./v3-corpus/planted.ts";
 import { untrusted } from "../../src/supervision/untrusted.ts";
+import { findLocalPaths } from "../../src/supervision/engine/text-checks.ts";
 import { tmpDb } from "./helpers.ts";
 
 const MIN = 60_000;
@@ -96,6 +97,40 @@ test("a planted secret and another account's home path are masked before the mes
   const ctx = promptHook(db, "ses-b", "keep going", T + 1000);
   for (const s of planted.secrets) assert.ok(!ctx.includes(s), "the secret never reaches the other session");
   assert.ok(!ctx.includes("sampleuser"));
+});
+
+test("peer text redacts provider keys scrub.ts missed, keeps an email address and a random-looking id, and masks every home path form", async () => {
+  const { db, mission_id } = twoSessions();
+  // Provider keys the old scrub (scrub.ts alone) let through: Hugging Face, SendGrid, PyPI, a Slack webhook.
+  const missed = ["huggingface-0", "sendgrid-0", "pypi-0", "slack-webhook-0"].map((id) => {
+    const c = plantedCorpus().find((x) => x.id === id);
+    assert.ok(c, id);
+    return c;
+  });
+  // A random-looking id (the secret scan's soft high_entropy kind), assembled from parts.
+  const randomId = ["9fJ2kQ8zLm4X", "v7Rt1Wb6Yc3N", "p5Hs0Ga2Ue8K", "i4Oq"].join("");
+  const email = "person@example.test";
+  const text = [
+    `Keys: ${missed.map((c) => c.fragment).join(" ; ")}.`,
+    `Reply to ${email} and quote object ${randomId}.`,
+    "Paths: \\/Users\\/otherdev\\/x.ts, %2FUsers%2Fotherdev%2Fy, \\\\wsl$\\Ubuntu\\home\\otherdev\\z, /Users/Shared/relay/notes.md.",
+  ].join("\n");
+  const r = await steerMission(db, { target: { mission_id, harness: null }, mode: "next_turn", message: text }, { wake: null, caller: fromA }, T);
+  const body = r.messages[0].body;
+  for (const c of missed) for (const secret of c.secrets) assert.ok(!body.includes(secret), `${c.id} is redacted`);
+  assert.ok(body.includes("[REDACTED]"), body);
+  // An email address is a recipient, and a random-looking string is usually an id the other session needs: both stay.
+  assert.ok(body.includes(email), body);
+  assert.ok(body.includes(randomId), body);
+  // Home folders in JSON-escaped, percent-encoded and WSL network forms lose the account name; a shared folder stays.
+  assert.ok(!body.includes("otherdev"), body);
+  assert.ok(body.includes("\\/Users\\/<name>\\/x.ts"), body);
+  assert.ok(body.includes("%2FUsers%2F<name>%2Fy"), body);
+  assert.ok(body.includes("\\\\wsl$\\Ubuntu\\home\\<name>\\z"), body);
+  assert.ok(body.includes("/Users/Shared/relay/notes.md"), body);
+  assert.deepEqual(findLocalPaths(body, { platform: "linux", home: "/home/synthetic-none", username: "synthetic-none" }).filter((p) => !p.includes("<name>") && !p.includes("Shared")), []);
+  const ctx = promptHook(db, "ses-b", "keep going", T + 1000);
+  for (const c of missed) for (const secret of c.secrets) assert.ok(!ctx.includes(secret), "the key never reaches the other session");
 });
 
 test("text that poses as a supervisor or handoff header is defused", async () => {

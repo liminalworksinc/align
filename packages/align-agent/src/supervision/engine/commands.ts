@@ -381,7 +381,7 @@ const BOGUS_WRITE = /:$|^[-+]?[\d.]+(e[-+]?\d+)?$|^[=<>!&|]+$/i;
  * A `cd <dir>` earlier in the same command moves where later relative targets resolve (against `cwd` when the
  * directory is relative); after a `cd` Align cannot follow (a variable, `cd -`), relative targets are skipped.
  */
-export function shellWriteTargets(cmd: string | null | undefined, cwd?: string | null): string[] {
+export function shellWriteTargets(cmd: string | null | undefined, cwd?: string | null, keepTemp = false): string[] {
   if (!cmd) return [];
   const out: string[] = [];
   // undefined: no cd yet (targets stay as written); null: a cd Align cannot follow.
@@ -389,7 +389,8 @@ export function shellWriteTargets(cmd: string | null | undefined, cwd?: string |
   const add = (raw: string | undefined) => {
     // `>'out file'` arrives as one token: drop the quotes; a bare quote or empty name is not a file.
     const p = raw?.replace(/^(["'])(.*)\1$/, "$2").replace(/^["']|["']$/g, "");
-    if (!p || /[$`*?{}'"]/.test(p) || IGNORED_WRITE.test(p) || (!p.includes("/") && BOGUS_WRITE.test(p)) || p.endsWith(":")) return;
+    // `..` steps and doubled separators are resolved before the temp test: `/tmp/../<repo>/x.ts` is not a temp file.
+    if (!p || /[$`*?{}'"]/.test(p) || (!keepTemp && IGNORED_WRITE.test(path.posix.isAbsolute(p) ? path.posix.resolve(p) : p)) || (!p.includes("/") && BOGUS_WRITE.test(p)) || p.endsWith(":")) return;
     let f = p;
     if (base !== undefined && !path.isAbsolute(p) && !p.startsWith("~/")) {
       if (base === null) return;

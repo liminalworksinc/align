@@ -9,7 +9,8 @@
 //     paused                            -> mailbox rung: taken after it resumes
 //     no live session                   -> deferred: PR 2 launches nothing (D38). dispatchTick delivers the task
 //                                          through the mailbox when a session of that mission and harness appears
-//                                          within DEFERRED_DISPATCH_TTL_MS; after that the row is left alone.
+//                                          within DEFERRED_DISPATCH_TTL_MS; after that the row is left alone. One
+//                                          low notification per deferred dispatch tells the person (PR 3 task 15a).
 //
 // A dispatch is `queued` while its mailbox message waits and `delivered` once a hook, a relay or a push handed it
 // over (dispatchTick keeps the two in step). Text one agent session sends another goes through peerMessage only
@@ -23,6 +24,7 @@ import crypto from "node:crypto";
 import type { Db } from "../db/open.ts";
 import { stmt, tx } from "../db/open.ts";
 import { scrubText } from "../scrub.ts";
+import { maskUser, redactSecrets, stripUnsafeText } from "./text-checks.ts";
 import { modelTier, type Tier } from "../spend/tiers.ts";
 import {
   AFTER_OPTION, AFTER_WIN_OPTION, defuseHeaders, HANDOFF_HEADER, homeless, markPacketsChanged, materializeHandoff, packetHome, packetOutOfDate, readPacket, unbracket,
@@ -35,6 +37,9 @@ import {
 } from "./missions.ts";
 import { answerWithin, pushMessage, type DeliveryState, type Receipt, type WakeDeps, type WakeGate } from "./wake.ts";
 import { gitCommonDirFor, gitDirFor, nogitFolder } from "../workstream.ts";
+import type { ProofVerifier } from "./confirm.ts";
+import { dbProofVerifier, homeProofVerifier, strictHandoffText, strictLocalMode, type ModeName } from "./modes.ts";
+import { enqueueNotification } from "./notify.ts";
 
 export type { Tier };
 export type Rung = "mailbox" | "wake" | "spawn" | "deferred";
@@ -171,22 +176,32 @@ const accountMask = (match: string, account: string): string =>
  * sender and receiver run as the same account), and any other /Users/<name>, /home/<name> or C:\Users\<name> as that
  * root with the name replaced by OTHER_ACCOUNT, in every form tools print them (a doubled backslash in JSON, WSL's
  * /mnt/c/Users, Git Bash's /c/Users, after a ":" in a PATH list, right after an option letter such as -I or /I), so no
- * account name reaches another session and no other folder reads as the receiver's ~. PR 3's findLocalPaths replaces
- * this with the full local path scan.
+ * account name reaches another session and no other folder reads as the receiver's ~. peerScrub then adds the forms
+ * only the full local path scan knows (text-checks.ts maskUser).
  */
 export function maskHomePaths(text: string, home: string = packetHome()): string {
   // The drive and mounted forms first: "C:/Users/<name>" and "/mnt/c/Users/<name>" also hold "/Users/<name>".
   return homeless(text, home).replace(DRIVE_USERS, accountMask).replace(MOUNTED_USERS, accountMask).replace(POSIX_HOME, accountMask);
 }
 
-/** Secrets scrubbed (scrub.ts) and home paths masked: the part of peerText that is safe to run twice over any text. */
+/**
+ * The part of peerText that is safe to run twice over any text (D36): escape, control and invisible characters removed
+ * (stripUnsafeText, so a token split by a zero-width character is seen whole), secrets redacted (text-checks.ts
+ * redactSecrets: the scrub.ts patterns plus every provider key and token kind the secret scan counts as hard), and
+ * home folders masked: this account's own as ~ and every other account's name as <name> (maskHomePaths), then the
+ * forms only the full local path scan knows (text-checks.ts maskUser: JSON-escaped \/Users\/, percent-encoded
+ * %2FUsers%2F, WSL's \\wsl$\<distro>\home\). Email addresses and random-looking ids stay (redactSecrets keeps
+ * them: recipients, commit and object ids), as do folders that belong to no one account. The callers' caps
+ * (PEER_STEER_MAX_CHARS, MAX_BODY_CHARS) are far below the 16 KB redactSecrets reads.
+ */
 function peerScrub(text: string, home: string): string {
-  return maskHomePaths(scrubText(String(text ?? "")), home);
+  const s = redactSecrets(stripUnsafeText(String(text ?? ""), true));
+  return maskUser(maskHomePaths(s, home), (name) => SHARED_FOLDER.test(name));
 }
 
 /**
- * Agent-written text on its way to another session: secrets scrubbed (scrub.ts), home paths masked, and anything that
- * reads like one of Align's own message headers defused, so it cannot pose as the supervisor or a handoff.
+ * Agent-written text on its way to another session: secrets redacted, home paths masked (peerScrub), and anything
+ * that reads like one of Align's own message headers defused, so it cannot pose as the supervisor or a handoff.
  */
 export function peerText(text: string, home: string = packetHome()): string {
   return defuseHeaders(peerScrub(text, home)).trim();
@@ -572,6 +587,59 @@ interface PeerSteerCtx extends PushChecks {
   caller?: Caller;
   /** The home folder shown as ~ in the text (default packetHome()). */
   home?: string;
+  /** Checks the person's proofs behind the caller's scope modes (default: the approval key of this ledger's home). */
+  verifier?: ProofVerifier;
+}
+
+/**
+ * The sessions the strict-mode check reads for a caller (refuseStrictSender): the one Align names without guessing
+ * (the session id the caller gave, or the sessions in the middle of an align_steer or align_delegate call, as
+ * callerSession reads them), else every live session of the caller's harness callerSession would choose among (those
+ * in or below the caller's folder; every recent one when none is there or the folder is unknown). `named` is false
+ * when Align guessed. A caller that names no harness (a bridge started without --harness, a custom adapter) is read
+ * the same way over the live sessions of every harness, so it cannot hand work on past a strict lock by staying
+ * anonymous. Empty only for an internal caller (no Caller at all).
+ */
+function senderCandidates(db: Db, caller: Caller | undefined, now: number, sys: FolderSys = hostSys()): { ids: string[]; named: boolean } {
+  if (!caller) return { ids: [], named: false };
+  if (caller.session_id && stmt(db, "SELECT 1 FROM sessions WHERE session_id = ?").get(caller.session_id)) return { ids: [caller.session_id], named: true };
+  const ident = callerIdent(caller);
+  const cwd = dirKey(ident.cwd, sys);
+  const since = now - CALLER_RECENT_MS;
+  const rows = (ident.harness
+    ? stmt(db,
+      `SELECT session_id, cwd FROM sessions WHERE last_active_at >= ? AND harness = ? AND status IN ${LIVE_SQL} ORDER BY last_active_at DESC, session_id LIMIT 50`,
+    ).all(since, ident.harness)
+    : stmt(db,
+      `SELECT session_id, cwd FROM sessions WHERE last_active_at >= ? AND status IN ${LIVE_SQL} ORDER BY last_active_at DESC, session_id LIMIT 50`,
+    ).all(since)) as { session_id: string; cwd: string | null }[];
+  const near = cwd ? rows.filter((r) => folderMatch(r.cwd, cwd, sys)) : [];
+  const callingNear = near.filter((r) => callingAlign(db, r.session_id, since));
+  if (callingNear.length) return { ids: callingNear.map((r) => r.session_id), named: true };
+  if (near.length) return { ids: near.map((r) => r.session_id), named: near.length === 1 };
+  const anywhere = rows.filter((r) => callingAlign(db, r.session_id, since));
+  if (anywhere.length === 1) return { ids: [anywhere[0].session_id], named: true };
+  return { ids: rows.map((r) => r.session_id), named: false };
+}
+
+/** The strict_mode text when Align could not tell which session is calling and one that may be is under such a lock. */
+export function strictUnnamedSenderText(mode: ModeName): string {
+  return `Align could not tell which session is calling, and one that may be is limited to ${mode} by a lock that does not cover other sessions, so no work was handed on. Ask the person to hand it on, or to end that lock.`;
+}
+
+/**
+ * A session under a session- or workstream-scoped mode stricter than gated (engine/modes.ts strictLocalMode) cannot
+ * hand work to other sessions: those locks do not follow the work there (D35, PLAN PR 3 task 15b). Throws SteerError
+ * `strict_mode` for such a sender. When Align cannot name the sender for certain (senderCandidates), every session
+ * that may be it is read, and the hand-off is refused when any of them is under such a lock (fail closed). A message to
+ * a session that is itself under a strict mode is delivered: modes apply to that session's own tool calls.
+ */
+function refuseStrictSender(db: Db, caller: Caller | undefined, now: number, verifier: ProofVerifier): void {
+  const { ids, named } = senderCandidates(db, caller, now);
+  for (const id of ids) {
+    const row = strictLocalMode(db, id, now, verifier);
+    if (row) throw new SteerError("strict_mode", named && ids.length === 1 ? strictHandoffText(row.mode) : strictUnnamedSenderText(row.mode));
+  }
 }
 
 /**
@@ -639,6 +707,7 @@ export async function steerMission(db: Db, input: MissionSteerInput, ctx: PeerSt
   const harness = input.target.harness == null ? null : requireHarness(input.target.harness);
   const raw = peerSteerText(input.message);
   const sender = callerSession(db, ctx.caller, now);
+  refuseStrictSender(db, ctx.caller, now, ctx.verifier ?? dbProofVerifier(db));
   const live = withoutCaller(missionSessions(db, m.mission_id, harness, now), sender, ctx.caller);
   if (!live.length) throw new SteerError("no_live_session", noLiveSessionText(harness));
   const near = reachable(live, now);
@@ -736,6 +805,7 @@ function workstreamTargets(db: Db, ws: string, sender: string | null, caller: Ca
 export async function steerSessions(db: Db, input: SessionSteerInput, ctx: PeerSteerCtx, now: number): Promise<MissionSteerResult> {
   const raw = peerSteerText(input.message);
   const sender = callerSession(db, ctx.caller, now);
+  refuseStrictSender(db, ctx.caller, now, ctx.verifier ?? dbProofVerifier(db));
   let targets: PushTarget[];
   if ("session_id" in input.target) {
     const id = String(input.target.session_id ?? "");
@@ -878,16 +948,24 @@ function wakeNote(r: Receipt, label: string): string {
 
 /**
  * Hand a task to a harness on a mission (the ladder at the top of this file). Writes one dispatches row. Throws
- * SteerError only for input the caller must fix (unknown mission or harness, a field out of range) and for the peer
- * rate limit (`steer_rate_limited`); a delivery problem is reported in the receipt, never thrown. `deps.home` is the
- * supervision home (PR 4 reads its spawn switch); PR 2 starts nothing.
+ * SteerError only for input the caller must fix (unknown mission or harness, a field out of range), for the peer
+ * rate limit (`steer_rate_limited`), and for a caller under a session- or workstream-scoped mode stricter than gated
+ * (`strict_mode`, refuseStrictSender); a delivery problem is reported in the receipt, never thrown. `deps.home` is the
+ * supervision home (PR 4 reads its spawn switch; its approval key verifies the caller's mode rows unless
+ * `deps.verifier` is given); PR 2 starts nothing.
  */
-export async function delegate(db: Db, input: DispatchInput, deps: { wake: WakeDeps | null; home: string } & PushChecks, now: number): Promise<DispatchReceipt> {
+export async function delegate(
+  db: Db,
+  input: DispatchInput,
+  deps: { wake: WakeDeps | null; home: string; verifier?: ProofVerifier } & PushChecks,
+  now: number,
+): Promise<DispatchReceipt> {
   const userHome = packetHome();
   const c = cleanDispatch(db, input, userHome);
   const caller: Caller = { session_id: input.from_session_id ?? null, harness: input.from_harness ?? null, cwd: input.from_cwd ?? null };
   const ident = callerIdent(caller);
   const sender = callerSession(db, caller, now);
+  refuseStrictSender(db, caller, now, deps.verifier ?? (deps.home ? homeProofVerifier(deps.home) : dbProofVerifier(db)));
   const target = pickTarget(withoutCaller(missionSessions(db, c.mission.mission_id, c.harness, now), sender, caller));
   const label = harnessLabel(c.harness);
   const dispatch_id = newDispatchId();
@@ -897,6 +975,12 @@ export async function delegate(db: Db, input: DispatchInput, deps: { wake: WakeD
     tx(db, () => {
       assertPeerBudget(db, sender, ident, 1, now);
       insertDispatch(db, { dispatch_id, c, from_harness: ident.harness, from_cwd: ident.cwd, from_session_id: sender, rung: "deferred", state: "spawn_deferred", message_id: null, target_session_id: null }, now);
+      // One low notice per deferred task (dedupe key per dispatch id), in the same transaction as its row.
+      enqueueNotification(db, {
+        dedupe_key: `dispatch_deferred:${dispatch_id}`, source_type: "attention", severity: "low", mission_id: c.mission.mission_id,
+        title: `A task for ${label} is waiting for a session`,
+        body: `No ${label} session is live on ${c.mission.title}. The task is delivered when one starts there.`,
+      }, now);
     });
     return {
       ...base, rung: "deferred", delivery_state: "spawn_deferred", target_session_id: null, message_id: null,

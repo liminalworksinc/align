@@ -7,7 +7,14 @@ import path from "node:path";
 import type { Db } from "../db/open.ts";
 import { DAY, HOUR, MIN } from "../time.ts";
 import { isPollingCommand } from "./commands.ts";
-import { DEFERRED_DISPATCH_TTL_MS, THRASH_NUDGE } from "./mc-thresholds.ts";
+import { DEFERRED_DISPATCH_TTL_MS, SCOPE_MODE_RETENTION_MS, THRASH_NUDGE } from "./mc-thresholds.ts";
+
+/**
+ * Newest first for confirmations, as confirm.ts NEWEST_DECISION_ORDER orders them (kept equal there by a test; copied
+ * so this module does not load the proof chain): the decision time inside the signed payload, then the plain columns.
+ */
+export const NEWEST_DECISION_ORDER =
+  "CASE WHEN json_valid(decision_payload) THEN json_extract(decision_payload, '$.decided_at') END DESC, bound_at DESC, created_at DESC, confirmation_id DESC";
 
 export const SPAN_GAP_MS = 5 * MIN;
 export const SPAN_MAX_EVENTS = 40;
@@ -463,8 +470,10 @@ export const RESOURCES_SNAPSHOTS_KEPT = 96;
  * - watches: finished (triggered, failed, cancelled, expired) with no activity for 30 days;
  * - human_confirmations: older than 30 days and named by no proof column (missions.mission_pass_proof_id,
  *   missions.verify_cmd_proof_id, scope_modes.proof_id, scope_modes.ended_proof_id,
- *   permanent_boundaries.removed_proof_id, external_actions.approval_proof_id). A proof named only from a file (the
- *   mission-mode switch file) is not seen here.
+ *   permanent_boundaries.removed_proof_id, external_actions.approval_proof_id). The mission-mode switch file names its
+ *   proof from outside the ledger, so the newest cli_override confirmation bound to `mission_enable:` is kept too
+ *   (NEWEST_DECISION_ORDER, as the readers pick it: the one the switch names; an older, superseded enable proof is
+ *   pruned like any other).
  * - dispatches (PR 2): finished ones whose last change is more than 30 days old: delivered, linked, spawn_failed, and
  *   spawn_deferred (past DEFERRED_DISPATCH_TTL_MS by then); also queued ones whose mailbox message is no longer
  *   pending (it expired or was cancelled: a message lives at most 7 days, so such a dispatch can never be delivered).
@@ -486,7 +495,7 @@ export function pruneMissionControl(db: Db, now = Date.now()): {
       "DELETE FROM audit_snapshots WHERE window_key <> 'resources' AND NOT (window_key >= 'day:' AND window_key < 'day;') AND created_at < ?",
       now - 30 * DAY,
     );
-  const scopeCut = now - 90 * DAY;
+  const scopeCut = now - SCOPE_MODE_RETENTION_MS;
   const scope_modes = changes(
     `DELETE FROM scope_modes WHERE ((active = 0 OR ended_at IS NOT NULL) AND COALESCE(ended_at, expires_at, created_at) < ?)
        OR (active = 1 AND ended_at IS NULL AND expires_at IS NOT NULL AND expires_at < ?)`,
@@ -505,7 +514,10 @@ export function pruneMissionControl(db: Db, now = Date.now()): {
        UNION SELECT proof_id FROM scope_modes WHERE proof_id IS NOT NULL
        UNION SELECT ended_proof_id FROM scope_modes WHERE ended_proof_id IS NOT NULL
        UNION SELECT removed_proof_id FROM permanent_boundaries WHERE removed_proof_id IS NOT NULL
-       UNION SELECT approval_proof_id FROM external_actions WHERE approval_proof_id IS NOT NULL)`,
+       UNION SELECT approval_proof_id FROM external_actions WHERE approval_proof_id IS NOT NULL
+       UNION SELECT confirmation_id FROM (
+         SELECT confirmation_id FROM human_confirmations WHERE kind = 'cli_override' AND substr(bound_to, 1, 15) = 'mission_enable:'
+         ORDER BY ${NEWEST_DECISION_ORDER} LIMIT 1))`,
     now - 30 * DAY,
   );
   const dispatchCut = now - 30 * DAY;

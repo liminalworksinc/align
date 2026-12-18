@@ -6,6 +6,7 @@ import { parseHookInput } from "../hooks/handler.ts";
 import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, blockRuleWaitMs } from "../block-rules.ts";
 import { denyUnreadCall } from "./unread-call.ts";
 import { localPauseReason } from "../pause.ts";
+import { localMissionDenial, offlineRefusal } from "../mission-lock.ts";
 import { gateArmed } from "../v3/armed.ts";
 import { gateCall } from "../v3/gate-local.ts";
 
@@ -51,15 +52,19 @@ export async function adapterHook(home: string, operatorHome: string, args: stri
   const mustCheck = preTool && !paused && !gate && blockRuleMayApply(home, normalized.session_id, normalized.cwd ? [normalized.cwd] : []);
   let reply;
   try {
-    reply = await observeHook(state.socket, id, event, raw, paused ? "pause" : gate ? "gate" : null, recordsCompletion, preTool, !paused && !gate,
+    reply = await observeHook(state.socket, id, event, raw, paused ? "pause" : gate ? "gate" : null, recordsCompletion, preTool, !paused && !gate, home,
       mustCheck ? blockRuleWaitMs(DEADLINE_MS, performance.now() - startedAt) : undefined);
   } catch {
     /* An offline supervisor cannot add context to the hook. */
   }
   paused ||= localPauseReason(home, normalized.session_id);
   const unchecked = mustCheck && !reply?.checked ? UNCHECKED_BLOCK_RULE : null;
-  const offer = paused || gate || reply?.denial || unchecked ? undefined : reply?.offer;
-  const denial = gate || reply?.denial || ((preTool || normalized.event === "prompt") ? paused : null) || unchecked
+  // align-d did not answer, or did not check the call: the locks it mirrors decide (B4.6 PR 3 row).
+  const locked = preTool && !paused && !gate && !reply?.denial && !reply?.evaluated
+    ? offlineRefusal(await localMissionDenial(home, id, { session_id: normalized.session_id || null, tool_name: normalized.tool_name, tool_input: normalized.tool_input, cwd: normalized.cwd ?? process.cwd() }), reply?.late)
+    : null;
+  const offer = paused || gate || reply?.denial || locked ? undefined : reply?.offer;
+  const denial = gate || reply?.denial || unchecked || locked || ((preTool || normalized.event === "prompt") ? paused : null)
     || (preTool && offer?.mode === "mid_turn_interrupt" ? offer.text : null);
   const context = (normalized.event === "pre_invocation" ? paused : null) || offer?.text;
   if (denial) output = { decision: "deny", deny: true, reason: denial };

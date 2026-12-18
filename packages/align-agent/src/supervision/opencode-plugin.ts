@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { safeWakeUrl } from "./endpoint.ts";
 import { UNCHECKED_BLOCK_RULE, blockRuleMayApply } from "./block-rules.ts";
 import { localPauseReason } from "./pause.ts";
+import { localMissionDenial, offlineRefusal } from "./mission-lock.ts";
 import { gateArmed, recordedSupervisionHome } from "./v3/armed.ts";
 import { gateCall } from "./v3/gate-local.ts";
 import { acknowledgeSteering, observeHook, type SteeringOffer } from "./workspace-hook.ts";
@@ -58,7 +59,7 @@ function pluginHooks({ client, directory, serverUrl }: PluginContext, observatio
     const mustCheck = event === "PreToolUse" && !isPaused && !gated && blockRuleMayApply(supHome, body.session_id, [directory]);
     let reply;
     try {
-      reply = await observeHook(socketPath, "opencode", event, JSON.stringify(body), isPaused ? "pause" : gated ? "gate" : null, true, event === "PreToolUse", steering && !isPaused && !gated, mustCheck ? BLOCK_RULE_WAIT_MS : undefined);
+      reply = await observeHook(socketPath, "opencode", event, JSON.stringify(body), isPaused ? "pause" : gated ? "gate" : null, true, event === "PreToolUse", steering && !isPaused && !gated, supHome, mustCheck ? BLOCK_RULE_WAIT_MS : undefined);
     } catch {
       /* The agent keeps working if its collector is down, unless a block rule was left unchecked. */
     }
@@ -70,6 +71,11 @@ function pluginHooks({ client, directory, serverUrl }: PluginContext, observatio
     }
     if (reply?.denial) return { decision: "deny", reason: reply.denial };
     if (mustCheck && !reply?.checked) return { decision: "deny", reason: UNCHECKED_BLOCK_RULE };
+    // align-d did not answer, or did not check the call: the locks it mirrors decide (B4.6 PR 3 row).
+    if (event === "PreToolUse" && !gated && !reply?.evaluated) {
+      const locked = offlineRefusal(await localMissionDenial(supHome, "opencode", body), reply?.late);
+      if (locked) return { decision: "deny", reason: locked };
+    }
     if (reply?.offer) return { offer: reply.offer };
     return null;
   };

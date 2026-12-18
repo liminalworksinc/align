@@ -18,6 +18,7 @@ import { clearMissionCaches } from "../../src/supervision/engine/missions.ts";
 import { HANDOFF_OFFER_TTL_MS, type HandoffSkip } from "../../src/supervision/hooks/handoff-delivery.ts";
 import { parseHookInput } from "../../src/supervision/hooks/handler.ts";
 import { clearMissionModeCache, setMissionMode } from "../../src/supervision/mission-mode.ts";
+import { enableMissionAsPerson } from "./mc-support/mission-on.ts";
 import { clearCommonDirCache, clearRepoCache } from "../../src/supervision/workstream.ts";
 import { fakeWorktreeRepo, localDateOf, writeRollout } from "./mc-support/fixtures.ts";
 
@@ -70,7 +71,8 @@ interface Harness {
   /** A hook call the way the hook client makes it: x-align-steering: 1 unless steering is false. */
   hook(harness: string, event: string, body: Record<string, unknown>, steering?: boolean): Promise<any>;
   ack(token: string): Promise<number>;
-  mission(on: boolean): void;
+  /** Mission mode on (a person's signed enable, as align-d verifies it) or off. */
+  mission(on: boolean): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -89,8 +91,9 @@ async function harness(t: test.TestContext, over: Parameters<typeof startDaemon>
     async ack(token) {
       return (await post(h.socket, `/steering/ack/${token}`, {})).status;
     },
-    mission(on) {
-      setMissionMode(h.home, on, Date.now());
+    async mission(on) {
+      if (on) await enableMissionAsPerson(h.home);
+      else setMissionMode(h.home, false, Date.now());
     },
     async close() {
       if (closed) return;
@@ -161,7 +164,7 @@ const codexStart = (session_id: string, cwd: string, source = "startup") => ({ s
 
 test("a Codex session after Claude activity gets the handoff once, and the acknowledgement records it", posixOnly, async (t) => {
   const h = await harness(t);
-  h.mission(true);
+  await h.mission(true);
   const repo = repoIn(h);
   await claudeWork(h, "claude-a", repo.main, ["src/relay.ts", "src/retry.ts"]);
   refresh(h);
@@ -190,7 +193,7 @@ test("a Codex session after Claude activity gets the handoff once, and the ackno
 
 test("an unacknowledged handoff reservation expires: the ack is refused and nothing is recorded", posixOnly, async (t) => {
   const h = await harness(t);
-  h.mission(true);
+  await h.mission(true);
   const repo = repoIn(h);
   await claudeWork(h, "claude-b", repo.main, ["src/relay.ts"]);
   refresh(h);
@@ -210,7 +213,7 @@ test("an unacknowledged handoff reservation expires: the ack is refused and noth
 
 test("no handoff when only the same harness worked on the mission", posixOnly, async (t) => {
   const h = await harness(t);
-  h.mission(true);
+  await h.mission(true);
   const repo = repoIn(h);
   await claudeWork(h, "claude-c1", repo.main, ["src/relay.ts"]);
   refresh(h);
@@ -222,7 +225,7 @@ test("no handoff when only the same harness worked on the mission", posixOnly, a
 
 test("a compacted session gets the newer packet again, and compaction_count counts it", posixOnly, async (t) => {
   const h = await harness(t);
-  h.mission(true);
+  await h.mission(true);
   const repo = repoIn(h);
   await claudeWork(h, "claude-d", repo.main, ["src/relay.ts"]);
   refresh(h);
@@ -247,7 +250,7 @@ test("a compacted session gets the newer packet again, and compaction_count coun
 
 test("a StopFailure on another session of the mission is a trigger", posixOnly, async (t) => {
   const h = await harness(t);
-  h.mission(true);
+  await h.mission(true);
   const repo = repoIn(h);
   await claudeWork(h, "claude-e1", repo.main, ["src/relay.ts"]);
   refresh(h);
@@ -261,7 +264,7 @@ test("a StopFailure on another session of the mission is a trigger", posixOnly, 
 
 test("Antigravity gets it on its first PreInvocation only, never on SessionStart", posixOnly, async (t) => {
   const h = await harness(t);
-  h.mission(true);
+  await h.mission(true);
   const repo = repoIn(h);
   await claudeWork(h, "claude-f", repo.main, ["src/relay.ts"]);
   refresh(h);
@@ -276,7 +279,7 @@ test("Antigravity gets it on its first PreInvocation only, never on SessionStart
 
 test("OpenCode gets it on its first SystemTransform only", posixOnly, async (t) => {
   const h = await harness(t);
-  h.mission(true);
+  await h.mission(true);
   const repo = repoIn(h);
   await claudeWork(h, "claude-g", repo.main, ["src/relay.ts"]);
   refresh(h);
@@ -291,7 +294,7 @@ test("OpenCode gets it on its first SystemTransform only", posixOnly, async (t) 
 
 test("subagents and continuations never get a handoff", posixOnly, async (t) => {
   const h = await harness(t);
-  h.mission(true);
+  await h.mission(true);
   const repo = repoIn(h);
   await claudeWork(h, "claude-h", repo.main, ["src/relay.ts"]);
   refresh(h);
@@ -312,7 +315,7 @@ test("subagents and continuations never get a handoff", posixOnly, async (t) => 
 
 test("with mission mode off there are no handoffs and, without --steering, no mailbox offers; turning it on enables handoffs and messages between agent sessions", posixOnly, async (t) => {
   const h = await harness(t);
-  h.mission(false);
+  await h.mission(false);
   const repo = repoIn(h);
   await claudeWork(h, "claude-i", repo.main, ["src/relay.ts"]);
   refresh(h);
@@ -322,7 +325,7 @@ test("with mission mode off there are no handoffs and, without --steering, no ma
   assert.equal((await h.hook("codex", "UserPromptSubmit", { session_id: "codex-i", cwd: repo.main, prompt: "go" })).offer, undefined);
   assert.equal(await h.ack("00000000-0000-4000-8000-000000000000"), 404, "an unknown token is refused");
 
-  h.mission(true);
+  await h.mission(true);
   const handoff = await h.hook("codex", "SessionStart", codexStart("codex-i", repo.main, "resume"));
   assertHandoffText(handoff.offer.text);
   assert.equal(await h.ack(handoff.offer.token), 200);
@@ -334,7 +337,7 @@ test("with mission mode off there are no handoffs and, without --steering, no ma
 
 test("mission mode alone never opens the supervisor's channel: its messages still need --steering", posixOnly, async (t) => {
   const h = await harness(t);
-  h.mission(true);
+  await h.mission(true);
   const repo = repoIn(h);
   await h.hook("codex", "SessionStart", codexStart("codex-s", repo.main), false);
   // A supervisor message (origin NULL, as `align supervise steer` writes) and, later, a message from another session.
@@ -360,7 +363,7 @@ test("mission mode alone never opens the supervisor's channel: its messages stil
 
 test("the handoff takes the offer slot at SessionStart; a pending next_turn message waits for the prompt", posixOnly, async (t) => {
   const h = await harness(t);
-  h.mission(true);
+  await h.mission(true);
   const repo = repoIn(h);
   await claudeWork(h, "claude-j", repo.main, ["src/relay.ts"]);
   refresh(h);
@@ -378,7 +381,7 @@ test("the handoff takes the offer slot at SessionStart; a pending next_turn mess
 
 test("KV-cache invariant with mission mode on: normal hook calls emit nothing and get no offer", posixOnly, async (t) => {
   const h = await harness(t);
-  h.mission(true);
+  await h.mission(true);
   const empty = (o: any, hn: string, e: string) => {
     assert.ok(o.exit_code === 0 && (o.stdout === "" || o.stdout === "{}"), `${hn}/${e} emitted ${JSON.stringify(o.stdout)}`);
     assert.equal(o.offer, undefined, `${hn}/${e} got an offer`);
@@ -466,7 +469,7 @@ test("align-d's loops: a new Codex rollout gets its row, a deferred task reaches
   await delay(600);
   const idle = readPacket(db, backfilled)!;
   assert.deepEqual([Number(idle.dirty), idle.updated_at], [1, marked.updated_at], "mission mode off: the refresh loop did not rebuild it");
-  setMissionMode(d.ctx.layout.home, true, Date.now());
+  await enableMissionAsPerson(d.ctx.layout.home);
   await until("the refresh loop's rebuild once mission mode is on", () => {
     const p = readPacket(db, backfilled);
     return p && Number(p.dirty) === 0 ? p : null;

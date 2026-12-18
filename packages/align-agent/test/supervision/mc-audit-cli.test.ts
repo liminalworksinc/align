@@ -458,7 +458,7 @@ test("help: align --help lists audit, mission and handoff, align advanced lists 
   assert.equal(help.code, 0, help.stderr);
   assert.match(help.stdout, /^  align audit --spend \[--window 7d\] \[--cold\] \[--json\] \[--mission <mission id>\]$/m);
   assert.match(help.stdout, /^ {31}what your agents spent, where, on which models, and what to change; reads local files only$/m);
-  assert.match(help.stdout, /^  align mission enable\|disable\|status\|list\|show\|archive\n {31}turn mission mode on or off \(enable is for a person only\), or show it; list, show and archive missions$/m);
+  assert.match(help.stdout, /^  align mission enable\|disable\|status\|list\|show\|archive\|pass\n {31}turn mission mode on or off \(enable is for a person only\), or show it; list, show and\n {31}archive missions; pass lets agents on a gated mission work without asking for a while$/m);
   assert.match(help.stdout, /^  align handoff \[<mission id>\|<folder>\] \[--branch <name>\] \[--format md\|json\] \[--refresh\] \[--copy\]\n {31}print the verified handoff/m);
   assert.match(help.stdout, /^  align advanced {15}workspace sharing, goals/m, "the advanced line keeps its column");
   // Every description in the default help starts at column 31, on the command's line or the line after it.

@@ -3,17 +3,18 @@
 // one path, so upgrading Align never edits a hook config (Codex re-requires trust for any edited hooks.json).
 //
 // Forwards stdin to align-d and prints what it returns. If align-d is unreachable the hook fails open, except that a
-// pause latch mirrored to ~/.align/latches still denies tool calls and prompts (fail closed), and the v3 gate, which
-// is decided in this process, still stops the few tool calls it is about. With --observe, a call that a block rule could
-// cover is also not run when the service gives no usable answer.
-// Imports only Node built-ins so it starts fast. The gate's own modules are loaded for a tool call only, and only
-// once v3 has a directory in this Align home.
+// pause latch mirrored to ~/.align/latches still denies tool calls and prompts (fail closed), the v3 gate, which
+// is decided in this process, still stops the few tool calls it is about, and the locks align-d mirrors to
+// mission-locks.json still stop what they stop (mission-lock.ts, loaded only for a tool call align-d did not check).
+// Imports only Node built-ins and the small pause and lock-refusal readers so it starts fast. The gate's own modules
+// are loaded for a tool call only, and only once v3 has a directory in this Align home.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, blockRuleWaitMs, inputFolders } from "./block-rules.ts";
+import { FALLBACK_TEXT, lockMirrorPresent, offlineRefusal } from "./lock-refusal.ts";
 import { localPauseReason } from "./pause.ts";
 import { gateArmed } from "./v3/armed.ts";
 
@@ -40,7 +41,7 @@ function readStdin(): Promise<Buffer> {
   });
 }
 
-function post(body: Buffer, gated = false): Promise<{ stdout?: string; stderr?: string; exit_code?: number }> {
+function post(body: Buffer, gated = false): Promise<{ stdout?: string; stderr?: string; exit_code?: number; evaluated?: boolean }> {
   return new Promise((resolve, reject) => {
     const req = http.request(
       { host: "127.0.0.1", port: PORT, path: `/hook/${encodeURIComponent(harness)}/${encodeURIComponent(event)}${process.env.ALIGN_LEGACY_HOOK === "1" ? "?legacy=1" : ""}`, method: "POST", headers: { ...(gated ? { "x-align-v3-gate": "1" } : {}), "content-type": "application/json", "content-length": body.length }, timeout: TIMEOUT },
@@ -51,7 +52,8 @@ function post(body: Buffer, gated = false): Promise<{ stdout?: string; stderr?: 
         res.on("end", () => {
           try {
             if (res.statusCode !== 200) throw new Error(`status ${res.statusCode}`);
-            resolve(JSON.parse(text));
+            const out = JSON.parse(text);
+            resolve(out && typeof out === "object" ? { ...out, evaluated: res.headers["x-align-evaluated"] === "1" } : out);
           } catch (err) {
             reject(err);
           }
@@ -90,6 +92,23 @@ function pausedReason(session: string | null): string | null {
     return typeof j.reason === "string" && j.reason ? j.reason : "paused";
   } catch {
     return null;
+  }
+}
+
+/**
+ * What the mirrored locks say about a tool call align-d did not check (B4.6 PR 3 row), or null. Loads the check only
+ * when the mirror holds a lock (lockMirrorPresent, as src/hook.ts offlineLockDenial). A check that will not load then
+ * (a missing or locked file after a partial upgrade) refuses the call: a call it could not check under a live lock is
+ * not let through.
+ */
+async function offlineLock(home: string, input: Buffer, late = false): Promise<string | null> {
+  if (event.toLowerCase() !== "pretooluse" || !input.length) return null;
+  if (!lockMirrorPresent(home)) return null;
+  try {
+    const { localMissionDenial } = await import("./mission-lock.ts");
+    return offlineRefusal(await localMissionDenial(home, harness, input.toString("utf8")), late);
+  } catch {
+    return offlineRefusal(FALLBACK_TEXT, late);
   }
 }
 
@@ -140,16 +159,18 @@ if (mode === "--observe" && harness === "antigravity" && observationHome) {
   try {
     const { observeHook, acknowledgeSteering } = await import("./workspace-hook.ts");
     const steerable = preTool || event === "PreInvocation" || event === "Stop";
-    reply = await observeHook(socketPath, harness, event, body.length ? body.toString("utf8") : "{}", paused ? "pause" : gate ? "gate" : null, true, preTool, steerable && !paused && !gate,
+    reply = await observeHook(socketPath, harness, event, body.length ? body.toString("utf8") : "{}", paused ? "pause" : gate ? "gate" : null, true, preTool, steerable && !paused && !gate, observationHome,
       mustCheck ? blockRuleWaitMs(DEADLINE_MS, performance.now() - startedAt) : undefined);
     if (reply?.offer) confirm = acknowledgeSteering.bind(null, socketPath, reply.offer.token);
   } catch {
     /* The agent keeps working if its collector is down, unless a block rule was left unchecked. */
   }
   paused ||= localPauseReason(observationHome, sessionId);
-  const offer = !paused && !gate && reply?.offer && reply.offer.text.length <= 9000 ? reply.offer : null;
   const unchecked = mustCheck && !reply?.checked ? UNCHECKED_BLOCK_RULE : null;
-  const reason = paused || gate || reply?.denial || unchecked || (preTool && offer?.mode === "mid_turn_interrupt" ? offer.text : null);
+  // align-d did not answer, or did not check the call: the mirrored locks decide.
+  const locked = preTool && !paused && !gate && !reply?.denial && !reply?.evaluated ? await offlineLock(observationHome, body, reply?.late === true) : null;
+  const offer = !paused && !gate && !unchecked && !locked && reply?.offer && reply.offer.text.length <= 9000 ? reply.offer : null;
+  const reason = paused || gate || reply?.denial || unchecked || locked || (preTool && offer?.mode === "mid_turn_interrupt" ? offer.text : null);
   if (preTool && reason) output = { decision: "deny", reason };
   const context = paused || (offer?.mode !== "stop_gate" ? offer?.text : null);
   if (event === "PreInvocation" && context) output = { injectSteps: [{ systemMessage: { systemMessage: context } }] };
@@ -168,14 +189,28 @@ if (gate) {
   await post(body, true).catch(() => undefined);
   deny(gate);
 }
+let reply: Awaited<ReturnType<typeof post>> | null = null;
+// align-d took the call but did not answer within TIMEOUT (it is running): the offline refusal says so.
+let late = false;
 try {
-  const out = await post(body.length ? body : Buffer.from("{}"));
-  if (out.stdout) process.stdout.write(out.stdout);
-  if (out.stderr) process.stderr.write(out.stderr);
-  process.exit(Number.isInteger(out.exit_code) ? (out.exit_code as number) : 0);
-} catch {
+  reply = await post(body.length ? body : Buffer.from("{}"));
+} catch (err) {
+  reply = null;
+  late = (err as Error)?.message === "timeout";
+}
+if (reply) {
+  // A reply that did not check the call (an older align-d) leaves it to the mirrored locks, unless it denied already.
+  const deniedHere = reply.exit_code === 2 || /"(?:decision|permissionDecision|permission)"\s*:\s*"deny"/.test(reply.stdout ?? "");
+  const locked = !reply.evaluated && !deniedHere ? await offlineLock(HOME, body) : null;
+  if (locked) deny(locked);
+  if (reply.stdout) process.stdout.write(reply.stdout);
+  if (reply.stderr) process.stderr.write(reply.stderr);
+  process.exit(Number.isInteger(reply.exit_code) ? (reply.exit_code as number) : 0);
+} else {
   const reason = FAIL_CLOSED_EVENTS.has(event.toLowerCase()) ? pausedReason(sessionOf(body)) : null;
   if (reason) failClosed(reason);
+  const locked = await offlineLock(HOME, body, late);
+  if (locked) deny(locked);
   // Logging and advice fail open: the agent keeps working without Align.
   if (harness === "antigravity") process.stdout.write("{}");
   process.exit(0);

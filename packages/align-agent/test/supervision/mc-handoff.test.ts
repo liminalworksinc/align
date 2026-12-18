@@ -19,7 +19,11 @@ import { clearMissionCaches, getMission } from "../../src/supervision/engine/mis
 import { handleHook, parseHookInput, type HookInput } from "../../src/supervision/hooks/handler.ts";
 import { HANDOFF_EVENT, HANDOFF_OFFER_TTL_MS, HandoffDelivery, handoffGate } from "../../src/supervision/hooks/handoff-delivery.ts";
 import { clearCommonDirCache, clearRepoCache, gitCommonDirFor } from "../../src/supervision/workstream.ts";
-import { fakeClock, fakeWorktreeRepo, MC_T0, missionIdFor, seedEscalation, seedEvent, seedMission, seedPendingSend, seedSession, seedSpan } from "./mc-support/fixtures.ts";
+import { recordConfirmation, type ConfirmedRelax } from "../../src/supervision/engine/confirm.ts";
+import { applyRelaxAction, relaxRequestFor } from "../../src/supervision/engine/relax.ts";
+import {
+  fakeApprovalPort, fakeClock, fakeVerifier, fakeWorktreeRepo, MC_T0, missionIdFor, seedEscalation, seedEvent, seedMission, seedPendingSend, seedSession, seedSpan,
+} from "./mc-support/fixtures.ts";
 import { tmpDb } from "./helpers.ts";
 import { plantedCorpus } from "./v3-corpus/planted.ts";
 
@@ -607,11 +611,16 @@ test("empty v14 constraint tables read as null and [] without throwing, even wit
   const p0 = parse(buildHandoff(db, m.mission_id, T)!.json);
   assert.deepEqual(p0.source_verified.receipts, []);
   assert.deepEqual(p0.unresolved.dispatches, []);
+  // No fleet_state row reads as no call, as the fleet engine reads it (engine/fleet.ts readFleet).
   db.exec("DELETE FROM fleet_state");
+  assert.equal(parse(buildHandoff(db, m.mission_id, T)!.json).constraints.on_a_call, false);
+  db.exec("DROP TABLE fleet_state");
   db.exec("DROP TABLE lanes");
   db.exec("DROP TABLE dispatches");
   const c2 = parse(buildHandoff(db, m.mission_id, T)!.json).constraints;
-  assert.equal(c2.on_a_call, null);
+  assert.equal(c2.on_a_call, null, "a constraint table that cannot be read leaves the call state unknown");
+  assert.equal(c2.scope_mode, null);
+  assert.deepEqual(c2.boundaries, []);
   assert.deepEqual(c2.lanes, []);
 });
 
@@ -628,17 +637,51 @@ test("seeded scope mode, call state and Mission Pass show in constraints (f row 
   db.prepare("INSERT INTO scope_modes (mode_id, scope, target_id, mode, set_by, created_at) VALUES (?,?,?,?,?,?)").run("sm_synthetic_mis001", "mission", m.mission_id, "draft_only", "human_cli", T - HOUR);
   db.prepare("INSERT INTO scope_modes (mode_id, scope, target_id, mode, set_by, created_at, expires_at) VALUES (?,?,?,?,?,?,?)").run("sm_synthetic_old001", "mission", m.mission_id, "design_only", "human_cli", T - 30 * MIN, T - MIN);
   db.prepare("UPDATE fleet_state SET on_a_call = 1, on_a_call_since = ?, updated_at = ? WHERE id = 1").run(T - MIN, T - MIN);
-  db.prepare("UPDATE missions SET mission_pass_until = ?, mission_pass_set_by = 'human_cli', mission_pass_proof_id = 'hc_synthetic_1' WHERE mission_id = ?").run(T + HOUR, m.mission_id);
   db.prepare("INSERT INTO permanent_boundaries (boundary_id, kind, created_at) VALUES ('pb_synthetic_0001', 'deny_destructive_shell', ?)").run(T);
   const b = buildHandoff(db, m.mission_id, T)!;
   c = parse(b.json).constraints;
-  assert.equal(c.scope_mode, "draft_only", "newest live row wins; the expired one is skipped");
+  // Every live mode applies at once (engine/modes.ts, A1): the packet names them all, strictest first; the expired
+  // row is skipped.
+  assert.equal(c.scope_mode, "draft_only_and_gated");
   assert.equal(c.on_a_call, true);
-  assert.equal(c.mission_pass_until, new Date(T + HOUR).toISOString());
+  assert.equal(c.mission_pass_until, null);
   assert.deepEqual(c.boundaries, ["deny_destructive_shell"]);
-  assert.match(b.md, /scope mode draft only; Mission Pass until 11:00 UTC; on a call; boundaries: deny destructive shell; no lanes\./);
+  assert.match(b.md, /scope mode draft only and gated; no Mission Pass; on a call; boundaries: deny destructive shell; no lanes\./);
+});
+
+test("handoff constraints come from missionConstraints: forged rows are ignored, a verified pass shows", async () => {
+  const { db, home } = tmpDb();
+  const m = missionWith(db);
+  edit(db, m, m.ids[0], "src/a.ts", T - MIN);
+  const verifier = fakeVerifier();
+  const common = gitCommonDirFor(m.repo.main, T)!;
+  // A Mission Pass written by SQL, with a confirmation id that names no signed decision: no pass.
+  db.prepare("UPDATE missions SET mission_pass_until = ?, mission_pass_set_by = 'human_cli', mission_pass_proof_id = 'hc_synthetic_1' WHERE mission_id = ?").run(T + HOUR, m.mission_id);
+  // A forged unrestricted row on the mission (proof id with no decision behind it) does not cut off the repo row.
+  db.prepare("INSERT INTO scope_modes (mode_id, scope, target_id, mode, set_by, proof_id, created_at) VALUES (?,?,?,?,?,?,?)")
+    .run("sm_synthetic_forge1", "mission", m.mission_id, "unrestricted", "human_cli", "hc_synthetic_2", T - HOUR);
+  db.prepare("INSERT INTO scope_modes (mode_id, scope, target_id, mode, set_by, created_at) VALUES (?,?,?,?,?,?)").run("sm_synthetic_repo02", "repo", common, "design_only", "human_cli", T - 2 * HOUR);
+  // A repo row turned off by SQL without the person's signed decision still holds.
+  db.prepare("INSERT INTO scope_modes (mode_id, scope, target_id, mode, set_by, created_at, active, ended_at) VALUES (?,?,?,?,?,?,0,?)")
+    .run("sm_synthetic_off001", "repo", common, "gated", "human_cli", T - 2 * HOUR, T - HOUR);
+  let c = parse(buildHandoff(db, m.mission_id, T, packetHome(), verifier)!.json).constraints;
+  assert.equal(c.scope_mode, "design_only_and_gated");
+  assert.equal(c.mission_pass_until, null);
+
+  // The person grants a pass through the relax path: it shows, until it ends.
+  const port = fakeApprovalPort();
+  const until = T + HOUR;
+  const req = relaxRequestFor(db, { kind: "mission_pass", mission_id: m.mission_id, until }, T);
+  const answer = (await port.confirm(req)) as ConfirmedRelax;
+  const id = recordConfirmation(db, req, answer, "human_cli", null, verifier, T);
+  const r = applyRelaxAction(db, home, verifier, { kind: "mission_pass", mission_id: m.mission_id, until }, { confirmation_id: id, actor: "human_cli", via: null }, T);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  c = parse(buildHandoff(db, m.mission_id, T, packetHome(), verifier)!.json).constraints;
+  assert.equal(c.mission_pass_until, new Date(until).toISOString());
+  // The same ledger read with a verifier that accepts nothing: the pass is not shown.
+  assert.equal(parse(buildHandoff(db, m.mission_id, T, packetHome(), fakeVerifier({ deviceId: null }))!.json).constraints.mission_pass_until, null);
   // An expired pass reads as none.
-  assert.equal(parse(buildHandoff(db, m.mission_id, T + 2 * HOUR)!.json).constraints.mission_pass_until, null);
+  assert.equal(parse(buildHandoff(db, m.mission_id, T + 2 * HOUR, packetHome(), verifier)!.json).constraints.mission_pass_until, null);
 });
 
 test("hasSubstance is false for a mission with no activity and true once there is a check, commit or question", () => {

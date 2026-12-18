@@ -35,3 +35,34 @@ export async function wakeMessage(socketPath: string, args: string[]): Promise<R
     request.end();
   });
 }
+
+/**
+ * Whether the align-d at this private socket passes Align's own messages to sessions on their next turn: its /health
+ * `steering` (align supervise up --steering). False when it runs without --steering; null when the socket is not a
+ * private one, nothing answers within two seconds, or the answer does not say.
+ */
+export async function supervisorSteering(socketPath: string): Promise<boolean | null> {
+  if (!isPrivateSocket(socketPath)) return null;
+  return new Promise<boolean | null>((resolve) => {
+    const request = http.request({ socketPath, method: "GET", path: "/health", signal: AbortSignal.timeout(2_000) }, (response) => {
+      let raw = "";
+      response.setEncoding("utf8");
+      response.on("data", (chunk: string) => {
+        raw += chunk;
+        if (raw.length > 256 * 1024) response.destroy();
+      });
+      response.on("error", () => resolve(null));
+      response.on("aborted", () => resolve(null));
+      response.on("end", () => {
+        try {
+          const health = JSON.parse(raw) as { steering?: unknown };
+          resolve(response.statusCode === 200 && typeof health?.steering === "boolean" ? health.steering : null);
+        } catch {
+          resolve(null);
+        }
+      });
+    });
+    request.on("error", () => resolve(null));
+    request.end();
+  });
+}

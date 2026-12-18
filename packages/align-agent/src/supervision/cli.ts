@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // align: up | install | doctor | brief | project | retention | compact | uninstall | mcp-stdio | version
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolvePaths } from "../paths.ts";
 import { briefCommand, projectCommand } from "./brief-cli.ts";
 import { startDaemon } from "./daemon.ts";
+import type { ApprovalPort } from "./engine/confirm.ts";
 import { doctor, formatChecks } from "./install/doctor.ts";
 import { layout } from "./paths.ts";
 import { VERSION } from "./version.ts";
@@ -16,10 +18,12 @@ const USAGE = `usage: align supervise <command>
                              run the local supervisor in the foreground
   install --dry-run          inspect the existing supervision install and ledger
   install --retire-legacy    save a recovery journal and retire a previous standalone installation
-  install [--no-mcp] [--guardrails] [--steering] [--wake] [--proxy] [--otlp] [--start]
+  install [--no-mcp] [--guardrails] [--steering] [--wake] [--proxy] [--otlp] [--start] [--allow-software-key]
                              install local service and MCP; start only with --start
-  uninstall                  remove stopped supervision; retain its ledger
-  rollback-legacy            restore a retired installation after stopping supervision
+  uninstall [--allow-software-key]
+                             remove stopped supervision; retain its ledger
+  rollback-legacy [--allow-software-key]
+                             restore a retired installation after stopping supervision
   doctor                     check Node, Align background service, the database, MCP and every installed hook
   brief [--window 2h|24h|7d|30d] [--group-by project|workstream|repo|harness] [--json]
                              what is going on: what changed since your last brief, attention items, one block per project
@@ -38,9 +42,88 @@ const USAGE = `usage: align supervise <command>
   ingress-url <target>       print a private URL for anthropic, openai, google or otlp
   version
 
+While a lock, a boundary, On a Call or a pause-all pause is set, install, uninstall and rollback-legacy need a person
+and their approval key; --allow-software-key lets Linux set up a software key for that.
+
 Supervision state lives in ALIGN_SUPERVISION_HOME (default ~/.align-local), separate from ALIGN_HOME (~/.align).
 `;
 const ACTIVE_FLAGS = ["--guardrails", "--steering", "--wake", "--proxy", "--otlp"];
+
+type SuperviseOverride = "supervise_uninstall" | "supervise_rollback_legacy" | "supervise_install_change";
+
+/** The approval window's question for each command that can switch enforcement off while a lock is live. */
+const OVERRIDE_STATEMENTS: Record<SuperviseOverride, string> = {
+  supervise_uninstall: "Remove Align's supervision (its hooks, MCP registrations and background service) while a lock is set? Agents are then no longer checked.",
+  supervise_rollback_legacy: "Put back the earlier Align installation while a lock is set? Its hooks do not enforce the locks you set.",
+  supervise_install_change: "Install Align's supervision with these options while a lock is set? They may check agents less than the install you had.",
+};
+
+const sha256 = (s: string | Buffer): string => createHash("sha256").update(s).digest("hex");
+
+/**
+ * Whether a lock, an approval boundary, On a Call or a pause-all pause is live in this home's ledger
+ * (missionLockOrHoldLive on a read-only open, D34): the same holds the mission guard protects from agents. No ledger,
+ * or one from before the lock tables, has none. A ledger that exists but cannot be read counts as live, so a damaged or
+ * swapped file never lets these commands skip the confirmation.
+ */
+async function locksLive(home: string): Promise<boolean> {
+  const file = layout(home).db;
+  if (!fs.existsSync(file)) return false;
+  const { hasTable, openDbReadOnly } = await import("./db/open.ts");
+  const { missionLockOrHoldLive } = await import("./engine/mission-guard.ts");
+  const { v3ProofVerifier } = await import("./engine/confirm.ts");
+  let db: Awaited<ReturnType<typeof openDbReadOnly>> = null;
+  const verifier = v3ProofVerifier(home);
+  try {
+    db = openDbReadOnly(file);
+    if (!db) return false;
+    if (!hasTable(db, "scope_modes") || !hasTable(db, "permanent_boundaries")) return false;
+    return missionLockOrHoldLive(db, Date.now(), verifier);
+  } catch {
+    return true;
+  } finally {
+    db?.close();
+    verifier.close();
+  }
+}
+
+/**
+ * D34: while a lock, an approval boundary, On a Call or a pause-all pause is live, `align supervise uninstall`,
+ * `rollback-legacy` and an install that changes the recorded install need the person's signed confirmation (cli_override, bound to "<command>:<home>").
+ * With nothing live this returns at once and the command runs as it always did. Throws McStop when the person check or
+ * the confirmation refuses. `allowSoftwareKey` (--allow-software-key) lets Linux set up a software key, as the refusal
+ * text says.
+ */
+async function confirmWhileLocked(
+  home: string, env: NodeJS.ProcessEnv, command: SuperviseOverride, subject: string | Buffer, deps: SuperviseDeps, allowSoftwareKey: boolean,
+): Promise<void> {
+  if (!(await locksLive(home))) return;
+  const { openDb } = await import("./db/open.ts");
+  const { bindConfirmation, confirmCli, relaxWhat, v3ApprovalPort, v3ProofVerifier } = await import("./engine/confirm.ts");
+  const { McStop } = await import("./mc-person.ts");
+  const now = Date.now();
+  const verifier = v3ProofVerifier(home);
+  const db = openDb(layout(home).db);
+  try {
+    const what = relaxWhat("cli_override", { command, target: home, sha256: sha256(subject) });
+    const port = deps.approvalPort ?? v3ApprovalPort(env, { allowSoftwareKey });
+    const id = await confirmCli(env, port, db, verifier, { kind: "cli_override", what, statement: OVERRIDE_STATEMENTS[command] }, now);
+    if (!bindConfirmation(db, id, `${command}:${home}`, now)) throw new McStop("That approval was already used, so nothing changed.", 1, "Run the command again.");
+  } finally {
+    db.close();
+    verifier.close();
+  }
+}
+
+/** The install record align supervise install writes (install/unified.ts statePath); its bytes, or null. */
+function installRecord(home: string): Buffer | null {
+  try {
+    const file = path.join(home, "supervise-install.json");
+    return fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() ? fs.readFileSync(file) : null;
+  } catch {
+    return null;
+  }
+}
 
 function physicalPath(file: string): string {
   try {
@@ -75,7 +158,26 @@ export function supervisionEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return { ...env, ALIGN_HOME: directory };
 }
 
-export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = process.env): Promise<number> {
+/** What a test can give `supervise` in place of the real approval window. */
+export interface SuperviseDeps {
+  /** The approval window for the D34 confirmation (default v3ApprovalPort over <supervision home>/approvals). */
+  approvalPort?: ApprovalPort;
+}
+
+export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = process.env, deps: SuperviseDeps = {}): Promise<number> {
+  try {
+    return await superviseCommand(argv, parentEnv, deps);
+  } catch (err) {
+    const { McStop } = await import("./mc-person.ts");
+    if (err instanceof McStop) {
+      process.stderr.write(`align: ${err.message}${err.hint ? ` ${err.hint}` : ""}\n`);
+      return err.code;
+    }
+    throw err;
+  }
+}
+
+async function superviseCommand(argv: string[], parentEnv: NodeJS.ProcessEnv, deps: SuperviseDeps): Promise<number> {
   const [cmd, ...rest] = argv;
   if (!cmd || ["help", "--help", "-h"].includes(cmd) || rest.includes("--help")) {
     process.stdout.write(USAGE);
@@ -91,6 +193,9 @@ export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = p
   const lay = layout(env.ALIGN_HOME);
   const workspaceHome = path.resolve(resolvePaths(parentEnv).alignHome);
   const ingress = { proxy: rest.includes("--proxy"), otlp: rest.includes("--otlp") };
+  // --allow-software-key only matters when a lock is live and the person must confirm (Linux key set up, D34).
+  const allowSoftwareKey = (cmd === "install" || cmd === "uninstall" || cmd === "rollback-legacy") && rest.includes("--allow-software-key");
+  if (allowSoftwareKey) rest.splice(0, rest.length, ...rest.filter((flag) => flag !== "--allow-software-key"));
   switch (cmd) {
     case "install": {
       const { previewUpgrade, retireLegacyRegistrations } = await import("./install/upgrade.ts");
@@ -101,8 +206,13 @@ export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = p
         process.stdout.write("Retired " + count + " recorded legacy files. The supervision ledger stays in " + lay.home + "\n");
       } else {
         if (rest.some((flag) => !["--start", "--no-mcp", ...ACTIVE_FLAGS].includes(flag))) {
-          throw new Error("Usage: align supervise install [--no-mcp] [--guardrails] [--steering] [--wake] [--proxy] [--otlp] [--start] or --dry-run or --retire-legacy");
+          throw new Error("Usage: align supervise install [--no-mcp] [--guardrails] [--steering] [--wake] [--proxy] [--otlp] [--start] [--allow-software-key] or --dry-run or --retire-legacy");
         }
+        // The install record (supervise-install.json) keeps the MCP registrations and the service file's path and
+        // sha256, not these flags (they live only inside the service definition), and an install over a record is
+        // refused by installUnified before it writes anything. So an install with no record is the only one that can
+        // change how agents are checked: while a lock is live it counts as a change and needs the confirmation (D34).
+        if (!installRecord(lay.home)) await confirmWhileLocked(lay.home, env, "supervise_install_change", [...new Set(rest)].sort().join(" "), deps, allowSoftwareKey);
         const { installUnified } = await import("./install/unified.ts");
         const dist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
         const lines = await installUnified(lay.home, env, dist, {
@@ -114,14 +224,28 @@ export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = p
       return 0;
     }
     case "uninstall": {
-      if (rest.length) throw new Error("Usage: align supervise uninstall");
+      if (rest.length) throw new Error("Usage: align supervise uninstall [--allow-software-key]");
+      try {
+        await confirmWhileLocked(lay.home, env, "supervise_uninstall", installRecord(lay.home) ?? "", deps, allowSoftwareKey);
+      } catch (err) {
+        // A foreground service can leave a block record without installing anything. If its ledger is corrupt,
+        // clear only that record. Never uninstall hooks or remove a mission lock on this recovery path.
+        if ((err as { errcode?: number })?.errcode !== 26 || fs.lstatSync(path.join(lay.home, "supervise-install.json"), { throwIfNoEntry: false })) throw err;
+        const { blockRecordFile } = await import("./block-rules.ts");
+        const { isListening } = await import("./socket.ts");
+        if (!fs.existsSync(blockRecordFile(lay.home)) || await isListening(lay.socket)) throw err;
+        const { removeBlockRecord } = await import("./engine/block-record.ts");
+        removeBlockRecord(lay.home);
+        return 0;
+      }
       const { uninstallUnified } = await import("./install/unified.ts");
       await uninstallUnified(lay.home, env);
       process.stdout.write("Supervision registrations removed. The ledger stays in " + lay.home + "\n");
       return 0;
     }
     case "rollback-legacy": {
-      if (rest.length) throw new Error("Usage: align supervise rollback-legacy");
+      if (rest.length) throw new Error("Usage: align supervise rollback-legacy [--allow-software-key]");
+      await confirmWhileLocked(lay.home, env, "supervise_rollback_legacy", installRecord(lay.home) ?? "", deps, allowSoftwareKey);
       const { restoreLegacyRegistrations } = await import("./install/upgrade.ts");
       const count = restoreLegacyRegistrations(lay.home, env);
       process.stdout.write("Restored " + count + " recorded legacy files.\n");
@@ -182,10 +306,14 @@ export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = p
       const args: unknown = JSON.parse(rest[guardrail ? 1 : 0] ?? "{}");
       if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("Arguments must be a JSON object.");
       const [{ openDb }, { callTool }] = await Promise.all([import("./db/open.ts"), import("./mcp/server.ts")]);
+      // A pause records who paused (sessions.paused_by): a person at their own terminal, or an agent's shell. The
+      // terminal check alone is not proof of a person; it only labels the pause, and a resume of a call pause is
+      // refused here either way (control(), D3 amendment 4).
+      const actor = cmd === "control" ? ((await import("./mc-person.ts")).personPresentIn(parentEnv) ? "human_cli" : "agent_cli") : undefined;
       const db = openDb(lay.db);
       try {
         const result = await callTool(
-          { db, home: lay.home, mcp_session_id: null, now: Date.now(), wake: null, localTerminal: true },
+          { db, home: lay.home, mcp_session_id: null, now: Date.now(), wake: null, localTerminal: true, ...(actor ? { actor } : {}) },
           "align_" + cmd,
           guardrail ? { ...args, action: rest[0] } : args,
         );

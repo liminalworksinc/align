@@ -13,11 +13,20 @@ import os from "node:os";
 import path from "node:path";
 import { stmt, type Db } from "../db/open.ts";
 import {
-  delegate, steerMission, steerSessions, BUDGET_USD_MAX, DELEGATE_TASK_MAX_CHARS, PEER_STEER_MODES, REQUESTED_MODEL_MAX_CHARS, VERIFY_CMD_MAX_CHARS,
+  callerSession, delegate, maskHomePaths, steerMission, steerSessions, BUDGET_USD_MAX, DELEGATE_TASK_MAX_CHARS, PEER_STEER_MODES, REQUESTED_MODEL_MAX_CHARS,
+  VERIFY_CMD_MAX_CHARS,
 } from "../engine/dispatch.ts";
-import { PEER_MSG_PER_WINDOW, PEER_STEER_MAX_CHARS } from "../engine/mc-thresholds.ts";
+import { AGENT_MODE_TTL_DEFAULT_MS, AGENT_MODE_TTL_MAX_MS, PEER_MSG_PER_WINDOW, PEER_STEER_MAX_CHARS } from "../engine/mc-thresholds.ts";
 import { materializeHandoff, packetHome, readPacket, type HandoffPacketV1, type StoredPacket } from "../engine/handoff.ts";
-import { SteerError } from "../engine/mailbox.ts";
+import { boundaryLines, liveBoundaries } from "../engine/boundaries.ts";
+import { openEscalation, SteerError } from "../engine/mailbox.ts";
+import {
+  dbProofVerifier, homeProofVerifier, MODE_REASON_MAX, MODE_TARGET_MAX, modeStatus, modeTargetId, SCOPE_LEVELS, setMode, type ModeRow, type ScopeLevel, type Targets,
+} from "../engine/modes.ts";
+import type { ProofVerifier } from "../engine/confirm.ts";
+import { noteLockWrite, writeLockMirror } from "../engine/lock-mirror.ts";
+import { configuredGuardVerifier } from "../engine/mission-guard.ts";
+import { scrubText } from "../scrub.ts";
 import { getMission, missionForFolder, MISSION_ID, type MissionRow } from "../engine/missions.ts";
 import { AUDIT_MCP_MAX_BYTES, AUDIT_RESOURCES_MAX_AGE_MS, fitAudit, runAudit, type AuditReport, type Leak } from "../engine/audit.ts";
 import { latestResourcesSnapshot, type CacheFinding, type CacheScan } from "../engine/resources.ts";
@@ -402,6 +411,7 @@ export const alignDelegate: Tool = {
       // delegate's home is the supervision home (align-d passes its layout home here). PR 2 starts nothing, so a
       // caller with no home (an in-process ledger) has no switch to read.
       home: ctx.home ?? "",
+      verifier: toolVerifier(ctx),
     }, ctx.now),
 };
 
@@ -477,6 +487,7 @@ export const alignSteerMission: Tool = {
     const deps = {
       wake: ctx.wake ?? null, gate: ctx.pushChecks?.gate ?? null, delivery: ctx.pushChecks?.delivery ?? null,
       caller: { session_id: workerSession(ctx), harness: headerHarnessFor(ctx), cwd: ctx.session_cwd ?? null }, home: packetHome(),
+      verifier: toolVerifier(ctx),
     };
     const mission = missionTarget(a.target);
     const r = mission
@@ -486,5 +497,211 @@ export const alignSteerMission: Tool = {
   },
 };
 
-export const MISSION_TOOLS: Tool[] = [alignAudit, alignHandoff, alignDelegate, alignSteerMission];
+// ---- align_mode ------------------------------------------------------------------------------------------------------
+
+/**
+ * The verifier for the person's proofs behind a mode row or a Mission Pass: the approval key of the supervision home
+ * align-d runs with, else of the home this ledger is in.
+ */
+function toolVerifier(ctx: ToolCtx): ProofVerifier {
+  // In align-d, the verifier it set for the mission guard (B4.2), so the tools and the hook read proofs alike.
+  return configuredGuardVerifier() ?? (ctx.home ? homeProofVerifier(ctx.home) : dbProofVerifier(ctx.db));
+}
+
+const MODE_SOURCE = "align_mode";
+const MODE_TTL_MAX_MINUTES = AGENT_MODE_TTL_MAX_MS / 60_000;
+
+interface CallerRow {
+  session_id: string;
+  harness: string;
+  mission_id: string | null;
+  workstream_id: string | null;
+  repo_root: string | null;
+}
+
+/** The calling session (its MCP session, else its harness and folder, engine/dispatch.ts callerSession), or null. */
+function modeCaller(ctx: ToolCtx): CallerRow | null {
+  const id = callerSession(ctx.db, { session_id: workerSession(ctx), harness: headerHarnessFor(ctx), cwd: ctx.session_cwd ?? null }, ctx.now);
+  return id ? sessionRow(ctx.db, id) : null;
+}
+
+function sessionRow(db: Db, session_id: string): CallerRow | null {
+  const r = stmt(db, "SELECT session_id, harness, mission_id, workstream_id, repo_root FROM sessions WHERE session_id = ?").get(session_id) as CallerRow | undefined;
+  return r ? { ...r } : null;
+}
+
+/** The calling session's own target at a level (its id, mission, workstream, or repository folder), or null. */
+function ownTarget(s: CallerRow | null, scope: ScopeLevel): string | null {
+  if (!s) return null;
+  if (scope === "session") return s.session_id;
+  if (scope === "mission") return s.mission_id;
+  if (scope === "workstream") return s.workstream_id;
+  return s.repo_root;
+}
+
+/** A target id as an agent sees it: ids as they are; folder-derived names inside an untrusted envelope, home as ~. */
+function shownTarget(scope: ScopeLevel, id: string): string {
+  if (scope === "session" || scope === "mission") return id;
+  return untrusted(MODE_SOURCE, maskHomePaths(id, packetHome()));
+}
+
+const isoOrNull = (ms: number | null): string | null => (ms === null ? null : new Date(ms).toISOString());
+
+function rowView(r: ModeRow): Record<string, unknown> {
+  return {
+    mode_id: r.mode_id,
+    scope: r.scope,
+    target_id: shownTarget(r.scope, r.target_id),
+    mode: r.mode,
+    allow_docs: Number(r.allow_docs) === 1,
+    protect_main: Number(r.protect_main) !== 0,
+    set_by: r.set_by,
+    expires_at: isoOrNull(r.expires_at),
+    reason: r.reason ? untrusted(MODE_SOURCE, scrubText(r.reason)) : null,
+    // A row turned off without the person's signed decision: it still holds.
+    ...(Number(r.active) === 1 ? {} : { still_holds: "turned off without the person's approval, so it still applies" }),
+  };
+}
+
+function modeSummary(effective: readonly ModeRow[], passUntil: number | null): string {
+  const pass = passUntil === null ? "No Mission Pass." : `Mission Pass until ${isoOrNull(passUntil)}.`;
+  if (!effective.length) return `No scope mode applies. ${pass}`;
+  const parts = effective.map((r) => `${r.mode.replace(/_/g, " ")} (${r.scope})`);
+  return `Applies: ${parts.join(", ")}. Every one of them applies at once. ${pass}`;
+}
+
+function requireScopeTarget(ctx: ToolCtx, a: { scope?: ScopeLevel; target_id?: string }, caller: CallerRow | null, what: string): { scope: ScopeLevel; target_id: string } {
+  const scope = a.scope ?? "session";
+  const target = a.target_id ?? ownTarget(caller, scope);
+  if (!target) {
+    throw new SteerError(
+      "invalid_arguments",
+      caller
+        ? `This session has no ${scope} to ${what}; pass target_id.`
+        : `Align does not know which session is calling, so pass scope and target_id to ${what}.`,
+    );
+  }
+  if (scope === "mission" && !(MISSION_ID.test(target) && getMission(ctx.db, target))) throw new SteerError("unknown_mission", `No mission "${target.slice(0, 80)}" is known to Align.`);
+  if (scope === "session" && !sessionRow(ctx.db, target)) throw new SteerError("unknown_session", `No session "${target.slice(0, 80)}" is known to Align.`);
+  if (scope === "repo" && !path.isAbsolute(target)) throw new SteerError("invalid_arguments", "A repository target_id must be the repository's full folder path.");
+  return { scope, target_id: target };
+}
+
+function modeStatusResult(ctx: ToolCtx, a: { scope?: ScopeLevel; target_id?: string }, caller: CallerRow | null): unknown {
+  const verifier = toolVerifier(ctx);
+  let t: Targets;
+  let target: Record<string, unknown>;
+  if (a.scope === undefined && a.target_id === undefined) {
+    if (!caller) throw new SteerError("invalid_arguments", "Align does not know which session is calling, so pass scope and target_id.");
+    t = { session_id: caller.session_id, mission_id: caller.mission_id, workstream_id: caller.workstream_id, repo_root: caller.repo_root };
+    target = { session_id: caller.session_id };
+  } else {
+    const st = requireScopeTarget(ctx, a, caller, "read");
+    let key: string;
+    try {
+      key = modeTargetId(st.scope, st.target_id, ctx.now);
+    } catch (err) {
+      throw new SteerError("invalid_arguments", (err as Error).message);
+    }
+    t = {
+      session_id: st.scope === "session" ? key : null,
+      mission_id: st.scope === "mission" ? key : null,
+      workstream_id: st.scope === "workstream" ? key : null,
+      repo_root: null,
+      repo_key: st.scope === "repo" ? key : null,
+    };
+    target = { scope: st.scope, target_id: shownTarget(st.scope, key) };
+  }
+  const s = modeStatus(ctx.db, verifier, t, ctx.now);
+  return {
+    target,
+    rows: s.rows.map(rowView),
+    effective: s.effective.map((r) => ({ mode_id: r.mode_id, scope: r.scope, mode: r.mode })),
+    mission_pass_until: isoOrNull(s.pass_until),
+    // Boundaries as an agent may see them: kinds, channels and counts, never the terms.
+    boundaries: boundaryLines(liveBoundaries(ctx.db, verifier, ctx.now), true),
+    summary: modeSummary(s.effective, s.pass_until),
+  };
+}
+
+function modeSetResult(ctx: ToolCtx, a: { mode?: "design_only" | "draft_only" | "gated"; scope?: ScopeLevel; target_id?: string; ttl_minutes?: number; reason?: string }, caller: CallerRow | null): unknown {
+  if (!a.mode) throw new SteerError("invalid_arguments", "set needs mode: design_only, draft_only or gated.");
+  const st = requireScopeTarget(ctx, a, caller, "set a mode on");
+  const ttl = a.ttl_minutes === undefined ? AGENT_MODE_TTL_DEFAULT_MS : Math.min(a.ttl_minutes, MODE_TTL_MAX_MINUTES) * 60_000;
+  let row: ModeRow;
+  try {
+    row = setMode(ctx.db, {
+      scope: st.scope, target_id: st.target_id, mode: a.mode, allow_docs: false, protect_main: true, expires_at: ctx.now + ttl, reason: a.reason ?? null, set_by: "agent_mcp",
+    }, ctx.now);
+  } catch (err) {
+    throw new SteerError("invalid_arguments", (err as Error).message);
+  }
+  // A new lock: the hook clients' offline copy follows (engine/lock-mirror.ts).
+  if (ctx.home) writeLockMirror(ctx.db, ctx.home, toolVerifier(ctx), ctx.now);
+  else noteLockWrite();
+  return {
+    ...rowView(row),
+    note: `Set until ${isoOrNull(row.expires_at)}. It applies together with every other mode here; only the person can end it sooner.`,
+  };
+}
+
+function modeRequestResult(ctx: ToolCtx, a: { mode?: "design_only" | "draft_only" | "gated"; scope?: ScopeLevel; target_id?: string; reason?: string }, caller: CallerRow | null): unknown {
+  // The person is asked on behalf of a session: the caller, or the session named as the target.
+  const asker = caller ?? (a.scope === "session" && a.target_id ? sessionRow(ctx.db, a.target_id) : null);
+  if (!asker) throw new SteerError("unknown_session", "Align does not know which session is calling, so it cannot ask the person for it. Pass scope session and your session id as target_id.");
+  // Agent text shown to the person: scrubbed, on one line, quotes made plain, clipped.
+  const plain = (s: string, n: number): string => scrubText(s).replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/["\u201c\u201d]/g, "'").trim().slice(0, n);
+  const where = a.scope ? `the ${a.scope} lock${a.target_id ? ` on "${plain(maskHomePaths(a.target_id, packetHome()), 120)}"` : " that applies to it"}` : "a lock that applies to it";
+  const to = a.mode ? `, to ${a.mode.replace(/_/g, " ")}` : "";
+  const reason = a.reason ? plain(a.reason, MODE_REASON_MAX) : "";
+  // A reason that already ends a sentence keeps its own mark, so the question never reads `."."`.
+  const stop = /[.?!]$/.test(reason) ? "" : ".";
+  const question = `An agent session asks you to loosen ${where}${to}.${reason ? ` Its reason, in its own words: "${reason}"${stop}` : ""} `
+    + "Only you can loosen a lock: run align mode status in your terminal to see the locks; loosening one asks for your approval key.";
+  const open = stmt(ctx.db, "SELECT escalation_id FROM escalations WHERE session_id = ? AND kind = 'permission_block' AND status = 'open' AND question_text = ? LIMIT 1")
+    .get(asker.session_id, question) as { escalation_id: string } | undefined;
+  const id = open?.escalation_id
+    ?? openEscalation(ctx.db, { session_id: asker.session_id, harness: asker.harness, workstream_id: asker.workstream_id ?? "", kind: "permission_block", question }, ctx.now);
+  return { escalation_id: id, note: "Asked the person. Nothing changed: every lock still applies until they loosen it." };
+}
+
+/**
+ * align_mode (B5, PLAN PR 3 task 16): read the scope modes that apply, add a stricter one, or ask the person to loosen
+ * one. Nothing here can loosen: `unrestricted` is not in the mode list, no action ends a row, and `request` only
+ * opens a permission_block escalation for the person.
+ * - status: with no scope, every row that holds for the calling session (session, mission, workstream, repository)
+ *   and the ones that apply; with scope (and target_id, else the caller's own), the rows at that one target. Reasons
+ *   are scrubbed and inside an untrusted envelope; boundaries are listed without their terms.
+ * - set: setMode with set_by agent_mcp, scope default session, target default the caller's own, an end time
+ *   ttl_minutes from now (default 120, at most 1,440).
+ * - request: one open escalation per session and question; needs the calling session (or scope session and its id).
+ */
+export const alignMode: Tool = {
+  name: "align_mode",
+  description:
+    "Read or tighten a scope mode (design_only, draft_only, gated). status lists the modes that apply to this session and why; set adds a " +
+    "stricter mode for at most 24 hours (default 2); every mode applies at once, so a new one never loosens another. Only the person can loosen " +
+    "or end a mode; request asks them through an escalation and changes nothing.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      action: { type: "string", enum: ["status", "set", "request"] },
+      mode: { type: "string", enum: ["design_only", "draft_only", "gated"] },
+      scope: { type: "string", enum: [...SCOPE_LEVELS] },
+      target_id: { type: "string", minLength: 1, maxLength: MODE_TARGET_MAX },
+      ttl_minutes: { type: "integer", minimum: 1, maximum: MODE_TTL_MAX_MINUTES },
+      reason: { type: "string", maxLength: MODE_REASON_MAX },
+    },
+    required: ["action"],
+    additionalProperties: false,
+  },
+  handler: (ctx, a) => {
+    const caller = modeCaller(ctx);
+    if (a.action === "status") return modeStatusResult(ctx, a, caller);
+    if (a.action === "set") return modeSetResult(ctx, a, caller);
+    return modeRequestResult(ctx, a, caller);
+  },
+};
+
+export const MISSION_TOOLS: Tool[] = [alignAudit, alignHandoff, alignDelegate, alignSteerMission, alignMode];
 export const MISSION_TOOL_MAP = new Map(MISSION_TOOLS.map((t) => [t.name, t]));

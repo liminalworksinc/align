@@ -100,5 +100,23 @@ export const MISSION_LISTED: Record<string, { description: string; inputSchema: 
       required: ["mission_id", "harness", "task"],
     },
   },
+  // Inspect or tighten only (PLAN B5): `unrestricted` is not in the mode list and no action ends a row, so it is also
+  // listed in observation mode. 463 bytes as listed.
+  align_mode: {
+    description: "Read or tighten a scope mode. Only the person can loosen one; request asks them.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { enum: ["status", "set", "request"] },
+        mode: { enum: ["design_only", "draft_only", "gated"] },
+        scope: { enum: ["session", "mission", "workstream", "repo"] },
+        target_id: S,
+        ttl_minutes: { type: "integer" },
+        reason: S,
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+  },
 };
-export const MISSION_TOOL_NAMES = ["align_audit", "align_handoff", "align_delegate"];
+export const MISSION_TOOL_NAMES = ["align_audit", "align_handoff", "align_delegate", "align_mode"];

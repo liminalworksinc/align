@@ -16,6 +16,7 @@ import { rawCompleteSince } from "../engine/retention.ts";
 import { untrusted } from "../untrusted.ts";
 import type { Schema } from "./validate.ts";
 import type { PushChecks } from "../engine/dispatch.ts";
+import type { Actor } from "../engine/confirm.ts";
 
 export interface ToolCtx {
   db: Db;
@@ -35,6 +36,11 @@ export interface ToolCtx {
    * pushes stop where the /wake route stops. Absent outside align-d (the CLI and tests queue or pass their own).
    */
   pushChecks?: PushChecks | null;
+  /**
+   * Who is calling, for the columns that record it (sessions.paused_by, B3). Only in-process callers that know set it
+   * (align supervise control passes human_cli or agent_cli); a request over MCP cannot, and unset reads as agent_mcp.
+   */
+  actor?: Actor;
 }
 
 export interface Tool {
@@ -463,7 +469,7 @@ const alignControl: Tool = {
     required: ["session_id", "action", "reason"],
     additionalProperties: false,
   },
-  handler: (ctx, a) => control(ctx.db, ctx.home, a, ctx.now, ctx.localTerminal),
+  handler: (ctx, a) => control(ctx.db, ctx.home, a, ctx.now, ctx.localTerminal, { by: ctx.actor ?? "agent_mcp" }),
 };
 
 const CHECKIN_STATUS: Record<string, string> = { working: "active", waiting_for_input: "waiting_for_input", blocked: "waiting_for_input", done: "idle" };

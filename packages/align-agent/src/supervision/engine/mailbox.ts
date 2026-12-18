@@ -12,6 +12,7 @@ import { sha256 } from "./steering.ts";
 import { pauseFile, verifyPausePath } from "../pause.ts";
 import { writeAtomic } from "../install/fsx.ts";
 import { untrusted } from "../untrusted.ts";
+import type { Actor } from "./confirm.ts";
 
 export type Mode = "mid_turn_advisory" | "mid_turn_interrupt" | "stop_gate" | "next_turn";
 export const MODES: ReadonlySet<string> = new Set(["mid_turn_advisory", "mid_turn_interrupt", "stop_gate", "next_turn"]);
@@ -287,30 +288,98 @@ export function formatMessages(msgs: MessageRow[], label?: PeerLabeler): string 
 /** File mirror of a pause latch, so hook.js can fail closed even while align-d is unreachable. */
 export const latchFile = pauseFile;
 
-export function control(db: Db, home: string | null, c: { session_id: string; action: "pause" | "resume" | "cancel_pending_steer"; reason?: string }, now = Date.now(), localTerminal = false) {
+/**
+ * Why a session is paused (sessions.pause_origin, written only by control(), B3): "manual" by a person or an agent
+ * (align supervise control, align_control, a mission pause), "on_a_call" by On a Call (engine/fleet.ts), "breaker" by
+ * a circuit breaker or budget, "fleet_all" by align fleet pause-all. The latch file carries the same word.
+ */
+export type PauseOrigin = "manual" | "on_a_call" | "breaker" | "fleet_all";
+export const PAUSE_ORIGINS: ReadonlySet<string> = new Set<PauseOrigin>(["manual", "on_a_call", "breaker", "fleet_all"]);
+/** Who paused, as sessions.paused_by records it (the Actor of B2; its CHECK list is the same six words). */
+const PAUSE_ACTORS: ReadonlySet<string> = new Set<Actor>(["human_cli", "human_ui", "human_remote", "agent_mcp", "agent_cli", "auto_policy"]);
+
+/** The refusal for resuming a session On a Call paused, from anywhere but align fleet call off (D3 amendment 4). */
+export const CALL_PAUSE_RESUME_TEXT = "This session was paused for a call. The person ends the call with align fleet call off.";
+/** The refusal for resuming one session pause-all paused, from anywhere but align fleet resume-all (D34). */
+export const FLEET_PAUSE_RESUME_TEXT = "This session was paused by pause-all. The person resumes every session with align fleet resume-all.";
+
+export interface ControlOptions {
+  /** Pause: why (default "manual"). Ignored for resume and cancel. */
+  origin?: PauseOrigin;
+  /** Resume: this resume ends a call (engine/fleet.ts callOff only), so an "on_a_call" pause may be lifted. */
+  endCall?: boolean;
+  /** Resume: this resume is align fleet resume-all (engine/fleet.ts resumeAll only), so a "fleet_all" pause may be lifted. */
+  endFleet?: boolean;
+  /** Pause: the actor of the surface that paused (sessions.paused_by). Absent: not recorded (NULL). */
+  by?: Actor;
+}
+
+/**
+ * Pause or resume a session, or cancel its queued steering. A pause writes the latch row, the session status, its
+ * pause_origin and paused_by, and (with a home) the latch file the hook clients read offline. A resume clears all of
+ * them, except that a session paused for a call is resumed only by the call ending (opts.endCall): any other resume
+ * throws SteerError "call_pause" and changes nothing; and a session pause-all paused is resumed only by resume-all
+ * (opts.endFleet), which needs the person's approval key: any other resume (align_control, align supervise control, a
+ * person's own resume of that one session) throws SteerError "fleet_pause" and changes nothing. A pause of a session
+ * pause-all holds keeps that origin, so pausing and resuming it cannot lift it either. Callers that pass no opts
+ * behave as before origins existed (a pause is "manual").
+ */
+export function control(
+  db: Db, home: string | null, c: { session_id: string; action: "pause" | "resume" | "cancel_pending_steer"; reason?: string }, now = Date.now(), localTerminal = false,
+  opts: ControlOptions = {},
+) {
   const exists = stmt(db, "SELECT 1 FROM sessions WHERE session_id = ?").get(c.session_id);
   if (!exists) throw new SteerError("unknown_session", `no session "${c.session_id}"`);
+  const origin: PauseOrigin = opts.origin ?? "manual";
+  if (!PAUSE_ORIGINS.has(origin)) throw new SteerError("invalid_origin", `invalid pause origin "${String(origin)}"`);
+  const by = opts.by ?? null;
+  if (by !== null && !PAUSE_ACTORS.has(by)) throw new SteerError("invalid_actor", `invalid actor "${String(by)}"`);
   return tx(db, () => {
     if (c.action === "cancel_pending_steer") {
       const n = Number(stmt(db, "UPDATE mailbox_messages SET status = 'cancelled' WHERE status = 'pending' AND to_session_id = ?").run(c.session_id).changes);
       return { session_id: c.session_id, action: c.action, cancelled: n };
     }
     const paused = c.action === "pause" ? 1 : 0;
+    if (!paused && !opts.endCall && heldForCall(db, c.session_id)) throw new SteerError("call_pause", CALL_PAUSE_RESUME_TEXT);
+    const held = stmt(db, "SELECT status, pause_origin FROM sessions WHERE session_id = ?").get(c.session_id) as { status: string; pause_origin: string | null } | undefined;
+    const fleetHeld = held?.status === "paused" && held.pause_origin === "fleet_all";
+    if (!paused && !opts.endFleet && fleetHeld) throw new SteerError("fleet_pause", FLEET_PAUSE_RESUME_TEXT);
+    // Pausing a session pause-all holds keeps its origin, so a pause then a resume cannot lift it either.
+    const pauseOrigin: PauseOrigin = paused && fleetHeld && origin === "manual" ? "fleet_all" : origin;
     stmt(db, "INSERT INTO latches (session_id, paused, reason, updated_at) VALUES (?,?,?,?) ON CONFLICT DO UPDATE SET paused = excluded.paused, reason = excluded.reason, updated_at = excluded.updated_at").run(
       c.session_id, paused, c.reason ?? null, now,
     );
-    stmt(db, "UPDATE sessions SET status = ? WHERE session_id = ?").run(paused ? "paused" : "active", c.session_id);
+    if (paused) stmt(db, "UPDATE sessions SET status = 'paused', pause_origin = ?, paused_by = ? WHERE session_id = ?").run(pauseOrigin, by, c.session_id);
+    else stmt(db, "UPDATE sessions SET status = 'active', pause_origin = NULL, paused_by = NULL WHERE session_id = ?").run(c.session_id);
     if (home) {
       const f = latchFile(home, c.session_id);
       if (localTerminal) verifyPausePath(f);
       if (paused) {
         fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
-        writeAtomic(f, JSON.stringify({ session_id: c.session_id, reason: c.reason ?? null, at: now, ...(localTerminal ? { local_supervision: true } : {}) }));
+        writeAtomic(f, JSON.stringify({ session_id: c.session_id, reason: c.reason ?? null, at: now, origin: pauseOrigin, ...(localTerminal ? { local_supervision: true } : {}) }));
       } else fs.rmSync(f, { force: true });
     }
     if (!paused) refreshWaiting(db, c.session_id);
     return { session_id: c.session_id, action: c.action, paused: !!paused, reason: c.reason ?? null };
   });
+}
+
+/**
+ * True while a call holds this session: its pause origin is "on_a_call", or a call is on and the session is in the
+ * call's list (paused for the call, then paused again by hand). The second case stops a pause-then-resume from lifting
+ * a call pause before the call ends; once the call ends, a hand pause made during it is an ordinary pause.
+ */
+function heldForCall(db: Db, session_id: string): boolean {
+  const s = stmt(db, "SELECT pause_origin FROM sessions WHERE session_id = ?").get(session_id) as { pause_origin: string | null } | undefined;
+  if (s?.pause_origin === "on_a_call") return true;
+  const f = stmt(db, "SELECT on_a_call, paused_by_call_json FROM fleet_state WHERE id = 1").get() as { on_a_call: number; paused_by_call_json: string } | undefined;
+  if (!f || Number(f.on_a_call) !== 1) return false;
+  try {
+    const ids: unknown = JSON.parse(f.paused_by_call_json);
+    return Array.isArray(ids) && ids.includes(session_id);
+  } catch {
+    return false;
+  }
 }
 
 export function latchFor(db: Db, session_id: string): { paused: boolean; reason: string | null } {

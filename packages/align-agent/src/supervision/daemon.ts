@@ -8,16 +8,21 @@ import path from "node:path";
 import net from "node:net";
 import { loadManifests, type Manifest } from "./adapters/manifest.ts";
 import { listenAdapterBridge, readAdapterBridge } from "./adapters/mcp-bridge.ts";
-import { handleHook, parseHookInput, denyOutput } from "./hooks/handler.ts";
+import { handleHook, parseHookInput, denyOutput, isDenyOutput, type HookSink } from "./hooks/handler.ts";
+import { releaseApprovals } from "./engine/actions.ts";
 import { SteeringDelivery } from "./hooks/steering-delivery.ts";
+import { removeBlockRecord, writeBlockRecord } from "./engine/block-record.ts";
 import { HandoffDelivery } from "./hooks/handoff-delivery.ts";
 import type { SteeringOffer } from "./workspace-hook.ts";
-import { missionEnabled } from "./mission-mode.ts";
+import { missionEnabled, setMissionModeCheck } from "./mission-mode.ts";
 import { packetHome, refreshPackets } from "./engine/handoff.ts";
 import { dispatchTick, type PushChecks } from "./engine/dispatch.ts";
 import { backfillMissionSlice, BACKFILL_WINDOW_MS } from "./engine/missions.ts";
-import { localPauseReason } from "./pause.ts";
-import { removeBlockRecord, writeBlockRecord } from "./engine/block-record.ts";
+import { CALL_PAUSE_TEXT, localPauseReason } from "./pause.ts";
+import { v3ProofVerifier, type ClosableProofVerifier, type ProofVerifier } from "./engine/confirm.ts";
+import { guardVerifier, setGuardVerifier } from "./engine/mission-guard.ts";
+import { writeLockMirror } from "./engine/lock-mirror.ts";
+import { missionModeCheck, startLockWatch, type LockWatch } from "./engine/lock-watch.ts";
 import { latchFor, type MessageRow } from "./engine/mailbox.ts";
 import { latchDenyUncounted } from "../hooks/handlers.ts";
 import { handleMcp, hasLoadedV3 } from "./mcp/server.ts";
@@ -32,7 +37,7 @@ import { loadTierOverrides, plainConfigText } from "./spend/tiers.ts";
 import { classifierConfig, classifyPass } from "./engine/projects.ts";
 import { findOnPath, probeQuietSessions, pushMessage, realWakeDeps, type WakeDeps, type WakeGate, type WakeTarget } from "./engine/wake.ts";
 import { watchOnce } from "./workers/watcher.ts";
-import { openDb, journalMode, type Db } from "./db/open.ts";
+import { openDb, journalMode, stmt, type Db } from "./db/open.ts";
 import { sweep } from "./engine/compactor.ts";
 import { CODEX_DISCOVER_MS, MISSION_LOOP_MS, RESOURCES_INTERVAL_MS } from "./engine/mc-thresholds.ts";
 import { resourcesSnapshot, writeResourcesSnapshot } from "./engine/resources.ts";
@@ -63,12 +68,31 @@ export interface DaemonContext {
     vacuum: { incremental: boolean; free_mb: number; returned_mb: number; max_slice_ms: number } | null;
   };
   /**
-   * Whether mission mode is on for this supervision home (`<home>/mission-mode.json`, read at most once every 2 s).
-   * It turns on mission handoff offers, and offers of messages between agent sessions in observe mode without --steering.
+   * Whether mission mode is on for this supervision home (`<home>/mission-mode.json`, read at most once every 2 s) and
+   * its proof verifies with the pinned verifier (D17, D33; a switch without one reads as off). It turns on mission
+   * handoff offers, and offers of messages between agent sessions in observe mode without --steering.
    */
   missionOn: (now?: number) => boolean;
   /** Handoff offers for a new session on a mission (spec 5.1); acknowledged through /steering/ack like a mailbox offer. */
   handoff: HandoffDelivery;
+  /**
+   * The person-proof verifier align-d reads every lock and approval with (B4.2, B13): v3ProofVerifier of this home
+   * pinned to the key align-d saw first (D33, lockWatch.verifier), set as the mission guard's verifier at start.
+   */
+  verifier: ProofVerifier;
+  /** The lock watch (D33): the key pin and the lock snapshot, reconciled every second and before the mission guard. */
+  lockWatch: LockWatch;
+}
+
+/** What a paused session is told when the hook itself fails: the call text when On a Call paused it. */
+function pausedText(db: Db, session_id: string): string {
+  try {
+    const s = stmt(db, "SELECT pause_origin FROM sessions WHERE session_id = ?").get(session_id) as { pause_origin: string | null } | undefined;
+    if (s?.pause_origin === "on_a_call") return CALL_PAUSE_TEXT;
+  } catch {
+    /* the default text */
+  }
+  return "Align: this session is paused by the supervisor.";
 }
 
 export interface DaemonOptions {
@@ -248,9 +272,28 @@ function routeTable(
       const readsDenial = req.headers["x-align-guardrails"] === "1";
       const enforceGuardrails = guardrails && readsDenial;
       const enforceGate = !observeOnly || readsDenial;
+      // The mission guard (B4.2, PR 3) follows the same rule as the v3 gate, whatever --guardrails says.
+      const enforceMission = enforceGate;
       const now = Date.now();
-      const result = handleHook(ctx.db, ctx.layout.home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate);
-      const adapterDenied = input.event === "pre_tool" && (enforceGuardrails || enforceGate) && result.stdout && JSON.parse(result.stdout).decision === "deny";
+      const sink: HookSink = { taken: [], evaluated: false };
+      const result = handleHook(ctx.db, ctx.layout.home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate, enforceMission, { sink });
+      if (sink.taken.length) {
+        // The call was let through on the person's single-use approvals. When this answer never reaches the hook client
+        // (it stopped waiting and closed its socket while align-d was busy), the call does not run there, so the
+        // approvals are given back and the person does not approve the same send again.
+        const taken = [...sink.taken];
+        const giveBack = () => {
+          try {
+            releaseApprovals(ctx.db, taken, now);
+          } catch {
+            /* best effort: the person approves the send again */
+          }
+        };
+        // Gone already (its close may have been seen before this handler ran): give them back now.
+        if (req.socket.destroyed || res.destroyed) giveBack();
+        else res.once("close", () => void (res.writableFinished || giveBack()));
+      }
+      const adapterDenied = input.event === "pre_tool" && (enforceGuardrails || enforceGate || enforceMission) && isDenyOutput(input.flavor, result);
       // One offer slot per hook (B4.2): a pending handoff first, then a mailbox message. handleHook above already
       // created the session and its mission, so a new session's first hook can carry its handoff.
       const offering = req.headers["x-align-steering"] === "1" && ackable && !deniedReason && !result.stderr && !adapterDenied
@@ -266,12 +309,16 @@ function routeTable(
         // Mission mode alone offers only messages between agent sessions; the supervisor's own messages need --steering.
         offer ??= delivery?.offer(ctx.db, input, now, { peerOnly: !steering });
       }
+      // The call was checked here (B4.2): the hook client does not run its offline lock check. Only when handleHook says
+      // so (a call without a session id, or a PreToolUse the mission guard did not check, is left to that check), and
+      // never in the catch.
+      if (sink.evaluated) res.setHeader("x-align-evaluated", "1");
       // Said only when it happened: an answer that follows an error below must not read as "no rule applies".
       const checked = enforceGuardrails && input.event === "pre_tool";
       return sendJson(res, 200, { ...result, ...(offer ? { offer } : {}), ...(checked ? { guardrails_checked: true } : {}) });
     } catch (err) {
       // Logging failed. A paused session still fails closed; anything else fails open.
-      if (!observeOnly && input.event === "pre_tool" && input.session_id && latchFor(ctx.db, input.session_id).paused) return sendJson(res, 200, denyOutput(input.flavor, "Align: this session is paused by the supervisor."));
+      if (!observeOnly && input.event === "pre_tool" && input.session_id && latchFor(ctx.db, input.session_id).paused) return sendJson(res, 200, denyOutput(input.flavor, pausedText(ctx.db, input.session_id)));
       process.stderr.write(`align-d: hook ${input.harness}/${input.native_event} failed open: ${(err as Error).message}\n`);
       return sendJson(res, 200, { stdout: input.flavor === "antigravity" || input.flavor === "opencode" ? "{}" : "", stderr: "", exit_code: 0 });
     }
@@ -354,13 +401,27 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     }
     return next;
   };
+  // D33: the key is pinned and the lock rows are snapshotted before anything reads a proof, so every reader, the guard
+  // included, uses the pinned verifier from the first hook on.
+  const baseVerifier: ClosableProofVerifier = v3ProofVerifier(lay.home);
+  const lockWatch = startLockWatch({ db, home: lay.home, base: baseVerifier });
+  const verifier: ProofVerifier = lockWatch.verifier;
+  // Mission mode holds only while its proof verifies against the pinned key; every reader of missionEnabled in this
+  // process (missionOn, the MCP listing) goes through this check.
+  setMissionModeCheck(lay.home, missionModeCheck(db, lay.home, verifier, (line) => process.stderr.write(`${line}\n`)));
   const missionOn = (now: number = Date.now()): boolean => missionEnabled(lay.home, now);
   const ctx: DaemonContext = {
     db, layout: lay, startedAt: Date.now(), manifests: loaded.manifests, manifestErrors: loaded.errors, tailer: null, prices: loadPrices(), wake,
     maintenance: { fold_started: null, retention: null, vacuum: null },
     missionOn,
     handoff: new HandoffDelivery({ enabled: () => missionOn(Date.now()) }),
+    verifier,
+    lockWatch,
   };
+  // The mission guard and the mission tools read proofs with align-d's verifier (B4.2), and the hook clients' offline
+  // copy of the locks starts from the ledger as it is now.
+  setGuardVerifier(verifier);
+  writeLockMirror(db, lay.home, verifier, Date.now());
   const guardrails = !!opts.privateSocket && !!opts.guardrails;
   const steering = !!opts.privateSocket && !!opts.steering;
   const mcpToken = opts.privateSocket ? null : (opts.mcpToken ?? env.ALIGN_MCP_TOKEN?.trim() ?? null) || null;
@@ -435,13 +496,18 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+    lockWatch.stop();
+    setMissionModeCheck(lay.home, null);
     db.close();
+    if (guardVerifier() === verifier) setGuardVerifier(null);
+    baseVerifier.close();
     throw error;
   }
   const bound = opts.privateSocket ? 0 : (server.address() as net.AddressInfo).port;
   fs.writeFileSync(lay.pidFile, `${process.pid}\n`, { mode: 0o600 });
   lockFile(lay.pidFile);
   const timers: NodeJS.Timeout[] = [];
+  if (lockWatch.timer) timers.push(lockWatch.timer);
   // Live v3, when `align v3 on` turned it on for this home: recover interrupted work, keep one sealed container
   // ready and poll for requests from other people. A home where v3 was set up and then turned off still gets its
   // retention sweep, so a restart after `align v3 off` never keeps stored bytes past their time. With v3 never set up
@@ -636,7 +702,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     // mission mode off align-d builds no packet nobody reads.
     every(opts.missionMs ?? MISSION_LOOP_MS, () => {
       const now = Date.now();
-      if (!stopped && ctx.missionOn(now)) refreshPackets(db, now, { max: 4, budgetMs: 30, home: packetHome(env) });
+      if (!stopped && ctx.missionOn(now)) refreshPackets(db, now, { max: 4, budgetMs: 30, home: packetHome(env), verifier: ctx.verifier });
     }, "handoff refresh");
     // Dispatches: hand deferred tasks to a session that appeared, sync delivery states, check models, re-push.
     let dispatching = false;
@@ -704,7 +770,11 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       ingress?.server.closeAllConnections();
       if (ingress) await new Promise<void>((r) => ingress!.server.close(() => r()));
       await new Promise<void>((r) => server.close(() => r()));
+      lockWatch.stop();
+      setMissionModeCheck(lay.home, null);
       db.close();
+      if (guardVerifier() === verifier) setGuardVerifier(null);
+      baseVerifier.close();
       try {
         if (fs.readFileSync(lay.pidFile, "utf8").trim() === String(process.pid)) fs.unlinkSync(lay.pidFile);
       } catch {
