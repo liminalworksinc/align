@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { RESULTS_PREVIEW, signalsPreview } from "../shared/analysis.ts";
 import { gitInfo, manualShareOrigin } from "../shared/anchors.ts";
-import { answerCommits, canAcceptHere, COMMITS_KEPT, COMMITS_LIMITS, COMMITS_OFF, COMMITS_ON, COMMITS_PREVIEW, commitsAccepted, commitsJustShown, commitsLine, commitsQuestion, commitsUnanswered, noteCommitsShown, runByProgram } from "../shared/commits-notice.ts";
+import { answerCommits, COMMITS_KEPT, COMMITS_LIMITS, COMMITS_OFF, COMMITS_ON, COMMITS_PREVIEW, commitsAccepted, commitsJustShown, commitsLine, commitsQuestion, commitsUnanswered, noteCommitsShown, runByProgram } from "../shared/commits-notice.ts";
 import { endedWhyWords, latchWayOut, shareAgainWords, STOP_HOLDS_NO_SHARE } from "../shared/ended.ts";
 import {
   clean,
@@ -58,13 +58,30 @@ const blankInjected = (): InjectedState => ({
   at: new Date(0).toISOString(),
 });
 
-/** The terminal command that accepts for one workspace, by its id: a name others can set is never pasted unescaped. */
-const inTerminal = (id: string): string => `\`align data-sharing commits on --workspace ${/^[A-Za-z0-9_.:-]+$/.test(id) ? id : `'${id.replaceAll("'", `'\\''`)}'`}\``;
+/** Whether Align can tell that a person is typing in this session, as the terminal command checks for one. Turning on
+ *  work signals and accepting the notice about commits both use it, so the two can't drift. Only a value known to mean
+ *  a person at the keyboard counts: `claude -p` and the Agent SDK report `sdk-*` whatever was preset, and a background
+ *  session sets CLAUDE_JOB_DIR. Any other value, and Codex, whose hook has nothing to tell by, use the terminal command.
+ *  A check against accepting by accident, not a security boundary: it does not see a program typing into an
+ *  interactive session through a terminal of its own. */
+const personTypingHere = (harness: Harness, env: NodeJS.ProcessEnv = process.env): boolean =>
+  harness === "claude-code" && env.CLAUDE_CODE_ENTRYPOINT === "cli" && !env.CLAUDE_JOB_DIR;
+
+/** One shell word, quoted unless it is plain: a folder path or a name others can set is never pasted unescaped. */
+const shellWord = (v: string): string => (/^[A-Za-z0-9_.\/:@%+=-]+$/.test(v) ? v : `'${v.replaceAll("'", `'\\''`)}'`);
+
+/** Work signals name files, so turning them on needs a person, in chat as in the terminal (ADR 0006). The command
+ *  named is the same share, run in the person's own terminal. */
+const signalsNeedTerminal = (args: string[]): string =>
+  `Align: nothing changed. Work signals can only be turned on by a person, and Align can't tell here that a person is typing. Run \`align share ${args.map(shellWord).join(" ")} --signals\` in your own terminal, or share without --signals.`;
+
+/** The terminal command that accepts for one workspace, by its id. */
+const inTerminal = (id: string): string => `\`align data-sharing commits on --workspace ${shellWord(id)}\``;
 
 /** The notice about commits as `::align commits` shows it, with the answers that count here. */
 function commitsNotice(home: string, ws: { id: string; name: string }, harness: Harness): string {
   const name = clean(ws.name, 80);
-  const here = canAcceptHere(harness);
+  const here = personTypingHere(harness);
   const on = commitsAccepted(home, ws.id) !== null;
   const now = on ? "On: you accepted this." : commitsUnanswered(home, ws.id) ? "Not answered: nothing is recorded." : "Off: you said no, so nothing is recorded.";
   if (here) noteCommitsShown(home, ws.id);
@@ -460,7 +477,7 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
       const name = clean(ws.name, 80);
       const choice = arg.toLowerCase();
       if (choice === "yes" && commitsAccepted(home, ws.id) !== null) return `Align: already on for what this computer shares with ${name}. \`::align commits no\` turns it off.`;
-      const here = canAcceptHere(harness);
+      const here = personTypingHere(harness);
       if (choice === "yes" && !here) return `Align: nothing changed. Only a person can accept this, and Align can't tell here that a person is typing. Run ${inTerminal(ws.id)} in your own terminal.`;
       if (choice === "yes" && commitsJustShown(home, ws.id)) {
         answerCommits(home, ws.id, true);
@@ -600,6 +617,7 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
         const replaces = replacedRule(home, dir);
         const preview = scopeChoice(goal, "session start", JSON.stringify([dir, replaces, already ? "shared" : hot?.prior_share?.stopped ? "stopped" : endedUnread(hot) ? "unread" : "private"]));
         if (confirm && !consumePreview(preview)) return freshPreview;
+        if (signals && !personTypingHere(harness)) return signalsNeedTerminal(["--dir", dir, "--workspace", feed.workspace_id, "--goal", goal?.id ?? "none"]);
         if (!confirm) {
           savePreview(preview);
           return [
@@ -632,6 +650,7 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
       if (!feed) return "Align: no cached workspace. Run `align goals --refresh` in a terminal.";
       const preview = scopeChoice(goal, from, cwd ? realDir(cwd) : null);
       if (confirm && !consumePreview(preview)) return freshPreview;
+      if (signals && !personTypingHere(harness)) return signalsNeedTerminal([lid.slice(0, 8), "--workspace", feed.workspace_id, "--goal", goal?.id ?? "none", ...(from === "now" ? ["--from", "now"] : [])]);
       if (!confirm) {
         savePreview(preview);
         return [

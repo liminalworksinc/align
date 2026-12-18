@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { readJson, writeJsonAtomic } from "./fsx.ts";
 import { layout } from "./layout.ts";
-import type { Harness, MeFile } from "./types.ts";
+import type { MeFile } from "./types.ts";
 
 /** Goes up when a later notice describes something more: an answer to an earlier one doesn't cover it. */
 export const COMMITS_NOTICE = 1;
@@ -108,12 +108,6 @@ export function commitsJustShown(home: string, ws: string): boolean {
 /** A coding agent run by a program, not a person typing: `claude -p` and the Agent SDK set this for their hooks,
  *  whatever the shell that started them had. */
 export const runByProgram = (env: NodeJS.ProcessEnv = process.env): boolean => /^sdk/.test(env.CLAUDE_CODE_ENTRYPOINT ?? "");
-
-/** Whether a typed yes can count as a person's. Only a value known to mean a person at the keyboard counts; any other,
- *  and Codex, whose hook has nothing to tell by, use the terminal command. A check against accepting by accident, not a
- *  security boundary: it does not see an agent typing into an interactive session through a terminal of its own. */
-export const canAcceptHere = (harness: Harness, env: NodeJS.ProcessEnv = process.env): boolean =>
-  harness === "claude-code" && env.CLAUDE_CODE_ENTRYPOINT === "cli" && !env.CLAUDE_JOB_DIR;
 
 /** What a share preview says about commits. Confirming a share never answers the notice (founder decision of
  *  2026-12-17): `asked` is true when a person confirming it is then asked on its own, in the terminal or in chat. */
