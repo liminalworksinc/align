@@ -1778,6 +1778,32 @@ form and workspace owners an import.
 - **WHEN** a workspace owner opens "Import asks (JSON, at most 60)", pastes a list of asks (or `{"asks": [...]}`) and presses **Import**
 - **THEN** the help names each field (a team by `team`, its name, or `team_id`) and lists "Teams here: <name> (team_id <id>), …", the page posts `{asks}` to `POST .../asks/import` and shows "Imported: <created> new, <merged> came up again, <unchanged> already recorded."
 
+### Requirement: Agents asking panel (proposed)
+
+Status: **PROPOSED, not ratified, and not built** (LIM-2505). This is a stub for the screen; the behaviour it shows is
+specified in `directives` under "Proposed: an agent's question to the goal's owner", and the choices still open are
+listed there.
+
+The Asks tab SHALL show an "Agents asking" panel above the asks, from `GET /api/v2/workspaces/<ws>/questions`, only to
+a person who has at least one question to read (the owner of a goal a question is about, or the person whose session
+asked), and SHALL show nothing, not an empty panel, to anyone else. Each card SHALL show the goal's title, the limit's
+type and text as the server holds them for the question's goal version, the asker's name, the evidence label and the
+reason in fixed words, the stretch as counts and two times, the state with its closed reason in fixed words, and for
+each of the facts in `directives` "Six facts are recorded apart" one line with its evidence class label
+(`app/app/_ui/ds/evidence-label.tsx`). It SHALL show no file name, path, branch, commit, excerpt or text from the
+session, because the server holds none. To the goal's owner a card in state `open` or `deferred` SHALL offer
+**Continue**, **Steer**, **Switch goal**, **Defer** and **Dismiss finding**, with a note field of at most 280
+characters on Steer and Switch goal and a goal picker on Switch goal; to the asker, and to a goal owner whose role is
+viewer, it SHALL offer no answer button. When a Steer or Switch goal is refused because a request of that type is
+already waiting on the goal, the card SHALL say so in the request path's own words and keep the question open. No
+card SHALL say that an agent followed, complied with or ignored an answer, and the panel SHALL fit a 390 pixel wide
+screen.
+
+#### Scenario: The owner and the asker see the same question differently
+
+- **WHEN** Lena's session has an open question on Dana Lee's goal "Ship the v2 onboarding flow", and Dana, Lena, Milo (a member) and a viewer each open the Asks tab
+- **THEN** Dana sees the card with the five buttons and "Shown to Dana" once it has loaded; Lena sees the same card with no buttons and the line "Waiting for Dana, not yet answered"; Milo and the viewer see no "Agents asking" panel at all
+
 ### Requirement: Agent activity on the goal page
 
 The goal page SHALL show an "Agent activity" card from `GET /api/v2/workspaces/<ws>/goals/<goal>/activity`, marked
