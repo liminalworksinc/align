@@ -28,7 +28,7 @@ export interface RuleRecordWithAssurance extends RuleRecord {
   readonly assurance?: ApprovalAssurance;
 }
 
-const DECISION_KINDS: readonly DecisionKind[] = ["enroll", "repo_rule", "person_rule", "raise_limit", "scope", "resume"];
+const DECISION_KINDS: readonly DecisionKind[] = ["enroll", "repo_rule", "person_rule", "raise_limit", "scope", "resume", "relax"];
 const DECISION_CHOICES: readonly DecisionChoice[] = ["always", "once"];
 const RULE_DECISION_KIND: Readonly<Record<RuleKind, DecisionKind>> = Object.freeze({ repo: "repo_rule", person: "person_rule" });
 /** A decision may carry a time slightly before its challenge was issued, to allow for clock rounding. */
@@ -493,14 +493,15 @@ export function listRules(db: V3Db): RuleRecordWithAssurance[] {
 export interface AcceptedDecision { readonly payload: VerifiedDecisionPayload; readonly signed: SignedDecision }
 
 /**
- * A signed decision of kind 'raise_limit', 'scope' or 'resume' that is not a standing rule. Shows the window and returns the
- * accepted decision or a refusal code. The window offers one approving button and Cancel. `scope` says exactly what
- * is being approved, for example the new amount of a limit, and the signature covers it.
+ * A signed decision of kind 'raise_limit', 'scope', 'resume' or 'relax' that is not a standing rule. Shows the window and
+ * returns the accepted decision or a refusal code. The window offers one approving button and Cancel. `scope` says
+ * exactly what is being approved, for example the new amount of a limit, and the signature covers it. 'relax' is
+ * Mission Control's decision to loosen one Align safety setting (engine/confirm.ts).
  */
 export async function requestDecision(db: V3Db, cfg: V3Config, helper: HelperPort, input: {
-  kind: "raise_limit" | "scope" | "resume"; statement: string; detail?: string; scope: DecisionScope;
+  kind: "raise_limit" | "scope" | "resume" | "relax"; statement: string; detail?: string; scope: DecisionScope;
 }): Promise<AcceptedDecision | RefusalCode> {
-  if (input.kind !== "raise_limit" && input.kind !== "scope" && input.kind !== "resume") return "decision_invalid";
+  if (input.kind !== "raise_limit" && input.kind !== "scope" && input.kind !== "resume" && input.kind !== "relax") return "decision_invalid";
   const asked = await ask(db, cfg, helper, {
     kind: input.kind, statement: input.statement, detail: input.detail, choices: ["always"], scope: input.scope,
   });

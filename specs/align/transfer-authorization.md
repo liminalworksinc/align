@@ -567,8 +567,9 @@ helper signs canonical JSON of the decision, which carries that id. A signed dec
 destination, person, amount or request no longer matches its own id, and "Allow once" covers the exact request that
 was shown and no other. The Align server computes the same value for a person rule. The daemon SHALL refuse a stale,
 replayed, edited, moved or wrong-key decision and SHALL consume the challenge in the transaction that creates the
-rule. The kinds of decision are `enroll`, `repo_rule`, `person_rule`, `raise_limit`, `scope` and `resume`. An
-enrollment is signed only by the key it creates, and the helper never lets a key already in use sign one.
+rule. The kinds of decision are `enroll`, `repo_rule`, `person_rule`, `raise_limit`, `scope`, `resume` and `relax`
+(Mission Control's commands that loosen a lock). An enrollment is signed only by the key it creates, and the helper
+never lets a key already in use sign one.
 
 The window SHALL come up within 500 ms of the request and in front. A request builds its snapshot and chooses its
 files before the first window, because the window states the size of the first request and "Allow once" binds the
