@@ -293,7 +293,7 @@ function failure(): void {
     if (latched) {
       let out: HookOutput = null;
       try {
-        out = harness ? (unsupportedNode(process.env) ? failureDenyUncounted : failureDeny)(home, harness, sessionId) : null;
+        out = harness ? (unsupportedNode(process.env) ? failureDenyUncounted(home, harness, sessionId, { record: false }) : failureDeny(home, harness, sessionId)) : null;
       } catch {
         /* fallback deny wording below */
       }
