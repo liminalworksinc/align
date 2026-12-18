@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Added `align audit --since <YYYY-MM-DD>`: compares equal periods before and after the day you changed something and says whether you repeated an instruction in a smaller or larger share of sessions, or that it is too close to call. It gives no result when old logs are missing or either period has fewer than 5 sessions, and never says the change caused a difference. It reads only logs on your machine, sends nothing and writes nothing.
+
+## 2026-12-17: align CLI 0.4.0 is the published release
+
+- `agent-v0.4.0` is published, built from `main` at `50d12f69` with attested provenance, and the Homebrew formula installs it. The Apps tab's install line, `scripts/install.sh` and the public page now name 0.4.0 and its checksums. Update the CLI: `align ask` from 0.3.0 does not work with an updated server.
+
+## 2026-12-17: A late deny is remembered
+
+- When a stopped or held session's tool call is denied because the hook ran out of time, Align records that the agent was told, as it does for any other deny. The agent is then told when the stop or hold is lifted.
 - Added stamps: for each commit a shared session makes, the `align` agent records which goal version it had in context. `align stamp <commit>` answers from this computer, and `align stamp pr` prints one line about the branch to paste into a pull request. A workspace member can look a commit up on the server if they can read the goal (schema 41).
 - Stamps are off until you accept a new notice, for each workspace on each computer. Confirming a share never accepts it. Once a share of yours goes through, Align asks about commits separately, in the terminal or in chat, once for each workspace on each computer. Saying no, or not answering, leaves the share as it is, and `--yes` never answers it. You can also type `::align commits` in a session to read the notice and then `::align commits yes`, or run `align data-sharing commits on` in your terminal. The command refuses an agent, and so does the typed form when a program runs the coding agent (`claude -p`). In Codex, accept in your terminal: Align cannot tell there whether a person is typing. This includes sessions and folders you already share: before you accept, no record of which session made a commit is kept, not even on your computer, and earlier commits are never added. (As before, the CLI keeps the current commit of each shared repository on your computer, to notice changed files. It never sends that.) If you say no, you are not asked again and everything else stays shared as before.
 - Once you accept, sharing a session also sends, for each commit it makes, the commit's ID (SHA), a fingerprint of the change (git patch id, stored only in a keyed form), the goal version the agent had in context, the model and the time. A commit ID can show who wrote the commit to anyone with access to the code. Commit messages, paths, branches and titles are never part of it.

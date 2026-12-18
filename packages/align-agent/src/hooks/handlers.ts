@@ -1111,11 +1111,27 @@ function holdDeny(home: string, lid: string, record = true): HookOutput {
 }
 
 /** The deny a crashed PreToolUse emits: the stop wording unless only a goal hold is known for this session. */
-export function failureDenyUncounted(home: string, harness: Harness, sessionId: string | null): Record<string, unknown> {
+export function failureDenyUncounted(home: string, harness: Harness, sessionId: string | null, opts: { record?: boolean } = {}): Record<string, unknown> {
   if (!sessionId) return denyOutput();
   const lid = localId(harness, sessionId);
+  if (opts.record !== false) noteFailureDenyTold(home, lid);
   if (!fs.existsSync(layout.latch(home, lid)) && fs.existsSync(layout.hold(home, lid))) return denyOutput(holdDenyReason(readJson<HoldLatch>(layout.hold(home, lid)), lid));
   return denyOutput(stopReason(readJson<Latch>(layout.latch(home, lid)), lid));
+}
+
+/** What a crashed or late PreToolUse tells the model, recorded as the normal deny would, so its lifting is told too. */
+function noteFailureDenyTold(home: string, lid: string): void {
+  try {
+    const latch = readJsonStrict<Latch>(layout.latch(home, lid));
+    if (latch.state === "ok" && latch.value?.stopped === true) return noteBlockTold(home, lid, { stop: true });
+    if (latch.state !== "absent") return;
+    const h = readJsonStrict<HoldLatch>(layout.hold(home, lid));
+    if (h.state === "ok" && Array.isArray(h.value?.holds) && h.value.holds.length) {
+      noteBlockTold(home, lid, { goals: h.value.holds.map((x) => x.goal_id), titles: Object.fromEntries(h.value.holds.map((x) => [x.goal_id, x.goal_title])) });
+    }
+  } catch {
+    /* best effort: the deny never depends on its bookkeeping */
+  }
 }
 
 /** How the hook was installed: `post`, a Claude Code plugin whose PreToolUse command says `--post-tool-use` installs

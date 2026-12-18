@@ -154,6 +154,7 @@ Every transfer and action is confirmed locally via macOS Touch ID (Secure Enclav
 | `align analysis show\|delete <session> [--json]` | Inspect or delete local turn analysis and limit findings |
 | `align doctor` | Health checks plus hook latency |
 | `align audit [--last <n> \| --days <n>] [--show-text] [--json]` | Read your own recent sessions locally and print what you keep repeating and where you may have corrected the agent, with one change to try |
+| `align audit --since <YYYY-MM-DD> [--days <n>] [--rule "<instruction>"] [--json]` | Compare equal periods before and after the day you changed something, to see whether you repeat an instruction less |
 
 ### Inline session commands
 
@@ -222,6 +223,8 @@ align audit --last 25     # the 25 most recent (1 to 200)
 align audit --days 14     # every session with a turn of yours in the last 14 days (1 to 365)
 align audit --show-text   # also print your own repeated instructions and project folder names
 align audit --json        # counts, code-written labels and the change to try, as JSON on stdout
+align audit --since 2026-12-01            # compare equal periods before and after the day you changed something
+align audit --since 2026-12-01 --days 7   # the same, with 7 days on each side
 ```
 
 It reads your turns, not what the agent did. It keeps two things apart and reports no third:
@@ -239,6 +242,19 @@ What it reports, all computed in code:
 - Instructions you repeated in 3 or more sessions, and how many later turns may have been corrections about each.
 - For the one instruction it points at, whether lines matching its keywords are in your instruction files, as a count of lines and files out of the files it checked. It looks only at the sessions you stated that instruction in. It checks the global Claude Code `CLAUDE.md` and the global Codex `AGENTS.md`; then, for each folder one of those sessions ran in, `CLAUDE.md` and `AGENTS.md` in that folder and in each folder above it up to one level above the project root, plus `CLAUDE.local.md` and `.claude/CLAUDE.md` at the project root. Instruction files in folders below the one a session ran in are not checked.
 - One change to try, chosen from a fixed table and worded as something to test. No model is asked.
+
+### Did the change help? (`align audit --since`)
+
+After you act on the change to try, give the audit the date you made it. It compares the days since then with the same number of days before, and says whether you repeated the instruction in a smaller share of sessions.
+
+- **Periods.** Whole days only. The day of the change is in neither period, because it holds turns from both sides of it, and today is left out because it is not over. `--days <n>` shortens both periods. A session that ran across the change is counted in both, each time with its own turns only.
+- **Which instruction.** The one you repeated most in the earlier period, among the instructions the audit has a label for. Name a different one with `--rule "verify before relying on it"`; a wrong name prints the list. Instructions in your own words are not compared.
+- **The result.** "Smaller share" or "larger share" only when a gap that size would come up by chance less than 1 time in 20 for an instruction chosen in advance (Fisher's exact test on sessions). One picked because it was coming up a lot drops more often than that with no real change, and a smaller share says so. Otherwise it says the result is too close to call. It compares the share of sessions, not the totals, because a few long sessions can make up most of a total. Each period needs at least 5 sessions.
+- **Missing logs.** Coding tools can delete old logs. It counts a coding tool only if it still has a log last used before the earlier period began. Otherwise it names the tool, says how many of its sessions it left out, and gives no result if no tool remains. One old session that you resumed later does not count, because it can hide that the rest are gone.
+- **What can mislead.** Next to every result it says what may have moved it: a drop is expected after a bad stretch, however the instruction was chosen; at least a quarter of sessions in different projects or coding tools; sessions at least twice as long; a session that ran across the change; a different number of weekend days; logs it could not read. Each extra date, instruction or number of days you try is another chance for a gap to come up by luck, so choose them before you look. `--json` carries the same sentences in `cautions`. Possible corrections are shown for both periods but not tested for chance.
+- **What it cannot show.** That your change caused the difference. The work, the agent or the model may have changed too.
+
+It keeps no record between runs: the date is all it needs. Counts can differ slightly from a plain `align audit`, which groups similar sentences before counting; here each sentence is counted on its own, the same way in both periods.
 
 Boundaries:
 
