@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+
+- Home now offers a read-only decision brief. Review due outcomes, your next three priorities and held launches with links to the original records. The inbox flags conflicting records and incomplete reads.
 ## 2026-12-17: align CLI 0.4.0 is the published release
 
 - `agent-v0.4.0` is published, built from `main` at `50d12f69` with attested provenance, and the Homebrew formula installs it. The Apps tab's install line, `scripts/install.sh` and the public page now name 0.4.0 and its checksums. Update the CLI: `align ask` from 0.3.0 does not work with an updated server.

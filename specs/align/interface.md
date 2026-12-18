@@ -626,6 +626,16 @@ read, "At least <n> things need you" ("Some of this could not be read" for none)
 "Home" until the Home read lands. In a workspace with no active goal the person can see it SHALL read "No goals here
 yet" while nothing needs them; the Needs list is then hidden, and there is no "Since you last looked" and no "Goals".
 
+The **Decision inbox** on Home starts with the full Needs list. **Show brief** displays the same authorized
+rows in a read-only view. List all due outcomes, up to three other needs in their existing order, and every open
+held launch, including holds waiting on someone else. Show the remaining count and waiting count separately.
+Each entry opens the same source as the full list. Neither a hold nor a receipt establishes completion.
+**Show full inbox** restores the selected phase and search. No added polling, mutations or private chat import.
+
+Within one workspace read, identical copies of a row key count once. Conflicting copies are withheld from both
+views with a visible warning. A failed refresh excludes the affected source, including any previous successful
+response. Failed, conflicting or capped reads yield lower-bound counts and no automatic next suggestion.
+
 The Needs list SHALL be one ranked list with the filters "Needs you" (the default), "Waiting on others" and "Done", each
 with its count ("Waiting" for "Waiting on others" below 400 px; with a source unread, a count reads "<n>+", or "?" for
 none), and a search field ("Search") when the filter holds more than 8 rows. A row SHALL show its kind as a status
