@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-18: The teammate relay is on again on the sandbox
+
+- `fly.toml` turns the Teammate Inbox relay back on (`ALIGN_V3_RELAY = "1"`) at schema 40. It was off from 2026-12-15. Handoff invites by email need the sender's approval, and only owners invite people from outside unless an owner allows members.
+
+## Unreleased
+
+- Added `align audit --since <YYYY-MM-DD>`: compares equal periods before and after the day you changed something and says whether you repeated an instruction in a smaller or larger share of sessions, or that it is too close to call. It gives no result when old logs are missing or either period has fewer than 5 sessions, and never says the change caused a difference. It reads only logs on your machine, sends nothing and writes nothing.
+
 ## 2026-12-17: align CLI 0.4.0 is the published release
 
 - `agent-v0.4.0` is published, built from `main` at `50d12f69` with attested provenance, and the Homebrew formula installs it. The Apps tab's install line, `scripts/install.sh` and the public page now name 0.4.0 and its checksums. Update the CLI: `align ask` from 0.3.0 does not work with an updated server.

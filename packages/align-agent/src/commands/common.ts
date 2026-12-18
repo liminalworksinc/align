@@ -74,6 +74,9 @@ export const HELP = `align ${VERSION}: Align local agent
                                read your own recent coding sessions on this machine and print what you keep
                                repeating and where you may have corrected the agent, with one change to try
                                (nothing is sent or written)
+  align audit --since <YYYY-MM-DD> [--days <n>] [--rule "<instruction>"] [--json]
+                               compare equal periods before and after the day you changed something, to see
+                               whether you repeat an instruction less
 
   align advanced               workspace sharing, goals, budgets, data-sharing, excerpts, and supervision commands`;
 
