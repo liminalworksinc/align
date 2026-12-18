@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-17: A late deny is remembered
+
+- When a stopped or held session's tool call is denied because the hook ran out of time, Align records that the agent was told, as it does for any other deny. The agent is then told when the stop or hold is lifted.
+
 ## 2026-12-17: Work signals in chat need a person
 
 - Work signals in chat need a person, like the terminal command. `::align share --signals` and `::align share --dir --signals` turn them on only where Align can tell that a person is typing. Elsewhere, including in Codex, they change nothing and name the terminal command. Sharing without work signals, existing shares and folder rules, and turning work signals off are unchanged.
