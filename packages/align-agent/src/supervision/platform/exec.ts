@@ -5,7 +5,9 @@
 // Every call is node's execFile with an argument vector: shell false on every OS, so no argument is ever read by a shell
 // (`; echo hacked`, `$(whoami)` and `|` reach the program as plain text); windowsHide true, so no console window opens
 // on win32 (B9: darwin and linux use the same call); a time limit that ends the program with SIGKILL; an output limit;
-// utf8 text; stdin closed at once, so a program that waits for input cannot hang until the time limit.
+// utf8 text; stdin closed at once, so a program that waits for input cannot hang until the time limit. A caller that
+// gives opts.input (the sticky PR comment sends its JSON body this way, so the body never appears in an argument) has
+// that text written to stdin before it is closed; every other call closes stdin exactly as before, with nothing written.
 //
 // Which program starts: on darwin and linux a bare name ("git") is found by execvp in the child's PATH; the working
 // folder is searched only when PATH itself names it (".", an empty or a relative entry). On win32 Windows would look in the working folder first, and callers run git with a repository or a
@@ -45,6 +47,8 @@ export interface ExecOpts {
   maxBuffer: number;
   env: NodeJS.ProcessEnv;
   cwd?: string;
+  /** Text written to the program's stdin before it is closed (utf8). Absent: nothing is written. */
+  input?: string;
 }
 
 /** The outcome of one run (see the file header for each case). */
@@ -74,9 +78,9 @@ export interface ExecFileOptions {
 /** The error execFile passes its callback: a number code is an exit status, a string code a start failure. */
 export type ExecFileError = Error & { code?: unknown; killed?: boolean; signal?: unknown };
 
-/** The part of a child process realExec touches (its stdin, to close it). */
+/** The part of a child process realExec touches (its stdin, to write opts.input when given and close it). */
 export interface ExecChild {
-  stdin?: { on(event: "error", listener: () => void): unknown; end(): unknown } | null;
+  stdin?: { on(event: "error", listener: () => void): unknown; end(chunk?: string): unknown } | null;
 }
 
 /** The execFile realExec calls. A test passes a fake to see the options or to replay an error shape. */
@@ -194,6 +198,7 @@ function badCall(file: unknown, args: unknown, opts: Partial<ExecOpts> | null | 
   if (typeof opts.maxBuffer !== "number" || !Number.isFinite(opts.maxBuffer) || opts.maxBuffer <= 0) return "maxBuffer must be a positive number";
   if (opts.env != null && typeof opts.env !== "object") return "env must be an object";
   if (opts.cwd !== undefined && (typeof opts.cwd !== "string" || opts.cwd === "")) return "cwd must be a folder path";
+  if (opts.input !== undefined && typeof opts.input !== "string") return "input must be text";
   return null;
 }
 
@@ -237,10 +242,13 @@ export function realExec(env: NodeJS.ProcessEnv, deps: ExecDeps = {}): ExecPort 
         };
         if (opts.cwd !== undefined) options.cwd = opts.cwd;
         const child = execFile(program, [...args], options, (error, stdout, stderr) => done(classify(file, error, stdout ?? "", stderr ?? "")));
-        // Nothing is ever written to the program; close its input so a prompt fails instead of waiting.
+        // Close the program's input so a prompt fails instead of waiting. Only a caller's opts.input is ever written
+        // first; a program that exits before reading it raises EPIPE on stdin, which the listener swallows (the exit
+        // status still decides the result).
         if (child && child.stdin) {
           child.stdin.on("error", () => {});
-          child.stdin.end();
+          if (typeof opts.input === "string") child.stdin.end(opts.input);
+          else child.stdin.end();
         }
       } catch (err) {
         // execFile throws for arguments node rejects (a NUL byte, say); the call still resolves.
