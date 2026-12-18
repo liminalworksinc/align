@@ -93,7 +93,7 @@ export const MISSION_LISTED: Record<string, { description: string; inputSchema: 
     inputSchema: { type: "object", properties: { mission_id: S, cwd: S, format: { enum: ["json", "md"] }, refresh: { type: "boolean" } } },
   },
   align_delegate: {
-    description: "Hand a task to a mission harness (busy: next hook; idle: woken if wake is on; none: held until one starts). Returns dispatch_id.",
+    description: "Hand a task to a mission harness (busy: next hook; idle: woken if wake on; none: new session in a lane if allowed, else held).",
     inputSchema: {
       type: "object",
       properties: { mission_id: S, harness: S, task: S, verify_cmd: S, budget_usd: { type: "number" }, requested_tier: { enum: ["frontier", "standard", "fast"] }, requested_model: S },
@@ -118,5 +118,13 @@ export const MISSION_LISTED: Record<string, { description: string; inputSchema: 
       additionalProperties: false,
     },
   },
+  // Read-only (PLAN PR 4 task 9), so also listed in observation mode. 406 bytes as listed (plans/pr4.md section 5.3).
+  align_sent_log: {
+    description: "External actions (email, chat, PR, push, Drive, VM) with status and receipt. Check before sending so nothing goes out twice. Default: this mission, last 7d.",
+    inputSchema: {
+      type: "object",
+      properties: { mission_id: S, window: { enum: ["24h", "7d", "30d"] }, status: { enum: ["pending", "sent", "drafted", "failed", "blocked"] }, limit: { type: "integer" } },
+    },
+  },
 };
-export const MISSION_TOOL_NAMES = ["align_audit", "align_handoff", "align_delegate", "align_mode"];
+export const MISSION_TOOL_NAMES = ["align_audit", "align_handoff", "align_delegate", "align_mode", "align_sent_log"];

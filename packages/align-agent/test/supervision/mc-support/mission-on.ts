@@ -22,9 +22,10 @@ export function testKeyFor(home: string, now: () => number = Date.now): Software
 /**
  * Run `align mission enable` for this supervision home as the person at a terminal who approves the window. Returns
  * the proof id the switch now names. Throws when the command does not succeed. stdout and stdin read as a terminal only
- * while it runs (confirmCli asks requirePersonFor with no override); the env holds no agent marker.
+ * while it runs (confirmCli asks requirePersonFor with no override); the env holds no agent marker. With
+ * `opts.allowSpawn` it runs `align mission enable --allow-spawn` (D38: the person's opt-in for the spawn rung).
  */
-export async function enableMissionAsPerson(home: string, now: () => number = Date.now): Promise<string> {
+export async function enableMissionAsPerson(home: string, now: () => number = Date.now, opts: { allowSpawn?: boolean } = {}): Promise<string> {
   const env: NodeJS.ProcessEnv = { HOME: path.dirname(home), ALIGN_HOME: home };
   const port = v3ApprovalPort(env, { helper: testKeyFor(home, now), now, platform: "darwin", io: { err: () => {} } });
   let err = "";
@@ -33,12 +34,14 @@ export async function enableMissionAsPerson(home: string, now: () => number = Da
   process.stdin.isTTY = true;
   let code: number;
   try {
-    code = await missionCommand(["enable"], env, { personPresent: true, approvalPort: port, now, io: { out: () => {}, err: (s) => void (err += s) } });
+    code = await missionCommand(opts.allowSpawn ? ["enable", "--allow-spawn"] : ["enable"], env, { personPresent: true, approvalPort: port, now, io: { out: () => {}, err: (s) => void (err += s) } });
   } finally {
     process.stdout.isTTY = before.out;
     process.stdin.isTTY = before.in;
   }
-  const proof = readMissionMode(home)?.proof_id ?? null;
+  const mode = readMissionMode(home);
+  const proof = mode?.proof_id ?? null;
+  if (opts.allowSpawn && mode?.allow_spawn !== true) throw new Error(`test setup: align mission enable --allow-spawn did not allow spawning: ${err}`);
   if (code !== 0 || !proof) throw new Error(`test setup: align mission enable did not succeed (exit ${code}): ${err}`);
   return proof;
 }

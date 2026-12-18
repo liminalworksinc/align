@@ -170,7 +170,7 @@ const SECRET_LABELS: Readonly<Record<string, string>> = {
   private_key: "a private key", anthropic_key: "an Anthropic API key", openai_key: "an OpenAI API key", github_token: "a GitHub token",
   gitlab_token: "a GitLab token", aws_access_key: "an AWS access key", aws_secret_key: "an AWS secret key", google_api_key: "a Google API key",
   gcp_service_account_key: "a Google Cloud service account key", azure_key: "an Azure key", slack_token: "a Slack token",
-  slack_webhook: "a Slack webhook URL", stripe_key: "a Stripe key", npm_token: "an npm token", pypi_token: "a PyPI token",
+  slack_webhook: "a Slack webhook URL", discord_webhook: "a Discord webhook URL", telegram_bot_token: "a Telegram bot token", stripe_key: "a Stripe key", npm_token: "an npm token", pypi_token: "a PyPI token",
   huggingface_token: "a Hugging Face token", twilio_key: "a Twilio key", twilio_auth_token: "a Twilio auth token", sendgrid_key: "a SendGrid key",
   jwt: "a JSON web token", connection_string: "a connection string with a password", url_credentials: "a URL with a password in it",
   bearer_token: "a bearer token", basic_auth: "basic auth credentials", assignment: "a secret value assigned to a key",

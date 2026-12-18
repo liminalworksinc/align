@@ -159,7 +159,8 @@ if (mode === "--observe" && harness === "antigravity" && observationHome) {
   try {
     const { observeHook, acknowledgeSteering } = await import("./workspace-hook.ts");
     const steerable = preTool || event === "PreInvocation" || event === "Stop";
-    reply = await observeHook(socketPath, harness, event, body.length ? body.toString("utf8") : "{}", paused ? "pause" : gate ? "gate" : null, true, preTool, steerable && !paused && !gate, observationHome,
+    // Every Stop asks for the Proof Gate's answer (B4.6 PR 4 row); align-d holds only a main agent's stop.
+    reply = await observeHook(socketPath, harness, event, body.length ? body.toString("utf8") : "{}", paused ? "pause" : gate ? "gate" : null, true, preTool, steerable && !paused && !gate, observationHome, event === "Stop",
       mustCheck ? blockRuleWaitMs(DEADLINE_MS, performance.now() - startedAt) : undefined);
     if (reply?.offer) confirm = acknowledgeSteering.bind(null, socketPath, reply.offer.token);
   } catch {
@@ -169,12 +170,15 @@ if (mode === "--observe" && harness === "antigravity" && observationHome) {
   const unchecked = mustCheck && !reply?.checked ? UNCHECKED_BLOCK_RULE : null;
   // align-d did not answer, or did not check the call: the mirrored locks decide.
   const locked = preTool && !paused && !gate && !reply?.denial && !reply?.evaluated ? await offlineLock(observationHome, body, reply?.late === true) : null;
-  const offer = !paused && !gate && !unchecked && !locked && reply?.offer && reply.offer.text.length <= 9000 ? reply.offer : null;
+  // The Proof Gate held the stop: continue the turn with its text, as a stop_gate offer would (never for a paused session).
+  const stopContinue = event === "Stop" && !paused ? reply?.mission?.stop_continue ?? null : null;
+  const offer = !paused && !gate && !unchecked && !locked && !stopContinue && reply?.offer && reply.offer.text.length <= 9000 ? reply.offer : null;
   const reason = paused || gate || reply?.denial || unchecked || locked || (preTool && offer?.mode === "mid_turn_interrupt" ? offer.text : null);
   if (preTool && reason) output = { decision: "deny", reason };
   const context = paused || (offer?.mode !== "stop_gate" ? offer?.text : null);
   if (event === "PreInvocation" && context) output = { injectSteps: [{ systemMessage: { systemMessage: context } }] };
   if (event === "Stop" && offer?.mode === "stop_gate") output = { decision: "continue", reason: offer.text };
+  if (stopContinue) output = { decision: "continue", reason: stopContinue };
   try {
     const data = JSON.stringify(output);
     if (fs.writeSync(1, data) === Buffer.byteLength(data) && offer && Object.keys(output).length) await confirm?.();

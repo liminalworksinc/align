@@ -21,10 +21,12 @@
 // which this module re-exports: it takes no database and runs nothing, so the hook client's offline check loads it
 // alone with the mirrored rows.
 import { randomBytes } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { stmt, tx, type Db } from "../db/open.ts";
 import { scrubText } from "../scrub.ts";
-import { gitCommonDirFor } from "../workstream.ts";
+import { gitCommonDirFor, workstreamId } from "../workstream.ts";
 import { liveBoundaries, type BoundaryKind } from "./boundaries.ts";
 import {
   bindConfirmation, confirmationCovers, confirmationDecidedAt, endConfirmationCovers, nullProofVerifier, RELAX_FRESH_MS, relaxWhat, revokeConfirmation, v3ProofVerifier,
@@ -35,7 +37,7 @@ import { AGENT_MODE_ROWS_MAX, AGENT_MODE_TTL_DEFAULT_MS, AGENT_MODE_TTL_MAX_MS, 
 import { getMission, MISSION_ID } from "./missions.ts";
 import {
   atLeastAsStrict, CAP_WORDS, effectiveRows, insidePath, MODE_NAMES, MODE_REASON_MAX, MODE_TARGET_MAX, MODE_WORDS, modeDenyText, modeVerdict, SCOPE_LEVELS, SCOPE_WORDS,
-  strictLocalRow, type Capability, type Decision, type ModeRow, type ModeSetBy, type Targets,
+  strictHandoffText, strictLocalRow, type Capability, type Decision, type ModeRow, type ModeSetBy, type Targets,
 } from "./mode-rules.ts";
 import { stripUnsafeText } from "./text-checks.ts";
 
@@ -306,6 +308,269 @@ export function strictLocalMode(db: Db, session_id: string | null, now: number, 
     | undefined;
   if (!s) return null;
   return strictLocalRow(effectiveRows(liveModes(db, verifier, s, now), () => true));
+}
+
+// ---- align lane create under a strict local mode (D35, PR 4 task 7a) ---------------------------------------------
+
+/**
+ * How recently a session must have been active to be read as one that may be running `align lane create` when the
+ * caller does not name its session (the same window as engine/dispatch.ts CALLER_RECENT_MS). An agent's shell command
+ * fires its PreToolUse hook first, which marks the session active, so the session running the command is always this
+ * recent while align-d is up.
+ */
+export const LANE_CALLER_RECENT_MS = 2 * 60_000;
+const LANE_CALLER_ROWS = 50;
+const LIVE_SESSION_SQL = "('active','waiting_for_input','paused','idle')";
+
+/** Who runs `align lane create`, as far as the caller knows. */
+export interface LaneCreateCaller {
+  /** The session running the command, when the caller knows it for certain (a session the ledger has). */
+  readonly session_id?: string | null;
+  /** The folder the command runs in. */
+  readonly cwd?: string | null;
+  /** The mission the new lane will belong to (`--mission`, or the folder's own). */
+  readonly target_mission_id?: string | null;
+  /** The mission the folder itself belongs to (resolveMission of the folder), when the caller knows it. */
+  readonly cwd_mission_id?: string | null;
+}
+
+export interface LaneCreateRefusal {
+  /** The strict mode that refuses (design_only or draft_only). */
+  readonly mode: ModeName;
+  /** The session under that mode. */
+  readonly session_id: string;
+  /** True when Align knows that session is the caller (named, or the only one that may be). */
+  readonly named: boolean;
+  /** The refusal for the person or agent. */
+  readonly text: string;
+}
+
+/** The refusal text for `align lane create` from a session under a strict session or workstream mode. */
+export function laneCreateText(mode: ModeName, named: boolean): string {
+  return named
+    ? `${strictHandoffText(mode)} A lane is a new folder for other sessions to work in, so no lane was created. End that lock first; only the person can.`
+    : `Align could not tell which session is running align lane create, and one that may be is limited to ${MODE_WORDS[mode]} by a lock that does not cover other sessions, so no lane was created. End that lock first; only the person can.`;
+}
+
+/**
+ * Whether a shell command line runs `align lane create` (also through npx, a path to the align script, or a node
+ * runner of cli.ts). Text only and best effort (Known limits 7): the mission guard refuses such a command from a
+ * session under strictLocalRow, where it knows the session for certain.
+ */
+export function laneCreateCommand(text: string): boolean {
+  return typeof text === "string" && /(?:^|[^A-Za-z0-9_.-])(?:align|cli)(?:\.[cm]?[jt]s)?['"]?\s+lane\s+create(?![A-Za-z0-9_-])/.test(text);
+}
+
+/** A folder in the forms laneCallerSessions compares: resolved and realpath, folded on darwin and win32. */
+function folderForms(folder: string): string[] {
+  const fold = (d: string): string => (process.platform === "darwin" || process.platform === "win32" ? d.toLowerCase() : d);
+  const out = new Set<string>([fold(path.resolve(folder))]);
+  try {
+    out.add(fold(fs.realpathSync.native(folder)));
+  } catch {
+    /* gone: the resolved form only */
+  }
+  return [...out];
+}
+
+/** True when `dir` is a folder strictly inside `root` (both in folderForms). */
+function insideFolder(dir: string, root: string): boolean {
+  const rel = path.relative(root, dir);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+/** The git common dir (D35) of a folder, or null outside git or when it cannot be read. */
+function commonOf(folder: string | null, now: number): string | null {
+  if (!folder) return null;
+  try {
+    return gitCommonDirFor(folder, now);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The live sessions active within LANE_CALLER_RECENT_MS that may be running a command in `cwd` (at most
+ * LANE_CALLER_ROWS, newest first): those whose folder or repository root is `cwd`, is inside it, or holds it, and those
+ * in any worktree of the same repository (the same git common dir). "Inside" is not read under a broad folder (a
+ * filesystem root, the home folder, the folder of home folders), so a command run from the home folder does not take
+ * every session for its caller. With no `cwd`, every such session.
+ */
+function laneCallerSessions(db: Db, cwd: string | null, now: number): string[] {
+  const rows = stmt(db,
+    `SELECT session_id, cwd, repo_root FROM sessions WHERE last_active_at >= ? AND status IN ${LIVE_SESSION_SQL}
+     ORDER BY last_active_at DESC, session_id LIMIT ${LANE_CALLER_ROWS}`,
+  ).all(now - LANE_CALLER_RECENT_MS) as { session_id: string; cwd: string | null; repo_root: string | null }[];
+  if (!cwd) return rows.map((r) => r.session_id);
+  const mine = folderForms(cwd);
+  const homes = folderForms(os.homedir());
+  const broad = (d: string): boolean => path.parse(d).root === d || homes.some((h) => h === d || path.dirname(h) === d);
+  const common = commonOf(cwd, now);
+  return rows.filter((r) => {
+    for (const f of [r.cwd, r.repo_root]) {
+      if (!f) continue;
+      for (const theirs of folderForms(f)) {
+        for (const c of mine) {
+          if (theirs === c || (!broad(c) && insideFolder(theirs, c)) || (!broad(theirs) && insideFolder(c, theirs))) return true;
+        }
+      }
+    }
+    return common !== null && commonOf(r.repo_root ?? r.cwd, now) === common;
+  }).map((r) => r.session_id);
+}
+
+/** The refusal text for `align lane create --mission` naming another mission than one under a strict mission lock. */
+export function laneOtherMissionText(mode: ModeName): string {
+  return `This folder's mission is limited to ${MODE_WORDS[mode]}, and that lock does not cover a lane of another mission, so no lane was created. Leave --mission out to make the lane for this mission; its lock then covers the lane.`;
+}
+
+/** The mission-scoped row stricter than gated (design_only first) that holds for a mission now, or null. */
+function strictMissionRow(db: Db, verifier: ProofVerifier, mission_id: string, now: number): ModeRow | null {
+  const rows = effectiveRows(liveModes(db, verifier, { session_id: null, mission_id, workstream_id: null, repo_root: null, repo_key: null }, now), () => true)
+    .filter((r) => r.scope === "mission" && (r.mode === "design_only" || r.mode === "draft_only"));
+  return rows.find((r) => r.mode === "design_only") ?? rows[0] ?? null;
+}
+
+/**
+ * The refusal for `align lane create` (PR 4 task 7a, D35), or null when it may run. A session under a session- or
+ * workstream-scoped mode stricter than gated (strictLocalMode) may not make a lane: other sessions work there, and
+ * those locks do not follow the work. A caller that names a session the ledger has is checked alone. Otherwise every
+ * session that may be the caller (laneCallerSessions) is read, and the command is refused when any of them is under
+ * such a lock (fail closed, as engine/dispatch.ts refuseStrictSender does for a hand-off). A mission or repository
+ * lock does not refuse a lane of the same mission: it covers the lane's sessions too (resolveMission files them under
+ * the lane's mission, and a repository lock is keyed by the common dir every worktree shares). A lane of ANOTHER mission
+ * (`target_mission_id`) is refused when the folder's mission (`cwd_mission_id`) or the mission of a session that may
+ * be the caller is under a mission-scoped mode stricter than gated: that lock would not follow the lane's sessions.
+ */
+export function laneCreateRefusal(db: Db, caller: LaneCreateCaller, now: number, verifier: ProofVerifier = dbProofVerifier(db)): LaneCreateRefusal | null {
+  const target = typeof caller?.target_mission_id === "string" && caller.target_mission_id ? caller.target_mission_id : null;
+  const missionOf = (sid: string): string | null =>
+    (stmt(db, "SELECT mission_id FROM sessions WHERE session_id = ?").get(sid) as { mission_id: string | null } | undefined)?.mission_id ?? null;
+  /** A strict lock on a mission other than the lane's, among these (the folder's mission first). */
+  const otherMission = (missions: readonly (string | null)[]): ModeRow | null => {
+    if (!target) return null;
+    for (const m of new Set(missions)) {
+      if (!m || m === target) continue;
+      const row = strictMissionRow(db, verifier, m, now);
+      if (row) return row;
+    }
+    return null;
+  };
+  const cwdMission = typeof caller?.cwd_mission_id === "string" && caller.cwd_mission_id ? caller.cwd_mission_id : null;
+  const id = typeof caller?.session_id === "string" && caller.session_id ? caller.session_id : null;
+  if (id && stmt(db, "SELECT 1 FROM sessions WHERE session_id = ?").get(id)) {
+    const row = strictLocalMode(db, id, now, verifier);
+    if (row) return { mode: row.mode, session_id: id, named: true, text: laneCreateText(row.mode, true) };
+    const other = otherMission([cwdMission, missionOf(id)]);
+    return other ? { mode: other.mode, session_id: id, named: true, text: laneOtherMissionText(other.mode) } : null;
+  }
+  const cwd = typeof caller?.cwd === "string" && caller.cwd.trim() ? caller.cwd.trim() : null;
+  const ids = laneCallerSessions(db, cwd, now);
+  for (const sid of ids) {
+    const row = strictLocalMode(db, sid, now, verifier);
+    if (row) {
+      const named = ids.length === 1;
+      return { mode: row.mode, session_id: sid, named, text: laneCreateText(row.mode, named) };
+    }
+  }
+  const other = otherMission([cwdMission, ...ids.map(missionOf)]);
+  if (other) return { mode: other.mode, session_id: ids[0] ?? "", named: ids.length === 1, text: laneOtherMissionText(other.mode) };
+  return null;
+}
+
+/**
+ * The lock that holds `align lane drop` for whoever runs it, or null when none does. Dropping a lane runs `git worktree
+ * remove`, which needs git_local (a design_only lock denies it, gated without a pass holds it), so a session under such
+ * a lock may not drop a lane through the CLI either, any more than with git itself. The CLI does not know which session
+ * runs it, so every session that may be the caller (laneCallerSessions, as laneCreateRefusal reads them) is checked at
+ * its own places (checkModes, a Mission Pass included), fail closed. A deny or a gated approval both hold it: the CLI
+ * then needs the person (lane-cli.ts). `text` says which lock and why.
+ */
+export function laneDropHold(db: Db, cwd: string | null, now: number, verifier: ProofVerifier = dbProofVerifier(db)): { row: ModeRow; text: string } | null {
+  const caps: ReadonlySet<Capability> = new Set<Capability>(["git_local"]);
+  const ids = laneCallerSessions(db, typeof cwd === "string" && cwd.trim() ? cwd.trim() : null, now);
+  for (const sid of ids) {
+    const s = stmt(db, "SELECT session_id, mission_id, workstream_id, repo_root FROM sessions WHERE session_id = ?").get(sid) as
+      | { session_id: string; mission_id: string | null; workstream_id: string | null; repo_root: string | null }
+      | undefined;
+    if (!s) continue;
+    const v = checkModes(db, verifier, s, caps, now);
+    if (v.decision === "allow" || !v.row) continue;
+    const who = ids.length === 1
+      ? `${SCOPE_WORDS[v.row.scope]} is set to ${MODE_WORDS[v.row.mode]}`
+      : `Align could not tell which session is running align lane drop, and one that may be is under a lock set to ${MODE_WORDS[v.row.mode]}`;
+    return { row: v.row, text: `Dropping a lane removes its folder with git, and ${who}, so only the person can drop it.` };
+  }
+  return null;
+}
+
+/** The lane facts laneLandHold reads. */
+export type LandingLane = { lane_id: string; mission_id: string; repo_root: string; worktree_path: string; git_branch: string; base_branch: string; owner_session_id: string | null };
+
+/**
+ * The lock that holds `align lane land` for this lane, or null when none does. Landing fast-forwards the lane's base
+ * branch in the main checkout, which a direct `git merge` there would need `git_main` (and `git_local`) for, so the same
+ * capabilities are checked (checkModes, a Mission Pass included) at every place the landing touches or comes from: the
+ * main checkout (the lane's mission, its repository and the base branch's workstream), the lane's own workstream (the
+ * draft_only lock a spawned worker runs under, D38) and the lane's owner session. Then whoever runs it: the CLI does not
+ * know which session runs it, so every session that may be the caller (laneCallerSessions of `cwd`, as laneDropHold and
+ * laneCreateRefusal read them) is checked at its own places, fail closed. A session the person barred from main (a D38
+ * worker's session lock, `align mode draft-only --session`) may not land another lane through a package script any more
+ * than with `git merge`. The cost of failing closed: while such a session is live in any worktree of the repository, an
+ * agent's landing there needs the person too. A deny or a gated approval both hold it: the CLI then needs the person and
+ * their signed confirmation (lane-cli.ts). `text` says which lock and why.
+ */
+export function laneLandHold(db: Db, lane: LandingLane, cwd: string | null, now: number, verifier: ProofVerifier = dbProofVerifier(db)): { row: ModeRow; text: string } | null {
+  const caps: ReadonlySet<Capability> = new Set<Capability>(["git_local", "git_main"]);
+  const places: Targets[] = [
+    { session_id: null, mission_id: lane.mission_id, workstream_id: workstreamId(lane.repo_root, lane.base_branch), repo_root: lane.repo_root },
+    { session_id: null, mission_id: null, workstream_id: workstreamId(lane.worktree_path, lane.git_branch), repo_root: null, repo_key: null },
+  ];
+  if (lane.owner_session_id) places.push({ session_id: lane.owner_session_id, mission_id: null, workstream_id: null, repo_root: null, repo_key: null });
+  // Every other mission of this repository with a mission-scoped lock: landing moves the main checkout those missions
+  // work in, whichever mission the lane was made for (a lane bound to another mission must not slip past their locks).
+  for (const mission_id of lockedRepoMissions(db, lane, now)) places.push({ session_id: null, mission_id, workstream_id: null, repo_root: null, repo_key: null });
+  for (const t of places) {
+    const v = checkModes(db, verifier, t, caps, now);
+    if (v.decision === "allow" || !v.row) continue;
+    return {
+      row: v.row,
+      text: `Landing lane ${lane.lane_id} moves ${lane.base_branch} in the main checkout, and ${SCOPE_WORDS[v.row.scope]} is set to ${MODE_WORDS[v.row.mode]}, so only the person can land it, with their approval key.`,
+    };
+  }
+  const ids = laneCallerSessions(db, typeof cwd === "string" && cwd.trim() ? cwd.trim() : null, now);
+  for (const sid of ids) {
+    const s = stmt(db, "SELECT session_id, mission_id, workstream_id, repo_root FROM sessions WHERE session_id = ?").get(sid) as
+      | { session_id: string; mission_id: string | null; workstream_id: string | null; repo_root: string | null }
+      | undefined;
+    if (!s) continue;
+    const v = checkModes(db, verifier, s, caps, now);
+    if (v.decision === "allow" || !v.row) continue;
+    const who = ids.length === 1
+      ? `the session running it is under a lock set to ${MODE_WORDS[v.row.mode]}`
+      : `Align could not tell which session is running align lane land, and one that may be is under a lock set to ${MODE_WORDS[v.row.mode]}`;
+    return {
+      row: v.row,
+      text: `Landing lane ${lane.lane_id} moves ${lane.base_branch} in the main checkout, and ${who}, so only the person can land it, with their approval key.`,
+    };
+  }
+  return null;
+}
+
+/** How many locked missions laneLandHold reads at most (newest rows first); more is far beyond any real ledger. */
+const LAND_MISSIONS_MAX = 200;
+
+/** The missions other than the lane's own with a mission-scoped row not past its end, in the lane's repository. */
+function lockedRepoMissions(db: Db, lane: LandingLane, now: number): string[] {
+  const common = repoKeyOf({ session_id: null, mission_id: null, workstream_id: null, repo_root: lane.repo_root }, now);
+  if (!common) return [];
+  const rows = stmt(db,
+    `SELECT m.mission_id, m.repo_root FROM missions m
+     WHERE m.mission_id <> ? AND m.repo_root IS NOT NULL AND m.mission_id IN (
+       SELECT target_id FROM scope_modes WHERE scope = 'mission' AND active IN (0, 1) AND (expires_at IS NULL OR expires_at > ?)
+       ORDER BY created_at DESC LIMIT ${LAND_MISSIONS_MAX})`,
+  ).all(lane.mission_id, now) as { mission_id: string; repo_root: string }[];
+  return rows.filter((m) => repoKeyOf({ session_id: null, mission_id: null, workstream_id: null, repo_root: m.repo_root }, now) === common).map((m) => m.mission_id);
 }
 
 // ---- Writing rows --------------------------------------------------------------------------------------------------

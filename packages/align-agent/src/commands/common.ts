@@ -61,6 +61,9 @@ export const HELP = `align ${VERSION}: Align local agent
   align sent [--since <hours>h|<days>d] [--conversation <id>] [--json]
                                list what was sent off this machine (alias: align receipt)
   align sent --show <sha256>   print the exact bytes of one transfer
+  align sent --external | --mission <mission id> | --window 24h|7d|30d | --pending [--json]
+                               sends, pushes and drafts your agents made or had held, newest first, with receipts;
+                               --pending shows what waits for your approval and the command that approves it
   align undo [--cwd <dir>]     reverse the most recent change Align applied in a repository
   align limit <dollars>        set the daily spending limit
   align permissions [--json]   list saved permissions for repositories and people
@@ -73,6 +76,8 @@ export const HELP = `align ${VERSION}: Align local agent
                                archive missions; pass lets agents on a gated mission work without asking for a while
   align handoff [<mission id>|<folder>] [--branch <name>] [--format md|json] [--refresh] [--copy]
                                print the verified handoff of this folder's mission (or the one named), to paste into another coding app
+  align lane create|list|land|drop
+                               a folder, branch, ports and files of its own for each agent working side by side
   align audit [--last <n> | --days <n>] [--show-text] [--json]
                                read your own recent coding sessions on this machine and print what you keep
                                repeating and where you may have corrected the agent, with one change to try
@@ -175,6 +180,29 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
                                only, with their approval key)
   align deny-action <held send id>
                                deny a held send; it does not run
+  align mission enable [--allow-spawn] [--allow-software-key]
+                               --allow-spawn also lets Align start a worker session in a new lane for a task no open
+                               session can take, while Align's background service runs with --wake (a person only,
+                               with their approval key)
+  align lane create <name> [--leases "<glob>,<glob>"] [--base <branch>] [--mission <mission id>] [--ports <a-b>]
+             [--verify "<command>"] [--allow-software-key]
+                               a worktree of this repository on branch lane/<name> with its own ports and the only
+                               right to edit the leased files; --verify sets the mission's check command (with your
+                               approval key when you run it yourself), else .align/verify.json on the base branch does;
+                               refused when your session or its workstream is under a design-only or draft-only lock,
+                               and for another mission's lane while this folder's mission is; names starting with dl-
+                               are kept for the lanes Align makes for delegated tasks
+  align lane list [--all] [--json]
+                               live lanes, oldest first; --all adds landed and dropped ones
+  align lane land [<name>] [--all] [--unverified] [--allow-software-key]
+                               move the lane's base branch forward to its work once its check passed there, then remove
+                               the lane (with no name, the lane this folder is in); --all lands every verified lane of
+                               this repository; --unverified, or a lock that holds the base branch or a session that
+                               may be running the command, needs a person and their approval key
+  align lane drop <name> [--force] [--allow-software-key]
+                               remove the lane's folder and keep its branch; --force (a folder with changes) needs a
+                               person and their approval key; under a lock that holds local git commands (design-only,
+                               or gated with no passing check) even a plain drop needs a person
 
 <session> is a local id, a native session id prefix, or "latest".`;
 

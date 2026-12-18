@@ -919,15 +919,18 @@ test("pruneMissionControl removes finished dispatches older than 30 days and kee
   ins("dp_queued_expired", "queued", { message_id: "m_gone" });
   ins("dp_delivered_new", "delivered", { created_at: now - DAY, updated_at: now - DAY });
   ins("dp_deferred_new", "spawn_deferred", { rung: "deferred", created_at: now - HOUR, updated_at: now - HOUR });
+  // PR 4: spawning and spawned rows unchanged for 30 days are finished too; a recent spawned one is kept.
   ins("dp_spawning_old", "spawning", { rung: "spawn" });
+  ins("dp_spawned_old", "spawned", { rung: "spawn", spawn_pid: 4242 });
+  ins("dp_spawned_new", "spawned", { rung: "spawn", spawn_pid: 4243, created_at: now - HOUR, updated_at: now - HOUR });
   ins("dp_touched_recently", "delivered", { updated_at: now - DAY });
   db.prepare(`INSERT INTO mailbox_messages (message_id, to_session_id, to_workstream_id, mode, body, body_sha256, status, created_at, expires_at)
     VALUES ('m_waiting', 'cx-1', 'relay-refactor@main', 'next_turn', 'Synthetic.', 'x', 'pending', ?, NULL)`).run(old);
   ins("dp_queued_waiting", "queued", { message_id: "m_waiting" });
   const r = pruneMissionControl(db, now);
-  assert.equal(r.dispatches, 5);
+  assert.equal(r.dispatches, 7);
   assert.deepEqual(rows(db, "SELECT dispatch_id FROM dispatches ORDER BY dispatch_id").map((x) => x.dispatch_id),
-    ["dp_deferred_new", "dp_delivered_new", "dp_queued_waiting", "dp_spawning_old", "dp_touched_recently"]);
+    ["dp_deferred_new", "dp_delivered_new", "dp_queued_waiting", "dp_spawned_new", "dp_touched_recently"]);
   assert.equal(pruneMissionControl(db, now).dispatches, 0);
 });
 

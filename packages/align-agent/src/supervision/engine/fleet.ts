@@ -367,10 +367,14 @@ export function restoreCallPause(
  * outside Align (no verified resume-all): the lock watch's restore for a pause-all pause (D33, D34), each pause through
  * control() with the snapshot's actor and reason. A session whose row was deleted is written back from the snapshot's
  * copy first (putSessionBack); one with no copy is skipped. One tx(); the caller rewrites the lock mirror. Inside the transaction `endedWithProof()` is asked again, so a person's resume-all that
- * committed after the caller's reads is never undone: then nothing is written and `ended` is true.
+ * committed after the caller's reads is never undone: then nothing is written and `ended` is true. A session in
+ * `notBreaker` whose origin reads "breaker" was not paused by the budget breaker (the lock watch holds no record of
+ * align-d's own budget pause for it): its origin is put back to "fleet_all" first, since control() keeps a breaker
+ * pause over any other and an origin rewritten with SQL would otherwise stay out of pause-all (and of resume-all's set).
  */
 export function restoreFleetAllPause(
   db: Db, home: string | null, sessions: readonly CallPausedSession[], repause: readonly string[], now: number, endedWithProof: () => boolean = () => false,
+  notBreaker: ReadonlySet<string> = new Set(),
 ): { ended: boolean; repaused: string[] } {
   return tx(db, () => {
     if (endedWithProof()) return { ended: true, repaused: [] };
@@ -378,6 +382,7 @@ export function restoreFleetAllPause(
     for (const id of repause) {
       const s = sessions.find((x) => x.session_id === id);
       if (!s || (!sessionStatus(db, id) && !putSessionBack(db, id, s.row))) continue;
+      if (notBreaker.has(id)) stmt(db, "UPDATE sessions SET pause_origin = 'fleet_all' WHERE session_id = ? AND pause_origin = 'breaker'").run(id);
       control(db, home, { session_id: id, action: "pause", reason: s.reason ?? PAUSE_ALL_REASON }, now, home !== null, { origin: "fleet_all", ...(s.by ? { by: s.by } : {}) });
       done.push(id);
     }

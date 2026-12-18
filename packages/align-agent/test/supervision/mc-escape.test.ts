@@ -235,7 +235,8 @@ test("a session under a session-scoped design_only lock cannot delegate or steer
   const { db } = tmpDb();
   const m = missionWithSessions(db);
   lock(db, "session", m.lead, "design_only");
-  assert.equal(strictHandoffText("design_only"), "This session is limited to design_only by a lock that does not cover other sessions, so it cannot hand work to them.");
+  assert.equal(strictHandoffText("design_only"), "This session is limited to design only by a lock that does not cover other sessions, so it cannot hand work to them.");
+  assert.equal(strictUnnamedSenderText("draft_only"), "Align could not tell which session is calling, and one that may be is limited to draft only by a lock that does not cover other sessions, so no work was handed on. Ask the person to hand it on, or to end that lock.");
   const deps = { wake: null, home: "/synthetic/align-home", verifier: V };
   await refused(delegate(db, { mission_id: m.mission_id, harness: "codex", task: "Implement the relay retry (synthetic).", from_session_id: m.lead }, deps, T), "design_only");
   const ctx = { wake: null, caller: { session_id: m.lead, harness: "claude-code", cwd: null }, verifier: V };

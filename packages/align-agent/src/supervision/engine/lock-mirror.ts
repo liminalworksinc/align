@@ -189,11 +189,24 @@ function sessionsWhere(db: Db, column: "mission_id" | "workstream_id", value: st
   ).all(value) as SessionPlace[];
 }
 
+/** How many live lanes of one mission the mirror names as places. */
+const MIRROR_LANES_MAX = 64;
+
+/**
+ * Where a mission works: its own repository and branch, its sessions' places, and each live lane of it (the common dir
+ * every worktree shares, on branch lane/<name>). A session started in a lane is filed under the lane's mission while
+ * align-d runs (resolveMission, D35); the lane places let the hook's offline check (mission-lock.ts) cover it too when
+ * align-d is down and the session is newer than the mirror.
+ */
 function missionPlaces(db: Db, mission_id: string, sessions: readonly SessionPlace[], now: number): MirrorPlace[] {
   const places: MirrorPlace[] = [];
   const m = stmt(db, "SELECT repo_root, git_branch FROM missions WHERE mission_id = ?").get(mission_id) as { repo_root: string | null; git_branch: string | null } | undefined;
   if (m) addPlace(places, m.repo_root, m.git_branch, now);
   for (const s of sessions) addPlace(places, s.repo_root, s.git_branch, now);
+  const lanes = stmt(db,
+    `SELECT repo_root, git_branch FROM lanes WHERE mission_id = ? AND status IN ('active','verified') ORDER BY created_at DESC LIMIT ${MIRROR_LANES_MAX}`,
+  ).all(mission_id) as { repo_root: string; git_branch: string }[];
+  for (const l of lanes) addPlace(places, l.repo_root, l.git_branch, now);
   return places;
 }
 

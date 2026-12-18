@@ -18,6 +18,7 @@ import {
   KEY_CHANGED_TEXT, LEDGER_REPLACED_TEXT, LOCK_RESTORED_TEXT, lockWatchStale, pinFile, readPinFile, reconcileLocks, startLockWatch, type LockWatch,
 } from "../../src/supervision/engine/lock-watch.ts";
 import { latchFile } from "../../src/supervision/engine/mailbox.ts";
+import { dispatchTick } from "../../src/supervision/engine/dispatch.ts";
 import { setGuardVerifier } from "../../src/supervision/engine/mission-guard.ts";
 import { checkModes, liveModes, passUntil, planModeRelax, revokePass, setMode, type Capability, type ModeRow, type Targets } from "../../src/supervision/engine/modes.ts";
 import { pruneMissionControl } from "../../src/supervision/engine/compactor.ts";
@@ -595,6 +596,80 @@ test("the call and its pauses: a call switched off with SQL, a shrunk list, or a
     r = w.watch.reconcile();
     assert.deepEqual(r.restored, ["pause:ses_synthetic_call_a"]);
     assert.ok(fs.existsSync(latch));
+  } finally {
+    w.done();
+  }
+});
+
+test("a worker pause-all holds that then trips its task budget leaves the pause-all snapshot: it is not put back, and resume-all leaves it paused", posixOnly, async () => {
+  const w = await world();
+  try {
+    const now = w.clock.now();
+    const ids = ["ses_synthetic_budget_a", "ses_synthetic_budget_b"];
+    for (const id of ids) seedSession(w.db, { session_id: id, last_active_at: now - MIN });
+    assert.deepEqual(cli(w.file, (c) => pauseAll(c, w.home, now, "human_cli", "linux")).sort(), ids);
+    assert.equal(w.watch.reconcile().joined, 2);
+    const state = (id: string) => ({ ...(w.db.prepare("SELECT status, pause_origin, paused_by FROM sessions WHERE session_id = ?").get(id) as object) });
+    // A worker Align spawned for the first session passes its budget; align-d's dispatch tick pauses it (D27).
+    const mission_id = String(seedMission(w.db, { title: "relay-lock-budget", repo_root: "/synthetic/relay-lock-budget" }).mission_id);
+    w.db.prepare(`INSERT INTO dispatches (dispatch_id, mission_id, harness, task_sha256, task, budget_micros, rung, state, target_session_id, spawn_pid, created_at, updated_at)
+      VALUES ('dp_00000000000000e1', ?, 'claude-code', ?, 'Synthetic task.', 1000000, 'spawn', 'linked', ?, 4242, ?, ?)`).run(mission_id, "0".repeat(64), ids[0], now - MIN, now - MIN);
+    w.db.prepare(`INSERT INTO spend_events (request_key, ts, session_id, harness, provider, model, query_source, cost_micros, pricing_basis)
+      VALUES ('req_synthetic_lock_budget', ?, ?, 'claude-code', 'anthropic', 'synthetic-model', 'main', 2000000, 'metered')`).run(now - 30_000, ids[0]);
+    w.clock.advance(1_000);
+    assert.equal((await dispatchTick(w.db, { wake: null, supervisionHome: w.home, log: () => {} }, w.clock.now())).budget_trips, 1);
+    assert.deepEqual(state(ids[0]), { status: "paused", pause_origin: "breaker", paused_by: "auto_policy" });
+    w.clock.advance(1_000);
+    const r = w.watch.reconcile();
+    assert.deepEqual(r.restored, [], "the breaker's hold is not tamper");
+    assert.deepEqual(state(ids[0]), { status: "paused", pause_origin: "breaker", paused_by: "auto_policy" });
+    // The person's resume-all names the one session pause-all still holds, and ends the pause-all.
+    w.clock.advance(MIN);
+    await relaxFromCli(w, w.helper, () => ({ kind: "fleet_resume", scope: "resume_all" }));
+    const after = w.watch.reconcile();
+    assert.deepEqual(after.restored, []);
+    assert.deepEqual(after.left, ["pause_all"]);
+    assert.equal((state(ids[1]) as { status: string }).status, "active");
+    assert.deepEqual(state(ids[0]), { status: "paused", pause_origin: "breaker", paused_by: "auto_policy" }, "over its budget: still paused");
+  } finally {
+    w.done();
+  }
+});
+
+test("a breaker pause forged with SQL (origin rewritten, a tripped spawn dispatch inserted) does not take a session out of pause-all: a later SQL resume is put back", posixOnly, async () => {
+  const w = await world();
+  try {
+    const now = w.clock.now();
+    const ids = ["ses_synthetic_forge_a", "ses_synthetic_forge_b"];
+    for (const id of ids) seedSession(w.db, { session_id: id, last_active_at: now - MIN });
+    assert.deepEqual(cli(w.file, (c) => pauseAll(c, w.home, now, "human_cli", "linux")).sort(), ids);
+    assert.equal(w.watch.reconcile().joined, 2);
+    const id = ids[0];
+    const mission_id = String(seedMission(w.db, { title: "relay-lock-forge", repo_root: "/synthetic/relay-lock-forge" }).mission_id);
+    // Step 1, another program: the pause reads as the breaker's, beside a tripped spawn dispatch Align never wrote.
+    outside(w.file, "UPDATE sessions SET pause_origin = 'breaker', paused_by = 'auto_policy' WHERE session_id = ?", id);
+    outside(w.file, `INSERT INTO dispatches (dispatch_id, mission_id, harness, task_sha256, task, budget_micros, rung, state, target_session_id, spawn_pid, budget_tripped_at, created_at, updated_at)
+      VALUES ('dp_00000000000000f9', ?, 'claude-code', ?, 'Synthetic task.', 1, 'spawn', 'linked', ?, 4242, ?, ?, ?)`, mission_id, "0".repeat(64), id, now, now, now);
+    w.clock.advance(1_000);
+    const r1 = w.watch.reconcile();
+    assert.deepEqual(r1.restored, [`pause_all:${id}`], "the rewritten origin is put back to pause-all");
+    assert.equal((w.db.prepare("SELECT pause_origin FROM sessions WHERE session_id = ?").get(id) as { pause_origin: string }).pause_origin, "fleet_all");
+    // Step 2, another program: the session is resumed behind Align's back (status, latch row and latch file).
+    outside(w.file, "UPDATE sessions SET status = 'active', pause_origin = NULL WHERE session_id = ?", id);
+    outside(w.file, "UPDATE latches SET paused = 0 WHERE session_id = ?", id);
+    fs.rmSync(latchFile(w.home, id), { force: true });
+    w.clock.advance(1_000);
+    const r2 = w.watch.reconcile();
+    assert.ok(r2.restored.includes(`pause_all:${id}`), JSON.stringify(r2));
+    assert.equal((w.db.prepare("SELECT status FROM sessions WHERE session_id = ?").get(id) as { status: string }).status, "paused");
+    assert.ok(fs.existsSync(latchFile(w.home, id)), "the latch file is written again");
+    // The person's resume-all names both sessions (the forged one is pause-all's again) and ends the pause-all.
+    w.clock.advance(MIN);
+    await relaxFromCli(w, w.helper, () => ({ kind: "fleet_resume", scope: "resume_all" }));
+    const after = w.watch.reconcile();
+    assert.deepEqual(after.restored, []);
+    assert.deepEqual(after.left, ["pause_all"]);
+    for (const s of ids) assert.equal((w.db.prepare("SELECT status FROM sessions WHERE session_id = ?").get(s) as { status: string }).status, "active", s);
   } finally {
     w.done();
   }

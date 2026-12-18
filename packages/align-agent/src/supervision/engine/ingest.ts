@@ -1,6 +1,15 @@
 // The single write path for normalized exec events. Every adapter (hooks, transcript tailer, proxy, OTLP, MCP
 // check-ins) produces ExecEventInput; this module scrubs it, resolves the session and workstream, assigns the span,
 // records guardrail hits, and runs the spin-loop detector. Agent prose is never an input here: only tool activity.
+//
+// PR 4 (B4.4): a run of the session's mission check command (verify-gate.ts missionVerifyInfo) is a check like a known
+// test run: judged with judgeCheck, given the command's own words as `extra` so masking is seen in it, and stored with
+// its scrubbed tail (exec_events.verify_tail, this module is its only writer). After the breakers, a terminal shell,
+// git or mcp row records the outbound calls it made (afterIngestLedger) and lets a stop that waited on a pending check
+// run learn how it ended (afterVerifyIngest). Both run in the same transaction under a savepoint, with no subprocess
+// and no network, so a fault in them never undoes the event.
+import os from "node:os";
+import path from "node:path";
 import type { Db } from "../db/open.ts";
 import { tx, stmt } from "../db/open.ts";
 import { redactArgs, redactError, scrubPrefix, truncateBytes } from "../scrub.ts";
@@ -14,7 +23,11 @@ import { checkGuardrails, recordHits, type CheckResult } from "./guardrails.ts";
 import { bumpEvent, detectCollision } from "./rollup.ts";
 import { foldStartedFor } from "./maintenance.ts";
 import { reopenArchived, resolveMission } from "./missions.ts";
+import { laneWorkstreamFor } from "./lanes.ts";
 import { bloatTokens, breakerSafely, checkContextBloat, updateBreakers } from "./breakers.ts";
+import { recordActionResult } from "./actions.ts";
+import { classifyEvent } from "./outbound.ts";
+import { afterVerifyIngest, missionVerifyInfo, verifyTail } from "./verify-gate.ts";
 
 export type EventKind = "file_edit" | "file_read" | "shell" | "mcp" | "git" | "search" | "subagent_spawn" | "model_step" | "steer_delivered" | "control";
 export type EventStatus = "started" | "ok" | "error" | "denied" | "unconfirmed";
@@ -93,6 +106,29 @@ export function isRecent(ts: number, now = Date.now()): boolean {
   return ts >= now - LIVE_WINDOW_MS;
 }
 
+/**
+ * The session's workstream id. A session working in a live lane's worktree stays in the lane's workstream
+ * (`<name>@lane/<name>`, laneWorkstreamFor) whatever branch the worktree is on, so the draft_only lock a spawned worker
+ * runs under (D38) and the lane's evidence (laneEvidence) are not left behind by `git switch -c`. The lane is looked up
+ * only when the repository or branch changed and the folder sits in a `<repo>.worktrees` folder (where every lane is);
+ * otherwise a pinned id is kept without a query.
+ */
+function sessionWorkstream(db: Db, existing: SessionRow | undefined, repo_root: string | null, git_branch: string | null, cwd: string | null, moved: boolean): string {
+  const plain = workstreamId(repo_root, git_branch, cwd);
+  if (!repo_root) return plain;
+  const name = path.basename(repo_root);
+  if (!moved) {
+    const kept = existing?.workstream_id;
+    return kept && kept !== plain && kept.toLowerCase() === `${name}@lane/${name}`.toLowerCase() ? kept : plain;
+  }
+  if (!path.basename(path.dirname(repo_root)).toLowerCase().endsWith(".worktrees")) return plain;
+  try {
+    return laneWorkstreamFor(db, repo_root, process.platform) ?? plain;
+  } catch {
+    return plain;
+  }
+}
+
 /** Create or refresh the session row and return the effective repo context for this event. */
 export function touchSession(db: Db, ev: ExecEventInput, ts: number, now = Date.now()): SessionRow {
   const existing = stmt(db, "SELECT * FROM sessions WHERE session_id = ?").get(ev.session_id) as SessionRow | undefined;
@@ -110,10 +146,11 @@ export function touchSession(db: Db, ev: ExecEventInput, ts: number, now = Date.
     repo_root = existing.repo_root;
     git_branch ??= existing.git_branch;
   }
-  const workstream_id = workstreamId(repo_root, git_branch, cwd);
+  const moved = !existing || existing.repo_root !== repo_root || existing.git_branch !== git_branch;
+  const workstream_id = sessionWorkstream(db, existing, repo_root, git_branch, cwd, moved);
   // The mission is resolved only for a new session, one without a mission yet, or one whose repository or branch
   // changed. Otherwise this adds no query and no file read.
-  const needMission = !existing || existing.mission_id == null || existing.repo_root !== repo_root || existing.git_branch !== git_branch;
+  const needMission = moved || existing?.mission_id == null;
   const mission_id = needMission
     ? resolveMission(db, { repo_root, git_branch, cwd, session_goal: existing?.session_goal ?? null }, now)
     : (existing?.mission_id ?? null);
@@ -193,9 +230,12 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
     const full = typeof ev.target === "string" ? ev.target : target;
     const cmd_prefix = isCommand ? commandPrefix(full) : null;
     const is_test = isCommand && isTestCommand(full);
-    const is_verify = isCommand && isVerifyCommand(full);
-    // A check's exit status can belong to a filter (`npm test | tail`): its output decides what the run proved.
-    const judged = is_verify ? judgeCheck(full, ev.status, ev.output) : null;
+    // A run of the mission's own check command is a check too (PR 4): one prepared lookup, only for a mission session.
+    const mission = isCommand && session.mission_id ? missionVerifyInfo(db, ev.session_id, full, ev.args) : null;
+    const is_verify = isCommand && (isVerifyCommand(full) || mission?.matches === true);
+    // A check's exit status can belong to a filter (`npm test | tail`): its output decides what the run proved. The
+    // mission command's own segments are checks for masking too (`./scripts/check.sh | tail` without pipefail).
+    const judged = is_verify ? judgeCheck(full, ev.status, ev.output, mission?.checkWords ?? undefined) : null;
     const status = (judged?.status ?? ev.status) as EventStatus;
     const error = status === "error" && ev.status !== "error" ? judged?.reason : ev.error;
     const steering = ev.steering_snapshot_id ?? session.current_steering_id ?? null;
@@ -225,8 +265,9 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
 
     const res = stmt(db,
         `INSERT INTO exec_events (ts, session_id, subagent_id, harness, workstream_id, repo_root, git_branch, steering_snapshot_id, span_id, call_id,
-           kind, tool_name, target, args_redacted, status, exit_code, error_summary, duration_ms, file_hash_before, file_hash_after, cmd_prefix, is_test, is_verify)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+           kind, tool_name, target, args_redacted, status, exit_code, error_summary, duration_ms, file_hash_before, file_hash_after, cmd_prefix, is_test, is_verify,
+           verify_tail)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         ts, ev.session_id, ev.subagent_id ?? null, ev.harness, session.workstream_id, session.repo_root, session.git_branch, steering, span_id,
@@ -234,6 +275,8 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
         Number.isInteger(ev.exit_code) ? (ev.exit_code as number) : null, redactError(error),
         Number.isFinite(ev.duration_ms) ? Math.round(ev.duration_ms as number) : null, ev.file_hash_before ?? null, ev.file_hash_after ?? null,
         cmd_prefix, is_test ? 1 : 0, is_verify ? 1 : 0,
+        // The check's last lines (scrubbed, at most 10 lines and 1 KB): what the Proof Gate shows for a failing run.
+        is_verify ? verifyTail(ev.output ?? null) : null,
       );
     const event_id = Number(res.lastInsertRowid);
     if (ev.call_id && ev.status === "started") {
@@ -257,9 +300,85 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
     if ((ev.kind === "file_edit" || ev.kind === "shell") && isRecent(ts, now)) {
       breakerSafely(db, () => updateBreakers(db, { session_id: ev.session_id, kind: ev.kind, status, target, full, completion, ts, repo_root: session.repo_root }, now));
     }
+    // B4.4: a terminal shell, git or mcp row records the outbound calls it made, then may settle a pending check.
+    if (TERMINAL.has(ev.status) && (isCommand || ev.kind === "mcp")) {
+      afterIngestSafely(db, "ledger", () => afterIngestLedger(db, ev, { ts, mission_id: session.mission_id, cwd: ev.cwd ?? session.cwd }));
+      if (isCommand) {
+        afterIngestSafely(db, "verify", () => afterVerifyIngest(db, { session_id: ev.session_id, workstream_id: session.workstream_id, event_id, kind: ev.kind, status, ts }, now));
+      }
+    }
 
     return { event_id, span_id, session_id: ev.session_id, workstream_id: session.workstream_id, repo_root: session.repo_root, guardrail, spin };
   });
+}
+
+/** The statuses of a call that ran: started has not ended yet, and denied never ran. */
+const TERMINAL: ReadonlySet<string> = new Set(["ok", "error", "unconfirmed"]);
+
+/** The user's home folder, for a `cd ~/...` in a command (as the mission guard reads it), or null. */
+function userHome(): string | null {
+  const h = process.env.HOME ?? process.env.USERPROFILE;
+  if (typeof h === "string" && h) return h;
+  try {
+    return os.homedir() || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * B4.4 (PR 4): record the result of each outbound call one terminal shell, git or mcp event made (classifyEvent, then
+ * actions.ts recordActionResult per call), so the call the hook saw and the transcript row of the same call id give
+ * one external_actions row. The status is the one the harness reported for the call (ev.status), not the judged
+ * status of a check run: judging reads test output, which says nothing about whether a send happened. Started and
+ * denied rows are skipped (the call has not run). Pure reads plus one write per outbound call; no subprocess, no
+ * network. Returns how many calls were recorded.
+ */
+export function afterIngestLedger(db: Db, ev: ExecEventInput, at: { ts: number; mission_id: string | null; cwd: string | null }): number {
+  if (!TERMINAL.has(ev.status)) return 0;
+  if (ev.kind !== "shell" && ev.kind !== "git" && ev.kind !== "mcp") return 0;
+  const calls = classifyEvent({ kind: ev.kind, target: ev.target ?? null, tool_name: ev.tool_name ?? null, args: ev.args, cwd: at.cwd }, userHome());
+  let n = 0;
+  // Every call of this event shares its call id: each takes its own row (two sends to one target in `a && b` stay two).
+  const taken = new Set<string>();
+  for (const call of calls) {
+    const row = recordActionResult(db, {
+      session_id: ev.session_id, harness: ev.harness, mission_id: at.mission_id, call_id: ev.call_id ?? null, call,
+      status: ev.status as "ok" | "error" | "unconfirmed", output: ev.output ?? null, ts: at.ts,
+    }, taken);
+    if (row) n++;
+  }
+  return n;
+}
+
+const afterFaultLogged = new Set<string>();
+
+/**
+ * Run an after-ingest step (the ledger, the pending check) so that a fault in it never undoes the event: under a
+ * savepoint inside the ingest transaction (rolled back alone on a throw), else in its own transaction. A fault is
+ * logged to stderr once per step per process.
+ */
+function afterIngestSafely(db: Db, step: string, fn: () => unknown): void {
+  try {
+    if (!db.isTransaction) {
+      tx(db, fn);
+      return;
+    }
+    db.exec("SAVEPOINT align_after_ingest");
+    try {
+      fn();
+      db.exec("RELEASE align_after_ingest");
+    } catch (err) {
+      db.exec("ROLLBACK TO align_after_ingest");
+      db.exec("RELEASE align_after_ingest");
+      throw err;
+    }
+  } catch (err) {
+    if (!afterFaultLogged.has(step)) {
+      afterFaultLogged.add(step);
+      process.stderr.write(`align: an after-ingest step (${step}) failed and was skipped: ${(err as Error)?.message ?? String(err)}\n`);
+    }
+  }
 }
 
 export const PROMPT_MAX_CHARS = 300;
@@ -368,6 +487,13 @@ export function recordContextTokens(db: Db, session_id: string, tokens: number, 
 /** A finished turn: the session waits at its prompt (an idle target for active wake-up). Paused and waiting stay. */
 export function markIdle(db: Db, session_id: string, now: number): void {
   stmt(db, "UPDATE sessions SET status = 'idle', idle_since = ? WHERE session_id = ? AND status = 'active'").run(now, session_id);
-  // The turn ended, so no tool call of this session is still running.
+  endOpenCalls(db, session_id);
+}
+
+/**
+ * The turn ended, so no tool call of this session is still running: its open calls are cleared. markIdle does this, and
+ * so does a stop the Proof Gate holds (the session goes on working, so it is not marked idle).
+ */
+export function endOpenCalls(db: Db, session_id: string): void {
   stmt(db, "DELETE FROM open_calls WHERE session_id = ?").run(session_id);
 }

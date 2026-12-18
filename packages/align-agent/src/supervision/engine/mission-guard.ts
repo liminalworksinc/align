@@ -3,8 +3,10 @@
 // classifyOutbound once, (3) On a Call: a network-heavy call from a session that joins during a call pauses it, (4)
 // tamper: a call that names the supervision home or a service file, (5) own command: an agent running a command that
 // loosens a lock or stops Align, (6) the permanent boundaries, (7) scope modes and Mission Pass, with the strict-mode
-// escape check (D35), and (8) the PR 4 lease slot. Any exception denies with COULD_NOT_CHECK when the call was
-// recognized as a send or a public push, and otherwise logs one stderr line and lets the call run.
+// escape check (D35), and (8) file leases (PR 4: leaseConflict, then leaseDenial, for every file_edit item). Leases
+// hold whether or not any lock is live, so the missionStateLive shortcut checks them too. Any exception denies with
+// COULD_NOT_CHECK when the call was recognized as a send or a public push, and otherwise logs one stderr line and lets
+// the call run.
 //
 // missionOwnCommand, lockTamperReason, mcpTamperReason (engine/guard-text.ts) and escapeCommand (engine/mode-rules.ts)
 // are pure text matchers, also run by the hook clients' offline fallback (S/mission-lock.ts). They read command lines as
@@ -18,10 +20,12 @@ import { recordBlocked, findApprovedForRetry, holdRefusal, openPendingAction, re
 import { checkBoundaries, heldSendText, liveBoundaries, unreadCall, type BoundaryDecision, type GuardInput, type GuardSession } from "./boundaries.ts";
 import { nullProofVerifier, type ProofVerifier } from "./confirm.ts";
 import { CALL_PAUSE_TEXT, isNetworkHeavyCall, joinCall } from "./fleet.ts";
+import { leaseConflict, leaseDenial } from "./lanes.ts";
 import { allLiveModes, allLiveModesRead, lockWriteCount, writeLockMirror } from "./lock-mirror.ts";
 import { lockWatchStale, reconcileLocks } from "./lock-watch.ts";
 import {
-  agentLaunched, atLeastAsStrict, capabilitiesOf, checkModes, effectiveRows, elsewhereDenyText, escapeCommand, escapeContextFor, liveModes, mayEscape, modeVerdict,
+  agentLaunched, atLeastAsStrict, capabilitiesOf, checkModes, effectiveRows, elsewhereDenyText, escapeCommand, escapeContextFor, laneCreateCommand, laneCreateText, liveModes,
+  mayEscape, modeVerdict,
   planModeRelax, strictLaunchText, strictLocalRow, UNPLACED_WRITE_TEXT, writesElsewhere, type Capability, type ModeRow, type Targets,
 } from "./modes.ts";
 import type { ToolItem } from "./normalize.ts";
@@ -35,13 +39,14 @@ export { escapeCommand } from "./modes.ts";
 export { alignModeRequests, lockTamperReason, mcpTamperReason, missionOwnCommand, ownCommandText, type AlignModeRequest, type TamperContext } from "./guard-text.ts";
 
 /** Why a call was refused, for exec_events.error_summary (record("denied", label)). */
-export type GuardLayer = "call" | "tamper" | "own_command" | "boundary" | "mode" | "error";
+export type GuardLayer = "call" | "tamper" | "own_command" | "boundary" | "mode" | "lease" | "error";
 export const GUARD_LAYER_LABELS: Readonly<Record<GuardLayer, string>> = Object.freeze({
   call: "on a call",
   tamper: "lock tamper",
   own_command: "own command",
   boundary: "boundary",
   mode: "scope mode",
+  lease: "file lease",
   error: "could not check",
 });
 
@@ -62,7 +67,7 @@ export interface GuardResult {
 export const COULD_NOT_CHECK = "Align could not check this call against the locks the person set, so it was not run. Try again; if it keeps failing, ask the person.";
 
 /** The steps checkMission runs, named for GuardWhere.probe. */
-export type GuardStep = "state" | "classify" | "call" | "tamper" | "own_command" | "boundaries" | "modes";
+export type GuardStep = "state" | "classify" | "call" | "tamper" | "own_command" | "boundaries" | "modes" | "leases";
 
 /** What checkMission reads from its surroundings. Defaults: this process. */
 export interface GuardWhere {
@@ -433,13 +438,15 @@ function modeLayer(
   }
   const strict = modeRows.find((r) => r.mode === "design_only") ?? modeRows.find((r) => r.mode === "draft_only");
   // A session or workstream lock does not follow work into another session: starting another coding agent from the
-  // shell is the same hand-off align_delegate refuses (D35).
+  // shell is the same hand-off align_delegate refuses (D35), and so is making a lane for other sessions to work in
+  // (PR 4 task 7a; the CLI's own check, laneCreateRefusal, cannot always tell which session runs it).
   const local = strictLocalRow(modeRows);
   if (local) {
     for (const it of items) {
       if ((it.kind !== "shell" && it.kind !== "git") || typeof it.target !== "string") continue;
       const program = agentLaunched(it.target);
       if (program) return deny(strictLaunchText(local.mode, program), "mode");
+      if (laneCreateCommand(it.target)) return deny(laneCreateText(local.mode, true), "mode");
     }
   }
   if (strict) {
@@ -458,6 +465,20 @@ function modeLayer(
   const other = elsewhereDenial(db, verifier, session, writes, unplaced, now);
   if (other) return deny(other, "mode");
   if (v.decision === "approve") return settleModeApproval(db, verifier, input, session, outbound, caps, settled, v.reason ?? "this call needs the person's approval", now, platform);
+  return null;
+}
+
+/**
+ * Step 8 (PR 4): file leases. Every file_edit item of the call (an edit tool's file, a file a shell command writes) is
+ * checked with leaseConflict; the first file another live lane leases refuses the call with the B7 text (leaseDenial).
+ * Null without any query when the call edits no file. Runs with or without a live lock: a lease is not a lock.
+ */
+function leaseLayer(db: Db, input: GuardInput, items: readonly ToolItem[], platform: NodeJS.Platform): GuardResult | null {
+  for (const it of items) {
+    if (it.kind !== "file_edit" || typeof it.target !== "string" || it.target === "") continue;
+    const c = leaseConflict(db, { cwd: input.cwd ?? null, target: it.target, session_id: input.session_id }, platform);
+    if (c) return deny(leaseDenial(c), "lease");
+  }
   return null;
 }
 
@@ -494,7 +515,10 @@ export function checkMission(
       // The approval key folder is guarded even then: a key an agent set up now would be the first one align-d pins,
       // and would sign the agent's own approvals once the person sets a lock (D33).
       const t = approvalsTamper(input, home, userHome, platform);
-      return t ? deny(t, "tamper") : ALLOW;
+      if (t) return deny(t, "tamper");
+      // (8) File leases hold without any lock.
+      where.probe?.("leases");
+      return leaseLayer(db, input, Array.isArray(input.items) ? input.items : [], platform) ?? ALLOW;
     }
     // (2) The outbound calls, once; the failure rule below needs them.
     where.probe?.("classify");
@@ -551,8 +575,15 @@ export function checkMission(
     const m = modeLayer(db, verifier, input, session, items, outbound, settled, userHome, now, platform);
     if (m && m.decision === "deny") giveBack(db, boundaryTaken, now);
     if (m && m.decision === "deny") return m;
-    // (8) PR 4: file leases (leaseConflict, then leaseDenial).
-    const taken = [...boundaryTaken, ...(m?.taken ?? [])];
+    // (8) File leases. A refusal here, or a failure, gives back every approval taken above, the mode layer's too.
+    for (const id of m?.taken ?? []) boundaryTaken.push(id);
+    const taken = [...boundaryTaken];
+    where.probe?.("leases");
+    const lease = leaseLayer(db, input, items, platform);
+    if (lease) {
+      giveBack(db, taken, now);
+      return lease;
+    }
     if (m) return taken.length ? { ...m, taken } : m;
     return taken.length ? { ...ALLOW, taken } : ALLOW;
   } catch (err) {

@@ -5,7 +5,8 @@
 // Contract: offline, zero-credential, internal 300 ms deadline, fail-closed on PreToolUse/BeforeTool
 // when a stop latch, goal hold, local pause, or v3 gate blocks the call (or cannot be ruled out). While align-d
 // mirrors a live lock (mission-locks.json), a tool call gets LOCKED_DEADLINE_MS instead, and a call the hook could
-// not check in time is refused, never let through.
+// not check in time is refused, never let through. A Stop of the main agent asks align-d for the Proof Gate's answer
+// (x-align-mission: 1) and waits up to MISSION_STOP_TIMEOUT_MS for it; with no answer in time the stop goes through.
 import fs from "node:fs";
 import path from "node:path";
 import { resolveHotAdapter } from "./adapters/hot.ts";
@@ -43,6 +44,8 @@ const OFFLINE_CHECK_MS = 700;
  * offline check. Counted again from just before the hook asks align-d. Every harness gives a hook at least 5 s.
  */
 const LOCKED_DEADLINE_MS = LOCKED_OBSERVATION_TIMEOUT_MS + OFFLINE_CHECK_MS;
+/** Time a Stop keeps after align-d's Proof Gate wait (MISSION_STOP_TIMEOUT_MS) to write its answer. */
+const MISSION_STOP_MARGIN_MS = 200;
 const MAX_INPUT = 8 * 1024 * 1024;
 
 const harnessArg = process.argv[2];
@@ -289,13 +292,17 @@ async function finishWithSupervision(out: HookOutput, input: HookInput & { stop_
   }
   if (preTool) pendingWorkspaceInput = input;
   try {
-    const requestSteering =
-      !input.agent_id &&
-      !input.stop_hook_active &&
-      !latchDenyUncounted(home, harness, { ...input, tool_name: undefined }, { record: false });
-    const { observeHook, acknowledgeSteering } = await import("./supervision/workspace-hook.ts");
+    // A workspace stop or goal hold of this session: no steering, and no Proof Gate hold to continue it.
+    const unlatched = () => !latchDenyUncounted(home, harness, { ...input, tool_name: undefined }, { record: false });
+    const requestSteering = !input.agent_id && !input.stop_hook_active && unlatched();
+    // The Proof Gate's answer is read at every stop of the main agent, even one a stop hook already continued
+    // (stop_hook_active): the gate counts its own bounces. Steering stays behind its continuation guard above.
+    const readsMission = canonicalEvent?.kind === "stop" && !input.agent_id && (requestSteering || unlatched());
+    const { observeHook, acknowledgeSteering, MISSION_STOP_TIMEOUT_MS } = await import("./supervision/workspace-hook.ts");
     // While a lock is mirrored align-d gets its locked wait and the offline check runs after it, inside the deadline.
     if (preTool && lockMirrorPresent(supervisionHome)) extendDeadline(LOCKED_DEADLINE_MS);
+    // A stop waits for the gate's answer longer than the hook's own deadline allows.
+    if (readsMission) extendDeadline(MISSION_STOP_TIMEOUT_MS + MISSION_STOP_MARGIN_MS);
     const reply = await observeHook(
       socketPath,
       observerHarnessName(),
@@ -306,6 +313,7 @@ async function finishWithSupervision(out: HookOutput, input: HookInput & { stop_
       preTool,
       requestSteering,
       supervisionHome,
+      readsMission,
       mustCheck ? blockRuleWaitMs(DEADLINE_MS, performance.now() - startedAt) : undefined,
     );
     guardrailsChecked = reply?.checked === true;
@@ -320,6 +328,12 @@ async function finishWithSupervision(out: HookOutput, input: HookInput & { stop_
     if (preTool && !reply?.evaluated) {
       const locked = await offlineLockDenial(reply?.late === true);
       if (locked) return emit(localDeny(out, locked), false);
+    }
+    // The Proof Gate held the stop: the same output a stop_gate offer gets (continue the turn with this text), unless
+    // the workspace stopped or held this session while the hook waited. There is no offer to acknowledge with it.
+    const stopContinue = readsMission ? reply?.mission?.stop_continue : undefined;
+    if (stopContinue && unlatched()) {
+      return emit({ decision: "block", reason: stopContinue }, false);
     }
     if (
       requestSteering &&

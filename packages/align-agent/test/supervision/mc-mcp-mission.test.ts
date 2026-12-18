@@ -6,6 +6,7 @@ import { assertNoShimRun, clearShimRuns } from "./mc-support/no-network.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import http from "node:http";
 import path from "node:path";
 import { startDaemon } from "../../src/supervision/daemon.ts";
@@ -362,6 +363,55 @@ test("align_delegate: no live session is spawn_deferred and launches nothing; a 
   db.close();
 });
 
+test("align_delegate verify_cmd becomes the mission's check command through setVerifyCmd (agent_mcp); a refused command or a person's command already chosen is reported, and the task goes out either way", async () => {
+  const { db } = tmpDb();
+  const repo = homeRepo();
+  const mission_id = claudeWork(db, "claude-vc", repo.main, ["src/relay.ts"]);
+  const missionCmd = () => ({ ...(db.prepare("SELECT verify_cmd, verify_cmd_set_by, verify_cmd_proof_id FROM missions WHERE mission_id = ?").get(mission_id) as Record<string, unknown>) });
+  // No verify_cmd: the answer has no verify_cmd fields and the mission is unchanged.
+  const none = await call(db, "align_delegate", { mission_id, harness: "codex", task: "No check command (synthetic)." });
+  assert.equal(none.isError, undefined, none.text);
+  assert.equal("verify_cmd_saved" in none.out, false);
+  assert.deepEqual(missionCmd(), { verify_cmd: null, verify_cmd_set_by: null, verify_cmd_proof_id: null });
+  // A validated single check: saved as the agent's.
+  const saved = await call(db, "align_delegate", { mission_id, harness: "codex", task: "Make the relay tests pass (synthetic).", verify_cmd: "npm test" });
+  assert.equal(saved.out.verify_cmd_saved, true);
+  assert.equal(saved.out.verify_cmd_note, undefined);
+  assert.deepEqual(missionCmd(), { verify_cmd: "npm test", verify_cmd_set_by: "agent_mcp", verify_cmd_proof_id: null });
+  // A command the agent rules refuse: not saved, the reason named, the task still handed over with the command as text.
+  const refused = await call(db, "align_delegate", { mission_id, harness: "codex", task: "Chain two commands (synthetic).", verify_cmd: "npm test && rm -rf build" });
+  assert.equal(refused.isError, undefined, refused.text);
+  assert.equal(refused.out.verify_cmd_saved, false);
+  assert.match(refused.out.verify_cmd_note, /The mission's check command did not change; the task still names the command for the worker\.$/);
+  assert.match(refused.out.dispatch_id, /^dp_[a-f0-9]{16}$/);
+  assert.equal((db.prepare("SELECT verify_cmd FROM dispatches WHERE dispatch_id = ?").get(refused.out.dispatch_id) as { verify_cmd: string }).verify_cmd, "npm test && rm -rf build");
+  assert.deepEqual(missionCmd(), { verify_cmd: "npm test", verify_cmd_set_by: "agent_mcp", verify_cmd_proof_id: null });
+  // A command naming a path in this account's home: the packet shows it masked (~), which a run as typed never
+  // matches (and `--config=~/...` is not expanded by a shell), so it is not saved as the mission's check.
+  for (const homeCmd of [`npx vitest run --config ${os.homedir()}/proj/vitest.config.ts`, `npx vitest run --config=${os.homedir()}/proj/vitest.config.ts`]) {
+    const masked = await call(db, "align_delegate", { mission_id, harness: "codex", task: "A check with a home path (synthetic).", verify_cmd: homeCmd });
+    assert.equal(masked.isError, undefined, masked.text);
+    assert.equal(masked.out.verify_cmd_saved, false, homeCmd);
+    assert.match(masked.out.verify_cmd_note, /^Align changed the command to pass it on .* give a path relative to the repository instead\. The task still names the command for the worker\.$/);
+    assert.match((db.prepare("SELECT verify_cmd FROM dispatches WHERE dispatch_id = ?").get(masked.out.dispatch_id) as { verify_cmd: string }).verify_cmd, /~\/proj\/vitest\.config\.ts$/);
+    assert.deepEqual(missionCmd(), { verify_cmd: "npm test", verify_cmd_set_by: "agent_mcp", verify_cmd_proof_id: null });
+  }
+  // The same check with a repository-relative path is saved as given.
+  const relative = await call(db, "align_delegate", { mission_id, harness: "codex", task: "A check with a relative path (synthetic).", verify_cmd: "npx vitest run --config proj/vitest.config.ts" });
+  assert.equal(relative.out.verify_cmd_saved, true, relative.text);
+  assert.deepEqual(missionCmd(), { verify_cmd: "npx vitest run --config proj/vitest.config.ts", verify_cmd_set_by: "agent_mcp", verify_cmd_proof_id: null });
+  // A person's command already chosen: never replaced by an agent's.
+  db.prepare("UPDATE missions SET verify_cmd = 'npm run check', verify_cmd_set_by = 'human_cli', verify_cmd_proof_id = 'hc_0123456789abcdef' WHERE mission_id = ?").run(mission_id);
+  const person = await call(db, "align_delegate", { mission_id, harness: "codex", task: "Over a person's check (synthetic).", verify_cmd: "npm test" });
+  assert.equal(person.out.verify_cmd_saved, false);
+  assert.equal(person.out.verify_cmd_note, "A person chose this mission's check command, so only a person can change it. The mission's check command did not change; the task still names the command for the worker.");
+  assert.deepEqual(missionCmd(), { verify_cmd: "npm run check", verify_cmd_set_by: "human_cli", verify_cmd_proof_id: "hc_0123456789abcdef" });
+  // A delegate refused for its input writes no check command either.
+  invalid(await call(db, "align_delegate", { mission_id, harness: "codex", task: "", verify_cmd: "npm test -- --grep relay" }), "empty task");
+  assert.equal(missionCmd().verify_cmd, "npm run check");
+  db.close();
+});
+
 test("default profile never lists or serves align_handoff or align_delegate", async () => {
   const d = await daemon();
   try {
@@ -426,7 +476,7 @@ test("observation mode: align_steer and align_delegate are unlisted and refused 
     refused(await callTool("align_control", { session_id: "claude-o", action: "pause", reason: "synthetic" }), "align_control");
   };
 
-  assert.deepEqual(await names(), [...OBSERVE_TOOL_NAMES, "align_audit", "align_handoff", "align_mode"]);
+  assert.deepEqual(await names(), [...OBSERVE_TOOL_NAMES, "align_audit", "align_handoff", "align_mode", "align_sent_log"]);
   refused(await callTool("align_steer", steerArgs), "align_steer, mission mode off");
   refused(await callTool("align_delegate", delegateArgs), "align_delegate, mission mode off");
   await stillRefused();
@@ -440,7 +490,7 @@ test("observation mode: align_steer and align_delegate are unlisted and refused 
   assert.deepEqual(modes.structuredContent.rows, []);
 
   await enableMissionAsPerson(d.ctx.layout.home);
-  assert.deepEqual(await names(), [...OBSERVE_TOOL_NAMES, "align_steer", "align_audit", "align_handoff", "align_delegate", "align_mode"]);
+  assert.deepEqual(await names(), [...OBSERVE_TOOL_NAMES, "align_steer", "align_audit", "align_handoff", "align_delegate", "align_mode", "align_sent_log"]);
   const steered = await callTool("align_steer", steerArgs);
   assert.equal(steered.isError, undefined, steered.content[0].text);
   assert.deepEqual(steered.structuredContent.messages.map((m: { to_session_id: string }) => m.to_session_id), ["claude-o"]);

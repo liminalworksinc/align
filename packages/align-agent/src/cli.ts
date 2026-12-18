@@ -105,16 +105,19 @@ export async function main(argv: string[]): Promise<void> {
     if (code) process.exitCode = code;
     return;
   }
-  // Mission Control commands (align audit, clean, mission, handoff, focus) keep their state in the supervision
-  // directory and, like the v3 commands below, never create ALIGN_HOME. The registry module is tiny; each command
-  // loads on use.
-  const { MC_COMMANDS } = await import("./supervision/mc-cli.ts");
+  // Mission Control commands (align audit, clean, mission, handoff, focus, lane, ...) keep their state in the
+  // supervision directory and, like the v3 commands below, never create ALIGN_HOME. The registry module is tiny; each
+  // command loads on use. `align sent` (or its alias `align receipt`) with a ledger flag (--external, --mission,
+  // --window, --pending) is the External Action Ledger (D23); plain `align sent` and every v3 flag stay the v3 receipt
+  // below.
+  const { MC_COMMANDS, sentLedgerFlags } = await import("./supervision/mc-cli.ts");
+  const ledgerView = (cmd === "sent" || cmd === "receipt") && sentLedgerFlags(rest);
   // Plain audit retains the session report. Spending and mission filters select the local ledger.
   const spendAudit = cmd === "audit" && rest.some((arg) => /^(?:--spend|--cold|--pr-receipt|--rubric|--(?:window|mission)(?:=.*)?)$/.test(arg));
-  if ((cmd !== "audit" && MC_COMMANDS.has(cmd)) || spendAudit) {
+  if ((cmd !== "audit" && MC_COMMANDS.has(cmd)) || spendAudit || ledgerView) {
     const { supervisionEnv } = await import("./supervision/cli.ts");
     const { mcCommand } = await import("./supervision/mc-cli.ts");
-    const code = await mcCommand(cmd, spendAudit ? rest.filter((arg) => arg !== "--spend") : rest, supervisionEnv(process.env));
+    const code = await mcCommand(ledgerView ? "sent" : cmd, spendAudit ? rest.filter((arg) => arg !== "--spend") : rest, supervisionEnv(process.env));
     if (code) process.exitCode = code;
     return;
   }
@@ -122,8 +125,16 @@ export async function main(argv: string[]): Promise<void> {
   // directory, the one the local background service serves.
   if (cmd === "v3" || TOP_LEVEL_V3_COMMANDS.has(cmd)) {
     const { supervisionEnv } = await import("./supervision/cli.ts");
+    const supEnv = supervisionEnv(process.env);
+    if (cmd === "sent" || cmd === "receipt") {
+      // With v3 off, plain `align sent` only says Align is not on; when Mission Control recorded sends, one stderr line
+      // first names the ledger view. stdout and the exit code stay the v3 receipt's.
+      const { sentLedgerHint } = await import("./supervision/actions-cli.ts");
+      const hint = sentLedgerHint(supEnv);
+      if (hint) process.stderr.write(`${hint}\n`);
+    }
     const { v3Command } = await import("./supervision/v3/cli.ts");
-    const code = await v3Command(cmd === "v3" ? rest : [cmd, ...rest], supervisionEnv(process.env), {
+    const code = await v3Command(cmd === "v3" ? rest : [cmd, ...rest], supEnv, {
       workspaceHome: resolvePaths(process.env).alignHome,
       personPresent: personPresent(),
     });

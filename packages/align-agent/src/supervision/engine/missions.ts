@@ -7,6 +7,9 @@
 //   3. Else the slug of the session's first genuine prompt; no mission until there is one. In the home folder (or with no
 //      folder) the key is `slug:<slug>`; in any other folder it is `slug:<slug>@<canonical folder>`, so two unrelated
 //      folders whose first prompts start alike ("run the tests") never share a mission, its handoff or its messages.
+// Before all of these (PR 4 task 7a, D35): a folder inside a live lane's worktree resolves to that lane's mission (the
+// mission that made the lane), so a session working in a lane is filed under the delegating mission, and a
+// mission-scoped lock holds there too. Its own key (git:<common dir>@lane/<name>) would be a new mission no lock names.
 // The id is "ms_" + the first 16 hex of sha256(key). Rows are created with INSERT OR IGNORE, so two writers (align-d
 // and the CLI) never make two rows. Titles are plain words and never the account folder's name (D7).
 //
@@ -21,6 +24,7 @@ import { stmt } from "../db/open.ts";
 import { scrubPrefix } from "../scrub.ts";
 import { DAY } from "../time.ts";
 import { gitCommonDirFor, gitDirFor, clearCommonDirCache, resolveRepo } from "../workstream.ts";
+import { laneForPath } from "./lanes.ts";
 import { isBroadPrefix } from "./prefixes.ts";
 
 export const MISSION_ID = /^ms_[a-f0-9]{16}$/;
@@ -94,8 +98,11 @@ export interface MissionContext {
   session_goal?: string | null;
 }
 
-/** Calls of resolveMission since the process started: tests read the difference to prove the hot path skips it. */
-export const missionCounters = { resolves: 0 };
+/**
+ * Calls of resolveMission since the process started, and how many of them read the live lanes (laneMission): tests
+ * read the differences to prove the hot path skips them.
+ */
+export const missionCounters = { resolves: 0, laneLookups: 0 };
 
 export function missionIdForKey(key: string): string {
   return `ms_${crypto.createHash("sha256").update(key).digest("hex").slice(0, 16)}`;
@@ -313,10 +320,34 @@ function insertMission(db: Db, k: MissionKey, now: number): void {
  */
 export function resolveMission(db: Db, ctx: MissionContext, now: number): string | null {
   missionCounters.resolves++;
+  const lane = laneMission(db, ctx.cwd ?? ctx.repo_root);
+  if (lane) return lane;
   const k = missionKeyFor(db, ctx, now);
   if (!k) return null;
   insertMission(db, k, now);
   return k.mission_id;
+}
+
+/**
+ * Whether `folder` could be inside a lane worktree: every lane's folder is <parent>/<base>.worktrees/<name>
+ * (lanes.ts worktreeFor, the only way a lane row is written), so a path with no segment ending in ".worktrees"
+ * (case folded, both separators, so it never drops a folder darwin or win32 would match) cannot be.
+ */
+export function mayBeInLane(folder: string): boolean {
+  return folder.toLowerCase().split(/[\\/]/).some((segment) => segment.endsWith(".worktrees"));
+}
+
+/**
+ * The mission of the live lane whose worktree holds `folder` (laneForPath, this machine's path rules), when that
+ * mission's row exists; else null. A folder that cannot be in a lane (mayBeInLane) costs no query: resolveMission runs
+ * on every event of a session that has no mission yet. Otherwise one prepared SELECT of the live lanes; no file reads.
+ */
+function laneMission(db: Db, folder: string | null): string | null {
+  if (!folder || !mayBeInLane(folder)) return null;
+  missionCounters.laneLookups++;
+  const lane = laneForPath(db, folder, process.platform);
+  if (!lane) return null;
+  return stmt(db, "SELECT 1 FROM missions WHERE mission_id = ?").get(lane.mission_id) ? lane.mission_id : null;
 }
 
 /** The mission of a repository and branch (for the CLI's `align handoff <folder>`). Null outside a repository. */
@@ -357,13 +388,19 @@ export function folderChain(folder: string, sys: FolderSys = hostFolderSys()): M
 }
 
 /**
- * The mission a folder works on (`align handoff [folder]`, MCP align_handoff with a cwd): the key its repository and
+ * The mission a folder works on (`align handoff [folder]`, MCP align_handoff with a cwd): a live lane's mission for a
+ * folder in that lane's worktree (when no branch is named); else the key its repository and
  * branch, or its project folder, resolve to; else the mission of the newest session within FOLDER_LOOKBACK_MS that
  * worked in that folder or the nearest folder above it (session folder or repository root), compared in both
  * spellings folderChain gives, so `/tmp/x` finds sessions recorded as `/private/tmp/x` and a subfolder finds its
  * session's mission. `branch`, when given, names a branch of the folder's repository and only the key counts.
  */
 export function missionForFolder(db: Db, folder: string, now: number, branch: string | null = null, sys: FolderSys = hostFolderSys()): MissionRow | null {
+  // A lane's folder works on the lane's mission, as resolveMission files its sessions (PR 4 task 7a).
+  if (branch === null && sys.platform === process.platform) {
+    const lane = laneMission(db, folder);
+    if (lane) return getMission(db, lane);
+  }
   // Git state is read from this machine's folders; another platform's path (a test's win32 folder) has none here.
   const repo = sys.platform === process.platform ? resolveRepo(folder, now) : { repo_root: null, git_branch: null };
   const key = missionKeyFor(db, { repo_root: repo.repo_root, git_branch: branch ?? repo.git_branch, cwd: folder }, now, sys);

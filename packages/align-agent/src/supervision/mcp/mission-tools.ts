@@ -1,7 +1,8 @@
 // Tools of the mission MCP profile (/mcp?profile=mission, `align supervise mcp-stdio --profile mission` and the adapter
 // bridge path /<token>/mcp?profile=mission). server.ts imports this module only for role "mission", so the default
 // endpoint loads nothing from here. align_audit (PR 1); align_handoff, align_delegate and the mission variant of
-// align_steer (PR 2), which takes the place of the default align_steer on this profile only.
+// align_steer (PR 2), which takes the place of the default align_steer on this profile only; align_mode (PR 3);
+// align_sent_log (PR 4), the read-only view of the External Action Ledger.
 //
 // align_audit runs inside align-d, next to the hooks it answers, so it stays cheap: it reads the ledger only (hot mode),
 // never reads or lists transcript files, never scans caches (it uses the newest resources snapshot, which align-d's
@@ -16,10 +17,14 @@ import {
   callerSession, delegate, maskHomePaths, steerMission, steerSessions, BUDGET_USD_MAX, DELEGATE_TASK_MAX_CHARS, PEER_STEER_MODES, REQUESTED_MODEL_MAX_CHARS,
   VERIFY_CMD_MAX_CHARS,
 } from "../engine/dispatch.ts";
-import { AGENT_MODE_TTL_DEFAULT_MS, AGENT_MODE_TTL_MAX_MS, PEER_MSG_PER_WINDOW, PEER_STEER_MAX_CHARS } from "../engine/mc-thresholds.ts";
+import { listActions, LIST_ACTIONS_MAX, type ActionRow, type ActionStatus } from "../engine/actions.ts";
+import {
+  AGENT_MODE_TTL_DEFAULT_MS, AGENT_MODE_TTL_MAX_MS, APPROVED_TTL_MS, PEER_MSG_PER_WINDOW, PEER_STEER_MAX_CHARS, PENDING_TTL_MS,
+} from "../engine/mc-thresholds.ts";
 import { materializeHandoff, packetHome, readPacket, type HandoffPacketV1, type StoredPacket } from "../engine/handoff.ts";
 import { boundaryLines, liveBoundaries } from "../engine/boundaries.ts";
 import { openEscalation, SteerError } from "../engine/mailbox.ts";
+import { setVerifyCmd } from "../engine/verify-gate.ts";
 import {
   dbProofVerifier, homeProofVerifier, MODE_REASON_MAX, MODE_TARGET_MAX, modeStatus, modeTargetId, SCOPE_LEVELS, setMode, type ModeRow, type ScopeLevel, type Targets,
 } from "../engine/modes.ts";
@@ -35,6 +40,7 @@ import { platformAdapter, type DiskStatus } from "../platform/os.ts";
 import { DAY, resolveWindow, type ResolvedWindow, type WindowSpec } from "../time.ts";
 import { untrusted } from "../untrusted.ts";
 import type { TranscriptRoots } from "../workers/transcripts.ts";
+import { resolveRepo } from "../workstream.ts";
 import { headerHarnessFor } from "./server.ts";
 import { steerReceipts, TOOL_MAP, workerSession, type Tool, type ToolCtx, WINDOW } from "./tools.ts";
 import type { Schema } from "./validate.ts";
@@ -376,8 +382,10 @@ export const alignDelegate: Tool = {
   name: "align_delegate",
   description:
     "Hand a task to a harness on a mission. A busy session gets it at its next hook; an idle one is woken when active push is on, else at its next " +
-    "hook; with no live session the task is held and delivered when one starts within 24 hours (Align does not start sessions here). verify_cmd is " +
-    "text for the worker to run itself; Align never runs it. Returns the dispatch receipt (dispatch_id, rung, delivery_state).",
+    "hook. With no live session: if the person allowed it (align mission enable --allow-spawn) and active push is on, Align starts a Claude Code or " +
+    "Codex session in a lane worktree; otherwise the task is held and delivered when one starts within 24 hours. verify_cmd is text for the worker " +
+    "to run itself (Align never runs it) and becomes the mission's check command unless a person chose one. Returns the dispatch receipt " +
+    "(dispatch_id, rung, delivery_state).",
   inputSchema: {
     type: "object",
     properties: {
@@ -392,8 +400,8 @@ export const alignDelegate: Tool = {
     required: ["mission_id", "harness", "task"],
     additionalProperties: false,
   },
-  handler: (ctx, a) =>
-    delegate(ctx.db, {
+  handler: async (ctx, a) => {
+    const receipt = await delegate(ctx.db, {
       mission_id: a.mission_id,
       harness: a.harness,
       task: a.task,
@@ -408,12 +416,43 @@ export const alignDelegate: Tool = {
       wake: ctx.wake ?? null,
       gate: ctx.pushChecks?.gate ?? null,
       delivery: ctx.pushChecks?.delivery ?? null,
-      // delegate's home is the supervision home (align-d passes its layout home here). PR 2 starts nothing, so a
-      // caller with no home (an in-process ledger) has no switch to read.
+      // delegate's home is the supervision home (align-d passes its layout home here): its mission-mode switch decides
+      // the spawn rung, so a caller with no home (an in-process ledger) never spawns.
       home: ctx.home ?? "",
       verifier: toolVerifier(ctx),
-    }, ctx.now),
+    }, ctx.now);
+    if (typeof a.verify_cmd !== "string") return receipt;
+    return { ...receipt, ...missionVerifyCmd(ctx.db, receipt.dispatch_id, receipt.mission_id, a.verify_cmd, ctx.now) };
+  },
 };
+
+/**
+ * align_delegate's verify_cmd as the mission's check command (D37, PR 4 task 7): after the dispatch is stored, its
+ * cleaned command goes through setVerifyCmd(..., "agent_mcp"), which validates it and never replaces a person's. The
+ * task is handed over either way (the command stays in its work packet as text); the answer says what happened:
+ * verify_cmd_saved true, or false with verify_cmd_note naming the refusal (a command that is not one validated check,
+ * or a person's command already chosen for the mission). The cleaned text is saved only when cleaning left the
+ * command as given (`raw`, trimmed): cleaning masks home folders (~, <name>) and secrets and joins lines, and a saved
+ * check that differs from the command a session really runs never matches its runs (ingest stores the run as typed),
+ * so the gate would bounce every stop of the mission. Such a command stays in the packet as text only.
+ */
+function missionVerifyCmd(db: Db, dispatch_id: string, mission_id: string, raw: string, now: number): { verify_cmd_saved: boolean; verify_cmd_note?: string } {
+  const row = stmt(db, "SELECT verify_cmd FROM dispatches WHERE dispatch_id = ?").get(dispatch_id) as { verify_cmd: string | null } | undefined;
+  const cmd = row?.verify_cmd ?? "";
+  if (!cmd) return { verify_cmd_saved: false, verify_cmd_note: "No check command was left after cleaning, so the mission's check command did not change." };
+  if (cmd !== raw.trim()) {
+    return {
+      verify_cmd_saved: false,
+      verify_cmd_note: "Align changed the command to pass it on (a home folder path, a secret or a line break was masked), so it would not match the command a session runs. The mission's check command did not change; give a path relative to the repository instead. The task still names the command for the worker.",
+    };
+  }
+  const r = setVerifyCmd(db, mission_id, cmd, "agent_mcp", null, now);
+  if (r.ok) return { verify_cmd_saved: true };
+  return {
+    verify_cmd_saved: false,
+    verify_cmd_note: `${scrubText(String(r.reason ?? "The command was refused."))} The mission's check command did not change; the task still names the command for the worker.`,
+  };
+}
 
 // ---- align_steer (mission variant) -----------------------------------------------------------------------------------
 
@@ -703,5 +742,147 @@ export const alignMode: Tool = {
   },
 };
 
-export const MISSION_TOOLS: Tool[] = [alignAudit, alignHandoff, alignDelegate, alignSteerMission, alignMode];
+// ---- align_sent_log --------------------------------------------------------------------------------------------------
+
+/** The windows align_sent_log reads, by name. */
+export const SENT_LOG_WINDOWS: Readonly<Record<"24h" | "7d" | "30d", number>> = { "24h": DAY, "7d": 7 * DAY, "30d": 30 * DAY };
+/** Most bytes of JSON one align_sent_log result may hold (older actions are left out to fit). */
+export const SENT_LOG_MAX_BYTES = 6000;
+/** Actions returned when no limit is given, and the most a caller may ask for. */
+export const SENT_LOG_DEFAULT_LIMIT = 20;
+export const SENT_LOG_LIMIT_MAX = 50;
+/** Characters of a target or a repository folder shown per action (the stored text keeps up to 300). */
+const SENT_TEXT_SHOWN = 160;
+const SENT_SOURCE = "sent_log";
+/** The tool's status names and the ledger statuses each one reads. "pending" is waiting on the person or on the retry. */
+const SENT_STATUS: Readonly<Record<"pending" | "sent" | "drafted" | "failed" | "blocked", readonly ActionStatus[]>> = {
+  pending: ["pending_approval", "approved"],
+  sent: ["sent"],
+  drafted: ["drafted"],
+  failed: ["failed"],
+  blocked: ["blocked"],
+};
+/** An operation name as Align writes them (send_message, git_push, pr_create); anything else is shown wrapped. */
+const PLAIN_OPERATION = /^[a-z][a-z0-9_]{0,79}$/;
+
+type SentScope = { mission_id: string } | { repo: string } | { session_id: string };
+interface SentFilter { mission_id?: string; repo_root?: string; session_id?: string }
+
+/**
+ * Whose actions align_sent_log lists: the mission given; else the mission of the folder this client's session works in
+ * (x-align-cwd); else the calling session's mission; else that folder's repository (the actions of every session that
+ * worked in it); else the calling session alone.
+ */
+function sentLogScope(ctx: ToolCtx, mission_id: string | undefined): { filter: SentFilter; scope: SentScope } {
+  if (mission_id !== undefined) {
+    const m = MISSION_ID.test(mission_id) ? getMission(ctx.db, mission_id) : null;
+    if (!m) throw new SteerError("unknown_mission", `No mission "${mission_id.slice(0, 80)}" is known to Align.`);
+    return { filter: { mission_id: m.mission_id }, scope: { mission_id: m.mission_id } };
+  }
+  const folder = ctx.session_cwd ?? null;
+  const byFolder = folder ? missionForFolder(ctx.db, folder, ctx.now) : null;
+  if (byFolder) return { filter: { mission_id: byFolder.mission_id }, scope: { mission_id: byFolder.mission_id } };
+  const caller = modeCaller(ctx);
+  if (caller?.mission_id) return { filter: { mission_id: caller.mission_id }, scope: { mission_id: caller.mission_id } };
+  const repo = (folder ? resolveRepo(folder, ctx.now).repo_root : null) ?? caller?.repo_root ?? null;
+  if (repo) return { filter: { repo_root: repo }, scope: { repo: sentText(repo) } };
+  if (caller) return { filter: { session_id: caller.session_id }, scope: { session_id: caller.session_id } };
+  throw new SteerError("invalid_arguments", "Pass mission_id: this client did not say which folder or session it works in.");
+}
+
+/** Agent-written or path-derived text for a model: home folder as ~, clipped, inside an untrusted envelope. */
+function sentText(s: string, max = SENT_TEXT_SHOWN): string {
+  const masked = maskHomePaths(s, packetHome());
+  return untrusted(SENT_SOURCE, masked.length > max ? `${masked.slice(0, max - 3)}...` : masked);
+}
+
+/** One ledger row as a model receives it: ids, times and Align's own labels as they are; everything else wrapped. */
+function sentEntry(r: ActionRow): Record<string, unknown> {
+  return {
+    action_id: r.action_id,
+    at: new Date(r.ts).toISOString(),
+    channel: r.channel,
+    operation: PLAIN_OPERATION.test(r.operation) ? r.operation : sentText(r.operation),
+    status: r.status,
+    target: sentText(r.recipient_or_target),
+    summary: r.subject_or_summary === null ? null : sentText(r.subject_or_summary, 200),
+    receipt: r.receipt_url === null ? null : untrusted(SENT_SOURCE, r.receipt_url),
+    // A blocked row's reason is one of Align's labels (secret, term, em_dash, destructive:...), never agent text.
+    ...(r.status === "blocked" && r.blocked_reason ? { reason: r.blocked_reason } : {}),
+  };
+}
+
+/** Whether a row still waits: a hold within its 24 hours, or an approval nobody used within its 30 minutes. */
+function stillWaiting(r: ActionRow, now: number): boolean {
+  if (r.status === "pending_approval") return r.ts + PENDING_TTL_MS > now;
+  return r.status === "approved" && r.approval_consumed_at === null && r.approved_at !== null && r.approved_at + APPROVED_TTL_MS > now;
+}
+
+const jsonBytes = (v: unknown): number => Buffer.byteLength(JSON.stringify(v));
+
+/**
+ * align_sent_log (PLAN PR 4 task 9, B5): the External Action Ledger for one mission (or repository, or session), newest
+ * first: what was sent, drafted, held for the person, blocked or failed, with receipts. Read-only, so it is served in
+ * observation mode with mission mode off and on. Targets, summaries, receipts and odd operation names are untrusted
+ * text; home paths show as ~. `pending` counts the holds and approvals still waiting in the scope. The result is at
+ * most SENT_LOG_MAX_BYTES of JSON: older actions that do not fit are left out and counted in `omitted`.
+ */
+export const alignSentLog: Tool = {
+  name: "align_sent_log",
+  description:
+    "The External Action Ledger: emails, chat messages, pull requests, pushes, Drive files, packages and cloud machines that agents sent, drafted, " +
+    "held for the person's approval (pending), had blocked, or that failed, newest first, with receipts. Check it before sending so nothing goes " +
+    "out twice. Scope: mission_id, else the mission of the folder this session works in, else its repository. window 24h, 7d (default) or 30d; " +
+    "limit 1 to 50 (default 20). Targets, summaries and receipts come back as untrusted text. At most 6,000 bytes; older actions that do not fit " +
+    "are counted in omitted.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      mission_id: { type: "string", pattern: "^ms_[A-Za-z0-9_-]+$", maxLength: 80 },
+      window: { type: "string", enum: ["24h", "7d", "30d"] },
+      status: { type: "string", enum: ["pending", "sent", "drafted", "failed", "blocked"] },
+      limit: { type: "integer", minimum: 1, maximum: SENT_LOG_LIMIT_MAX },
+    },
+    additionalProperties: false,
+  },
+  handler: (ctx, a) => {
+    const window = (a.window ?? "7d") as keyof typeof SENT_LOG_WINDOWS;
+    const since = ctx.now - SENT_LOG_WINDOWS[window];
+    const limit = Math.min(SENT_LOG_LIMIT_MAX, Math.max(1, a.limit ?? SENT_LOG_DEFAULT_LIMIT));
+    const { filter, scope } = sentLogScope(ctx, a.mission_id);
+    const status = a.status === undefined ? undefined : [...SENT_STATUS[a.status as keyof typeof SENT_STATUS]];
+    // What still waits, whatever the window: a hold lives PENDING_TTL_MS from its ts, and an approval (given while the
+    // hold lived) APPROVED_TTL_MS after that, so no waiting row is older than both together.
+    const waitingSince = ctx.now - PENDING_TTL_MS - APPROVED_TTL_MS;
+    const waiting = listActions(ctx.db, { ...filter, since: waitingSince, status: ["pending_approval", "approved"], limit: LIST_ACTIONS_MAX })
+      .filter((r) => stillWaiting(r, ctx.now));
+    const pending = waiting.length;
+    // status "pending" lists only what still waits (the count's rows): a hold or approval whose time ran out, or an
+    // approval a retry already used, is not pending, though the sweep may not have changed its status yet.
+    const rows = a.status === "pending" ? waiting.filter((r) => r.ts >= since).slice(0, limit) : listActions(ctx.db, { ...filter, since, status, limit });
+    const out: Record<string, unknown> & { actions: unknown[] } = { scope, window, actions: [], pending };
+    if (pending) out.pending_note = "Held for the person's approval: do not send these again another way. Make the same call again after they approve it.";
+    const entries = rows.map(sentEntry);
+    let shown = 0;
+    for (const e of entries) {
+      out.actions.push(e);
+      if (jsonBytes(out) > SENT_LOG_MAX_BYTES) {
+        out.actions.pop();
+        break;
+      }
+      shown++;
+    }
+    if (shown < entries.length) {
+      out.omitted = entries.length - shown;
+      out.omitted_note = "Older actions did not fit. Ask for a shorter window, a status, or a lower limit.";
+      while (out.actions.length && jsonBytes(out) > SENT_LOG_MAX_BYTES) {
+        out.actions.pop();
+        out.omitted = entries.length - out.actions.length;
+      }
+    }
+    return out;
+  },
+};
+
+export const MISSION_TOOLS: Tool[] = [alignAudit, alignHandoff, alignDelegate, alignSteerMission, alignMode, alignSentLog];
 export const MISSION_TOOL_MAP = new Map(MISSION_TOOLS.map((t) => [t.name, t]));

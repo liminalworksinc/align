@@ -30,9 +30,9 @@ export type RemoteKind = "slack" | "teams" | "telegram";
 export type ApprovalMethod = "touch_id" | "tty_ed25519" | "remote_token";
 
 export type RelaxKind = "mission_pass" | "mode_relax" | "boundary_remove" | "action_approve" | "fleet_resume" | "cli_override";
-export type CliOverrideCommand = "mission_enable" | "lane_land_unverified" | "lane_drop_force" | "clean_caches" | "clean_archive"
+export type CliOverrideCommand = "mission_enable" | "lane_land_unverified" | "lane_land_locked" | "lane_drop_force" | "clean_caches" | "clean_archive"
   | "update_post_pr" | "audit_post_pr" | "remote_setup" | "failover_auto_on" | "verify_cmd_set" | "supervise_uninstall"
-  | "supervise_rollback_legacy" | "supervise_install_change";
+  | "supervise_rollback_legacy" | "supervise_install_change" | "budget_resume";
 export interface RelaxRequest { readonly kind: RelaxKind; readonly what: string; readonly statement: string }
 export interface ConfirmedRelax { readonly method: ApprovalMethod; readonly payload: string; readonly signature: string; readonly decided_at: number }
 export type ConfirmRefusal = "not_person" | "not_enrolled" | "unsupported_platform" | "cancelled" | "expired" | "invalid" | "helper_outdated";
@@ -445,6 +445,11 @@ const OVERRIDE_LABELS: Readonly<Partial<Record<CliOverrideCommand, string>>> = {
   supervise_uninstall: "align supervise uninstall",
   supervise_rollback_legacy: "align supervise rollback-legacy",
   supervise_install_change: "align supervise install",
+  lane_land_unverified: "align lane land --unverified",
+  lane_land_locked: "align lane land",
+  lane_drop_force: "align lane drop --force",
+  verify_cmd_set: "align lane create --verify",
+  budget_resume: "align supervise control",
 };
 
 /** The command a request is for, as the person typed it, for the person-only and needs-your-key sentences. */

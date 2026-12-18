@@ -38,11 +38,13 @@ import {
 import { buildHandoff, homeless, materializeHandoff, packetHome, readPacket, type HandoffPacketV1 } from "./engine/handoff.ts";
 import { harnessLabel } from "./engine/mailbox.ts";
 import { DEFERRED_DISPATCH_TTL_MS } from "./engine/mc-thresholds.ts";
+import { SPAWN_NEEDS_PUSH_TEXT, SPAWN_PUSH_STEPS_TEXT } from "./engine/dispatch.ts";
+import { effectiveVerifySource, verifySourceLabel } from "./engine/verify-gate.ts";
 import {
   archiveMission, getMission, LIVE_STATUSES, listMissions, MISSION_ID, MISSION_LIVE_WINDOW_MS, missionForFolder, type MissionRow, type MissionSummary,
 } from "./engine/missions.ts";
 import { writeAtomic } from "./install/fsx.ts";
-import { mcpProfileStatus, planMcpProfile, type McpProfile, type McpProfilePlan, type RegistrationProfile } from "./install/unified.ts";
+import { installedServiceWake, mcpProfileStatus, planMcpProfile, type McpProfile, type McpProfilePlan, type RegistrationProfile } from "./install/unified.ts";
 import type { McIo } from "./mc-cli.ts";
 import { requirePersonFor } from "./mc-person.ts";
 import {
@@ -83,6 +85,11 @@ export interface MissionDeps {
   verifier?: ProofVerifier;
   /** Wall clock for the time spent in the approval window (default Date.now). */
   clock?: () => number;
+  /**
+   * align mission status and enable: whether the installed align-d runs with active push, which the spawn rung needs
+   * besides --allow-spawn (default installedServiceWake of the home; null: not known).
+   */
+  serviceWake?: () => boolean | null;
   /** align mission pass: the platform (default process.platform; tests pass win32). */
   platform?: NodeJS.Platform;
 }
@@ -90,12 +97,15 @@ export interface MissionDeps {
 export const MISSION_USAGE = `usage: align mission enable | disable | status | list | show <mission id> | archive <mission id>
        | pass <mission id> <1h..24h|off>
 
-  enable [--allow-software-key]
+  enable [--allow-spawn] [--allow-software-key]
                           turn mission mode on: Align's MCP registrations offer your coding apps the mission tools
                           (a person only, confirmed with their approval key; on Linux with no key yet,
-                          --allow-software-key sets one up)
+                          --allow-software-key sets one up); --allow-spawn also lets Align start new worker sessions,
+                          each in a lane of its own, for tasks no open session can take, while Align's background
+                          service runs with --wake; enable without it turns that off again
   disable                 turn mission mode off and switch the registrations back to the default tools
-  status                  whether mission mode is on, and which MCP registrations carry the mission tools
+  status                  whether mission mode is on, whether Align may start worker sessions, and which MCP
+                          registrations carry the mission tools
   list [--all] [--json]   missions with activity in the last 7 days, newest first; --all adds older and archived ones
   show <mission id> [--json]
                           one mission: sessions per coding app, the last check, open items, delegated tasks and model
@@ -211,6 +221,12 @@ function status(home: string, env: NodeJS.ProcessEnv, deps: MissionDeps, io: McI
   } else if (mode) lines.push(`Mission mode: ${mode.enabled ? "on" : "off"}, since ${when(mode.changed_at)}.`);
   else if (fs.lstatSync(file, { throwIfNoEntry: false })) lines.push(`Mission mode: off. The switch file ${plain(file)} is not valid, so Align treats mission mode as off.`);
   else lines.push("Mission mode: off (it has not been turned on).");
+  // Whether align-d may start worker sessions (spawnAllowed): only while the switch is on with a proof that covers
+  // allow_spawn as the file holds it (a proof checked against the file's own allow_spawn, so a hand-edited true is off).
+  // Printed after the registrations, so the first two lines stay the switch and the install, as before PR 4.
+  const spawnLine = proven && mode?.allow_spawn
+    ? `Starting worker sessions: allowed. Align may start a worker in a new lane when no open session can take a task.${spawnPushNote(home, deps)}`
+    : `Starting worker sessions: not allowed.${proven ? " align mission enable --allow-spawn allows it." : ""}`;
   // B10 rule 1: repeated while Mission Control's approval key (<home>/approvals, D32) is stored without a passphrase.
   // A read only check: it never creates the approvals folder or a store.
   const keyLine = approvalKeyWithoutPassphrase(home) ? [KEY_WITHOUT_PASSPHRASE_TEXT] : [];
@@ -218,7 +234,7 @@ function status(home: string, env: NodeJS.ProcessEnv, deps: MissionDeps, io: McI
   try {
     plan = mcpProfileStatus(home, env);
   } catch (err) {
-    lines.push(`Could not read the Align install record: ${plain((err as Error).message)}`, ...keyLine);
+    lines.push(`Could not read the Align install record: ${plain((err as Error).message)}`, spawnLine, ...keyLine);
     io.out(`${lines.join("\n")}\n`);
     return 1;
   }
@@ -228,7 +244,7 @@ function status(home: string, env: NodeJS.ProcessEnv, deps: MissionDeps, io: McI
   if (off.length) lines.push(`${names(off)} ${off.length === 1 ? "does" : "do"} not match mission mode. Run align mission ${want === "mission" ? "enable" : "disable"} again to switch ${off.length === 1 ? "it" : "them"}.`);
   const broken = plan.registrations.filter((r) => r.profile === "changed" || r.profile === "unreadable");
   if (broken.length) lines.push("align supervise doctor shows what changed.");
-  lines.push(...keyLine);
+  lines.push(spawnLine, ...keyLine);
   io.out(`${lines.join("\n")}\n`);
   return 0;
 }
@@ -253,7 +269,7 @@ function revokeEnableProofs(home: string, io: McIo): void {
 }
 
 /** Write the switch (with the enable's confirmation id, or null for a disable) and switch every registration. */
-function switchMode(enable: boolean, home: string, env: NodeJS.ProcessEnv, deps: MissionDeps, io: McIo, proof: string | null): number {
+function switchMode(enable: boolean, home: string, env: NodeJS.ProcessEnv, deps: MissionDeps, io: McIo, proof: string | null, allowSpawn = false): number {
   const target: McpProfile = enable ? "mission" : null;
   const write = deps.write ?? defaultWrite;
   const now = (deps.now ?? Date.now)();
@@ -277,7 +293,7 @@ function switchMode(enable: boolean, home: string, env: NodeJS.ProcessEnv, deps:
     io.out(`Mission mode is already off.\n${plan.registrations.length ? "Every MCP registration already offers the default tools.\n" : ""}`);
     return 0;
   }
-  const writeSwitch = () => setMissionMode(home, enable, now, write, enable ? proof : null);
+  const writeSwitch = () => setMissionMode(home, enable, now, write, enable ? proof : null, enable && allowSpawn);
   const writeRegistrations = plan.writes.map((w) => () => {
     const cur = current(w.file);
     if (!cur || !cur.bytes.equals(w.before)) throw new Error(`${w.file} changed while Align was switching it.`);
@@ -296,7 +312,7 @@ function switchMode(enable: boolean, home: string, env: NodeJS.ProcessEnv, deps:
   const want: RegistrationProfile = enable ? "mission" : "default";
   const switched = plan.registrations.filter((r) => r.profile !== want && r.profile !== "missing");
   const missing = plan.registrations.filter((r) => r.profile === "missing");
-  const lines = [enable ? "Mission mode is on." : "Mission mode is off."];
+  const lines = [enable ? (allowSpawn ? `Mission mode is on, and Align may start worker sessions in new lanes.${spawnPushNote(home, deps)}` : "Mission mode is on.") : "Mission mode is off."];
   const tools = enable ? "the mission tools" : "the default tools";
   if (!plan.installed) lines.push("No Align background service install was found (align supervise install), so no MCP registration was switched.");
   else if (switched.length) lines.push(`Switched ${switched.length} MCP ${switched.length === 1 ? "registration" : "registrations"} to ${tools}: ${names(switched)}.`, "Restart open coding sessions to load the change.");
@@ -304,6 +320,26 @@ function switchMode(enable: boolean, home: string, env: NodeJS.ProcessEnv, deps:
   if (missing.length) lines.push(`Not registered any more, left as is: ${names(missing)}.`);
   io.out(`${lines.join("\n")}\n`);
   return 0;
+}
+
+/**
+ * The spawn rung's other condition, after a line that says spawning is allowed: align-d must run with active push on.
+ * The installed service's command line tells (installedServiceWake): off says Align starts none and how to turn it on
+ * (dispatch.ts SPAWN_NEEDS_PUSH_TEXT, the text a deferred delegate gives too); not known names the condition and the
+ * same steps (SPAWN_PUSH_STEPS_TEXT: an installed service is uninstalled before install --wake); on adds nothing.
+ */
+function spawnPushNote(home: string, deps: MissionDeps): string {
+  let wake: boolean | null = null;
+  try {
+    wake = (deps.serviceWake ?? (() => installedServiceWake(home)))();
+  } catch {
+    wake = null;
+  }
+  if (wake === true) return "";
+  if (wake === false) return `\n${SPAWN_NEEDS_PUSH_TEXT}`;
+  // Not known: an install record whose service file is gone or unreadable reads the same as no install, and an
+  // installed service cannot be installed again over itself (installUnified refuses), so the steps are named for both.
+  return ` It does so only while Align's background service runs with --wake, and Align cannot tell whether it does. ${SPAWN_PUSH_STEPS_TEXT} With no service at all: run align supervise up --wake, or align supervise install --wake.`;
 }
 
 /**
@@ -362,21 +398,31 @@ export async function missionCommand(argv: readonly string[], env: NodeJS.Proces
     return archiveCommand(home, ids[0], now, io);
   }
   if (sub !== "enable" && sub !== "disable" && sub !== "status") return usage(`Unknown mission command: ${plain(sub).slice(0, 40)}.`);
-  // enable takes --allow-software-key once, as the other commands that ask for the approval key do (Linux, no key yet).
-  const softwareKey = sub === "enable" && args[0] === "--allow-software-key";
-  if (softwareKey) args.shift();
-  if (args.length) return usage(`align mission ${sub} takes no ${args[0].startsWith("-") ? "options" : "arguments"} in this build (got ${plain(args[0]).slice(0, 40)}).`);
+  // enable takes --allow-software-key once, as the other commands that ask for the approval key do (Linux, no key yet),
+  // and --allow-spawn once (PR 4, D17), in either order.
+  let softwareKey = false;
+  let allowSpawn = false;
+  while (sub === "enable" && args.length && (args[0] === "--allow-software-key" || args[0] === "--allow-spawn")) {
+    const flag = args.shift()!;
+    if (flag === "--allow-software-key" ? softwareKey : allowSpawn) return usage(`${flag} was given twice.`);
+    if (flag === "--allow-software-key") softwareKey = true;
+    else allowSpawn = true;
+  }
+  if (args.length) return usage(`align mission ${sub} takes no ${args[0].startsWith("-") ? "options" : "arguments"}${sub === "enable" ? " but --allow-spawn and --allow-software-key" : ""} (got ${plain(args[0]).slice(0, 40)}).`);
   const home = layout(env.ALIGN_HOME ? path.resolve(env.ALIGN_HOME) : undefined).home;
   if (sub === "status") return status(home, env, deps, io);
   if (sub === "enable") {
     requirePersonFor("align mission enable", env, deps.personPresent);
-    return await enableMode(home, env, deps, io, softwareKey);
+    return await enableMode(home, env, deps, io, softwareKey, allowSpawn);
   }
   return switchMode(false, home, env, deps, io, null);
 }
 
 /** The window's question for align mission enable. */
 const ENABLE_STATEMENT = "Turn on mission mode? Your coding apps get the mission tools, so agents can steer each other's sessions and hand them tasks.";
+/** The window's question for align mission enable --allow-spawn: spawning starts paid sessions, so it says so. */
+const ENABLE_SPAWN_STATEMENT =
+  "Turn on mission mode and let Align start worker sessions? Agents can steer each other's sessions and hand them tasks, and Align may start a new paid coding session in a lane of its own for a task no open session can take.";
 
 /** The cli_override `what` an enable confirmation signs (D34). */
 function enableWhat(home: string, allow_spawn: boolean): string {
@@ -407,11 +453,13 @@ function enabledWithProof(home: string, mode: MissionModeV1 | null, verifier: Pr
 }
 
 /**
- * align mission enable (D34): plan the switch (refusing before any window when a registration cannot be switched),
- * then ask for the person's signed confirmation, record and bind it in the ledger, and write the switch with its id.
- * A switch that is already on with a proof that verifies, and registrations that already match, need no window.
+ * align mission enable [--allow-spawn] (D34, D17): plan the switch (refusing before any window when a registration
+ * cannot be switched), then ask for the person's signed confirmation, record and bind it in the ledger, and write the
+ * switch with its id. The confirmation's sha256 is missionEnableSha256(allowSpawn), so a proof for a plain enable never
+ * covers a switch whose allow_spawn reads true. A switch that is already on without spawning, with a proof that
+ * verifies, and registrations that already match, need no window for a plain enable; --allow-spawn always asks.
  */
-async function enableMode(home: string, env: NodeJS.ProcessEnv, deps: MissionDeps, io: McIo, allowSoftwareKey: boolean): Promise<number> {
+async function enableMode(home: string, env: NodeJS.ProcessEnv, deps: MissionDeps, io: McIo, allowSoftwareKey: boolean, allowSpawn = false): Promise<number> {
   const now = (deps.now ?? Date.now)();
   let plan: McpProfilePlan;
   try {
@@ -423,12 +471,13 @@ async function enableMode(home: string, env: NodeJS.ProcessEnv, deps: MissionDep
   const ownVerifier = deps.verifier ? null : v3ProofVerifier(home, deps.now ? { now: deps.now } : {});
   const verifier = deps.verifier ?? ownVerifier!;
   try {
-    if (!plan.writes.length && enabledWithProof(home, readMissionMode(home), verifier)) {
+    const stored = readMissionMode(home);
+    if (!allowSpawn && !plan.writes.length && stored?.allow_spawn === false && enabledWithProof(home, stored, verifier)) {
       io.out(`Mission mode is already on.\n${plan.registrations.length ? "Every MCP registration already offers the mission tools.\n" : ""}`);
       return 0;
     }
     const port = deps.approvalPort ?? v3ApprovalPort(env, { allowSoftwareKey, ...(deps.now ? { now: deps.now } : {}) });
-    const request = { kind: "cli_override", what: enableWhat(home, false), statement: ENABLE_STATEMENT } as const;
+    const request = { kind: "cli_override", what: enableWhat(home, allowSpawn), statement: allowSpawn ? ENABLE_SPAWN_STATEMENT : ENABLE_STATEMENT } as const;
     // Refused (not a person, or Windows) before anything is written.
     confirmPreflight(env, port, request);
     // The ledger records the confirmation; the supervision home is created private when it does not exist yet.
@@ -445,7 +494,7 @@ async function enableMode(home: string, env: NodeJS.ProcessEnv, deps: MissionDep
     } finally {
       db.close();
     }
-    const code = switchMode(true, home, env, deps, io, proof);
+    const code = switchMode(true, home, env, deps, io, proof, allowSpawn);
     // The switch was put back as it was, so the approval just spent must not stay the newest enable: align-d reads the
     // switch as on only while its proof is the newest one (missionModeCheck), and a switch that was on still names the
     // proof before this one.
@@ -690,13 +739,14 @@ function showCommand(sup: string, mission_id: string, json: boolean, now: number
     // Read on their own, not from the newest 10 tasks above: newer tasks on the mission must never hide a mismatch.
     const mismatches = withDispatches ? (stmt(db, dispatchSql(" AND d.mismatch = 1")).all(mission_id) as unknown as DispatchRow[]) : [];
     const shown = currentPacket(db, mission_id, now, home);
+    const checkSource = m.verify_cmd ? verifySourceOf(db, sup, mission_id, deps) : null;
     const lastActive = byHarness.reduce((n, h) => Math.max(n, Number(h.last) || 0), 0) || null;
     const isLive = (s: { status: string; last_active_at: number }) => LIVE_STATUSES.includes(s.status) && s.last_active_at >= now - MISSION_LIVE_WINDOW_MS;
     if (json) {
       io.out(`${JSON.stringify({
         mission: {
           mission_id: m.mission_id, title: m.title, status: m.status, repo_root: m.repo_root, git_branch: m.git_branch, project_id: m.project_id,
-          verify_cmd: m.verify_cmd, created_at: isoOf(m.created_at), updated_at: isoOf(m.updated_at), last_active_at: isoOf(lastActive),
+          verify_cmd: m.verify_cmd, verify_cmd_source: checkSource, created_at: isoOf(m.created_at), updated_at: isoOf(m.updated_at), last_active_at: isoOf(lastActive),
         },
         sessions: byHarness.map((h) => ({ harness: h.harness, label: harnessLabel(h.harness), live: Number(h.live ?? 0), total: Number(h.total), last_active_at: isoOf(h.last) })),
         recent_sessions: recent.map((s) => ({ session_id: s.session_id, harness: s.harness, status: s.status, live: isLive(s), model: s.model, last_active_at: isoOf(s.last_active_at) })),
@@ -714,7 +764,7 @@ function showCommand(sup: string, mission_id: string, json: boolean, now: number
     }
     const lines = [`${missionLine(m)}  ${m.mission_id}`];
     if (m.repo_root) lines.push(`  repository: ${plain(homeless(m.repo_root, home))}${m.git_branch ? `, branch ${plain(m.git_branch)}` : ""}`);
-    if (m.verify_cmd) lines.push(`  check command: ${preview(m.verify_cmd, 200)}`);
+    if (m.verify_cmd) lines.push(`  check command: ${preview(m.verify_cmd, 200)}${checkSource ? ` (${checkSource})` : ""}`);
     lines.push(lastActive ? `  last activity: ${when(lastActive)} (${ago(now - lastActive)})` : "  no session activity yet");
     lines.push("", "Sessions:");
     if (!byHarness.length) lines.push("  none yet");
@@ -755,6 +805,28 @@ function showCommand(sup: string, mission_id: string, json: boolean, now: number
     return 0;
   } finally {
     db?.close();
+  }
+}
+
+/**
+ * Who chose the mission's check command, as align mission show says it (verifySourceLabel of the effective source: a
+ * person's command whose proof does not verify reads as chosen by an agent, D37). Null on a ledger from before PR 4.
+ */
+function verifySourceOf(db: Db, sup: string, mission_id: string, deps: MissionDeps): ReturnType<typeof verifySourceLabel> {
+  let row: { mission_id: string; verify_cmd: string | null; verify_cmd_set_by: string | null; verify_cmd_proof_id: string | null } | undefined;
+  try {
+    row = stmt(db, "SELECT mission_id, verify_cmd, verify_cmd_set_by, verify_cmd_proof_id FROM missions WHERE mission_id = ?").get(mission_id) as typeof row;
+  } catch {
+    return null;
+  }
+  if (!row) return null;
+  const own = deps.verifier ? null : v3ProofVerifier(sup, deps.now ? { now: deps.now } : {});
+  try {
+    return verifySourceLabel(effectiveVerifySource(db, row, deps.verifier ?? own!));
+  } catch {
+    return null;
+  } finally {
+    own?.close();
   }
 }
 
