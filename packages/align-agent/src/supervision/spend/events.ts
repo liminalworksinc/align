@@ -44,6 +44,8 @@ export interface SessionEvent {
   ts: string | null;
   /** A subagent conversation's parent session: its folder is used when the subagent's own is unknown. */
   parent_session_id?: string | null;
+  /** The model the session runs, when the transcript names it (Codex rollouts). */
+  model?: string | null;
 }
 
 export interface GapEvent {

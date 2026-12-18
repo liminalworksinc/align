@@ -8,6 +8,12 @@
 // deadline. Rows already in the ledger are never counted twice (request_key lookup).
 //
 // Every threshold comes from mc-thresholds.ts. A v13 ledger works: v14 tables and columns are checked before use.
+//
+// With a mission (input.mission, align audit --mission), every spend, waste and shipped figure counts only the
+// sessions whose sessions.mission_id is that mission: ledger queries take a `session_id IN (that mission's sessions)`
+// clause, spend comes from raw spend_events (the daily rollups have no session), and transcript rows read during the
+// audit count only when their session is one of the mission's. Focus targets are left out (they are shares of all
+// spend), and disk space and temp folder burn still cover the whole machine.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -26,6 +32,7 @@ import { isPollingCommand } from "./commands.ts";
 import {
   BLOAT_TOKENS, BLOAT_TRANSCRIPT_BYTES, EXPLORATION_FRONTIER_USD, POLL_ALERT, TEMP_BURN_USD_PER_DAY, THRASH_ALERT,
 } from "./mc-thresholds.ts";
+import { MISSION_ID } from "./missions.ts";
 import { cacheRoots, latestResourcesSnapshot, scanCachesOn, TEMP_BURN_WINDOW_MS, TempBurnTally, type CacheScan, type ResourcesSnapshot } from "./resources.ts";
 import { loadPolicy, rawCompleteSince, type RetentionPolicy } from "./retention.ts";
 
@@ -67,6 +74,11 @@ export interface AuditInput {
    * there is nothing to read), so a progress line can say what is running.
    */
   stage?: (stage: AuditStage) => void;
+  /**
+   * Count only this mission's sessions (an "ms_" id). The ledger must have missions (auditMissionOf finds the row);
+   * runAudit throws when it has none.
+   */
+  mission?: string;
 }
 
 /** What the audit is doing: reading the ledger and listing files, reading transcripts, or adding up the results. */
@@ -147,9 +159,19 @@ export interface RepoOutcome {
   last_activity: string;
 }
 
+/** The mission an audit was limited to. */
+export interface AuditMission {
+  id: string;
+  title: string;
+  /** Sessions the ledger holds for this mission, at any time. */
+  sessions: number;
+}
+
 export interface AuditReport {
   version: 1;
   window: { key: string; from: string; to: string };
+  /** Present only when the audit was limited to one mission (align audit --mission). */
+  mission?: AuditMission;
   mode: "hot" | "hot+delta" | "cold";
   coverage: {
     harnesses: string[];
@@ -267,6 +289,18 @@ function columnsOf(db: Db, table: string): Set<string> {
   } catch {
     return new Set();
   }
+}
+
+/**
+ * A mission's row for an audit, or null when the ledger has no such mission. A ledger from before missions (no missions
+ * table, or no sessions.mission_id column) has none, so this never touches a table or column the ledger lacks.
+ */
+export function auditMissionOf(db: Db, mission_id: string): AuditMission | null {
+  if (!MISSION_ID.test(mission_id) || !hasTable(db, "missions") || !hasTable(db, "sessions") || !columnsOf(db, "sessions").has("mission_id")) return null;
+  const m = stmt(db, "SELECT mission_id, title FROM missions WHERE mission_id = ?").get(mission_id) as { mission_id: string; title: string } | undefined;
+  if (!m) return null;
+  const n = stmt(db, "SELECT COUNT(*) AS n FROM sessions WHERE mission_id = ?").get(mission_id) as { n: unknown };
+  return { id: m.mission_id, title: String(m.title), sessions: num(n.n) };
 }
 
 function ledgerCaps(db: Db): Caps {
@@ -609,6 +643,21 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
   const db = deps.db;
   const caps = db ? ledgerCaps(db) : null;
 
+  // A mission audit: every ledger query below gets `inMission(<session column>)` with mArgs as its last parameters.
+  const mission = input.mission != null ? (db ? auditMissionOf(db, input.mission) : null) : null;
+  if (input.mission != null && !mission) throw new Error(`No mission ${input.mission} in this Align ledger.`);
+  const mArgs: string[] = mission ? [mission.id] : [];
+  const inMission = (col: string): string => (mission ? ` AND ${col} IN (SELECT session_id FROM sessions WHERE mission_id = ?)` : "");
+  // The mission's sessions and transcript file names, for transcript rows and files read during the audit.
+  const missionSessions = new Set<string>();
+  const missionTranscripts = new Set<string>();
+  if (db && mission) {
+    for (const r of stmt(db, "SELECT session_id, transcript_path FROM sessions WHERE mission_id = ?").all(mission.id) as { session_id: string; transcript_path: string | null }[]) {
+      missionSessions.add(r.session_id);
+      if (r.transcript_path) missionTranscripts.add(path.basename(r.transcript_path));
+    }
+  }
+
   const projects = new Map<string, string>();
   if (db && caps?.projects) {
     for (const r of db.prepare("SELECT wp.workstream_id AS w, p.label AS label FROM workstream_projects wp JOIN projects p ON p.project_id = wp.project_id").all() as { w: string; label: string }[]) {
@@ -624,10 +673,23 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
   if (db && caps?.spend) {
     const rawQ = (a: number, b: number): [string, unknown[]] => [
       `SELECT harness, model, ${BASIS} AS basis, COUNT(*) AS n, SUM(cost_micros) AS micros, SUM(output_tokens) AS output, SUM(${TOKENS_SQL}) AS tokens
-       FROM spend_events WHERE ts >= ? AND ts < ? GROUP BY 1, 2, 3`,
-      [a, b],
+       FROM spend_events WHERE ts >= ? AND ts < ?${inMission("session_id")} GROUP BY 1, 2, 3`,
+      [a, b, ...mArgs],
     ];
-    const rows = caps.rollupSpend
+    const missionRows = async (): Promise<any[]> => {
+      // Daily rollups have no session, so a mission's totals come from raw spend rows (they never expire), in the
+      // spend pass's bounded slices with a yield after each.
+      const out: any[] = [];
+      for (const [a, b] of spendSlices(db, win.from, win.to)) {
+        const [sql, args] = rawQ(a, b);
+        out.push(...(stmt(db, sql).all(...(args as never[])) as any[]));
+        await yieldNow();
+      }
+      return out;
+    };
+    const rows = mission
+      ? await missionRows()
+      : caps.rollupSpend
       ? windowRows(db, win, undefined, rawQ, (d0, d1) => [
           `SELECT harness, model, ${BASIS} AS basis, SUM(requests) AS n, SUM(micros) AS micros, SUM(output) AS output, SUM(input + output + cache_read + cache_write) AS tokens
            FROM rollup_spend WHERE day >= ? AND day < ? GROUP BY 1, 2, 3`,
@@ -664,12 +726,12 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
              SUM(CASE WHEN ${PROMPT_SQL} > ${BLOAT_TOKENS} THEN 1 ELSE 0 END) AS bloat_requests,
              SUM(CASE WHEN ${PROMPT_SQL} > ${BLOAT_TOKENS} THEN COALESCE(e.cost_micros, 0) ELSE 0 END) AS bloat_micros
       FROM spend_events e ${join ? "LEFT JOIN sessions s ON s.session_id = e.session_id" : ""}
-      WHERE e.ts >= ? AND e.ts < ?
+      WHERE e.ts >= ? AND e.ts < ?${inMission("e.session_id")}
       GROUP BY 1, 2, 3, 4, 5, 6`;
     // One UTC day per query, and a busy day in smaller pieces (spendSlices), with a yield after each.
     for (const [a, b] of spendSlices(db, win.from, win.to)) {
       const day = Math.floor(a / DAY);
-      for (const r of stmt(db, sliceSql).all(a, b) as Record<string, unknown>[]) {
+      for (const r of stmt(db, sliceSql).all(a, b, ...mArgs) as Record<string, unknown>[]) {
         tally.group({
           session_id: (r.session_id as string | null) ?? null,
           harness: String(r.harness),
@@ -715,6 +777,8 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
   toScan = toScan.sort((x, y) => y.mtimeMs - x.mtimeMs || cmpStr(x.path, y.path));
   let scan: ScanResult | null = null;
   const settled: SettledRow[] = [];
+  /** Mission audits: transcript rows read here whose session the ledger does not know (left out). */
+  let unplaced = 0;
   const retracted = new Set<string>();
   if (toScan.length) {
     input.stage?.("transcripts");
@@ -726,9 +790,19 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     // yield every PRICED_ROWS_PER_YIELD rows.
     const settle = scanRowSettler(db && caps?.spend ? db : null, scan, win, now);
     let settledCount = 0;
+    // A mission audit keeps only rows of the mission's sessions; a row whose session the ledger does not know yet
+    // cannot be placed in any mission, and the coverage notes say how many were left out.
+    const known = new Map<string, boolean>();
+    const knownSession = (sid: string): boolean => {
+      let k = known.get(sid);
+      if (k === undefined) known.set(sid, (k = !!(db && caps?.sessions && stmt(db, "SELECT 1 FROM sessions WHERE session_id = ?").get(sid))));
+      return k;
+    };
     for (const r of scan.rows) {
       const s = settle(r);
-      if (s) settled.push(s);
+      if (s && mission && !(s.session_id && missionSessions.has(s.session_id))) {
+        if (!s.session_id || !knownSession(s.session_id)) unplaced++;
+      } else if (s) settled.push(s);
       if (++settledCount % PRICED_ROWS_PER_YIELD === 0) await yieldNow();
     }
     for (const g of scan.retracted) retracted.add(g);
@@ -760,9 +834,9 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
                         ${join ? "COALESCE(e.workstream_id, s.workstream_id)" : "e.workstream_id"} AS workstream_id,
                         e.input_tokens, e.output_tokens, e.cache_read_tokens, e.cache_write_5m, e.cache_write_1h, e.cache_write_unsplit
                  FROM spend_events e ${join ? "LEFT JOIN sessions s ON s.session_id = e.session_id" : ""}
-                 WHERE e.retract_group = ? AND e.ts >= ? AND e.ts < ?`;
+                 WHERE e.retract_group = ? AND e.ts >= ? AND e.ts < ?${inMission("e.session_id")}`;
       for (const g of retracted) {
-        for (const r of stmt(db, q).all(g, win.from, win.to) as Record<string, unknown>[]) {
+        for (const r of stmt(db, q).all(g, win.from, win.to, ...mArgs) as Record<string, unknown>[]) {
           const c = countsFrom(r as never);
           const cost = r.cost_micros == null ? null : num(r.cost_micros);
           tally.row({ harness: String(r.harness), model: String(r.model), cost_micros: cost, counts: c }, -1);
@@ -813,9 +887,11 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
   if (refused.length) notes.push(`${plural(refused.length, "transcript file")} skipped: symbolic links, or files that belong to another user.`);
   if (unreadable.length) notes.push(`${plural(unreadable.length, "transcript file")} could not be read.`);
   if (scan?.gaps) notes.push(`${plural(scan.gaps, "transcript line")} skipped: longer than 512 KiB or not readable.`);
+  if (unplaced) notes.push(`${plural(unplaced, "request")} read from transcripts belong to sessions the Align ledger has not recorded yet, so they cannot be placed in this mission and are not counted.`);
 
   // 4. Focus rows against the person's targets.
-  const targets: FocusTarget[] = db ? readFocusTargets(db) : [];
+  // Targets are shares of all spend, so a mission audit (a part of it) compares none.
+  const targets: FocusTarget[] = db && !mission ? readFocusTargets(db) : [];
   // A target names a key as the text prints it, with dashes folded (foldDashes), so a key copied from the text matches.
   const targetFor = (fk: FocusKey): number | null => targets.find((t) => targetMatches(t.match, fk))?.share ?? null;
   const focusTotal = [...tally.focus.values()].reduce((n, f) => n + Math.max(0, f.micros), 0);
@@ -910,10 +986,10 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
   // 5b. Exploration stretches on frontier models. Read one day of stretches per query, two small queries per stretch.
   if (db && caps?.spans && caps.spend) {
     const groups = new Map<string, { fk: FocusKey; spans: number; micros: number; models: Map<string, number>; savings: DowngradeSavings }>();
-    const spanQ = "SELECT span_id, session_id, repo_root, workstream_id, cost_micros FROM exec_spans WHERE kind = 'exploration' AND cost_micros > ? AND ended_at >= ? AND ended_at < ? AND started_at < ?";
+    const spanQ = `SELECT span_id, session_id, repo_root, workstream_id, cost_micros FROM exec_spans WHERE kind = 'exploration' AND cost_micros > ? AND ended_at >= ? AND ended_at < ? AND started_at < ?${inMission("session_id")}`;
     let seen = 0;
     for (const [a, b] of [...slicesOf(win.from, win.to, AUDIT_SPAN_SLICE_MS), [win.to, Number.MAX_SAFE_INTEGER] as [number, number]]) {
-      const spans = stmt(db, spanQ).all(EXPLORATION_FRONTIER_USD * 1e6, a, b, win.to) as { span_id: string; session_id: string; repo_root: string | null; workstream_id: string; cost_micros: number }[];
+      const spans = stmt(db, spanQ).all(EXPLORATION_FRONTIER_USD * 1e6, a, b, win.to, ...mArgs) as { span_id: string; session_id: string; repo_root: string | null; workstream_id: string; cost_micros: number }[];
       for (const sp of spans) {
         if (++seen % ROWS_PER_YIELD === 0) await yieldNow();
         const dom = stmt(db, "SELECT model, SUM(cost_micros) AS m FROM spend_events WHERE span_id = ? AND cost_micros IS NOT NULL GROUP BY model ORDER BY m DESC, model LIMIT 1").get(sp.span_id) as { model: string; m: number } | undefined;
@@ -965,12 +1041,14 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
       const k = path.basename(p);
       big.set(k, Math.max(big.get(k) ?? 0, size));
     };
+    // A mission audit counts only the mission's sessions' own transcripts (by file name: Codex may have moved one).
+    const ofMission = (p: string): boolean => !mission || missionTranscripts.has(path.basename(p));
     if (db && caps?.tail) {
       for (const r of stmt(db, "SELECT path, size FROM tail_files WHERE parser = 'codex' AND size > ? AND updated_at >= ?").all(BLOAT_TRANSCRIPT_BYTES, win.from) as { path: string; size: number }[]) {
-        bump(r.path, num(r.size));
+        if (ofMission(r.path)) bump(r.path, num(r.size));
       }
     }
-    for (const w of walk) if (w.parser === "codex" && !w.compressed && w.size > BLOAT_TRANSCRIPT_BYTES) bump(w.path, w.size);
+    for (const w of walk) if (w.parser === "codex" && !w.compressed && w.size > BLOAT_TRANSCRIPT_BYTES && ofMission(w.path)) bump(w.path, w.size);
     if (big.size) {
       const largest = Math.max(...big.values());
       leak("context_bloat", "codex-transcripts", {
@@ -1001,16 +1079,16 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
   if (db && caps?.events) {
     const polls = new Map<string, number>();
     const pollQ = `SELECT session_id, target FROM exec_events WHERE ts >= ? AND ts < ? AND kind = 'shell' AND status IN ('ok','error','unconfirmed')
-                     AND (target LIKE '%sleep%' OR target LIKE '%wait%')`;
+                     AND (target LIKE '%sleep%' OR target LIKE '%wait%')${inMission("session_id")}`;
     for (const [a, b] of slicesOf(pollStart, win.to, AUDIT_EVENT_SLICE_MS)) {
-      for (const r of stmt(db, pollQ).all(a, b) as { session_id: string; target: string | null }[]) {
+      for (const r of stmt(db, pollQ).all(a, b, ...mArgs) as { session_id: string; target: string | null }[]) {
         if (isPollingCommand(r.target)) polls.set(r.session_id, (polls.get(r.session_id) ?? 0) + 1);
       }
       await yieldNow();
     }
     if (spanCounts && pollStart > win.from) {
       for (const [a, b] of slicesOf(win.from, pollStart, AUDIT_SPAN_SLICE_MS)) {
-        for (const r of stmt(db, "SELECT session_id, SUM(poll_count) AS n FROM exec_spans WHERE ended_at >= ? AND ended_at < ? AND poll_count > 0 GROUP BY session_id").all(a, b) as { session_id: string; n: number }[]) {
+        for (const r of stmt(db, `SELECT session_id, SUM(poll_count) AS n FROM exec_spans WHERE ended_at >= ? AND ended_at < ? AND poll_count > 0${inMission("session_id")} GROUP BY session_id`).all(a, b, ...mArgs) as { session_id: string; n: number }[]) {
           polls.set(r.session_id, (polls.get(r.session_id) ?? 0) + num(r.n));
         }
         await yieldNow();
@@ -1040,11 +1118,11 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     // session keeps its own counts across slices, so a run that crosses an hour boundary is still one run.
     const runs = new Map<string, { file: string; repo_root: string | null; session_id: string; edits: number; sessions: Set<string> }>();
     const editQ = `SELECT session_id, repo_root, kind, target, is_test FROM exec_events
-                     WHERE ts >= ? AND ts < ? AND ((kind = 'file_edit' AND target IS NOT NULL) OR is_test = 1) AND status IN ('ok','unconfirmed')
+                     WHERE ts >= ? AND ts < ? AND ((kind = 'file_edit' AND target IS NOT NULL) OR is_test = 1) AND status IN ('ok','unconfirmed')${inMission("session_id")}
                      ORDER BY ts, event_id`;
     const bySession = new Map<string, Map<string, number>>();
     for (const [a, b] of slicesOf(editStart, win.to, AUDIT_EVENT_SLICE_MS)) {
-      for (const r of stmt(db, editQ).all(a, b) as { session_id: string; repo_root: string | null; kind: string; target: string | null; is_test: number }[]) {
+      for (const r of stmt(db, editQ).all(a, b, ...mArgs) as { session_id: string; repo_root: string | null; kind: string; target: string | null; is_test: number }[]) {
         if (r.kind === "file_edit" && r.target) {
           let counts = bySession.get(r.session_id);
           if (!counts) bySession.set(r.session_id, (counts = new Map()));
@@ -1064,8 +1142,8 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     }
     if (spanCounts && editStart > win.from) {
       for (const [a, b] of slicesOf(win.from, editStart, AUDIT_SPAN_SLICE_MS)) {
-        for (const r of stmt(db, "SELECT session_id, repo_root, thrashed_file, max_file_edits FROM exec_spans WHERE ended_at >= ? AND ended_at < ? AND max_file_edits >= ? AND thrashed_file IS NOT NULL")
-          .all(a, b, THRASH_ALERT) as { session_id: string; repo_root: string | null; thrashed_file: string; max_file_edits: number }[]) {
+        for (const r of stmt(db, `SELECT session_id, repo_root, thrashed_file, max_file_edits FROM exec_spans WHERE ended_at >= ? AND ended_at < ? AND max_file_edits >= ? AND thrashed_file IS NOT NULL${inMission("session_id")}`)
+          .all(a, b, THRASH_ALERT, ...mArgs) as { session_id: string; repo_root: string | null; thrashed_file: string; max_file_edits: number }[]) {
           const k = `${r.repo_root ?? ""}\u0000${r.thrashed_file}`;
           let run = runs.get(k);
           if (!run) runs.set(k, (run = { file: r.thrashed_file, repo_root: r.repo_root, session_id: r.session_id, edits: 0, sessions: new Set() }));
@@ -1096,9 +1174,9 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     let uncounted = false;
     if (spanCounts) {
       const legacyQ = `SELECT 1 FROM exec_spans WHERE ended_at >= ? AND ended_at < ? AND poll_count = 0 AND max_file_edits = 0
-                         AND stats_json NOT LIKE '%"polls":%' LIMIT 1`;
+                         AND stats_json NOT LIKE '%"polls":%'${inMission("session_id")} LIMIT 1`;
       for (const [a, b] of slicesOf(win.from, Math.max(pollStart, editStart), AUDIT_SPAN_SLICE_MS)) {
-        uncounted = !!stmt(db, legacyQ).get(a, b);
+        uncounted = !!stmt(db, legacyQ).get(a, b, ...mArgs);
         await yieldNow();
         if (uncounted) break;
       }
@@ -1146,7 +1224,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     const shippedQ = `SELECT p.session_id AS session_id, p.repo_root AS repo_root, p.workstream_id AS workstream_id, ${join ? "s.cwd" : "NULL"} AS cwd,
                              p.ended_at AS ended_at, p.status AS status, p.files_edited_json AS files, p.stats_json AS stats, ${ms} AS milestones
                       FROM exec_spans p ${join ? "LEFT JOIN sessions s ON s.session_id = p.session_id" : ""}
-                      WHERE p.ended_at >= ? AND p.ended_at < ? AND p.started_at < ? ORDER BY p.ended_at, p.span_id`;
+                      WHERE p.ended_at >= ? AND p.ended_at < ? AND p.started_at < ?${inMission("p.session_id")} ORDER BY p.ended_at, p.span_id`;
     const slices = [...slicesOf(win.from, win.to, AUDIT_SPAN_SLICE_MS), [win.to, Number.MAX_SAFE_INTEGER] as [number, number]];
     const groups = new Map<string, { fk: FocusKey; shas: Set<string>; files: Set<string>; passed: number; failed: number; last: number; lastTestOk: boolean | null }>();
     const parse = <T>(v: unknown, d: T): T => {
@@ -1158,7 +1236,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
       }
     };
     for (const [a, b] of slices) {
-      for (const r of stmt(db, shippedQ).all(a, b, win.to) as Record<string, unknown>[]) {
+      for (const r of stmt(db, shippedQ).all(a, b, win.to, ...mArgs) as Record<string, unknown>[]) {
         const fk = tally.key((r.cwd as string | null) ?? null, (r.repo_root as string | null) ?? null, (r.workstream_id as string | null) ?? null);
         let g = groups.get(fk.key);
         if (!g) groups.set(fk.key, (g = { fk, shas: new Set(), files: new Set(), passed: 0, failed: 0, last: 0, lastTestOk: null }));
@@ -1235,7 +1313,9 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
 
   // 9. Actions: only commands that exist in this build.
   const actions: { command: string; why: string }[] = [];
-  const windowFlag = /^\d{1,6}[mhd]$/.test(win.label) ? ` --window ${win.label}` : "";
+  // A mission audit's own commands keep its mission.
+  const missionFlag = mission ? ` --mission ${mission.id}` : "";
+  const windowFlag = `${missionFlag}${/^\d{1,6}[mhd]$/.test(win.label) ? ` --window ${win.label}` : ""}`;
   if (mode === "hot" && unreadHot.length) {
     actions.push({ command: `align audit${windowFlag || " --spend"}`, why: "Add the transcript data the background service has not recorded yet, newest first, within about 12 seconds." });
   }
@@ -1243,7 +1323,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     actions.push({ command: `align audit --cold${windowFlag}`, why: "Read every transcript in this window, including compressed Codex rollouts, with no time limit. It can take a few minutes." });
   }
   if (leaks.length) {
-    actions.push({ command: "align audit --window 24h", why: "Run it a day after you change a model or an automation, to see whether the spend moved." });
+    actions.push({ command: `align audit${missionFlag} --window 24h`, why: "Run it a day after you change a model or an automation, to see whether the spend moved." });
   }
   if (disk?.low) {
     actions.push({ command: "align clean --preview", why: "Free disk space is low. It lists build caches that can be regenerated, with their sizes, and deletes nothing." });
@@ -1273,6 +1353,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
   return {
     version: 1,
     window: { key: win.label, from: new Date(win.from).toISOString(), to: new Date(win.to).toISOString() },
+    ...(mission ? { mission } : {}),
     mode,
     coverage: {
       harnesses: [...tally.harnesses].sort(cmpStr),
@@ -1324,6 +1405,9 @@ export function renderAuditText(r: AuditReport): string {
   const when = (s: string): string => `${s.slice(0, 10)} ${s.slice(11, 16)} UTC`;
   out.push("align audit: read-only local scan. Nothing leaves this machine.");
   out.push(`Window: ${r.window.key} (${when(r.window.from)} to ${when(r.window.to)}). Read from ${MODE_TEXT[r.mode]}, in ${(r.coverage.elapsed_ms / 1000).toFixed(1)} s.`);
+  if (r.mission) {
+    out.push(`Mission: ${plain(r.mission.title)} (${r.mission.id}), ${plural(r.mission.sessions, "session")} on record. Spend, waste and shipped work count only this mission's sessions; disk space and temp folder burn cover the whole machine.`);
+  }
   const t = r.totals;
   const spend = [`Spend: ${money(t.priced_usd)} priced across ${plural(t.sessions, "session")}`];
   const noUsage = t.usage_not_reported_steps;
@@ -1348,7 +1432,8 @@ export function renderAuditText(r: AuditReport): string {
     }
     out.push(line);
   }
-  if (!r.focus.some((f) => f.target_pct != null)) out.push("  No focus targets set. align focus set <focus key> <percent> adds one.");
+  // Targets are shares of all spend: a mission audit compares none, so it does not suggest adding one either.
+  if (!r.mission && !r.focus.some((f) => f.target_pct != null)) out.push("  No focus targets set. align focus set <focus key> <percent> adds one.");
 
   out.push("", "SAVINGS AND WASTE");
   if (!r.leaks.length) out.push("  Nothing found in this window.");

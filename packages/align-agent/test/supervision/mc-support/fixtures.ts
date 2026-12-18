@@ -9,6 +9,9 @@
 // ApprovalPort, ProofVerifier, RelaxRequest, ConfirmedRelax), because engine/confirm.ts does not exist yet. A proof the
 // fake port signs verifies with a fake verifier of the same device id, only for the exact `what` it was signed for.
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { PENDING_TTL_MS } from "../../../src/supervision/engine/mc-thresholds.ts";
 
@@ -265,4 +268,169 @@ export function fakeClock(start: number = MC_T0): FakeClock {
       t = ms;
     },
   };
+}
+
+// ---- git repositories and Codex rollouts on disk (PR 2) ----
+
+const madeDirs: string[] = [];
+/** A temporary folder removed at exit (the same sweep as helpers.ts tmpDir, which this file cannot import). */
+function fixtureDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  if (!madeDirs.length) {
+    process.on("exit", () => {
+      for (const d of madeDirs) {
+        try {
+          fs.rmSync(d, { recursive: true, force: true });
+        } catch {
+          /* a leftover temporary folder is harmless */
+        }
+      }
+    });
+  }
+  madeDirs.push(dir);
+  return dir;
+}
+
+export interface FakeWorktreeRepo {
+  /** The main checkout (its `.git` is a folder). */
+  readonly main: string;
+  /** The main checkout's `.git` folder: the common dir of every worktree, before realpath. */
+  readonly gitDir: string;
+  /** Add a linked worktree on `branch` (a `.git` file with `gitdir:`, and `<gitdir>/commondir`); returns its root. */
+  linked(branch: string): string;
+  /** The private git dir of a linked worktree root returned by linked(). */
+  worktreeGitDir(root: string): string;
+  /** Point a checkout's HEAD at a branch, or detach it at a sha (40 hex). */
+  setHead(root: string, branchOrSha: string): void;
+  /** Write a branch ref: loose under the common dir, or as a packed-refs line. */
+  setRef(branch: string, sha: string, opts?: { packed?: boolean }): void;
+}
+
+/**
+ * A synthetic git repository with no git binary involved: `<base>/<name>/.git/HEAD` on `branch`, plus linked worktrees
+ * laid out the way `git worktree add` does (`<main>/.git/worktrees/<id>/{HEAD,commondir,gitdir}` and a `.git` file in
+ * the worktree). `base` defaults to a new temporary folder (pass tmpDir() from helpers.ts in tests).
+ */
+export function fakeWorktreeRepo(name: string, branch: string, base: string = fixtureDir("align-mc-repo-")): FakeWorktreeRepo {
+  const main = path.join(base, name);
+  const gitDir = path.join(main, ".git");
+  fs.mkdirSync(path.join(gitDir, "refs", "heads"), { recursive: true });
+  fs.writeFileSync(path.join(gitDir, "HEAD"), `ref: refs/heads/${branch}\n`);
+  const worktrees = new Map<string, string>();
+  let n = 0;
+  const headFile = (root: string): string => path.join(root === main ? gitDir : (worktrees.get(root) ?? path.join(root, ".git")), "HEAD");
+  return {
+    main,
+    gitDir,
+    linked(b: string): string {
+      const id = `wt-${++n}-${b.replace(/[^A-Za-z0-9]+/g, "-")}`;
+      const root = path.join(base, `${name}-${id}`);
+      const wtGit = path.join(gitDir, "worktrees", id);
+      fs.mkdirSync(wtGit, { recursive: true });
+      fs.mkdirSync(root, { recursive: true });
+      fs.writeFileSync(path.join(wtGit, "HEAD"), `ref: refs/heads/${b}\n`);
+      fs.writeFileSync(path.join(wtGit, "commondir"), "../..\n");
+      fs.writeFileSync(path.join(wtGit, "gitdir"), `${path.join(root, ".git")}\n`);
+      fs.writeFileSync(path.join(root, ".git"), `gitdir: ${wtGit}\n`);
+      worktrees.set(root, wtGit);
+      return root;
+    },
+    worktreeGitDir(root: string): string {
+      const g = worktrees.get(root);
+      if (!g) throw new Error(`fixtures: not a linked worktree of ${name}: ${root}`);
+      return g;
+    },
+    setHead(root: string, branchOrSha: string): void {
+      const v = /^[0-9a-f]{40}$/.test(branchOrSha) ? branchOrSha : `ref: refs/heads/${branchOrSha}`;
+      fs.writeFileSync(headFile(root), `${v}\n`);
+    },
+    setRef(b: string, sha: string, opts: { packed?: boolean } = {}): void {
+      if (opts.packed) {
+        const file = path.join(gitDir, "packed-refs");
+        const prev = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "# pack-refs with: peeled fully-peeled sorted \n";
+        fs.writeFileSync(file, `${prev}${sha} refs/heads/${b}\n`);
+        return;
+      }
+      const file = path.join(gitDir, "refs", "heads", ...b.split("/"));
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, `${sha}\n`);
+    },
+  };
+}
+
+/** A local calendar date as "YYYY-MM-DD" (the form Codex names its day folders by). */
+export function localDateOf(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+export interface RolloutOpts {
+  cwd: string | null;
+  model?: string | null;
+  /** The root session id (payload.session_id); default the thread id. */
+  sessionId?: string;
+  /** "user" (default), "guardian_review", "subagent". */
+  threadSource?: string;
+  parentThreadId?: string | null;
+  /** The line's timestamp; default noon UTC of localDate. */
+  ts?: string;
+  /** Extra JSONL records appended after session_meta. */
+  more?: Record<string, unknown>[];
+}
+
+/**
+ * Write a synthetic Codex rollout `<codexHome>/sessions/YYYY/MM/DD/rollout-<date>T12-00-00-<uuid>.jsonl` for a local
+ * date "YYYY-MM-DD", holding one session_meta line shaped like test/supervision/parsers.test.ts:83. Returns the path.
+ */
+export function writeRollout(codexHome: string, localDate: string, uuid: string, o: RolloutOpts): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(localDate);
+  if (!m) throw new Error(`fixtures: localDate must be YYYY-MM-DD, got ${localDate}`);
+  const dir = path.join(codexHome, "sessions", m[1], m[2], m[3]);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `rollout-${localDate}T12-00-00-${uuid}.jsonl`);
+  const payload: Record<string, unknown> = { id: uuid, session_id: o.sessionId ?? uuid, cwd: o.cwd, thread_source: o.threadSource ?? "user" };
+  if (o.model) payload.model = o.model;
+  if (o.parentThreadId) payload.parent_thread_id = o.parentThreadId;
+  const lines = [{ type: "session_meta", timestamp: o.ts ?? `${localDate}T12:00:00.000Z`, payload }, ...(o.more ?? [])];
+  fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+  return file;
+}
+
+/** An exec_spans row (raw, closed). Default: a done editing span of ses_synthetic_1 on relay-refactor@main. */
+export function seedSpan(db: Db, over: Row = {}): Row {
+  const n = next();
+  const end = Number(over.ended_at ?? MC_T0);
+  const row = merge({
+    span_id: `sp_synthetic_${n}`,
+    session_id: "ses_synthetic_1",
+    harness: "claude-code",
+    workstream_id: "relay-refactor@main",
+    repo_root: "/synthetic/relay-refactor",
+    git_branch: "main",
+    started_at: end - 60_000,
+    ended_at: end,
+    kind: "editing",
+    status: "done",
+    is_open: 0,
+    summary: "Edited 1 file (synthetic)",
+  }, over);
+  insert(db, "exec_spans", row);
+  return row;
+}
+
+/** An open escalations row. Default: a clarification question from ses_synthetic_1. */
+export function seedEscalation(db: Db, over: Row = {}): Row {
+  const n = next();
+  const row = merge({
+    escalation_id: `esc_synthetic_${n}`,
+    session_id: "ses_synthetic_1",
+    harness: "claude-code",
+    workstream_id: "relay-refactor@main",
+    kind: "clarification",
+    question_text: "Which retry budget should the relay use? (synthetic)",
+    status: "open",
+    created_at: MC_T0,
+  }, over);
+  insert(db, "escalations", row);
+  return row;
 }

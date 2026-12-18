@@ -66,10 +66,12 @@ export const HELP = `align ${VERSION}: Align local agent
   align permissions [--json]   list saved permissions for repositories and people
   align permissions remove <folder|person> | --person <name or email> | --all
                                end a saved permission (alias: align revoke)
-  align audit --spend [--window 7d] [--cold] [--json]
+  align audit --spend [--window 7d] [--cold] [--json] [--mission <mission id>]
                                what your agents spent, where, on which models, and what to change; reads local files only
-  align mission enable|disable|status
-                               turn mission mode on or off for your coding apps' Align tools, or show it; enable is for a person only
+  align mission enable|disable|status|list|show|archive
+                               turn mission mode on or off (enable is for a person only), or show it; list, show and archive missions
+  align handoff [<mission id>|<folder>] [--branch <name>] [--format md|json] [--refresh] [--copy]
+                               print the verified handoff of this folder's mission (or the one named), to paste into another coding app
   align audit [--last <n> | --days <n>] [--show-text] [--json]
                                read your own recent coding sessions on this machine and print what you keep
                                repeating and where you may have corrected the agent, with one change to try
@@ -129,6 +131,12 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
   align clean --preview        build cache folders your tools can rebuild, with their sizes; deletes nothing
   align focus list | set <focus key> <percent> | clear <focus key>
                                the share of agent spend you aim for per focus key; align audit --spend shows the drift
+  align mission list [--all] [--json]
+                               missions with activity in the last 7 days, newest first; --all adds older and archived ones
+  align mission show <mission id> [--json]
+                               one mission: sessions per coding app, the last check, open items, delegated tasks, model mismatches
+  align mission archive <mission id>
+                               hide a mission from align mission list until new work starts on it; its sessions keep their records
 
 <session> is a local id, a native session id prefix, or "latest".`;
 

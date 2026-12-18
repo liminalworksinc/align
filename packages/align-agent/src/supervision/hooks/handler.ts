@@ -9,11 +9,11 @@ import { gateArmed } from "../v3/armed.ts";
 import { gateCall } from "../v3/gate-local.ts";
 import { unwrapDoubleEncodedArgs } from "../../adapters/shared/hook-wire.ts";
 import { ingestEvent, markIdle, recordPrompt, touchSession, type EventStatus } from "../engine/ingest.ts";
-import { confirmRelayDelivery, drain, formatMessages, guardrailContext, latchFor, openEscalation, quotedMessageIds, resolveOpenEscalations, type Mode, type MessageRow } from "../engine/mailbox.ts";
+import { confirmRelayDelivery, drain, formatMessages, guardrailContext, latchFor, openEscalation, peerLabels, quotedMessageIds, resolveOpenEscalations, type Mode, type MessageRow } from "../engine/mailbox.ts";
 import { hashFile, isCodeModeScript, normalizeTool } from "../engine/normalize.ts";
 import { outputText } from "../engine/outcomes.ts";
 import { safeWakeUrl } from "../endpoint.ts";
-import { captureRepoRules, updateSessionSteering } from "../engine/steering.ts";
+import { captureRepoRules, updateSessionSteering, type SourceInput } from "../engine/steering.ts";
 import { recordSpend } from "../spend/record.ts";
 import { providerForModel } from "../spend/provider.ts";
 import type { Manifest } from "../adapters/manifest.ts";
@@ -56,6 +56,8 @@ export interface HookInput {
   usage: unknown[] | null;
   /** The user's prompt text (UserPromptSubmit, Antigravity PreInvocation). */
   prompt: string | null;
+  /** Why a session started (SessionStart `source`: startup, resume, clear, compact), lower case; null when not sent. */
+  source: string | null;
   /**
    * Called through the compatibility shim by a session that loaded an earlier Align's hooks (no PostToolUse). Such a
    * session stays on the transcript tailer for its record; hooks only enforce pauses, guardrails and deliver steering.
@@ -188,6 +190,7 @@ export function parseHookInput(harnessParam: string, eventParam: string, body: R
     system: Array.isArray(body.system) ? (body.system as unknown[]).map(String) : null,
     usage: Array.isArray(body.usage) ? (body.usage as unknown[]) : null,
     prompt: str(get("prompt", "user_prompt", "user_input", "user_message")),
+    source: str(get("source"))?.toLowerCase().slice(0, 32) ?? null,
     server_url: str(get("server_url")),
   };
 }
@@ -261,9 +264,21 @@ function stopContinue(input: HookInput, text: string): HookOutput {
 
 // ---- Delivery -------------------------------------------------------------------------------------------------------
 
+/**
+ * The steering source a delivered message adds to the session's record. A message from another agent session is kept
+ * as kind "agent_peer_message", labeled with its id and sender, with the text the session saw (the peer header and the
+ * untrusted envelope), so the record never shows it as something Align or the person said.
+ */
+function deliveredSource(db: Db, msg: MessageRow, captured_via: string): SourceInput {
+  if (msg.origin !== "agent_peer") return { kind: "align_injection", label: msg.message_id, content: msg.body, captured_via };
+  const label = peerLabels(db);
+  const who = label(msg);
+  return { kind: "agent_peer_message", label: `peer:${msg.message_id} from ${who ? `agent session ${who}` : "agent session"}`, content: formatMessages([msg], label), captured_via };
+}
+
 export function recordSteeringDelivery(db: Db, input: Pick<HookInput, "session_id" | "harness" | "native_event" | "cwd">, msg: MessageRow, now: number): void {
   ingestEvent(db, { ts: now, session_id: input.session_id, harness: input.harness, kind: "steer_delivered", tool_name: msg.mode, target: msg.message_id, status: "ok", cwd: input.cwd }, now);
-  updateSessionSteering(db, input.session_id, { append: { kind: "align_injection", label: msg.message_id, content: msg.body, captured_via: `${input.harness}:${input.native_event}` } }, now);
+  updateSessionSteering(db, input.session_id, { append: deliveredSource(db, msg, `${input.harness}:${input.native_event}`) }, now);
 }
 
 function deliver(db: Db, input: HookInput, modes: Mode[], now: number): MessageRow[] {
@@ -348,7 +363,11 @@ function preTool(db: Db, home: string | null, input: HookInput, now: number, obs
       const interrupts = deliver(db, input, ["mid_turn_interrupt"], now);
       if (interrupts.length) {
         record("denied", "supervisor interrupt");
-        return denyOutput(input.flavor, `${formatMessages(interrupts)}\n\nThis tool call was not run. Follow the supervisor's message before continuing.`);
+        // A message from another agent session is not the supervisor's: the closing line says where it came from.
+        const tail = interrupts.some((m) => m.origin === "agent_peer")
+          ? "This tool call was not run. Read the message above before continuing; a message marked as from another agent session did not come from the person."
+          : "This tool call was not run. Follow the supervisor's message before continuing.";
+        return denyOutput(input.flavor, `${formatMessages(interrupts, peerLabels(db))}\n\n${tail}`);
       }
     }
   }
@@ -383,7 +402,7 @@ function preTool(db: Db, home: string | null, input: HookInput, now: number, obs
   }
   // Context injected into a subagent's call stays inside the subagent, so advisories wait for the main agent.
   if (!observeOnly && (input.flavor === "claude" || input.flavor === "codex") && !input.agent_id) {
-    return contextOutput(input, formatMessages(deliver(db, input, ["mid_turn_advisory"], now)));
+    return contextOutput(input, formatMessages(deliver(db, input, ["mid_turn_advisory"], now), peerLabels(db)));
   }
   return input.flavor === "antigravity" || input.flavor === "opencode" || input.flavor === "manifest" ? json({}) : ok();
 }
@@ -415,7 +434,7 @@ function postTool(db: Db, input: HookInput, now: number, observeOnly: boolean): 
   if (tool.escalation) resolveOpenEscalations(db, input.session_id, "answered", now, input.call_id ? `esc_${input.call_id}` : undefined);
   // A tool ran, so any permission prompt for this session was answered.
   stmt(db, "UPDATE escalations SET status = 'answered', resolved_at = ? WHERE session_id = ? AND status = 'open' AND kind = 'permission_block'").run(now, input.session_id);
-  if (!observeOnly && input.flavor === "claude" && !input.agent_id) return contextOutput(input, formatMessages(deliver(db, input, ["mid_turn_advisory"], now)));
+  if (!observeOnly && input.flavor === "claude" && !input.agent_id) return contextOutput(input, formatMessages(deliver(db, input, ["mid_turn_advisory"], now), peerLabels(db)));
   return input.flavor === "antigravity" || input.flavor === "opencode" || input.flavor === "manifest" ? json({}) : ok();
 }
 
@@ -482,10 +501,13 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       return ok();
     case "session_start": {
       ensureSession(db, input, now);
+      // A compacted session starts again with source "compact": count it. Nothing reads the count yet (the handoff
+      // trigger uses input.source directly, and the audit does not read it); it is kept for a later reader.
+      if (input.source === "compact") stmt(db, "UPDATE sessions SET compaction_count = compaction_count + 1 WHERE session_id = ?").run(input.session_id);
       captureRulesIfNew(db, input, now, true);
       if (observeOnly) return contextOutput(input, "");
       const g = guardrailContext(db, input.session_id).text;
-      const msgs = formatMessages(deliver(db, input, ["next_turn"], now));
+      const msgs = formatMessages(deliver(db, input, ["next_turn"], now), peerLabels(db));
       return contextOutput(input, [g, msgs].filter(Boolean).join("\n\n"));
     }
     case "prompt": {
@@ -506,11 +528,11 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       // again. Other pending messages are delivered as usual.
       for (const id of quotedMessageIds(input.prompt)) {
         if (!confirmRelayDelivery(db, input.session_id, id, now)) continue;
-        const m = stmt(db, "SELECT mode, body FROM mailbox_messages WHERE message_id = ?").get(id) as { mode: string; body: string };
+        const m = stmt(db, "SELECT * FROM mailbox_messages WHERE message_id = ?").get(id) as unknown as MessageRow;
         ingestEvent(db, { ts: now, session_id: input.session_id, harness: input.harness, kind: "steer_delivered", tool_name: m.mode, target: id, status: "ok", cwd: input.cwd }, now);
-        updateSessionSteering(db, input.session_id, { append: { kind: "align_injection", label: id, content: m.body, captured_via: "claude:send_message" } }, now);
+        updateSessionSteering(db, input.session_id, { append: deliveredSource(db, m, "claude:send_message") }, now);
       }
-      return contextOutput(input, formatMessages(deliver(db, input, ["next_turn", "mid_turn_advisory"], now)));
+      return contextOutput(input, formatMessages(deliver(db, input, ["next_turn", "mid_turn_advisory"], now), peerLabels(db)));
     }
     case "pre_tool":
       return preTool(db, home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate);
@@ -522,7 +544,7 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       captureRulesIfNew(db, input, now);
       recordPrompt(db, input.session_id, input.prompt, now);
       if (observeOnly) return contextOutput(input, "");
-      return contextOutput(input, formatMessages(deliver(db, input, ["mid_turn_interrupt", "mid_turn_advisory", "next_turn"], now)));
+      return contextOutput(input, formatMessages(deliver(db, input, ["mid_turn_interrupt", "mid_turn_advisory", "next_turn"], now), peerLabels(db)));
     }
     case "system_transform": {
       ensureSession(db, input, now);
@@ -532,7 +554,7 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       }
       if (observeOnly) return json({});
       const latch = latchFor(db, input.session_id);
-      const msgs = formatMessages(deliver(db, input, ["mid_turn_interrupt", "mid_turn_advisory", "next_turn"], now));
+      const msgs = formatMessages(deliver(db, input, ["mid_turn_interrupt", "mid_turn_advisory", "next_turn"], now), peerLabels(db));
       const text = [latch.paused ? `Align: this session is paused by the supervisor${latch.reason ? ` (${latch.reason})` : ""}. Stop and wait.` : "", msgs].filter(Boolean).join("\n\n");
       return json(text ? { append_system: [cap(text, input.flavor)] } : {});
     }
@@ -545,7 +567,7 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       if (observeOnly || input.continuation_active) return contextOutput(input, "");
       const modes: Mode[] = input.event === "idle" ? ["stop_gate", "next_turn"] : ["stop_gate"];
       const msgs = deliver(db, input, modes, now);
-      if (msgs.length) return stopContinue(input, formatMessages(msgs));
+      if (msgs.length) return stopContinue(input, formatMessages(msgs, peerLabels(db)));
       return input.flavor === "claude" || input.flavor === "codex" ? ok() : json({});
     }
     case "stop_failure": {

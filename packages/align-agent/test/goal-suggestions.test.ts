@@ -22,6 +22,13 @@ const REPLY = "CANARY-PRIVATE-REPLY";
 const ALIAS = "CANARY-REPO-ALIAS";
 const BRANCH = "CANARY-BRANCH";
 const KEY = "CANARY-DECISION-KEY";
+// The fork test starts stand-in `claude` and `codex` programs that it has just written. On macOS the first run of a
+// newly written script costs about 150 ms more than later runs, and first runs started at the same moment wait on
+// each other: 8 at once took up to 3.9 s on the test machine, while plain Node starts stayed under 0.11 s. Other test
+// files in the concurrent suite start new scripts too, so a 2 s bound on the fork call failed now and then. forkGoal
+// treats a timeout as no answer, so the fork calls get a generous bound. The test checks what reaches the stand-ins,
+// not how fast they answer; wall-clock checks belong in the serial perf suite.
+const FORK_TIMEOUT_MS = 30_000;
 
 async function decisionStandIn(t: TestContext) {
   const requests: { url: string; headers: http.IncomingHttpHeaders; body: Record<string, any> }[] = [];
@@ -280,7 +287,7 @@ else fs.writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify({goal: "g_shi
   assert.equal(fs.existsSync(capture), false);
   assert.equal(decision.requests.length, 0);
   const goals = [{ id: "g_ship", title: "Ship the v2 onboarding flow" }, { id: "g_perf", title: "Cut hook latency" }];
-  assert.equal(await forkGoal("claude-code", sid, w.cwd, goals, 2000, w.ctx.env), "g_ship");
+  assert.equal(await forkGoal("claude-code", sid, w.cwd, goals, FORK_TIMEOUT_MS, w.ctx.env), "g_ship");
   const call = JSON.parse(fs.readFileSync(capture, "utf8"));
   assert.ok(call.args.includes("--fork-session") && call.args.includes(sid));
   assert.deepEqual(call.schema.properties.goal.enum, ["g_ship", "g_perf", "none"]);
@@ -310,7 +317,7 @@ else fs.writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify({goal: "g_shi
   await w.sync();
   assert.deepEqual(JSON.parse(fs.readFileSync(capture, "utf8")), call);
   assert.equal(decision.requests.length, 0);
-  assert.equal(await forkGoal("codex", cs, w.cwd, goals, 2000, w.ctx.env), "g_ship");
+  assert.equal(await forkGoal("codex", cs, w.cwd, goals, FORK_TIMEOUT_MS, w.ctx.env), "g_ship");
   const codex = JSON.parse(fs.readFileSync(capture, "utf8"));
   assert.ok(codex.args.includes("fork") && codex.args.includes("--ephemeral") && codex.args.includes(cs));
   assert.deepEqual(codex.schema.properties.goal.enum, ["g_ship", "g_perf", "none"]);

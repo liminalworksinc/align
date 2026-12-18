@@ -2,9 +2,10 @@
 // Control block (after `align supervise`, before the v3 commands and before ALIGN_HOME is opened), so it imports
 // nothing at load time: each command module is imported only when its command runs.
 //
-// PR 1 commands: align audit, align clean --preview, align mission enable|disable|status, align focus. PR 4 adds the
-// ledger view of `align sent` (sentLedgerFlags) together with its routing clause in src/cli.ts; until then plain
-// `align sent` and every v3 flag go to the v3 receipt exactly as before.
+// PR 1 commands: align audit, align clean --preview, align mission enable|disable|status, align focus. PR 2 adds
+// align mission list|show|archive, align handoff and align audit --mission. PR 4 adds the ledger view of `align sent`
+// (sentLedgerFlags) together with its routing clause in src/cli.ts; until then plain `align sent` and every v3 flag go
+// to the v3 receipt exactly as before.
 
 /** Where a command writes: whole chunks of text, newlines included. */
 export interface McIo {
@@ -12,7 +13,7 @@ export interface McIo {
   err(text: string): void;
 }
 
-export const MC_COMMANDS: ReadonlySet<string> = new Set(["audit", "clean", "mission", "focus"]);
+export const MC_COMMANDS: ReadonlySet<string> = new Set(["audit", "clean", "mission", "handoff", "focus"]);
 
 const defaultIo: McIo = { out: (t) => process.stdout.write(t), err: (t) => process.stderr.write(t) };
 
@@ -35,6 +36,10 @@ export async function mcCommand(cmd: string, argv: readonly string[], env: NodeJ
       case "mission": {
         const { missionCommand } = await import("./mission-cli.ts");
         return await missionCommand(argv, env, { io });
+      }
+      case "handoff": {
+        const { handoffCommand } = await import("./mission-cli.ts");
+        return await handoffCommand(argv, env, { io });
       }
       case "focus": {
         const { focusCommand } = await import("./focus-cli.ts");

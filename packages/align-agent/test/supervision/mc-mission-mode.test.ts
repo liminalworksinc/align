@@ -303,10 +303,23 @@ test("without an install, enable and disable only write the switch; status says 
 
 test("usage: later subcommands, extra words and unknown options exit 2", async () => {
   const env = { ALIGN_HOME: path.join(os.tmpdir(), "align-mc-mission-never-created") };
-  for (const argv of [[], ["list"], ["show", "ms_0000000000000000"], ["archive"], ["pass"], ["failover"], ["enable", "--allow-spawn"], ["status", "--json"], ["bogus"]]) {
+  for (const argv of [
+    [], ["archive"], ["show"], ["show", "--json"], ["list", "--bogus"], ["list", "extra"], ["list", "--all", "--all"], ["archive", "ms_0000000000000000", "--json"],
+    ["pass"], ["failover"], ["enable", "--allow-spawn"], ["status", "--json"], ["bogus"],
+  ]) {
     const r = io();
     assert.equal(await missionCommand(argv, env, { personPresent: true, io: r.io }), 2, argv.join(" "));
     assert.match(r.o.err, /usage: align mission enable \| disable \| status/);
+  }
+  // list, show and archive arrived in PR 2: with no ledger, list has nothing to show, and show and archive name no
+  // mission. None of them creates the supervision home.
+  const list = io();
+  assert.equal(await missionCommand(["list"], env, { io: list.io }), 0);
+  assert.match(list.o.out, /^No missions with activity in the last 7 days\./);
+  for (const argv of [["show", "ms_0000000000000000"], ["archive", "ms_0000000000000000"], ["show", "not-an-id"]]) {
+    const r = io();
+    assert.equal(await missionCommand(argv, env, { io: r.io }), 2, argv.join(" "));
+    assert.equal(r.o.err, "No mission with that id. Run align mission list.\n");
   }
   const h = io();
   assert.equal(await missionCommand(["--help"], env, { io: h.io }), 0);
@@ -450,9 +463,9 @@ test("routed: node src/cli.ts mission status reads the supervision home and neve
   assertNoShimRun();
 });
 
-test("mcCommand: the registry names the four commands and an unknown name exits 2 without loading any", async () => {
+test("mcCommand: the registry names the five commands and an unknown name exits 2 without loading any", async () => {
   const { MC_COMMANDS } = await import("../../src/supervision/mc-cli.ts");
-  assert.deepEqual([...MC_COMMANDS].sort(), ["audit", "clean", "focus", "mission"]);
+  assert.deepEqual([...MC_COMMANDS].sort(), ["audit", "clean", "focus", "handoff", "mission"]);
   const r = io();
   assert.equal(await mcCommand("sent", [], {}, r.io), 2);
   assert.equal(r.o.err, 'align: unknown command "sent"\n');

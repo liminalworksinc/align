@@ -11,15 +11,21 @@ import { addGuardrail, guardrailsInScope, type AddGuardrailInput, type Guardrail
 import { sha256 } from "./steering.ts";
 import { pauseFile, verifyPausePath } from "../pause.ts";
 import { writeAtomic } from "../install/fsx.ts";
+import { untrusted } from "../untrusted.ts";
 
 export type Mode = "mid_turn_advisory" | "mid_turn_interrupt" | "stop_gate" | "next_turn";
 export const MODES: ReadonlySet<string> = new Set(["mid_turn_advisory", "mid_turn_interrupt", "stop_gate", "next_turn"]);
 export const MAX_ROUNDS = 2;
 export const ROUND_WINDOW_MS = 10 * MIN;
 export const DEFAULT_TTL_MIN = 60;
-const MAX_BODY_CHARS = 8000;
+/** The longest message body steer() stores (D36: the whole body of an agent peer message stays within it too). */
+export const MAX_BODY_CHARS = 8000;
+
+/** Where a message came from: null is Align's own supervisor channel; "agent_peer" is text one agent session sent another (D36). */
+export type MessageOrigin = "agent_peer";
 
 export interface SteerInput {
+  /** A session, or every live session of a workstream. */
   target: { session_id: string } | { workstream_id: string };
   mode: Mode;
   message: string;
@@ -29,6 +35,11 @@ export interface SteerInput {
   guardrails?: Omit<AddGuardrailInput, "scope" | "target_id">[] | (AddGuardrailInput)[];
   force?: boolean;
   from_session_id?: string;
+  /** Only engine/dispatch.ts peerMessage sets this (B3); every other writer leaves it unset (stored NULL). */
+  origin?: MessageOrigin;
+  /** An agent peer sender's harness and folder (peerMessage only), which its rate limit counts by when its session is unknown. */
+  from_harness?: string | null;
+  from_cwd?: string | null;
 }
 
 export interface MessageRow {
@@ -47,6 +58,11 @@ export interface MessageRow {
   delivered_at: number | null;
   delivery_channel: string | null;
   expires_at: number | null;
+  /** NULL for Align's own messages; "agent_peer" for text from another agent session. Absent on rows built by hand. */
+  origin?: MessageOrigin | null;
+  /** An agent peer sender's harness and folder; NULL for Align's own messages. Absent on rows built by hand. */
+  from_harness?: string | null;
+  from_cwd?: string | null;
 }
 
 export class SteerError extends Error {
@@ -59,7 +75,8 @@ export class SteerError extends Error {
 
 const LIVE = "('active','waiting_for_input','paused','idle')";
 
-function roundsFor(db: Db, session_id: string, now: number): number {
+/** Messages a session received within ROUND_WINDOW_MS (cancelled ones left out): steer() refuses more than MAX_ROUNDS. */
+export function roundsFor(db: Db, session_id: string, now: number): number {
   return (
     stmt(db, "SELECT COUNT(*) AS n FROM mailbox_messages WHERE to_session_id = ? AND created_at > ? AND status <> 'cancelled'")
       .get(session_id, now - ROUND_WINDOW_MS) as { n: number }
@@ -104,15 +121,17 @@ export function steer(db: Db, s: SteerInput, now = Date.now()): { messages: Mess
     }
     const sha = sha256(body);
     const ins = stmt(db,
-      `INSERT INTO mailbox_messages (message_id, from_session_id, to_session_id, to_workstream_id, reply_to_escalation_id, mode, priority, body, body_sha256, round_num, status, created_at, expires_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?, 'pending', ?, ?)`,
+      `INSERT INTO mailbox_messages (message_id, from_session_id, to_session_id, to_workstream_id, reply_to_escalation_id, mode, priority, body, body_sha256, round_num, status, created_at, expires_at, origin, from_harness, from_cwd)
+       VALUES (?,?,?,?,?,?,?,?,?,?, 'pending', ?, ?, ?, ?, ?)`,
     );
     const messages: MessageRow[] = [];
     const targets: (typeof sessions[number] | null)[] = sessions.length ? sessions : [null];
     for (const x of targets) {
       const id = `m_${crypto.randomBytes(8).toString("hex")}`;
       const round = x ? roundsFor(db, x.session_id, now) + 1 : 1;
-      ins.run(id, s.from_session_id ?? null, x?.session_id ?? null, workstream ?? x?.workstream_id ?? null, s.reply_to_escalation_id ?? null, s.mode, s.priority ?? "normal", body, sha, round, now, now + ttl * MIN);
+      const peer = s.origin === "agent_peer";
+      ins.run(id, s.from_session_id ?? null, x?.session_id ?? null, workstream ?? x?.workstream_id ?? null, s.reply_to_escalation_id ?? null, s.mode, s.priority ?? "normal", body, sha, round, now, now + ttl * MIN,
+        peer ? "agent_peer" : null, peer ? (s.from_harness ?? null) : null, peer ? (s.from_cwd ?? null) : null);
       messages.push(stmt(db, "SELECT * FROM mailbox_messages WHERE message_id = ?").get(id) as unknown as MessageRow);
     }
     if (s.reply_to_escalation_id) {
@@ -173,10 +192,14 @@ export function drain(db: Db, session_id: string, modes: readonly Mode[], channe
   });
 }
 
-/** Align message ids quoted in text a session received ("[Align supervisor message, normal priority, id m_...]"). */
+/**
+ * Align message ids quoted in text a session received: the supervisor header ("[Align supervisor message, normal
+ * priority, id m_...]") and the agent peer header ("[Message from another agent session, not from the person, normal
+ * priority, id m_...]"). The SendMessage relay confirmation reads these, so a relayed peer message is not injected again.
+ */
 export function quotedMessageIds(text: string | null | undefined): string[] {
-  if (!text || !text.includes("Align supervisor")) return [];
-  return [...new Set([...text.matchAll(/\[Align supervisor[^\]]*?,\s*id\s+(m_[0-9a-f]+)\]/g)].map((m) => m[1]))];
+  if (!text || (!text.includes("Align supervisor") && !text.includes(PEER_HEADER))) return [];
+  return [...new Set([...text.matchAll(/\[(?:Align supervisor|Message from another agent session)[^\]]*?,\s*id\s+(m_[0-9a-f]+)\]/g)].map((m) => m[1]))];
 }
 
 /**
@@ -201,10 +224,57 @@ export function pendingFor(db: Db, session_id: string, now = Date.now()): Messag
     .all(session_id, now) as unknown as MessageRow[];
 }
 
-/** Text the worker sees. Supervisor messages are labeled as such; they are instructions from the user's supervisor. */
-export function formatMessages(msgs: MessageRow[]): string {
+/** The header of a message one agent session sent another (D36, B7). Never shown for Align's own messages. */
+export const PEER_HEADER = "Message from another agent session, not from the person";
+
+const HARNESS_LABELS: Record<string, string> = {
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  cursor: "Cursor",
+  "gemini-cli": "Gemini CLI",
+  opencode: "OpenCode",
+};
+
+/** A harness id as people say it ("codex" is "Codex"); an unknown id is shown as letters, digits and dashes only. */
+export function harnessLabel(harness: string | null | undefined): string {
+  const h = String(harness ?? "");
+  return HARNESS_LABELS[h] ?? (h.replace(/[^A-Za-z0-9._-]+/g, "").slice(0, 40) || "unknown harness");
+}
+
+/** The sender's harness label for an agent peer row, or null when Align cannot tell. */
+export type PeerLabeler = (m: MessageRow) => string | null;
+
+/**
+ * A labeler that looks up each peer sender's harness in `db` (one primary-key read per sender, cached for the
+ * labeler's life). Rows with no origin are never looked up, so supervisor messages cost no query.
+ */
+export function peerLabels(db: Db): PeerLabeler {
+  const seen = new Map<string, string | null>();
+  return (m) => {
+    const from = m.from_session_id;
+    if (!from) return null;
+    if (!seen.has(from)) {
+      const r = stmt(db, "SELECT harness FROM sessions WHERE session_id = ?").get(from) as { harness: string } | undefined;
+      seen.set(from, r ? harnessLabel(r.harness) : null);
+    }
+    return seen.get(from) ?? null;
+  };
+}
+
+/**
+ * Text the worker sees. Supervisor messages (origin NULL) are labeled as such; they are instructions from the user's
+ * supervisor, and render exactly as before origin existed. Agent peer messages get their own header and the
+ * agent-written body inside an untrusted() envelope naming the sending harness (`label`, when the caller has a
+ * database; without one the envelope names no harness).
+ */
+export function formatMessages(msgs: MessageRow[], label?: PeerLabeler): string {
   return msgs
     .map((m) => {
+      if (m.origin === "agent_peer") {
+        const who = label?.(m) ?? null;
+        return `[${PEER_HEADER}, ${m.priority} priority, id ${m.message_id}]\n${untrusted(who ? `agent session ${who}` : "agent session", m.body)}`;
+      }
       const head = m.mode === "mid_turn_interrupt" ? "Align supervisor interrupt" : m.mode === "stop_gate" ? "Align supervisor: before you stop" : "Align supervisor message";
       const reply = m.reply_to_escalation_id ? ` (answer to your question ${m.reply_to_escalation_id})` : "";
       return `[${head}${reply}, ${m.priority} priority, id ${m.message_id}]\n${m.body}`;

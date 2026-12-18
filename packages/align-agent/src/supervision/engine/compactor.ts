@@ -7,7 +7,7 @@ import path from "node:path";
 import type { Db } from "../db/open.ts";
 import { DAY, HOUR, MIN } from "../time.ts";
 import { isPollingCommand } from "./commands.ts";
-import { THRASH_NUDGE } from "./mc-thresholds.ts";
+import { DEFERRED_DISPATCH_TTL_MS, THRASH_NUDGE } from "./mc-thresholds.ts";
 
 export const SPAN_GAP_MS = 5 * MIN;
 export const SPAN_MAX_EVENTS = 40;
@@ -465,9 +465,13 @@ export const RESOURCES_SNAPSHOTS_KEPT = 96;
  *   missions.verify_cmd_proof_id, scope_modes.proof_id, scope_modes.ended_proof_id,
  *   permanent_boundaries.removed_proof_id, external_actions.approval_proof_id). A proof named only from a file (the
  *   mission-mode switch file) is not seen here.
+ * - dispatches (PR 2): finished ones whose last change is more than 30 days old: delivered, linked, spawn_failed, and
+ *   spawn_deferred (past DEFERRED_DISPATCH_TTL_MS by then); also queued ones whose mailbox message is no longer
+ *   pending (it expired or was cancelled: a message lives at most 7 days, so such a dispatch can never be delivered).
+ *   spawning and spawned rows (PR 4) are left for PR 4's rules.
  */
 export function pruneMissionControl(db: Db, now = Date.now()): {
-  audit_snapshots: number; scope_modes: number; notifications: number; watches: number; human_confirmations: number;
+  audit_snapshots: number; scope_modes: number; notifications: number; watches: number; human_confirmations: number; dispatches: number;
 } {
   const changes = (sql: string, ...args: (number | string)[]): number => Number(stmt(db, sql).run(...args).changes);
   // 'day:' <= key < 'day;' is the index-friendly form of LIKE 'day:%' (';' sorts right after ':').
@@ -504,5 +508,14 @@ export function pruneMissionControl(db: Db, now = Date.now()): {
        UNION SELECT approval_proof_id FROM external_actions WHERE approval_proof_id IS NOT NULL)`,
     now - 30 * DAY,
   );
-  return { audit_snapshots, scope_modes, notifications, watches, human_confirmations };
+  const dispatchCut = now - 30 * DAY;
+  const dispatches = changes(
+    `DELETE FROM dispatches WHERE MAX(created_at, updated_at) < ? AND (
+       state IN ('delivered','linked','spawn_failed')
+       OR (state = 'spawn_deferred' AND created_at < ?)
+       OR (state = 'queued' AND (message_id IS NULL OR NOT EXISTS (
+         SELECT 1 FROM mailbox_messages m WHERE m.message_id = dispatches.message_id AND m.status = 'pending'))))`,
+    dispatchCut, now - DEFERRED_DISPATCH_TTL_MS,
+  );
+  return { audit_snapshots, scope_modes, notifications, watches, human_confirmations, dispatches };
 }

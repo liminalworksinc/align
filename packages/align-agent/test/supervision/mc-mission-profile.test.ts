@@ -1,11 +1,13 @@
 // The mission MCP profile (B5): /mcp?profile=mission on the TCP and Unix socket endpoints, `align supervise mcp-stdio
-// --profile mission`, the adapter bridge path /<token>/mcp?profile=mission, and the align_audit tool it adds. Every repo,
-// folder, session, person, workspace, request and payload in this file is SYNTHETIC.
+// --profile mission`, the adapter bridge path /<token>/mcp?profile=mission, and the tools it adds (align_audit in PR 1;
+// align_handoff, align_delegate and the mission align_steer in PR 2). Every repo, folder, session, person, workspace,
+// request and payload in this file is SYNTHETIC.
 import "./mc-support/no-network.ts";
 import { mcChildEnv } from "./mc-support/no-network.ts";
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -17,7 +19,8 @@ import type { Db } from "../../src/supervision/db/open.ts";
 import { writeResourcesSnapshot } from "../../src/supervision/engine/resources.ts";
 import { rebuildRollups } from "../../src/supervision/engine/rollup.ts";
 import { LISTED, MISSION_LISTED, MISSION_TOOL_NAMES, SUPERVISOR_TOOL_NAMES, WORKER_TOOL_NAMES } from "../../src/supervision/mcp/listed.ts";
-import { handleRpc, hasLoadedMissionTools, OBSERVE_TOOL_NAMES } from "../../src/supervision/mcp/server.ts";
+import { handleRpc, hasLoadedMissionTools, OBSERVE_TOOL_NAMES, toolsFor } from "../../src/supervision/mcp/server.ts";
+import { clearMissionModeCache, setMissionMode } from "../../src/supervision/mission-mode.ts";
 import { mcpRequestPath, profileFromArgv } from "../../src/supervision/mcp-stdio.ts";
 import { openPairedRelay } from "../../src/supervision/v3/relay-host.ts";
 import { pollOnce, send as relaySend, turnOn as relayTurnOn } from "../../src/supervision/v3/relay.ts";
@@ -31,6 +34,11 @@ const PKG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..
 const STDIO = path.join(PKG, "src", "supervision", "mcp-stdio.ts");
 const CLI_TS = path.join(PKG, "src", "cli.ts");
 const V3_TOOLS = ["align_review", "align_change", "align_undo", "align_wait", "align_receipt"];
+/** The observation-mode mission listing with mission mode off, and with it on (B5). */
+const OBSERVE_MISSION_OFF = [...OBSERVE_TOOL_NAMES, "align_audit", "align_handoff"];
+const OBSERVE_MISSION_ON = [...OBSERVE_TOOL_NAMES, "align_steer", "align_audit", "align_handoff", "align_delegate"];
+/** sha256 of JSON.stringify(LISTED) before PR 2: the default listing must never change. */
+const LISTED_SHA256 = "b92be4c0f80c43b615be387fb0998d0405daec2afee8dadb45e44b1d96cfe21a";
 const UNTRUSTED = /^<untrusted-text source="audit">/;
 const HOUR = 3_600_000;
 const posixOnly = { skip: process.platform === "win32" ? "Unix sockets under /tmp and file mode bits are POSIX only (no Windows runner)" : false };
@@ -138,25 +146,44 @@ test("the default and worker endpoints never load the mission tools; the first m
 
 // ---- listings and their byte budgets -------------------------------------------------------------------------------
 
-test("ALIGN_V3=0: the mission listing is the supervisor tools plus align_audit, within budget; the default listing is unchanged", async (t) => {
-  const entry = Buffer.byteLength(JSON.stringify({ name: "align_audit", ...MISSION_LISTED.align_audit })) + 1;
-  t.diagnostic(`align_audit listing entry: ${entry} bytes with its comma`);
-  assert.ok(entry <= 500, `${entry} bytes`);
-  assert.deepEqual(MISSION_TOOL_NAMES, ["align_audit"]);
+test("ALIGN_V3=0: the mission listing is the supervisor tools plus the mission tools, within budget; the default listing is unchanged", async (t) => {
+  const entryBytes = (name: string, entry: object) => Buffer.byteLength(JSON.stringify({ name, ...entry })) + 1;
+  for (const name of MISSION_TOOL_NAMES) {
+    const entry = entryBytes(name, MISSION_LISTED[name]);
+    t.diagnostic(`${name} listing entry: ${entry} bytes with its comma`);
+    assert.ok(entry <= 500, `${name}: ${entry} bytes`);
+  }
+  const steerDelta = entryBytes("align_steer", MISSION_LISTED.align_steer) - entryBytes("align_steer", LISTED.align_steer);
+  t.diagnostic(`mission align_steer listing: ${steerDelta} bytes over the default entry`);
+  assert.ok(steerDelta <= 200, `${steerDelta} bytes`);
+  // The mission variant is the default entry without guardrails, reply_to_escalation_id and force, and with only the
+  // two modes a session reads (no stop_gate, no mid_turn_interrupt): an agent's message is a peer message on every
+  // target (D36), never a supervisor guardrail, a control the harness enforces, or an answer for the person.
+  const { guardrails: _g, reply_to_escalation_id: _r, force: _f, ...peerProps } = LISTED.align_steer.inputSchema.properties as Record<string, unknown>;
+  assert.deepEqual(MISSION_LISTED.align_steer.inputSchema, {
+    ...LISTED.align_steer.inputSchema, properties: { ...peerProps, mode: { enum: ["next_turn", "mid_turn_advisory"] } },
+  });
+  assert.doesNotMatch(MISSION_LISTED.align_steer.description, /guardrail|escalation/);
+  assert.match(MISSION_LISTED.align_steer.description, /from another agent session/);
+  assert.deepEqual(MISSION_TOOL_NAMES, ["align_audit", "align_handoff", "align_delegate"]);
   assert.equal(Object.keys(LISTED).length, 11, "LISTED itself is untouched");
-  assert.equal(LISTED.align_audit, undefined);
+  assert.equal(crypto.createHash("sha256").update(JSON.stringify(LISTED)).digest("hex"), LISTED_SHA256, "LISTED is byte-identical");
+  for (const name of MISSION_TOOL_NAMES) assert.equal(LISTED[name], undefined, name);
+  assert.equal(SUPERVISOR_TOOL_NAMES.includes("align_handoff") || SUPERVISOR_TOOL_NAMES.includes("align_delegate"), false);
 
   const d = await daemon();
   try {
     const mission = await listOver(d.port, "/mcp?profile=mission");
     t.diagnostic(`mission listing, full mode: ${mission.bytes} bytes`);
-    assert.deepEqual(mission.names, [...SUPERVISOR_TOOL_NAMES, "align_audit"]);
-    assert.ok(mission.bytes <= 4399 + 500, `${mission.bytes} bytes (PR 1 share: 4,899)`);
+    assert.deepEqual(mission.names, [...SUPERVISOR_TOOL_NAMES, ...MISSION_TOOL_NAMES]);
     assert.ok(mission.bytes <= 7600, `${mission.bytes} bytes`);
-    // The shared tools are listed exactly as on the default endpoint.
+    // The shared tools are listed exactly as on the default endpoint, except align_steer, which is the mission variant.
     const def = await listOver(d.port, "/mcp");
-    assert.deepEqual(mission.tools.slice(0, SUPERVISOR_TOOL_NAMES.length), def.tools);
+    const shared = mission.tools.slice(0, SUPERVISOR_TOOL_NAMES.length);
+    assert.deepEqual(shared.filter((x) => x.name !== "align_steer"), def.tools.filter((x) => x.name !== "align_steer"));
+    assert.deepEqual(shared.find((x) => x.name === "align_steer"), { name: "align_steer", ...MISSION_LISTED.align_steer });
     assert.equal(def.bytes, 4399, "the default listing is byte-identical");
+    for (const name of MISSION_TOOL_NAMES) assert.equal(def.names.includes(name), false, `the default listing never has ${name}`);
     assert.deepEqual(def.names, SUPERVISOR_TOOL_NAMES);
     // Unknown profile values are the default endpoint.
     for (const q of ["?profile=missionX", "?profile=", "?profile=MISSION", "?profile=other"]) {
@@ -167,14 +194,42 @@ test("ALIGN_V3=0: the mission listing is the supervisor tools plus align_audit, 
     await d.close();
   }
 
-  const { db } = tmpDb();
-  const observe = await listRpc(db, "mission", true);
-  t.diagnostic(`mission listing, observation mode: ${observe.bytes} bytes`);
-  assert.deepEqual(observe.names, [...OBSERVE_TOOL_NAMES, "align_audit"]);
+  const { db, home } = tmpDb();
+  clearMissionModeCache();
+  const observe = await listRpc(db, "mission", true, home);
+  t.diagnostic(`mission listing, observation mode, mission mode off: ${observe.bytes} bytes`);
+  assert.deepEqual(observe.names, OBSERVE_MISSION_OFF);
   assert.deepEqual(OBSERVE_TOOL_NAMES, ["align_brief", "align_exec_log", "align_steering", "align_spend", "align_collisions", "align_project"]);
   assert.ok(observe.bytes <= 7600, `${observe.bytes} bytes`);
-  assert.deepEqual((await listRpc(db, "supervisor", true)).names, OBSERVE_TOOL_NAMES, "the default observation listing is unchanged");
+  assert.deepEqual((await listRpc(db, "supervisor", true, home)).names, OBSERVE_TOOL_NAMES, "the default observation listing is unchanged");
+  setMissionMode(home, true, Date.now());
+  const on = await listRpc(db, "mission", true, home);
+  t.diagnostic(`mission listing, observation mode, mission mode on: ${on.bytes} bytes`);
+  assert.deepEqual(on.names, OBSERVE_MISSION_ON);
+  assert.ok(on.bytes <= 7600, `${on.bytes} bytes`);
+  assert.deepEqual(on.result.tools.find((x) => x.name === "align_steer"), { name: "align_steer", ...MISSION_LISTED.align_steer });
+  assert.deepEqual((await listRpc(db, "supervisor", true, home)).names, OBSERVE_TOOL_NAMES, "mission mode never widens the default endpoint");
+  assert.deepEqual((await listRpc(db, "supervisor", false, home)).names, SUPERVISOR_TOOL_NAMES);
+  assert.deepEqual((await listRpc(db, "worker", true, home)).names, [], "nor the worker endpoint");
+  // Full mode does not depend on mission mode.
+  assert.deepEqual((await listRpc(db, "mission", false, home)).names, [...SUPERVISOR_TOOL_NAMES, ...MISSION_TOOL_NAMES]);
+  setMissionMode(home, false, Date.now());
+  assert.deepEqual((await listRpc(db, "mission", true, home)).names, OBSERVE_MISSION_OFF, "turning mission mode off narrows the listing again");
   db.close();
+});
+
+test("toolsFor: exact names per role, mode and mission switch", () => {
+  assert.deepEqual(toolsFor("mission"), [...SUPERVISOR_TOOL_NAMES, "align_audit", "align_handoff", "align_delegate"]);
+  assert.deepEqual(toolsFor("mission", false, true), toolsFor("mission"));
+  assert.deepEqual(toolsFor("mission", true), OBSERVE_MISSION_OFF);
+  assert.deepEqual(toolsFor("mission", true, false), OBSERVE_MISSION_OFF);
+  assert.deepEqual(toolsFor("mission", true, true), OBSERVE_MISSION_ON);
+  assert.deepEqual(toolsFor("supervisor"), SUPERVISOR_TOOL_NAMES);
+  assert.deepEqual(toolsFor("supervisor", true, true), OBSERVE_TOOL_NAMES);
+  assert.deepEqual(toolsFor("worker", false, true), WORKER_TOOL_NAMES);
+  for (const missionOn of [false, true]) {
+    for (const name of ["align_guardrail", "align_control"]) assert.equal(toolsFor("mission", true, missionOn).includes(name), false, `${name} stays off in observation mode`);
+  }
 });
 
 // ---- align_audit -----------------------------------------------------------------------------------------------------
@@ -256,7 +311,7 @@ test("align_audit is cut to 6,000 bytes for a large ledger and every row it keep
 test("align_audit: sections, the newest resources snapshot, argument checks, and the observation-mode endpoint", async () => {
   const { resetAuditMemoForTests } = await import("../../src/supervision/mcp/mission-tools.ts");
   resetAuditMemoForTests();
-  const { db } = tmpDb();
+  const { db, home } = tmpDb();
   const now = Date.now();
   seedLedger(db, now);
   writeResourcesSnapshot(db, {
@@ -292,13 +347,32 @@ test("align_audit: sections, the newest resources snapshot, argument checks, and
   assert.equal(overYear.isError, true);
   assert.match(overYear.text, /invalid window/);
 
-  // The installed daemon's endpoint is observation mode: align_audit is allowed there, align_steer is not.
-  const observed = await callRpc(db, "mission", "align_audit", { window: "24h" }, { observeOnly: true });
+  // The installed daemon's endpoint is observation mode: align_audit is allowed there; align_steer only while mission
+  // mode is on; align_guardrail and align_control never.
+  clearMissionModeCache();
+  const observed = await callRpc(db, "mission", "align_audit", { window: "24h" }, { observeOnly: true, home });
   assert.equal(observed.isError, undefined, observed.text);
   assert.equal(observed.out.version, 1);
-  const steer = await callRpc(db, "mission", "align_steer", { target: "s-repo-0", mode: "next_turn", message: "synthetic" }, { observeOnly: true });
+  const steerArgs = { target: "s-repo-0", mode: "next_turn", message: "synthetic" };
+  const steer = await callRpc(db, "mission", "align_steer", steerArgs, { observeOnly: true, home });
   assert.equal(steer.isError, true);
   assert.match(steer.text, /unavailable in observation mode/);
+  const refusedWhileOn = async () => {
+    for (const [name, args] of [["align_guardrail", { action: "list" }], ["align_control", { session_id: "s-repo-0", action: "pause", reason: "synthetic" }]] as const) {
+      const r = await callRpc(db, "mission", name, args, { observeOnly: true, home });
+      assert.equal(r.isError, true, name);
+      assert.match(r.text, /unavailable in observation mode/, name);
+    }
+  };
+  await refusedWhileOn();
+  setMissionMode(home, true, Date.now());
+  const steered = await callRpc(db, "mission", "align_steer", steerArgs, { observeOnly: true, home });
+  assert.equal(steered.isError, undefined, steered.text);
+  assert.equal(steered.out.messages[0].to_session_id, "s-repo-0");
+  const row = db.prepare("SELECT origin FROM mailbox_messages WHERE message_id = ?").get(steered.out.messages[0].message_id) as { origin: string | null };
+  assert.equal(row.origin, "agent_peer", "a bare session target from the mission profile is a peer message, not a supervisor steer");
+  await refusedWhileOn();
+  setMissionMode(home, false, Date.now());
   // The default observation endpoint still refuses the audit.
   const def = await callRpc(db, "supervisor", "align_audit", {}, { observeOnly: true });
   assert.equal(def.isError, true);
@@ -473,7 +547,7 @@ test("`align supervise mcp-stdio --profile mission --home <dir>` reaches the dae
     assert.equal(r.code, 0, r.stderr);
     const out = lines(r.stdout);
     const list = out.find((m) => m.id === 1);
-    assert.deepEqual(list.result.tools.map((t: { name: string }) => t.name), [...OBSERVE_TOOL_NAMES, "align_audit"], "the installed daemon is observation-only");
+    assert.deepEqual(list.result.tools.map((t: { name: string }) => t.name), OBSERVE_MISSION_OFF, "the installed daemon is observation-only");
     const call = out.find((m) => m.id === 2);
     assert.equal(call.result.isError, undefined, JSON.stringify(call));
     assert.equal(call.result.structuredContent.version, 1);
@@ -523,7 +597,7 @@ function bridgeRequest(port: number, p: string, body: unknown, headers: Record<s
   });
 }
 
-test("the adapter bridge serves /<token>/mcp?profile=mission (observation set plus align_audit) and 404s anything else", posixOnly, async () => {
+test("the adapter bridge serves /<token>/mcp?profile=mission (observation set plus mission tools) and 404s anything else", posixOnly, async () => {
   const { db, home } = tmpDb();
   const config = path.join(home, "synthetic-adapter-mcp.json");
   fs.writeFileSync(config, "{}", { mode: 0o600 });
@@ -543,7 +617,7 @@ test("the adapter bridge serves /<token>/mcp?profile=mission (observation set pl
     const list = rpc(1, "tools/list");
     const mission = await bridgeRequest(bridge.port, base + BRIDGE_MISSION_QUERY, list);
     assert.equal(mission.status, 200);
-    assert.deepEqual(mission.json.result.tools.map((t: { name: string }) => t.name), [...OBSERVE_TOOL_NAMES, "align_audit"]);
+    assert.deepEqual(mission.json.result.tools.map((t: { name: string }) => t.name), OBSERVE_MISSION_OFF);
     const plain = await bridgeRequest(bridge.port, base, list);
     assert.equal(plain.status, 200);
     assert.deepEqual(plain.json.result.tools.map((t: { name: string }) => t.name), OBSERVE_TOOL_NAMES);
@@ -572,14 +646,20 @@ test("with v3 on the mission listing keeps the v3 tools within 9,800 bytes; the 
   process.env.ALIGN_HOME = fs.mkdtempSync(path.join(scratch, "on-"));
   process.env.ALIGN_V3 = "1";
   try {
-    const { db } = tmpDb();
+    const { db, home } = tmpDb();
+    clearMissionModeCache();
     const full = await listRpc(db, "mission");
     t.diagnostic(`mission listing with v3 on: ${full.bytes} bytes`);
-    assert.deepEqual(full.names, [...SUPERVISOR_TOOL_NAMES, "align_audit", ...V3_TOOLS]);
+    assert.deepEqual(full.names, [...SUPERVISOR_TOOL_NAMES, ...MISSION_TOOL_NAMES, ...V3_TOOLS]);
     assert.ok(full.bytes <= 9800, `${full.bytes} bytes`);
     const observe = await listRpc(db, "mission", true);
-    assert.deepEqual(observe.names, [...OBSERVE_TOOL_NAMES, "align_audit", ...V3_TOOLS]);
+    assert.deepEqual(observe.names, [...OBSERVE_MISSION_OFF, ...V3_TOOLS]);
     assert.ok(observe.bytes <= 9800, `${observe.bytes} bytes`);
+    setMissionMode(home, true, Date.now());
+    const observeOn = await listRpc(db, "mission", true, home);
+    t.diagnostic(`observation-mode mission listing with v3 and mission mode on: ${observeOn.bytes} bytes`);
+    assert.deepEqual(observeOn.names, [...OBSERVE_MISSION_ON, ...V3_TOOLS]);
+    assert.ok(observeOn.bytes <= 9800, `${observeOn.bytes} bytes`);
     assert.deepEqual((await listRpc(db, "worker")).names, WORKER_TOOL_NAMES, "no v3 tools for workers");
     db.close();
   } finally {
