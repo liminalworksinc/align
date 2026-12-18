@@ -310,7 +310,10 @@ test("confirmCli: every refusal becomes McStop with the needs-your-key text, Win
   const unsupported = fakeApprovalPort({ refuse: "unsupported_platform" });
   const winText = windowsRelaxText("align mission pass");
   assert.ok(winText.startsWith("align mission pass needs") && winText.endsWith(WINDOWS_RELAX_TEXT), "names the refused command");
-  assert.doesNotMatch(WINDOWS_RELAX_TEXT, /align remote|phone/, "offers no command that does not exist yet");
+  // D21: the phone remote cannot be set up on Windows yet (align remote slack setup is refused there), so no phone
+  // approval is promised.
+  assert.doesNotMatch(WINDOWS_RELAX_TEXT, /align remote|phone|Slack/i, "promises no phone approval");
+  assert.doesNotMatch(windowsOverrideText("This command"), /align remote|phone|Slack/i, "nor does the text for a command that loosens no lock");
   // An agent's lock has an end time the person never typed: the text names the lock's own end, not a --ttl they gave.
   assert.doesNotMatch(WINDOWS_RELAX_TEXT, /you gave|--ttl/, "true for agent locks too");
   assert.match(WINDOWS_RELAX_TEXT, /ends on its own at its end time; align mode status shows it\.$/);
@@ -345,6 +348,9 @@ test("confirmCli names the command in its refusals", async () => {
     [{ kind: "cli_override", what: relaxWhat("cli_override", { command: "mission_enable", target: "synthetic/repo", sha256: "f".repeat(64) }), statement: "s" }, "align mission enable"],
     [{ kind: "cli_override", what: relaxWhat("cli_override", { command: "supervise_install_change", target: "/synthetic/home", sha256: "f".repeat(64) }), statement: "s" }, "align supervise install"],
     [{ kind: "cli_override", what: relaxWhat("cli_override", { command: "clean_caches", target: "/synthetic/cache", sha256: "f".repeat(64) }), statement: "s" }, "This command"],
+    // PR 5: setting up the phone remote, and letting Align switch a mission's harness without asking.
+    [{ kind: "cli_override", what: relaxWhat("cli_override", { command: "remote_setup", target: "C0TEST0001", sha256: "f".repeat(64) }), statement: "s" }, "align remote slack setup"],
+    [{ kind: "cli_override", what: relaxWhat("cli_override", { command: "failover_auto_on", target: "ms_0000aaaa0000aaaa", sha256: "f".repeat(64) }), statement: "s" }, "align mission failover --auto on"],
     [{ kind: "boundary_remove", what: relaxWhat("boundary_remove", { boundary_id: "pb_1" }), statement: "s" }, "align boundary remove"],
     [{ kind: "action_approve", what: relaxWhat("action_approve", { action_id: "ea_1", payload_sha256: "a".repeat(64) }), statement: "s" }, "align approve-action"],
   ];
@@ -725,7 +731,8 @@ test("an align-d started before any key exists verifies the first pass without a
     clock.advance(1_000);
     watch.reconcile();
     watch.reconcile();
-    const notes = db.prepare("SELECT severity, source_type, body FROM notifications").all().map((r) => ({ ...r }));
+    // One row per notice: its terminal row (a high notice also goes to desktop and slack, PR 5 channel defaults).
+    const notes = db.prepare("SELECT severity, source_type, body FROM notifications WHERE channel = 'terminal'").all().map((r) => ({ ...r }));
     assert.deepEqual(notes, [{ severity: "high", source_type: "attention", body: keySetUpText(helper.deviceId) }]);
     assert.ok(keySetUpText(helper.deviceId).includes(`(${helper.deviceId})`), "the person can tell which key it was");
     assert.deepEqual(lines, [], "no stderr line for a key that was set up");
@@ -739,7 +746,7 @@ test("an align-d started before any key exists verifies the first pass without a
       assert.equal(again.pin.pinned()?.device_id, helper.deviceId);
       assert.equal(confirmationCovers(db, again.verifier, id, "mission_pass", (w) => canonicalJson(w) === req.what), true);
       again.reconcile();
-      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM notifications").get()?.n, 1, "the restart raises nothing");
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM notifications WHERE channel = 'terminal'").get()?.n, 1, "the restart raises nothing");
       assert.deepEqual(lines, []);
     } finally {
       again.stop();
@@ -766,13 +773,13 @@ test("an align-d started with a key already set up and no pin.json says a key wa
     assert.equal(watch.pin.pinned()?.device_id, helper.deviceId);
     watch.reconcile();
     watch.reconcile();
-    const notes = db.prepare("SELECT severity, body FROM notifications").all().map((r) => ({ ...r }));
+    const notes = db.prepare("SELECT severity, body FROM notifications WHERE channel = 'terminal'").all().map((r) => ({ ...r }));
     assert.deepEqual(notes, [{ severity: "high", body: keySetUpText(helper.deviceId) }]);
     watch.stop();
     const again = startLockWatch({ db, home, base, intervalMs: null, now: clock.now, log: (l) => void lines.push(l) });
     try {
       again.reconcile();
-      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM notifications").get()?.n, 1, "pin.json names the same key: nothing more");
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM notifications WHERE channel = 'terminal'").get()?.n, 1, "pin.json names the same key: nothing more");
     } finally {
       again.stop();
     }

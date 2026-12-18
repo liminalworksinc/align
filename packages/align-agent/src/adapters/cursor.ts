@@ -11,7 +11,7 @@ import {
   stripFlatCommandHooks,
   walkFiles,
 } from "./shared/config-editor.ts";
-import { shellQuote } from "./shared/hook-wire.ts";
+import { hookCommand } from "./shared/command-hooks.ts";
 import { probeToDoctorCheck, runSyntheticHookProbe } from "./shared/probe.ts";
 import type {
   AdapterDoctorContext,
@@ -29,7 +29,7 @@ import type {
 const CURSOR_FAIL_CLOSED_EVENTS = new Set(["preToolUse", "beforeShellExecution"]);
 
 export function cursorHookCommand(nodePath: string, hookJs: string, event: string): string {
-  return `${shellQuote(nodePath)} ${shellQuote(hookJs)} cursor ${event}`;
+  return hookCommand(nodePath, hookJs, "cursor", event);
 }
 
 export const cursorAdapter: HarnessAdapter = {

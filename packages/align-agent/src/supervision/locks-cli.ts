@@ -12,6 +12,10 @@
 // every loosening command stops before any window (WINDOWS_RELAX_TEXT), and every lock needs an end time (--ttl,
 // 1h to 30d, D21). A repository lock is keyed by the repository's git common dir, so it covers every worktree (D35).
 //
+// align fleet quiet-hours <HH:MM>-<HH:MM> | off (PR 5) sets or clears the local hours when desktop notices of medium
+// and low severity are not shown: a person only (requirePersonFor, D28), with no approval window, because it changes
+// only which notices pop up, never a lock. Neither form touches the lock mirror.
+//
 // Every write rewrites the lock mirror the hook clients read while align-d is down (writeLockMirror;
 // applyRelaxAction does it itself). The ledger is <supervision home>/align.db, opened with openDb as align supervise
 // control does; commands that only read, or that find nothing to change, never create it. After a fleet resume or an
@@ -29,7 +33,7 @@ import { isPrivateSocket } from "./endpoint.ts";
 import { denyAction, getAction, type ActionRow } from "./engine/actions.ts";
 import { addBoundary, BOUNDARY_KINDS, boundaryLines, liveBoundaries, type BoundaryConfig, type BoundaryKind, type Enforcement } from "./engine/boundaries.ts";
 import { confirmCli, v3ApprovalPort, v3ProofVerifier, windowsRelaxText, type ApprovalPort, type ClosableProofVerifier, type ProofVerifier } from "./engine/confirm.ts";
-import { callOn, FLEET_WIN32_TEXT, pauseAll, readFleet } from "./engine/fleet.ts";
+import { callOn, FLEET_WIN32_TEXT, parseQuietTime, pauseAll, QUIET_HOURS_SAME_TEXT, readFleet, readQuietHours, setQuietHours } from "./engine/fleet.ts";
 import { BOUNDARY_ADD_OPTIONS, MODE_OPTIONS } from "./engine/own-args.ts";
 import { writeLockMirror } from "./engine/lock-mirror.ts";
 import { steer } from "./engine/mailbox.ts";
@@ -625,6 +629,47 @@ function fleetStatus(r: Run): number {
   } else r.out("No call is on.");
   const all = pausedByAllCount(db);
   r.out(all ? `${plural(all, "session")} paused by pause-all; align fleet resume-all resumes them.` : "No session is paused by pause-all.");
+  const quiet = readQuietHours(db);
+  if (quiet) r.out(`Quiet hours: ${quiet.start} to ${quiet.end}, local time.`);
+  return 0;
+}
+
+/** Printed (exit 2) when align fleet quiet-hours gets no range, or one it cannot read. */
+export function quietHoursUsage(got: string): string {
+  return got
+    ? `align fleet quiet-hours takes a range from 00:00 to 23:59 such as 22:00-07:00 (local time), or off (got ${clean(got, 30)}).`
+    : "align fleet quiet-hours takes a range such as 22:00-07:00 (local time), or off.";
+}
+
+/**
+ * `align fleet quiet-hours <HH:MM>-<HH:MM> | off`, person only (requirePersonFor; no approval window: quiet hours
+ * never loosen a lock). A range (it may cross midnight) is checked first (exit 2 with the usage line), then the person
+ * check, then it is stored through fleet.ts setQuietHours. `off` clears it and creates no ledger when there is none.
+ */
+function quietHoursCommand(r: Run, words: readonly string[]): number {
+  const value = words.join("");
+  if (value === "off") {
+    requirePersonFor("align fleet quiet-hours", r.env, r.deps.personPresent);
+    const db = r.ledger(false);
+    const before = db ? readQuietHours(db) : null;
+    if (!db || !before) {
+      r.out("No quiet hours were set.");
+      return 0;
+    }
+    setQuietHours(db, null, r.now);
+    r.out(`Quiet hours off (they were ${before.start} to ${before.end}). Desktop notices show at any hour again.`);
+    return 0;
+  }
+  const m = /^(\d{1,2}:\d{2})-(\d{1,2}:\d{2})$/.exec(value);
+  const start = m ? parseQuietTime(m[1]) : null;
+  const end = m ? parseQuietTime(m[2]) : null;
+  if (!m || start === null || end === null) usage(quietHoursUsage(value));
+  if (start === end) usage(QUIET_HOURS_SAME_TEXT);
+  requirePersonFor("align fleet quiet-hours", r.env, r.deps.personPresent);
+  const db = r.ledger(true) as Db;
+  const q = setQuietHours(db, { start: m[1], end: m[2] }, r.now);
+  if (!q) throw new McStop(quietHoursUsage(value), 2);
+  r.out(`Quiet hours set: ${q.start} to ${q.end}, local time${start > end ? ", across midnight" : ""}. Align shows no desktop notice of medium or low importance then; high ones always show.`);
   return 0;
 }
 
@@ -634,6 +679,7 @@ async function fleetCommand(r: Run, args: readonly string[]): Promise<number> {
   const softwareKey = p.flags.has("allow-software-key");
   const loosening = words === "call off" || words === "resume-all";
   if (softwareKey && !loosening) usage(`align fleet ${clean(words, 40)} takes no --allow-software-key.`);
+  if (p.pos[0] === "quiet-hours") return quietHoursCommand(r, p.pos.slice(1));
   switch (words) {
     case "status":
     case "call status":
@@ -681,7 +727,7 @@ async function fleetCommand(r: Run, args: readonly string[]): Promise<number> {
       return 0;
     }
     default:
-      usage(words ? `Unknown fleet command: ${clean(words, 40)}.` : "Name a fleet command: call on, call off, call status, pause-all, resume-all or status.");
+      usage(words ? `Unknown fleet command: ${clean(words, 40)}.` : "Name a fleet command: call on, call off, call status, pause-all, resume-all, quiet-hours or status.");
   }
 }
 

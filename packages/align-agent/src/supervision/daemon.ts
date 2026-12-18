@@ -1,6 +1,6 @@
 // Owns the supervision ledger, transcript tailer, watcher and retention workers.
 // The unified CLI starts the private socket and exposes its local observation routes.
-import { timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
@@ -19,7 +19,7 @@ import { packetHome, refreshPackets } from "./engine/handoff.ts";
 import { dispatchTick, reapSpawned, type PushChecks } from "./engine/dispatch.ts";
 import { backfillMissionSlice, BACKFILL_WINDOW_MS } from "./engine/missions.ts";
 import { CALL_PAUSE_TEXT, localPauseReason } from "./pause.ts";
-import { v3ProofVerifier, type ClosableProofVerifier, type ProofVerifier } from "./engine/confirm.ts";
+import { anyVerifier, v3ProofVerifier, type ClosableProofVerifier, type ProofVerifier } from "./engine/confirm.ts";
 import { guardVerifier, setGuardVerifier } from "./engine/mission-guard.ts";
 import { writeLockMirror } from "./engine/lock-mirror.ts";
 import { syncProofGateFlag } from "./engine/verify-gate.ts";
@@ -31,7 +31,9 @@ import { handleOtlp } from "./otlp.ts";
 import { handleProxy } from "./proxy.ts";
 import { listenIngress, type IngressOptions } from "./ingress.ts";
 import { readBody, sendJson } from "./http-io.ts";
+import { newTokenKey, remoteVerifier } from "./remote/tokens.ts";
 import { Tailer } from "./workers/tailer.ts";
+import type { MissionControl, MissionControlPorts } from "./workers/watchdog.ts";
 import { defaultRoots } from "./workers/transcripts.ts";
 import { loadPriceOverrides, type OverrideState } from "./spend/overrides.ts";
 import { loadTierOverrides, plainConfigText } from "./spend/tiers.ts";
@@ -78,11 +80,15 @@ export interface DaemonContext {
   handoff: HandoffDelivery;
   /**
    * The person-proof verifier align-d reads every lock and approval with (B4.2, B13): v3ProofVerifier of this home
-   * pinned to the key align-d saw first (D33, lockWatch.verifier), set as the mission guard's verifier at start.
+   * pinned to the key align-d saw first (D33, lockWatch.verifier), set as the mission guard's verifier at start. With
+   * Mission Control on it also accepts this process's remote proofs (remote/tokens.ts remoteVerifier), which stand
+   * only for an approved send or a Mission Pass and stop verifying when align-d restarts.
    */
   verifier: ProofVerifier;
   /** The lock watch (D33): the key pin and the lock snapshot, reconciled every second and before the mission guard. */
   lockWatch: LockWatch;
+  /** The Mission Control worker (watches, the notification drain, the remote transports), or null when it is off (B13). */
+  missionControl: MissionControl | null;
 }
 
 /** What a paused session is told when the hook itself fails: the call text when On a Call paused it. */
@@ -138,7 +144,18 @@ export interface DaemonOptions {
   missionMs?: number;
   /** How often a mission backfill slice runs until a whole round fills nothing (default 5 s). Workers only. */
   backfillMs?: number;
+  /**
+   * Run the Mission Control worker (workers/watchdog.ts) with these ports: the watchdog pass, the notification drain
+   * and the remote transports. Off by default; `align supervise up` passes the real ports unless it is given
+   * --no-mission-control or ALIGN_MISSION_CONTROL=0. Tests pass fakes.
+   */
+  missionControl?: MissionControlPorts | false;
 }
+
+/** At most one test card per this long (POST /remote/test). */
+export const REMOTE_TEST_SPACING_MS = 60_000;
+export const REMOTE_TEST_TOO_SOON_TEXT = "A test card was posted less than a minute ago. Try again in a minute.";
+export const REMOTE_TEST_BUSY_TEXT = "A test card is being posted right now. Try again in a moment.";
 
 export interface Daemon {
   ctx: DaemonContext;
@@ -426,7 +443,12 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   // included, uses the pinned verifier from the first hook on.
   const baseVerifier: ClosableProofVerifier = v3ProofVerifier(lay.home);
   const lockWatch = startLockWatch({ db, home: lay.home, base: baseVerifier });
-  const verifier: ProofVerifier = lockWatch.verifier;
+  // Mission Control: a button press on a phone is proved with a key that lives only in this process (remote/tokens.ts).
+  // align-d's verifier accepts those proofs next to the pinned approval key, so the one path that loosens a lock
+  // (engine/relax.ts) and every reader of an approval see the same verifier. The lock watch keeps the pinned one.
+  const mcPorts: MissionControlPorts | null = opts.missionControl || null;
+  const tokenKey = mcPorts ? newTokenKey(mcPorts.randomBytes ?? randomBytes) : null;
+  const verifier: ProofVerifier = tokenKey ? anyVerifier(lockWatch.verifier, remoteVerifier(tokenKey)) : lockWatch.verifier;
   // Mission mode holds only while its proof verifies against the pinned key; every reader of missionEnabled in this
   // process (missionOn, the MCP listing) goes through this check.
   setMissionModeCheck(lay.home, missionModeCheck(db, lay.home, verifier, (line) => process.stderr.write(`${line}\n`)));
@@ -438,6 +460,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     handoff: new HandoffDelivery({ enabled: () => missionOn(Date.now()) }),
     verifier,
     lockWatch,
+    missionControl: null,
   };
   // The mission guard and the mission tools read proofs with align-d's verifier (B4.2), and the hook clients' offline
   // copy of the locks starts from the ledger as it is now.
@@ -456,6 +479,32 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   if (opts.privateSocket) {
     routes.delete("/proxy");
     routes.delete("/v1/traces");
+  }
+  // POST /remote/test: post a test card on the remote transport. Private socket only (the person's own programs), one
+  // posted card a minute and one call at a time. Only a card that was posted counts toward the minute: a call that
+  // posted nothing (Slack not connected yet, settings not read yet) can be made again at once. Nothing else under
+  // /remote is served: a decision never comes in over HTTP.
+  if (opts.privateSocket && mcPorts) {
+    let lastTest: number | null = null;
+    let testing = false;
+    const remoteTest: Handler = async (req, res, url) => {
+      if (url.pathname !== "/remote/test") return sendJson(res, 404, { error: "not found" });
+      if (req.method !== "POST") return sendJson(res, 405, { error: "POST only" });
+      await readBody(req);
+      const mc = ctx.missionControl;
+      if (!mc) return sendJson(res, 503, { error: "Mission Control is not running." });
+      const now = Date.now();
+      if (testing || (lastTest !== null && now >= lastTest && now - lastTest < REMOTE_TEST_SPACING_MS)) return sendJson(res, 429, { error: testing ? REMOTE_TEST_BUSY_TEXT : REMOTE_TEST_TOO_SOON_TEXT });
+      testing = true;
+      try {
+        const answer = await track(mc.remoteTest(now));
+        if (answer.ok) lastTest = now;
+        return sendJson(res, 200, answer);
+      } finally {
+        testing = false;
+      }
+    };
+    routes.set("/remote/test", remoteTest);
   }
 
   let ingress: Awaited<ReturnType<typeof listenIngress>> | null = null;
@@ -476,6 +525,8 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
           // Which wake CLIs align-d itself can run, from its own PATH (null when active push is off).
           wake: ctx.wake ? { claude: findOnPath("claude", ctx.wake.env.PATH), codex: findOnPath("codex", ctx.wake.env.PATH) } : null,
           maintenance: ctx.maintenance,
+          // Counts and states of the Mission Control worker, never a token, an id or a path; null when it is off.
+          mission_control: ctx.missionControl ? ctx.missionControl.health() : null,
         });
       }
       for (const [prefix, handler] of routes) {
@@ -774,6 +825,17 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       for (const [k, v] of r.manifests) ctx.manifests.set(k, v);
       ctx.manifestErrors = r.errors;
     });
+  }
+  // Mission Control (B13): the watchdog pass, the notification drain and the remote transports, on this daemon's
+  // timers and in-flight list. The closer disconnects the transports; close() waits for that before it closes the ledger.
+  if (mcPorts && tokenKey) {
+    const { startMissionControl } = await import("./workers/watchdog.ts");
+    const mc = startMissionControl({
+      db, home: lay.home, wake: ctx.wake, steering: !opts.privateSocket || steering, verifier: { current: verifier }, key: tokenKey,
+      every, track, isStopped: () => stopped, push: { gate, delivery },
+    }, mcPorts);
+    ctx.missionControl = mc;
+    closers.push(() => { void track(mc.close()); });
   }
 
   return {

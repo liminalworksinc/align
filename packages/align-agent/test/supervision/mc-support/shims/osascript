@@ -1,6 +1,8 @@
 #!/bin/sh
 # SYNTHETIC stand-in for "osascript" in Mission Control tests (D39). mc-support/no-network.ts puts this folder first on
-# PATH so no test runs the real program. It appends "<name> <args>" to the marker file named by ALIGN_MC_SHIM_MARKER
+# PATH so a test that finds "osascript" on PATH does not run the real program. The product's own notifier starts
+# it by an absolute path, which this shim cannot replace; mc-support/no-egress.mjs refuses that path. This shim
+# appends "<name> <args>" to the marker file named by ALIGN_MC_SHIM_MARKER
 # (${TMPDIR:-/tmp}/align-mc-shim-unscoped.log when that is unset) and exits 97; the test file then fails.
 marker="${ALIGN_MC_SHIM_MARKER:-${TMPDIR:-/tmp}/align-mc-shim-unscoped.log}"
 printf '%s %s\n' "osascript" "$*" >> "$marker" 2>/dev/null

@@ -199,11 +199,10 @@ export class HandoffDelivery {
    * token, or when the session already has this packet.
    */
   acknowledge(db: Db, token: string, now: number): boolean {
+    this.purge(now);
     const r = this.reservations.get(token);
     if (!r) return false;
-    this.reservations.delete(token);
-    if (r.expiresAt <= now) return false;
-    return tx(db, () => {
+    const recorded = tx(db, () => {
       const changed = Number(
         stmt(db, "UPDATE sessions SET handoff_sha = ?, handoff_at = ? WHERE session_id = ? AND (handoff_sha IS NULL OR handoff_sha <> ?)")
           .run(r.sha, now, r.session_id, r.sha).changes,
@@ -215,6 +214,9 @@ export class HandoffDelivery {
       ingestEvent(db, { ts: now, session_id: r.session_id, harness: r.harness, kind: "control", tool_name: "handoff", target: r.mission_id, status: "ok", cwd: r.cwd }, now);
       return true;
     });
+    // Keep an unexpired token retryable if the transaction throws.
+    this.reservations.delete(token);
+    return recorded;
   }
 
   /** Live reservations (tests). */

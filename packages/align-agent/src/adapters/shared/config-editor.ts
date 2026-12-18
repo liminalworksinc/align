@@ -5,6 +5,7 @@
 // 3. JSONC safety: commented/non-strict JSON files are left untouched with a clear warning.
 // 4. Non-clobbering of third-party hooks and foreign `mcpServers.align` entries.
 // 5. Byte-for-byte restore or surgical removal on uninstall, plus empty file/dir cleanup.
+import { isWorkspaceCommand as isAlignHookCommand, stripCommandHooks as stripMatcherGroupHooks } from "./command-hooks.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -44,38 +45,7 @@ export function backupsOf(file: string): string[] {
   }
 }
 
-/** Check whether a hook command string belongs to this Align home. */
-export function isAlignHookCommand(cmd: unknown, hookMarker: string): boolean {
-  return typeof cmd === "string" && cmd.includes(hookMarker);
-}
-
-/** Remove Align's handlers from a matcher-group hooks map (Claude, Codex, Antigravity, Gemini CLI). */
-export function stripMatcherGroupHooks(hooks: Record<string, unknown> | undefined, hookMarker: string): number {
-  if (!hooks || typeof hooks !== "object" || Array.isArray(hooks)) return 0;
-  let removed = 0;
-  for (const event of Object.keys(hooks)) {
-    const groups = hooks[event];
-    if (!Array.isArray(groups)) continue;
-    const kept: unknown[] = [];
-    for (const g of groups) {
-      if (!g || typeof g !== "object" || !Array.isArray((g as Record<string, unknown>).hooks)) {
-        kept.push(g);
-        continue;
-      }
-      const handlers = (g as { hooks: unknown[] }).hooks;
-      const rest = handlers.filter((h) => {
-        const cmd = h && typeof h === "object" ? (h as Record<string, unknown>).command : null;
-        return !isAlignHookCommand(cmd, hookMarker);
-      });
-      removed += handlers.length - rest.length;
-      if (rest.length === handlers.length) kept.push(g);
-      else if (rest.length) kept.push({ ...(g as object), hooks: rest });
-    }
-    if (kept.length) hooks[event] = kept;
-    else delete hooks[event];
-  }
-  return removed;
-}
+export { isAlignHookCommand, stripMatcherGroupHooks };
 
 /** Remove Align's handlers from a flat command-array hooks map (Cursor hooks.json). */
 export function stripFlatCommandHooks(hooks: Record<string, unknown> | undefined, hookMarker: string): number {
@@ -86,7 +56,7 @@ export function stripFlatCommandHooks(hooks: Record<string, unknown> | undefined
     if (!Array.isArray(entries)) continue;
     const kept = entries.filter((entry) => {
       const cmd = entry && typeof entry === "object" ? (entry as Record<string, unknown>).command : null;
-      if (isAlignHookCommand(cmd, hookMarker)) {
+      if (isAlignHookCommand(cmd, hookMarker, event)) {
         removed++;
         return false;
       }

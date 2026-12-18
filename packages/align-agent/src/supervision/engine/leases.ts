@@ -18,8 +18,12 @@
 // that the create made the VM. The parser does not follow control flow (see Known limits), and a create that failed
 // ("already exists") is registered too when its status is unconfirmed (every Codex shell row, PLAN D2). So the probe
 // reads the VM's creation time with its status (`--format=value(status,creationTimestamp)`) and raises the lease
-// alert only when the VM was created at or after the row's created_at minus a small clock skew (a few minutes): a VM
-// that existed before the command is someone else's, and the alert must not tell the person to stop it.
+// alert only when the VM was created at or after the time the command started, minus a small clock skew (a few
+// minutes): a VM that existed before the command is someone else's, and the alert must not tell the person to stop it.
+// The row is written when the command has ended and its event is read, which can be much later than its start (a
+// create followed by a long setup on one command line, or an event read up to 30 minutes late), so registerLeases
+// stores the start with the lease (target field since_ms): the event's time minus how long the command ran. When the
+// run time is not known, the start is taken as LEASE_UNKNOWN_START_MS before the event.
 //
 // registerLeases runs on the hook path inside ingestEvent's transaction, so it is cheap for commands that are not
 // leases (a length check and a few substring tests, no parsing and no SQL), reads at most SCAN_MAX_CHARS of command
@@ -74,6 +78,14 @@ const MAX_LEASES_PER_SESSION = 10;
  * The same window as ingest's LIVE_WINDOW_MS (a value import from ingest.ts would make a cycle once ingest calls this).
  */
 const LEASE_LIVE_WINDOW_MS = 30 * MIN;
+/**
+ * How long before its event a command is taken to have started when nobody recorded how long it ran, and how long
+ * before a lease row its command is taken to have started when the row holds no start time (workers/watchdog.ts). The
+ * same 30 minutes as the live window: an event that old is still registered.
+ */
+export const LEASE_UNKNOWN_START_MS = LEASE_LIVE_WINDOW_MS;
+/** A recorded run time longer than this counts as this long (a clock that jumped must not open the check for days). */
+const LEASE_RUN_MAX_MS = DAY;
 /** addWatch takes at most 20 names per cloud_vm_lease row; more names are split over several rows. */
 const NAMES_PER_ROW = 20;
 /** Nested command texts (`bash -c "<command>"`, `powershell -Command ...`, `cmd /c ...`, `$(...)`, backticks) are followed this many levels deep. */
@@ -1007,13 +1019,31 @@ function sessionLeaseCount(db: Db, session_id: string, now: number): number {
 }
 
 /**
+ * When the command of an event started: the event's own time (never later than now) minus how long the command ran.
+ * The run time is the event's duration_ms, else the one stored with the event's row (ingest folds the call's started
+ * row into it, engine/maintenance.ts foldStarted). With neither, the start is LEASE_UNKNOWN_START_MS before the event.
+ */
+function commandStart(db: Db, ev: ExecEventInput, event_id: number | null | undefined, at: number): number {
+  const ended = Math.min(at, toMs(ev.ts, at));
+  let ran: number | null = typeof ev.duration_ms === "number" && Number.isFinite(ev.duration_ms) && ev.duration_ms >= 0 ? Math.round(ev.duration_ms) : null;
+  if (ran === null && typeof event_id === "number" && Number.isSafeInteger(event_id) && event_id > 0) {
+    const row = stmt(db, "SELECT duration_ms FROM exec_events WHERE event_id = ?").get(event_id) as { duration_ms: number | null } | undefined;
+    const kept = row?.duration_ms == null ? null : Number(row.duration_ms);
+    if (kept !== null && Number.isFinite(kept) && kept >= 0) ran = kept;
+  }
+  return Math.max(1, ended - (ran === null ? LEASE_UNKNOWN_START_MS : Math.min(ran, LEASE_RUN_MAX_MS)));
+}
+
+/**
  * Register lease watches for one ingested event and return how many rows were added. Acts only on a `shell` or `git`
  * event (ingest labels a whole command line `git` when its first real segment is a git command, and the target is the
  * full command line either way) with status `ok` or `unconfirmed`, at most 30 minutes old (a backfilled or replayed
  * event is history, not a machine running now), whose command mentions "gcloud" (any letter case) and "create", or,
  * for a `shell` event only, a colab.research.google.com URL; every other event returns 0 before any parsing or SQL.
  * Each Google Cloud create becomes a cloud_vm_lease row (target { provider,
- * resource, names, zone, project }; no zone when the command named none, so gcloud's default zone applies), and each
+ * resource, names, zone, project, since_ms }; no zone when the command named none, so gcloud's default zone applies;
+ * since_ms is when the command started, see commandStart: `event_id` names the stored row of this event, which holds
+ * the run time when the event itself does not), and each
  * distinct Colab notebook URL a colab_lease row (target { colab_url_sha }). Rows go through addWatch only (D13):
  * created_by auto_watcher, created and wake session = the event's session, mission, repository and workstream from
  * that session's row, 7-day lifetime, polled every LEASE_POLL_MS. A target this session already has an active lease
@@ -1021,7 +1051,7 @@ function sessionLeaseCount(db: Db, session_id: string, now: number): number {
  * the caller's transaction when there is one (ingestEvent) and opens its own otherwise. Never throws: a refused row
  * (a watch limit, an unknown session) is skipped and the rest are still tried.
  */
-export function registerLeases(db: Db, ev: ExecEventInput, now: number): number {
+export function registerLeases(db: Db, ev: ExecEventInput, now: number, event_id?: number | null): number {
   try {
     if (!ev || typeof ev !== "object" || (ev.kind !== "shell" && ev.kind !== "git") || (ev.status !== "ok" && ev.status !== "unconfirmed")) return 0;
     const cmd = ev.target;
@@ -1037,11 +1067,15 @@ export function registerLeases(db: Db, ev: ExecEventInput, now: number): number 
 
     const targets: LeaseTarget[] = [];
     if (maybeVm) {
-      for (const spec of parseGcloudCreates(cmd)) {
+      const specs = parseGcloudCreates(cmd);
+      // Read only for a command that did create something: every other command returns before any SQL.
+      const since = specs.length ? commandStart(db, ev, event_id, at) : at;
+      for (const spec of specs) {
         for (let i = 0; i < spec.names.length; i += NAMES_PER_ROW) {
           const target: WatchTarget = { provider: spec.provider, resource: spec.resource, names: spec.names.slice(i, i + NAMES_PER_ROW) };
           if (spec.zone !== null) target.zone = spec.zone;
           target.project = spec.project;
+          target.since_ms = since;
           targets.push({ kind: "cloud_vm_lease", target });
         }
       }

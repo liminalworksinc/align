@@ -387,11 +387,366 @@ export function judgeCheck(cmd: string | null | undefined, status: string, outpu
   return { status, reason: null };
 }
 
-/** Replace heredoc bodies with a placeholder so their lines are not read as commands or redirections. */
-export function stripHeredocs(cmd: string): string {
-  const terminated = cmd.replace(/<<-?[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1([^\n]*)\n[\s\S]*?\n[ \t]*\2[ \t]*(?=\n|$)/g, (_m, _q, _d, rest: string) => `<<HEREDOC${rest}`);
-  // A heredoc with no terminator (a stored command cut at 1 KB, or a malformed one): its body runs to the end.
-  return terminated.replace(/<<-?[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1([^\n]*)\n[\s\S]*$/, (_m, _q, _d, rest: string) => `<<HEREDOC${rest}`);
+/** Characters that end an unquoted shell word: blanks and the shell's metacharacters. */
+const WORD_END = new Set([" ", "\t", "|", "&", ";", "(", ")", "<", ">"]);
+
+/** A heredoc opener whose body is not read yet. */
+interface HeredocOpener {
+  /** The delimiter as bash compares it: the word after `<<` with its quotes removed. */
+  delim: string;
+  /** `<<-`: bash strips leading tabs, and only tabs, from each body line and from the terminator line. */
+  dash: boolean;
+  /** Opened inside a `$(...)` or a process substitution (endsSubstitution). */
+  comsub: boolean;
+}
+
+/**
+ * The delimiter word of a heredoc whose `<<` ends just before `from`, read as bash reads it: an optional `-`, blanks,
+ * then one shell word up to a blank or a metacharacter, with its quotes removed (`<<'END-OF-FILE'`, `<<"EOF"`,
+ * `<<\EOF`, `<<EOF.x`, `<<E"O"F`, `<<$'EOF'`, `<<$"EOF"`). Null when no word follows (bash refuses such a line; it is
+ * no heredoc). `unsure` when Align cannot tell which word bash reads: a quote still open at the end of the line, a
+ * backslash that carries the word on to the next line, or an ANSI-C quote with an escape in it (bash decodes
+ * `$'E\x4fF'` to EOF; Align does not).
+ */
+function heredocWord(line: string, from: number): { delim: string; end: number; dash: boolean; unsure: boolean } | null {
+  let i = from;
+  const dash = line[i] === "-";
+  if (dash) i++;
+  while (line[i] === " " || line[i] === "\t") i++;
+  let delim = "";
+  let any = false;
+  let unsure = false;
+  while (i < line.length) {
+    const c = line[i];
+    if (WORD_END.has(c)) break;
+    any = true;
+    if (c === "$" && line[i + 1] === "'") {
+      const j = line.indexOf("'", i + 2);
+      const inner = line.slice(i + 2, j < 0 ? line.length : j);
+      if (j < 0 || inner.includes("\\")) unsure = true;
+      delim += inner;
+      i = j < 0 ? line.length : j + 1;
+    } else if (c === "'") {
+      const j = line.indexOf("'", i + 1);
+      if (j < 0) unsure = true;
+      delim += line.slice(i + 1, j < 0 ? line.length : j);
+      i = j < 0 ? line.length : j + 1;
+    } else if (c === '"' || (c === "$" && line[i + 1] === '"')) {
+      let j = i + (c === "$" ? 2 : 1);
+      for (; j < line.length && line[j] !== '"'; j++) {
+        if (line[j] === "\\" && j + 1 < line.length && '"\\$`'.includes(line[j + 1])) j++;
+        delim += line[j];
+      }
+      if (j >= line.length) unsure = true;
+      i = j + 1;
+    } else if (c === "\\") {
+      if (i + 1 < line.length) delim += line[i + 1];
+      else unsure = true;
+      i += 2;
+    } else {
+      delim += c;
+      i++;
+    }
+  }
+  return any ? { delim, end: Math.min(i, line.length), dash, unsure } : null;
+}
+
+/**
+ * One context of the shell's reading, carried from line to line: the line itself (root), a `$(...)` or a process
+ * substitution `<(...)` / `>(...)` (comsub), a backtick substitution, a `${...}` parameter expansion (param),
+ * `$((...))` or `((...))` arithmetic (arith), or `$[...]` arithmetic (bracket). Each has its own open quote, its count
+ * of open brackets of its own kind (parentheses, or braces in a param, or square brackets in a bracket), and the
+ * heredocs opened in it whose bodies are not read yet.
+ */
+interface QuoteFrame {
+  kind: "root" | "comsub" | "backtick" | "param" | "arith" | "bracket";
+  quote: null | "'" | '"' | "$'";
+  depth: number;
+  /** Heredocs of substitutions that closed inside this context. bash reads their bodies before `own`. */
+  moved: HeredocOpener[];
+  /** Heredocs opened in this context. */
+  own: HeredocOpener[];
+}
+
+const newFrame = (kind: QuoteFrame["kind"]): QuoteFrame => ({ kind, quote: null, depth: 0, moved: [], own: [] });
+
+/** What scanLine found on one physical line. */
+interface LineScan {
+  /** Each opener on the line as [start, end], where start is the first `<`. */
+  spans: [number, number][];
+  /** The line ends in a backslash that joins it to the next line (outside single quotes and comments). */
+  cont: boolean;
+  /** An opener whose delimiter Align cannot read the way bash does (heredocWord). */
+  unsure: boolean;
+}
+
+/**
+ * Read one line the way bash reads it, for heredoc openers only, and update `stack` in place to the contexts open at
+ * its end. A `<<` is an opener only in command context (the line itself, a `$(...)` or a process substitution) and
+ * outside quotes and comments. It is not one inside a `${...}` expansion, arithmetic, or a here-string (`<<<`), nor
+ * inside a backtick substitution: bash takes a backtick's text as a string up to the closing backtick and reads its
+ * heredocs from that string only, so they never take lines of the outer text. An opener inside a `$(...)` within
+ * double quotes is one (`git commit -m "$(cat <<'EOF'`). Each opener is queued on the frame it was opened in.
+ */
+function scanLine(line: string, stack: QuoteFrame[]): LineScan {
+  const spans: [number, number][] = [];
+  let cont = false;
+  const pop = () => {
+    const done = stack.pop() as QuoteFrame;
+    stack[stack.length - 1].moved.push(...done.moved, ...done.own);
+  };
+  let i = 0;
+  while (i < line.length) {
+    const f = stack[stack.length - 1];
+    const c = line[i];
+    if (f.quote === "'") {
+      if (c === "'") f.quote = null;
+      i++;
+      continue;
+    }
+    if (f.quote === "$'") {
+      if (c === "\\") i++;
+      else if (c === "'") f.quote = null;
+      i++;
+      continue;
+    }
+    if (c === "\\") {
+      if (i + 1 >= line.length) cont = true;
+      i += 2;
+      continue;
+    }
+    // Substitutions and expansions open in double quotes as well as outside them.
+    if (c === "$") {
+      const n = line[i + 1];
+      if (n === "(" && line[i + 2] === "(") {
+        stack.push(newFrame("arith"));
+        i += 3;
+      } else if (n === "(" || n === "{" || n === "[") {
+        stack.push(newFrame(n === "(" ? "comsub" : n === "{" ? "param" : "bracket"));
+        i += 2;
+      } else if (f.quote === null && (n === "'" || n === '"')) {
+        f.quote = n === "'" ? "$'" : '"';
+        i += 2;
+      } else i++;
+      continue;
+    }
+    if (c === "`") {
+      if (f.kind === "backtick") pop();
+      else stack.push(newFrame("backtick"));
+      i++;
+      continue;
+    }
+    if (f.quote === '"') {
+      if (c === '"') f.quote = null;
+      i++;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      f.quote = c;
+      i++;
+      continue;
+    }
+    const command = f.kind === "root" || f.kind === "comsub";
+    const parens = command || f.kind === "backtick" || f.kind === "arith";
+    // A comment runs to the end of the line: `#` at the start of a word, in command context.
+    if (c === "#" && command && (i === 0 || /[\s;&|()]/.test(line[i - 1]))) break;
+    if (c === "(") {
+      if (parens && f.kind !== "arith" && line[i + 1] === "(") {
+        stack.push(newFrame("arith"));
+        i += 2;
+        continue;
+      }
+      if (parens) f.depth++;
+      i++;
+      continue;
+    }
+    if (c === ")") {
+      if (f.kind === "arith" && f.depth === 0 && line[i + 1] === ")") {
+        pop();
+        i += 2;
+        continue;
+      }
+      if (parens) {
+        if (f.depth > 0) f.depth--;
+        else if (f.kind === "comsub") pop();
+      }
+      i++;
+      continue;
+    }
+    if ((f.kind === "param" && (c === "{" || c === "}")) || (f.kind === "bracket" && (c === "[" || c === "]"))) {
+      if (c === "{" || c === "[") f.depth++;
+      else if (f.depth > 0) f.depth--;
+      else pop();
+      i++;
+      continue;
+    }
+    if ((c === "<" || c === ">") && line[i + 1] === "(" && command) {
+      stack.push(newFrame("comsub"));
+      i += 2;
+      continue;
+    }
+    if (c === "<" && line[i + 1] === "<") {
+      if (line[i + 2] === "<") {
+        i += 3;
+        continue;
+      }
+      const w = command && !stack.some((s) => s.kind === "backtick") ? heredocWord(line, i + 2) : null;
+      if (w) {
+        if (w.unsure) return { spans, cont: false, unsure: true };
+        f.own.push({ delim: w.delim, dash: w.dash, comsub: f.kind === "comsub" });
+        spans.push([i, w.end]);
+        i = w.end;
+      } else i += 2;
+      continue;
+    }
+    i++;
+  }
+  return { spans, cont, unsure: false };
+}
+
+/** The number of tabs `line` starts with. */
+function leadingTabs(line: string): number {
+  let a = 0;
+  while (a < line.length && line.charCodeAt(a) === 9) a++;
+  return a;
+}
+
+/** True when `line` ends the heredoc: the delimiter alone, after leading tabs for `<<-` (never spaces, never trailing blanks). */
+function isHeredocEnd(line: string, h: HeredocOpener): boolean {
+  const a = h.dash ? leadingTabs(line) : 0;
+  return line.length - a === h.delim.length && line.startsWith(h.delim, a);
+}
+
+/**
+ * bash 5 also ends a heredoc opened inside `$(...)` or a process substitution, and the substitution with it, at a body
+ * line that starts with the delimiter and has a `)` later on the line (`EOF)`, `EOFx; cmd)`), and runs the rest of that
+ * line and the lines after it as commands. Align does not follow that rule; such a line makes the scan unsure.
+ */
+function endsSubstitution(line: string, h: HeredocOpener): boolean {
+  const a = h.dash ? leadingTabs(line) : 0;
+  return line.startsWith(h.delim, a) && line.includes(")", a + h.delim.length);
+}
+
+/** A command line with its heredoc bodies taken out (scanHeredocs). */
+export interface HeredocScan {
+  /** The text with each opener as `<<HEREDOC` and its body lines and terminator line dropped. */
+  text: string;
+  /** The bodies, in order, at most HEREDOC_BODIES_MAX (an unterminated one runs to the end). */
+  bodies: string[];
+  /** True when some heredoc has no terminator line, or Align could not read the text the way bash does. */
+  open: boolean;
+}
+
+/** Heredoc bodies scanHeredocs returns at most. */
+export const HEREDOC_BODIES_MAX = 16;
+
+/** A line that cannot open a heredoc, a substitution or an expansion, or change the quoting carried to the next line. */
+const NO_SHELL_STATE = /^[^'"`\\()<>$]*$/;
+
+/**
+ * Take heredoc bodies out of a command line so their lines are not read as commands or redirections. Each opener
+ * becomes `<<HEREDOC` (the rest of its line stays), and the lines of its body up to and including the terminator line
+ * are dropped. The commands after a closed heredoc stay. A command with no `<<` or no line break is returned unchanged,
+ * and so is an opener on the last line (it has no body).
+ *
+ * The text is read the way bash reads it (scanLine), with the quoting and the open substitutions carried from line to
+ * line. The delimiter is the whole shell word after `<<` with its quotes removed (heredocWord), so `<<END-OF-FILE`
+ * ends at a line `END-OF-FILE`, never at `END`. A body ends only at a line that is exactly the delimiter (for `<<-`,
+ * after leading tabs). Bodies are read at the end of the logical line, as bash reads them: not at a line break inside
+ * quotes, inside a `${...}` or arithmetic, or inside a backtick substitution, and not after a line that ends in a
+ * continuation backslash, so `cat <<EOF \` followed by `; cmd` keeps `cmd` as a command. A heredoc opened inside a
+ * `$(...)` has its body read at the substitution's own line break, and one opened before it waits until the line it
+ * belongs to ends. Several heredocs due at one line break take their bodies in order.
+ *
+ * A heredoc with no terminator (a stored command cut at 1 KB, or a malformed one) has a body that runs to the end, as
+ * bash runs it. With `keepOpen` the lines of such a body are kept in `text` instead, so a reader that must fail closed
+ * (the destructive-command gate, the mode checks) still reads every line after an opener it may have misjudged. When
+ * Align cannot tell what bash would read (heredocWord or endsSubstitution unsure, or a quote or substitution still open
+ * at the end), the rest is treated as a body that runs to the end, and with `keepOpen` the whole text is returned as it
+ * was written.
+ *
+ * Read line by line in one pass, so within one call the placeholder is never read as an opener again. Strip a text
+ * once: in text that was already stripped, a placeholder with lines after it reads as an opener with no terminator
+ * (the remote command of a multi-line `ssh host '...'` is stripped a second time by segmentMatches, so the lines after
+ * a heredoc inside it are still not read).
+ */
+export function scanHeredocs(cmd: string, keepOpen = false): HeredocScan {
+  if (!cmd.includes("<<") || !cmd.includes("\n")) return { text: cmd, bodies: [], open: false };
+  const lines = cmd.split("\n");
+  const last = lines.length - 1;
+  const out: string[] = [];
+  const bodies: string[] = [];
+  let open = false;
+  const stack: QuoteFrame[] = [newFrame("root")];
+  const addBody = (from: number, to: number) => {
+    if (from <= last && bodies.length < HEREDOC_BODIES_MAX) bodies.push(lines.slice(from, to).join("\n"));
+  };
+  // Align cannot read the lines from `from` on the way bash does: they are a body that runs to the end, and with
+  // keepOpen the text is read as it was written.
+  const unsure = (from: number): HeredocScan => {
+    addBody(from, last + 1);
+    return { text: keepOpen ? cmd : out.join("\n"), bodies, open: true };
+  };
+  for (let i = 0; i <= last; i++) {
+    const line = lines[i];
+    let cont = false;
+    if (stack.length === 1 && stack[0].quote === null && NO_SHELL_STATE.test(line)) out.push(line);
+    else {
+      const r = scanLine(line, stack);
+      if (r.unsure && i < last) {
+        out.push(line);
+        return unsure(i + 1);
+      }
+      cont = r.cont;
+      if (i === last || !r.spans.length) out.push(line);
+      else {
+        let rebuilt = "";
+        let at = 0;
+        for (const [start, end] of r.spans) {
+          rebuilt += `${line.slice(at, start)}<<HEREDOC`;
+          at = end;
+        }
+        out.push(rebuilt + line.slice(at));
+      }
+    }
+    if (i === last) break;
+    // Bodies are read at a line break that ends a command line of the context on top.
+    const top = stack[stack.length - 1];
+    if (cont || top.quote !== null || (top.kind !== "root" && top.kind !== "comsub") || stack.some((s) => s.kind === "backtick")) continue;
+    if (!top.moved.length && !top.own.length) continue;
+    const due = [...top.moved, ...top.own];
+    top.moved = [];
+    top.own = [];
+    for (const h of due) {
+      // This heredoc's body: the lines up to its terminator, which is dropped with them, or to the end when there is none.
+      const from = i + 1;
+      let closed = false;
+      while (i < last) {
+        const body = lines[++i];
+        if (isHeredocEnd(body, h)) {
+          closed = true;
+          break;
+        }
+        if (h.comsub && endsSubstitution(body, h)) return unsure(from);
+      }
+      addBody(from, closed ? i : last + 1);
+      if (!closed && from <= last) {
+        open = true;
+        if (keepOpen) out.push(...lines.slice(from));
+      }
+    }
+  }
+  // A quote or substitution still open at the end: Align may have lost track of the quoting on the way.
+  if (keepOpen && (stack.length > 1 || stack[0].quote !== null)) return { text: cmd, bodies, open: true };
+  return { text: out.join("\n"), bodies, open };
+}
+
+/**
+ * scanHeredocs(cmd, keepOpen).text: the command line without its heredoc bodies. Readers that decide whether a call
+ * is allowed pass keepOpen, so a body Align could not place is read as commands.
+ */
+export function stripHeredocs(cmd: string, keepOpen = false): string {
+  return scanHeredocs(cmd, keepOpen).text;
 }
 
 const IGNORED_WRITE = /^(\/dev\/|\/tmp(\/|$)|\/private\/tmp(\/|$))/;
@@ -405,8 +760,11 @@ const BOGUS_WRITE = /:$|^[-+]?[\d.]+(e[-+]?\d+)?$|^[=<>!&|]+$/i;
  *
  * A `cd <dir>` earlier in the same command moves where later relative targets resolve (against `cwd` when the
  * directory is relative); after a `cd` Align cannot follow (a variable, `cd -`), relative targets are skipped.
+ *
+ * `keepOpen` (stripHeredocs): a reader that decides whether a call is allowed also reads the lines of a heredoc body
+ * Align could not place.
  */
-export function shellWriteTargets(cmd: string | null | undefined, cwd?: string | null, keepTemp = false): string[] {
+export function shellWriteTargets(cmd: string | null | undefined, cwd?: string | null, keepOpen = false, keepTemp = false): string[] {
   if (!cmd) return [];
   const out: string[] = [];
   // undefined: no cd yet (targets stay as written); null: a cd Align cannot follow.
@@ -423,7 +781,7 @@ export function shellWriteTargets(cmd: string | null | undefined, cwd?: string |
     }
     if (!out.includes(f)) out.push(f);
   };
-  for (const seg of segments(stripHeredocs(cmd))) {
+  for (const seg of segments(stripHeredocs(cmd, keepOpen))) {
     // Shell words: unquoted text and quoted segments join into one word (`>'out file'` is a single word).
     const raw = seg.match(/(?:[^\s"'\\]+|\\.|"(?:[^"\\]|\\.)*"|'[^']*')+/g) ?? [];
     const unq = (t: string | undefined) => (t == null ? undefined : t.replace(/^["']|["']$/g, ""));

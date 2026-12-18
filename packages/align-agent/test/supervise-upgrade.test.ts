@@ -283,7 +283,12 @@ test("the unified installer keeps hosted MCP and registers passive hooks for Ant
     const registered = JSON.parse(fs.readFileSync(gemini, "utf8")).hooks;
     const tool = { session_id: "antigravity-passive-test", cwd: home, tool_name: "Read", tool_input: { file_path: path.join(home, "example") }, tool_use_id: "one" };
     const geminiHook = (event: string, input: Record<string, unknown> = tool) => {
-      const command = registered[event].at(-1).hooks[0].command;
+      const entry = registered[event].at(-1);
+      const toolEvent = event === "PreToolUse" || event === "PostToolUse";
+      assert.equal(Array.isArray(entry.hooks), toolEvent, event);
+      const handler = toolEvent ? entry.hooks[0] : entry;
+      assert.equal(handler.type, "command");
+      const command = handler.command;
       return new Promise<string>((resolve, reject) => {
         const child = execFile("/bin/sh", ["-c", command], { env, timeout: 4000 }, (error, stdout) => {
           if (error) reject(error);

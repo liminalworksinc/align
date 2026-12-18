@@ -22,8 +22,10 @@ export function openDb(file: string): Db {
   ensureHome(dir);
   if (!fs.existsSync(file)) fs.closeSync(fs.openSync(file, "a", 0o600));
   lockFile(file);
-  const db = new DatabaseSync(file, { timeout: 5000 });
-  assertOwnDatabase(db, file);
+  return openChecked(file, false);
+}
+
+function initializeWritable(db: Db, file: string): void {
   // Free pages go back to the file system in small background steps (see vacuumSlice). The mode can only be chosen
   // before the first table exists; an existing database is converted by a full rewrite (v12, align compact).
   if (!(db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get())) db.exec("PRAGMA auto_vacuum=INCREMENTAL;");
@@ -35,7 +37,6 @@ export function openDb(file: string): Db {
   // Bounded ANALYZE: optimize on a multi-GB database would otherwise scan whole indexes and stall align-d for seconds.
   db.exec("PRAGMA analysis_limit=400; PRAGMA optimize=0x10002;");
   for (const suffix of ["-wal", "-shm"]) lockFile(file + suffix);
-  return db;
 }
 
 /**
@@ -46,10 +47,25 @@ export function openDb(file: string): Db {
  */
 export function openDbReadOnly(file: string): Db | null {
   if (!fs.existsSync(file)) return null;
-  const db = new DatabaseSync(file, { readOnly: true, timeout: 5000 });
-  assertOwnDatabase(db, file);
-  db.exec("PRAGMA query_only=1;");
-  return db;
+  return openChecked(file, true);
+}
+
+/** The caller owns the connection only after initialization succeeds. */
+function openChecked(file: string, readOnly: boolean): Db {
+  const db = new DatabaseSync(file, { readOnly, timeout: 5000 });
+  try {
+    assertOwnDatabase(db, file);
+    if (readOnly) db.exec("PRAGMA query_only=1;");
+    else initializeWritable(db, file);
+    return db;
+  } catch (error) {
+    try {
+      if (db.isOpen) db.close();
+    } catch {
+      // Preserve the ownership or migration error that prevented opening.
+    }
+    throw error;
+  }
 }
 
 /** Whether the database has a table with this name. */

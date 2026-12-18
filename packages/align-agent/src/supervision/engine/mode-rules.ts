@@ -337,7 +337,8 @@ function shellTextCaps(text: string, ctx: CapabilityContext, st: ShellState, out
   const home = ctx.home ?? null;
   // The folder each segment runs in: the call's cwd, moved by each `cd` Align can follow (null after one it cannot).
   let cwd = start;
-  for (const seg of segments(stripHeredocs(text))) {
+  // keepOpen: the lines after a heredoc opener Align could not place are read as commands (fail closed).
+  for (const seg of segments(stripHeredocs(text, true))) {
     const all = tokens(seg);
     const toks = stripWrappers(all);
     if (!toks.length) continue;
@@ -394,7 +395,7 @@ function shellTextCaps(text: string, ctx: CapabilityContext, st: ShellState, out
     out.add("run_local");
   }
   // shellWriteTargets follows the `cd`s itself: a target it returns relative was written before any, from `start`.
-  for (const f of shellWriteTargets(text, start, true)) {
+  for (const f of shellWriteTargets(text, start, true, true)) {
     const placed = start !== null || path.isAbsolute(f) || f.startsWith("~/");
     pathCaps(f, start ?? ctx.cwd ?? null, root, out, home, placed ? ctx.onWrite : null);
   }
@@ -876,7 +877,7 @@ export function escapeCommand(cmd: string, ctx: EscapeContext): string | null {
   const texts = [cmd, ...nestedCommandsInfo(cmd).texts];
   for (const text of texts) {
     let cwd: string | null = ctx.cwd ?? null;
-    for (const seg of segments(stripHeredocs(text))) {
+    for (const seg of segments(stripHeredocs(text, true))) {
       const toks = stripWrappers(tokens(seg));
       if (!toks.length) continue;
       const prog = progName(toks[0]);

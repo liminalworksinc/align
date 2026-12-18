@@ -75,7 +75,7 @@ test("a synthetic cost stream on a spawned session crosses budget_micros: paused
   assert.equal(one(db, "SELECT budget_tripped_at FROM dispatches WHERE dispatch_id = 'dp_00000000000000b1'").budget_tripped_at, T + 5 * MIN);
   const latch = JSON.parse(fs.readFileSync(latchFile(home, "cc-worker"), "utf8"));
   assert.equal(latch.origin, "breaker");
-  const n = rows(db, "SELECT source_type, severity, title, body, mission_id FROM notifications WHERE dedupe_key = 'dispatch_budget:dp_00000000000000b1'");
+  const n = rows(db, "SELECT source_type, severity, title, body, mission_id FROM notifications WHERE dedupe_key = 'dispatch_budget:dp_00000000000000b1' AND channel = 'terminal'");
   assert.equal(n.length, 1);
   assert.deepEqual([n[0].source_type, n[0].severity, n[0].mission_id], ["circuit_breaker", "high", mission_id]);
   assert.equal(n[0].title, `${title}: a task Align started reached its $1 budget and was paused.`);
@@ -84,8 +84,8 @@ test("a synthetic cost stream on a spawned session crosses budget_micros: paused
   // More spend: no second trip, no second notice.
   spend(db, "cc-worker", T + 6 * MIN, 900_000);
   assert.equal((await tick(T + 7 * MIN)).budget_trips, 0);
-  assert.equal(rows(db, "SELECT 1 FROM notifications WHERE dedupe_key = 'dispatch_budget:dp_00000000000000b1'").length, 1);
-  assert.equal(rows(db, "SELECT 1 FROM notifications WHERE source_type = 'circuit_breaker'").length, 1);
+  assert.equal(rows(db, "SELECT 1 FROM notifications WHERE dedupe_key = 'dispatch_budget:dp_00000000000000b1' AND channel = 'terminal'").length, 1);
+  assert.equal(rows(db, "SELECT 1 FROM notifications WHERE source_type = 'circuit_breaker' AND channel = 'terminal'").length, 1);
 });
 
 test("a spawned worker still running a day after its dispatch is still checked: spend that crosses the budget 25 hours in pauses it; once the reap sees it exit it is no longer checked", async () => {
@@ -129,7 +129,7 @@ test("the same stream on a mailbox or wake delivery: one medium notice, the sess
     assert.equal(s.pause_origin, null);
     assert.equal(fs.existsSync(latchFile(home, id)), false);
   }
-  const n = rows(db, "SELECT dedupe_key, severity, title, body FROM notifications WHERE dedupe_key LIKE 'dispatch_budget:%' ORDER BY dedupe_key");
+  const n = rows(db, "SELECT dedupe_key, severity, title, body FROM notifications WHERE dedupe_key LIKE 'dispatch_budget:%' AND channel = 'terminal' ORDER BY dedupe_key");
   assert.deepEqual(n.map((x) => [x.dedupe_key, x.severity]), [["dispatch_budget:dp_00000000000000b2", "medium"], ["dispatch_budget:dp_00000000000000b3", "medium"]]);
   assert.equal(n[0].title, `${title}: a delegated task reached its $1 budget`);
   assert.match(n[0].body, /Align did not pause it/);
@@ -201,7 +201,7 @@ test("a spawned dispatch whose session row is gone: the budget is marked tripped
   const r = await dispatchTick(db, { wake: null, supervisionHome: home, log: () => {} }, T + 2 * MIN);
   assert.equal(r.budget_trips, 1);
   assert.equal(one(db, "SELECT budget_tripped_at FROM dispatches WHERE dispatch_id = 'dp_00000000000000b6'").budget_tripped_at, T + 2 * MIN, "marked tripped");
-  assert.equal(rows(db, "SELECT 1 FROM notifications WHERE dedupe_key = 'dispatch_budget:dp_00000000000000b6'").length, 1);
+  assert.equal(rows(db, "SELECT 1 FROM notifications WHERE dedupe_key = 'dispatch_budget:dp_00000000000000b6' AND channel = 'terminal'").length, 1);
   assert.equal(fs.existsSync(path.join(home, "latches")) && fs.readdirSync(path.join(home, "latches")).length > 0, false);
   // No pause was written, so the notice must not say there was one, nor print a resume command that would fail.
   const notice = one(db, "SELECT severity, title, body FROM notifications WHERE dedupe_key = 'dispatch_budget:dp_00000000000000b6'");
@@ -214,7 +214,7 @@ test("a spawned dispatch whose session row is gone: the budget is marked tripped
   spend(db, "cc-vanished", T + 2 * MIN + 1, 900_000);
   assert.equal((await dispatchTick(db, { wake: null, supervisionHome: home, log: () => {} }, T + 3 * MIN)).budget_trips, 0);
   assert.equal(one(db, "SELECT budget_tripped_at FROM dispatches WHERE dispatch_id = 'dp_00000000000000b6'").budget_tripped_at, T + 2 * MIN);
-  assert.equal(rows(db, "SELECT 1 FROM notifications WHERE dedupe_key = 'dispatch_budget:dp_00000000000000b6'").length, 1);
+  assert.equal(rows(db, "SELECT 1 FROM notifications WHERE dedupe_key = 'dispatch_budget:dp_00000000000000b6' AND channel = 'terminal'").length, 1);
 });
 
 /** One spawned worker past its $1 budget, tripped by one tick at T + 2 min. */

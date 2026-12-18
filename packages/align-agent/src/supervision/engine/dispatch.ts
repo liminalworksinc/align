@@ -286,25 +286,55 @@ function folderMatch(sessionCwd: string | null | undefined, callerCwd: string, s
 }
 
 /** An Align mission tool a caller is in the middle of while callerSession runs (`<server>/<tool>` event targets). */
-const CALLER_TOOL = /(?:^|\/)align_(?:steer|delegate)$/;
+const CALLER_TOOL = /(?:^|\/)align_(?:steer|delegate|watch)$/;
+/** The same for one tool by name: the tool a caller must be in the middle of to count as proven (provenCaller). */
+const CALLER_TOOLS: Readonly<Record<ProvenTool, RegExp>> = { align_watch: /(?:^|\/)align_watch$/ };
+export type ProvenTool = "align_watch";
 
 /**
- * True when one of the session's newest MCP calls is an unfinished call to align_steer or align_delegate that started
- * at or after `since`: harnesses that run a hook before an MCP call (Claude Code, Antigravity) leave that row while the
- * call runs. Reads at most the 5 newest MCP rows of the session (index ev_session_kind).
+ * True when one of the session's newest MCP calls is an unfinished call to align_steer, align_delegate or align_watch
+ * (or, with `tool`, to that tool) that started at or after `since`: harnesses that run a hook before an MCP call
+ * (Claude Code, Antigravity) leave that row while the call runs. Reads at most the 5 newest MCP rows of the session
+ * (index ev_session_kind).
  */
-function callingAlign(db: Db, session_id: string, since: number): boolean {
+function callingAlign(db: Db, session_id: string, since: number, tool: RegExp = CALLER_TOOL): boolean {
   const rows = stmt(db, "SELECT target, status, ts FROM exec_events WHERE session_id = ? AND kind = 'mcp' ORDER BY event_id DESC LIMIT 5")
     .all(session_id) as { target: string | null; status: string; ts: number }[];
-  return rows.some((r) => r.status === "started" && r.ts >= since && CALLER_TOOL.test(String(r.target ?? "")));
+  return rows.some((r) => r.status === "started" && r.ts >= since && tool.test(String(r.target ?? "")));
+}
+
+/**
+ * The caller's session when its own hooks say so, else null: the one live session of the caller's harness, active in
+ * the last 2 minutes, whose hook recorded a call to `tool` that has started and not finished. That row is written by
+ * the session's own hook before the call runs, so it is the session itself saying "I am calling this tool now".
+ *
+ * callerSession is a guess a caller can steer: the harness and the folder come from headers the MCP client sends, and
+ * any program can start a client that names another session's harness and folder; a session id given at check-in is
+ * the client's own claim too. Use this where the caller's identity authorizes something Align then does in its own
+ * voice (an automatic fix that Align sends, and may wake a session for). Null for a harness that runs no hook before
+ * an MCP call, when no session or more than one is in the middle of the call, and when the client checked in as
+ * another session than the one that is.
+ */
+export function provenCaller(db: Db, caller: Caller | undefined, tool: ProvenTool, now: number): string | null {
+  if (!caller || !Number.isFinite(now)) return null;
+  const harness = callerIdent(caller).harness;
+  if (!harness) return null;
+  const since = now - CALLER_RECENT_MS;
+  const rows = stmt(db,
+    `SELECT session_id FROM sessions WHERE last_active_at >= ? AND harness = ? AND status IN ${LIVE_SQL} ORDER BY last_active_at DESC, session_id LIMIT 50`,
+  ).all(since, harness) as { session_id: string }[];
+  const calling = rows.filter((r) => callingAlign(db, r.session_id, since, CALLER_TOOLS[tool]));
+  if (calling.length !== 1) return null;
+  const id = calling[0].session_id;
+  return caller.session_id && caller.session_id !== id ? null : id;
 }
 
 /**
  * The caller's own session: its session id when Align knows it, else one live session of the caller's harness that was
  * active in the last 2 minutes, chosen in this order: among those that work in the caller's folder or a folder inside
- * it (folderMatch), (1) the newest one in the middle of an align_steer or align_delegate call, (2) the newest one in
- * exactly the caller's folder, (3) the only one inside it; then, in any folder, (4) the only one in the middle of an
- * align_steer or align_delegate call (an MCP client that started outside the workspace, as Antigravity's often does,
+ * it (folderMatch), (1) the newest one in the middle of an align_steer, align_delegate or align_watch call, (2) the
+ * newest one in exactly the caller's folder, (3) the only one inside it; then, in any folder, (4) the only one in the
+ * middle of such a call (an MCP client that started outside the workspace, as Antigravity's often does,
  * reports a folder no session works in). Only that one session is the caller: another session of the same harness in
  * the same folder is a peer (pr2.md A9). Null when Align cannot tell: several sessions below the caller's folder and
  * none of them in it, and not exactly one calling Align (a newer session in a subfolder is not taken for a caller that
@@ -1064,6 +1094,42 @@ export async function delegate(
   }
   syncDelivered(db, now, dispatch_id);
   return { ...base, rung, delivery_state: receipt.delivery_state, target_session_id: target.session_id, message_id: msg.message_id, note };
+}
+
+/**
+ * How engine/failover.ts hands a mission to another harness (PR 5): one call that never throws. `ok` is true when the
+ * task was recorded for that harness (delivered, queued for a session, or waiting for one to start); `note` is one
+ * plain sentence about what happened; `session_id` is the session that got the task, or null while none has.
+ */
+export interface FailoverDispatch {
+  (db: Db, input: { mission_id: string; harness: string; task: string; from_harness: string; from_session_id?: string | null }, now: number): Promise<{ ok: boolean; note: string; session_id: string | null }>;
+}
+
+/** The note of a switch that stopped on an error Align did not expect. Nothing of the error is shown. */
+export const FAILOVER_DISPATCH_ERROR_TEXT = "Align could not hand the task over because of an internal error.";
+
+/**
+ * delegate as a FailoverDispatch, with the same deps (the wake port, the supervision home, the proof verifier, the
+ * spawn port and the push checks). The task goes out as a task from the session that stopped (`from_session_id`), so
+ * everything delegate checks holds for a switch too: a session under a strict lock cannot hand its work on, the peer
+ * rate limit counts it, and an idle session of the other harness is woken only on the same mission. A refusal
+ * (SteerError) comes back as `ok: false` with its sentence.
+ */
+export function failoverDispatch(deps: { wake: WakeDeps | null; home: string; verifier?: ProofVerifier; spawn?: SpawnDeps | null } & PushChecks): FailoverDispatch {
+  return async (db, input, now) => {
+    try {
+      const r = await delegate(db, {
+        mission_id: input.mission_id, harness: input.harness, task: input.task, from_harness: input.from_harness, from_session_id: input.from_session_id ?? null,
+      }, deps, now);
+      return { ok: true, note: r.note, session_id: r.target_session_id };
+    } catch (err) {
+      if (err instanceof SteerError) {
+        const why = clip(oneLine(err.message), 400);
+        return { ok: false, note: /[.!?]$/.test(why) ? why : `${why}.`, session_id: null };
+      }
+      return { ok: false, note: FAILOVER_DISPATCH_ERROR_TEXT, session_id: null };
+    }
+  };
 }
 
 /** The cleaned dispatch back in DispatchInput form (workPacket cleans again; peerText and oneLine are idempotent). */

@@ -6,7 +6,7 @@
 // cumulative regression. Threads with session_meta.parent_thread_id (subagent, guardian_review) fold into the root
 // session (session_meta.session_id). codex-auto-review (guardian) stays unpriced.
 import type { Counts } from "./prices.ts";
-import { count, isoOrNull, MIN_ASSISTANT_CHARS, type ParsedEvent, type QuerySource } from "./events.ts";
+import { count, isoOrNull, MIN_ASSISTANT_CHARS, type ParsedEvent, type ProviderErrorEvent, type QuerySource } from "./events.ts";
 
 interface Totals {
   input: number;
@@ -30,6 +30,11 @@ export interface CodexFileState {
   cwd?: string | null;
   other_cwds?: string[];
   tools?: Record<string, { name: string; input: unknown }>;
+  /**
+   * The reset time (ms; 0 when the log gave none) of the usage limit this file last reported as reached, so the
+   * snapshots that repeat it give no second provider_error.
+   */
+  limit_reported_resets_at?: number | null;
 }
 
 export function initCodexState(group: string): CodexFileState {
@@ -169,9 +174,12 @@ export function parseCodexLine(line: string, st: CodexFileState): ParsedEvent[] 
         if (st.native && st.query_source === "main" && typeof payload.message === "string") out.push({ kind: "prompt", harness: "codex", native_session_id: st.native, ts, text: payload.message });
         return out;
       }
-      if (kind !== "token_count" || st.has_tur || !st.native) return out;
+      if (kind !== "token_count" || !st.native) return out;
       const info = payload.info && typeof payload.info === "object" ? (payload.info as Record<string, unknown>) : null;
-      if (!info) return out;
+      // The rate limit snapshot rides on every token_count line, with or without usage in it: read it first.
+      const limit = codexLimitReached(payload.rate_limits ?? info?.rate_limits, st, ts);
+      if (limit) out.push(limit);
+      if (st.has_tur || !info) return out;
       const total = totals(info.total_token_usage);
       const last = totals(info.last_token_usage);
       let counted: Totals | null = last;
@@ -246,6 +254,41 @@ export function parseCodexLine(line: string, st: CodexFileState): ParsedEvent[] 
     default:
       return out;
   }
+}
+
+/** A rate limit window's numbers: how much of it is used (percent) and when it resets (ms), each null when absent. */
+function limitWindow(v: unknown): { used: number | null; resets_at: number | null } | null {
+  if (!v || typeof v !== "object") return null;
+  const w = v as Record<string, unknown>;
+  const used = typeof w.used_percent === "number" && Number.isFinite(w.used_percent) ? w.used_percent : null;
+  const r = w.resets_at;
+  // Rollouts give the reset time in seconds since the epoch.
+  const resets_at = typeof r === "number" && Number.isSafeInteger(r) && r > 0 && r < 100_000_000_000 ? r * 1000 : null;
+  return { used, resets_at };
+}
+
+/**
+ * The provider_error of a `rate_limits` snapshot that says a usage limit was reached: `rate_limit_reached_type` is a
+ * non-empty string, or a window is used 100 percent or more. One per reset time per file (st.limit_reported_resets_at):
+ * every later token_count line repeats the snapshot. The reset time is the reached window's (the one the type names,
+ * else the later one of the windows at 100 percent, else whichever window gives one). Only numbers are read.
+ */
+function codexLimitReached(v: unknown, st: CodexFileState, ts: string | null): ProviderErrorEvent | null {
+  if (!v || typeof v !== "object" || !st.native) return null;
+  const rl = v as Record<string, unknown>;
+  const primary = limitWindow(rl.primary);
+  const secondary = limitWindow(rl.secondary);
+  const reachedType = typeof rl.rate_limit_reached_type === "string" ? rl.rate_limit_reached_type.trim().toLowerCase() : "";
+  const full = [primary, secondary].filter((w): w is { used: number | null; resets_at: number | null } => !!w && w.used !== null && w.used >= 100);
+  if (!reachedType && !full.length) return null;
+  const named = reachedType.includes("secondary") ? secondary : reachedType.includes("primary") ? primary : null;
+  const resets = named?.resets_at
+    ?? (full.length ? Math.max(0, ...full.map((w) => w.resets_at ?? 0)) || null : null)
+    ?? primary?.resets_at ?? secondary?.resets_at ?? null;
+  const key = resets ?? 0;
+  if (st.limit_reported_resets_at === key) return null;
+  st.limit_reported_resets_at = key;
+  return { kind: "provider_error", harness: "codex", native_session_id: st.native, ts, code: "usage_limit", http_status: null, quota: true, resets_at: resets, ref: `rl:${key}` };
 }
 
 function usage(

@@ -14,7 +14,7 @@ import {
   stripMatcherGroupHooks,
   walkFiles,
 } from "./shared/config-editor.ts";
-import { shellQuote } from "./shared/hook-wire.ts";
+import { CLAUDE_POST_FLAG, hookCommand } from "./shared/command-hooks.ts";
 import { probeToDoctorCheck, runSyntheticHookProbe } from "./shared/probe.ts";
 import type {
   AdapterDoctorContext,
@@ -30,7 +30,7 @@ import type {
   TranscriptSource,
 } from "./types.ts";
 
-export const CLAUDE_POST_FLAG = "--post-tool-use";
+export { CLAUDE_POST_FLAG };
 const CLAUDE_TOOL_EVENTS = new Set(["PreToolUse", "PostToolUse", "PostToolUseFailure"]);
 
 export function claudePluginDir(claudeDir: string): string {
@@ -42,7 +42,7 @@ export function claudePluginHooksFile(claudeDir: string): string {
 }
 
 export function claudeHookCommand(nodePath: string, hookJs: string, event: string): string {
-  return `${shellQuote(nodePath)} ${shellQuote(hookJs)} claude ${event}${event === "PreToolUse" ? ` ${CLAUDE_POST_FLAG}` : ""}`;
+  return hookCommand(nodePath, hookJs, "claude", event) + (event === "PreToolUse" ? ` ${CLAUDE_POST_FLAG}` : "");
 }
 
 function isOurClaudePlugin(claudeDir: string, hookMarker: string): boolean {

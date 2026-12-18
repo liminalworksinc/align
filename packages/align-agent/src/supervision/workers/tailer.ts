@@ -4,6 +4,7 @@
 // Claude Code requests repeat per content block and only the row with a stop_reason is final, so unfinalized rows are
 // held in the file's state and billed from their last copy once the file has been idle 10 minutes. Tool calls found in
 // transcripts become exec events only for sessions with no native hooks (hooks are the better record when present).
+// A provider error line (a usage limit, an overload) becomes one `control` event for every session, hooked or not.
 import fs from "node:fs";
 import path from "node:path";
 import type { Db } from "../db/open.ts";
@@ -11,7 +12,7 @@ import { tx, stmt } from "../db/open.ts";
 import { ingestEvent, recordAssistantSummary, recordContextTokens, recordPrompt, touchSession } from "../engine/ingest.ts";
 import { rawCompleteSince } from "../engine/retention.ts";
 import { codeModeOutcomes, isCodeModeScript, normalizeTool } from "../engine/normalize.ts";
-import type { ParsedEvent, UsageEvent } from "../spend/events.ts";
+import { PROVIDER_ERROR_TOOL, providerErrorText, type ParsedEvent, type UsageEvent } from "../spend/events.ts";
 import { recordSpend, retractSpend } from "../spend/record.ts";
 import { DAY, MIN } from "../time.ts";
 import { captureRepoRules, updateSessionSteering } from "../engine/steering.ts";
@@ -529,7 +530,34 @@ export class Tailer {
         recordAssistantSummary(this.db, ev.native_session_id, ev.text, ts, ev.final);
         return;
       }
+      case "provider_error":
+        this.providerError(ev, (ev as any).at, now);
+        return;
     }
+  }
+
+  /**
+   * A model call the provider refused or failed (spec 5.2.3), stored as one `control` event: tool_name
+   * "ProviderError", target "turn", status "error", error "<code> <http status or -> <quota or transient>", call id
+   * "perr:<ref>", and the reset time (when the log gave one) in args. engine/detectors.ts quotaOrOverload reads these
+   * rows. Reading the same line again stores nothing (the call id is already there). Unlike exec(), a session
+   * captured through hooks gets the row too: no hook reports a Codex usage limit, and Claude Code's StopFailure hook
+   * carries no reset time. The detector counts a hook row and a transcript row of one failure once.
+   *
+   * The row is a report, not activity (ExecEventInput.report): the line is usually read seconds after the Stop hook
+   * marked the session idle, and the session that just stopped on its limit must not read as working again.
+   */
+  private providerError(ev: Extract<ParsedEvent, { kind: "provider_error" }>, ts: number, now: number): void {
+    const call_id = `perr:${ev.ref}`;
+    if (stmt(this.db, "SELECT 1 FROM exec_events WHERE session_id = ? AND call_id = ? LIMIT 1").get(ev.native_session_id, call_id)) return;
+    // As in exec(): a row older than the raw history kept may have expired, so it cannot be told from a new one.
+    const rawFrom = rawCompleteSince(this.db);
+    if (rawFrom != null && ts < rawFrom) return;
+    ingestEvent(this.db, {
+      ts, session_id: ev.native_session_id, harness: ev.harness, capture_tier: "watcher", call_id,
+      kind: "control", tool_name: PROVIDER_ERROR_TOOL, target: "turn", status: "error",
+      error: providerErrorText(ev), args: ev.resets_at == null ? null : { resets_at: ev.resets_at }, report: true,
+    }, now);
   }
 
   private flushPending(fsState: FileState, now: number): void {

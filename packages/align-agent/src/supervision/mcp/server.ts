@@ -184,8 +184,10 @@ export async function handleRpc(db: Db, home: string | null, mcpSession: string 
 }
 
 /**
- * The folder an MCP client says its session works in: the x-align-cwd header the stdio program sends. It is set by the
- * program the coding app started, not by the agent, which has no say over a header. Null when absent or not a full path.
+ * The folder an MCP client says its session works in: the x-align-cwd header the stdio program sends. The program the
+ * coding app started sets it from its own working folder. It is a claim, not proof: an agent can start a client of
+ * its own from another folder (or send the header itself), so it scopes what a caller sees and is never what lets a
+ * caller act on a session (engine/dispatch.ts provenCaller is for that). Null when absent or not a full path.
  */
 export function sessionFolder(header: string | string[] | undefined): string | null {
   if (typeof header !== "string" || header.length === 0 || header.length > 8192) return null;

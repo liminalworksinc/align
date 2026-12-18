@@ -21,6 +21,14 @@
 // Unlike test/fixtures/block-net.mjs this does not refuse to import node:net or node:child_process, so tests can still
 // start the CLI and talk to align-d over its socket. Built-in modules are reached through process.getBuiltinModule, so
 // this file also loads when a resolve hook such as block-net.mjs refuses those imports.
+//
+// It also refuses two outside programs that the PATH shims (mc-support/shims) cannot stand in for, because the product
+// starts them by a fixed absolute path and never looks at PATH: the macOS notifier /usr/bin/osascript and Windows
+// PowerShell (a path that ends in powershell.exe; src/supervision/platform/notify.ts). child_process spawn, spawnSync,
+// execFile, execFileSync, exec and execSync throw an error with code ERR_ALIGN_TEST_PROGRAM for them, before anything
+// starts, and append "<name> <args>" to the marker file named by ALIGN_MC_SHIM_MARKER, the file the shims write and
+// assertNoShimRun reads. So a test, or a program a test starts, that would show a real desktop banner fails its file
+// the same way a shimmed program does. Every other program starts as before.
 
 const net = process.getBuiltinModule("node:net");
 const tls = process.getBuiltinModule("node:tls");
@@ -108,10 +116,91 @@ function urlOf(input) {
   return null;
 }
 
+export const PROGRAM_GUARD_CODE = "ERR_ALIGN_TEST_PROGRAM";
+
+/**
+ * The name of a program started by a fixed path that no PATH shim can replace, or null: "osascript" for exactly
+ * /usr/bin/osascript, "powershell" for any path that ends in powershell.exe (either slash, any case). A bare
+ * "osascript" or "powershell" is found on PATH, where the shim is first, so it is not named here.
+ */
+export function fixedPathProgram(file) {
+  const f = String(file ?? "");
+  if (f === "/usr/bin/osascript") return "osascript";
+  if (/(^|[\\/])powershell\.exe$/i.test(f)) return "powershell";
+  return null;
+}
+
+/** The same for a shell command line (exec, execSync): the first such path it mentions. */
+function fixedPathProgramIn(command) {
+  const c = String(command ?? "");
+  if (/(^|[\s"'=;&|(])\/usr\/bin\/osascript(?=$|[\s"';&|)])/.test(c)) return "osascript";
+  if (/powershell\.exe(?=$|[\s"';&|)])/i.test(c)) return "powershell";
+  return null;
+}
+
+/** Record the refused start where the shims record theirs, and build the error. The marker is read at call time. */
+function refuseProgram(name, args) {
+  const fs = process.getBuiltinModule("node:fs");
+  const os = process.getBuiltinModule("node:os");
+  const path = process.getBuiltinModule("node:path");
+  const marker = process.env.ALIGN_MC_SHIM_MARKER || path.join(os.tmpdir(), "align-mc-shim-unscoped.log");
+  try {
+    fs.appendFileSync(marker, `${name} ${(Array.isArray(args) ? args : []).map(String).join(" ")}\n`);
+  } catch {
+    /* the refusal below still stops the program */
+  }
+  const err = new Error(`Align test guard: ${name} is not run in Mission Control tests. Give the code under test a fake notifier or runner.`);
+  err.code = PROGRAM_GUARD_CODE;
+  return err;
+}
+
 const INSTALLED = Symbol.for("align.test.noEgress");
 
 if (!globalThis[INSTALLED]) {
   globalThis[INSTALLED] = true;
+
+  // Outside programs started by a fixed path (see the header). execFile and exec call Node's own spawn, not the
+  // exported one, so each exported function is wrapped.
+  const childProcess = process.getBuiltinModule("node:child_process");
+  const promisifyCustom = process.getBuiltinModule("node:util").promisify.custom;
+  /** Wrap one exported starter: `named(first, rest)` gives the refused program's name and arguments, or null. */
+  const guardStarter = (fn, named) => {
+    const real = childProcess[fn];
+    if (typeof real !== "function") return;
+    const refusal = (first, rest) => {
+      const hit = named(first, rest);
+      return hit ? refuseProgram(hit.name, hit.args) : null;
+    };
+    const guarded = function guardedStart(first, ...rest) {
+      const err = refusal(first, rest);
+      if (err) throw err;
+      return real.call(this, first, ...rest);
+    };
+    // execFile and exec carry their own promise form (util.promisify.custom), which calls Node's own function: wrap it too.
+    const promised = real[promisifyCustom];
+    if (typeof promised === "function") {
+      Object.defineProperty(guarded, promisifyCustom, {
+        configurable: true,
+        value: function guardedPromise(first, ...rest) {
+          const err = refusal(first, rest);
+          return err ? Promise.reject(err) : promised.call(this, first, ...rest);
+        },
+      });
+    }
+    childProcess[fn] = guarded;
+  };
+  for (const fn of ["spawn", "spawnSync", "execFile", "execFileSync"]) {
+    guardStarter(fn, (file, rest) => {
+      const name = fixedPathProgram(file);
+      return name ? { name, args: Array.isArray(rest[0]) ? rest[0] : [] } : null;
+    });
+  }
+  for (const fn of ["exec", "execSync"]) {
+    guardStarter(fn, (command) => {
+      const name = fixedPathProgramIn(command);
+      return name ? { name, args: [String(command)] } : null;
+    });
+  }
 
   const connect = net.connect;
   const createConnection = net.createConnection;

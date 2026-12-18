@@ -10,9 +10,9 @@ import path from "node:path";
 import { tx, type Db } from "../../src/supervision/db/open.ts";
 import { AUTO_HEAL_MAX_PER_SHA, AUTO_HEAL_MAX_TOTAL } from "../../src/supervision/engine/mc-thresholds.ts";
 import {
-  AGENT_KINDS, CMD_EXIT_UNSUPPORTED, DEFAULT_TTL_MS, DUE_WATCHES_SQL, GITHUB_POLL_MS, LEASE_POLL_MS, LOCAL_POLL_MS, MAX_ACTIVE_WATCHES, MAX_AGENT_WATCHES, MAX_AUTO_WATCHES,
-  MAX_GITHUB_WATCHES, WatchError, addWatch, agentDenyDirs, agentPathAllowed, agentRealPathAllowed, agentWatchPathOk, cancelWatch, clipText,
-  dueWatches, expireWatches, failWatch, fileMtimeState, fileWatchState, listWatches, openWatchedFile, recordCheck, recordHeal, regexCost, safeRegex, triggerWatch,
+  AGENT_KINDS, CMD_EXIT_UNSUPPORTED, DEFAULT_TTL_MS, DUE_WATCHES_SQL, GITHUB_POLL_MS, HARD_LINK_REFUSED, LEASE_POLL_MS, LOCAL_POLL_MS, MAX_ACTIVE_WATCHES, MAX_AGENT_WATCHES, MAX_AUTO_WATCHES,
+  CANCEL_LEASE_PERSON_ONLY, CANCEL_PERSON_ONLY, MAX_GITHUB_WATCHES, WatchError, addWatch, agentDenyDirs, agentPathAllowed, agentRealPathAllowed, agentWatchPathOk, cancelWatch, clipText,
+  dueWatches, expireWatches, failWatch, fileMtimeState, fileWatchState, listWatches, openWatchedFile, recordCheck, recordHeal, regexCost, remoteRepo, safeRegex, triggerWatch,
   type AddWatchInput,
   type WatchCreator, type WatchKind, type WatchPathHost, type WatchRow,
 } from "../../src/supervision/engine/watches.ts";
@@ -734,6 +734,8 @@ test("linux under WSL: a Windows drive is a whole disk, and the Windows home's c
 });
 
 test("limits: 20 agent watches, then the 21st is refused; mcp and cli count together; a person can still add", () => {
+  // The number the plan gives, written out: the loop below reads the constant.
+  assert.equal(MAX_AGENT_WATCHES, 20);
   const { db } = setup();
   for (let i = 0; i < MAX_AGENT_WATCHES; i++) addWatch(db, pidWatch(i % 2 ? "agent_cli" : "agent_mcp", 1000 + i), MC_T0);
   const e = errOf(() => addWatch(db, pidWatch("agent_mcp", 2000), MC_T0));
@@ -1062,6 +1064,132 @@ test("agents: a pull request or CI watch must name a repository that a git remot
   assert.equal(errCode(() => addWatch(db, ci("other-org/private-repo", { created_session_id: plainSession }), MC_T0)), "not_allowed");
 });
 
+test("agents: only a github.com remote counts; the same owner/name on any other host is refused", () => {
+  // The host is compared whole. Accepted forms, each naming sample-org/demo-repo.
+  for (const url of [
+    "https://github.com/sample-org/demo-repo", "https://github.com/sample-org/demo-repo.git", "https://GitHub.com/Sample-Org/Demo-Repo.git/",
+    "https://person@github.com/sample-org/demo-repo.git", "http://github.com/sample-org/demo-repo", "git://github.com/sample-org/demo-repo.git",
+    "ssh://git@github.com/sample-org/demo-repo.git", "ssh://git@github.com:22/sample-org/demo-repo", "ssh://git@ssh.github.com:443/sample-org/demo-repo.git",
+    "git+ssh://git@github.com/sample-org/demo-repo", "git@github.com:sample-org/demo-repo.git", "github.com:sample-org/demo-repo", "git@ssh.github.com:sample-org/demo-repo.git",
+    '"git@github.com:sample-org/demo-repo.git"',
+  ]) assert.equal(remoteRepo(url), "sample-org/demo-repo", url);
+  // Refused: another host, a look-alike host, a host that only starts or ends with github.com, github.com as the user
+  // part or as a path segment, a scheme git does not fetch a GitHub repository with, and a local path.
+  const refused = [
+    "https://git.example.test/sample-org/demo-repo.git", "git@git.example.test:sample-org/demo-repo.git", "ssh://git@git.example.test/sample-org/demo-repo",
+    "https://github.com.example.test/sample-org/demo-repo", "https://notgithub.com/sample-org/demo-repo", "https://www.github.com/sample-org/demo-repo",
+    "https://github.example.test/sample-org/demo-repo", "https://github.com@git.example.test/sample-org/demo-repo", "https://github.com:pw@git.example.test/sample-org/demo-repo",
+    "https://git.example.test/github.com/sample-org/demo-repo", "git@git.example.test:github.com/sample-org/demo-repo", "git@github.com.example.test:sample-org/demo-repo",
+    "https://github.com./sample-org/demo-repo", "https://github.com:abc/sample-org/demo-repo", "file://github.com/sample-org/demo-repo", "ftp://github.com/sample-org/demo-repo",
+    "/synthetic/github.com/sample-org/demo-repo", "../sample-org/demo-repo", "sample-org/demo-repo", "https://github.com/demo-repo", "",
+  ];
+  for (const url of refused) assert.equal(remoteRepo(url), null, url);
+
+  // Through addWatch: a repository whose only remotes are on other hosts gives an agent no repository to watch.
+  const { db, elsewhere } = setup();
+  const other = path.join(elsewhere, "other-host");
+  gitRemotes(other, {
+    origin: "https://git.example.test/sample-org/demo-repo.git",
+    backup: "git@github.com.example.test:sample-org/demo-repo.git",
+    tricky: "https://github.com@git.example.test/sample-org/demo-repo",
+  });
+  const s = String(seedSession(db, { repo_root: other, cwd: other }).session_id);
+  const ci = (over: Partial<AddWatchInput> = {}): AddWatchInput =>
+    ({ kind: "github_ci", target: { repo: "sample-org/demo-repo", run_id: 9_000_000_001 }, created_by: "agent_mcp", created_session_id: s, ...over });
+  const e = errOf(() => addWatch(db, ci(), MC_T0));
+  assert.equal(e.code, "not_allowed");
+  assert.equal(e.message, "Agents can watch pull requests and CI runs only of a repository that a git remote of their own repository names.");
+  assert.equal(errCode(() => addWatch(db, { kind: "github_pr", target: { repo: "sample-org/demo-repo", pr: 12 }, created_by: "agent_cli", created_session_id: s }, MC_T0)), "not_allowed");
+  assert.equal(listWatches(db, { limit: 10 }).length, 0, "nothing written");
+  // A person is not held to the remotes. Once the repository has a github.com remote (pushurl counts), the agent may.
+  assert.equal(addWatch(db, ci({ created_by: "human_cli", created_session_id: undefined }), MC_T0).status, "active");
+  fs.appendFileSync(path.join(other, ".git", "config"), '[remote "gh"]\n\tpushurl = git@github.com:sample-org/demo-repo.git\n');
+  assert.equal(addWatch(db, ci(), MC_T0).status, "active");
+});
+
+test("agents: a file with more than one hard link is refused when the watch is added and at every read; a person's watch reads it", () => {
+  const { db, repo, elsewhere, session } = setup();
+  const outside = path.join(elsewhere, "id_synthetic");
+  fs.writeFileSync(outside, "SYNTHETIC KEY MATERIAL\n");
+  const agent = (kind: "file_mtime" | "file_regex", p: string): AddWatchInput =>
+    ({ kind, target: kind === "file_regex" ? { path: p, contains: "KEY" } : { path: p }, created_by: "agent_mcp", created_session_id: session });
+
+  // Added while it already has a second name: refused at once, in words that name no path.
+  const linked = path.join(repo, "logs", "linked.log");
+  fs.linkSync(outside, linked);
+  for (const kind of ["file_mtime", "file_regex"] as const) {
+    const e = errOf(() => addWatch(db, agent(kind, linked), MC_T0));
+    assert.equal(e.code, "forbidden_path", kind);
+    assert.equal(e.message, HARD_LINK_REFUSED);
+    assert.ok(!e.message.includes(elsewhere));
+  }
+  assert.equal(listWatches(db, { limit: 10 }).length, 0);
+
+  // Added while it is an ordinary file, then swapped for a hard link to a file outside: every read is refused.
+  const log = path.join(repo, "logs", "build.log");
+  fs.writeFileSync(log, "synthetic build log\n");
+  const mtime = addWatch(db, agent("file_mtime", log), MC_T0);
+  const regex = addWatch(db, agent("file_regex", log), MC_T0);
+  assert.match(String(mtime.last_state_hash), /^\d+(\.\d+)?:\d+$/);
+  const before = openWatchedFile(db, regex);
+  assert.ok(before.ok);
+  if (before.ok) fs.closeSync(before.fd);
+  fs.rmSync(log);
+  fs.linkSync(outside, log);
+  assert.equal(agentWatchPathOk(db, regex), true, "the path rules alone cannot see a hard link");
+  assert.deepEqual(openWatchedFile(db, regex), { ok: false, state: "refused" });
+  assert.equal(fileWatchState(db, mtime), "refused");
+  // A harmless second name inside the repository is refused the same way: the count is all that can be read.
+  const twin = path.join(repo, "logs", "twin.log");
+  fs.writeFileSync(twin, "synthetic\n");
+  const twinRow = addWatch(db, agent("file_regex", twin), MC_T0);
+  fs.linkSync(twin, path.join(repo, "logs", "twin-2.log"));
+  assert.deepEqual(openWatchedFile(db, twinRow), { ok: false, state: "refused" });
+  fs.rmSync(path.join(repo, "logs", "twin-2.log"));
+  const again = openWatchedFile(db, twinRow);
+  assert.ok(again.ok, "one name again: readable");
+  if (again.ok) fs.closeSync(again.fd);
+
+  // A person's watch has no path rules and reads the file under either name.
+  const human = addWatch(db, { kind: "file_regex", target: { path: log, regex: "KEY" }, created_by: "human_cli" }, MC_T0);
+  const h = openWatchedFile(db, human);
+  assert.ok(h.ok);
+  if (h.ok) {
+    assert.ok(h.stat.nlink > 1, "the same file under more than one name");
+    fs.closeSync(h.fd);
+  }
+  assert.match(fileWatchState(db, addWatch(db, { kind: "file_mtime", target: { path: log }, created_by: "human_cli" }, MC_T0)), /^\d+(\.\d+)?:\d+$/);
+});
+
+test("agents: a hard-linked file that may be stat'ed but not read is refused by the stat path too", modesOnly, () => {
+  const { db, repo, elsewhere, session } = setup();
+  const flag = path.join(repo, "logs", "flag");
+  fs.writeFileSync(flag, "synthetic\n");
+  const row = addWatch(db, { kind: "file_mtime", target: { path: flag }, created_by: "agent_mcp", created_session_id: session }, MC_T0);
+  fs.chmodSync(flag, 0o200);
+  assert.match(fileWatchState(db, row), /^\d+(\.\d+)?:\d+$/, "no read permission: the state comes from a stat");
+  fs.linkSync(flag, path.join(elsewhere, "flag-elsewhere"));
+  assert.equal(fileWatchState(db, row), "refused");
+  assert.deepEqual(openWatchedFile(db, row), { ok: false, state: "unreadable" }, "the open itself fails for lack of permission, as before");
+});
+
+test("wake_target_mission_id is never written: every creator's row stores NULL, with or without a mission", () => {
+  const { db, session } = setup();
+  const mission = missionIdFor("slug:relay-refactor");
+  db.prepare("UPDATE sessions SET mission_id = ? WHERE session_id = ?").run(mission, session);
+  const rows = [
+    addWatch(db, pidWatch("human_cli", 11, { mission_id: mission, wake_session_id: session }), MC_T0),
+    addWatch(db, pidWatch("human_remote", 12), MC_T0),
+    addWatch(db, pidWatch("agent_mcp", 13, { created_session_id: session, wake_session_id: session }), MC_T0),
+    addWatch(db, pidWatch("auto_watcher", 14, { created_session_id: session }), MC_T0),
+    addWatch(db, { kind: "github_pr", target: { repo: "sample-org/demo-repo", pr: 12 }, auto_heal: true, created_by: "agent_mcp", created_session_id: session }, MC_T0),
+  ];
+  for (const r of rows) assert.equal(r.wake_target_mission_id, null, r.created_by);
+  assert.equal(rows[0].mission_id, mission);
+  assert.equal(rows[4].wake_target_session_id, session);
+  assert.equal(Number((db.prepare("SELECT COUNT(*) AS n FROM watches WHERE wake_target_mission_id IS NOT NULL").get() as { n: number }).n), 0);
+});
+
 test("failWatch: an active row the watchdog cannot check is marked failed with a scrubbed reason; other rows are left alone", () => {
   const { db } = setup();
   const row = addWatch(db, pidWatch("human_cli", 77), MC_T0);
@@ -1131,7 +1259,7 @@ test("recordHeal: at most AUTO_HEAL_MAX_PER_SHA fixes per head commit and AUTO_H
   assert.equal(errCode(() => recordHeal(db, "wt_0000000000000000", shaA, MC_T0)), "not_found");
 });
 
-test("cancelWatch: agents cannot cancel a person's watch; they can cancel their own and Align's; people cancel anything", () => {
+test("cancelWatch: agents cancel only watches agents added, never a person's and never one Align keeps on a paid machine; people cancel anything", () => {
   const { db } = setup();
   const human = addWatch(db, pidWatch("human_cli", 1), MC_T0);
   const agent = addWatch(db, pidWatch("agent_mcp", 2), MC_T0);
@@ -1140,11 +1268,23 @@ test("cancelWatch: agents cannot cancel a person's watch; they can cancel their 
   assert.equal(e.code, "not_allowed");
   assert.equal(errCode(() => cancelWatch(db, human.watch_id, "agent_cli", MC_T0)), "not_allowed");
   assert.equal(errCode(() => cancelWatch(db, human.watch_id, "auto_watcher", MC_T0)), "not_allowed");
-  assert.equal(listWatches(db, { status: ["active"], limit: 10 }).length, 3, "nothing changed");
+  assert.equal(e.message, CANCEL_PERSON_ONLY);
+  // The watch Align keeps on a notebook or a cloud VM is the person's oversight of a paid machine: an agent that
+  // cancels it leaves the machine running with nobody told, and nothing registers the watch again.
+  const vm = addWatch(db, { kind: "cloud_vm_lease", target: { provider: "gcp", resource: "instance", names: ["gpu-test-1"], zone: "us-central1-a", project: null }, created_by: "auto_watcher" }, MC_T0);
+  for (const lease of [auto, vm]) {
+    for (const by of ["agent_mcp", "agent_cli"] as const) {
+      const refused = errOf(() => cancelWatch(db, lease.watch_id, by, MC_T0));
+      assert.deepEqual([refused.code, refused.message], ["not_allowed", CANCEL_LEASE_PERSON_ONLY], `${lease.kind} ${by}`);
+    }
+  }
+  assert.equal(listWatches(db, { status: ["active"], limit: 10 }).length, 4, "nothing changed");
   const mine = cancelWatch(db, agent.watch_id, "agent_mcp", MC_T0);
   assert.equal(mine.status, "cancelled");
   assert.equal(mine.last_state_summary, "Cancelled by an agent.");
-  assert.equal(cancelWatch(db, auto.watch_id, "agent_cli", MC_T0).status, "cancelled");
+  // The person, and Align itself, can end a lease watch.
+  assert.equal(cancelWatch(db, vm.watch_id, "human_cli", MC_T0).status, "cancelled");
+  assert.equal(cancelWatch(db, auto.watch_id, "auto_watcher", MC_T0).status, "cancelled");
   const byPerson = cancelWatch(db, human.watch_id, "human_cli", MC_T0);
   assert.equal(byPerson.status, "cancelled");
   assert.equal(byPerson.last_state_summary, "Cancelled by a person.");

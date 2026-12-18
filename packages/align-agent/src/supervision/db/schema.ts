@@ -556,6 +556,7 @@ CREATE TABLE IF NOT EXISTS fleet_state (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   on_a_call INTEGER NOT NULL DEFAULT 0,
   on_a_call_since INTEGER,
+  on_a_call_by TEXT,                                 -- who turned the call on (an actor); only a person's call holds alerts (PR 5 fixes, D12)
   paused_by_call_json TEXT NOT NULL DEFAULT '[]',
   quiet_hours_json TEXT,
   focus_targets_json TEXT,                           -- [{ "match": "<focus key>", "share": 0..100 }]; written by align focus (PR 1), read by audit
@@ -712,6 +713,9 @@ export const ADDED_COLUMNS: { table: string; column: string; ddl: string }[] = [
   // not tell by session are rate limited apart by these (engine/dispatch.ts peerMessagesSent), like their dispatches.
   { table: "mailbox_messages", column: "from_harness", ddl: "ALTER TABLE mailbox_messages ADD COLUMN from_harness TEXT" },
   { table: "mailbox_messages", column: "from_cwd", ddl: "ALTER TABLE mailbox_messages ADD COLUMN from_cwd TEXT" },
+  // v14, added by the PR 5 fixes (D12, additive): who turned On a Call on. Notices are held only during a call a
+  // person turned on (engine/fleet.ts callHoldsAlerts); a call an agent's shell started pauses sessions and nothing else.
+  { table: "fleet_state", column: "on_a_call_by", ddl: "ALTER TABLE fleet_state ADD COLUMN on_a_call_by TEXT" },
 ];
 
 /** Indexes over added columns; created after the migration so older databases get them too. */

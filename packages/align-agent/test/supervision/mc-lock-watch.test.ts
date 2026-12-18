@@ -135,8 +135,9 @@ const boundaryRow = (db: Db, id: string) => {
   const r = db.prepare("SELECT * FROM permanent_boundaries WHERE boundary_id = ?").get(id);
   return r ? { ...r } : null;
 };
+// One row per notice (its terminal row): the lock watch names no channel, so the severity picks them (PR 5).
 const watchNotes = (db: Db) =>
-  db.prepare("SELECT dedupe_key, severity, body FROM notifications WHERE dedupe_key LIKE 'lock_watch:%' ORDER BY created_at, dedupe_key").all().map((r) => ({ ...r }));
+  db.prepare("SELECT dedupe_key, severity, body FROM notifications WHERE dedupe_key LIKE 'lock_watch:%' AND channel = 'terminal' ORDER BY created_at, dedupe_key").all().map((r) => ({ ...r }));
 
 /** The person ends a lock through the relax path from another process (the CLI's own connection and verifier). */
 async function relaxFromCli(w: World, signer: SoftwareHelper, a: (c: Db, v: ProofVerifier) => RelaxAction): Promise<string> {
@@ -509,8 +510,11 @@ test("an ended row the watch kept after a key change and the prune removed at th
     again = startLockWatch({ db: w.db, home: w.home, base: w.base, intervalMs: null, now: w.clock.now, log: (l) => void w.lines.push(l) });
     outside(w.file, "DELETE FROM scope_modes WHERE mode_id = ?", id);
     assert.deepEqual(again.reconcile().restored, [id], "inside its retention the kept row is still put back");
+    const restoredNotes = () => watchNotes(w.db).filter((n) => n.dedupe_key === "lock_watch:lock_restored").length;
+    assert.equal(restoredNotes(), 1, "the deletion inside the retention raised the notice");
 
-    // Day 91: align-d's sweep prunes it on align-d's own connection; the next outside write makes the watch look.
+    // Day 91: align-d's sweep prunes it on align-d's own connection; the next outside write makes the watch look. The
+    // same sweep fails and removes the day 40 notice, which nothing delivered in 51 days (PR 5 notification expiry).
     w.clock.set(endedAt + 91 * DAY);
     assert.equal(pruneMissionControl(w.db, w.clock.now()).scope_modes, 1);
     cli(w.file, (c) => personMode(c, w.clock.now(), { target_id: "ses_synthetic_watch_9" }));
@@ -518,7 +522,7 @@ test("an ended row the watch kept after a key change and the prune removed at th
     assert.deepEqual(r.restored, [], "a pruned row is not put back");
     assert.ok(r.left.includes(id));
     assert.equal(modeRow(w.db, id), null);
-    assert.equal(watchNotes(w.db).filter((n) => n.dedupe_key === "lock_watch:lock_restored").length, 1, "only the deletion inside the retention raised the notice");
+    assert.equal(restoredNotes(), 0, "only the deletion inside the retention raised the notice; the pruned row raises none");
     // And no loop: later sweeps and writes leave it gone.
     w.clock.advance(11 * MIN);
     pruneMissionControl(w.db, w.clock.now());

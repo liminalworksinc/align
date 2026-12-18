@@ -8,7 +8,10 @@ import type { Db } from "../db/open.ts";
 import { DAY, HOUR, MIN } from "../time.ts";
 import { expireActions } from "./actions.ts";
 import { isPollingCommand } from "./commands.ts";
+import { pruneFailovers } from "./failover.ts";
 import { DEFERRED_DISPATCH_TTL_MS, SCOPE_MODE_RETENTION_MS, THRASH_NUDGE } from "./mc-thresholds.ts";
+import { expireNotifications } from "./notify.ts";
+import { pruneTokens } from "../remote/tokens.ts";
 
 /**
  * Newest first for confirmations, as confirm.ts NEWEST_DECISION_ORDER orders them (kept equal there by a test; copied
@@ -184,8 +187,23 @@ function persist(db: Db, s: SpanState, isOpen: boolean, closeReason: string | nu
   );
 }
 
+// A backfill can place thousands of closed spans after the open span's
+// start. Look up the open row directly rather than scanning those timestamps.
+const OPEN_SPAN = `FROM exec_spans INDEXED BY spans_session_open
+  WHERE session_id = ? AND is_open = 1 ORDER BY started_at DESC, rowid DESC LIMIT 1`;
+
+/** The session clock includes activity that does not create tool spans. */
+export function hasLaterSpan(db: Db, session_id: string, ts: number): boolean {
+  const row = stmt(db, `SELECT COALESCE(
+    (SELECT ended_at ${OPEN_SPAN}),
+    (SELECT ended_at FROM exec_spans WHERE session_id = ? AND close_reason IS NOT 'historical'
+       ORDER BY started_at DESC, rowid DESC LIMIT 1)
+  ) AS ended_at`).get(session_id, session_id) as { ended_at: number | null };
+  return row.ended_at !== null && row.ended_at > ts;
+}
+
 export function openSpanFor(db: Db, session_id: string): SpanState | null {
-  const r = stmt(db, "SELECT * FROM exec_spans WHERE session_id = ? AND is_open = 1 ORDER BY started_at DESC LIMIT 1").get(session_id) as SpanRow | undefined;
+  const r = stmt(db, `SELECT * ${OPEN_SPAN}`).get(session_id) as SpanRow | undefined;
   return r ? fromRow(r) : null;
 }
 
@@ -199,7 +217,7 @@ export function closeSpan(db: Db, s: SpanState, reason: string): void {
  * stats_json is written back without them, so only one span per session ever holds them.
  */
 function takeEditCarry(db: Db, session_id: string): Record<string, number> | undefined {
-  const r = stmt(db, "SELECT span_id, stats_json FROM exec_spans WHERE session_id = ? AND is_open = 0 ORDER BY started_at DESC LIMIT 1").get(session_id) as
+  const r = stmt(db, "SELECT span_id, stats_json FROM exec_spans WHERE session_id = ? AND is_open = 0 AND close_reason IS NOT 'historical' ORDER BY started_at DESC, rowid DESC LIMIT 1").get(session_id) as
     | { span_id: string; stats_json: string }
     | undefined;
   if (!r) return undefined;
@@ -339,7 +357,16 @@ function countEditSincePass(st: SpanStats, file: string): void {
  * Fold one event into its session's open span (opening or rotating spans at boundaries) and return the span id the
  * event belongs to.
  */
-export function compactEvent(db: Db, ev: CompactorEvent): string {
+export function compactEvent(db: Db, ev: CompactorEvent, historical = false): string {
+  // Late edits and test results cannot be replayed into the current counters
+  // in arrival order. Record their own closed span without taking live carry.
+  if (historical) {
+    const past = createSpan(db, ev, null);
+    accumulate(past, ev);
+    delete past.stats.edits_since_pass;
+    closeSpan(db, past, "historical");
+    return past.span_id;
+  }
   let s = openSpanFor(db, ev.session_id);
   // The per-file edit counts of a span closed here go straight to the span that replaces it (no write and read back).
   let carry: Record<string, number> | null | undefined;
@@ -377,12 +404,12 @@ function weaker(a: Basis | null, b: Basis): Basis {
 
 /**
  * Attach a priced request to the span that was running when it happened (the latest span of the session that started
- * at or before ts). Span pricing_basis is the weakest basis among its requests; with any unpriced request the span's
+ * at or before ts). A detached event covers its own timestamp only. Span pricing_basis is the weakest basis among its requests; with any unpriced request the span's
  * cost_micros is a lower bound and stats.unpriced_requests says how many are missing.
  */
 export function attributeSpendToSpan(db: Db, session_id: string, ts: number, cost: number | null, basis: Basis): string | null {
-  const r = stmt(db, "SELECT span_id, workstream_id, cost_micros, pricing_basis, stats_json FROM exec_spans WHERE session_id = ? AND started_at <= ? ORDER BY started_at DESC LIMIT 1")
-    .get(session_id, ts) as { span_id: string; workstream_id: string; cost_micros: number | null; pricing_basis: Basis | null; stats_json: string } | undefined;
+  const r = stmt(db, "SELECT span_id, workstream_id, cost_micros, pricing_basis, stats_json FROM exec_spans WHERE session_id = ? AND started_at <= ? AND (close_reason IS NOT 'historical' OR started_at = ?) ORDER BY started_at DESC, rowid DESC LIMIT 1")
+    .get(session_id, ts, ts) as { span_id: string; workstream_id: string; cost_micros: number | null; pricing_basis: Basis | null; stats_json: string } | undefined;
   if (!r) return null;
   const stats = { ...emptyStats(), ...(JSON.parse(r.stats_json) as Partial<SpanStats>) };
   if (basis === "unpriced") stats.unpriced_requests++;
@@ -464,18 +491,25 @@ export const RESOURCES_SNAPSHOTS_KEPT = 96;
 
 /**
  * Housekeeping for the Mission Control tables, one DELETE per rule; returns what each rule removed (and, for
- * external_actions_expired, how many ledger rows it marked expired). Kept apart from pruneStale so that function's
+ * external_actions_expired and notifications_expired, how many rows it marked expired or failed). Kept apart from pruneStale so that function's
  * return shape stays as callers read it.
  * - audit_snapshots: 'resources' keeps the newest 96; 'day:*' rows go after 400 days; any other window after 30 days;
  * - scope_modes: rows that ended (inactive, ended, or past their own end time) more than 90 days ago;
- * - notifications: sent, suppressed or failed, created more than 30 days ago;
+ * - notifications: sent, suppressed or failed, created more than 30 days ago. PR 5: first, rows still queued 7 days after
+ *   they were queued (NOTIFY_QUEUE_MAX_MS: a high row held by a call left on, a channel nothing drains) can never be
+ *   delivered: notify.ts expireNotifications, the table's only writer (D13), marks them failed
+ *   (`notifications_expired`, rows changed), so they are deleted with the other failed rows at 30 days;
  * - watches: finished (triggered, failed, cancelled, expired) with no activity for 30 days;
  * - human_confirmations: older than 30 days and named by no proof column (missions.mission_pass_proof_id,
  *   missions.verify_cmd_proof_id, scope_modes.proof_id, scope_modes.ended_proof_id,
  *   permanent_boundaries.removed_proof_id, external_actions.approval_proof_id). The mission-mode switch file names its
  *   proof from outside the ledger, so the newest cli_override confirmation bound to `mission_enable:` is kept too
  *   (NEWEST_DECISION_ORDER, as the readers pick it: the one the switch names; an older, superseded enable proof is
- *   pruned like any other).
+ *   pruned like any other). The Slack settings file names its setup proof from outside the ledger in the same way
+ *   (remote/config.ts proof_id), and align-d stops using Slack when that proof is gone, so the newest cli_override
+ *   confirmation bound to `remote_setup:` is kept as well. A mission's automatic failover switch is verified on read
+ *   through its binding (engine/failover.ts autoFailoverConfirmed), so confirmations bound to
+ *   `failover_auto_on:<mission id>` are kept while that mission's switch is on (`--auto off` revokes them).
  * - dispatches (PR 2): finished ones whose last change is more than 30 days old: delivered, linked, spawn_failed, and
  *   spawn_deferred (past DEFERRED_DISPATCH_TTL_MS by then); also queued ones whose mailbox message is no longer
  *   pending (it expired or was cancelled: a message lives at most 7 days, so such a dispatch can never be delivered).
@@ -487,10 +521,17 @@ export const RESOURCES_SNAPSHOTS_KEPT = 96;
  *   'expired' (`external_actions_expired`, rows changed, not removed). It runs before the human_confirmations rule, so
  *   a proof named only by a ledger row deleted here can go in the same sweep. blocked, denied and settled rows are
  *   never changed, only deleted at 180 days.
+ * - remote_tokens (PR 5): remote/tokens.ts pruneTokens, the only writer of that table (D13): rows whose token expired
+ *   more than 1 day ago. A token lives 5 minutes (REMOTE_TOKEN_TTL_MS), so a used or retired one has expired by then
+ *   too, and no row of a token that could still be accepted is ever deleted. One day covers the life of anything a
+ *   card asks about (a held send waits 24 hours). A button pressed on a card older than that finds no row and is
+ *   answered as a button that is no longer valid; nothing is decided.
+ * - failovers (PR 5): engine/failover.ts pruneFailovers, the only writer of that table (D13): rows whose last change
+ *   (created or decided) is more than 90 days old.
  */
 export function pruneMissionControl(db: Db, now = Date.now()): {
   audit_snapshots: number; scope_modes: number; notifications: number; watches: number; human_confirmations: number; dispatches: number;
-  external_actions: number; external_actions_expired: number;
+  external_actions: number; external_actions_expired: number; notifications_expired: number; remote_tokens: number; failovers: number;
 } {
   const changes = (sql: string, ...args: (number | string)[]): number => Number(stmt(db, sql).run(...args).changes);
   // 'day:' <= key < 'day;' is the index-friendly form of LIKE 'day:%' (';' sorts right after ':').
@@ -511,6 +552,7 @@ export function pruneMissionControl(db: Db, now = Date.now()): {
        OR (active = 1 AND ended_at IS NULL AND expires_at IS NOT NULL AND expires_at < ?)`,
     scopeCut, scopeCut,
   );
+  const notifications_expired = expireNotifications(db, now);
   const notifications = changes("DELETE FROM notifications WHERE status IN ('sent','suppressed','failed') AND created_at < ?", now - 30 * DAY);
   const watches = changes(
     `DELETE FROM watches WHERE status IN ('triggered','failed','cancelled','expired')
@@ -528,7 +570,12 @@ export function pruneMissionControl(db: Db, now = Date.now()): {
        UNION SELECT approval_proof_id FROM external_actions WHERE approval_proof_id IS NOT NULL
        UNION SELECT confirmation_id FROM (
          SELECT confirmation_id FROM human_confirmations WHERE kind = 'cli_override' AND substr(bound_to, 1, 15) = 'mission_enable:'
-         ORDER BY ${NEWEST_DECISION_ORDER} LIMIT 1))`,
+         ORDER BY ${NEWEST_DECISION_ORDER} LIMIT 1)
+       UNION SELECT confirmation_id FROM (
+         SELECT confirmation_id FROM human_confirmations WHERE kind = 'cli_override' AND substr(bound_to, 1, 13) = 'remote_setup:'
+         ORDER BY ${NEWEST_DECISION_ORDER} LIMIT 1)
+       UNION SELECT h.confirmation_id FROM human_confirmations h JOIN missions m ON h.bound_to = 'failover_auto_on:' || m.mission_id
+         WHERE h.kind = 'cli_override' AND m.auto_failover = 1)`,
     now - 30 * DAY,
   );
   const dispatchCut = now - 30 * DAY;
@@ -540,8 +587,10 @@ export function pruneMissionControl(db: Db, now = Date.now()): {
          SELECT 1 FROM mailbox_messages m WHERE m.message_id = dispatches.message_id AND m.status = 'pending'))))`,
     dispatchCut, now - DEFERRED_DISPATCH_TTL_MS,
   );
+  const remote_tokens = pruneTokens(db, now - DAY);
+  const failovers = pruneFailovers(db, now - 90 * DAY);
   return {
     audit_snapshots, scope_modes, notifications, watches, human_confirmations, dispatches,
-    external_actions: actions.pruned, external_actions_expired: actions.expired,
+    external_actions: actions.pruned, external_actions_expired: actions.expired, notifications_expired, remote_tokens, failovers,
   };
 }

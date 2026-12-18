@@ -24,14 +24,44 @@ interface StartedRow {
 
 const STARTED_COLS = "event_id, ts, workstream_id, repo_root, harness, kind, subagent_id, tool_name, args_redacted, file_hash_before";
 
-/** Fold one started row into its terminal row: copy what only the start knew, repoint references, drop the start. */
-export function foldStarted(db: Db, s: StartedRow, terminal: { event_id: number; ts: number }): void {
+type StartFields = Pick<StartedRow, "ts" | "args_redacted" | "file_hash_before" | "subagent_id" | "tool_name">;
+type Terminal = { event_id: number; ts: number };
+
+/** The terminal's own fields take precedence in either arrival order. */
+export function copyStartFields(db: Db, s: StartFields, terminal: Terminal): void {
   const duration = terminal.ts >= s.ts ? terminal.ts - s.ts : null;
   stmt(
     db,
     `UPDATE exec_events SET args_redacted = COALESCE(args_redacted, ?), file_hash_before = COALESCE(file_hash_before, ?), duration_ms = COALESCE(duration_ms, ?),
        subagent_id = COALESCE(subagent_id, ?), tool_name = COALESCE(tool_name, ?) WHERE event_id = ?`,
   ).run(s.args_redacted, s.file_hash_before, duration, s.subagent_id, s.tool_name, terminal.event_id);
+}
+
+interface CallIdentity extends Omit<StartedRow, "event_id" | "args_redacted" | "file_hash_before"> {
+  session_id: string;
+  call_id: string;
+  target: string | null;
+}
+
+/** Do not guess between competing completions or treat a reused ID as a late start. */
+export function terminalForLateStart(db: Db, call: CallIdentity): (Terminal & { span_id: string }) | null {
+  const rows = stmt(db,
+    `SELECT event_id, ts, span_id FROM exec_events
+     WHERE session_id = ? AND call_id = ? AND ts > ? AND status <> 'started'
+       AND harness = ? AND workstream_id = ? AND repo_root IS ? AND kind = ? AND target IS ?
+       AND (subagent_id IS NULL OR ? IS NULL OR subagent_id = ?)
+       AND (tool_name IS NULL OR ? IS NULL OR tool_name = ?)
+       AND span_id IS NOT NULL
+     LIMIT 2`,
+  ).all(call.session_id, call.call_id, call.ts, call.harness, call.workstream_id, call.repo_root,
+    call.kind, call.target, call.subagent_id, call.subagent_id, call.tool_name, call.tool_name) as
+    (Terminal & { span_id: string })[];
+  return rows.length === 1 ? rows[0] : null;
+}
+
+/** Fold one started row into its terminal row: copy what only the start knew, repoint references, drop the start. */
+export function foldStarted(db: Db, s: StartedRow, terminal: Terminal): void {
+  copyStartFields(db, s, terminal);
   stmt(db, "UPDATE guardrail_hits SET event_id = ? WHERE event_id = ?").run(terminal.event_id, s.event_id);
   stmt(db, "UPDATE open_calls SET event_id = ? WHERE event_id = ?").run(terminal.event_id, s.event_id);
   stmt(db, "DELETE FROM exec_events WHERE event_id = ?").run(s.event_id);
@@ -42,8 +72,8 @@ export function foldStarted(db: Db, s: StartedRow, terminal: { event_id: number;
 }
 
 /** At ingest: a terminal row for this call just landed; fold any started row of the same call into it. */
-export function foldStartedFor(db: Db, session_id: string, call_id: string, terminal: { event_id: number; ts: number }): number {
-  const rows = stmt(db, `SELECT ${STARTED_COLS} FROM exec_events WHERE session_id = ? AND call_id = ? AND status = 'started' AND event_id < ?`).all(session_id, call_id, terminal.event_id) as unknown as StartedRow[];
+export function foldStartedFor(db: Db, session_id: string, call_id: string, terminal: Terminal): number {
+  const rows = stmt(db, `SELECT ${STARTED_COLS} FROM exec_events WHERE session_id = ? AND call_id = ? AND status = 'started' AND event_id < ? AND ts <= ?`).all(session_id, call_id, terminal.event_id, terminal.ts) as unknown as StartedRow[];
   for (const s of rows) foldStarted(db, s, terminal);
   return rows.length;
 }
@@ -82,7 +112,7 @@ export function foldBackfillSlice(db: Db, budgetMs = 15, batch = 50): FoldProgre
   let folded = 0;
   tx(db, () => {
     const find = stmt(db, `SELECT ${STARTED_COLS}, session_id, call_id FROM exec_events WHERE event_id > ? AND event_id <= ? AND status = 'started' AND call_id IS NOT NULL ORDER BY event_id LIMIT ?`);
-    const term = stmt(db, "SELECT event_id, ts FROM exec_events WHERE session_id = ? AND call_id = ? AND status <> 'started' AND event_id > ? ORDER BY event_id LIMIT 1");
+    const term = stmt(db, "SELECT event_id, ts FROM exec_events WHERE session_id = ? AND call_id = ? AND status <> 'started' AND event_id > ? AND ts >= ? ORDER BY event_id LIMIT 1");
     while (performance.now() - t0 < budgetMs) {
       const rows = find.all(cursor, end, batch) as unknown as (StartedRow & { session_id: string; call_id: string })[];
       if (!rows.length) {
@@ -90,7 +120,7 @@ export function foldBackfillSlice(db: Db, budgetMs = 15, batch = 50): FoldProgre
         break;
       }
       for (const s of rows) {
-        const t = term.get(s.session_id, s.call_id, s.event_id) as { event_id: number; ts: number } | undefined;
+        const t = term.get(s.session_id, s.call_id, s.event_id, s.ts) as { event_id: number; ts: number } | undefined;
         if (t) {
           foldStarted(db, s, t);
           folded++;

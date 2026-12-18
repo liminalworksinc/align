@@ -21,6 +21,7 @@ import { commandHelp } from "../../src/commands/common.ts";
 import { AGENT_ENV_MARKERS } from "../../src/hooks/siblings.ts";
 import { openDb, type Db } from "../../src/supervision/db/open.ts";
 import { getAction } from "../../src/supervision/engine/actions.ts";
+import { enqueueNotification, openAlerts, planDelivery } from "../../src/supervision/engine/notify.ts";
 import { addBoundary, liveBoundaries } from "../../src/supervision/engine/boundaries.ts";
 import { needsKeyText, notEnrolledHint, relaxWhat, v3ApprovalPort, windowsRelaxText, type ProofVerifier } from "../../src/supervision/engine/confirm.ts";
 import { callOn, FLEET_WIN32_TEXT, pauseAll, readFleet } from "../../src/supervision/engine/fleet.ts";
@@ -35,6 +36,7 @@ import {
 } from "../../src/supervision/locks-cli.ts";
 import { lockMirrorPresent } from "../../src/supervision/lock-refusal.ts";
 import { MC_COMMANDS } from "../../src/supervision/mc-cli.ts";
+import { LOCK_OWN, lockOwnCommand } from "../../src/supervision/engine/own-args.ts";
 import { missionCommand } from "../../src/supervision/mission-cli.ts";
 import { tmpDir } from "./helpers.ts";
 import { MC_T0, fakeApprovalPort, fakeClock, fakeVerifier, fakeWorktreeRepo, seedEvent, seedMission, seedPendingSend, seedSession, type FakeApprovalPort } from "./mc-support/fixtures.ts";
@@ -778,6 +780,10 @@ test("approve-action: the person reads the held send and approves it, the sessio
     const id = HELD.exec(first.reason ?? "")?.[1];
     assert.ok(id, String(first.reason));
 
+    // The hold put its banner in the queue; it is an open alert until the person decides.
+    const banner = (): { status: string; acked_at: number | null } => ({ ...(l.db.prepare("SELECT status, acked_at FROM notifications WHERE action_id = ?").get(id) as { status: string; acked_at: number | null }) });
+    assert.deepEqual([banner(), openAlerts(l.db, MC_T0 + MIN, 20).map((a) => a.action_id)], [{ status: "queued", acked_at: null }, [id]]);
+
     clock.set(MC_T0 + MIN);
     const wakes: { socket: string; ids: string[] }[] = [];
     const wake = async (socket: string, ids: readonly string[]) => (wakes.push({ socket, ids: [...ids] }), { woke: ids.length, queued: 0 });
@@ -800,6 +806,10 @@ test("approve-action: the person reads the held send and approves it, the sessio
     assert.deepEqual(wakes, [{ socket: path.join(l.sup, "supervise.sock"), ids: [String(messages[0].message_id)] }]);
     assert.equal(getAction(l.db, id)?.status, "approved");
     assert.equal(getAction(l.db, id)?.approved_by, "human_cli");
+    // Decided in a terminal: the banner that asked is acknowledged with the decision, so it is not an open alert and,
+    // had a call held it back, it is not shown once the call ends.
+    assert.deepEqual([banner(), openAlerts(l.db, MC_T0 + MIN, 20)], [{ status: "queued", acked_at: MC_T0 + MIN }, []]);
+    assert.deepEqual(planDelivery(l.db, { channel: "desktop", severity: "high", acked_at: banner().acked_at }, {}, MC_T0 + MIN), { kind: "suppress", reason: "acked" });
     const twice = await asTerminal(() => lock(l, "approve-action", [id], { personPresent: true, approval: port, verifier: V, now: clock.now }));
     assert.deepEqual([twice.code, twice.err], [1, "align: That send is no longer waiting for approval (it is approved).\n"]);
 
@@ -818,10 +828,22 @@ test("align deny-action denies a held send without a person; a second deny and a
   const l = lab();
   const held = seedPendingSend(l.db);
   const id = String(held.action_id);
+  // The banner of the hold, and the Slack row the watchdog queues for it, both still waiting to be delivered.
+  enqueueNotification(l.db, { dedupe_key: `ea:${id}`, source_type: "boundary_approval", severity: "high", title: "Align is holding a send for your approval", body: "Synthetic.", action_id: id, channels: ["desktop"] }, MC_T0 + 1_000);
+  enqueueNotification(l.db, { dedupe_key: `ea:${id}:slack`, source_type: "boundary_approval", severity: "high", title: "Approval needed", body: "Synthetic.", action_id: id, channels: ["slack"] }, MC_T0 + 2_000);
+  // A notice about something else stays open.
+  enqueueNotification(l.db, { dedupe_key: "synthetic:other", source_type: "watch", severity: "high", title: "Synthetic other notice", body: "Synthetic.", channels: ["desktop"] }, MC_T0 + 3_000);
+  assert.equal(openAlerts(l.db, MC_T0 + MIN, 20).length, 3);
   const r = await lock(l, "deny-action", [id], { personPresent: false, now: () => MC_T0 + MIN });
   assert.equal(r.code, 0, r.err);
   assert.equal(r.out, `Denied ${id}: the held email send to person@example.test will not run.\n`);
   assert.equal(getAction(l.db, id)?.status, "denied");
+  // The decision acknowledges the notices that asked for it, whichever surface it came from.
+  assert.deepEqual(openAlerts(l.db, MC_T0 + MIN, 20).map((a) => a.title), ["Synthetic other notice"]);
+  assert.deepEqual(
+    (l.db.prepare("SELECT channel, acked_at FROM notifications WHERE action_id = ? ORDER BY channel").all(id) as { channel: string; acked_at: number | null }[]).map((n) => [n.channel, n.acked_at]),
+    [["desktop", MC_T0 + MIN], ["slack", MC_T0 + MIN]],
+  );
   const again = await lock(l, "deny-action", [id], { personPresent: false, now: () => MC_T0 + 2 * MIN });
   assert.deepEqual([again.code, again.err], [1, "align: That send is no longer waiting for approval (it is denied).\n"]);
   const unknown = await lock(l, "deny-action", ["ea_000000000000"], { personPresent: false });
@@ -923,6 +945,39 @@ test("align fleet call off as a person reports resumed and kept counts and wakes
   assert.equal((await lock(l, "fleet", ["call", "maybe"], {})).code, 2);
 });
 
+test("align fleet quiet-hours: only a person sets a range or turns it off (no approval window, Windows too); LOCK_OWN holds the range form only", async () => {
+  const l = lab();
+  const clock = fakeClock();
+  const port = fakeApprovalPort({ now: clock.now });
+  const refused = await lock(l, "fleet", ["quiet-hours", "22:00-07:00"], { personPresent: false, now: clock.now });
+  assert.deepEqual([refused.code, refused.err], [1, PERSON_ONLY("align fleet quiet-hours")]);
+  const bad = await lock(l, "fleet", ["quiet-hours", "22:00-7"], { personPresent: true, now: clock.now });
+  assert.equal(bad.code, 2);
+  assert.equal(bad.err.split("\n")[0], "align: align fleet quiet-hours takes a range from 00:00 to 23:59 such as 22:00-07:00 (local time), or off (got 22:00-7).");
+  assert.ok(bad.err.includes(`\n${commandHelp("fleet").trimEnd()}\n`), "a usage error prints the fleet help");
+  for (const args of [["quiet-hours", "22:00", "-", "07:00"], ["quiet-hours", "22:00-07:00"]]) {
+    const r = await lock(l, "fleet", args, { personPresent: true, approval: port, now: clock.now, platform: "win32" });
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /^Quiet hours set: 22:00 to 07:00, local time, across midnight\./);
+  }
+  assert.equal(port.requests.length, 0, "no approval window: quiet hours never loosen a lock");
+  assert.match((await lock(l, "fleet", ["status"], { now: clock.now })).out, /Quiet hours: 22:00 to 07:00, local time\.\n$/);
+  assert.deepEqual(await lock(l, "fleet", ["quiet-hours", "off"], { personPresent: false, now: clock.now }), { code: 1, out: "", err: PERSON_ONLY("align fleet quiet-hours") });
+  assert.equal((await lock(l, "fleet", ["quiet-hours", "off"], { personPresent: true, now: clock.now })).code, 0);
+  assert.equal(l.db.prepare("SELECT quiet_hours_json AS v FROM fleet_state WHERE id = 1").get()?.v, null);
+  assert.match((await lock(l, "fleet", ["bogus"], {})).err, /Unknown fleet command|Name a fleet command/);
+  assert.match((await lock(l, "fleet", [], {})).err, /^align: Name a fleet command: call on, call off, call status, pause-all, resume-all, quiet-hours or status\./);
+  // An agent's `align fleet quiet-hours <range>` is the person's own command while a lock is live; `off` is not.
+  assert.ok((LOCK_OWN as readonly string[]).includes("fleet quiet-hours"));
+  for (const args of [["fleet", "quiet-hours", "22:00-07:00"], ["fleet", "quiet-hours", "22:00", "-", "07:00"], ["--json", "fleet", "quiet-hours", "1:00-2:00"]]) {
+    assert.equal(lockOwnCommand(args), "fleet quiet-hours", args.join(" "));
+  }
+  for (const args of [["fleet", "quiet-hours", "off"], ["fleet", "quiet-hours"], ["fleet", "status"], ["fleet", "call", "on"]]) {
+    assert.equal(lockOwnCommand(args), null, args.join(" "));
+  }
+  assertNoShimRun();
+});
+
 test("align mode --help prints the mode lines; every lock command has its own help lines and is in the registry", async () => {
   for (const cmd of LOCK_COMMANDS) assert.ok(MC_COMMANDS.has(cmd), cmd);
   const m = machine({ ledger: false });
@@ -948,6 +1003,8 @@ test("align mode --help prints the mode lines; every lock command has its own he
     assert.match(line, /^ {2}align fleet (call off|resume-all) \[--allow-software-key\]$/, line);
   }
   assert.match(commandHelp("fleet"), /On Windows call on and pause-all are refused/);
+  // PR 5: quiet hours, a person's setting with no approval key, after the resume-all block.
+  assert.match(commandHelp("fleet"), /\n {2}align fleet quiet-hours <HH:MM>-<HH:MM>\|off\n {31}local hours \(a range may cross midnight\) when Align shows no desktop notice of medium or\n {31}low importance; high ones always show; only a person can set them or turn them off$/);
   assert.match(commandHelp("mode"), /On Windows a lock needs --ttl \(1h to 30d\) and ends then; loosening one is refused there/);
   assert.match(commandHelp("boundary"), /On Windows a boundary needs --ttl \(1h to 30d\) and ends then; removing one is refused there/);
   assert.match(commandHelp("boundary"), /until Align's background service runs on Windows, every send and push is refused while one lasts/);
