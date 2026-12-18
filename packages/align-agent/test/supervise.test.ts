@@ -12,6 +12,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { openDb } from "../src/supervision/db/open.ts";
 import { startDaemon } from "../src/supervision/daemon.ts";
 import { ingestEvent } from "../src/supervision/engine/ingest.ts";
+import { steer, type Mode } from "../src/supervision/engine/mailbox.ts";
 import { pauseFile } from "../src/supervision/pause.ts";
 import type { RunResult, WakeDeps } from "../src/supervision/engine/wake.ts";
 import { layout, localId } from "../src/shared/layout.ts";
@@ -295,16 +296,20 @@ test("opt-in steering acknowledges actual shared hook output and keeps skipped m
   const hookEnv = { ...env, ALIGN_HOOK_DEADLINE_MS: WIDE_DEADLINE_MS };
   const hook = (event: string, input: unknown = inSession, harness = "claude") =>
     runWithInput([...WIDE_WINDOW, "dist/hook.js", harness, event, ...(harness === "claude" ? ["--post-tool-use"] : [])], input, hookEnv, 15_000);
+  // `align supervise steer` run here has no terminal, so it is an agent's shell (D50): its message goes as an agent's.
   async function queue(mode: string, message: string, target = inSession.session_id): Promise<string> {
     const args = { mode, message, target, force: true };
     const result = await exec(process.execPath, ["dist/cli.js", "supervise", "steer", JSON.stringify(args)], { env });
     return JSON.parse(result.stdout).messages[0].message_id;
   }
+  // The person's own steer (at their terminal) keeps every mode and the supervisor label: stored as it stores them.
+  const person = (db: Parameters<typeof steer>[0], mode: Mode, message: string, target = inSession.session_id): string =>
+    steer(db, { target: { session_id: target }, mode, message, force: true }, Date.now()).messages[0].message_id;
   const passive = await startDaemon(options);
   let next: string;
   try {
     await hook("SessionStart");
-    next = await queue("next_turn", "First local instruction.");
+    next = person(passive.ctx.db, "next_turn", "First local instruction.");
     assert.doesNotMatch(await hook("UserPromptSubmit", { ...inSession, prompt: "Workspace prompt." }), /First local instruction/);
   } finally {
     await passive.close();
@@ -329,18 +334,18 @@ test("opt-in steering acknowledges actual shared hook output and keeps skipped m
     assert.equal(active.ctx.db.prepare("SELECT COUNT(*) AS n FROM exec_events WHERE kind = 'steer_delivered' AND target = ?").get(next).n, 1);
 
     const bash = { ...inSession, tool_name: "Bash", tool_input: { command: "echo synthetic" }, tool_use_id: "steering-tool" };
-    const advisory = await queue("mid_turn_advisory", "Advisory for the lead.");
+    const advisory = person(active.ctx.db, "mid_turn_advisory", "Advisory for the lead.");
     assert.doesNotMatch(await hook("PreToolUse", { ...bash, agent_id: "subagent" }), /Advisory for the lead/);
     assert.equal(state(advisory).status, "pending");
     assert.match(JSON.parse(await hook("PreToolUse", bash)).hookSpecificOutput.additionalContext, /Advisory for the lead/);
-    const interrupt = await queue("mid_turn_interrupt", "Pause this tool call.");
+    const interrupt = person(active.ctx.db, "mid_turn_interrupt", "Pause this tool call.");
     const denied = JSON.parse(await hook("PreToolUse", { ...bash, tool_use_id: "interrupted" })).hookSpecificOutput;
     assert.equal(denied.permissionDecision, "deny");
     assert.match(denied.permissionDecisionReason, /Pause this tool call/);
     assert.equal(state(interrupt).status, "delivered");
     assert.equal(active.ctx.db.prepare("SELECT status FROM exec_events WHERE session_id = ? AND call_id = ?").get(inSession.session_id, "interrupted").status, "denied");
 
-    const stop = await queue("stop_gate", "Check the synthetic result.");
+    const stop = person(active.ctx.db, "stop_gate", "Check the synthetic result.");
     const id = localId("claude-code", inSession.session_id);
     fs.mkdirSync(layout.latchDir(workspace), { recursive: true });
     fs.writeFileSync(layout.latch(workspace, id), JSON.stringify({ stopped: true, seq: 1, directive_id: "synthetic" }));
@@ -355,9 +360,12 @@ test("opt-in steering acknowledges actual shared hook output and keeps skipped m
 
     const codex = { ...inSession, session_id: "steering-codex" };
     await hook("SessionStart", codex, "codex");
-    const codexNext = await queue("next_turn", "Local note for Codex.", codex.session_id);
+    // From an agent's shell a stop gate goes as a next_turn message from another agent session (D50).
+    const codexNext = await queue("stop_gate", "Local note for Codex.", codex.session_id);
+    assert.deepEqual({ ...active.ctx.db.prepare("SELECT mode, origin FROM mailbox_messages WHERE message_id = ?").get(codexNext) }, { mode: "next_turn", origin: "agent_peer" });
     const output = JSON.parse(await hook("UserPromptSubmit", { ...codex, prompt: "Synthetic next prompt." }, "codex"));
     assert.match(output.hookSpecificOutput.additionalContext, /Local note for Codex/);
+    assert.match(output.hookSpecificOutput.additionalContext, /Message from another agent session, not from the person/);
     assert.equal(state(codexNext).delivery_channel, "codex:UserPromptSubmit");
   } finally {
     await active.close();

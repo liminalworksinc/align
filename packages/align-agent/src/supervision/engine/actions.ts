@@ -1163,6 +1163,23 @@ export function listActions(db: Db, f: ActionFilter): ActionRow[] {
 }
 
 /**
+ * Ledger rows whose outcome (resultAt) is at or after `f.since`, newest outcome first (then action id), at most
+ * `f.limit`: the read starts RESULT_LOOKBACK_MS before `since`, so a send held before the window and sent inside it is
+ * listed, under the time it was sent (align sent and align_sent_log; R1-26). `more`: more rows matched than `limit`, or
+ * the read hit LIST_ACTIONS_MAX so some may be missing.
+ */
+export function listActionsByResult(db: Db, f: ActionFilter): { rows: ActionRow[]; more: boolean } {
+  if (!f || typeof f.since !== "number" || !Number.isFinite(f.since)) throw new TypeError("Listing actions needs a since time.");
+  if (typeof f.limit !== "number" || !Number.isFinite(f.limit)) throw new TypeError("Listing actions needs a limit.");
+  const limit = Math.min(LIST_ACTIONS_MAX, Math.max(1, Math.floor(f.limit)));
+  const read = listActions(db, { ...f, since: f.since - RESULT_LOOKBACK_MS, limit: LIST_ACTIONS_MAX });
+  const rows = read
+    .filter((r) => resultAt(r) >= f.since)
+    .sort((a, b) => resultAt(b) - resultAt(a) || (a.action_id < b.action_id ? 1 : a.action_id > b.action_id ? -1 : 0));
+  return { rows: rows.slice(0, limit), more: rows.length > limit || read.length >= LIST_ACTIONS_MAX };
+}
+
+/**
  * Ledger housekeeping (B11, B12), run by compactor.ts pruneMissionControl on align-d's sweep: rows older than
  * ACTIONS_RETENTION_MS (180 days, by ts) are deleted; a hold (`pending_approval`) whose PENDING_TTL_MS ran out from
  * its own ts, and an approval nobody used (`approved`, not consumed) whose APPROVED_TTL_MS ran out from approved_at,

@@ -30,10 +30,10 @@ import {
 } from "./hooks/handlers.ts";
 import { MIN_NODE, unsupportedNode } from "./node-version.ts";
 import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, blockRuleWaitMs, inputFolders, uncheckedOnOldNode } from "./supervision/block-rules.ts";
-import { defaultSupervisionHome, FALLBACK_TEXT, LOCKED_OBSERVATION_TIMEOUT_MS, lockMirrorPresent, offlineRefusal } from "./supervision/lock-refusal.ts";
+import { defaultSupervisionHome, FALLBACK_TEXT, HOME_GONE_TEXT, LOCKED_OBSERVATION_TIMEOUT_MS, lockMirrorPresent, notedHomeGone, noteLockSeen, offlineRefusal } from "./supervision/lock-refusal.ts";
 import { localPauseReason } from "./supervision/pause.ts";
 import { ipcEndpoint, isAlignPipe } from "./supervision/platform/ipc.ts";
-import { gateArmed, recordedSupervisionHome } from "./supervision/v3/armed.ts";
+import { gateArmed, recordedSupervisionHome, supervisionHomeNote } from "./supervision/v3/armed.ts";
 import type { HookDenial, SteeringOffer } from "./supervision/workspace-hook.ts";
 
 const DEADLINE_MS = Number(process.env.ALIGN_HOOK_DEADLINE_MS || 300);
@@ -57,7 +57,17 @@ const harness = adapter ? adapter.id : null;
 const home = alignHomeForHook(process.argv[1] || "", process.env);
 // The supervision directory: the variable, else the one `align on` noted in this Align home (a coding app opened
 // from the Dock does not carry the variable), else the default the CLI uses (HOME, else USERPROFILE on Windows).
-const supervisionHome = process.env.ALIGN_SUPERVISION_HOME || recordedSupervisionHome(home) || defaultSupervisionHome(process.env);
+const notedHome = recordedSupervisionHome(home);
+const supervisionHome = process.env.ALIGN_SUPERVISION_HOME || notedHome || defaultSupervisionHome(process.env);
+
+/**
+ * Keep the Align home's lock-seen marker in step with the noted supervision folder's mirror (R3-20), when that folder is
+ * the one this hook checks against: notedHomeGone refuses a call for a missing noted folder only when it held a lock.
+ */
+function noteLockSeenHere(live: boolean): void {
+  if (process.env.ALIGN_SUPERVISION_HOME || notedHome === null || notedHome !== supervisionHome) return;
+  noteLockSeen(home, live);
+}
 
 let settled = false;
 /** The session this tool call is for, once its input has been read. */
@@ -252,8 +262,15 @@ function uncheckedBlockRule(): boolean {
  */
 async function offlineLockDenial(late = false): Promise<string | null> {
   if (canonicalEvent?.kind !== "pre_tool") return null;
+  // The supervision folder `align on` noted is gone (moved or deleted) after a lock was seen live in it: its locks, its
+  // mirror and align-d's socket went with it, so nothing here can say the call is free (R2-5, fail closed). A folder
+  // that never held a lock while the hook looked (a trial folder deleted later) refuses nothing (R3-20). A variable
+  // naming the home wins over the note.
+  if (!process.env.ALIGN_SUPERVISION_HOME && notedHomeGone(supervisionHomeNote(home))) return HOME_GONE_TEXT;
   // No mirror, or one whose locks have all ended (live_until): nothing to load.
-  if (!lockMirrorPresent(supervisionHome)) return null;
+  const live = lockMirrorPresent(supervisionHome);
+  noteLockSeenHere(live);
+  if (!live) return null;
   // The check loads its engine modules now; a slow load must not run into the deadline (failure() would refuse).
   extendDeadline(OFFLINE_CHECK_MS);
   try {
@@ -305,7 +322,9 @@ async function finishWithSupervision(out: HookOutput, input: HookInput & { stop_
     const readsMission = canonicalEvent?.kind === "stop" && !input.agent_id && (requestSteering || unlatched());
     const { observeHook, acknowledgeSteering, MISSION_STOP_TIMEOUT_MS } = await import("./supervision/workspace-hook.ts");
     // While a lock is mirrored align-d gets its locked wait and the offline check runs after it, inside the deadline.
-    if (preTool && lockMirrorPresent(supervisionHome)) extendDeadline(LOCKED_DEADLINE_MS);
+    const lockLive = preTool && lockMirrorPresent(supervisionHome);
+    if (preTool) noteLockSeenHere(lockLive);
+    if (lockLive) extendDeadline(LOCKED_DEADLINE_MS);
     // A stop waits for the gate's answer longer than the hook's own deadline allows.
     if (readsMission) extendDeadline(MISSION_STOP_TIMEOUT_MS + MISSION_STOP_MARGIN_MS);
     const reply = await observeHook(

@@ -37,7 +37,7 @@
 // with the same numbers. For the pass path and the person's proofs it imports handoff.ts (markSourceVerified),
 // lanes.ts (LaneRow, markVerified), mailbox.ts (steer, openEscalation), notify.ts, confirm.ts, modes.ts
 // (dbProofVerifier) and mission-guard.ts (configuredGuardVerifier); for the programs that write files it reads
-// mode-rules.ts (FILE_WRITERS, COPY_WRITERS), so the mode guard and the gate agree on them. None of them imports this module directly (lanes.ts
+// mode-rules.ts (FILE_WRITERS, COPY_WRITERS) and tree-writers.ts (formatters, archives, find -delete), so the mode guard and the gate agree on them. None of them imports this module directly (lanes.ts
 // takes laneEvidence's answer as a function argument instead), and nothing here runs while modules load: ingest.ts
 // imports this module and db/open.ts imports ingest.ts, so every process that opens the ledger loads them.
 import { createHash } from "node:crypto";
@@ -52,15 +52,16 @@ import { redactSecrets } from "./text-checks.ts";
 import { untrusted } from "../untrusted.ts";
 import { workstreamId } from "../workstream.ts";
 import { codeFileSql, isCodeFile } from "./codefiles.ts";
-import { commandWords, dropRedirects, gitSubcommands, isVerifyCommand, maskedVerify, splitOps, stripHeredocs, stripWrappers, tokens } from "./commands.ts";
+import { commandWords, dropRedirects, gateReadings, isVerifyCommand, maskedVerify, programWords, scanHeredocs, segments, splitOps, stripHeredocs, stripWrappers, substitutionTexts, tokens, type GateReading } from "./commands.ts";
 import { confirmationCovers, type ProofVerifier } from "./confirm.ts";
 import { nestedCommandsInfo } from "./shell-unwrap.ts";
 import { markSourceVerified } from "./handoff.ts";
 import { markVerified, type LaneRow } from "./lanes.ts";
 import { openEscalation, steer } from "./mailbox.ts";
-import { PROOF_GATE_MAX_BOUNCES, VERIFY_TAIL_BYTES, VERIFY_TAIL_LINES } from "./mc-thresholds.ts";
+import { PROOF_GATE_IDLE_RESET_MS, PROOF_GATE_MAX_BOUNCES, VERIFY_TAIL_BYTES, VERIFY_TAIL_LINES } from "./mc-thresholds.ts";
 import { configuredGuardVerifier } from "./mission-guard.ts";
 import { COPY_WRITERS, FILE_WRITERS } from "./mode-rules.ts";
+import { archiveExtracts, findDeletes, fixerWrites, INFLATERS, optionWrites, PS_DELETERS, psWriterRun, psWrittenPaths, unwrapRunner } from "./tree-writers.ts";
 import { dbProofVerifier } from "./modes.ts";
 import { enqueueNotification } from "./notify.ts";
 
@@ -939,12 +940,13 @@ const SHELL_PRE_OPTIONS = new Set(["-l", "--login", "--noprofile", "--norc"]);
 const WORKDIR_KEYS = new Set(["workdir", "cwd", "directory", "working_directory", "workingdirectory"]);
 
 /**
- * Whether an argument vector runs the text normalize.ts stored for it. commandText keeps only the word after the first
- * argument shaped like `-c` or `-lc`, whatever comes before it, so ["true", "-c", "npm test"] and ["env",
- * "BASH_ENV=/x", "bash", "-c", "npm test"] are both stored as `npm test` while neither runs it as written. The text runs
- * as stored only for: a POSIX shell (by name, or from /bin or /usr/bin), then only -l, --login, --noprofile or --norc,
- * then one cluster of e, i, l, x, v ending in c (never -n, which reads the text and runs nothing), then the text, and
- * nothing after it. A vector with no such argument was stored joined, so its words are what ran.
+ * Whether an argument vector runs the text normalize.ts stored for it. commandText (argvText) keeps the word after a
+ * shell's `-c` and joins any other vector; rows stored before that kept the word after the first argument shaped like
+ * `-c` or `-lc` whatever came before it, so ["true", "-c", "npm test"] and ["env", "BASH_ENV=/x", "bash", "-c", "npm
+ * test"] may be stored as `npm test` while neither runs it as written. So this stays strict: the text runs as stored
+ * only for a POSIX shell (by name, or from /bin or /usr/bin), then only -l, --login, --noprofile or --norc, then one
+ * cluster of e, i, l, x, v ending in c (never -n, which reads the text and runs nothing), then the text, and nothing
+ * after it. A vector with no such argument was stored joined, so its words are what ran.
  */
 function argvRunsText(argv: readonly unknown[]): boolean {
   const a = argv.map((x) => String(x));
@@ -1627,7 +1629,8 @@ export function resetGate(db: Db, session_id: string): void {
  *     one escalation names the reason (once per session and command).
  * Before reading, a stop sequence the gate ended by letting a stop through (exhausted, an unconfirmed stop passed, a
  * pending run) is reset when the session edited code since that stop (newSequence): harnesses with no prompt event
- * (OpenCode, Antigravity) would otherwise never get bounces again.
+ * (OpenCode, Antigravity) would otherwise never get bounces again. A bounce sequence is reset too when the session was
+ * resumed from a pause or latch since the last hold, or came back to code after PROOF_GATE_IDLE_RESET_MS idle (D51).
  * `verifier` checks the person's proof of the command when the pass path asks whether a lane is verified (default:
  * align-d's guard verifier, else the ledger home's). No subprocess, no network; every write is in one transaction.
  */
@@ -1669,19 +1672,58 @@ export function proofGate(db: Db, input: ProofGateInput, now: number, verifier?:
 /** A code edit by this session in its workstream after this time (the session's own edits, ev_session_kind). */
 const EDIT_AFTER_SQL = `SELECT 1 FROM exec_events WHERE ${EDITS_WHERE} AND ts > ? LIMIT 1`;
 
+/** States a bounce leaves (holdStop): the session was told to run the check, in the same turn or, if dropped, never. */
+const BOUNCED: ReadonlySet<string> = new Set(["bounced", "bounced_unconfirmed"]);
+/** The first code edit by this session in its workstream after a time (EDITS_WHERE). */
+const FIRST_EDIT_AFTER_SQL = `SELECT ts FROM exec_events WHERE ${EDITS_WHERE} AND ts > ? ORDER BY ts LIMIT 1`;
+/** A resume of this session (a pause or latch lifted, mailbox.ts control) after a time. */
+const RESUMED_AFTER_SQL = "SELECT 1 FROM latches WHERE session_id = ? AND paused = 0 AND updated_at > ? LIMIT 1";
+/** The session's tool activity between two times (a model step, a steer or a control row is not a tool call). */
+const ACTIVITY_SQL = `SELECT ts, duration_ms FROM exec_events WHERE session_id = ? AND ts > ? AND ts < ?
+  AND kind IN ('file_edit','file_read','shell','mcp','git','search','subagent_spawn') ORDER BY ts LIMIT ?`;
+/** Rows ACTIVITY_SQL reads per page, and pages before idleBefore gives up (no reset: the count is kept). */
+const ACTIVITY_PAGE = 500, ACTIVITY_PAGES_MAX = 20;
+
 /**
- * Whether this stop starts a new stop sequence although no prompt reset the counter: the last stop was one the gate let
- * through (LET_THROUGH, at proof_gate_at) and the session has edited code since. A harness with no prompt event
+ * Whether the session sat with no tool activity for PROOF_GATE_IDLE_RESET_MS or more between `from` (the last hold)
+ * and `to` (its next code edit): a gap between `from`, the end of each tool call (ts plus duration_ms) and `to`.
+ */
+function idleBefore(db: Db, session_id: string, from: number, to: number): boolean {
+  let lastEnd = from;
+  let after = from;
+  for (let page = 0; page < ACTIVITY_PAGES_MAX; page++) {
+    const rows = stmt(db, ACTIVITY_SQL).all(session_id, after, to, ACTIVITY_PAGE) as { ts: number; duration_ms: number | null }[];
+    for (const r of rows) {
+      const ts = Number(r.ts);
+      if (ts - lastEnd >= PROOF_GATE_IDLE_RESET_MS) return true;
+      lastEnd = Math.max(lastEnd, ts + Math.max(0, Number(r.duration_ms) || 0));
+    }
+    if (rows.length < ACTIVITY_PAGE) return to - lastEnd >= PROOF_GATE_IDLE_RESET_MS;
+    after = Number(rows[rows.length - 1].ts);
+  }
+  return false;
+}
+
+/**
+ * Whether this stop starts a new stop sequence although no prompt reset the counter. (1) The last stop was one the gate
+ * let through (LET_THROUGH, at proof_gate_at) and the session has edited code since. A harness with no prompt event
  * (OpenCode, Antigravity) only gets here with new work after the stop ended its turn. A pending stop ended its turn too,
- * so its late_fail states count from that stop, whenever the run's failure arrived. During a bounce sequence the state
- * is a bounce state, so edits made to answer a bounce never reset the counter.
+ * so its late_fail states count from that stop, whenever the run's failure arrived. (2) The last stop was bounced (D51)
+ * and since that hold the session was resumed from a pause or a latch, or its next code edit came after
+ * PROOF_GATE_IDLE_RESET_MS with no tool activity: a bounce the hook client dropped (a pause or latch in the wait, a
+ * failed OpenCode prompt) would otherwise carry into the next task. Edits made promptly to answer a bounce never reset
+ * the counter.
  */
 function newSequence(db: Db, row: GateRow): boolean {
   const state = row.proof_gate_state;
-  if (state === null || !LET_THROUGH.has(state)) return false;
+  if (state === null) return false;
   const at = Number(row.proof_gate_at);
   if (!Number.isFinite(at)) return false;
-  return !!stmt(db, EDIT_AFTER_SQL).get(row.session_id, row.workstream_id, at);
+  if (LET_THROUGH.has(state)) return !!stmt(db, EDIT_AFTER_SQL).get(row.session_id, row.workstream_id, at);
+  if (!BOUNCED.has(state)) return false;
+  if (stmt(db, RESUMED_AFTER_SQL).get(row.session_id, at)) return true;
+  const edit = stmt(db, FIRST_EDIT_AFTER_SQL).get(row.session_id, row.workstream_id, at) as { ts: number } | undefined;
+  return edit !== undefined && idleBefore(db, row.session_id, at, Number(edit.ts));
 }
 
 /** Bounce, pass an unconfirmed stop already bounced once, or give up after the last bounce (proofGate). */
@@ -1876,92 +1918,155 @@ const TREE_CHANGING_GIT: ReadonlySet<string> = new Set([
  * gives redirections, tee and sed -i their own file_edit rows): the mission guard's file writers (mode-rules.ts
  * FILE_WRITERS: copying, moving, linking, deleting, touching, truncating, patching, syncing, unzipping) less the ones
  * that change no tracked content (mkdir makes an empty folder, chown and chgrp change owners git does not record), and
- * the in-place editors and archive, formatter and fixer runs shellWritesTree reads from the arguments.
+ * the in-place editors and archive, formatter and fixer runs shellWritesTree reads from the arguments (tree-writers.ts,
+ * which the mode guard reads too).
  */
-const TREE_WRITING_PROGRAMS: ReadonlySet<string> = new Set([...FILE_WRITERS].filter((p) => p !== "mkdir" && p !== "chown" && p !== "chgrp").concat(["gunzip", "bunzip2", "unxz"]));
+const TREE_WRITING_PROGRAMS: ReadonlySet<string> = new Set([...FILE_WRITERS].filter((p) => p !== "mkdir" && p !== "chown" && p !== "chgrp").concat([...INFLATERS]));
 /** How many of a lane's newest git and shell rows lastTreeChange reads (and of a session's shell rows, sessionTreeChange). */
 const TREE_CHANGES_SCANNED = 200;
 const TREE_CHANGE_SQL = `SELECT ts, kind, target, repo_root FROM exec_events WHERE workstream_id = ? AND kind IN ('git','shell') AND status IN ('ok','error','unconfirmed')
   AND ts >= ? ORDER BY ts DESC LIMIT ${TREE_CHANGES_SCANNED}`;
 /**
- * One session's shell rows after its last code edit in its workstream, newest first (index ev_session_ts: `+kind` keeps
- * the planner on the time range, so only the rows after the edit are read).
+ * One session's git and shell rows after its last code edit in its workstream, newest first (index ev_session_ts:
+ * `+kind` keeps the planner on the time range, so only the rows after the edit are read).
  */
-const SESSION_SHELL_SQL = `SELECT ts, kind, target, repo_root FROM exec_events WHERE session_id = ? AND ts > ? AND +kind = 'shell' AND workstream_id = ?
+const SESSION_TREE_SQL = `SELECT ts, kind, target, repo_root FROM exec_events WHERE session_id = ? AND ts > ? AND +kind IN ('git','shell') AND workstream_id = ?
   AND status IN ('ok','error','unconfirmed') ORDER BY ts DESC LIMIT ${TREE_CHANGES_SCANNED}`;
 
-/** Runners whose next word is the program they run (`npx prettier`, `bunx biome`), and package managers' exec forms. */
-const RUNNERS: ReadonlySet<string> = new Set(["npx", "bunx", "pnpx"]);
-const PM_EXEC: ReadonlySet<string> = new Set(["npm", "pnpm", "yarn", "bun"]);
-/** A package script that formats, fixes or generates files (`npm run format`, `pnpm lint:fix`, `yarn codegen`). Not `lint`. */
-const FIX_SCRIPT = /^(format|fmt|prettier|prettify|fix|codegen|generate|gen)(?:[:_-].*)?$|[:_-](fix|format|fmt|write|codegen|generate)$/i;
-/** A part of a script name that says it only checks (`format:check`, `fmt-verify`, `codegen:diff`), unless it also says fix or write. */
-const CHECK_SCRIPT_PART = /(^|[:_-])(check|verify|validate|test|ci|diff|dry-?run|lint)([:_-]|$)/i;
-const WRITE_SCRIPT_PART = /(^|[:_-])(fix|write)([:_-]|$)/i;
-/** Flags that make a formatter or fixer only report: with one of them it writes nothing. */
-const CHECK_ONLY = /^(--check|--check-only|-c|--diff|--dry-run|--dryrun|--lint|--list-different|-l|--verify-no-changes|--check-formatted|-check)$/;
+/** git options before the subcommand that take the next word as their value. */
+const GIT_GLOBAL_VALUES: ReadonlySet<string> = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix"]);
 
-/**
- * A program word as the gate compares it: the name after the last / or \ (a Windows path names its program with
- * backslashes), without a Windows program suffix (.exe, .cmd, .bat, .com, .ps1), in lower case (Windows and PowerShell
- * names ignore case; on Linux a name in other letters is taken for the program too, which can only flag more).
- */
-function programName(word: string): string {
-  return word.slice(Math.max(word.lastIndexOf("/"), word.lastIndexOf("\\")) + 1).toLowerCase().replace(/\.(exe|cmd|bat|com|ps1)$/, "");
-}
-
-/** The program and its arguments after runners (`npx`, `pnpm exec`, `python -m`); null when nothing is run. */
-function unwrapRunner(toks: readonly string[]): { prog: string; args: string[] } | null {
-  let t = [...toks];
-  for (let guard = 0; guard < 4 && t.length; guard++) {
-    const prog = programName(t[0]);
-    if (RUNNERS.has(prog)) t = t.slice(1);
-    else if (PM_EXEC.has(prog) && /^(exec|dlx|x)$/.test(t[1] ?? "")) t = t.slice(2);
-    else if (/^python[0-9.]*$/.test(prog) && t[1] === "-m") t = t.slice(2);
-    else break;
-    while (t.length && t[0].startsWith("-")) t = t.slice(1);
-  }
-  if (!t.length) return null;
-  return { prog: programName(t[0]), args: t.slice(1) };
+/** One git command's subcommand and the words after it, from its words (program first), or null when it is no git run. */
+function gitCallOf(words: readonly string[]): { sub: string; rest: string[] } | null {
+  if (!words.length || !/^(git|hub)(\.exe)?$/i.test(words[0].slice(Math.max(words[0].lastIndexOf("/"), words[0].lastIndexOf("\\")) + 1))) return null;
+  let i = 1;
+  while (i < words.length && words[i].startsWith("-")) i += GIT_GLOBAL_VALUES.has(words[i]) ? 2 : 1;
+  return i < words.length ? { sub: words[i], rest: words.slice(i + 1) } : null;
 }
 
 /**
- * Whether a formatter, fixer or generator run rewrites files: prettier --write, eslint/stylelint/standard --fix,
- * biome with --write/--apply/--fix, black, isort, rustfmt, swiftformat, ruff format (unless a check-only flag), ruff
- * --fix, gofmt/goimports -w, clang-format/autopep8/yapf -i, ktlint -F, rubocop -a/-A, php-cs-fixer fix, dprint fmt,
- * `go fmt`, `cargo fmt|fix|clippy --fix`, `deno fmt`, `terraform fmt`, `dotnet format`, `mix format`, and a package
- * script whose name says it formats, fixes or generates (FIX_SCRIPT) and not that it only checks (`format:check`).
- * Best effort: a script with another name is not seen.
+ * Each git command of a command line: its subcommand and the words after it. Read as shellWritesTree reads a line
+ * (R2-39): gateReadings and programWords (comments, continuations, quotes inside a word such as `g''it`, reserved words
+ * before a command such as `if true; then git stash pop; fi` or `{ git stash pop; }`, a redirection before the
+ * program), runners and wrappers (`env GIT_PAGER=cat git`, `xargs git apply`), the text a shell, eval, trap or source
+ * runs (`bash -c 'git stash pop'`; nestedCommands), and command substitutions (`echo "$(git stash pop)"`). The plain
+ * split of the line by tokens is kept as one more reading (fail closed). `truncated`: a nested text or a substitution
+ * was past Align's caps and not read, so the caller counts the line as a change.
  */
-function fixerWrites(prog: string, args: readonly string[]): boolean {
-  const has = (re: RegExp) => args.some((a) => re.test(a));
-  const checkOnly = has(CHECK_ONLY);
-  const sub = args.find((a) => !a.startsWith("-")) ?? "";
-  switch (prog) {
-    case "prettier": return has(/^(--write|-w)$/);
-    case "eslint": case "stylelint": case "standard": case "xo": return has(/^--fix(-dry-run)?$/) && !has(/^--fix-dry-run$/);
-    case "biome": return has(/^(--write|--apply|--apply-unsafe|--fix|--unsafe)$/);
-    case "black": case "isort": case "rustfmt": case "swiftformat": case "autoflake": return !checkOnly;
-    case "ruff": return (sub === "format" && !checkOnly) || has(/^--fix$/);
-    case "gofmt": case "goimports": return has(/^-[a-z]*w/);
-    case "clang-format": case "autopep8": case "yapf": return has(/^(-i|--in-place)$/);
-    case "ktlint": return has(/^(-F|--format)$/);
-    case "rubocop": return has(/^(-a|-A|--autocorrect|--autocorrect-all|--auto-correct|--auto-correct-all|--fix-layout|-x)$/);
-    case "php-cs-fixer": return sub === "fix" && !checkOnly;
-    case "dprint": return sub === "fmt";
-    case "go": return sub === "fmt" || sub === "generate";
-    case "cargo": return (sub === "fmt" && !checkOnly) || sub === "fix" || (sub === "clippy" && has(/^--fix$/));
-    case "deno": case "terraform": case "tofu": case "mix": return (sub === "fmt" || sub === "format") && !checkOnly;
-    case "dotnet": return sub === "format" && !checkOnly;
-    case "npm": case "pnpm": case "yarn": case "bun": {
-      // `npm run format`, `pnpm run lint:fix`, `yarn format`, `pnpm codegen` (a script run without `run`).
-      const words = args.filter((a) => !a.startsWith("-"));
-      const script = words[0] === "run" || words[0] === "run-script" ? words[1] : prog === "npm" ? undefined : words[0];
-      return typeof script === "string" && FIX_SCRIPT.test(script) && (!CHECK_SCRIPT_PART.test(script) || WRITE_SCRIPT_PART.test(script));
+function gitCalls(cmd: string): { calls: { sub: string; rest: string[] }[]; truncated: boolean } {
+  const calls: { sub: string; rest: string[] }[] = [];
+  let truncated = false;
+  const readText = (text: string, nested: boolean): void => {
+    for (const reading of proofReadings(text)) {
+      for (const seg of reading.segs) {
+        const run = unwrapRunner(programWords(reading.words(seg)));
+        const call = run ? gitCallOf([run.prog, ...run.args]) : null;
+        if (call) calls.push(call);
+        if (nested) continue;
+        const inner = nestedCommandsInfo(seg);
+        if (inner.truncated) truncated = true;
+        for (const t of inner.texts) readText(t, true);
+      }
     }
-    default: return false;
+  };
+  readText(cmd, false);
+  const subs = substitutionTexts(cmd, { quotedBodies: false });
+  if (subs.truncated) truncated = true;
+  for (const t of subs.texts) readText(t, true);
+  // The reading this gate made before: segments split by tokens, wrappers dropped. The bodies of the heredocs Align
+  // placed are taken out first, as gitSubcommands takes them out (a `$(git stash pop)` in a commit message fed on stdin
+  // is data, R3-22); the lines of one it could not place stay.
+  for (const seg of segments(stripHeredocs(cmd, true))) {
+    const call = gitCallOf(stripWrappers(tokens(seg)));
+    if (call) calls.push(call);
+  }
+  return { calls, truncated };
+}
+
+/**
+ * For a session's stop: a `git checkout` or `git switch` that only moves to another branch (or makes one), with no
+ * path: `git switch feature`, `git checkout main`, `git checkout -b next [start]`, `git checkout -B next` with no start
+ * point. A checkout of a path (`git checkout -- src/a.ts`, `git checkout HEAD src/a.ts`, one word that names a file of
+ * the checkout or looks like one), a patch, merge or forced one, or one that discards changes is not. Neither is a
+ * force-create given a start point (`git checkout -B relay HEAD~1`, `git switch -C relay <rev>`): when it names the
+ * branch checked out, it moves that branch and its files under the same workstream, and a check that passed before it
+ * says nothing about the files after it (R2-39). For the same reason a move that stays in, or comes back to, the
+ * session's workstream is not plain (R3-62): a detach (`--detach`, `git switch -d`, or a checkout of a revision word:
+ * `HEAD~1`, `relay@{1}`, `@{-1}`, `@`, a commit id, `HEAD`), and any checkout or switch that names the session's own
+ * branch `own` (`git checkout relay`, `git checkout -B relay`, `git switch -C relay`) or the previous branch (`-`).
+ * Without that, a detach to an older commit, `-B relay`, a passing check, a detach back and `-B relay` (or `git branch
+ * -f relay` between detaches, then `git checkout relay`) leaves an edit no check ran on. The cost is a re-run after a
+ * session that passed its check goes to another branch and comes back. A branch switch to another branch after a
+ * passing check does not bounce a stop.
+ */
+function plainBranchSwitch(sub: string, rest: readonly string[], repo_root: string | null, own: string | null = null): boolean {
+  if (sub !== "checkout" && sub !== "switch") return false;
+  if (rest.some((a) => a === "--" || a === "-" || a.startsWith("--pathspec") || /^--(patch|force|merge|ours|theirs|discard-changes|overlay|no-overlay|conflict|detach)(=|$)/.test(a)
+    || (/^-[a-zA-Z]+$/.test(a) && /[pfm]/.test(a))
+    // `git switch -d` (alone or in a cluster such as `-qd`; not the value of `-c`/`-C`, as in `-Cd`).
+    || (sub === "switch" && /^-[a-zA-Z]+$/.test(a) && !/^-[cC]/.test(a) && a.includes("d")))) return false;
+  const values = sub === "checkout" ? ["-b", "-B", "--orphan"] : ["-c", "-C", "--create", "--force-create", "--orphan"];
+  const forcing = sub === "checkout" ? ["-B"] : ["-C", "--force-create"];
+  const words: string[] = [];
+  let creating = false;
+  let forced = false;
+  // The branch a create names (`-b next`, `-B relay`, `-Brelay`, `--force-create=relay`).
+  let created: string | undefined;
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (values.includes(a)) {
+      creating = true;
+      if (forcing.includes(a)) forced = true;
+      created = rest[i + 1];
+      i++;
+      continue;
+    }
+    if (a.startsWith("-")) {
+      const eq = /^--(create|force-create|orphan)=(.*)$/.exec(a);
+      const attached = /^-[bBcC](.+)$/.exec(a);
+      if (eq || attached) {
+        creating = true;
+        created = eq ? eq[2] : attached![1];
+      }
+      if (/^--force-create=/.test(a) || (sub === "checkout" ? /^-B./ : /^-C./).test(a)) forced = true;
+      continue;
+    }
+    words.push(a);
+  }
+  // A force-create with a start point (the word left after the branch name) may reset the branch checked out.
+  if (forced && words.length) return false;
+  // The session's own branch, made, reset or checked out: the workstream's files may not be the ones its check ran on.
+  if (own !== null && (created === own || (!creating && words.length === 1 && words[0] === own))) return false;
+  if (sub === "switch" || creating) return words.length <= 1;
+  if (words.length !== 1) return words.length === 0;
+  const w = words[0];
+  // A revision word detaches HEAD at that commit: `HEAD~1`, `main^`, `relay@{1}`, `@{-1}`, `@`, a commit id, or one of
+  // git's own HEAD names.
+  if (/[~^]|@\{|^@$/.test(w) || /^[0-9a-f]{7,40}$/i.test(w) || /^(HEAD|ORIG_HEAD|FETCH_HEAD|MERGE_HEAD|CHERRY_PICK_HEAD)$/.test(w)) return false;
+  // A path: `.`, a glob, a name with a file extension, or a name that is there in the checkout.
+  if (w === "." || /[*?[]/.test(w) || /\.[A-Za-z0-9]+$/.test(w) || !repo_root) return false;
+  try {
+    return !fs.existsSync(path.resolve(repo_root, w));
+  } catch {
+    return false;
   }
 }
+
+/**
+ * Whether a command line runs a git command in TREE_CHANGING_GIT (stash and stash pop, apply, checkout or restore of
+ * paths, cherry-pick, merge, pull, reset, ...). `stop`: for a session's stop, a plain branch switch is not a change;
+ * its `branch` is the session's own branch (workstreamBranch), which a plain switch does not name (plainBranchSwitch).
+ */
+function gitChangesTree(cmd: string, repo_root: string | null, stop: { branch: string | null } | null): boolean {
+  const read = gitCalls(cmd);
+  if (read.truncated) return true;
+  return read.calls.some(({ sub, rest }) => {
+    if (!TREE_CHANGING_GIT.has(sub)) return false;
+    if (sub === "stash" && (rest[0] === "list" || rest[0] === "show")) return false;
+    return !(stop !== null && plainBranchSwitch(sub, rest, repo_root, stop.branch));
+  });
+}
+
 
 /**
  * Folders of build output, installed dependencies and caches (any letter case). Deleting in one never changes the code
@@ -2022,7 +2127,7 @@ function harmlessWrite(prog: string, rel: string): boolean {
  * counts as a change.
  */
 function writesNoCode(prog: string, args: readonly string[], repoRoot: string | null): boolean {
-  if (PS_WRITERS.has(prog)) return pathsWriteNoCode(PS_DELETERS.has(prog) ? "rm" : "touch", psWrittenPaths(prog, args), repoRoot);
+  if (psWriterRun(prog, args)) return pathsWriteNoCode(PS_DELETERS.has(prog) ? "rm" : "touch", psWrittenPaths(prog, args), repoRoot);
   let paths = dropRedirects([...args]).filter((a) => !a.startsWith("-"));
   if (prog === "chmod") paths = paths.slice(1);
   if (prog === "dd") paths = args.filter((a) => a.startsWith("of=")).map((a) => a.slice(3));
@@ -2045,92 +2150,68 @@ function pathsWriteNoCode(prog: string, paths: readonly string[], repoRoot: stri
 }
 
 /**
- * PowerShell cmdlets that write, copy, move, rename or delete the files they name, their aliases, and cmd.exe's file
- * built-ins (all compared in lower case, programName). The mode guard's FILE_WRITERS does not hold them; the gate reads
- * them here.
- */
-const PS_WRITERS: ReadonlySet<string> = new Set([
-  "set-content", "add-content", "out-file", "clear-content", "copy-item", "move-item", "remove-item", "new-item", "rename-item",
-  "sc", "ac", "clc", "cpi", "copy", "mi", "move", "ri", "del", "erase", "rd", "ni", "rni", "ren", "rename", "xcopy", "robocopy", "mklink",
-]);
-/** The ones that only delete what they name (a deletion in build output is harmless, as for rm). */
-const PS_DELETERS: ReadonlySet<string> = new Set(["remove-item", "ri", "del", "erase", "rd"]);
-/** The ones that write only their destination: -Destination, else the last path (the others are read). */
-const PS_COPIERS: ReadonlySet<string> = new Set(["copy-item", "cpi", "copy", "xcopy"]);
-/** PowerShell parameters (by any prefix of two letters or more) whose value is text, not a path. */
-const PS_TEXT_PARAMS = ["value", "inputobject", "encoding", "itemtype", "filter", "include", "exclude", "stream", "delimiter", "width"];
-
-/**
- * The paths a PowerShell or cmd.exe writer names: every word that is not a parameter name, with `-Name:value` read as
- * its value, less the values of text parameters (PS_TEXT_PARAMS: `-Value 'x'`); for a copier only the destination. A
- * positional value (`Set-Content src/a.ts 'text'`) stays in: it is not a code file by name, so it changes nothing,
- * unless it looks like one (fail closed).
- */
-function psWrittenPaths(prog: string, args: readonly string[]): string[] {
-  const words: string[] = [];
-  let dest: string | null = null;
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    const param = /^-([A-Za-z]+)(?::(.*))?$/s.exec(a);
-    if (!param) {
-      words.push(a);
-      continue;
-    }
-    const name = param[1].toLowerCase();
-    const value = param[2] !== undefined ? param[2] : null;
-    const text = name.length >= 2 && PS_TEXT_PARAMS.some((p) => p.startsWith(name));
-    const destination = name.length >= 2 && "destination".startsWith(name);
-    if (text) {
-      if (value === null) i++;
-      continue;
-    }
-    if (destination) {
-      dest = value ?? args[i + 1] ?? "";
-      if (value === null) i++;
-      continue;
-    }
-    if (value !== null && value !== "") words.push(value);
-  }
-  if (PS_COPIERS.has(prog)) return dest !== null ? [dest] : words.slice(-1);
-  return dest !== null ? [...words, dest] : words;
-}
-
-/**
  * Whether a shell command changes the code of the checkout `repoRoot` outside a recorded code edit: a file writer
  * (TREE_WRITING_PROGRAMS: cp, mv, rm, rmdir, touch, truncate, ln, dd, patch, rsync, install, unzip, ditto, gunzip, ...)
  * unless it writes no code there (writesNoCode: only paths outside the checkout, files that are not code, deletions in
  * build output), a PowerShell or cmd.exe writer (PS_WRITERS: Set-Content, Copy-Item, Remove-Item, del, ...) on the
- * same terms, an archive extracted with tar (-x, x..., --extract), find -delete, perl or ruby -i, or a formatter, fixer
- * or generator run (fixerWrites). Wrappers (sudo, env, xargs, time), runners (npx, pnpm exec, python -m) and shells
- * given text (bash -c, powershell -Command, cmd /c: SHELL_HOSTS) are looked through; a program is named by any path, /
+ * same terms, an archive extracted with tar (-x, x..., --extract), find -delete, perl or ruby -i, a formatter, fixer
+ * or generator run (fixerWrites), or a program that writes a file named by an option or edits the files it names in
+ * place (optionWrites: curl -o, wget, sort -o, awk -i inplace, yq -i, vim -es, ex, sponge, ...). Wrappers (sudo, env, xargs, time), runners (npx, pnpm exec, python -m),
+ * shells given text (bash -c, powershell -Command, cmd /c: SHELL_HOSTS) and the text eval, trap, source and `.` run
+ * (nestedCommands, R2-30) are looked through; a program is named by any path, /
  * or \, with or without .exe or .cmd (programName). Best effort (PLAN "Known limits" 7): a script or an interpreter
  * one-liner that writes files is not seen.
  */
 function shellWritesTree(cmd: string, repoRoot: string | null = null): boolean {
-  for (const seg of splitOps(stripHeredocs(cmd))) {
-    const run = unwrapRunner(stripWrappers(tokens(seg.seg)));
-    if (!run) continue;
-    if (SHELL_HOSTS.has(run.prog)) {
-      // A shell given its commands as text (`powershell -Command "Set-Content src/a.ts x"`, `cmd /c del src\a.ts`,
-      // `bash -lc "rm src/a.ts"`): each inner text is read as if typed (nestedCommands follows wrappers 3 deep).
-      // Past its caps, what was not read counts as a change (fail closed).
-      const nested = nestedCommandsInfo(seg.seg);
+  // gateReadings and programWords read the line as the mode readers do: comments, line continuations, `$'...'`, a
+  // background `&`, quotes inside a word (`c''p`, `\rm`) and reserved words before a command (`if true; then rm
+  // src/a.ts; fi`, `{ rm src/a.ts; }`), and a line that looks like Windows the literal way too. Heredoc bodies stay
+  // data, the body of one with no terminator too; after an opener Align could not place, the rest is read as commands
+  // (proofReadings, R3-43).
+  for (const reading of proofReadings(cmd)) {
+    for (const seg of reading.segs) {
+      const run = unwrapRunner(programWords(reading.words(seg)));
+      if (!run) continue;
+      // Text another command runs is read as if typed (nestedCommands follows wrappers 3 deep): a shell given its
+      // commands as text (`powershell -Command "Set-Content src/a.ts x"`, `cmd /c del src\a.ts`, `bash -lc "rm
+      // src/a.ts"`), and the text eval, trap, source and `.` run in this shell (`eval 'rm src/a.ts'`, `trap 'rm
+      // src/a.ts' EXIT`; R2-30), as the mode readers read it. Past its caps, what was not read counts as a change.
+      const nested = nestedCommandsInfo(seg);
       if (nested.truncated || nested.texts.some((t) => segmentsWriteTree(t, repoRoot))) return true;
-      continue;
+      if (SHELL_HOSTS.has(run.prog)) continue;
+      if (runWritesTree(run, repoRoot)) return true;
     }
-    if (runWritesTree(run, repoRoot)) return true;
   }
-  return false;
+  // A command substitution runs too (`echo "$(rm src/a.ts)"`); past the cap, what was not read counts as a change. The
+  // body of a heredoc whose delimiter is quoted is not read as one (R3-22).
+  const subs = substitutionTexts(cmd, { quotedBodies: false });
+  return subs.truncated || subs.texts.some((t) => segmentsWriteTree(t, repoRoot));
 }
 
-/** Shells and hosts that run a command given as text; shellWritesTree reads that text (nestedCommands). */
-const SHELL_HOSTS: ReadonlySet<string> = new Set(["bash", "sh", "zsh", "dash", "ksh", "mksh", "powershell", "pwsh", "cmd", "wsl", "script", "unbuffer"]);
+/**
+ * The readings the Proof Gate's tree-change readers judge (gateReadings). Heredoc bodies stay data, so the body of a
+ * heredoc with no terminator (a malformed line, whose body bash runs to the end as data) is not read as commands. When
+ * Align could not tell how bash reads the text (scanHeredocs `unsure`: `cat <<$(x y)`, a terminator line `EOF)` that
+ * closes a substitution, a quote still open at the end), the text is read with keepOpen, as written and line by line,
+ * so a `rm` or `cp` bash runs after such an opener is a tree change (R3-43).
+ */
+function proofReadings(text: string): GateReading[] {
+  return gateReadings(text, scanHeredocs(text, false).unsure);
+}
+
+/**
+ * Shells and hosts that run a command given as text; shellWritesTree reads that text (nestedCommands). `script` is not
+ * one of them here: it also writes its typescript file (optionWrites, R3-51).
+ */
+const SHELL_HOSTS: ReadonlySet<string> = new Set(["bash", "sh", "zsh", "dash", "ksh", "mksh", "powershell", "pwsh", "cmd", "wsl", "unbuffer"]);
 
 /** shellWritesTree for one text nestedCommands found: its segments, without looking into shells again. */
 function segmentsWriteTree(text: string, repoRoot: string | null): boolean {
-  for (const seg of splitOps(stripHeredocs(text))) {
-    const run = unwrapRunner(stripWrappers(tokens(seg.seg)));
-    if (run && runWritesTree(run, repoRoot)) return true;
+  for (const reading of proofReadings(text)) {
+    for (const seg of reading.segs) {
+      const run = unwrapRunner(programWords(reading.words(seg)));
+      if (run && runWritesTree(run, repoRoot)) return true;
+    }
   }
   return false;
 }
@@ -2138,9 +2219,19 @@ function segmentsWriteTree(text: string, repoRoot: string | null): boolean {
 /** Whether one program run (unwrapRunner) changes code in the checkout: the rules shellWritesTree lists. */
 function runWritesTree(run: { prog: string; args: string[] }, repoRoot: string | null): boolean {
   const { prog, args } = run;
-  if (TREE_WRITING_PROGRAMS.has(prog) || PS_WRITERS.has(prog)) return !writesNoCode(prog, args, repoRoot);
-  if (prog === "tar" && (/^[A-Za-z]*x[A-Za-z]*$/.test(args[0] ?? "") || args.some((a) => /^--(extract|get)$/.test(a) || /^-[A-Za-z]*x/.test(a)))) return true;
-  if (prog === "find" && args.some((a) => a === "-delete")) return true;
+  if (TREE_WRITING_PROGRAMS.has(prog) || psWriterRun(prog, args)) return !writesNoCode(prog, args, repoRoot);
+  // A file named by an option or edited in place (curl -o, sort -o, awk -i inplace, vim -es, ...; tree-writers.ts
+  // optionWrites), as the mode guard reads it: a change unless every file is outside the checkout or not code. A folder
+  // it writes unnamed files into counts when it is in the checkout, and files Align cannot name always count.
+  const named = optionWrites(prog, args);
+  if (named) {
+    if (named.unknown) return true;
+    if (named.folders.some((d) => treePath(d === "" ? "." : d, repoRoot) !== null)) return true;
+    return named.paths.length > 0 && !pathsWriteNoCode("touch", named.paths, repoRoot);
+  }
+  // An archive extracted or copied into a folder (tar -x, bsdtar -x, 7z x, unar, pax -r, cpio -i: archiveExtracts, R3-51).
+  if (archiveExtracts(prog, args)) return true;
+  if (prog === "find" && findDeletes(args)) return true;
   if ((prog === "perl" || prog === "ruby") && args.some((t) => /^-[a-zA-Z]*i/.test(t))) return true;
   return fixerWrites(prog, args);
 }
@@ -2170,31 +2261,46 @@ interface TreeRow { ts: number; kind: string; target: string | null; repo_root: 
  * command itself (matchMemo against `spec`, with the row's repository) is never a change after it, whatever the check
  * writes as it runs: it is evidence, judged by runsAfter. Any other row is read, whatever ingest marked it: is_verify is
  * set for every test, build or lint run, and `npx eslint --fix src` or `cp x src/a.ts && npm test` is one of those.
+ * `stop`: for a session's stop in the workstream `workstream_id` (plainBranchSwitch).
  */
-function newestTreeChange(rows: readonly TreeRow[], spec: VerifySpec | null): number | null {
+function newestTreeChange(rows: readonly TreeRow[], spec: VerifySpec | null, stop: { workstream_id: string } | null = null): number | null {
   for (const r of rows) {
     if (typeof r.target !== "string") continue;
-    if (r.kind === "git") {
-      if (gitSubcommands(r.target).some((sub) => TREE_CHANGING_GIT.has(sub))) return r.ts;
-      continue;
-    }
     if (spec !== null && matchMemo(spec, r.target, r.repo_root)) continue;
+    // A command ingest cut at its size limit (cleanTarget: TARGET_MAX_BYTES, then CUT_MARKER) may write files in the
+    // part that was not stored, so it counts as a change (fail closed, R3-43). A run of the check is never cut and
+    // matched (matchClean refuses a cut text), so such a row is always read here.
+    if (r.target.endsWith(CUT_MARKER) || Buffer.byteLength(r.target, "utf8") > TARGET_MAX_BYTES) return r.ts;
+    // The git commands of any row (a git row, or `npm run build && git stash pop`), then its shell writes.
+    if (gitChangesTree(r.target, r.repo_root, stop && { branch: workstreamBranch(stop.workstream_id, r.repo_root) })) return r.ts;
     if (shellWritesTree(r.target, r.repo_root)) return r.ts;
   }
   return null;
 }
 
 /**
- * For a stop: the newest shell command of this session in its workstream after `after` (its last code edit) that
- * changed code outside a recorded edit (shellWritesTree: `rm src/a.ts`, `npx prettier --write src`, `npx eslint --fix
- * src`), or null. A run of the mission command `spec` is not a change. Its git commands are not read here: a branch
- * switch or a commit after a passing check does not bounce a stop. When all TREE_CHANGES_SCANNED rows read are of other
- * commands, the oldest of them counts, as in lastTreeChange (fail closed: an `rm` further back cannot be ruled out, so
- * only a run of the check after that row passes).
+ * The branch of a workstream id (`<repo folder name>@<branch>`, workstream.ts), read after the checkout's folder name
+ * when `repo_root` is known (either may hold an `@`), else after the first `@`; null when there is none.
+ */
+function workstreamBranch(workstream_id: string, repo_root: string | null): string | null {
+  const name = typeof repo_root === "string" && repo_root !== "" ? path.basename(repo_root) : null;
+  if (name && workstream_id.startsWith(`${name}@`)) return workstream_id.slice(name.length + 1) || null;
+  const at = workstream_id.indexOf("@");
+  return at >= 0 ? workstream_id.slice(at + 1) || null : null;
+}
+
+/**
+ * For a stop: the newest shell or git command of this session in its workstream after `after` (its last code edit)
+ * that changed code outside a recorded edit (shellWritesTree: `rm src/a.ts`, `npx prettier --write src`, `npx eslint
+ * --fix src`; TREE_CHANGING_GIT: `git stash pop`, `git apply x.patch`, `git checkout -- src/a.ts`, `git cherry-pick`;
+ * R1-25), or null. A run of the mission command `spec` is not a change, and neither is a commit or a plain branch switch
+ * (plainBranchSwitch) after a passing check. When all TREE_CHANGES_SCANNED rows read are of other commands, the oldest
+ * of them counts, as in lastTreeChange (fail closed: an `rm` further back cannot be ruled out, so only a run of the
+ * check after that row passes).
  */
 function sessionTreeChange(db: Db, session_id: string, workstream_id: string, after: number, spec: VerifySpec | null): number | null {
-  const rows = stmt(db, SESSION_SHELL_SQL).all(session_id, after, workstream_id) as unknown as TreeRow[];
-  const hit = newestTreeChange(rows, spec);
+  const rows = stmt(db, SESSION_TREE_SQL).all(session_id, after, workstream_id) as unknown as TreeRow[];
+  const hit = newestTreeChange(rows, spec, { workstream_id });
   if (hit !== null) return hit;
   return rows.length >= TREE_CHANGES_SCANNED ? rows[rows.length - 1].ts : null;
 }

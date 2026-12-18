@@ -152,7 +152,8 @@ test("WSL is detected from WSL_DISTRO_NAME or WSL_INTEROP", () => {
 
 test("win32: clip.exe with UTF-16 and a byte order mark on stdin; null when it is not found", async () => {
   const f = fakeRunner();
-  const clip = clipboardFor("win32", {}, f.run, { which: fakeWhich("clip.exe").which });
+  // No clip.exe in System32 (as on this host): PATH is asked.
+  const clip = clipboardFor("win32", {}, f.run, { which: fakeWhich("clip.exe").which, exists: () => false });
   assert.ok(clip);
   assert.equal(clip.name, "clip.exe");
   assert.equal((await clip.copy(TEXT)).ok, true);
@@ -160,7 +161,42 @@ test("win32: clip.exe with UTF-16 and a byte order mark on stdin; null when it i
   assert.deepEqual(f.calls[0].args, []);
   assert.equal(f.calls[0].input.subarray(2).toString("utf16le"), TEXT);
   assertTextNotInArgv(f.calls[0]);
-  assert.equal(clipboardFor("win32", {}, fakeRunner().run, { which: fakeWhich().which }), null);
+  assert.equal(clipboardFor("win32", {}, fakeRunner().run, { which: fakeWhich().which, exists: () => false }), null);
+});
+
+test("win32: the System32 clip.exe by its full path comes before anything on PATH, and a SystemRoot that is not a full drive path is not used", async () => {
+  const seen: string[] = [];
+  const exists = (file: string): boolean => (seen.push(file), file === "D:\\WINNT\\System32\\clip.exe" || file === "C:\\Windows\\System32\\clip.exe");
+  const w = fakeWhich("clip.exe");
+  const f = fakeRunner();
+  const clip = clipboardFor("win32", { SystemRoot: "D:\\WINNT", PATH: ".;C:\\synthetic\\bin" }, f.run, { which: w.which, exists });
+  assert.ok(clip);
+  assert.equal((await clip.copy(TEXT)).ok, true);
+  assert.equal(f.calls[0].cmd, "D:\\WINNT\\System32\\clip.exe");
+  assert.deepEqual(w.asked, [], "PATH is not asked when System32 has clip.exe");
+  // A SystemRoot an agent could set to a folder it controls, given as a relative path: C:\Windows is used instead.
+  const g = fakeRunner();
+  const fallback = clipboardFor("win32", { SystemRoot: ".\\planted" }, g.run, { which: fakeWhich("clip.exe").which, exists });
+  await fallback!.copy("x");
+  assert.equal(g.calls[0].cmd, "C:\\Windows\\System32\\clip.exe");
+});
+
+test("pathLookup searches only full folder paths: an empty, . or relative PATH entry never finds a program planted in the current folder", { skip: process.platform === "win32" ? "POSIX file modes" : false }, (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "align-mc-clip-")));
+  const before = process.cwd();
+  t.after(() => {
+    process.chdir(before);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  // Synthetic stand-ins, planted where a command runs (the current folder) and in a relative "bin": never run, only looked up.
+  fs.mkdirSync(path.join(root, "bin"));
+  for (const f of ["xclip", "clip.exe", path.join("bin", "xclip"), path.join("bin", "clip.exe")]) fs.writeFileSync(path.join(root, f), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  process.chdir(root);
+  assert.equal(pathLookup("linux", { PATH: ".:bin::" })("xclip"), null);
+  assert.equal(pathLookup("win32", { PATH: ".;bin;;\"bin\"", PATHEXT: ".EXE" })("clip"), null);
+  assert.equal(pathLookup("win32", { PATH: ".;bin" })("clip.exe"), null);
+  // The same program in a full folder path is found.
+  assert.equal(pathLookup("linux", { PATH: `.:${root}` })("xclip"), path.join(root, "xclip"));
 });
 
 test("no clipboard: null on darwin without pbcopy and on other systems; the hint says what to install", () => {

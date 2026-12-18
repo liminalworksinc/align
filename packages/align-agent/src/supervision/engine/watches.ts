@@ -190,10 +190,10 @@ const FORMAT = /\p{Cf}/gu;
 // Invisible characters outside Cf: the variation selectors (U+FE00 to U+FE0E here, and U+E0100 to U+E01EF), which can
 // carry hidden bytes one character per byte, the combining grapheme joiner, the Hangul fillers, the Khmer inherent
 // vowels and the braille blank. U+FE0F is handled by EMOJI_VS below.
-const INVISIBLE = /[͏ᅟᅠ឴឵⠀ㅤﾠ︀-︎\u{E0100}-\u{E01EF}]/gu;
+const INVISIBLE = /[\u034f\u115f\u1160\u17b4\u17b5\u2800\u3164\uffa0\ufe00-\ufe0e\u{E0100}-\u{E01EF}]/gu;
 // U+FE0F (emoji presentation) stays only once, right after an emoji; anywhere else, and any repeat, is removed.
-const EMOJI_VS_REPEAT = /(\p{Extended_Pictographic}️)️+/gu;
-const EMOJI_VS_STRAY = /(?<!\p{Extended_Pictographic})️/gu;
+const EMOJI_VS_REPEAT = /(\p{Extended_Pictographic}\ufe0f)\ufe0f+/gu;
+const EMOJI_VS_STRAY = /(?<!\p{Extended_Pictographic})\ufe0f/gu;
 
 /** Text without invisible characters that are not format characters (see INVISIBLE), keeping one U+FE0F after an emoji. */
 function dropInvisible(s: string): string {

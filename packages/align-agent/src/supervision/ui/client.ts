@@ -30,8 +30,11 @@ export interface UiClient {
 const DEFAULT_TIMEOUT_MS = 2_000;
 /** The longest delay setTimeout takes. Node runs a timer with a longer delay after 1 ms instead (TimeoutOverflowWarning). */
 const MAX_TIMER_MS = 2_147_483_647;
-/** Same reply cap as the hook client (workspace-hook.ts:10) and `align supervise wake` (wake-cli.ts:18). */
-const MAX_REPLY = 64 * 1024;
+/**
+ * Same reply cap as the hook client (workspace-hook.ts:10) and `align supervise wake` (wake-cli.ts:18). align-d's
+ * /ui/state reply is kept at or under it (ui/state.ts UI_STATE_MAX_BYTES), or this client could not read it.
+ */
+export const MAX_REPLY = 64 * 1024;
 
 /** What a caller shows when align-d's reply stops part way, for example because align-d stopped while answering. */
 const CUT_SHORT = "The Align background service closed the connection before it finished replying.";

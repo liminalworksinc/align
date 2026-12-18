@@ -17,7 +17,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { commandHelp } from "../commands/common.ts";
 import { hasTable, openDbReadOnly, stmt, type Db } from "./db/open.ts";
-import { listActions, type ActionRow, type ActionStatus } from "./engine/actions.ts";
+import { listActionsByResult, resultAt, type ActionRow, type ActionStatus } from "./engine/actions.ts";
 import { APPROVED_TTL_MS, PENDING_TTL_MS } from "./engine/mc-thresholds.ts";
 import { getMission, MISSION_ID } from "./engine/missions.ts";
 import { redactSecrets, stripUnsafeText } from "./engine/text-checks.ts";
@@ -142,7 +142,8 @@ interface Entry {
 function entryOf(r: ActionRow): Entry {
   return {
     action_id: r.action_id,
-    at: new Date(r.ts).toISOString(),
+    // When it happened: a send held yesterday and sent today shows the time it was sent (resultAt), not its hold.
+    at: new Date(resultAt(r)).toISOString(),
     channel: shown(r.channel, 20),
     operation: shown(r.operation, 40),
     status: r.status,
@@ -203,13 +204,15 @@ export async function sentCommand(argv: readonly string[], env: NodeJS.ProcessEn
     }
     let rows: ActionRow[] = [];
     if (db && hasTable(db, "external_actions")) {
-      rows = listActions(db, {
+      // Windowed and ordered by when each outcome happened (listActionsByResult): a send held before the window and
+      // sent inside it is one of the window's sends.
+      rows = listActionsByResult(db, {
         ...(a.mission !== null ? { mission_id: a.mission } : {}),
         since,
         ...(a.pending ? { status: [...WAITING] } : {}),
         // One more than is shown, to tell the person when older rows were left out.
         limit: SENT_ROWS_MAX + 1,
-      });
+      }).rows;
       if (a.pending) rows = rows.filter((r) => stillWaiting(r, now));
     }
     const more = rows.length > SENT_ROWS_MAX;

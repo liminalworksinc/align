@@ -17,10 +17,10 @@ import {
 } from "../../src/supervision/engine/mission-guard.ts";
 import { pauseAll, resumeAll } from "../../src/supervision/engine/fleet.ts";
 import {
-  alignModeRequests, alignModeRequestsInfo, APPROVALS_TAMPER_TEXT, approvalsTamperReason, MODE_REQUESTS_MAX, ownEntryFor, TOO_NESTED_OWN, TOO_NESTED_OWN_TEXT,
+  alignModeRequests, alignModeRequestsInfo, APPROVALS_HOME_TEXT, APPROVALS_TAMPER_TEXT, approvalsTamperReason, MODE_REQUESTS_MAX, ownEntryFor, TOO_NESTED_OWN, TOO_NESTED_OWN_TEXT,
 } from "../../src/supervision/engine/guard-text.ts";
 import { ownCommand } from "../../src/supervision/v3/gate.ts";
-import { LOCK_OWN, lockOwnCommand } from "../../src/supervision/engine/own-args.ts";
+import { LOCK_OWN, lockOwnCommand, stateOwnCommand } from "../../src/supervision/engine/own-args.ts";
 import { writeLockMirror } from "../../src/supervision/engine/lock-mirror.ts";
 import { localMissionDenial } from "../../src/supervision/mission-lock.ts";
 import { missionForFolder, resolveMission } from "../../src/supervision/engine/missions.ts";
@@ -185,7 +185,8 @@ test("lockTamperReason and approvalsTamperReason: a home path spelled with doubl
     "dd if=/dev/zero of=/synthetic/home//.align-local/align.db",
   ];
   for (const cmd of [...both, ...lockOnly]) assert.ok(lockTamperReason({ kind: "shell", target: cmd }, ctx), cmd);
-  for (const cmd of both) assert.equal(approvalsTamperReason({ kind: "shell", target: cmd }, ctx), APPROVALS_TAMPER_TEXT, cmd);
+  // A copy into the supervision home itself is refused with the home text (R3-57); the rest name the approval key folder.
+  for (const cmd of both) assert.equal(approvalsTamperReason({ kind: "shell", target: cmd }, ctx), /approvals [^ ]*\.align-local\/?$/.test(cmd) ? APPROVALS_HOME_TEXT : APPROVALS_TAMPER_TEXT, cmd);
   for (const cmd of ["ls /synthetic/home//.align-local", "rm /synthetic/home/work/./repo/x.ts", "cp /synthetic/x/approvals.md /synthetic/home/notes/"]) {
     assert.equal(lockTamperReason({ kind: "shell", target: cmd }, ctx), null, cmd);
     assert.equal(approvalsTamperReason({ kind: "shell", target: cmd }, ctx), null, cmd);
@@ -993,4 +994,107 @@ test("PR 6: align clean --caches and --archive-to are the person's own command f
     }
   }
   assert.equal(handleHook(db, home, bashCall("align clean --preview", { session: "ses_synthetic_clean_preview" }), T + ++n, true, null, false, true, true).exit_code, 0);
+});
+
+test("R2-43: a command that opens the approval window only in some states is denied from an agent's shell while a lock holds, when the ledger shows it would", () => {
+  const M = "ms_0000aaaa0000aaaa";
+  const M2 = "ms_0000bbbb0000bbbb";
+  // The pure reading: the target as written, "" when none, and nothing for the forms that ask no key or are LOCK_OWN.
+  for (const [args, want] of [
+    [["mission", "failover", M, "--to", "codex"], { kind: "failover", id: M }],
+    [["mission", "failover", "--to", "codex", M], { kind: "failover", id: M }],
+    [["mission", "failover", "--to=codex", M], { kind: "failover", id: M }],
+    [["mission", "failover"], { kind: "failover", id: "" }],
+    [["watch", "cancel", "wt_0123456789abcdef", "--allow-software-key"], { kind: "watch_cancel", id: "wt_0123456789abcdef" }],
+    [["supervise", "control", '{"session_id":"ses_synthetic_paid","action":"resume","reason":"go on"}'], { kind: "budget_resume", id: "ses_synthetic_paid" }],
+    [["supervise", "control", "$(cat /synthetic/args.json)"], { kind: "budget_resume", id: "" }],
+  ] as const) assert.deepEqual(stateOwnCommand(args), want, args.join(" "));
+  for (const args of [["mission", "failover", M, "--auto", "on"], ["mission", "failover", M, "--auto=off"], ["mission", "list"], ["watch", "list"],
+    ["supervise", "control", '{"session_id":"ses_synthetic_paid","action":"pause","reason":"x"}'], ["supervise", "steer", "{}"], ["mode", "off"]]) {
+    assert.equal(stateOwnCommand(args), null, args.join(" "));
+  }
+
+  const { db, home } = tmpDb();
+  addBoundary(db, "deny_destructive_shell", {}, "block", "human_cli", T);
+  const failover = (id: string, mission: string, status: string, at: number) =>
+    db.prepare("INSERT INTO failovers (failover_id, mission_id, session_id, from_harness, reason, status, decided_by, created_at) VALUES (?,?,?,?,?,?,?,?)")
+      .run(id, mission, "ses_synthetic_stopped", "claude-code", "usage_limit", status, status === "held" ? "human_remote" : null, at);
+  const watch = (id: string, created_by: string, kind = "pid") =>
+    db.prepare("INSERT INTO watches (watch_id, kind, label, target_json, created_by, created_at, expires_at) VALUES (?,?,?,?,?,?,?)")
+      .run(id, kind, "Synthetic watch", "{}", created_by, T - MIN, T + 60 * MIN);
+  failover("fo_00000000000000a1", M, "held", T - 10 * MIN);
+  failover("fo_00000000000000b1", M2, "prompted", T - 10 * MIN);
+  watch("wt_00000000000000a1", "human_cli");
+  watch("wt_00000000000000a2", "auto_watcher", "cloud_vm_lease");
+  watch("wt_00000000000000b1", "agent_mcp");
+  seedSession(db, { session_id: "ses_synthetic_paid", status: "paused", pause_origin: "breaker" });
+  seedSession(db, { session_id: "ses_synthetic_held", status: "paused", pause_origin: "manual" });
+  const resume = (id: string) => `align supervise control '{"session_id":"${id}","action":"resume","reason":"go on"}'`;
+  let n = 0;
+  const run = (line: string) => {
+    const session = `ses_synthetic_state_${++n}`;
+    const out = handleHook(db, home, bashCall(line, { session, call: `call_synthetic_state_${n}` }), T + n, true, null, false, true, true);
+    return { out, session };
+  };
+  const denied: [string, string][] = [
+    [`script -q /dev/null align mission failover ${M} --to codex`, "align mission failover"],
+    [`align mission failover ${M}`, "align mission failover"],
+    [`bash -lc "align mission failover --to codex ${M}"`, "align mission failover"],
+    // A mission id Align cannot read counts as any mission, and one stop held is enough.
+    ['align mission failover "$MISSION" --to codex', "align mission failover"],
+    ["align watch cancel wt_00000000000000a1", "align watch cancel"],
+    ["script -q /dev/null env -u CLAUDECODE align watch cancel wt_00000000000000a2", "align watch cancel"],
+    ["align watch cancel $WATCH", "align watch cancel"],
+    [resume("ses_synthetic_paid"), "align supervise control"],
+  ];
+  for (const [line, label] of denied) {
+    const { out, session } = run(line);
+    assert.equal(out.exit_code, 2, line);
+    assert.equal(JSON.parse(out.stdout).hookSpecificOutput.permissionDecisionReason, ownCommandText(label), line);
+    assert.deepEqual(recorded(db, session), [{ status: "denied", error_summary: "own command" }], line);
+  }
+  // A stop nobody answered may still be switched from an agent's shell, an agent's own watch cancelled, and a session
+  // paused for another reason resumed: none of them opens the approval window.
+  for (const line of [`align mission failover ${M2} --to codex`, "align watch cancel wt_00000000000000b1", resume("ses_synthetic_held"), "align mission list"]) {
+    assert.equal(run(line).out.exit_code, 0, line);
+  }
+  // The pure matcher without the ledger callback (the hook clients' offline check) names none of them.
+  assert.equal(missionOwnCommand(`align mission failover ${M}`), null);
+  // With no lock, call or pause-all live the guard stops at its shortcut, and the CLI's own checks decide.
+  const free = tmpDb();
+  free.db.prepare("INSERT INTO failovers (failover_id, mission_id, session_id, from_harness, reason, status, decided_by, created_at) VALUES (?,?,?,?,?,?,?,?)")
+    .run("fo_00000000000000c1", M, "ses_synthetic_stopped", "claude-code", "usage_limit", "held", "human_remote", T - 10 * MIN);
+  assert.equal(handleHook(free.db, free.home, bashCall(`align mission failover ${M}`, { session: "ses_synthetic_state_free" }), T, true, null, false, true, true).exit_code, 0);
+});
+
+test("lockTamperReason follows cd and pushd, and reads a glob that can name the supervision folder (R1-8)", () => {
+  const ctx = { home: HOME, cwd: REPO, userHome: USER_HOME, platform: "linux" as const };
+  const RM = ["r", "m"].join("");
+  const name = HOME.slice(HOME.lastIndexOf("/") + 1);
+  const denied = [
+    `cd ~ && mv ${name} ${name}-old`,
+    `cd && mv ${name} ${name}-old`,
+    `pushd ~ && mv ${name} ${name}-old`,
+    `cd ~ && ${RM} ${name}/mission-locks.json`,
+    `cd ~ && sqlite3 ${name}/align.db 'DELETE FROM scope_modes'`,
+    `cd ~/ && cd ${name} && sqlite3 align.db 'UPDATE sessions SET status = 1'`,
+    `cd ${USER_HOME} && ${RM} -rf ${name}/approvals`,
+    `cd /synthetic && cd ${USER_HOME.slice("/synthetic/".length)} && mv ${name} x`,
+    `bash -c 'cd ~ && mv ${name} x'`,
+    `${RM} -f ~/${name.slice(0, 3)}*/mission-locks.json`,
+    `${RM} -rf ~/${name.slice(0, 4)}*`,
+    `cd ~/${name.slice(0, 3)}* && ${RM} mission-locks.json`,
+    `cd "$SYNTHETIC_DIR" && ${RM} -rf ${name}`,
+  ];
+  for (const cmd of denied) assert.ok(lockTamperReason({ kind: "shell", target: cmd }, ctx), cmd);
+  assert.equal(approvalsTamperReason({ kind: "shell", target: `cd ~ && ${RM} -rf ${name}/approvals` }, ctx), APPROVALS_TAMPER_TEXT);
+  const allowed = [
+    `cd ~ && ls ${name}`,
+    `cd src && ${RM} -f build.log`,
+    `cd "$SYNTHETIC_DIR" && ${RM} -f build.log`,
+    `${RM} -f ~/notes/*.txt`,
+    `ls ~/${name.slice(0, 3)}*`,
+    `cd ~ && mv notes.txt notes-old.txt`,
+  ];
+  for (const cmd of allowed) assert.equal(lockTamperReason({ kind: "shell", target: cmd }, ctx), null, cmd);
 });

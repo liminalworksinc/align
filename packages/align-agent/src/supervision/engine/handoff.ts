@@ -26,7 +26,7 @@ import { redactSecrets, stripUnsafeText } from "./text-checks.ts";
 import { DAY, iso, type ResolvedWindow } from "../time.ts";
 import { neutralizeEnvelopeTags, untrusted } from "../untrusted.ts";
 import { branchSha, gitCommonDirFor, gitDirFor, headSha, resolveRepo, workstreamId } from "../workstream.ts";
-import { LIST_ACTIONS_MAX, listActions } from "./actions.ts";
+import { LIST_ACTIONS_MAX, listActionsByResult, resultAt } from "./actions.ts";
 import { harnessLabel } from "./mailbox.ts";
 import type { ProofVerifier } from "./confirm.ts";
 import { getMission, MISSION_ID, repoMissionKey, touchMission, type MissionRow } from "./missions.ts";
@@ -552,15 +552,17 @@ function filesFor(db: Db, w: Where, win: ResolvedWindow, home: string): HandoffP
 }
 
 /**
- * The mission's newest three ledger rows of the window (engine/actions.ts listActions, PR 4 task 10). listActions has
- * no end time, so rows after the window are read and dropped here (up to LIST_ACTIONS_MAX of them).
+ * The mission's three ledger rows of the window with the newest outcome (engine/actions.ts listActionsByResult, PR 4
+ * task 10; R1-26): a send held before the window and sent inside it is listed, at the time it was sent, as align sent
+ * shows it. The read has no end time, so rows whose outcome is after the window are read and dropped here (up to
+ * LIST_ACTIONS_MAX of them).
  */
 function receiptsFor(db: Db, mission_id: string, win: ResolvedWindow, home: string): HandoffPacketV1["source_verified"]["receipts"] {
   return tolerant(() =>
-    listActions(db, { mission_id, since: win.from, limit: LIST_ACTIONS_MAX })
-      .filter((r) => r.ts < win.to)
+    listActionsByResult(db, { mission_id, since: win.from, limit: LIST_ACTIONS_MAX }).rows
+      .filter((r) => resultAt(r) < win.to)
       .slice(0, 3)
-      .map((r) => ({ channel: token(r.channel), to: ident(r.recipient_or_target, 60, home), status: token(r.status), at: iso(r.ts)! })), []);
+      .map((r) => ({ channel: token(r.channel), to: ident(r.recipient_or_target, 60, home), status: token(r.status), at: iso(resultAt(r))! })), []);
 }
 
 /** The open-dispatch line for a model mismatch. MISMATCH_LINE matches exactly these lines. */

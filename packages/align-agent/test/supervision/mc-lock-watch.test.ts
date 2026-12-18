@@ -8,11 +8,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
 import { openDb, type Db } from "../../src/supervision/db/open.ts";
 import { addBoundary } from "../../src/supervision/engine/boundaries.ts";
-import { approvalsHome, confirmationCovers, recordConfirmation, relaxWhat, REVOKED_PREFIX, v3ApprovalPort, v3ProofVerifier, type ConfirmedRelax, type ConfirmRefusal, type ProofVerifier, type RelaxRequest } from "../../src/supervision/engine/confirm.ts";
+import { anyVerifier, approvalsHome, confirmationCovers, recordConfirmation, relaxWhat, REVOKED_PREFIX, v3ApprovalPort, v3ProofVerifier, type ConfirmedRelax, type ConfirmRefusal, type ProofVerifier, type RelaxRequest } from "../../src/supervision/engine/confirm.ts";
+import { newTokenKey, remoteVerifier } from "../../src/supervision/remote/tokens.ts";
 import { callOn, pauseAll, readFleet } from "../../src/supervision/engine/fleet.ts";
 import {
   KEY_CHANGED_TEXT, LEDGER_REPLACED_TEXT, LOCK_RESTORED_TEXT, lockWatchStale, pinFile, readPinFile, reconcileLocks, startLockWatch, type LockWatch,
@@ -1062,6 +1064,50 @@ test("a swapped key: every relaxing proof fails, the key changed notice is raise
     assert.equal(w.watch.verifier.deviceId(), null);
     assert.equal(watchNotes(w.db).filter((n) => n.dedupe_key === "lock_watch:key_changed").length, 1, "raised once");
   } finally {
+    w.done();
+  }
+});
+
+test("a swapped key is refused through align-d's joined verifier too (lock watch plus remote tokens), at the guard and in checkModes (R1-28)", async () => {
+  let row: ModeRow | null = null;
+  const w = await world((c, now) => void (row = personMode(c, now)));
+  try {
+    const id = (row as unknown as ModeRow).mode_id;
+    // As startDaemon builds it with Mission Control on: the watch's pinned verifier joined with this process's remote
+    // token verifier, handed to the guard.
+    const joined = anyVerifier(w.watch.verifier, remoteVerifier(newTokenKey(randomBytes)));
+    setGuardVerifier(joined);
+    const t: Targets = { session_id: SES, mission_id: MISSION, workstream_id: "relay-refactor@main", repo_root: null, repo_key: null };
+    const editCode = () => checkModes(w.db, joined, t, new Set<Capability>(["edit_code"]), w.clock.now()).decision;
+    const covers = (id_: string, what: string) => confirmationCovers(w.db, joined, id_, "mission_pass", (x) => canonicalJson(x) === what);
+    const req = passRequest(MC_T0 + 2 * HOUR);
+    const hc = recordConfirmation(w.db, req, await sign(w, w.helper, req), "human_cli", null, joined, w.clock.now());
+    assert.equal(covers(hc, req.what), true, "the person's pass verifies through the joined verifier before the swap");
+    assert.equal(editCode(), "deny");
+
+    // Another program swaps the key, signs a pass and an end of the person's lock with it, and records both through
+    // the CLI's plain verifier.
+    const thief = softwareHelper(w.clock.now);
+    outside(path.join(approvalsHome(w.home), "state.db"), "UPDATE v3_enrollment SET device_id = ?, public_key = ? WHERE revoked_at IS NULL", thief.deviceId, thief.publicKeyX963);
+    w.clock.advance(10_000);
+    const forged = await relaxFromCli(w, thief, endModeAction(SES));
+    assert.ok(forged);
+    const thiefReq = passRequest(MC_T0 + 3 * HOUR);
+    const thiefHc = recordConfirmation(w.db, thiefReq, await sign(w, thief, thiefReq), "human_cli", null, w.base, w.clock.now());
+
+    // The joined verifier still names a device (the remote token's), so the refusal comes from the key pin itself.
+    assert.match(String(joined.deviceId()), /^remote:/);
+    assert.equal(covers(thiefHc, thiefReq.what), false, "the swapped key's pass is refused");
+    // The guard's step 0 reconciles with the joined verifier: the forged end does not verify, the lock is back, and
+    // the next edit is denied.
+    const out = handleHook(w.db, w.home, editCall(SES, 1), w.clock.now(), true, null, false, true, true);
+    assert.equal(out.exit_code, 2, out.stdout);
+    assert.match(JSON.parse(out.stdout).hookSpecificOutput.permissionDecisionReason, /design only/);
+    assert.equal((w.db.prepare("SELECT active FROM scope_modes WHERE mode_id = ?").get(id) as { active: number }).active, 1);
+    assert.equal(editCode(), "deny");
+    assert.equal(covers(thiefHc, thiefReq.what), false);
+  } finally {
+    setGuardVerifier(w.watch.verifier);
     w.done();
   }
 });

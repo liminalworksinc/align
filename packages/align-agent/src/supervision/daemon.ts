@@ -486,10 +486,12 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   const lockWatch = startLockWatch({ db, home: lay.home, base: baseVerifier });
   // Mission Control: a button press on a phone is proved with a key that lives only in this process (remote/tokens.ts).
   // align-d's verifier accepts those proofs next to the pinned approval key, so the one path that loosens a lock
-  // (engine/relax.ts) and every reader of an approval see the same verifier. The lock watch keeps the pinned one.
+  // (engine/relax.ts) and every reader of an approval see the same verifier. The lock watch keeps the pinned one for
+  // its compare, and lists Mission Passes in the lock mirror with this one, as every other mirror write here does.
   const mcPorts: MissionControlPorts | null = opts.missionControl || null;
   const tokenKey = mcPorts ? newTokenKey(mcPorts.randomBytes ?? randomBytes) : null;
   const verifier: ProofVerifier = tokenKey ? anyVerifier(lockWatch.verifier, remoteVerifier(tokenKey)) : lockWatch.verifier;
+  lockWatch.useMirrorVerifier(verifier);
   // Mission mode holds only while its proof verifies against the pinned key; every reader of missionEnabled in this
   // process (missionOn, the MCP listing) goes through this check.
   setMissionModeCheck(lay.home, missionModeCheck(db, lay.home, verifier, (line) => process.stderr.write(`${line}\n`)));
@@ -861,8 +863,8 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       if (!stopped && ctx.missionOn(now)) refreshPackets(db, now, { max: 4, budgetMs: 30, home: packetHome(env), verifier: ctx.verifier });
     }, "handoff refresh");
     // Workers started by an earlier align-d that are gone now (a crash, a reboot, a linux service restart) stop
-    // counting as running, once, before the first tick.
-    reapSpawned(db, lay.home, Date.now(), (line) => process.stderr.write(`${line}\n`));
+    // counting as running, once, before the first tick. A renewed worker lock rewrites the mirror with ctx.verifier.
+    reapSpawned(db, lay.home, Date.now(), (line) => process.stderr.write(`${line}\n`), undefined, ctx.verifier);
     // Dispatches: hand deferred tasks to a session that appeared, sync delivery states, link spawned workers, check
     // models and per-dispatch budgets (a budget pause writes its latch under this home), re-push. Once a minute it also
     // records workers that outlived an earlier align-d and have exited since (reap), so they stop holding a place.
@@ -873,7 +875,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       const now = Date.now();
       const deliver = peerDeliveryOn(!!opts.privateSocket, steering, ctx.missionOn(now));
       // Re-pushes settle on their own (track): a slow relay or `codex queue` never holds up the next tick.
-      track(dispatchTick(db, { wake: ctx.wake, delivery, gate, deliver, home: packetHome(env), supervisionHome: lay.home, track, reap: true }, now))
+      track(dispatchTick(db, { wake: ctx.wake, delivery, gate, deliver, home: packetHome(env), supervisionHome: lay.home, track, reap: true, verifier: ctx.verifier }, now))
         .catch((err) => process.stderr.write(`align-d: dispatch tick failed: ${(err as Error).message}\n`))
         .finally(() => (dispatching = false));
     }, "dispatch tick");

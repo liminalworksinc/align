@@ -8,9 +8,11 @@
 import "./mc-support/no-network.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { MIN, tmpDb, tmpDir } from "./helpers.ts";
+import { mcChildEnv } from "./mc-support/no-network.ts";
 import { MC_T0, seedEvent, seedMission, seedSession } from "./mc-support/fixtures.ts";
 import { handleHook, parseHookInput, type HookInput, type HookOptions, type HookOutput } from "../../src/supervision/hooks/handler.ts";
 import type { Manifest } from "../../src/supervision/adapters/manifest.ts";
@@ -881,6 +883,145 @@ test("evaluateGate: this session's own shell command that deletes, rewrites or f
     assert.deepEqual(evaluateGate(db2, S2, NOW), { kind: "missing", command: CHECK }, c);
     const again = run(db2, { ts: MC_T0 + 9 * MIN });
     assert.deepEqual(evaluateGate(db2, S2, NOW), { kind: "pass", event_id: again, at: MC_T0 + 9 * MIN }, `${c}, then the check again`);
+  }
+});
+
+test("evaluateGate: this session's git command that changes files after the passing run counts as a change (stash pop, apply, checkout or restore of a path, cherry-pick); a commit, a branch switch and reads do not (R1-25)", () => {
+  const S2 = { ...S, repo_root: "/synthetic/relay-refactor" };
+  const git = (db: Db, target: string, ts: number, kind = "git") => seedEvent(db, {
+    session_id: "ses_gate_a", workstream_id: WS, kind, target, status: "ok", exit_code: 0, cmd_prefix: null, is_test: 0, is_verify: 0, ts,
+  });
+  const quiet = gateDb();
+  edit(quiet);
+  const id = run(quiet);
+  let ts = MC_T0 + 6 * MIN;
+  // A switch to another branch is not a change; one to the session's own branch (WS is main) is (R3-62, below).
+  for (const c of ["git status", "git diff", "git stash list", "git commit -am relay", "git switch relay-next", "git checkout release", "git checkout -b relay-next-2", "git log --oneline -3"]) git(quiet, c, ++ts);
+  assert.deepEqual(evaluateGate(quiet, S2, NOW), { kind: "pass", event_id: id, at: MC_T0 + 5 * MIN });
+  for (const [c, kind] of [["git stash pop", "git"], ["git stash", "git"], ["git apply /synthetic/fix.patch", "git"], ["git checkout -- src/relay.ts", "git"],
+    ["git checkout src/relay.ts", "git"], ["git checkout HEAD~1 src/relay.ts", "git"], ["git restore src/relay.ts", "git"], ["git cherry-pick 1a2b3c4", "git"],
+    ["git merge relay-fix", "git"], ["git switch --discard-changes main", "git"], ["git checkout -f main", "git"], ["npm run build && git stash pop", "shell"]] as const) {
+    const db = gateDb();
+    edit(db);
+    run(db);
+    git(db, c, MC_T0 + 7 * MIN, kind);
+    assert.deepEqual(evaluateGate(db, S2, NOW), { kind: "missing", command: CHECK }, c);
+    const again = run(db, { ts: MC_T0 + 9 * MIN });
+    assert.deepEqual(evaluateGate(db, S2, NOW), { kind: "pass", event_id: again, at: MC_T0 + 9 * MIN }, `${c}, then the check again`);
+  }
+});
+
+test("evaluateGate: a git command is read as the shell runs it (reserved words, a shell given text, eval, a substitution, a redirection or quotes before it), and a force-create given a start point is a change (R2-39)", () => {
+  const S2 = { ...S, repo_root: "/synthetic/relay-refactor" };
+  const row = (db: Db, target: string, ts: number, kind = "shell") => seedEvent(db, {
+    session_id: "ses_gate_a", workstream_id: WS, kind, target, status: "ok", exit_code: 0, cmd_prefix: null, is_test: 0, is_verify: 0, ts,
+  });
+  // Still not a change: a plain switch or a force-create with no start point however it is written, and reads.
+  const quiet = gateDb();
+  edit(quiet);
+  const id = run(quiet);
+  let ts = MC_T0 + 6 * MIN;
+  for (const [c, kind] of [["git checkout -B relay-next", "git"], ["git switch -C relay-next", "git"], ["git switch --force-create=relay-next", "git"],
+    ["if true; then git switch relay-next; fi", "shell"], ["bash -c 'git status'", "shell"], ["echo \"$(git rev-parse HEAD)\"", "shell"], ["eval 'git log -1'", "shell"]] as const) row(quiet, c, ++ts, kind);
+  assert.deepEqual(evaluateGate(quiet, S2, NOW), { kind: "pass", event_id: id, at: MC_T0 + 5 * MIN });
+  for (const [c, kind] of [
+    ["if true; then git stash pop; fi", "shell"], ["{ git stash pop; }", "shell"], ["bash -c 'git stash pop'", "shell"], ["sh -c \"git apply /synthetic/fix.patch\"", "shell"],
+    ["eval 'git stash pop'", "shell"], ["echo \"$(git stash pop)\"", "shell"], ["echo `git checkout -- src/relay.ts`", "shell"], ["g''it stash pop", "shell"],
+    ["2>/dev/null git stash pop", "shell"], ["time -p git cherry-pick 1a2b3c4", "shell"],
+    ["git checkout -B relay-next HEAD~1", "git"], ["git checkout -Brelay-next HEAD~1", "git"], ["git switch -C relay-next 1a2b3c4", "git"],
+    ["git switch --force-create relay-next 1a2b3c4", "git"], ["git switch --force-create=relay-next 1a2b3c4", "git"],
+    // R3-62: a detach, and a checkout, switch or force-create that names the session's own branch (WS is main) or the
+    // previous one, may leave the workstream on files its check never ran on.
+    ["git checkout -q HEAD~1", "git"], ["git checkout relay@{1}", "git"], ["git checkout @{-1}", "git"], ["git checkout 1a2b3c4d", "git"], ["git checkout HEAD", "git"],
+    ["git checkout --detach", "git"], ["git checkout -q --detach relay@{1}", "git"], ["git switch --detach HEAD~1", "git"], ["git switch -qd HEAD~1", "git"], ["git switch -d HEAD~1", "git"],
+    ["git checkout -B main", "git"], ["git checkout -q -Bmain", "git"], ["git switch -C main", "git"], ["git switch --force-create=main", "git"], ["git checkout main", "git"],
+    ["git switch main", "git"], ["git checkout -", "git"], ["git switch -", "git"],
+  ] as const) {
+    const db = gateDb();
+    edit(db);
+    run(db);
+    row(db, c, MC_T0 + 7 * MIN, kind);
+    assert.deepEqual(evaluateGate(db, S2, NOW), { kind: "missing", command: CHECK }, c);
+    const again = run(db, { ts: MC_T0 + 9 * MIN });
+    assert.deepEqual(evaluateGate(db, S2, NOW), { kind: "pass", event_id: again, at: MC_T0 + 9 * MIN }, `${c}, then the check again`);
+  }
+});
+
+test("handleHook: a stop after `git stash`, a passing run on the clean tree and `git stash pop` is held: the restored edit was never checked (R1-25)", () => {
+  const { db } = tmpDb();
+  const repo = tmpDir("align-mc-gate-stash-");
+  fs.mkdirSync(path.join(repo, "src"));
+  const T0 = MC_T0;
+  const scenario = (sid: string, bash: [string, string][]) => {
+    let t = T0;
+    const hook = (event: string, body: Record<string, unknown>, opts: HookOptions = {}) =>
+      handleHook(db, null, parseHookInput("claude", event, { session_id: sid, cwd: repo, ...body }, new Map())!, (t += 1000), true, null, false, true, true, opts);
+    hook("SessionStart", { source: "startup" });
+    hook("UserPromptSubmit", { prompt: "Fix the synthetic relay." });
+    const mission = (db.prepare("SELECT mission_id FROM sessions WHERE session_id = ?").get(sid) as { mission_id: string }).mission_id;
+    assert.deepEqual(setVerifyCmd(db, mission, "npm test", "agent_mcp", null, T0), { ok: true });
+    const edit = { file_path: path.join(repo, "src", "relay.ts"), old_string: "a", new_string: "b" };
+    hook("PreToolUse", { tool_name: "Edit", tool_use_id: `${sid}_e1`, tool_input: edit });
+    hook("PostToolUse", { tool_name: "Edit", tool_use_id: `${sid}_e1`, tool_input: edit, tool_response: {} });
+    bash.forEach(([command, stdout], i) => {
+      hook("PreToolUse", { tool_name: "Bash", tool_use_id: `${sid}_b${i}`, tool_input: { command } });
+      hook("PostToolUse", { tool_name: "Bash", tool_use_id: `${sid}_b${i}`, tool_input: { command }, tool_response: { stdout, stderr: "", interrupted: false, isImage: false } });
+    });
+    return hook("Stop", { stop_hook_active: false }, { readsMission: true, sink: { taken: [], evaluated: false } });
+  };
+  const passing: [string, string] = ["npm test", "12 passing\n"];
+  assert.equal(scenario("ses_gate_stash_control", [passing]).mission?.stop_continue, undefined, "an edit and then a passing run lets the stop through");
+  for (const [sid, bash] of [
+    ["ses_gate_stash_pop", [["git stash", "Saved working directory and index state WIP on main: 1a2b3c4 base\n"], passing, ["git stash pop", "Changes not staged for commit:\n"]]],
+    ["ses_gate_stash_apply", [passing, ["git apply /synthetic/fix.patch", ""]]],
+    ["ses_gate_stash_checkout", [passing, ["git checkout -- src/relay.ts", ""]]],
+  ] as [string, [string, string][]][]) {
+    const out = scenario(sid, bash);
+    assert.equal(typeof out.mission?.stop_continue, "string", `${sid}: the stop is held`);
+  }
+});
+
+test("handleHook with real git: rewinding the session's branch around a passing run (detach and -B/-C, or branch -f and checkout) holds the stop; a switch to another branch and back costs a re-run (R3-62)", () => {
+  const { db } = tmpDb();
+  const env = mcChildEnv({ ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_OPTIONAL_LOCKS: "0", GIT_AUTHOR_NAME: "Synthetic", GIT_AUTHOR_EMAIL: "synthetic@example.invalid", GIT_COMMITTER_NAME: "Synthetic", GIT_COMMITTER_EMAIL: "synthetic@example.invalid" });
+  const scenario = (sid: string, bash: string[]) => {
+    const repo = tmpDir("align-mc-gate-rewind-");
+    fs.mkdirSync(path.join(repo, "src"));
+    fs.writeFileSync(path.join(repo, "src", "relay.ts"), "a\n");
+    const sh = (command: string) => execSync(command, { cwd: repo, shell: "/bin/bash", stdio: "ignore", env });
+    sh("git init -q -b main && git add . && git commit -qm base && git checkout -qb relay");
+    let t = MC_T0;
+    const hook = (event: string, body: Record<string, unknown>, opts: HookOptions = {}) =>
+      handleHook(db, null, parseHookInput("claude", event, { session_id: sid, cwd: repo, ...body }, new Map())!, (t += 5000), true, null, false, true, true, opts);
+    hook("SessionStart", { source: "startup" });
+    hook("UserPromptSubmit", { prompt: "Fix the synthetic relay." });
+    const mission = (db.prepare("SELECT mission_id FROM sessions WHERE session_id = ?").get(sid) as { mission_id: string }).mission_id;
+    assert.deepEqual(setVerifyCmd(db, mission, "npm test", "agent_mcp", null, MC_T0), { ok: true });
+    const edit = { file_path: path.join(repo, "src", "relay.ts"), old_string: "a", new_string: "b" };
+    hook("PreToolUse", { tool_name: "Edit", tool_use_id: `${sid}_e1`, tool_input: edit });
+    fs.writeFileSync(path.join(repo, "src", "relay.ts"), "b\n");
+    hook("PostToolUse", { tool_name: "Edit", tool_use_id: `${sid}_e1`, tool_input: edit, tool_response: {} });
+    bash.forEach((command, i) => {
+      hook("PreToolUse", { tool_name: "Bash", tool_use_id: `${sid}_b${i}`, tool_input: { command } });
+      if (command.startsWith("git ")) sh(command);
+      const stdout = command === "npm test" ? "12 passing\n" : "";
+      hook("PostToolUse", { tool_name: "Bash", tool_use_id: `${sid}_b${i}`, tool_input: { command }, tool_response: { stdout, stderr: "", interrupted: false, isImage: false } });
+    });
+    const out = hook("Stop", { stop_hook_active: false }, { readsMission: true, sink: { taken: [], evaluated: false } });
+    return { held: typeof out.mission?.stop_continue === "string", file: fs.readFileSync(path.join(repo, "src", "relay.ts"), "utf8").trim() };
+  };
+  assert.deepEqual(scenario("ses_rewind_control", ["npm test"]), { held: false, file: "b" }, "an edit and then a passing run lets the stop through");
+  assert.deepEqual(scenario("ses_rewind_commit", ["npm test", "git commit -qam wip"]), { held: false, file: "b" }, "a commit after the passing run is no change");
+  assert.deepEqual(scenario("ses_rewind_other", ["npm test", "git checkout -q main", "git checkout -q -b relay-next"]), { held: false, file: "b" }, "a switch to another branch (the edit carried along) leaves this workstream");
+  for (const [sid, bash] of [
+    ["ses_rewind_detach_b", ["git commit -qam wip", "git checkout -q HEAD~1", "git checkout -q -B relay", "npm test", "git checkout -q relay@{1}", "git checkout -q -B relay"]],
+    ["ses_rewind_switch_c", ["git commit -qam wip", "git switch -q --detach HEAD~1", "git switch -q -C relay", "npm test", "git switch -q --detach relay@{1}", "git switch -q -C relay"]],
+    ["ses_rewind_branch_f", ["git commit -qam wip", "git checkout -q --detach", "git branch -f relay HEAD~1", "git checkout -q relay", "npm test", "git checkout -q --detach relay@{1}", "git branch -f relay HEAD", "git checkout -q relay"]],
+    ["ses_rewind_away_f", ["git commit -qam wip", "git checkout -q main", "git branch -f relay main", "git checkout -q relay", "npm test", "git checkout -q main", "git branch -f relay relay@{1}", "git checkout -q relay"]],
+    ["ses_rewind_force_start", ["git commit -qam wip", "git checkout -q -B relay HEAD~1", "npm test", "git checkout -q -B relay relay@{1}"]],
+    ["ses_rewind_away_back", ["npm test", "git checkout -q main", "git checkout -q relay"]],
+  ] as [string, string[]][]) {
+    assert.deepEqual(scenario(sid, bash), { held: true, file: "b" }, `${sid}: the stop is held`);
   }
 });
 

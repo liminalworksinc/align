@@ -102,7 +102,8 @@ export const PASS_USAGE = `usage: align mission pass <mission id> <1h..24h|off> 
                long (a person only, confirmed with their approval key)
   off          end the Mission Pass now (anyone may)
 
-A mission id is ms_ and 16 more characters; align mission list shows them.
+A mission id is ms_ and 16 more characters; align mission list shows them. The approval window names the mission and how
+long; approve only what you started, because an agent can start a command that opens the window.
 `;
 
 const HOUR = 3_600_000;

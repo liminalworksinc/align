@@ -6,7 +6,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { unwrapDoubleEncodedArgs } from "../../adapters/shared/hook-wire.ts";
 import type { EventKind } from "./ingest.ts";
-import { gitSubcommands, segments, shellWriteTargets, tokens } from "./commands.ts";
+import { gitSubcommands, segments, shellWriteTargets, stripHeredocs, tokens } from "./commands.ts";
+import { shellJoin } from "./shell-unwrap.ts";
 
 export interface ToolItem {
   kind: EventKind;
@@ -37,13 +38,64 @@ const QUERY_KEYS = ["pattern", "query", "Query", "regex", "glob", "SearchPath", 
 
 export function commandText(input: Record<string, unknown>): string | null {
   const v = first(input, CMD_KEYS);
-  if (Array.isArray(v)) {
-    // Codex style ["bash", "-lc", "npm test"]: the script after -c/-lc is the real command.
-    const arr = v.map(String);
-    const i = arr.findIndex((a) => /^-[a-z]*c$/.test(a));
-    return i >= 0 && arr[i + 1] ? arr[i + 1] : arr.join(" ");
-  }
+  if (Array.isArray(v)) return argvText(v.map(String));
   return typeof v === "string" ? v : null;
+}
+
+/** POSIX shells whose `-c` takes the command line as its next word (by name, from any folder, with or without .exe). */
+const ARGV_SHELLS: ReadonlySet<string> = new Set(["bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "fish"]);
+/** Shell options before `-c` whose value is the next word (`bash -o pipefail -c ...`). */
+const ARGV_SHELL_VALUES: ReadonlySet<string> = new Set(["-o", "+o", "-O", "+O", "--rcfile", "--init-file"]);
+
+/**
+ * The command line an argument vector runs. A shell given `-c` (`["bash", "-lc", "npm test"]`, Codex style) runs the
+ * first word after it that is not an option: the shell reads options after `-c` too (`["bash", "-c", "-e", cmd]`,
+ * `["sh", "-c", "--", cmd]`, `-o pipefail`), and that word is the command. Any other vector runs its own words: they
+ * are joined with shell quoting (`["git", "-c", "user.name=x", "push", "origin", "main"]` is `git -c user.name=x push
+ * origin main`), so a `-c` that is another program's option (git's config, `true -c`) never stands in for the
+ * command, and a word with spaces or shell characters stays one word when the text is read again. A shell vector
+ * whose command word Align cannot find is joined the same way, so a reader still sees every word.
+ */
+export function argvText(arr: readonly string[]): string {
+  const name = (arr[0] ?? "").slice(Math.max((arr[0] ?? "").lastIndexOf("/"), (arr[0] ?? "").lastIndexOf("\\")) + 1).toLowerCase().replace(/\.exe$/, "");
+  if (ARGV_SHELLS.has(name)) {
+    for (let i = 1; i < arr.length; i++) {
+      const a = arr[i];
+      if (typeof a !== "string") break;
+      if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(a)) {
+        // Options after -c, and their values, up to the end of the options or the first other word: that word is the
+        // command. `--`, a lone `-` (bash reads it as `--`) and a lone `+` end them (`["bash", "-c", "-", cmd]`), and
+        // each `o` or `O` of a cluster takes the next word (`-co pipefail`, `-cO extglob`, `-oc pipefail`, R3-24).
+        let j = i + 1 + clusterValues(a);
+        for (; j < arr.length; j++) {
+          const o = arr[j];
+          if (o === "--" || o === "-" || o === "+") {
+            j++;
+            break;
+          }
+          if (ARGV_SHELL_VALUES.has(o)) j++;
+          else if (typeof o === "string" && /^[-+][A-Za-z]+$/.test(o)) j += clusterValues(o);
+          else if (typeof o !== "string" || !/^[-+]./.test(o)) break;
+        }
+        if (typeof arr[j] === "string" && arr[j] !== "") return arr[j];
+        break;
+      }
+      // Options before -c, and the values of the ones that take one (`-o pipefail`, `-lo pipefail`); a script file,
+      // `--`, `-` or `+` ends them.
+      if (ARGV_SHELL_VALUES.has(a)) {
+        i++;
+        continue;
+      }
+      if (a === "--" || a === "-" || a === "+" || !/^[-+]/.test(a)) break;
+      if (/^[-+][A-Za-z]+$/.test(a)) i += clusterValues(a);
+    }
+  }
+  return shellJoin(arr);
+}
+
+/** How many of the next words a shell's option cluster takes as values: one per `o` or `O` (`-lco pipefail`, `+O extglob`). */
+function clusterValues(cluster: string): number {
+  return /^[-+][A-Za-z]+$/.test(cluster) ? (cluster.slice(1).match(/[oO]/g)?.length ?? 0) : 0;
 }
 
 /** Files named in an apply_patch envelope (*** Update File / Add File / Delete File / Move to). */
@@ -63,7 +115,8 @@ function resolvePath(p: string | null, cwd: string | null | undefined): string |
 }
 
 function isGitCommand(cmd: string): boolean {
-  const segs = segments(cmd).map((s) => tokens(s));
+  // Heredoc bodies out first: a quote in a body line (`it's`) hides no command after it (R3-5).
+  const segs = segments(stripHeredocs(cmd, true)).map((s) => tokens(s));
   const main = segs.find((t) => t.length && !["cd", "export", "source", "."].includes(t[0]));
   return !!main && gitSubcommands(main.join(" ")).length > 0;
 }
@@ -111,8 +164,7 @@ function readLiteral(text: string, i: number): string | null {
       while (j < text.length && text[j] !== q) j += text[j] === "\\" ? 2 : 1;
       j++;
     }
-    const k = parts.findIndex((a) => /^-[a-z]*c$/.test(a));
-    return k >= 0 && parts[k + 1] ? parts[k + 1] : parts.join(" ");
+    return argvText(parts);
   }
   return null;
 }

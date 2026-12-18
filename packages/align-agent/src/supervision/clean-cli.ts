@@ -95,6 +95,7 @@ export const CLEAN_USAGE = [
   "  --archive-to <folder>  pack each finished lane folder and each archived mission's folder (a checkout with its .git)",
   "                         into <folder>, check the archive, then remove the folder (a person only, with their approval",
   "                         key; the list is printed first)",
+  "Approve only what you started. An agent can run this command too.",
 ].join("\n");
 /** A bare `align clean` (exit 2). */
 export const CLEAN_NEEDS_FLAG = "align clean needs --preview, --caches or --archive-to <folder>.";

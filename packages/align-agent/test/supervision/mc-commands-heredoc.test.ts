@@ -170,10 +170,13 @@ test("the destructive-command gate: a dashed, dotted or quoted delimiter, or a q
 });
 
 test("scanHeredocs: the bodies in order, whether one is left open, and keepOpen keeps an open body's lines", () => {
-  assert.deepEqual(scanHeredocs("cat <<A <<B\na1\na2\nA\nb\nB\nnpm test"), { text: "cat <<HEREDOC <<HEREDOC\nnpm test", bodies: ["a1\na2", "b"], open: false });
-  assert.deepEqual(scanHeredocs("cat <<EOF\nbody\nmore"), { text: "cat <<HEREDOC", bodies: ["body\nmore"], open: true });
-  assert.deepEqual(scanHeredocs("cat <<EOF\nbody\nmore", true), { text: "cat <<HEREDOC\nbody\nmore", bodies: ["body\nmore"], open: true });
-  assert.deepEqual(scanHeredocs("npm test"), { text: "npm test", bodies: [], open: false });
+  const none = { expands: [], unread: false, unsure: false };
+  assert.deepEqual(scanHeredocs("cat <<A <<B\na1\na2\nA\nb\nB\nnpm test"), { text: "cat <<HEREDOC <<HEREDOC\nnpm test", bodies: ["a1\na2", "b"], open: false, expands: [true, true], unread: false, unsure: false });
+  assert.deepEqual(scanHeredocs("cat <<EOF\nbody\nmore"), { text: "cat <<HEREDOC", bodies: ["body\nmore"], open: true, expands: [true], unread: false, unsure: false });
+  assert.deepEqual(scanHeredocs("cat <<EOF\nbody\nmore", true), { text: "cat <<HEREDOC\nbody\nmore", bodies: ["body\nmore"], open: true, expands: [true], unread: false, unsure: false });
+  assert.deepEqual(scanHeredocs("npm test"), { text: "npm test", bodies: [], open: false, ...none });
+  // A quoted or escaped delimiter (any part of it) expands nothing in its body.
+  assert.deepEqual(scanHeredocs("cat <<'A' <<\\B <<C <<\"D\" <<E\"\"\na\nA\nb\nB\nc\nC\nd\nD\ne\nE\nnpm test").expands, [false, false, true, false, false]);
   assert.equal(scanHeredocs(`${"cat <<A\nx\nA\n".repeat(20)}npm test`).bodies.length, HEREDOC_BODIES_MAX);
 });
 
@@ -239,7 +242,9 @@ test("the destructive-command gate sees a command bash runs after a heredoc open
   assert.deepEqual(rules("cat <<EOF \\\n> notes.txt\nrm -rf ~\nEOF\necho done"), []);
   assert.deepEqual(rules("cat <<-EOF\n\trm -rf ~\n\tEOF\necho done"), []);
   assert.deepEqual(rules("cat <<$'EOF'\nrm -rf ~\nEOF\necho done"), []);
-  assert.deepEqual(rules("x=$(cat <<EOF)\nrm -rf ~\nEOF\necho done"), []);
+  // The heredoc of a `$( )` that closed on its own line: bash 5 reads the next line as its body, but bash 3.2 (macOS's
+  // /bin/bash), sh and zsh give it no lines and run that line. The shells disagree, so the reader fails closed (R3-19).
+  assert.deepEqual(rules("x=$(cat <<EOF)\nrm -rf ~\nEOF\necho done"), ["rm_recursive_force"]);
   assert.deepEqual(rules("cat <<EOF; echo \"a\nb\"\nrm -rf ~\nEOF\necho done"), []);
 });
 
@@ -259,16 +264,16 @@ test("the mode checks see a write or commit bash runs after a heredoc opener", (
 
 test("scanHeredocs reads bodies where bash does: after the logical line, in each substitution's own context", () => {
   // A continuation joins the next line to the opener's line.
-  assert.deepEqual(scanHeredocs("cat <<EOF \\\n| sort\nb\na\nEOF\nnpm test"), { text: "cat <<HEREDOC \\\n| sort\nnpm test", bodies: ["b\na"], open: false });
+  assert.deepEqual(scanHeredocs("cat <<EOF \\\n| sort\nb\na\nEOF\nnpm test"), { text: "cat <<HEREDOC \\\n| sort\nnpm test", bodies: ["b\na"], open: false, expands: [true], unread: false, unsure: false });
   // A continuation inside a comment is no continuation.
-  assert.deepEqual(scanHeredocs("cat <<EOF # note \\\nbody\nEOF\nnpm test"), { text: "cat <<HEREDOC # note \\\nnpm test", bodies: ["body"], open: false });
+  assert.deepEqual(scanHeredocs("cat <<EOF # note \\\nbody\nEOF\nnpm test"), { text: "cat <<HEREDOC # note \\\nnpm test", bodies: ["body"], open: false, expands: [true], unread: false, unsure: false });
   // An opener before a $( that spans lines waits until the substitution closes; one inside it is read at its own line break.
-  assert.deepEqual(scanHeredocs("cat <<A $(cat <<B\nbinner\nB\n)\nouter\nA\nnpm test"), { text: "cat <<HEREDOC $(cat <<HEREDOC\n)\nnpm test", bodies: ["binner", "outer"], open: false });
+  assert.deepEqual(scanHeredocs("cat <<A $(cat <<B\nbinner\nB\n)\nouter\nA\nnpm test"), { text: "cat <<HEREDOC $(cat <<HEREDOC\n)\nnpm test", bodies: ["binner", "outer"], open: false, expands: [true, true], unread: false, unsure: false });
   // A substitution that closes on the opener's line hands its heredoc to the line, read before the line's own.
-  assert.deepEqual(scanHeredocs("cat <<A; x=$(cat <<B)\nfirst\nA\nsecond\nB\nouter\nA\nnpm test"), { text: "cat <<HEREDOC; x=$(cat <<HEREDOC)\nnpm test", bodies: ["first\nA\nsecond", "outer"], open: false });
+  assert.deepEqual(scanHeredocs("cat <<A; x=$(cat <<B)\nfirst\nA\nsecond\nB\nouter\nA\nnpm test"), { text: "cat <<HEREDOC; x=$(cat <<HEREDOC)\nnpm test", bodies: ["first\nA\nsecond", "outer"], open: false, expands: [true, true], unread: false, unsure: true });
   // The commit-message form keeps working, and its last line closes the quotes (keepOpen gives the same text).
   const commit = "git commit -m \"$(cat <<'EOF'\nFix the build\nEOF\n)\"\nnpm test";
-  assert.deepEqual(scanHeredocs(commit, true), { text: "git commit -m \"$(cat <<HEREDOC\n)\"\nnpm test", bodies: ["Fix the build"], open: false });
+  assert.deepEqual(scanHeredocs(commit, true), { text: "git commit -m \"$(cat <<HEREDOC\n)\"\nnpm test", bodies: ["Fix the build"], open: false, expands: [false], unread: false, unsure: false });
   // A process substitution is a context of its own too.
   assert.deepEqual(scanHeredocs("diff <(cat <<EOF\na\nEOF\n) notes.txt\nnpm test").text, "diff <(cat <<HEREDOC\n) notes.txt\nnpm test");
 });

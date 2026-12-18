@@ -15,8 +15,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { REMOTE_TEST_BUSY_TEXT, REMOTE_TEST_SPACING_MS, REMOTE_TEST_TOO_SOON_TEXT, startDaemon } from "../../src/supervision/daemon.ts";
 import { openDbReadOnly } from "../../src/supervision/db/open.ts";
-import { relaxWhat } from "../../src/supervision/engine/confirm.ts";
+import { recordConfirmation, relaxWhat } from "../../src/supervision/engine/confirm.ts";
+import { LOCK_MIRROR } from "../../src/supervision/engine/lock-mirror.ts";
 import { guardVerifier } from "../../src/supervision/engine/mission-guard.ts";
+import { passUntil, setMode } from "../../src/supervision/engine/modes.ts";
+import { applyRelaxAction, relaxRequestFor, type RelaxAction } from "../../src/supervision/engine/relax.ts";
 import { writeSlackConfig, type SlackConfig } from "../../src/supervision/remote/config.ts";
 import { slackFactory, slackTransport } from "../../src/supervision/remote/slack.ts";
 import { TEST_RECEIVED_TEXT } from "../../src/supervision/remote/remote-text.ts";
@@ -26,6 +29,7 @@ import { REMOTE_NOT_CONNECTED_TEXT, REMOTE_NOT_SET_UP_TEXT, REMOTE_TEST_POSTED_T
 import { fakePorts } from "./mc-support/fake-ports.ts";
 import { APP_TOKEN, APPROVER, BOT_TOKEN, CHANNEL, FIRST_TS, STRANGER, TEAM, fakeSlack, never, pressEnvelope, readCard, slackConfig, slackSummary, type FakeSlack } from "./mc-support/fake-slack.ts";
 import { setUpSlackAsPerson } from "./mc-support/slack-setup.ts";
+import { seedMission } from "./mc-support/fixtures.ts";
 
 const posixOnly = { skip: process.platform === "win32" ? "private sockets need POSIX (no Windows runner)" : false };
 
@@ -123,6 +127,38 @@ test("with Mission Control ports, /health reports the worker and one Slack entry
     await d.close();
   }
   assert.notEqual(guardVerifier(), joined, "close() takes the verifier of this process off the mission guard");
+});
+
+test("align-d's lock watch rewrites the lock mirror with align-d's verifier, so a Mission Pass granted from the remote stays listed", posixOnly, async (t) => {
+  const root = tempRoot(t);
+  const home = path.join(root, "sup");
+  const d = await startDaemon({ home, ...PRIVATE, missionControl: fakePorts({ randomBytes: counterBytes(11) }) });
+  try {
+    const db = d.ctx.db;
+    const key = newTokenKey(counterBytes(11));
+    const now = Date.now();
+    const mission = String(seedMission(db, { created_at: now }).mission_id);
+    setMode(db, { scope: "mission", target_id: mission, mode: "gated", allow_docs: false, protect_main: true, expires_at: null, reason: null, set_by: "human_cli" }, now, "linux");
+    // A press on a Mission Pass card, as remote/decisions.ts relaxWith records and spends it.
+    const action: RelaxAction = { kind: "mission_pass", mission_id: mission, until: now + 3_600_000 };
+    const req = relaxRequestFor(db, action, now);
+    const proof = remoteProof(key, { what: req.what, transport: "slack", actor_id: APPROVER, team_id: TEAM, message_ref: `${CHANNEL}:${FIRST_TS}`, token_hash: "a".repeat(64), decided_at: now });
+    const confirmation_id = recordConfirmation(db, req, { method: proof.method, payload: proof.payload, signature: proof.signature, decided_at: now }, "human_remote", "slack", d.ctx.verifier, now);
+    assert.equal(applyRelaxAction(db, home, d.ctx.verifier, action, { confirmation_id, actor: "human_remote", via: "slack" }, now).ok, true);
+    assert.equal(passUntil(db, d.ctx.verifier, mission, now + 1_000), action.until);
+    assert.equal(passUntil(db, d.ctx.lockWatch.verifier, mission, now + 1_000), null, "the pinned key alone does not accept it");
+    const listed = (): string[] =>
+      (JSON.parse(fs.readFileSync(path.join(home, LOCK_MIRROR), "utf8")) as { passes: { mission_id: string }[] }).passes.map((p) => p.mission_id);
+    assert.deepEqual(listed(), [mission]);
+    // A short lock ends, so the watch rewrites the mirror; the pass is still there.
+    setMode(db, { scope: "session", target_id: "ses_synthetic_short", mode: "gated", allow_docs: false, protect_main: true, expires_at: now + 60_000, reason: null, set_by: "human_cli" }, now, "linux");
+    d.ctx.lockWatch.reconcile(now + 1_000);
+    const out = d.ctx.lockWatch.reconcile(now + 120_000);
+    assert.equal(out.left.length, 1, "the short lock left, so the watch rewrote the mirror");
+    assert.deepEqual(listed(), [mission], "the lock watch's rewrite still lists the pass");
+  } finally {
+    await d.close();
+  }
 });
 
 test("without Mission Control ports nothing starts: /health says null, the verifier is the pinned one alone, and /remote/test does not exist", posixOnly, async (t) => {

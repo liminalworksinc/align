@@ -14,6 +14,7 @@ import {
 } from "./mc-support/ui-fixtures.ts";
 import type { Db } from "../../src/supervision/db/open.ts";
 import { PENDING_TTL_MS } from "../../src/supervision/engine/mc-thresholds.ts";
+import { MAX_REPLY as UI_CLIENT_MAX_REPLY } from "../../src/supervision/ui/client.ts";
 import { setMode } from "../../src/supervision/engine/modes.ts";
 import { DAY, HOUR, MIN } from "../../src/supervision/time.ts";
 import {
@@ -332,6 +333,26 @@ test("a state over the byte cap drops missions from the end and counts them in m
   assert.deepEqual(capped.missions.map((m) => m.title), ["relay-bytes-0", "relay-bytes-1"]);
   assert.equal(capped.more_missions, 3);
   assert.ok(uiStateBytes(capped) <= one + 2);
+});
+
+test("the state byte cap is what the UI client reads: a state over 64 KB is cut to fit with the default cap (R1-42)", () => {
+  assert.equal(UI_STATE_MAX_BYTES, 64 * 1024);
+  assert.ok(UI_STATE_MAX_BYTES <= UI_CLIENT_MAX_REPLY, "align top and the menu bar read every state align-d sends");
+  const db = fresh();
+  for (let i = 0; i < UI_MISSIONS_MAX; i++) seedMission(db, { mission_id: missionIdFor(`fat:${i}`), title: `relay-fat-${String(i).padStart(2, "0")}`, updated_at: NOW - i * MIN });
+  const s = buildUiState(db, input());
+  assert.equal(s.missions.length, UI_MISSIONS_MAX);
+  // Each mission padded past what the builder writes (its caps keep a real state far smaller), so the whole state is
+  // well over the cap.
+  const fat = structuredClone(s);
+  for (const m of fat.missions) m.attention = Array.from({ length: 40 }, (_, k) => `${k} ${"\u00e9".repeat(150)}`);
+  assert.ok(uiStateBytes(fat) > UI_STATE_MAX_BYTES, `${uiStateBytes(fat)} bytes`);
+  const capped = capUiState(fat);
+  assert.ok(uiStateBytes(capped) <= UI_STATE_MAX_BYTES, `${uiStateBytes(capped)} bytes`);
+  assert.ok(Buffer.byteLength(JSON.stringify(capped), "utf8") <= UI_CLIENT_MAX_REPLY, "the reply align-d writes fits the client's cap");
+  assert.ok(capped.missions.length > 0 && capped.missions.length < UI_MISSIONS_MAX, `${capped.missions.length} missions kept`);
+  assert.equal(capped.more_missions, s.more_missions + UI_MISSIONS_MAX - capped.missions.length);
+  assert.deepEqual(capped.missions.map((m) => m.title), s.missions.slice(0, capped.missions.length).map((m) => m.title), "the newest missions stay");
 });
 
 test("warnings: guardrails off says the guardrail rules are not enforced", () => {

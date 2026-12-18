@@ -22,7 +22,7 @@ import { setVerifyCmd, syncProofGateFlag } from "../../src/supervision/engine/ve
 import { PROOF_GATE_FLAG, proofGateArmed } from "../../src/supervision/lock-refusal.ts";
 import { steer } from "../../src/supervision/engine/mailbox.ts";
 import { createObservationPlugin } from "../../src/supervision/opencode-plugin.ts";
-import { MISSION_STOP_TIMEOUT_MS, OBSERVATION_TIMEOUT_MS, observeHook, observationTimeout } from "../../src/supervision/workspace-hook.ts";
+import { MISSION_STOP_MAX_CHARS, MISSION_STOP_TIMEOUT_MS, OBSERVATION_TIMEOUT_MS, observeHook, observationTimeout } from "../../src/supervision/workspace-hook.ts";
 import { layout, localId } from "../../src/shared/layout.ts";
 import { mcChildEnv } from "./mc-support/no-network.ts";
 import { seedMission, seedSession } from "./mc-support/fixtures.ts";
@@ -355,6 +355,42 @@ test("clients: src/hook.ts maps stop_continue to each hot adapter's continue out
   assert.equal(seen.length, before + 1, "the stop is still reported");
   assert.deepEqual(seen.at(-1), { path: "/hook/claude/Stop", mission: undefined, steering: undefined }, "a stopped session's stop does not ask for the gate");
   assert.deepEqual(acks, [], "the offer that came with the hold was never acknowledged");
+});
+
+test("clients: a held stop of exactly MISSION_STOP_MAX_CHARS (9,500) reaches the agent; one character more is dropped (R1-42)", posixOnly, async (t) => {
+  const { root } = tempRoot(t);
+  const sup = supHome(root);
+  const socket = path.join(sup, "supervise.sock");
+  let text = "";
+  const open = new Set<net.Socket>();
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.setHeader("x-align-evaluated", "1");
+      res.end(JSON.stringify({ stdout: "", stderr: "", exit_code: 0, mission: { stop_continue: text } }));
+    });
+  });
+  server.on("connection", (c: net.Socket) => {
+    open.add(c);
+    c.on("close", () => open.delete(c));
+  });
+  await new Promise<void>((resolve) => server.listen(socket, () => resolve()));
+  fs.chmodSync(socket, 0o600);
+  t.after(() => {
+    for (const c of open) c.destroy();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  assert.equal(MISSION_STOP_MAX_CHARS, 9_500);
+  const stop = JSON.stringify({ session_id: "ses_synthetic_stop_cap", cwd: root });
+  const ask = () => observeHook(socket, "claude", "Stop", stop, null, true, false, false, sup, true);
+  // Multi-byte characters: the limit counts characters, and 9,500 of them still fit the 64 KB reply cap.
+  text = `Align: ${"\u00e9".repeat(MISSION_STOP_MAX_CHARS - 7)}`;
+  assert.equal(text.length, MISSION_STOP_MAX_CHARS);
+  assert.deepEqual((await ask())?.mission, { stop_continue: text });
+  text = `${text}x`;
+  assert.equal((await ask())?.mission, undefined, "a text over the limit is not used");
+  text = "";
+  assert.equal((await ask())?.mission, undefined, "an empty text is not used");
 });
 
 test("clients: a slow align-d still gets its hold to the agent past the workspace hook's own 300 ms deadline", posixOnly, async (t) => {

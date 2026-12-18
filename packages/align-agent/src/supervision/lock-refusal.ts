@@ -20,6 +20,53 @@ export const FALLBACK_TEXT = "Align could not reach its background service to ch
  * running, so starting it is not the fix).
  */
 export const LATE_TEXT = "Align's background service did not answer in time to check this call, and a lock is set here, so the call was not run. Try again in a moment.";
+/**
+ * What the agent is told when the supervision folder `align on` noted is gone (moved or deleted, `mv
+ * ~/.align-local{,-old}`) after the hook saw a lock live in it: its locks, its mirror and align-d's socket went with it,
+ * so Align cannot tell what is locked and the call is not run (R2-5). Putting the folder back, or running `align on`
+ * (or `align doctor --fix`), which notes the folder in use again, is the person's to do (R3-20).
+ */
+export const HOME_GONE_TEXT = "Align's supervision folder is missing, and a lock was set in it, so Align cannot check this call against the person's locks, and the call was not run. Ask the person to put the folder back or run `align on` again; do not try another way.";
+
+/**
+ * The marker the hook keeps next to the supervision-home note (in the Align home) while it sees a lock live in the noted
+ * supervision folder (R3-20): a noted folder that goes missing refuses calls only when it held a lock, so a trial folder
+ * deleted later turns nothing off and refuses nothing.
+ */
+export const LOCK_SEEN_FILE = "supervision-lock-seen";
+
+/**
+ * Whether the supervision folder noted in `noteFile` (the Align home's supervision-home note, v3/armed.ts) is gone
+ * while a lock was seen live in it: the note names an absolute folder that no longer exists, the folder that held it
+ * does, and `seenFile` (LOCK_SEEN_FILE beside the note) is there. A missing note, a relative or unreadable one, a
+ * missing parent (another machine's path) or no marker is not gone. Builtins only, three stats.
+ */
+export function notedHomeGone(noteFile: string, seenFile: string = path.join(path.dirname(noteFile), LOCK_SEEN_FILE)): boolean {
+  try {
+    if (fs.lstatSync(seenFile, { throwIfNoEntry: false }) === undefined) return false;
+    const noted = fs.readFileSync(noteFile, "utf8").trim();
+    if (!noted || !path.isAbsolute(noted) || noted.includes("\0")) return false;
+    return fs.lstatSync(noted, { throwIfNoEntry: false }) === undefined && fs.lstatSync(path.dirname(noted), { throwIfNoEntry: false })?.isDirectory() === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Keep LOCK_SEEN_FILE in `workspaceHome` in step with whether a lock is live in the noted supervision folder (R3-20):
+ * made when one is, removed when none is. One lstat when nothing changes. Never throws: without the marker a missing
+ * folder refuses nothing, as before R2-5.
+ */
+export function noteLockSeen(workspaceHome: string, live: boolean): void {
+  const file = path.join(workspaceHome, LOCK_SEEN_FILE);
+  try {
+    const there = fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
+    if (live && !there) fs.writeFileSync(file, "", { mode: 0o600, flag: "wx" });
+    else if (!live && there) fs.unlinkSync(file);
+  } catch {
+    /* another hook made or removed it first, or the Align home is not writable */
+  }
+}
 
 /**
  * How long a PreToolUse call waits for align-d while a lock is live (align-d keeps the lock mirror only then). A reply

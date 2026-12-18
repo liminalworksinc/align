@@ -173,7 +173,7 @@ test("--caches and --archive-to: an agent's shell and Windows are refused before
   const help = commandHelp("clean");
   assert.ok(help.startsWith("  align clean --preview        build cache folders"), help);
   assert.match(help, /\n {2}align clean --caches \| --archive-to <folder> \[--allow-software-key\]\n {31}--caches deletes/);
-  assert.match(help, /a person only, with their\n {31}approval key; the list is printed first; refused on Windows for now\)$/);
+  assert.match(help, /a person only, with their\n {31}approval key; the list is printed first; refused on Windows for now\)\n {31}Approve only what you started\. An agent can run this command too\.$/);
   assert.doesNotMatch(help, /[\u2013\u2014]/);
 });
 

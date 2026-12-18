@@ -20,7 +20,7 @@ import { MIRROR_MAX_BYTES } from "../lock-refusal.ts";
 import { gitCommonDirFor } from "../workstream.ts";
 import { liveBoundaries, type BoundaryKind, type Enforcement } from "./boundaries.ts";
 import type { ProofVerifier } from "./confirm.ts";
-import { liveModes, passUntil, type ModeName, type ModeRow, type ScopeLevel, type Targets } from "./modes.ts";
+import { liveModes, lockedRemoteKeys, passUntil, type ModeName, type ModeRow, type ScopeLevel, type Targets } from "./modes.ts";
 
 export const LOCK_MIRROR = "mission-locks.json";
 /** A mirror larger than this is not one Align wrote; readers ignore it. */
@@ -64,6 +64,12 @@ export interface MirrorMode {
   readonly session_ids: readonly string[];
   /** Mission scope: the mission's repository and branch, and those of its sessions. Repo scope: the repository. */
   readonly places: readonly MirrorPlace[];
+  /**
+   * Repo scope under design_only or draft_only (D49): the repository's origin URL in its comparable forms
+   * (lockedRemoteKeys), so the offline check refuses a push or pull request to that remote from a copy. Absent when the
+   * repository has no origin.
+   */
+  readonly origin_urls?: readonly string[];
 }
 
 export interface MirrorPass {
@@ -210,6 +216,27 @@ function missionPlaces(db: Db, mission_id: string, sessions: readonly SessionPla
   return places;
 }
 
+/**
+ * The common dirs (repository keys) of every repository a live lock other than a session's is set on: a repo lock's own
+ * key, the places of a mission (missionPlaces), and the repositories of a workstream's sessions. writesElsewhere reads
+ * them for a tree write (`rm -rf <folder above a locked repository>`). At most PAIRS_MAX locks are read (allLiveModesRead).
+ */
+export function lockedRepoKeys(db: Db, verifier: ProofVerifier, now: number): string[] {
+  const keys = new Set<string>();
+  for (const r of allLiveModesRead(db, verifier, now).rows) {
+    if (r.mode === "unrestricted" || r.scope === "session") continue;
+    if (r.scope === "repo") keys.add(r.target_id);
+    else if (r.scope === "mission") for (const p of missionPlaces(db, r.target_id, sessionsWhere(db, "mission_id", r.target_id), now)) keys.add(p.repo_key);
+    else if (r.scope === "workstream") {
+      for (const s of sessionsWhere(db, "workstream_id", r.target_id)) {
+        const k = keyOf(s.repo_root, now);
+        if (k) keys.add(k);
+      }
+    }
+  }
+  return [...keys];
+}
+
 function mirrorMode(db: Db, r: ModeRow, now: number): MirrorMode {
   let session_ids: string[] = [];
   let places: MirrorPlace[] = [];
@@ -221,9 +248,11 @@ function mirrorMode(db: Db, r: ModeRow, now: number): MirrorMode {
   } else if (r.scope === "workstream") {
     session_ids = sessionsWhere(db, "workstream_id", r.target_id).map((s) => s.session_id);
   } else places = [{ repo_key: r.target_id, git_branch: null }];
+  const origin_urls = r.scope === "repo" && (r.mode === "design_only" || r.mode === "draft_only") ? lockedRemoteKeys(r.target_id, process.env.HOME ?? process.env.USERPROFILE ?? null) : [];
   return {
     mode_id: r.mode_id, scope: r.scope, target_id: r.target_id, mode: r.mode, allow_docs: Number(r.allow_docs) === 1 ? 1 : 0,
     protect_main: Number(r.protect_main) === 0 ? 0 : 1, created_at: r.created_at, expires_at: r.expires_at, session_ids, places,
+    ...(origin_urls.length ? { origin_urls } : {}),
   };
 }
 

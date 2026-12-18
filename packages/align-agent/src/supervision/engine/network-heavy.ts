@@ -3,7 +3,7 @@
 // that joins a call, and the hook clients' offline lock check (S/mission-lock.ts) to stop such a call while align-d
 // cannot be reached. It imports nothing that opens a database, so the offline check stays light (and loads where
 // node:sqlite is missing).
-import { commandWords, segments, stripHeredocs, stripWrappers, tokens } from "./commands.ts";
+import { commandWords, gateReadings, programWords } from "./commands.ts";
 import type { ToolItem } from "./normalize.ts";
 import type { OutboundCall } from "./outbound.ts";
 import { nestedCommands } from "./shell-unwrap.ts";
@@ -19,14 +19,17 @@ const PM_HEAVY = new Set(["install", "i", "ci", "add", "publish"]);
 const PIP_HEAVY = new Set(["install", "add", "sync"]);
 const DOCKER_HEAVY = new Set(["pull", "push", "build"]);
 const ALWAYS_HEAVY = new Set(["curl", "wget", "gcloud", "gsutil", "ssh", "scp", "rsync", "sftp"]);
-/** Shell words that open a loop, a branch or a group; the command after them is the one that runs. */
-const LOOP_WORDS = new Set(["while", "until", "do", "if", "then", "elif", "else", "{", "!"]);
 /** MCP servers that drive a browser (browser automation pulls whole pages). */
 const BROWSER_SERVER = /chrome|browser|playwright|puppeteer|devtools/i;
 /** Outbound channels whose calls move data over the network from this machine (pushes, publishes, deploys, VMs). */
 const HEAVY_CHANNELS: ReadonlySet<string> = new Set(["github_push", "package_registry", "deploy", "cloud_vm"]);
 
-const base = (w: string): string => w.slice(w.lastIndexOf("/") + 1).replace(/\.exe$/i, "").toLowerCase();
+/**
+ * A program word as the table names it: without its folder (cut at the last `/` or `\`, so `C:\Python312\Scripts\pip.exe`
+ * is pip), lower case (Windows and macOS find programs without regard to case), and without a Windows program
+ * extension (`npm.cmd`, `yarn.bat`, `pip.ps1`, `curl.exe`).
+ */
+const base = (w: string): string => w.slice(Math.max(w.lastIndexOf("/"), w.lastIndexOf("\\")) + 1).toLowerCase().replace(/\.(?:exe|cmd|bat|ps1)$/, "");
 
 /** The non-option words after the program, skipping the values of options in `valueOpts`. */
 function operands(words: readonly string[], valueOpts: ReadonlySet<string>): string[] {
@@ -86,25 +89,23 @@ function heavyWords(words: readonly string[]): boolean {
   }
 }
 
-/** True when some simple command of one command line (no look-through) is network-heavy. */
+/** One word for commandWords to read back as it is: single-quoted, a single quote inside written as '\''. */
+const quoteWord = (w: string): string => `'${w.replace(/'/g, "'\\''")}'`;
+
+/**
+ * True when some simple command of one command line (no look-through) is network-heavy. Read as the mode readers read
+ * it (gateReadings): a `#` comment (whose quote would otherwise swallow the next lines), a line continuation and a
+ * background `&` as the shell reads them, quotes inside a word removed (`n''pm install`), and a line that looks like
+ * Windows with its backslashes kept. programWords drops assignments, wrappers and shell syntax in front of the program
+ * (`if`, `{`, `function f {`, `coproc`); commandWords then drops runners (`npx`, `uv run`, `python -m`).
+ */
 function heavyLine(text: string): boolean {
-  for (const seg of segments(stripHeredocs(text))) {
-    // A background `&` runs two commands in one segment: judge each.
-    const toks = tokens(seg);
-    let group: string[] = [];
-    const groups: string[][] = [];
-    for (const t of toks) {
-      if (t === "&") {
-        groups.push(group);
-        group = [];
-      } else group.push(t);
-    }
-    groups.push(group);
-    for (const g of groups) {
-      if (!g.length) continue;
-      let words = commandWords(g.join(" "));
-      while (words.length && LOOP_WORDS.has(words[0])) words = stripWrappers(words.slice(1));
-      if (heavyWords(words)) return true;
+  for (const reading of gateReadings(text, false)) {
+    for (const seg of reading.segs) {
+      const lead = programWords(reading.words(seg));
+      if (!lead.length) continue;
+      // Each word is quoted again, so a word with a space in it (`"C:\Program Files\Docker\docker.exe"`) stays one word.
+      if (heavyWords(commandWords(lead.map(quoteWord).join(" ")))) return true;
     }
   }
   return false;

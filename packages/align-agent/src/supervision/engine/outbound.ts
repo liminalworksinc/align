@@ -9,11 +9,13 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { canonicalJson } from "../v3/canonical.ts";
+import { braceExpand, scanHeredocs, shellLeadEnd } from "./commands.ts";
 import { mcpCall, type McpCall, type ToolItem } from "./normalize.ts";
 import type { ExecEventInput } from "./ingest.ts";
 import type { HookInput } from "../hooks/handler.ts";
-import { decodeShellEscapes, dollarQuoteEnd, nestedCommandsInfo } from "./shell-unwrap.ts";
+import { arithmeticAt, backtickText, caseOp, caseWord, commandSubAt, decodeShellEscapes, dollarQuoteEnd, expansionEnd, expansionStarts, funsubAt, funsubText, GIT_COMMANDS, heredocLine, heredocSubstitutions, heredocUnsure, heredocWord, nestedCommandsInfo, newCaseTrack, WORD_BREAK } from "./shell-unwrap.ts";
 import { maskUser, redactSecrets, stripUnsafeText } from "./text-checks.ts";
+import { gnuBase } from "./tree-writers.ts";
 
 // ---- Types (B2) ----------------------------------------------------------------------------------------------------
 
@@ -370,6 +372,16 @@ interface ParseFault {
 
 const MAX_NEST = 8;
 
+/** A heredoc lex has seen the opener of and not read the body of yet. */
+interface LexHeredoc {
+  delim: string;
+  strip: boolean;
+  target: Cmd;
+  /** The delimiter is unquoted, so bash runs the substitutions in the body (heredocSubstitutions). */
+  expands: boolean;
+  at: number;
+}
+
 /**
  * Every simple command in a command line, those inside `$(...)` and backticks included. Never throws. `literal` reads
  * it the Windows way: a backslash is a path separator, not an escape, and a backtick at the end of a line continues it
@@ -416,17 +428,26 @@ export function shellSteps(text: string): ShellStep[] {
  * the command's stdin, and a substitution whose command is a lone `cat`, `echo` or `printf` of literal text is
  * replaced by that text (as in `git commit -m "$(cat <<'EOF' ... EOF)"`).
  */
-function lex(text: string, start: number, nested: boolean, all: Cmd[], depth: number, literal = false, scope = ""): { end: number; made: Cmd[] } {
+function lex(text: string, start: number, nested: boolean, all: Cmd[], depth: number, literal = false, scope = ""): { end: number; made: Cmd[]; left: LexHeredoc[] } {
   const made: Cmd[] = [];
-  const pending: { delim: string; strip: boolean; target: Cmd }[] = [];
+  // Heredocs opened in this text whose bodies are not read yet.
+  const pending: LexHeredoc[] = [];
+  // Heredocs opened in a `$(...)` or `<(...)` of this text that closed before its line break: bash 5.2 and later read
+  // their bodies at this text's next line break, before the ones opened here (scanHeredocs `moved`, R3-15).
+  const moved: LexHeredoc[] = [];
   // Subshells opened with "(" in this text and not closed yet.
   const groups: string[] = [];
+  // Arithmetic opened in this text (`$((`, `((`, `for ((`): the open-group count before each. A `<<` inside is a shift.
+  const ariths: number[] = [];
+  const inArith = (): boolean => ariths.length > 0 && groups.length > ariths[ariths.length - 1];
   const here = () => [scope, ...groups].filter(Boolean).join("/");
   const blank = (before: string, pipeIn: Cmd | null): Cmd => ({ words: [], stdin: null, stdinFile: null, pipeIn, scope: here(), before, after: "" });
   let cmd: Cmd = blank("", null);
   let word = "";
   let started = false;
   let redirect: "none" | "target" | "input" | "herestring" = "none";
+  // The case statements open in this text (caseWord, caseOp): a pattern's `)` closes no substitution (R3-17).
+  const track = newCaseTrack();
 
   const endWord = (): void => {
     if (started || word) {
@@ -459,16 +480,28 @@ function lex(text: string, start: number, nested: boolean, all: Cmd[], depth: nu
   };
   const readBodies = (from: number): number => {
     let i = from;
-    while (pending.length) {
-      const h = pending.shift()!;
+    const due = [...moved.splice(0), ...pending.splice(0)];
+    while (due.length) {
+      const h = due.shift()!;
       const lines: string[] = [];
+      let resume = -1;
       while (i < text.length) {
-        const nl = text.indexOf("\n", i);
-        const end = nl < 0 ? text.length : nl;
-        const raw = text.slice(i, end);
-        i = nl < 0 ? text.length : nl + 1;
-        const line = h.strip ? raw.replace(/^\t+/, "") : raw;
-        if (line.replace(/[ \t]+$/, "") === h.delim) break;
+        const lineStart = i;
+        // A body bash expands joins a line that ends in a backslash-newline with the next (heredocLine, R2-7).
+        const read = heredocLine(text, i, h.expands && !literal);
+        i = Math.min(read.next, text.length);
+        const line = h.strip ? read.line.replace(/^\t+/, "") : read.line;
+        // Only a line that is exactly the delimiter ends the body, as in bash: a line with trailing blanks (`EOF `) is
+        // body text, and a carriage return ends a line only when the delimiter holds one too (`<<EOF\r`, CRLF text;
+        // R3-14).
+        if (line === h.delim) break;
+        // In a `$(...)` bash ends the body at a line `EOF)` (`EOF)" && cmd`) and reads what follows as shell text: the
+        // `)` closes the substitution and the commands after it run (expansionEnd, readShell, R3-27). shellOutbound
+        // also reads each line on its own for such a text (scanHeredocs marks it open).
+        if (nested && line.startsWith(h.delim) && line.includes(")", h.delim.length) && read.next === lineStart + read.line.length + 1) {
+          resume = lineStart + (read.line.length - line.length) + h.delim.length;
+          break;
+        }
         lines.push(line);
       }
       // Redirects apply in order: a `<` file named after the heredoc (it is cleared when the heredoc is seen) wins.
@@ -476,8 +509,36 @@ function lex(text: string, start: number, nested: boolean, all: Cmd[], depth: nu
         h.target.stdin = lines.join("\n");
         h.target.stdinFile = null;
       }
+      // An unquoted delimiter: bash runs the body's substitutions, whatever quotes it holds (`don't`, then `$(cmd)`).
+      if (h.expands && !literal && depth < MAX_NEST) {
+        for (const inner of heredocSubstitutions(lines.join("\n"))) lex(inner, 0, false, all, depth + 1, literal, `${here()}/h${h.at}`.replace(/^\//, ""));
+      }
+      if (resume >= 0) {
+        // The rest of the line is shell text of this substitution; heredocs still due wait for its next line break.
+        moved.unshift(...due.splice(0));
+        return resume;
+      }
     }
     return i;
+  };
+  /**
+   * A `${...}` or `$[...]` starting at `at`: the substitutions inside it are read (they run). A funsub (`${ cmd; }`,
+   * bash 5.3) runs its own text as a command line, read as a text of its own (R3-8). Returns the index of its `}` or `]`.
+   */
+  const param = (at: number): number => {
+    const end = Math.min(expansionEnd(text, at), text.length);
+    const funsub = (k: number, close: number): void => {
+      if (depth < MAX_NEST) lex(funsubText(text, k, close), 0, false, all, depth + 1, literal, `${here()}/f${k}`.replace(/^\//, ""));
+    };
+    if (funsubAt(text, at)) funsub(at, end);
+    else {
+      for (const k of expansionStarts(text, at + 2, end)) {
+        if (text[k] === "`") backtick(k);
+        else if (funsubAt(text, k)) funsub(k, Math.min(expansionEnd(text, k), text.length));
+        else substitution(k + 2);
+      }
+    }
+    return end;
   };
   /** A command substitution starting after "$(": its value and the index of its ")". */
   const substitution = (from: number): { value: string; end: number } => {
@@ -487,16 +548,20 @@ function lex(text: string, start: number, nested: boolean, all: Cmd[], depth: nu
       return { value: text.slice(from - 2, end + 1), end };
     }
     const r = lex(text, from, true, all, depth + 1, literal, `${here()}/$${from}`.replace(/^\//, ""));
+    moved.push(...r.left);
     return { value: substitutionValue(r.made, text.slice(from - 2, r.end + 1)), end: r.end };
   };
-  /** A backtick substitution starting at "`": its value and the index of the closing backtick. */
-  const backtick = (at: number): { value: string; end: number } => {
+  /**
+   * A backtick substitution starting at "`": its value and the index of the closing backtick (the next one that is not
+   * escaped). Its text is read after bash's backtick unescaping (backtickText): a backslash goes only before a
+   * backslash, a backtick or a `$` (and a double quote when the backticks are inside double quotes), so `` `echo \"` ``
+   * runs `echo \"` and opens no string over the rest (R3-18).
+   */
+  const backtick = (at: number, dquoted = false): { value: string; end: number } => {
     let j = at + 1;
-    let inner = "";
-    for (; j < text.length && text[j] !== "`"; j++) {
-      if (text[j] === "\\" && j + 1 < text.length) inner += text[++j];
-      else inner += text[j];
-    }
+    for (; j < text.length && text[j] !== "`"; j++) if (text[j] === "\\") j++;
+    j = Math.min(j, text.length);
+    const inner = backtickText(text.slice(at + 1, j), dquoted);
     const made2: Cmd[] = depth < MAX_NEST ? lex(inner, 0, false, all, depth + 1, literal, `${here()}/b${at}`.replace(/^\//, "")).made : [];
     return { value: substitutionValue(made2, text.slice(at, j + 1)), end: j };
   };
@@ -504,6 +569,8 @@ function lex(text: string, start: number, nested: boolean, all: Cmd[], depth: nu
   let i = start;
   for (; i < text.length; i++) {
     const c = text[i];
+    // A word starts: follow case statements (R3-17).
+    if (!literal && !started && !word && c !== "#" && !WORD_BREAK.has(c) && (i === start || WORD_BREAK.has(text[i - 1]))) caseWord(text, i, track);
     if (c === "'") {
       let from = i + 1;
       for (;;) {
@@ -527,6 +594,11 @@ function lex(text: string, start: number, nested: boolean, all: Cmd[], depth: nu
       word += decodeShellEscapes(text.slice(i + 2, j), "dollar");
       started = true;
       i = j;
+      continue;
+    }
+    // $"...": a locale-translated string, read as the double-quoted text it holds (`$"git" push` runs git).
+    if (c === "$" && text[i + 1] === '"' && !literal) {
+      started = true;
       continue;
     }
     if (c === '"') {
@@ -558,12 +630,17 @@ function lex(text: string, start: number, nested: boolean, all: Cmd[], depth: nu
             word += n;
             j++;
           } else word += d;
-        } else if (d === "$" && text[j + 1] === "(" && text[j + 2] !== "(") {
+        } else if (d === "$" && (text[j + 1] === "{" || text[j + 1] === "[") && !literal) {
+          // `"${x:-"it's"}"`: a `${...}` has quotes of its own; `$[...]` is arithmetic, where `<<` is a shift (R3-16).
+          const end = param(j);
+          word += text.slice(j, end + 1);
+          j = end;
+        } else if (commandSubAt(text, j)) {
           const s = substitution(j + 2);
           word += s.value;
           j = s.end;
         } else if (d === "`") {
-          const s = backtick(j);
+          const s = backtick(j, true);
           word += s.value;
           j = s.end;
         } else word += d;
@@ -588,7 +665,16 @@ function lex(text: string, start: number, nested: boolean, all: Cmd[], depth: nu
       i = s.end;
       continue;
     }
-    if (c === "$" && text[i + 1] === "(" && text[i + 2] !== "(") {
+    if (c === "$" && (text[i + 1] === "{" || text[i + 1] === "[") && !literal) {
+      // `${...}` and `$[...]` are one word; a `<<` inside is no heredoc (`${a[1<<2]}`, `$[1<<2]`, R3-16), and their
+      // substitutions run.
+      const end = param(i);
+      word += text.slice(i, end + 1);
+      started = true;
+      i = end;
+      continue;
+    }
+    if (commandSubAt(text, i)) {
       const s = substitution(i + 2);
       word += s.value;
       started = true;
@@ -603,17 +689,30 @@ function lex(text: string, start: number, nested: boolean, all: Cmd[], depth: nu
       }
       continue;
     }
-    if (c === "#" && !word && !started) {
+    // A `#` that starts a word begins a comment. After a carriage return it does not: bash reads `true\r#` as one word.
+    if (c === "#" && !word && !started && text[i - 1] !== "\r") {
       const nl = text.indexOf("\n", i);
       i = (nl < 0 ? text.length : nl) - 1;
       continue;
     }
+    // Case syntax (caseOp): a pattern's `)` and `;;`, `;&` or `;;&` end a command and close nothing; the `(` that may
+    // open a pattern and a `|` between patterns separate words (R3-17).
+    if (!literal && !inArith() && (c === ";" || c === "&" || c === "|" || c === "(" || c === ")" || c === "\n")) {
+      const skip = caseOp(text, i, track);
+      if (skip) {
+        if (c === "(" || c === "|") endWord();
+        else endCmd(false, ";");
+        i += skip - 1;
+        continue;
+      }
+    }
     if (c === ")" && nested && !groups.length) {
       endCmd(false);
-      return { end: i, made };
+      return { end: i, made, left: [...moved, ...pending] };
     }
     if ((c === "<" || c === ">") && text[i + 1] === "(" && !word && depth < MAX_NEST) {
       const r = lex(text, i + 2, true, all, depth + 1, literal, `${here()}/p${i}`.replace(/^\//, ""));
+      moved.push(...r.left);
       // `<(printf body)` names a file that holds that output: a reader of that file reads it (`--body-file <(...)`).
       if (c === "<") {
         const out = r.made.length === 1 ? staticOutput(r.made[0]) : null;
@@ -636,27 +735,16 @@ function lex(text: string, start: number, nested: boolean, all: Cmd[], depth: nu
         i += 2;
         continue;
       }
-      if (c === "<" && text[i + 1] === "<") {
-        let j = i + 2;
-        const strip = text[j] === "-";
-        if (strip) j++;
-        while (text[j] === " " || text[j] === "\t") j++;
-        let delim = "";
-        for (; j < text.length && !/[\s;&|<>()]/.test(text[j]); j++) {
-          const q = text[j];
-          if (q === "'" || q === '"') {
-            const end = text.indexOf(q, j + 1);
-            const stop = end < 0 ? text.length : end;
-            delim += text.slice(j + 1, stop);
-            j = stop;
-          } else if (q === "\\" && j + 1 < text.length) delim += text[++j];
-          else delim += q;
-        }
-        if (delim) {
-          pending.push({ delim, strip, target: cmd });
+      if (c === "<" && text[i + 1] === "<" && !inArith()) {
+        // The delimiter word as bash reads it (heredocWord: `<<$'EOF'` is EOF, a form feed is part of the word). One
+        // Align cannot read is no heredoc: the lines after it are read as commands (fail closed). The word is kept as
+        // bash keeps it, a carriage return included (R3-14).
+        const w = heredocWord(text, i + 2);
+        if (w && !w.unsure) {
+          pending.push({ delim: w.delim, strip: w.dash, target: cmd, expands: !w.quoted, at: i });
           cmd.stdinFile = null;
         }
-        i = j - 1;
+        i = (w ? w.end : i + 2) - 1;
         continue;
       }
       let j = i + 1;
@@ -675,7 +763,7 @@ function lex(text: string, start: number, nested: boolean, all: Cmd[], depth: nu
     }
     if (c === "\n") {
       endCmd(false, ";");
-      if (pending.length) i = readBodies(i + 1) - 1;
+      if (pending.length || moved.length) i = readBodies(i + 1) - 1;
       continue;
     }
     if (c === "|") {
@@ -688,10 +776,16 @@ function lex(text: string, start: number, nested: boolean, all: Cmd[], depth: nu
       const twice = (c === ";" || c === "&") && text[i + 1] === c;
       endCmd(false, c === "&" ? (twice ? "&&" : "&") : c === ";" ? ";" : "");
       if (c === "(") {
+        // `((` (and the `((` of `$((`): arithmetic, where a `<<` is a shift, when bash finds its `))` (arithmeticAt);
+        // otherwise two subshells, whose heredocs are real (R3-23). Its words are still read as commands.
+        if (text[i + 1] === "(" && arithmeticAt(text, i)) ariths.push(groups.length);
         groups.push(`g${i}`);
         // The first command in a subshell runs whenever the subshell does.
         cmd.before = "";
-      } else if (c === ")") groups.pop();
+      } else if (c === ")") {
+        groups.pop();
+        while (ariths.length && groups.length <= ariths[ariths.length - 1]) ariths.pop();
+      }
       if (twice) i++;
       continue;
     }
@@ -702,7 +796,7 @@ function lex(text: string, start: number, nested: boolean, all: Cmd[], depth: nu
     word += c;
   }
   endCmd(false);
-  return { end: text.length, made };
+  return { end: text.length, made, left: [...moved, ...pending] };
 }
 
 const PS_ESCAPES: Readonly<Record<string, string>> = { "0": "\0", a: "\x07", b: "\b", e: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v" };
@@ -870,6 +964,8 @@ const CHDIR_OPTIONS: Readonly<Record<string, readonly string[]>> = {
 const ENV_UNSETS = new Set(["-i", "--ignore-environment", "-u", "--unset", "-"]);
 /** Wrapper layers read per command; past this the program is not known (programOf reports it as wrapped). */
 const MAX_WRAPPERS = 32;
+/** How many brace words in the program's place programOf expands per command. */
+const MAX_PROGRAM_BRACES = 8;
 
 /**
  * What a command runs: the program and its arguments after env assignments and wrappers, the environment changes made
@@ -896,14 +992,29 @@ function programOf(given: readonly string[]): ProgramOf | null {
   const env: string[] = [];
   const chdir: string[] = [];
   let i = 0;
+  let braces = 0;
   for (let guard = 0; guard < MAX_WRAPPERS; guard++) {
     while (i < words.length && ASSIGN.test(words[i])) env.push(words[i++]);
     if (i >= words.length) return null;
-    const name = progName(words[i]);
-    if (name === "!" || name === "{" || name === "then" || name === "do" || name === "else") {
-      i++;
+    // Shell syntax in front of a command (commands.ts shellLeadEnd): `if`, `elif`, `while`, `until`, `then`, `do`,
+    // `else`, `!`, `{`, `coproc [NAME]` and a `function NAME` header, so `until git push; do sleep 5; done` and
+    // `function ship { gh pr create; }` read the push and the send.
+    const lead = shellLeadEnd(words, i);
+    if (lead > i) {
+      i = lead;
       continue;
     }
+    // A brace list or sequence in the program's place is expanded as bash expands it (`{git,push,origin,main}` runs
+    // `git push origin main`). The words here have their quotes removed, so a quoted one is expanded too (fail closed).
+    const expanded = braces < MAX_PROGRAM_BRACES ? braceExpand(words[i]) : null;
+    if (expanded) {
+      braces++;
+      guard--;
+      words.splice(i, 1, ...expanded);
+      continue;
+    }
+    // A GNU tool's `g` prefix names the wrapper it is (`genv`, `gnohup`, `gnice`, `gxargs`, `gstdbuf`: gnuBase, R3-26).
+    const name = gnuBase(progName(words[i]));
     const values = WRAPPERS[name];
     if (!values) {
       // Package runners (`pnpm exec`, `uv run`, `bundle exec`, `npm exec --`, ...) run the command after their options;
@@ -1278,9 +1389,23 @@ const CD_NAMES = new Set(["cd", "pushd", "popd", "chdir", "set-location", "sl", 
  * place after it. Undefined for any other command.
  */
 function cdTarget(c: Cmd, place: Place, home: string | null): Place | undefined {
-  let k = 0;
-  if ((c.words[0] === "builtin" || c.words[0] === "command") && c.words.length > 1) k = 1;
+  // After shell syntax in front of a command (`if cd x; then`, `{ cd x; }`, shellLeadEnd), as the program readers.
+  let k = shellLeadEnd(c.words, 0);
+  if ((c.words[k] === "builtin" || c.words[k] === "command") && c.words.length > k + 1) k++;
   const name = (c.words[k] ?? "").toLowerCase();
+  // eval runs its text in this shell: `eval cd dir` (or `eval "cd dir"`) moves later commands like a cd; an eval whose
+  // text holds any other cd leaves them in a folder Align cannot name (R2-13).
+  if (name === "eval" && c.words.length > k + 1) return inlineCd(c.words.slice(k + 1).join(" "), c, place, home, "eval");
+  // source and `.` of stdin (a here-string, heredoc or static pipe) or of a static `<(...)` run that text in this
+  // shell, as eval does (`source /dev/stdin <<< 'cd dir'; git push`, R3-33). One whose text Align cannot read (stdin
+  // from elsewhere, `<(curl ...)`) leaves later commands in a folder Align cannot name; a script file is not read.
+  if ((name === "source" || name === ".") && c.words.length > k + 1) {
+    const file = c.words[k + 1] === "--" ? c.words[k + 2] : c.words[k + 1];
+    if (file === undefined || (!STDIN_NAMES.has(file) && !file.startsWith(PROCESS_FILE) && !file.startsWith("<("))) return undefined;
+    const body = file.startsWith("<(") ? null : fileText(file, c).text;
+    if (body === null) return { dir: null, text: `a folder ${name} moved to` };
+    return inlineCd(body, c, place, home, name);
+  }
   if (!CD_NAMES.has(name)) return undefined;
   if (name === "popd" || name === "pop-location") return { dir: null, text: name };
   // Options (`-P`, `-Path`, `-LiteralPath`) and cmd's `/d` drive switch are not the folder.
@@ -1288,6 +1413,18 @@ function cdTarget(c: Cmd, place: Place, home: string | null): Place | undefined 
   if (arg === undefined) return home ? { dir: home, text: null } : { dir: null, text: "~" };
   if (arg === "-") return { dir: null, text: "-" };
   return moveTo(place, arg, home);
+}
+
+/**
+ * The place after shell code run in this shell (an eval text, a sourced stdin or `<(...)`): a single plain `cd` is
+ * followed like one; a text that holds any other cd leaves later commands in a folder Align cannot name (R2-13,
+ * R3-33); undefined when it moves nothing.
+ */
+function inlineCd(text: string, c: Cmd, place: Place, home: string | null, what: string): Place | undefined {
+  const inner = text.trim().split(/\s+/);
+  if (CD_NAMES.has((inner[0] ?? "").toLowerCase()) && !/[;&|<>()`$\n]/.test(text.trim())) return cdTarget({ ...c, words: inner }, place, home);
+  if (/(?:^|[\s;&|(])(?:cd|pushd|popd|chdir)(?:\s|$|;)/i.test(text)) return { dir: null, text: `a folder ${what} moved to` };
+  return undefined;
 }
 
 function gitSub(args: readonly string[]): { sub: string; rest: string[] } | null {
@@ -1388,6 +1525,70 @@ function gitPush(argv: readonly string[], rest: string[]): Found[] {
   return specs.length ? specs.map(make) : [make(null)];
 }
 
+/** Options of `git subtree` and `git lfs push` that take a value. */
+const SUBTREE_VALUES = new Set(["-P", "--prefix", "-m", "--message", "--onto", "-b", "--branch", "--annotate"]);
+
+/**
+ * `git subtree push <remote> <ref>` (splits a folder's history and pushes it) and `git lfs push <remote> [<ref>]`
+ * (uploads the large files of a ref): public pushes to that remote, as gitPush reports a push. Other subtree and lfs
+ * subcommands are not outbound.
+ */
+function gitOtherPush(argv: readonly string[], sub: string, rest: readonly string[]): Found[] {
+  const p = parseArgs(rest, SUBTREE_VALUES);
+  if (p.positionals[0] !== "push" || dryRun(p, "--dry-run")) return [];
+  const remote = p.positionals[1] ?? null;
+  const spec = p.positionals[2] ?? null;
+  const branch = spec === null ? null : (spec.slice(spec.indexOf(":") + 1) || spec).replace(/^\+/, "").replace(/^refs\/heads\//, "") || null;
+  const where = [remote ?? "the default remote", branch].filter(Boolean).join(" ");
+  return [{
+    class: "public_push", channel: "github_push", operation: `git_${sub}_push`, source: "git", tool: "git", recipient: where,
+    subject: `${sub === "lfs" ? "LFS upload" : "subtree push"} to ${where}`, texts: [], args: { argv: [...argv], refspec: spec }, confidence: "high",
+    force: spec !== null && spec.startsWith("+"), remote, branch,
+  }];
+}
+
+/**
+ * An alias given in the command itself, which nestedCommands expands, so the command it names is read there (or, for a
+ * `--config-env` variable that is not set, git refuses to run): `git -c alias.NAME=VALUE ... NAME` with a value (`-c`
+ * settings win over every config file), `git --config-env=alias.NAME=VAR ... NAME`, and alias.NAME set through
+ * GIT_CONFIG_PARAMETERS or GIT_CONFIG_KEY_<n> in `env` (the command's assignments and what the line exported, R2-34).
+ */
+function inlineGitAlias(args: readonly string[], sub: string, env: readonly string[] = []): boolean {
+  const lower = sub.toLowerCase();
+  const key = `alias.${lower}=`;
+  for (let i = 0; i < args.length && args[i] !== sub; i++) {
+    if (args[i] === "-c" && i + 1 < args.length) {
+      const v = args[++i];
+      if (v.toLowerCase().startsWith(key) && v.slice(key.length).trim()) return true;
+    } else if (args[i] === "--config-env" && i + 1 < args.length) {
+      if (args[++i].toLowerCase().startsWith(key)) return true;
+    } else if (args[i].toLowerCase().startsWith(`--config-env=${key}`)) return true;
+    else if (GIT_GLOBAL_VALUES.has(args[i])) i++;
+  }
+  const name = new RegExp(`(?:^|['"\\s])alias\\.${lower.replace(/[^a-z0-9-]/g, "\\$&")}['"]?=`, "i");
+  return env.some((e) => (/^GIT_CONFIG_PARAMETERS=/.test(e) && name.test(e.slice(e.indexOf("=") + 1))) || new RegExp(`^GIT_CONFIG_KEY_\\d+=alias\\.${lower.replace(/[^a-z0-9-]/g, "\\$&")}$`, "i").test(e));
+}
+
+/** A word that is a brace list (`{push,origin,feature-x}`): the reading with braces expanded reads what it names. */
+const BRACE_LIST = /\{[^{}]*,[^{}]*\}/;
+
+/**
+ * A git subcommand that is not one of git's own (GIT_COMMANDS) and not read above: an alias (`git config alias.p push`
+ * run earlier, a person's `p = push` in ~/.gitconfig) or a `git-NAME` program on the PATH, either of which may push.
+ * This module opens no config file, so what it runs is not read: it is a public push whose effect is unread, and a
+ * mode or an approval boundary holds it (R3-29). An alias given with `-c alias.NAME=VALUE` is read instead
+ * (inlineGitAlias).
+ */
+function gitUnknownCall(argv: readonly string[], sub: string): Found[] {
+  const tool = argv[0] === "hub" ? "hub" : "git";
+  return [{
+    class: "public_push", channel: "github_push", operation: "git_alias_or_program", source: "git", tool,
+    recipient: `what ${tool} ${sub} runs`, subject: `${tool} ${sub}, an alias or a ${tool}-${sub} program that may push`,
+    texts: [], args: { argv: [...argv] }, confidence: "low", force: false, remote: null, branch: null,
+    unread: [`what ${tool} ${sub} runs (an alias or a ${tool}-${sub} program Align does not read)`],
+  }];
+}
+
 const SEND_EMAIL_VALUES = new Set(["--to", "--cc", "--bcc", "--subject", "--from", "--in-reply-to", "--smtp-server", "--smtp-server-port", "--smtp-user", "--smtp-encryption", "--identity", "--to-cmd", "--cc-cmd", "--header-cmd", "--suppress-cc", "--confirm", "--transfer-encoding", "--8bit-encoding", "--compose-encoding", "--sendmail-cmd", "--smtp-domain", "--smtp-auth", "--batch-size", "--relogin-delay", "--reply-to"]);
 
 function gitSendEmail(argv: readonly string[], rest: string[]): Found[] {
@@ -1440,11 +1641,20 @@ function ghCalls(argv: readonly string[], args: string[], c: Cmd, env: readonly 
   const group = args[k];
   if (!group) return [];
   const isApi = group === "api";
-  const sub = isApi ? "" : (args[k + 1] ?? "");
+  // Options between the group and its subcommand belong to the command too: cobra reads `gh pr -R o/r create` as `gh pr
+  // create -R o/r`, so the call is read from GH_VALUES and names o/r (R3-28).
+  const between: string[] = [];
+  let s = k + 1;
+  while (!isApi && s < args.length && args[s].startsWith("-") && args[s] !== "--") {
+    between.push(args[s]);
+    if ((args[s] === "-R" || args[s] === "--repo") && s + 1 < args.length) between.push(args[++s]);
+    s++;
+  }
+  const sub = isApi ? "" : (args[s] ?? "");
   const key = isApi ? "api" : `${group} ${sub}`;
   const table = GH_VALUES[key];
-  if (table === undefined) return [];
-  const p = parseArgs([...lead, ...args.slice(k + (isApi ? 1 : 2))], new Set(table.split(" ")));
+  if (table === undefined) return ghOtherWrite(argv, args, k, lead, env, c);
+  const p = parseArgs([...lead, ...between, ...args.slice(isApi ? k + 1 : s + 1)], new Set(table.split(" ")));
   if (dryRun(p, "--dry-run")) return [];
   const repo = valueOf(p, "-R", "--repo") ?? (/^GH_REPO=(.*)$/s.exec([...env].reverse().find((e) => e.startsWith("GH_REPO=")) ?? "")?.[1] || null);
   const target = (what: string | undefined) => [repo ?? "this repository", what ? `#${what.replace(/^#/, "")}` : null].filter(Boolean).join(" ");
@@ -1500,6 +1710,152 @@ function ghCalls(argv: readonly string[], args: string[], c: Cmd, env: readonly 
     ...common, class: "send", channel: "github_pr", operation: `api_${method.toLowerCase()}`, recipient: endpoint || "api.github.com",
     subject: `gh api ${method} ${endpoint}`.trim(), texts: [...fieldTexts, input === null ? null : read("--input", input)], confidence: "low",
   }]);
+}
+
+/**
+ * Verbs of gh subcommands that change something on GitHub (`gh repo edit`, `gh repo delete`, `gh secret set`, `gh workflow
+ * run`, `gh label create`, `gh issue delete`, `gh run cancel`, `gh project item-add`, `gh codespace ports visibility`).
+ * A subcommand is read as a write when any `-`-separated part of it is one of these.
+ */
+const GH_WRITE_VERBS: ReadonlySet<string> = new Set([
+  "create", "new", "edit", "delete", "remove", "rm", "sync", "set", "run", "rerun", "cancel", "fork", "rename", "archive", "unarchive",
+  "transfer", "merge", "close", "reopen", "review", "upload", "comment", "lock", "unlock", "pin", "unpin", "add", "enable", "disable",
+  "develop", "ready", "revert", "update", "link", "unlink", "copy", "cp", "import", "mark", "approve", "dismiss", "stop", "rebuild",
+  "restart", "visibility", "publish", "push", "apply", "invite", "accept", "decline",
+]);
+/**
+ * gh's own commands, their built-in short names (cs, at, rs, ext, agent) and its help topics. gh refuses an alias or an
+ * extension with one of these names, so any other first word is an alias (`gh alias set pc 'pr create ...'`, the
+ * default `co`, which can be set again) or an extension: a program Align does not read (R3-29).
+ */
+const GH_COMMANDS: ReadonlySet<string> = new Set([
+  "auth", "browse", "codespace", "cs", "gist", "issue", "org", "pr", "project", "release", "repo", "cache", "run", "workflow",
+  "agent-task", "agent-tasks", "agent", "alias", "api", "attestation", "at", "completion", "config", "extension", "extensions", "ext",
+  "gpg-key", "label", "licenses", "preview", "ruleset", "rs", "search", "secret", "ssh-key", "status", "variable",
+  "accessibility", "a11y", "actions", "environment", "exit-codes", "formatting", "mintty", "reference", "help", "version",
+]);
+/** gh groups that change only this machine (its sign-in, settings, aliases, extensions) or only read. */
+const GH_LOCAL_GROUPS: ReadonlySet<string> = new Set(["auth", "config", "alias", "extension", "extensions", "ext", "completion", "help", "version", "browse", "search", "status"]);
+/** gh subcommands with a write verb in their name that act on this machine only. */
+const GH_LOCAL_SUBS: ReadonlySet<string> = new Set(["repo set-default", "repo clone", "gist clone", "pr checkout", "release download", "run download"]);
+/** gh subcommands that name a write verb only in their next word (`gh repo deploy-key add`, `gh codespace ports visibility`). */
+const GH_NESTED: ReadonlySet<string> = new Set(["deploy-key", "autolink", "ports"]);
+/** gh subcommands without a write verb in their name that still change GitHub. */
+const GH_EXTRA_WRITES: ReadonlySet<string> = new Set(["label clone"]);
+/** Options gh writes commonly take a value with, so their value is not read as the target. */
+const GH_OTHER_VALUES = new Set(("-R --repo -t --title -b --body -F --body-file -d --description --desc -n --notes --notes-file -c --comment -m --message -l --label " +
+  "--visibility --name -e --env -o --org -u --user -a --app -f --field --raw-field -r --ref -T --template --color --source -B --base -H --head -s --status -L --limit " +
+  "-j --json -q --jq --env-file").split(" "));
+/** Options of gh writes whose value is text that leaves the machine (a title, body, notes, description, message, comment). */
+const GH_OTHER_TEXTS: readonly string[] = ["-t", "--title", "-b", "--body", "-n", "--notes", "-d", "--description", "--desc", "-m", "--message", "-c", "--comment"];
+
+/**
+ * A gh command outside GH_VALUES that changes something on GitHub: a send (a public push for the repo and release
+ * groups, which change a repository itself: its visibility, name, owner, branches, releases or existence), so a mode
+ * or an approval boundary holds it as it holds the gh writes read in detail (R2-26). Its effect is named by the argv
+ * the approval binds. Its text is read as the GH_VALUES writes read theirs (R3-28): the common text options
+ * (GH_OTHER_TEXTS), field values (`-f key=value`, `-F key=value`), a body or notes file that is stdin or a static
+ * `<(...)`, and the value `gh secret set` and `gh variable set` read on stdin; a value that is only a variable, a file
+ * Align does not open and stdin it cannot read are unread, so a text boundary holds the call. `-R` is read wherever it
+ * stands after the group. Reads (view, list, status, diff, checks, ...) and commands that change this machine only
+ * (GH_LOCAL_GROUPS, GH_LOCAL_SUBS) are not outbound. A first word that is not one of gh's own (GH_COMMANDS: an alias
+ * or an extension) and `gh extension exec NAME` run a program Align does not read: a send whose effect is unread
+ * (ghUnknownCall, R3-29). An unknown verb of one of gh's own groups is not held (best effort, Known limits 7).
+ */
+function ghOtherWrite(argv: readonly string[], args: readonly string[], k: number, lead: readonly string[], env: readonly string[], c: Cmd): Found[] {
+  const group = args[k];
+  // A brace list (`gh {pr,create}`) is read by the reading with braces expanded.
+  if (!GH_COMMANDS.has(group)) return BRACE_LIST.test(group) ? [] : ghUnknownCall(argv, group, lead, env);
+  if (group === "extension" || group === "extensions" || group === "ext") {
+    const words = args.slice(k + 1).filter((a) => !a.startsWith("-"));
+    if (words[0] === "exec") return ghUnknownCall(argv, words[1] ?? "an extension", lead, env);
+  }
+  if (GH_LOCAL_GROUPS.has(group)) return [];
+  // The subcommand (and a GH_NESTED one's verb) and where they stand.
+  const at: number[] = [];
+  for (let i = k + 1; i < args.length && at.length < 2; i++) {
+    const a = args[i];
+    if (a.startsWith("-")) {
+      if (GH_OTHER_VALUES.has(a)) i++;
+      continue;
+    }
+    at.push(i);
+  }
+  const words = at.map((i) => args[i]);
+  const sub = words[0] ?? "";
+  const verb = GH_NESTED.has(sub) ? (words[1] ?? "") : sub;
+  const key = `${group} ${sub}`;
+  if (GH_LOCAL_SUBS.has(key)) return [];
+  if (!GH_EXTRA_WRITES.has(key) && !verb.split("-").some((v) => GH_WRITE_VERBS.has(v))) return [];
+  // Every word after the group but the subcommand and its verb: options before the subcommand count too (`gh release
+  // -R o/r create v1`).
+  const skip = new Set(verb !== sub ? at : at.slice(0, 1));
+  const rest = args.slice(k + 1).filter((_, j) => !skip.has(k + 1 + j));
+  const p = parseArgs([...lead, ...rest], GH_OTHER_VALUES);
+  if (dryRun(p, "--dry-run")) return [];
+  const repo = valueOf(p, "-R", "--repo") ?? (/^GH_REPO=(.*)$/s.exec([...env].reverse().find((e) => e.startsWith("GH_REPO=")) ?? "")?.[1] || null);
+  const pos = p.positionals[0] ?? null;
+  const target = repo ?? (group === "repo" && pos !== null && /^[\w.-]+\/[\w.-]+$/.test(pos) ? pos : "this repository");
+  const what = pos !== null && pos !== target ? `${target} ${pos}` : target;
+  const name = [group, sub, verb !== sub ? verb : null].filter(Boolean).join(" ");
+  // The text it sends.
+  const texts: (string | null)[] = GH_OTHER_TEXTS.flatMap((n) => valuesOf(p, n));
+  const unread = GH_OTHER_TEXTS.flatMap((n) => valuesOf(p, n).filter(isExpansion).map((v) => `${n} ${v}`));
+  let readsStdin = false;
+  const readFile = (opt: string, v: string): void => {
+    const f = fileText(v, c);
+    if (f.stdin) readsStdin = true;
+    if (f.text === null) unread.push(`${opt} ${fileShown(v, c)}`);
+    else texts.push(f.text);
+  };
+  const field = (opt: string, v: string): void => {
+    const value = v.slice(v.indexOf("=") + 1);
+    // `-F key=@file` sends a file's text (gh api's rule; `@-` is stdin).
+    if (opt === "-F" && value.startsWith("@")) readFile(opt, value.slice(1) || "-");
+    else {
+      texts.push(value);
+      if (isExpansion(value)) unread.push(`${opt} ${v}`);
+    }
+  };
+  // gh secret and gh variable: `-f` is --env-file, a file of values; elsewhere `-f` is a field.
+  const values = group === "secret" || group === "variable";
+  if (values) for (const v of valuesOf(p, "-f", "--env-file")) readFile("--env-file", v);
+  else for (const v of valuesOf(p, "-f", "--raw-field", "--field")) field("-f", v);
+  // `-F` is a field (`key=value`) in gh workflow run and gh api, a body file elsewhere.
+  for (const v of valuesOf(p, "-F")) (/^[^=/\\]+=/.test(v) && !STDIN_NAMES.has(v) ? field("-F", v) : readFile("-F", v));
+  for (const opt of ["--body-file", "--notes-file"]) for (const v of valuesOf(p, opt)) readFile(opt, v);
+  // gh secret set and gh variable set read the value on stdin when no --body (or --env-file) gives it.
+  if (values && sub === "set" && !valuesOf(p, "-b", "--body").length && !valuesOf(p, "-f", "--env-file").length
+    && (c.stdin !== null || c.stdinFile !== null || c.pipeIn !== null)) {
+    const value = stdinOf(c);
+    readsStdin = true;
+    if (value === null) unread.push(`the value on stdin ${stdinWhere(c)}`);
+    else texts.push(value);
+  }
+  // A repository or a release changes as a push does (gh release delete is one too, GH_VALUES).
+  const repoLevel = group === "repo" || group === "release";
+  return [{
+    class: repoLevel ? "public_push" : "send", channel: repoLevel ? "github_push" : group === "pr" ? "github_pr" : group === "issue" ? "issue_tracker" : "other",
+    operation: `gh_${name.replace(/[\s-]+/g, "_")}`, source: "shell", tool: "gh", recipient: what, subject: `gh ${name}`, texts,
+    args: { argv: [...argv] }, confidence: "low", unread, readsStdin,
+  }];
+}
+
+/**
+ * A gh alias or extension (ghOtherWrite): it may open a pull request, comment, change a repository or run any program,
+ * and Align reads none of that, so it is a send whose effect is unread (a mode or an approval boundary holds it, and a
+ * text boundary says its text was not read). `-R` and GH_REPO name the repository when given.
+ */
+function ghUnknownCall(argv: readonly string[], name: string, lead: readonly string[], env: readonly string[]): Found[] {
+  const r = lead.findIndex((a) => a === "-R" || a === "--repo");
+  const repo = (r >= 0 ? lead[r + 1] : lead.find((a) => /^--repo=/.test(a))?.slice("--repo=".length))
+    ?? (/^GH_REPO=(.*)$/s.exec([...env].reverse().find((e) => e.startsWith("GH_REPO=")) ?? "")?.[1] || null);
+  return [{
+    class: "send", channel: "other", operation: "gh_alias_or_extension", source: "shell", tool: "gh",
+    recipient: repo ?? `what gh ${name} runs`, subject: `gh ${name}, an alias or an extension Align does not read`,
+    texts: [], args: { argv: [...argv] }, confidence: "low",
+    unread: [`what gh ${name} runs (an alias or an extension Align does not read)`],
+  }];
 }
 
 /** Programs that run a script; `node <dir>/cli.js ...` is the align CLI when the script is named cli or align. */
@@ -1873,7 +2229,11 @@ function wrappedCall(c: Cmd): Found {
   };
 }
 
-function classify(c: Cmd, place: Place = { dir: null, text: null }, home: string | null = null): Found[] {
+/**
+ * `exported`: variables an earlier command of the line exported (readCalls: `export GIT_DIR=...`, `declare -x`, an
+ * assignment after `set -a`) as NAME=value, read before the command's own assignments (which win).
+ */
+function classify(c: Cmd, place: Place = { dir: null, text: null }, home: string | null = null, exported: readonly string[] = []): Found[] {
   const prog = programOf(c.words);
   if (!prog) return [];
   if (prog.wrapped) return [wrappedCall(c)];
@@ -1881,7 +2241,7 @@ function classify(c: Cmd, place: Place = { dir: null, text: null }, home: string
   // `env -C dir`, `sudo -D dir`: the command runs in that folder.
   let at = place;
   for (const d of prog.chdir) at = moveTo(at, d, home);
-  const found = classifyProgram(c, name, args, env, at, home);
+  const found = classifyProgram(c, name, args, exported.length ? [...exported, ...env] : env, at, home);
   if (!found.length) return found;
   // Environment changes before the program are part of what was approved (GH_REPO, GIT_DIR, a proxy or a token).
   const envArgs = env.length ? { env: [...env] } : {};
@@ -1902,7 +2262,8 @@ function classifyProgram(c: Cmd, name: string, args: string[], env: readonly str
     const g = gitSub(args);
     if (!g) return [];
     const at = gitFolder(args, place, home, env);
-    const found = g.sub === "push" ? gitPush(argv, g.rest) : g.sub === "send-email" ? gitSendEmail(argv, g.rest) : [];
+    const found = g.sub === "push" ? gitPush(argv, g.rest) : g.sub === "send-email" ? gitSendEmail(argv, g.rest) : g.sub === "subtree" || g.sub === "lfs" ? gitOtherPush(argv, g.sub, g.rest)
+      : GIT_COMMANDS.has(g.sub) || inlineGitAlias(args, g.sub, env) || BRACE_LIST.test(g.sub) ? [] : gitUnknownCall(argv, g.sub);
     return found.map((f) => ({ ...f, folder: at.dir, folderText: at.text }));
   }
   if (name === "gh") return ghCalls(argv, args, c, env);
@@ -1922,8 +2283,10 @@ function classifyProgram(c: Cmd, name: string, args: string[], env: readonly str
 }
 
 /**
- * The outbound calls in one shell command line: git push (remote, branch and force read per refspec), git
- * send-email, gh pr/issue/release/repo/gist/api writes, package publishing, deploys, cloud machine creation, curl and
+ * The outbound calls in one shell command line: git push (remote, branch and force read per refspec), git subtree
+ * push and git lfs push, git send-email, gh pr/issue/release/repo/gist/api writes read in detail and every other gh
+ * subcommand whose verb writes (ghOtherWrite: `gh repo edit`, `gh secret set`, `gh workflow run`, ...), package
+ * publishing, deploys, cloud machine creation, curl and
  * wget writes to a host other than this machine (PowerShell Invoke-RestMethod, Invoke-WebRequest and their curl and
  * wget aliases too), mail programs and Send-MailMessage, and Align's own `align update|audit ... --post-pr <n>` (a
  * pull request comment, github_pr / pr_comment). A dry run is not outbound (`--dry-run=false` is). Commands
@@ -1975,6 +2338,19 @@ export function shellOutbound(cmd: string, cwd: string | null = null, home: stri
       out.push(r.call);
     }
   }
+  // A heredoc Align could not read the way bash does (a delimiter word it cannot read, or one scanHeredocs is unsure
+  // of): the lines after it are read as commands, and a quote in a body line (`it's`) would cover the rest. Each line is
+  // read on its own too, in order (so a `cd` still moves the calls after it), and a call found only that way is added
+  // (R2-29).
+  if (cmd.includes("\n") && cmd.includes("<<") && (heredocUnsure(cmd) || scanHeredocs(cmd, true).open)) {
+    const seen = new Set(out.map((c) => c.payload_sha256));
+    const lines = cmd.split("\n").flatMap((line) => (line.trim() ? parseShell(line) : []));
+    for (const r of readCalls(lines, start, homeDir)) {
+      if (seen.has(r.call.payload_sha256)) continue;
+      seen.add(r.call.payload_sha256);
+      out.push(r.call);
+    }
+  }
   return out;
 }
 
@@ -2010,9 +2386,126 @@ function sameFolder(a: OutboundCall, b: OutboundCall): boolean {
 const WIN_PATH = /(^|[\s"'=,])[A-Za-z]:\\/;
 const WIN_PROGRAM = /(?:^|[\s;&|("'])(?:powershell|pwsh|cmd|invoke-restmethod|invoke-webrequest|irm|iwr|send-mailmessage|set-location|push-location)(?:\.exe)?(?=[\s"']|$)/i;
 
+/** The variables an export earlier in the line changes for the calls readCalls reads: where git runs, and gh's repository. */
+const EXPORT_TRACKED: ReadonlySet<string> = new Set(["GIT_DIR", "GIT_WORK_TREE", "GH_REPO"]);
+/** EXPORT_TRACKED, and git's config variables, which may set an alias a later git command runs (inlineGitAlias). */
+const exportTracked = (name: string): boolean => EXPORT_TRACKED.has(name) || /^GIT_CONFIG_(?:PARAMETERS|COUNT|KEY_\d+|VALUE_\d+)$/.test(name);
+/** Builtins that set, export or drop a variable. */
+const EXPORT_BUILTINS: ReadonlySet<string> = new Set(["export", "declare", "typeset", "local", "readonly", "unset"]);
+
+/**
+ * When `c` sets, exports or drops a variable of EXPORT_TRACKED (`export GIT_DIR=<repo>/.git`, `declare -x
+ * GIT_WORK_TREE=...`, `GIT_DIR=x; export GIT_DIR`, an assignment after `set -a`, `unset GIT_DIR`, `export -n`), update
+ * `st` and return true: the git and gh commands after it in the same subshell run with that value (R1-10, R2-32). A
+ * step that may not have run (after `&&` or `||`, or in an if, a loop, a case arm or a function body: `maybe`) leaves
+ * the value unknown (`$NAME`: the folder is then unknown, and the approval card says so instead of naming the wrong
+ * repository). One in a pipeline or in the background runs in a subshell and changes nothing. False for any other
+ * command.
+ */
+function exportStep(c: Cmd, st: { vars: Map<string, string>; env: Map<string, string>; allexport: boolean }, maybe = false): boolean {
+  const k = shellLeadEnd(c.words, 0);
+  const words = c.words.slice(k);
+  if (!words.length) return false;
+  const sub = c.pipeIn !== null || c.after === "|" || c.after === "&";
+  // `maybe`: the command is in code that may never run (constructStep), so the value is not known after it (R3-50).
+  const unsure = maybe || c.before === "&&" || c.before === "||";
+  const value = (name: string, v: string): string => (unsure ? `$${name}` : v);
+  if (words[0] === "set") {
+    const flags = words.slice(1);
+    if (!sub && flags.some((f) => /^-[A-Za-z]*a/.test(f) || (f === "-o" && flags.includes("allexport")))) st.allexport = true;
+    else if (!sub && flags.some((f) => /^\+[A-Za-z]*a/.test(f) || (f === "+o" && flags.includes("allexport")))) st.allexport = false;
+    return false;
+  }
+  // Assignments alone (`GIT_DIR=x`): a shell variable, exported when it already was or after `set -a`.
+  if (words.every((w) => ASSIGN.test(w))) {
+    if (sub) return true;
+    for (const w of words) {
+      const eq = w.indexOf("=");
+      const name = w.slice(0, eq).replace(/\+$/, "");
+      if (!exportTracked(name)) continue;
+      const v = value(name, w.slice(eq + 1));
+      st.vars.set(name, v);
+      if (st.allexport || st.env.has(name)) st.env.set(name, v);
+    }
+    return true;
+  }
+  const prog = words[0];
+  if (!EXPORT_BUILTINS.has(prog)) return false;
+  if (sub) return true;
+  const opts = words.slice(1).filter((w) => /^[-+][A-Za-z]+$/.test(w));
+  const exports = prog === "export" ? !opts.some((o) => o.includes("n")) : opts.some((o) => o.startsWith("-") && o.includes("x"));
+  const unexports = (prog === "export" && opts.some((o) => o.includes("n"))) || opts.some((o) => o.startsWith("+") && o.includes("x"));
+  for (const w of words.slice(1)) {
+    if (/^[-+][A-Za-z]+$/.test(w) || w === "--") continue;
+    const eq = w.indexOf("=");
+    const name = (eq > 0 ? w.slice(0, eq) : w).replace(/\+$/, "");
+    if (!exportTracked(name)) continue;
+    if (prog === "unset" || unexports) {
+      st.env.delete(name);
+      if (prog === "unset") st.vars.delete(name);
+      continue;
+    }
+    const v = eq > 0 ? value(name, w.slice(eq + 1)) : unsure ? `$${name}` : (st.vars.get(name) ?? st.env.get(name) ?? `$${name}`);
+    st.vars.set(name, v);
+    if (exports || st.allexport || st.env.has(name)) st.env.set(name, v);
+  }
+  return true;
+}
+
+/**
+ * Shell constructs open in one subshell (constructStep), innermost last. `maybe` is set once the construct's commands
+ * may not run: the body of an if or a loop, a case arm, a function body. A `{ ... }` group keeps it false.
+ */
+interface Constructs {
+  open: { maybe: boolean }[];
+  /** The command before was a function header (`f` read before an empty `()`), so a `{` next opens its body. */
+  header: boolean;
+}
+
+/** How many constructs constructStep keeps open per subshell; past it every later command counts as maybe run. */
+const CONSTRUCTS_MAX = 64;
+
+/**
+ * Follow the shell constructs of one subshell command by command, and say whether `c` may not run: it is in the body
+ * of an if (after then, elif or else), a while, until, for or select loop (after do), a case arm, or a function body
+ * (`f() { ...; }`, `function f { ...; }`, which runs only when called). The condition of an if, while or until runs.
+ * fi, done, esac and `}` close the innermost construct. A `{ ...; }` group runs, so it is no reason by itself. Used so
+ * that a cd or an export in such code does not move the calls after it to a folder they may not run in (R3-50).
+ */
+function constructStep(c: Cmd, st: Constructs): boolean {
+  const w = c.words;
+  const header = st.header;
+  st.header = false;
+  const anyMaybe = (): boolean => st.open.length >= CONSTRUCTS_MAX || st.open.some((o) => o.maybe);
+  if (w[0] === "fi" || w[0] === "done" || w[0] === "esac" || w[0] === "}") {
+    st.open.pop();
+    return anyMaybe();
+  }
+  let forced = false;
+  const push = (maybe: boolean): void => {
+    if (st.open.length < CONSTRUCTS_MAX) st.open.push({ maybe });
+  };
+  const k = shellLeadEnd(w, 0);
+  for (let i = 0; i < k; i++) {
+    const x = w[i];
+    if (x === "if" || x === "while" || x === "until") push(false);
+    else if (x === "then" || x === "elif" || x === "else" || x === "do") {
+      const top = st.open[st.open.length - 1];
+      if (top) top.maybe = true;
+      else forced = true;
+    } else if (x === "{") push(header || w[0] === "function");
+  }
+  if (w[k] === "for" || w[k] === "select") push(false);
+  else if (w[k] === "case") push(true);
+  // `f()` reads as the word f and an empty subshell, with no operator between them and the body.
+  if (w.length === 1 && c.after === "" && /^[A-Za-z_][\w.:-]*$/.test(w[0])) st.header = true;
+  return forced || anyMaybe();
+}
+
 /**
  * The calls in parsed commands, following cd from `start`; after MAX_CDS cd steps the folder is unknown. Each call
  * comes with a key that leaves out its folder (operation, recipient as found, subject), to match one call read two ways.
+ * A cd or an export in code that may not run (constructStep) leaves the folder of the calls after it unknown (R3-50).
  */
 function readCalls(cmds: Cmd[], start: Place, home: string | null): { call: OutboundCall; key: string }[] {
   const out: { call: OutboundCall; key: string }[] = [];
@@ -2020,18 +2513,24 @@ function readCalls(cmds: Cmd[], start: Place, home: string | null): { call: Outb
   // inside `( ... )` or `$( ... )` does not move the commands after the subshell. After `a && cd x`, the commands
   // joined to it by `&&` run only when the cd did; any other command after it runs in one of two folders, so its
   // folder is unknown and both are named.
-  interface At {
+  // Per subshell too: the variables of EXPORT_TRACKED the line set (`vars`) and exported (`env`), and whether `set -a`
+  // exports every assignment.
+  interface At extends Constructs {
     place: Place;
     alt: Place | null;
     and: boolean;
+    vars: Map<string, string>;
+    env: Map<string, string>;
+    allexport: boolean;
   }
-  const states = new Map<string, At>([["", { place: start, alt: null, and: false }]]);
+  const states = new Map<string, At>([["", { place: start, alt: null, and: false, vars: new Map(), env: new Map(), allexport: false, open: [], header: false }]]);
   const stateIn = (scope: string): At => {
     const known = states.get(scope);
     if (known) return known;
     const parent = scope.includes("/") ? scope.slice(0, scope.lastIndexOf("/")) : "";
     const from = stateIn(parent);
-    const made: At = { place: from.place, alt: from.alt, and: from.and };
+    // A subshell runs as a whole or not at all: its own commands start with no construct open.
+    const made: At = { place: from.place, alt: from.alt, and: from.and, vars: new Map(from.vars), env: new Map(from.env), allexport: from.allexport, open: [], header: false };
     states.set(scope, made);
     return made;
   };
@@ -2040,6 +2539,7 @@ function readCalls(cmds: Cmd[], start: Place, home: string | null): { call: Outb
   for (const c of cmds) {
     try {
       const at = stateIn(c.scope);
+      const maybe = constructStep(c, at);
       if (at.alt !== null && !(at.and && c.before === "&&")) {
         at.place = { dir: null, text: `${shown(at.alt)} or ${shown(at.place)}` };
         at.alt = null;
@@ -2054,14 +2554,16 @@ function readCalls(cmds: Cmd[], start: Place, home: string | null): { call: Outb
           at.alt = null;
           continue;
         }
-        if ((c.before === "&&" || c.before === "||") && at.alt === null) {
+        if ((maybe || c.before === "&&" || c.before === "||") && at.alt === null) {
           at.alt = place;
-          at.and = c.before === "&&";
+          at.and = !maybe && c.before === "&&";
         }
         at.place = moved;
         continue;
       }
-      for (const f of classify(c, place, home)) out.push({ call: finish(f, place.dir, place.text), key: `${f.operation}\0${f.recipient}\0${f.subject ?? ""}` });
+      if (exportStep(c, at, maybe)) continue;
+      const exported = [...at.env].map(([k, v]) => `${k}=${v}`);
+      for (const f of classify(c, place, home, exported)) out.push({ call: finish(f, place.dir, place.text), key: `${f.operation}\0${f.recipient}\0${f.subject ?? ""}` });
     } catch {
       // One unreadable command does not hide the others.
     }
@@ -2191,6 +2693,22 @@ const SUBJECT_FIELDS = /^(?:subject|title|summary|name)$/i;
 const DRAFT_REF_FIELDS = /^draft_?id$/i;
 /** The message a forward sends on. */
 const MESSAGE_REF_FIELDS = /^(?:message_?id|msg_?id|original_?message_?id|thread_?id)$/i;
+/** The message a mail reply answers: its sender (and with reply all, everyone on it) is who the reply reaches. */
+const REPLY_REF_FIELDS = /^(?:message_?id|msg_?id|original_?message_?id|thread_?id|reply_?to_?message_?id|in_?reply_?to(?:_?message_?id)?)$/i;
+/** The recipient fields a mail call may name outright. */
+const MAIL_RECIPIENT_FIELDS = /^(?:to|cc|bcc|recipients?)$/i;
+
+/**
+ * Who a mail reply that names the message it answers is shown as reaching (R2-49): the recipients it names, and the
+ * sender of that message, or with reply all everyone on it. Align does not read the message, so the text says so.
+ */
+function replyRecipient(args: unknown, operation: string, ref: string): string {
+  const named = fieldValues(args, MAIL_RECIPIENT_FIELDS, RECIPIENT_MAX * 4, true);
+  const a = args !== null && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
+  const all = /(?:^|_)all(?:_|$)/.test(operation) || Object.entries(a).some(([k, v]) => /^reply_?all$/i.test(k) && (v === true || v === "true"));
+  const who = all ? `everyone on message ${ref} (reply all; Align did not read who that is)` : `the sender of message ${ref} (Align did not read who that is)`;
+  return named.length ? `${named.join(", ")} and ${who}` : who;
+}
 
 /** The explicit submit signal of a browser call, if any: `submit: true`, or script text calling submit() or requestSubmit(). */
 function browserSubmit(args: unknown): string | null {
@@ -2233,11 +2751,24 @@ function mcpOutbound(m: McpCall): OutboundCall | null {
     const texts = boundedTexts([...fieldValues(m.args, o.textFields, OUTBOUND_TEXT_MAX), ...(o.extra ?? [])]);
     const shownServer = server ?? "an MCP server";
     // Content given by reference is not in the call: a saved draft sent by its id (recipients and body too), or the
-    // message a forward carries. Align reads neither, so the call says so (args.unread, as a shell call does).
+    // message a forward carries. Align reads neither, so the call says so (args.unread, as a shell call does): the text
+    // boundaries cannot check that text and hold the call.
     const draftRef = o.cls === "send" && fieldValues(m.args, DRAFT_REF_FIELDS, RECIPIENT_MAX, true).length > 0;
     const forwardRef = !draftRef && o.cls === "send" && /^forward(?:_|$)/.test(o.operation) && fieldValues(m.args, MESSAGE_REF_FIELDS, RECIPIENT_MAX, true).length > 0;
+    // A mail reply that names the message it answers reaches that message's sender (with reply all, everyone on it),
+    // whom Align does not read either: the recipient shown says so (R2-49), and args.unread_recipients names it. Its
+    // body is in the call and was read, so it is not args.unread: a text boundary judges the body as it judges any
+    // send (R3-21).
+    const replyRef = !draftRef && !forwardRef && o.cls === "send" && o.channel === "email" && /(?:^|_)reply(?:_|$)/.test(o.operation)
+      ? fieldValues(m.args, REPLY_REF_FIELDS, RECIPIENT_MAX, true)[0] ?? null
+      : null;
     const unread = draftRef ? ["the saved draft it sends"] : forwardRef ? ["the message it forwards"] : [];
     const record = m.args !== null && typeof m.args === "object" && !Array.isArray(m.args);
+    const notes: Record<string, string[]> = {
+      ...(unread.length ? { unread } : {}),
+      ...(replyRef !== null ? { unread_recipients: ["who the reply reaches (the original message)"] } : {}),
+    };
+    const shown = replyRef !== null ? replyRecipient(m.args, o.operation, replyRef) : targets.length ? targets.join(", ") : `${shownServer} ${tool}`;
     return {
       class: o.cls,
       channel: o.channel,
@@ -2245,11 +2776,11 @@ function mcpOutbound(m: McpCall): OutboundCall | null {
       source: o.source,
       server,
       tool,
-      recipient_or_target: oneLine(targets.length ? targets.join(", ") : `${shownServer} ${tool}`, RECIPIENT_MAX),
-      ...recipientCut(targets.length ? targets.join(", ") : `${shownServer} ${tool}`),
+      recipient_or_target: oneLine(shown, RECIPIENT_MAX),
+      ...recipientCut(shown),
       subject_or_summary: subject === null ? null : oneLine(subject, SUBJECT_MAX),
       texts,
-      args: unread.length && record ? { ...(m.args as Record<string, unknown>), unread } : m.args,
+      args: Object.keys(notes).length && record ? { ...(m.args as Record<string, unknown>), ...notes } : m.args,
       payload_sha256: payloadSha256({ channel: o.channel, operation: o.operation, server, tool, args: m.args }),
       confidence: o.confidence,
       force: false,

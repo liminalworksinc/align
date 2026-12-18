@@ -16,7 +16,7 @@ import type { OutboundCall } from "../../src/supervision/engine/outbound.ts";
 import { callTool } from "../../src/supervision/mcp/server.ts";
 import { supervise } from "../../src/supervision/cli.ts";
 import { CALL_PAUSE_TEXT as PAUSE_TS_TEXT, localPauseReason, pauseFile } from "../../src/supervision/pause.ts";
-import { recordConfirmation, type RelaxRequest } from "../../src/supervision/engine/confirm.ts";
+import { RELAX_FRESH_MS, recordConfirmation, type RelaxRequest } from "../../src/supervision/engine/confirm.ts";
 import { applyRelaxAction, pausedAllSha256, relaxRequestFor } from "../../src/supervision/engine/relax.ts";
 import { MC_T0, fakeApprovalPort, fakeVerifier, seedEvent, seedSession } from "./mc-support/fixtures.ts";
 import { handleHook, parseHookInput, type HookInput } from "../../src/supervision/hooks/handler.ts";
@@ -396,6 +396,31 @@ test("call off and resume-all through applyRelaxAction need the person's fleet_r
   for (const id of again) assert.equal(stateOf(db, id).pause_origin, "fleet_all", id);
 });
 
+test("a fleet_resume approval older than RELAX_FRESH_MS ends no call and resumes nothing, for call off and resume-all (R1-41)", posixOnly, async () => {
+  const { db, home } = fleetFixture();
+  const V = fakeVerifier();
+  const by = (confirmation_id: string) => ({ confirmation_id, actor: "human_cli" as const, via: null });
+  const off = { kind: "fleet_resume" as const, scope: "call_off" as const };
+  const heavy = callOn(db, home, NOW, "human_cli").paused;
+  assert.ok(heavy.length > 0);
+  const hc = await confirmed(db, relaxRequestFor(db, off, NOW + MIN), NOW + MIN);
+  const TOO_OLD = { ok: false, status: 409, error: "That approval is too old to use. Approve again." };
+  assert.deepEqual(applyRelaxAction(db, home, V, off, by(hc), NOW + MIN + RELAX_FRESH_MS + 1), TOO_OLD);
+  assert.equal(readFleet(db).on_a_call, true, "the call stays on");
+  for (const id of heavy) assert.equal(stateOf(db, id).pause_origin, "on_a_call", id);
+  assert.equal(db.prepare("SELECT bound_to FROM human_confirmations WHERE confirmation_id = ?").get(hc)!.bound_to, null, "the old approval is not spent");
+  // At the edge of the window it still works.
+  assert.equal(applyRelaxAction(db, home, V, off, by(hc), NOW + MIN + RELAX_FRESH_MS).ok, true);
+
+  const all = pauseAll(db, home, NOW + 10 * MIN, "human_cli");
+  assert.ok(all.length > 0);
+  const resume = { kind: "fleet_resume" as const, scope: "resume_all" as const };
+  const hcAll = await confirmed(db, relaxRequestFor(db, resume, NOW + 10 * MIN), NOW + 10 * MIN);
+  assert.deepEqual(applyRelaxAction(db, home, V, resume, by(hcAll), NOW + 10 * MIN + RELAX_FRESH_MS + 1), TOO_OLD);
+  for (const id of all) assert.equal(stateOf(db, id).pause_origin, "fleet_all", id);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE pause_origin = 'fleet_all'").get()!.n, all.length, "nothing resumed");
+});
+
 test("the call-off statement counts the sessions call off resumes: a session paused again by hand during the call is not counted", posixOnly, async () => {
   const { db, home } = fleetFixture();
   const V = fakeVerifier();
@@ -516,6 +541,19 @@ test("isNetworkHeavyCommand: pushes, fetches, installs, downloads and remote she
   for (const cmd of light) assert.equal(isNetworkHeavyCommand(cmd), false, cmd);
   assert.equal(isNetworkHeavyCommand(null), false);
   assert.equal(isNetworkHeavyCommand("x".repeat(200_000)), false, "a huge line is read up to the cap and does not throw");
+});
+
+test("isNetworkHeavyCommand on Windows: backslash paths, quoted paths with spaces, the & call operator, and .exe, .cmd, .bat and .ps1 programs", () => {
+  const heavy = [
+    "C:\\Python312\\Scripts\\pip.exe install torch", "C:/Python312/Scripts/pip.exe install torch", "npm.cmd install", "pnpm.cmd install", "yarn.cmd",
+    "yarn.bat add synthetic-lib", "pip.ps1 install synthetic-package", "\"C:\\Program Files\\Docker\\docker.exe\" pull ubuntu",
+    "& \"C:\\Program Files\\Docker\\docker.exe\" pull ubuntu", "C:\\Windows\\System32\\curl.exe https://example.test", "CURL.EXE https://example.test",
+    "\"C:\\Program Files\\Git\\cmd\\git.exe\" push origin main", "git.bat push", "C:\\tools\\GIT.EXE fetch origin",
+  ];
+  for (const cmd of heavy) assert.equal(isNetworkHeavyCommand(cmd), true, cmd);
+  assert.equal(isNetworkHeavyCall([{ kind: "shell", target: "C:\\Python312\\Scripts\\pip.exe install torch" }]), true);
+  const light = ["npm.cmd test", "\"C:\\Program Files\\Docker\\docker.exe\" ps", "C:\\tools\\pip.exe list", "C:\\tools\\curl-notes.txt.cmd x", "git.exe status"];
+  for (const cmd of light) assert.equal(isNetworkHeavyCommand(cmd), false, cmd);
 });
 
 test("isNetworkHeavyCall: shell items, browser MCP calls, and pushes or deploys the outbound reader found", () => {

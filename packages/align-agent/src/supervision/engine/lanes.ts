@@ -34,14 +34,15 @@
 //     in the lane, so the B7 text ("... Work on your leased files or request handoff.") is kept for that case too
 //     (decided in the PR 4 chain build; the tests pin the exact text).
 //
-// Known limits (for PLAN "Known limits" and the PR 6 docs):
+// Known limits (PLAN "Known limits" 19 and the README's "What Align cannot stop", R3-68):
 //   - Paths are compared as text: a hook does no realpath. Lanes store the folders createLane resolved (realpath), so a
 //     target named through a symlink (on macOS /var/... for /private/var/..., or a symlinked checkout) does not match
 //     and its lease is not enforced.
 //   - Leases are enforced by align-d only. They are not in the lock mirror (mission-locks.json), so while align-d is
 //     down the hook clients' offline check does not enforce them.
-//   - Only file_edit items are checked: a file written by a program the command names without a redirection (a script,
-//     an MCP filesystem tool) is not seen.
+//   - Only paths read from the call are checked: file_edit items, and the paths a shell or git command writes, deletes
+//     or moves as the mode reader names them (mission-guard.ts leaseLayer, writtenPaths). A path held in a variable, or a
+//     file a script or an interpreter writes, is not seen.
 //   - nodePorts cannot see a listener that neither blocks a loopback listen nor accepts a loopback connection (for
 //     example behind a firewall rule that drops loopback packets); such a port can be handed to a lane.
 //   - Every git command Align runs here (nodeGit) passes core.hooksPath=/dev/null and core.fsmonitor=false, so
@@ -409,6 +410,29 @@ function leaseMatches(rel: string, glob: LeaseGlob): boolean {
   return DOT_SEGMENT.test(rel) && path.posix.matchesGlob(markDots(rel), glob.marked);
 }
 
+/**
+ * Whether a lease glob may cover something at or under `rel`, a folder that goes or changes as a whole (`rm -r`, a
+ * move's source, `git checkout -- src`; R1-27). Read from the folders before the first pattern character of each:
+ * "src" reaches "src/relay/**", and so does "src/relay/sub" (inside the glob's folder, where it may match). The
+ * repository root reaches every lease. A glob with no pattern at all ("package.json", "src/relay/a.ts") is reached only
+ * from that path or one of its folders, and a glob with neither a "/" nor a "**" ("*.json") names only entries at the
+ * top of the repository, which a folder below the top does not hold (R2-21). A glob that starts with a pattern and may
+ * reach into folders ("**\/*.ts", "*\/README.md", "{src,docs}/**") may match under any folder. Errs toward denying.
+ */
+function leaseUnder(rel: string, glob: LeaseGlob): boolean {
+  if (leaseMatches(rel, glob)) return true;
+  const cut = rel.search(/[*?[{]/);
+  const lit = cut < 0 ? rel : rel.slice(0, rel.lastIndexOf("/", cut) + 1).replace(/\/$/, "");
+  if (lit === "") return true;
+  const g = glob.glob;
+  if (!GLOB_SPECIAL.test(g)) {
+    const name = g.split("/").filter((p) => p !== "" && p !== ".").join("/");
+    return name === lit || name.startsWith(`${lit}/`);
+  }
+  if (glob.prefix !== "") return glob.prefix.startsWith(`${lit}/`) || `${lit}/`.startsWith(glob.prefix);
+  return g.includes("/") || g.includes("**");
+}
+
 /** One lease glob ready to match: as stored (case folded, "/"-separated), with dots marked, and its literal folder prefix. */
 interface LeaseGlob {
   readonly glob: string;
@@ -677,6 +701,11 @@ function liveLanes(db: Db, platform: NodeJS.Platform): LiveLane[] {
   return out;
 }
 
+/** Whether any live lane leases files (one prepared SELECT): the shell write check of a call is read only then. */
+export function anyLiveLease(db: Db, platform: NodeJS.Platform): boolean {
+  return liveLanes(db, platform).some((l) => l.globs.length > 0);
+}
+
 /** The live lane whose worktree holds `key` (compare form); the deepest one when worktrees nest. */
 function deepestLane(lanes: readonly LiveLane[], key: string): LiveLane | null {
   let best: LiveLane | null = null;
@@ -713,9 +742,12 @@ export function laneWorkstreamFor(db: Db, root: string, platform: NodeJS.Platfor
  * against `cwd`. The file is placed under the deepest live lane worktree or repository root that holds it, and its
  * path relative to that folder is matched against the leases of every live lane of the same repository, except the
  * lane whose worktree holds the file when the editing session works there (cwd inside that worktree) or owns it.
- * Returns the first leasing lane (oldest first) and the relative path, or null when the edit may go ahead.
+ * Returns the first leasing lane (oldest first) and the relative path, or null when the edit may go ahead. `tree`: the
+ * target goes or changes as a whole with everything under it (`rm -r`, a move's source, `git checkout -- src`), so it
+ * conflicts with any lease that may cover a file under it (leaseUnder), the repository or worktree folder itself
+ * included, and a folder above every lane takes their leased files with it (R1-27).
  */
-export function leaseConflict(db: Db, input: { cwd: string | null; target: string; session_id: string }, platform: NodeJS.Platform): { lane: LaneRow; rel: string } | null {
+export function leaseConflict(db: Db, input: { cwd: string | null; target: string; session_id: string; tree?: boolean }, platform: NodeJS.Platform): { lane: LaneRow; rel: string } | null {
   const style = styleOf(platform);
   const places = resolveTargets(input.cwd, input.target, style.win);
   if (!places.length) return null;
@@ -729,8 +761,12 @@ export function leaseConflict(db: Db, input: { cwd: string | null; target: strin
 }
 
 /** leaseConflict for one placement of the target (`abs`, compare form before case folding). */
-function conflictAt(lanes: readonly LiveLane[], abs: string, input: { cwd: string | null; session_id: string }, style: PathStyle): { lane: LaneRow; rel: string } | null {
+function conflictAt(lanes: readonly LiveLane[], abs: string, input: { cwd: string | null; session_id: string; tree?: boolean }, style: PathStyle): { lane: LaneRow; rel: string } | null {
   const file = style.fold ? abs.toLowerCase() : abs;
+  const tree = input.tree === true;
+  const cwdKey = input.cwd ? compareForm(input.cwd, style) : null;
+  const exemptLane = (l: LiveLane): boolean =>
+    l.wt !== null && ((cwdKey !== null && within(l.wt, cwdKey)) || (l.row.owner_session_id !== null && l.row.owner_session_id !== "" && l.row.owner_session_id === input.session_id));
 
   const inLane = deepestLane(lanes, file);
   let inRepo: string | null = null;
@@ -739,9 +775,17 @@ function conflictAt(lanes: readonly LiveLane[], abs: string, input: { cwd: strin
   const useLane = inLane !== null && (inRepo === null || (inLane.wt as string).length >= inRepo.length);
   const dir = useLane ? (inLane.wt as string) : inRepo;
   const repo = useLane ? inLane.root : inRepo;
-  if (dir === null || repo === null) return null;
+  if (dir === null || repo === null) {
+    // A folder above every lane and repository that goes as a whole (`rm -rf ~/work`) takes the leased files with it.
+    if (!tree) return null;
+    for (const l of lanes) {
+      if (!l.globs.length || exemptLane(l)) continue;
+      if ((l.root !== null && within(file, l.root)) || (l.wt !== null && within(file, l.wt))) return { lane: l.row, rel: abs };
+    }
+    return null;
+  }
   const rel = relUnder(dir, file);
-  if (rel === "") return null;
+  if (rel === "" && !tree) return null;
 
   let exempt: string | null = null;
   if (useLane) {
@@ -751,9 +795,9 @@ function conflictAt(lanes: readonly LiveLane[], abs: string, input: { cwd: strin
   }
   for (const l of lanes) {
     if (l.row.lane_id === exempt || l.root !== repo || !l.globs.length) continue;
-    if (l.globs.some((g) => leaseMatches(rel, g))) {
+    if (l.globs.some((g) => (tree ? leaseUnder(rel, g) : leaseMatches(rel, g)))) {
       // Show the path as the session wrote it; folding can change a string's length, and then the folded form is shown.
-      const shown = abs.length === file.length ? relUnder(abs.slice(0, dir.length), abs) : rel;
+      const shown = rel === "" ? abs : abs.length === file.length ? relUnder(abs.slice(0, dir.length), abs) : rel;
       return { lane: l.row, rel: shown };
     }
   }
@@ -1641,7 +1685,7 @@ async function baseVerify(git: GitRunner, repo: string, base: string): Promise<s
   const r = await runGit(git, ["cat-file", "blob", `refs/heads/${base}:.align/verify.json`], repo);
   if (r.code !== 0 || Buffer.byteLength(r.stdout, "utf8") > BASE_VERIFY_MAX_BYTES) return null;
   try {
-    const v: unknown = JSON.parse(r.stdout.replace(/^﻿/, ""));
+    const v: unknown = JSON.parse(r.stdout.replace(/^\ufeff/, ""));
     if (!v || typeof v !== "object" || Array.isArray(v)) return null;
     const cmd = (v as { verify?: unknown }).verify;
     return typeof cmd === "string" && cmd.trim() ? cmd.trim() : null;

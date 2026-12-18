@@ -4,6 +4,9 @@
 import "./mc-support/no-network.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { lookAlikeFold } from "../../src/supervision/confusables.ts";
 import {
   NON_SECRET_KINDS, SCAN_MAX_CHARS, SOFT_SECRET_KINDS, countEmDashes, findLocalPaths, maskUser, pathContext,
@@ -299,4 +302,24 @@ test("termMatcher folds look-alike letters through the one table in confusables.
   // Zero-width and bidi characters inside a word are still ignored, and spacing still collapses.
   assert.deepEqual(m.match("Syn\u200bthe\u200etic \u3000 Corp"), ["Synthetic Corp"]);
   assert.deepEqual(m.match("syntheticcorp"), []);
+});
+
+test("no source file holds a character that shows nothing: the invisible sets in a regular expression are written as \\u escapes", () => {
+  // A raw variation selector, byte order mark or zero-width character cannot be seen in review, and an editor or
+  // formatter may drop it: /^<BOM>/ would become /^/, and a set of invisible characters would quietly lose some.
+  const SHOWS_NOTHING = /[\p{Default_Ignorable_Code_Point}\p{Cf}\u2800\u3164\uffa0\u115f\u1160\u17b4\u17b5\u034f\ufe00-\ufe0f\u{E0100}-\u{E01EF}]/u;
+  const src = fileURLToPath(new URL("../../src/", import.meta.url));
+  const hits: string[] = [];
+  let files = 0;
+  for (const rel of fs.readdirSync(src, { recursive: true }) as string[]) {
+    if (!rel.endsWith(".ts")) continue;
+    files++;
+    const lines = fs.readFileSync(path.join(src, rel), "utf8").split("\n");
+    lines.forEach((line, i) => {
+      const m = SHOWS_NOTHING.exec(line);
+      if (m) hits.push(`${rel}:${i + 1} U+${m[0].codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`);
+    });
+  }
+  assert.ok(files > 100, `read the source tree (${files} files)`);
+  assert.deepEqual(hits, []);
 });

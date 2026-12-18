@@ -37,6 +37,7 @@ import { inlineRunner, scanRowSettler, type ScanFile, type ScanResult, type Scan
 import { BASIS, merge, windowRows } from "./brief.ts";
 import { isPollingCommand } from "./commands.ts";
 import { harnessLabel, plainAgentText } from "./human-voice.ts";
+import { noMention } from "./updates.ts";
 import {
   BLOAT_TOKENS, BLOAT_TRANSCRIPT_BYTES, EXPLORATION_FRONTIER_USD, POLL_ALERT, TEMP_BURN_USD_PER_DAY, THRASH_ALERT,
 } from "./mc-thresholds.ts";
@@ -1490,7 +1491,8 @@ export function renderAuditText(r: AuditReport): string {
     out.push("  By model:");
     for (const m of r.models.slice(0, 12)) {
       const price = m.priced_usd != null ? money(m.priced_usd) : "not priced";
-      out.push(`    ${plain(m.display)} on ${m.harness}${m.tier ? `, ${m.tier} tier` : ""}: ${plural(m.requests, "request")}, ${price}${m.note ? `; ${m.note}` : ""}`);
+      // The stored harness is agent-writable (an OTLP service.name, a ledger row): its label keeps letters, digits and dashes only.
+      out.push(`    ${plain(m.display)} on ${harnessLabel(m.harness)}${m.tier ? `, ${m.tier} tier` : ""}: ${plural(m.requests, "request")}, ${price}${m.note ? `; ${m.note}` : ""}`);
     }
     if (r.models.length > 12) out.push(`    and ${plural(r.models.length - 12, "more model")} (--json lists them all)`);
   }
@@ -1539,10 +1541,11 @@ export interface AuditReceiptOptions {
 
 /**
  * A folder, model or leak text for a receipt read by other people: made inert (plainAgentText: controls, Markdown
- * links and images, HTML, emoji), dashes folded, clipped. The caller still runs humanVoice and finalCheck over the
- * whole receipt before it is printed or posted.
+ * links and images, HTML, emoji), dashes folded, clipped, and no `@name` or `owner/repo#n` GitHub would act on
+ * (updates.ts noMention: a folder or model name such as "@acme-synthetic" would notify that account from the posted
+ * comment). The caller still runs humanVoice and finalCheck over the whole receipt before it is printed or posted.
  */
-const inert = (s: string, max: number): string => plainAgentText(plain(s), max);
+const inert = (s: string, max: number): string => noMention(plainAgentText(plain(s), max));
 /** A table cell: inert, and a pipe cannot end the cell. */
 const cell = (s: string, max: number): string => inert(s, max).replace(/\|/g, "\\|");
 /**

@@ -63,7 +63,8 @@ test("rm -rf: allowed folders inside cwd pass, everything else that is recursive
     ["rm -rf */node_modules", "rm_recursive_force(*/node_modules)"],
     ["rm -rf ~/*", "rm_recursive_force(~/*)"],
     ["rm -rf /*", "rm_recursive_force(/*)"],
-    ["rm -rf {a,b}", "rm_recursive_force({a,b})"],
+    // The brace word as written, and the words bash makes of it (shell-unwrap altTexts, R3-7).
+    ["rm -rf {a,b}", "rm_recursive_force({a,b})", "rm_recursive_force(a)"],
     [`rm -rf ${REPO}`, `rm_recursive_force(${REPO})`],
     [`rm -rf ${HOME}`, `rm_recursive_force(${HOME})`],
     ["rm -rf /synthetic", "rm_recursive_force(/synthetic)"],
@@ -519,15 +520,16 @@ const WIN_FEATURE: DestructiveContext = { ...WIN, branch: "feature" };
 
 test("a brace list or a climbing glob anywhere in a target, and a glob in a branch name, count", () => {
   table([
-    // The shell expands braces everywhere: node_modules/{../src,} names node_modules/../src.
-    ["rm -rf node_modules/{../src,}", "rm_recursive_force(node_modules/{../src,})"],
-    ["rm -rf dist/{..,x}", "rm_recursive_force(dist/{..,x})"],
+    // The shell expands braces everywhere: node_modules/{../src,} names node_modules/../src. The word as written hits,
+    // and so does the first of the words bash makes of it (shell-unwrap altTexts, R3-7).
+    ["rm -rf node_modules/{../src,}", "rm_recursive_force(node_modules/{../src,})", "rm_recursive_force(node_modules/../src)"],
+    ["rm -rf dist/{..,x}", "rm_recursive_force(dist/{..,x})", "rm_recursive_force(dist/..)"],
     ["rm -rf node_modules/.*", "rm_recursive_force(node_modules/.*)"],
     ["rm -rf node_modules/*"],
     ["rm -rf dist/*.map"],
-    ["git push -f origin {main,feature}", "git_force_push_protected({main,feature})"],
+    ["git push -f origin {main,feature}", "git_force_push_protected({main,feature})", "git_force_push_protected(main)"],
     ["git push origin :ma[i]n", "git_push_delete_protected(ma[i]n)"],
-    ["git branch -D {main,old}", "git_branch_delete_protected({main,old})"],
+    ["git branch -D {main,old}", "git_branch_delete_protected({main,old})", "git_branch_delete_protected(main)"],
     ["git push -f origin {feature,other}", "git_force_push_protected({feature,other})"],
   ]);
 });
@@ -790,4 +792,31 @@ test("PowerShell common parameters take a value that is not a path", () => {
     // The real target is still judged.
     ["Remove-Item -Recurse -Force C:\\Users\\sampleuser -ErrorAction SilentlyContinue", "rm_recursive_force(C:\\Users\\sampleuser)"],
   ], PS);
+});
+
+test("a program named by $\"...\" or by a brace list in its place is the program bash runs (R1-16)", () => {
+  const RM = ["r", "m"].join("");
+  table([
+    [`$"${RM}" -rf ~`, "rm_recursive_force(~)"],
+    [`$"r""m" -rf ~`, "rm_recursive_force(~)"],
+    [`{${RM},-rf,~}`, "rm_recursive_force(~)"],
+    [`{${RM},-rf,/}`, "rm_recursive_force(/)"],
+    [`sudo {${RM},-rf,~}`, "rm_recursive_force(~)"],
+    [`{git,push,-f,origin,main}`, "git_force_push_protected(main)"],
+    // A quoted brace list is one word, and so is a list after the program.
+    [`'{${RM},-rf,~}'`],
+    [`echo {${RM},-rf,~}`],
+  ]);
+});
+
+test("sqlite3 DROP TABLE piped from echo or printf is read after the shell decodes it (R1-30)", () => {
+  table([
+    ['echo "DR""OP TABLE users;" | sqlite3 app.db', "sqlite_drop_table(app.db)"],
+    ["printf 'DR\\x4fP TABLE users;' | sqlite3 app.db", "sqlite_drop_table(app.db)"],
+    ["printf '%s TABLE users;' DROP | sqlite3 app.db", "sqlite_drop_table(app.db)"],
+    ["echo -e 'DR\\x4fP TABLE users;' | sqlite3 app.db", "sqlite_drop_table(app.db)"],
+    [`echo $'DR\\x4fP TABLE users;' | sqlite3 app.db`, "sqlite_drop_table(app.db)"],
+    ['echo "SELECT 1;" | sqlite3 app.db'],
+    ["printf 'DR%sP TABLE' | sqlite3 app.db"],
+  ]);
 });

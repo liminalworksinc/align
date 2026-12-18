@@ -12,7 +12,7 @@ import { doctor, formatChecks } from "./install/doctor.ts";
 import { layout } from "./paths.ts";
 import { VERSION } from "./version.ts";
 
-const USAGE = `usage: align supervise <command>
+export const SUPERVISE_USAGE = `usage: align supervise <command>
 
   up [--guardrails] [--steering] [--wake] [--proxy] [--otlp] [--no-mission-control]
                              run the local supervisor in the foreground; --no-mission-control leaves out watches,
@@ -46,7 +46,8 @@ const USAGE = `usage: align supervise <command>
   version
 
 While a lock, a boundary, On a Call or a pause-all pause is set, install, uninstall and rollback-legacy need a person
-and their approval key; --allow-software-key lets Linux set up a software key for that.
+and their approval key; --allow-software-key lets Linux set up a software key for that. Approve only what you started.
+An agent can run this command too.
 
 Supervision state lives in ALIGN_SUPERVISION_HOME (default ~/.align-local), separate from ALIGN_HOME (~/.align).
 `;
@@ -240,7 +241,7 @@ export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = p
 async function superviseCommand(argv: string[], parentEnv: NodeJS.ProcessEnv, deps: SuperviseDeps): Promise<number> {
   const [cmd, ...rest] = argv;
   if (!cmd || ["help", "--help", "-h"].includes(cmd) || rest.includes("--help")) {
-    process.stdout.write(USAGE);
+    process.stdout.write(SUPERVISE_USAGE);
     return 0;
   }
   if (cmd === "version" || cmd === "--version") {
@@ -391,8 +392,10 @@ async function superviseCommand(argv: string[], parentEnv: NodeJS.ProcessEnv, de
       const [{ openDb }, { callTool }] = await Promise.all([import("./db/open.ts"), import("./mcp/server.ts")]);
       // A pause records who paused (sessions.paused_by): a person at their own terminal, or an agent's shell. The
       // terminal check alone is not proof of a person; it only labels the pause, and a resume of a call pause is
-      // refused here either way (control(), D3 amendment 4).
-      const actor = cmd === "control" ? ((await import("./mc-person.ts")).personPresentIn(parentEnv) ? "human_cli" : "agent_cli") : undefined;
+      // refused here either way (control(), D3 amendment 4). A steer from a shell that fails the check is sent as a
+      // message from another agent session, with no interrupt, stop gate, guardrails, force or escalation answer (D50);
+      // the check is best effort (an agent can pass it under `script`, PLAN Known limits), so the label is a hint.
+      const actor = cmd === "control" || cmd === "steer" ? ((await import("./mc-person.ts")).personPresentIn(parentEnv) ? "human_cli" : "agent_cli") : undefined;
       const db = openDb(lay.db);
       try {
         const result = await callTool(
@@ -457,7 +460,7 @@ async function superviseCommand(argv: string[], parentEnv: NodeJS.ProcessEnv, de
       return 0;
     }
     default:
-      process.stderr.write(`align: unknown command "${cmd}"\n${USAGE}`);
+      process.stderr.write(`align: unknown command "${cmd}"\n${SUPERVISE_USAGE}`);
       return 2;
   }
 }

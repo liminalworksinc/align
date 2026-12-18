@@ -100,6 +100,7 @@ export const WATCH_USAGE = `usage: align watch add --pid <n> | --pr <n> [--auto-
             sets up a software key on Linux; refused on Windows, where such a watch ends at its own end time).
 
 align watch --pr 12 --auto-heal (no add) is the same as align watch add --pr 12 --auto-heal.
+Approve only what you started. An agent can run this command too.
 `;
 
 /** Printed (exit 1) when a pull request or CI watch names no repository and the GitHub CLI is not installed. */

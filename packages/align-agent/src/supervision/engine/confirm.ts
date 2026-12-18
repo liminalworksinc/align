@@ -32,7 +32,7 @@ export type ApprovalMethod = "touch_id" | "tty_ed25519" | "remote_token";
 export type RelaxKind = "mission_pass" | "mode_relax" | "boundary_remove" | "action_approve" | "fleet_resume" | "cli_override";
 export type CliOverrideCommand = "mission_enable" | "lane_land_unverified" | "lane_land_locked" | "lane_drop_force" | "clean_caches" | "clean_archive"
   | "update_post_pr" | "audit_post_pr" | "remote_setup" | "failover_auto_on" | "verify_cmd_set" | "supervise_uninstall"
-  | "supervise_rollback_legacy" | "supervise_install_change" | "budget_resume" | "watch_auto_heal" | "watch_cancel";
+  | "supervise_rollback_legacy" | "supervise_install_change" | "budget_resume" | "watch_auto_heal" | "watch_cancel" | "failover_reopen_held";
 export interface RelaxRequest { readonly kind: RelaxKind; readonly what: string; readonly statement: string }
 export interface ConfirmedRelax { readonly method: ApprovalMethod; readonly payload: string; readonly signature: string; readonly decided_at: number }
 export type ConfirmRefusal = "not_person" | "not_enrolled" | "unsupported_platform" | "cancelled" | "expired" | "invalid" | "helper_outdated";
@@ -483,6 +483,7 @@ export const OVERRIDE_LABELS: Readonly<Partial<Record<CliOverrideCommand, string
   budget_resume: "align supervise control",
   remote_setup: "align remote slack setup",
   failover_auto_on: "align mission failover --auto on",
+  failover_reopen_held: "align mission failover",
   watch_auto_heal: "align watch add --auto-heal",
   watch_cancel: "align watch cancel",
   update_post_pr: "align update --post-pr",

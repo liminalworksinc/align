@@ -31,7 +31,7 @@ import { clearMissionModeCache, missionModeFile, readMissionMode } from "../../s
 import { launchDetached, realSpawnDeps, resolveHarness, resolveSystemdRun, runsInUserUnit, WIN32_SCRIPT_REFUSAL, workerArgv, type SpawnFs, type UnitProbe } from "../../src/supervision/platform/spawn.ts";
 import { clearCommonDirCache, clearRepoCache, workstreamId } from "../../src/supervision/workstream.ts";
 import { setGuardVerifier } from "../../src/supervision/engine/mission-guard.ts";
-import { setMode } from "../../src/supervision/engine/modes.ts";
+import { homeProofVerifier, setMode } from "../../src/supervision/engine/modes.ts";
 import { lockMirrorPath } from "../../src/supervision/engine/lock-mirror.ts";
 import { handleHook, parseHookInput } from "../../src/supervision/hooks/handler.ts";
 import { assertNoShimRun, clearShimRuns, mcChildEnv } from "./mc-support/no-network.ts";
@@ -505,7 +505,7 @@ test("reapSpawned at align-d's start: a worker whose process is gone is recorded
   // A day old: past the live-place window, but its budget is still checked while it runs, so it is read too.
   ins("dp_00000000000000f5", "linked", 7005, now - 25 * 3_600_000);
   const logs: string[] = [];
-  const n = reapSpawned(db, sup, now, (l) => void logs.push(l), (pid) => pid === 7003);
+  const n = reapSpawned(db, sup, now, (l) => void logs.push(l), (pid) => pid === 7003, homeProofVerifier(sup));
   assert.equal(n, 3);
   const st = (id: string) => ({ ...one(db, "SELECT state, spawn_pid FROM dispatches WHERE dispatch_id = ?", id) });
   assert.deepEqual(st("dp_00000000000000f1"), { state: "spawn_failed", spawn_pid: null });
@@ -516,7 +516,7 @@ test("reapSpawned at align-d's start: a worker whose process is gone is recorded
   assert.ok(logs.some((l) => l.includes("dispatch dp_00000000000000f1: its worker (pid 7001) is no longer running")));
   assert.equal(rows(db, "SELECT 1 FROM notifications WHERE dedupe_key = 'dispatch_spawn_failed:dp_00000000000000f1' AND channel = 'terminal'").length, 1);
   assert.equal(spawnCapReason(db, mission_id, now), null, "the ended workers no longer hold the live places");
-  assert.equal(reapSpawned(db, sup, now, () => {}, (pid) => pid === 7003), 0, "nothing left to record");
+  assert.equal(reapSpawned(db, sup, now, () => {}, (pid) => pid === 7003, homeProofVerifier(sup)), 0, "nothing left to record");
 });
 
 /** A spawned Claude Code worker in lane dl-0a1b2c3d (dispatch at t0, pid 7201) with the locks spawnRung set at t0. */
@@ -550,11 +550,11 @@ test("a worker that runs past its lock's 24 hours keeps the lock while it runs; 
   const alive = (pid: number, created: number) => running && pid === 7201 && created === t0;
   act(t0 + 5 * HOUR);
   // Six hours in: 18 hours are left, nothing is added.
-  assert.equal(reapSpawned(db, sup, t0 + 6 * HOUR, () => {}, alive), 0);
+  assert.equal(reapSpawned(db, sup, t0 + 6 * HOUR, () => {}, alive, homeProofVerifier(sup)), 0);
   assert.equal(rows(db, "SELECT 1 FROM scope_modes").length, 2);
   assert.equal(fs.existsSync(lockMirrorPath(sup)), false);
   // Thirteen hours in: less than half is left, so both are set again for 24 hours from now, and the mirror is rewritten.
-  assert.equal(reapSpawned(db, sup, t0 + 13 * HOUR, () => {}, alive), 0);
+  assert.equal(reapSpawned(db, sup, t0 + 13 * HOUR, () => {}, alive, homeProofVerifier(sup)), 0);
   assert.equal(rows(db, "SELECT 1 FROM scope_modes").length, 4);
   for (const [scope, target] of [["workstream", ws], ["session", session]]) {
     assert.equal(liveAt(scope, target, t0 + 25 * HOUR), true, `${scope} lock still holds a day after the worker started`);
@@ -565,13 +565,13 @@ test("a worker that runs past its lock's 24 hours keeps the lock while it runs; 
   // here, so it ends both live rows): it is not set again, while the workstream lock still is.
   db.prepare("UPDATE scope_modes SET active = 0, ended_at = ?, ended_by = 'human_cli' WHERE scope = 'session' AND expires_at > ?").run(t0 + 14 * HOUR, t0 + 14 * HOUR);
   act(t0 + 20 * HOUR);
-  assert.equal(reapSpawned(db, sup, t0 + 26 * HOUR, () => {}, alive), 0);
+  assert.equal(reapSpawned(db, sup, t0 + 26 * HOUR, () => {}, alive, homeProofVerifier(sup)), 0);
   assert.equal(liveAt("workstream", ws, t0 + 49 * HOUR), true);
   assert.equal(liveAt("session", session, t0 + 26 * HOUR), false, "a lock the person ended stays ended");
   // The worker ends: recorded once, and its lock is no longer renewed, so it runs out.
   running = false;
-  assert.equal(reapSpawned(db, sup, t0 + 40 * HOUR, () => {}, alive), 1);
-  assert.equal(reapSpawned(db, sup, t0 + 45 * HOUR, () => {}, alive), 0);
+  assert.equal(reapSpawned(db, sup, t0 + 40 * HOUR, () => {}, alive, homeProofVerifier(sup)), 1);
+  assert.equal(reapSpawned(db, sup, t0 + 45 * HOUR, () => {}, alive, homeProofVerifier(sup)), 0);
   assert.equal(liveAt("workstream", ws, t0 + 51 * HOUR), false);
 });
 
@@ -582,22 +582,22 @@ test("a worker still running after its lock ran out unseen (the computer slept, 
   const alive = (pid: number, created: number) => pid === 7201 && created === t0;
   act(t0 + 11 * HOUR);
   // Eleven hours in, nothing is due yet; then no reap runs until 25 hours in, an hour after both locks ended.
-  assert.equal(reapSpawned(db, sup, t0 + 11 * HOUR, () => {}, alive), 0);
+  assert.equal(reapSpawned(db, sup, t0 + 11 * HOUR, () => {}, alive, homeProofVerifier(sup)), 0);
   assert.equal(liveAt("workstream", ws, t0 + 25 * HOUR), false);
   assert.equal(liveAt("session", session, t0 + 25 * HOUR), false);
-  assert.equal(reapSpawned(db, sup, t0 + 25 * HOUR, () => {}, alive), 0);
+  assert.equal(reapSpawned(db, sup, t0 + 25 * HOUR, () => {}, alive, homeProofVerifier(sup)), 0);
   assert.equal(liveAt("workstream", ws, t0 + 25 * HOUR), true, "the lane's lock is set again");
   assert.equal(liveAt("session", session, t0 + 25 * HOUR), true, "the session's lock is set again");
   assert.equal(liveAt("workstream", ws, t0 + 49 * HOUR - 1), true, "for a day from the reap");
   const mirror = fs.readFileSync(lockMirrorPath(sup), "utf8");
   assert.ok(mirror.includes(session), "the lock mirror was rewritten with the session's renewed lock");
   // A minute later nothing more is added.
-  assert.equal(reapSpawned(db, sup, t0 + 25 * HOUR + 60_000, () => {}, alive), 0);
+  assert.equal(reapSpawned(db, sup, t0 + 25 * HOUR + 60_000, () => {}, alive, homeProofVerifier(sup)), 0);
   assert.equal(rows(db, "SELECT 1 FROM scope_modes").length, 4);
   // An older row that only ran out is never brought back past one the person ended.
   db.prepare("UPDATE scope_modes SET active = 0, ended_at = ?, ended_by = 'human_cli' WHERE scope = 'session' AND expires_at > ?").run(t0 + 26 * HOUR, t0 + 26 * HOUR);
   act(t0 + 60 * HOUR);
-  assert.equal(reapSpawned(db, sup, t0 + 61 * HOUR, () => {}, alive), 0);
+  assert.equal(reapSpawned(db, sup, t0 + 61 * HOUR, () => {}, alive, homeProofVerifier(sup)), 0);
   assert.equal(liveAt("session", session, t0 + 61 * HOUR), false, "the person's ending stands");
   assert.equal(liveAt("workstream", ws, t0 + 61 * HOUR), true, "the lane's lock, still Align's, is renewed");
 });
@@ -609,9 +609,9 @@ test("a pid another program got after the worker ended renews the lock at most o
   // The pid stays alive throughout (another program of the same user got it), but the worker's last act was at 2 hours.
   const alive = (pid: number) => pid === 7201;
   act(t0 + 2 * HOUR);
-  assert.equal(reapSpawned(db, sup, t0 + 13 * HOUR, () => {}, alive), 0);
+  assert.equal(reapSpawned(db, sup, t0 + 13 * HOUR, () => {}, alive, homeProofVerifier(sup)), 0);
   assert.equal(liveAt("workstream", ws, t0 + 36 * HOUR), true, "renewed once: the worker did act during the first lock");
-  for (const h of [26, 30, 36, 37, 50, 80, 150]) assert.equal(reapSpawned(db, sup, t0 + h * HOUR, () => {}, alive), 0);
+  for (const h of [26, 30, 36, 37, 50, 80, 150]) assert.equal(reapSpawned(db, sup, t0 + h * HOUR, () => {}, alive, homeProofVerifier(sup)), 0);
   assert.equal(rows(db, "SELECT 1 FROM scope_modes").length, 4, "no further renewals");
   assert.equal(liveAt("workstream", ws, t0 + 38 * HOUR), false, "the lock runs out");
   assert.equal(liveAt("session", session, t0 + 38 * HOUR), false);
@@ -620,7 +620,7 @@ test("a pid another program got after the worker ended renews the lock at most o
   const out = path.join(sup, "spawn", "dp_0a1b2c3d00000001.out");
   fs.writeFileSync(out, "{}\n");
   fs.utimesSync(out, new Date(t0 + 150 * HOUR), new Date(t0 + 150 * HOUR));
-  assert.equal(reapSpawned(db, sup, t0 + 151 * HOUR, () => {}, alive), 0);
+  assert.equal(reapSpawned(db, sup, t0 + 151 * HOUR, () => {}, alive, homeProofVerifier(sup)), 0);
   assert.equal(liveAt("workstream", ws, t0 + 151 * HOUR), true, "the worker wrote output since the last lock: locked again");
 });
 
@@ -637,14 +637,14 @@ test("a dispatch left starting with no pid (Align stopped while starting its wor
   assert.equal(SPAWN_ORPHAN_MS, 15 * 60_000);
   assert.match(String(spawnCapReason(db, mission_id, now)), /still running/, "before: the two left behind hold both places");
   const logs: string[] = [];
-  assert.equal(reapSpawned(db, sup, now, (l) => void logs.push(l), () => true), 2);
+  assert.equal(reapSpawned(db, sup, now, (l) => void logs.push(l), () => true, homeProofVerifier(sup)), 2);
   const st = (id: string) => one(db, "SELECT state FROM dispatches WHERE dispatch_id = ?", id).state as string;
   assert.deepEqual([st("dp_00000000000000c1"), st("dp_00000000000000c2"), st("dp_00000000000000c3")], ["spawn_failed", "spawn_failed", "spawning"], "a start still within 15 minutes is left");
   assert.equal(spawnCapReason(db, mission_id, now), null, "the places are free");
   assert.ok(logs.some((l) => l.includes("dispatch dp_00000000000000c1: Align stopped while starting its worker")), logs.join("\n"));
   const body = one(db, "SELECT body FROM notifications WHERE dedupe_key = 'dispatch_spawn_failed:dp_00000000000000c2'").body as string;
   assert.equal(body, "Align stopped while it was starting a Codex session in its lane, so the task is probably not done. Check the lane, then start a session there yourself or delegate the task again.");
-  assert.equal(reapSpawned(db, sup, now, () => {}, () => true), 0, "nothing left to record");
+  assert.equal(reapSpawned(db, sup, now, () => {}, () => true, homeProofVerifier(sup)), 0, "nothing left to record");
 });
 
 test("reapSpawned's own process check: a worker recorded before this computer last started, or a pid that now belongs to another user, is gone", async (t) => {
@@ -670,7 +670,7 @@ test("reapSpawned's own process check: a worker recorded before this computer la
   })();
   if (otherUser) ins("dp_00000000000000b3", 1, Date.now() - 60_000);
   // `now` within the window of every row, so the boot check (not the age window) decides the second one.
-  const n = reapSpawned(db, sup, bootAt - 10 * 60_000 + 3_600_000, () => {});
+  const n = reapSpawned(db, sup, bootAt - 10 * 60_000 + 3_600_000, () => {}, undefined, homeProofVerifier(sup));
   const pid = (id: string) => one(db, "SELECT spawn_pid FROM dispatches WHERE dispatch_id = ?", id).spawn_pid as number | null;
   assert.equal(pid("dp_00000000000000b1"), process.pid, "a process with the pid, started since the boot: still running");
   assert.equal(pid("dp_00000000000000b2"), null, "recorded before the last boot: its pid is someone else's now");
@@ -689,21 +689,21 @@ test("workers that outlived an align-d restart and exit later stop holding live 
   ins("dp_00000000000000e2", 7102);
   // The new align-d starts while both run: its start reap keeps them.
   const alive = new Set([7101, 7102]);
-  assert.equal(reapSpawned(db, sup, now, () => {}, (pid) => alive.has(pid)), 0);
+  assert.equal(reapSpawned(db, sup, now, () => {}, (pid) => alive.has(pid), homeProofVerifier(sup)), 0);
   assert.match(String(spawnCapReason(db, mission_id, now)), /2 sessions Align started for this mission are still running/);
   // Both exit; no process watches them. A tick without the reap option reads no process state.
   alive.clear();
   await dispatchTick(db, { wake: null, log: () => {} }, now + 10 * 60_000);
   assert.match(String(spawnCapReason(db, mission_id, now + 10 * 60_000)), /still running/);
   // align-d's tick (reap on) records them.
-  await dispatchTick(db, { wake: null, log: () => {}, supervisionHome: sup, reap: (pid) => alive.has(pid) }, now + 10 * 60_000);
+  await dispatchTick(db, { wake: null, log: () => {}, supervisionHome: sup, reap: (pid) => alive.has(pid), verifier: homeProofVerifier(sup) }, now + 10 * 60_000);
   assert.equal(spawnCapReason(db, mission_id, now + 10 * 60_000), null, "the places are free long before 24 hours");
   assert.equal(rows(db, "SELECT 1 FROM dispatches WHERE spawn_pid IS NOT NULL").length, 0);
   // At most once a minute: a row added right after is left for the next reap.
   ins("dp_00000000000000e3", 7103);
-  await dispatchTick(db, { wake: null, log: () => {}, supervisionHome: sup, reap: () => false }, now + 10 * 60_000 + 1_000);
+  await dispatchTick(db, { wake: null, log: () => {}, supervisionHome: sup, reap: () => false, verifier: homeProofVerifier(sup) }, now + 10 * 60_000 + 1_000);
   assert.equal(one(db, "SELECT spawn_pid FROM dispatches WHERE dispatch_id = 'dp_00000000000000e3'").spawn_pid, 7103);
-  await dispatchTick(db, { wake: null, log: () => {}, supervisionHome: sup, reap: () => false }, now + 10 * 60_000 + SPAWN_REAP_EVERY_MS);
+  await dispatchTick(db, { wake: null, log: () => {}, supervisionHome: sup, reap: () => false, verifier: homeProofVerifier(sup) }, now + 10 * 60_000 + SPAWN_REAP_EVERY_MS);
   assert.equal(one(db, "SELECT spawn_pid FROM dispatches WHERE dispatch_id = 'dp_00000000000000e3'").spawn_pid, null);
 });
 

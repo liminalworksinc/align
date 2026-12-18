@@ -35,6 +35,12 @@ export const RESOURCES_INTERVAL_MS = 15 * 60_000;
 /** Proof Gate: bounces per stop sequence, and the size of the stored failure tail. */
 export const PROOF_GATE_MAX_BOUNCES = 3, VERIFY_TAIL_LINES = 10, VERIFY_TAIL_BYTES = 1024;
 
+/**
+ * Proof Gate (D51): a bounce sequence ends when the session's next code edit after the last hold follows at least this
+ * long with no tool activity, so a bounce the hook client dropped does not carry into the next task.
+ */
+export const PROOF_GATE_IDLE_RESET_MS = 5 * 60_000;
+
 /** Longest Mission Pass a person can grant. */
 export const MISSION_PASS_MAX_MS = 24 * 3_600_000;
 

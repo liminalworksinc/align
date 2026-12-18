@@ -22,8 +22,11 @@ import { nestedCommands } from "../../src/supervision/engine/shell-unwrap.ts";
 import { tx, type Db } from "../../src/supervision/db/open.ts";
 import { setGuardVerifier } from "../../src/supervision/engine/mission-guard.ts";
 import { handleHook, parseHookInput, type HookInput } from "../../src/supervision/hooks/handler.ts";
-import { MC_T0, fakeApprovalPort, fakeVerifier, seedMission, seedSession } from "./mc-support/fixtures.ts";
-import { tmpDb } from "./helpers.ts";
+import { MC_T0, fakeApprovalPort, fakeVerifier, fakeWorktreeRepo, seedMission, seedSession } from "./mc-support/fixtures.ts";
+import { tmpDb, tmpDir } from "./helpers.ts";
+import fs from "node:fs";
+import path from "node:path";
+import { gitCommonDirFor } from "../../src/supervision/workstream.ts";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -1483,4 +1486,32 @@ test("handleHook: an observe hit lets the call run and queues one low notificati
   } finally {
     setGuardVerifier(null);
   }
+});
+
+test("deny_destructive_shell limited to a repository also holds a deletion above one of its linked worktrees, by repository key (R1-19)", { skip: process.platform === "win32" ? "POSIX paths" : false }, () => {
+  const { db } = tmpDb();
+  const base = fs.realpathSync(tmpDir("align-mc-bnd-tree-"));
+  const repo = fakeWorktreeRepo("listed", "main", path.join(base, "code"));
+  // A linked worktree of the listed repository in a folder of its own.
+  const lanes = path.join(base, "lanes");
+  const laneRoot = path.join(lanes, "lane-1");
+  const laneGit = path.join(repo.gitDir, "worktrees", "lane-1");
+  fs.mkdirSync(laneGit, { recursive: true });
+  fs.mkdirSync(laneRoot, { recursive: true });
+  fs.writeFileSync(path.join(laneGit, "HEAD"), "ref: refs/heads/lane/one\n");
+  fs.writeFileSync(path.join(laneGit, "commondir"), "../..\n");
+  fs.writeFileSync(path.join(laneGit, "gitdir"), `${path.join(laneRoot, ".git")}\n`);
+  fs.writeFileSync(path.join(laneRoot, ".git"), `gitdir: ${laneGit}\n`);
+  const otherDir = path.join(base, "other");
+  fs.mkdirSync(path.join(base, "scratch"), { recursive: true });
+  fs.mkdirSync(otherDir, { recursive: true });
+  add(db, "deny_destructive_shell", { repos: [repo.main] });
+  const other: GuardSession = { ...SESSION_ROW, repo_root: otherDir, git_branch: "feature-x" };
+  const rows = liveBoundaries(db, V, MC_T0);
+  const run = (cmd: string) =>
+    checkBoundaries(db, V, bashInput(cmd, { cwd: otherDir }), other, rows, shellOutbound(cmd, otherDir), MC_T0, { platform: process.platform, repoKeyOf: (d) => gitCommonDirFor(d, MC_T0) }).decision;
+  assert.equal(run(`rm -rf ${lanes}`), "deny");
+  assert.equal(run(`rm -rf ${laneRoot}`), "deny");
+  assert.equal(run(`rm -rf ${path.join(base, "code")}`), "deny");
+  assert.equal(run(`rm -rf ${path.join(base, "scratch")}`), "allow");
 });

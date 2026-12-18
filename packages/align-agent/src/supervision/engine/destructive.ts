@@ -17,8 +17,9 @@
 // A command too long or too deeply nested to read in full counts too: it gives one rm_recursive_force hit with no
 // target and the segment TOO_LONG_SEGMENT.
 import path from "node:path";
-import { scanHeredocs, splitOps, sshHost } from "./commands.ts";
-import { decodeShellEscapes, dollarQuoteEnd, nestedCommandsInfo, wslCommandText } from "./shell-unwrap.ts";
+import { braceExpand, CD_PROGRAMS, cdOperand, gateText, lineParts, type OpPart, scanHeredocs, shellLeadEnd, splitOps, splitOpsWindows, sshHost } from "./commands.ts";
+import { backtickText, closedBacktick, commandSubAt, decodeShellEscapes, dollarQuoteEnd, expansionEnd, funsubAt, funsubText, heredocSubstitutions, nestedCommandsInfo, sourcedTexts, wslCommandText } from "./shell-unwrap.ts";
+import { gnuBase } from "./tree-writers.ts";
 
 // ---- Types and defaults (plans/pr3.md section 3, destructive.ts) ---------------------------------------------------
 
@@ -117,9 +118,13 @@ export function destructiveShell(cmd: string, ctx: DestructiveContext): Destruct
     const nested = nestedCommandsInfo(cmd);
     if (nested.truncated) run.tooLong();
     // A nested command may run after a `cd`, `git checkout` or `git switch` in the outer line: read it in every
-    // folder and branch the outer line passed through (an unknown branch when there were too many).
+    // folder and branch the outer line passed through (an unknown branch when there were too many). The nested texts
+    // of a command `env -C` or `sudo -D` moved were read in its folder already (Run.piece, R3-33): when that command is
+    // written once in the line, its texts are left out here, so they are not also read from the line's folders.
     const places = run.placesFor(c);
-    for (const inner of nested.texts) for (const pc of places) run.text(inner, pc, 1);
+    const rest = run.withoutMovedPieces(cmd);
+    const texts = rest === cmd ? nested.texts : nestedCommandsInfo(rest).texts;
+    for (const inner of texts) for (const pc of places) run.text(inner, pc, 1);
   } catch {
     // What was found stays found, and a command the reader could not finish fails closed: it may hide a deletion.
     run.tooLong();
@@ -208,7 +213,13 @@ function readWords(seg: string, literalBackslash: boolean): Word[] {
     if (quote === '"') {
       if (c === '"') quote = null;
       else if (c === "\\" && !literalBackslash && i + 1 < seg.length && '$`"\\\n'.includes(seg[i + 1])) text += seg[++i];
-      else {
+      else if (!literalBackslash && ((c === "$" && (seg[i + 1] === "(" || seg[i + 1] === "{")) || c === "`")) {
+        // A substitution inside double quotes has quotes of its own (`"$(echo "it's")"`): it stays in the word whole.
+        const close = expansionEnd(seg, i);
+        text += seg.slice(i, close + 1);
+        expand = true;
+        i = close;
+      } else {
         if ((c === "$" && EXPANDS_AFTER_DOLLAR.test(seg[i + 1] ?? "")) || c === "`") expand = true;
         // cmd.exe fills in %VAR% inside double quotes too.
         else if (c === "%" && literalBackslash && /^%[A-Za-z_][A-Za-z0-9_]*%/.test(seg.slice(i))) expand = true;
@@ -245,6 +256,20 @@ function readWords(seg: string, literalBackslash: boolean): Word[] {
       const j = dollarQuoteEnd(seg, i + 2);
       text += decodeShellEscapes(seg.slice(i + 2, j), "dollar");
       i = j;
+      continue;
+    }
+    if (c === "$" && seg[i + 1] === '"' && !literalBackslash) {
+      // $"...": a locale-translated string, read as the double-quoted text it holds (`$"rm" -rf ~` runs rm).
+      begin(i);
+      continue;
+    }
+    if (!literalBackslash && closedBacktick(seg, i)) {
+      // A backtick substitution is one string up to its closing backtick: its quotes open nothing here (R3-9).
+      begin(i);
+      const close = expansionEnd(seg, i);
+      text += seg.slice(i, close + 1);
+      expand = true;
+      i = close;
       continue;
     }
     if (!started && c === "~") tilde = true;
@@ -314,6 +339,14 @@ function splitBackground(seg: string, literalBackslash = false): string[] {
       cur += c + seg[++i];
       continue;
     }
+    // A substitution inside double quotes keeps its own quotes, and a backtick substitution is read whole (commands.ts
+    // splitOps, R3-9).
+    if (!literalBackslash && ((quote === '"' && ((c === "$" && (seg[i + 1] === "(" || seg[i + 1] === "{")) || c === "`")) || (quote === null && closedBacktick(seg, i)))) {
+      const close = expansionEnd(seg, i);
+      cur += seg.slice(i, close + 1);
+      i = close;
+      continue;
+    }
     if (quote) {
       if (c === quote) quote = null;
       cur += c;
@@ -331,8 +364,12 @@ function splitBackground(seg: string, literalBackslash = false): string[] {
   return out.filter((s) => s.trim());
 }
 
-/** The inner texts of `$(...)` and backtick substitutions outside single quotes (`$((...))` arithmetic excluded). */
-function substitutions(text: string): { list: string[]; truncated: boolean } {
+/**
+ * The inner texts of `$(...)` and backtick substitutions outside single quotes (`$((...))` arithmetic excluded), inside
+ * double quotes and `${...}` too. Each substitution and `${...}` is read with its own quoting (expansionEnd), so a
+ * double quote inside one (`"$(echo "it's")"`, `"${x:-"it's"}"`) hides nothing after it.
+ */
+function substitutions(text: string, depth = 0): { list: string[]; truncated: boolean } {
   const out: string[] = [];
   let truncated = false;
   let quote: "'" | '"' | null = null;
@@ -354,39 +391,54 @@ function substitutions(text: string): { list: string[]; truncated: boolean } {
       quote = "'";
       continue;
     }
-    if (out.length >= MAX_SUBSTITUTIONS && ((c === "$" && text[i + 1] === "(" && text[i + 2] !== "(") || c === "`")) {
+    if (funsubAt(text, i)) {
+      // bash 5.3's `${ cmd; }` and `${| cmd; }` run their text as a `$(...)` does (R3-8).
+      const close = expansionEnd(text, i);
+      if (out.length >= MAX_SUBSTITUTIONS) {
+        truncated = true;
+        break;
+      }
+      out.push(funsubText(text, i, close));
+      i = close;
+      continue;
+    }
+    if (c === "$" && text[i + 1] === "{") {
+      // A `${...}` has quotes of its own; the substitutions inside it run (`${x:-$(rm -rf ~)}`). One that holds no
+      // substitution runs nothing, so its nesting does not count toward MAX_DEPTH (`${A:-${B:-${C:-${D:-${E:-x}}}}}`,
+      // R3-47).
+      const close = expansionEnd(text, i);
+      const body = text.slice(i + 2, close);
+      if (!/\$\(|`|\$\{[\s|]/.test(body)) {
+        i = close;
+        continue;
+      }
+      if (depth >= MAX_DEPTH) truncated = true;
+      else {
+        const inner = substitutions(body, depth + 1);
+        out.push(...inner.list);
+        if (inner.truncated) truncated = true;
+      }
+      i = close;
+      continue;
+    }
+    const sub = commandSubAt(text, i) || c === "`";
+    if (out.length >= MAX_SUBSTITUTIONS && sub) {
       truncated = true; // more substitutions than are read per text: the caller fails closed
       break;
     }
-    if (c === "$" && text[i + 1] === "(" && text[i + 2] !== "(") {
-      let depth = 1;
-      let j = i + 2;
-      let q: string | null = null;
-      for (; j < text.length && depth > 0; j++) {
-        const d = text[j];
-        if (d === "\\" && q !== "'") {
-          j++;
-          continue;
-        }
-        if (q) {
-          if (d === q) q = null;
-          continue;
-        }
-        if (d === "'" || d === '"') q = d;
-        else if (d === "(") depth++;
-        else if (d === ")") depth--;
+    if (sub) {
+      const close = expansionEnd(text, i);
+      const body = text.slice(i + (c === "`" ? 1 : 2), close);
+      out.push(body);
+      // A backtick substitution runs its text after bash's unescaping (shell-unwrap backtickText, R3-9).
+      if (c === "`") {
+        const run = backtickText(body, quote === '"');
+        if (run !== body) out.push(run);
       }
-      out.push(text.slice(i + 2, depth === 0 ? j - 1 : j));
-      i = j - 1;
-      continue;
-    }
-    if (c === "`") {
-      let j = i + 1;
-      while (j < text.length && text[j] !== "`") j += text[j] === "\\" ? 2 : 1;
-      out.push(text.slice(i + 1, j));
-      i = j;
+      i = close;
     }
   }
+  if (out.length > MAX_SUBSTITUTIONS) truncated = true;
   return { list: out.filter((s) => s.trim()), truncated };
 }
 
@@ -478,8 +530,6 @@ const valueOf = (p: Parsed, ...names: string[]): string | null => p.opts.find((o
 // ---- Programs and wrappers -----------------------------------------------------------------------------------------
 
 const ENV_ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
-/** Shell words that open a block or a branch; the command after them is the one that runs. */
-const KEYWORDS = new Set(["if", "then", "elif", "else", "do", "while", "until", "!", "{", "}", "coproc"]);
 
 interface WrapperSpec {
   /** Options that take a value. */
@@ -588,29 +638,65 @@ interface Program {
   readonly envSplit: string | null;
   /** `NAME=value` assignments in front of the program (and after `env`). */
   readonly assigns: readonly Word[];
+  /**
+   * The folders `env -C` / `env --chdir` and `sudo -D` / `sudo --chdir` move the program to, in order (null for one Align
+   * cannot read: a variable, or no value). The command runs there, so its hits are placed there (R2-13).
+   */
+  readonly chdir?: readonly (Word | null)[];
 }
 
-const programName = (t: string): string => t.slice(Math.max(t.lastIndexOf("/"), t.lastIndexOf("\\")) + 1).toLowerCase().replace(/\.exe$/, "");
+/** The wrapper options that run the program in another folder (as outbound.ts CHDIR_OPTIONS). */
+const CHDIR_WRAPPER_OPTIONS: Readonly<Record<string, ReadonlySet<string>>> = {
+  env: new Set(["-C", "--chdir"]),
+  genv: new Set(["-C", "--chdir"]),
+  sudo: new Set(["-D", "--chdir"]),
+};
 
-/** The program a simple command runs, after env assignments, block keywords and argv wrappers. Null when none. */
-function resolveProgram(words: readonly Word[]): Program | null {
+/** A Word for a value attached to an option word (`--chdir=dir`, `-Cdir`): unquoted text as written there. */
+function attachedWord(w: Word, value: string): Word {
+  return { ...w, text: value, raw: value, tilde: value.startsWith("~"), expand: w.expand || /[$`%]/.test(value) };
+}
+
+/** A program word by name: its last path part, lower case, `.exe` and a GNU `g` prefix dropped (`grm` is `rm`: gnuBase). */
+const programName = (t: string): string => gnuBase(t.slice(Math.max(t.lastIndexOf("/"), t.lastIndexOf("\\")) + 1).toLowerCase().replace(/\.exe$/, ""));
+
+/** How many brace words in the program's place resolveProgram expands per command. */
+const PROGRAM_BRACES_MAX = 8;
+
+/**
+ * The program a simple command runs, after env assignments, block keywords and argv wrappers. Null when none. A brace
+ * list or sequence in the program's place is expanded first, as bash does (`{rm,-rf,~}` runs `rm -rf ~`); `literal`
+ * (cmd.exe and PowerShell, which do not expand braces) leaves it as written.
+ */
+function resolveProgram(input: readonly Word[], literal = false): Program | null {
+  let words = input;
   let i = 0;
   let viaXargs = false;
+  let braces = 0;
   const assigns: Word[] = [];
+  const chdir: (Word | null)[] = [];
+  let texts = words.map((w) => w.text);
   for (let rounds = 0; rounds < 16; rounds++) {
-    while (i < words.length && (KEYWORDS.has(words[i].text) || ENV_ASSIGN.test(words[i].text))) {
-      if (ENV_ASSIGN.test(words[i].text)) assigns.push(words[i]);
-      i++;
-    }
+    i = leadEnd(texts, i, assigns, words);
     if (i >= words.length) return null;
     const w = words[i];
+    if (w.brace && !literal && braces < PROGRAM_BRACES_MAX) {
+      const parts = braceExpand(w.raw, true);
+      if (parts) {
+        braces++;
+        rounds--;
+        words = [...words.slice(0, i), ...parts.flatMap((p) => readWords(p, false)), ...words.slice(i + 1)];
+        texts = words.map((x) => x.text);
+        continue;
+      }
+    }
     if (w.expand) return null; // `$RM -rf /`: the program is not known (known limit)
     const name = programName(w.text);
     const spec = WRAPPERS[name];
     if (!spec) {
       const runner = runnerEnd(name, words, i);
-      if (runner === null) return { name, args: words.slice(i + 1), viaXargs, envSplit: null, assigns };
-      if (runner.shell !== null) return { name, args: [], viaXargs, envSplit: runner.shell, assigns };
+      if (runner === null) return { name, args: words.slice(i + 1), viaXargs, envSplit: null, assigns, chdir };
+      if (runner.shell !== null) return { name, args: [], viaXargs, envSplit: runner.shell, assigns, chdir };
       i = runner.next;
       continue;
     }
@@ -624,6 +710,23 @@ function resolveProgram(words: readonly Word[]): Program | null {
       }
       if (t.length < 2 || t[0] !== "-") break;
       if (spec.stop?.has(t)) return null;
+      const moves = CHDIR_WRAPPER_OPTIONS[name];
+      if (moves) {
+        const eq = t.indexOf("=");
+        if (moves.has(t)) chdir.push(words[i + 1] ?? null);
+        else if (t.startsWith("--") && eq > 0 && moves.has(t.slice(0, eq))) chdir.push(attachedWord(words[i], t.slice(eq + 1)));
+        else if (!t.startsWith("--")) {
+          // A short cluster (`-iC dir`, `-Cdir`): the chdir letter takes the rest of the cluster, or the next word.
+          for (let k = 1; k < t.length; k++) {
+            if (moves.has(`-${t[k]}`)) {
+              chdir.push(k === t.length - 1 ? words[i + 1] ?? null : attachedWord(words[i], t.slice(k + 1)));
+              break;
+            }
+            // Another value option takes the rest of the cluster (`sudo -uD` is user "D").
+            if (spec.values?.has(`-${t[k]}`)) break;
+          }
+        }
+      }
       if (name === "env" && (t === "-S" || t.startsWith("-S") || t === "--split-string" || t.startsWith("--split-string="))) {
         const value = t === "-S" || t === "--split-string" ? (words[i + 1]?.text ?? "") : t.startsWith("-S") ? t.slice(2) : t.slice(t.indexOf("=") + 1);
         const after = words.slice(t === "-S" || t === "--split-string" ? i + 2 : i + 1).map((x) => x.raw);
@@ -646,11 +749,32 @@ function resolveProgram(words: readonly Word[]): Program | null {
     if (name === "flock" && words[i] && (words[i].text === "-c" || words[i].text === "--command")) return null;
   }
   // More wrapper layers than are read: the program is not known, and that is not "nothing runs".
-  return { name: WRAPPED, args: [], viaXargs, envSplit: null, assigns };
+  return { name: WRAPPED, args: [], viaXargs, envSplit: null, assigns, chdir };
 }
 
 /** The program name resolveProgram gives a command whose wrappers were not all read (the caller fails closed). */
 const WRAPPED = "\0wrapped";
+
+/**
+ * The index of the first word at or after `from` that is neither an env assignment nor shell syntax in front of a
+ * command (commands.ts shellLeadEnd: `if`, `then`, `elif`, `else`, `do`, `while`, `until`, `!`, `{`, `}`, a
+ * `function NAME` header, and `coproc` with the NAME of `coproc NAME { ... }`), so `function f { rm -rf ~; }` reads
+ * `rm`. Assignments passed are added to `assigns`.
+ */
+function leadEnd(texts: readonly string[], from: number, assigns?: Word[], words?: readonly Word[]): number {
+  let i = from;
+  for (let guard = 0; guard < 256 && i < texts.length; guard++) {
+    if (ENV_ASSIGN.test(texts[i])) {
+      if (assigns && words) assigns.push(words[i]);
+      i++;
+      continue;
+    }
+    const j = shellLeadEnd(texts, i);
+    if (j === i) break;
+    i = j;
+  }
+  return i;
+}
 
 // ---- Paths ---------------------------------------------------------------------------------------------------------
 
@@ -982,9 +1106,11 @@ function removeRule(prog: Program, place: Place, ctx: DestructiveContext, allow:
       }
       if (options && t.length > 1 && t[0] === "-") {
         if (t.startsWith("--")) {
-          if (t === "--recursive") recursive = true;
-          else if (t === "--force" || t === "--interactive=never") asks = false;
-          else if (t === "--interactive" || /^--interactive=(?:always|once)$/.test(t)) asks = true;
+          // GNU rm reads any unique prefix of a long option as it (`--rec` is --recursive, `--forc` is --force).
+          const long = rmLong(t);
+          if (long === "--recursive") recursive = true;
+          else if (long === "--force" || long === "--interactive=never") asks = false;
+          else if (long === "--interactive" || /^--interactive=(?:always|once)$/.test(long)) asks = true;
         } else {
           for (const ch of t.slice(1)) {
             if (ch === "r" || ch === "R") recursive = true;
@@ -1015,6 +1141,22 @@ function removeRule(prog: Program, place: Place, ctx: DestructiveContext, allow:
       return;
     }
   }
+}
+
+/** GNU rm's long options (coreutils), for its unique-prefix rule. */
+const RM_LONGS: readonly string[] = ["--recursive", "--force", "--interactive", "--dir", "--one-file-system", "--no-preserve-root", "--preserve-root", "--verbose", "--help", "--version"];
+
+/**
+ * A long rm option as GNU rm reads it (getopt_long): a unique prefix of one of RM_LONGS is that option (`--rec`,
+ * `--r` and `--recursiv` are --recursive; `--forc` is --force), with an `=value` kept (`--inter=never`). An ambiguous or
+ * unknown one is returned as written. BSD rm (macOS /bin/rm) takes no long options; reading them the GNU way there only
+ * fails closed. The mode reader uses it too, so a lease sees `rm --rec src` as a whole tree (mode-rules.ts).
+ */
+export function rmLong(t: string): string {
+  if (!t.startsWith("--") || t.length < 3) return t;
+  const eq = t.indexOf("=");
+  const name = eq > 0 ? t.slice(0, eq) : t;
+  return expandLong(name, RM_LONGS) + (eq > 0 ? t.slice(eq) : "");
 }
 
 /** Tests that narrow what `find` matches; without one, `find <dir> -delete` empties the folder. */
@@ -1066,10 +1208,10 @@ function findRule(args: Word[], place: Place, ctx: DestructiveContext, allow: Al
       const prog = programName(cmd[0] ?? "");
       if (prog === "rm" || prog === "unlink" || prog === "rmdir") {
         deletes = true;
-        if (prog === "rm" && cmd.some((c, k) => k > 0 && (c === "--recursive" || /^-[a-zA-Z]*[rR]/.test(c)))) recursiveRm = true;
+        if (prog === "rm" && cmd.some((c, k) => k > 0 && (rmLong(c) === "--recursive" || /^-[a-zA-Z]*[rR]/.test(c)))) recursiveRm = true;
       } else if (SHELLS.has(prog) && cmd.some((c, k) => k > 0 && /(^|[\s;&|(])rm\s/.test(c))) {
         deletes = true;
-        if (cmd.some((c, k) => k > 0 && /(^|[\s;&|(])rm\s+(?:-\S*\s+)*-[a-zA-Z]*[rR]/.test(c))) recursiveRm = true;
+        if (cmd.some((c, k) => k > 0 && /(^|[\s;&|(])rm\s+(?:-\S*\s+)*(?:-[a-zA-Z]*[rR]|--r(?:e(?:c(?:u(?:r(?:s(?:i(?:v(?:e)?)?)?)?)?)?)?)?(?=\s|$))/.test(c))) recursiveRm = true;
       }
     }
   }
@@ -1125,12 +1267,6 @@ function coversAll(w: Word, place: Place, ctx: DestructiveContext): boolean {
   return [ctx.repo_root, place.cwd].some((g) => !!g && ancestorOrEqual(r.path, g, r.k));
 }
 
-/**
- * Where git works when -C, --git-dir, --work-tree or a GIT_DIR / GIT_WORK_TREE assignment points it elsewhere: the
- * folder the later rules resolve against, and the branch. The branch is kept only when every named folder lies in the
- * context's repository (as a `cd` keeps it); any other repository, or one that cannot be placed, has an unknown branch.
- * Null when nothing moves git.
- */
 interface GitGlobal {
   readonly name: string;
   readonly value: string;
@@ -1138,30 +1274,88 @@ interface GitGlobal {
   readonly expand: boolean;
 }
 
-function gitPlace(globals: readonly GitGlobal[], assigns: readonly Word[], place: Place, ctx: DestructiveContext): Place | null {
+/** An assignment that points git at another repository or work tree. */
+const GIT_ENV_ASSIGN = /^GIT_(?:DIR|WORK_TREE|COMMON_DIR)=/;
+/** The same variables named by a builtin that exports or declares them, with or without a value. */
+const GIT_ENV_NAME = /^GIT_(?:DIR|WORK_TREE|COMMON_DIR)(?:=|$)/;
+/** Builtins that export a variable or declare one (`declare -x`, `typeset -x`, `local -x`). */
+const EXPORTERS: ReadonlySet<string> = new Set(["export", "declare", "typeset", "local", "readonly"]);
+/** What a git command gets when GIT_DIR or GIT_WORK_TREE was exported earlier in the call: values Align does not know. */
+const GIT_ENV_UNKNOWN: readonly Word[] = ["GIT_DIR=", "GIT_WORK_TREE="].map((text) => ({ text, raw: `${text}$?`, expand: true, glob: false, brace: false, tilde: false, redirect: false }));
+
+/** Where a moved git command acts: `cwd` its work tree (or folder), `repo` the repository its refs are in. */
+interface GitPlace extends Place {
+  readonly repo: string | null;
+}
+
+/**
+ * Where git works when -C, --git-dir, --work-tree or a GIT_DIR / GIT_WORK_TREE / GIT_COMMON_DIR assignment points it
+ * elsewhere (R3-34): `cwd` is the work tree the file rules act on (clean, checkout, restore: the one named, else the
+ * folder it runs in after -C), `repo` the repository the ref rules act on (push, branch, update-ref: the git dir's,
+ * else the one found from the folder it runs in). A value Align cannot read is null (unplaced). The branch is kept
+ * only when every named folder lies in the context's repository (as a `cd` keeps it); any other repository, or one
+ * that cannot be placed, has an unknown branch. Null when nothing moves git.
+ */
+function gitPlace(globals: readonly GitGlobal[], assigns: readonly Word[], place: Place, ctx: DestructiveContext): GitPlace | null {
   const fold = foldOf(ctx);
   let cwd = place.cwd;
   const named: (string | null)[] = [];
+  let gitDir: string | null | undefined;
+  let workTree: string | null | undefined;
+  const resolve = (value: string, expand: boolean): string | null => {
+    if (expand || value === "") return null;
+    const r = resolveTarget(value, value.startsWith("~"), cwd, ctx.home, fold);
+    return r.kind === "abs" ? r.path : null;
+  };
   for (const g of globals) {
     if (g.name === "-C") {
-      const r = g.value === "" || g.expand ? null : resolveTarget(g.value, g.value.startsWith("~"), cwd, ctx.home, fold);
-      cwd = r && r.kind === "abs" ? r.path : null;
+      cwd = resolve(g.value, g.expand);
       named.push(cwd);
     } else if (g.name === "--git-dir" || g.name === "--work-tree") {
-      const r = g.expand ? null : resolveTarget(g.value, g.value.startsWith("~"), cwd, ctx.home, fold);
-      named.push(r && r.kind === "abs" ? r.path : null);
+      const v = resolve(g.value, g.expand);
+      named.push(v);
+      if (g.name === "--git-dir") gitDir = v;
+      else workTree = v;
     }
   }
   for (const a of assigns) {
-    const m = /^(GIT_DIR|GIT_WORK_TREE)=(.*)$/s.exec(a.text);
+    const m = /^(GIT_DIR|GIT_WORK_TREE|GIT_COMMON_DIR)=(.*)$/s.exec(a.text);
     if (!m) continue;
-    const r = a.expand ? null : resolveTarget(m[2], m[2].startsWith("~"), cwd, ctx.home, fold);
-    named.push(r && r.kind === "abs" ? r.path : null);
+    const v = m[1] === "GIT_COMMON_DIR" ? null : resolve(m[2], a.expand);
+    named.push(v);
+    // An option on the command line wins over the variable.
+    if (m[1] === "GIT_DIR") gitDir = gitDir === undefined ? v : gitDir;
+    else if (m[1] === "GIT_WORK_TREE") workTree = workTree === undefined ? v : workTree;
+    else gitDir = null;
   }
   if (!named.length) return null;
   const repo = absCwd(ctx.repo_root);
   const inRepo = (p: string | null) => !!p && !!repo && ancestorOrEqual(repo, p, withFold(pathsFor(repo, p), fold));
-  return { cwd, branch: named.every(inRepo) ? place.branch : null };
+  const tree = workTree === undefined ? cwd : workTree;
+  const refs = gitDir === undefined ? cwd : gitDir === null ? null : repoOfGitDir(gitDir);
+  return { cwd: tree, repo: refs, branch: named.every(inRepo) ? place.branch : null };
+}
+
+/**
+ * The folder of the repository a git dir belongs to: the folder holding a `.git`. Any other git dir (a bare repository,
+ * a linked worktree's git dir) is not placed here (null: unplaced, fail closed).
+ */
+function repoOfGitDir(gitDir: string): string | null {
+  const k = pathsFor(gitDir);
+  return k.api.basename(gitDir).toLowerCase() === ".git" ? k.api.dirname(gitDir) : null;
+}
+
+/** The rules that act on a repository's refs, not on its work tree. */
+const REF_RULES: ReadonlySet<DestructiveRule> = new Set(["git_force_push_protected", "git_push_delete_protected", "git_branch_delete_protected"]);
+
+/**
+ * Where a moved git command's hit is placed: a ref rule in the repository, a file rule in the work tree, and `git reset
+ * --hard`, which does both, in the one folder when they are the same, else nowhere Align can name (null, fail closed).
+ */
+function gitHitPlace(rule: DestructiveRule, at: GitPlace): string | null {
+  if (REF_RULES.has(rule)) return at.repo;
+  if (rule === "git_reset_hard" && at.repo !== at.cwd) return null;
+  return at.cwd;
 }
 
 const FALSE_CONFIG = /^(?:false|no|off|0)$/i;
@@ -1247,8 +1441,8 @@ function gitRule(args: Word[], place: Place, ctx: DestructiveContext, report: Re
   if (moved) {
     const before = place.branch;
     const kept = globals.filter((g) => g.name === "-c" || g.name === "--config-env").flatMap((g) => [word(g.name), { ...word(g.value), expand: g.expand }]);
-    const env = assigns.filter((a) => !/^(GIT_DIR|GIT_WORK_TREE)=/.test(a.text));
-    const there: Report = (rule, target, where) => report(rule, target, where === undefined ? moved.cwd : where);
+    const env = assigns.filter((a) => !GIT_ENV_ASSIGN.test(a.text));
+    const there: Report = (rule, target, where) => report(rule, target, where === undefined ? gitHitPlace(rule, moved) : where);
     gitRule([...kept, ...args.slice(i)], moved, ctx, there, env, fed, shell, aliases);
     place.branch = before;
     return;
@@ -1453,6 +1647,138 @@ function sqliteRule(args: Word[], simple: Simple, stdin: readonly string[], repo
   if (texts.some((t) => DROP_TABLE.test(t))) report("sqlite_drop_table", positional[0]?.text ?? null);
 }
 
+/**
+ * What an `echo` or `printf` command writes, its words read as the shell reads them (quotes removed, `$'...'` decoded),
+ * with echo -e and printf escapes applied and printf's `%s`-style conversions filled from its arguments (the format is
+ * used again for arguments left over). Empty for any other program. Best effort: what the shell fills in stays as
+ * written. A plain echo (no -e) gives two readings: as written (bash) and with its escapes decoded (zsh, the default
+ * shell on macOS, and macOS /bin/sh decode them: R2-36).
+ */
+function echoedTexts(seg: string): string[] {
+  const prog = resolveProgram(simpleCommand(seg, false).words);
+  if (!prog) return [];
+  const args = prog.args.map((w) => w.text);
+  if (prog.name === "echo") {
+    let i = 0;
+    let escapes = false;
+    while (/^-[neE]+$/.test(args[i] ?? "")) {
+      if (args[i].includes("e")) escapes = true;
+      i++;
+    }
+    const text = args.slice(i).join(" ");
+    const decoded = decodeShellEscapes(text, "echo");
+    return escapes || decoded === text ? [decoded] : [text, decoded];
+  }
+  if (prog.name === "printf") {
+    let i = 0;
+    if (args[i] === "-v") i += 2;
+    if (args[i] === "--") i++;
+    const fmt = args[i] ?? "";
+    const rest = args.slice(i + 1);
+    const conv = /%%|%[-+ #0]*\d*(?:\.\d+)?([sbdqc])/g;
+    const parts: string[] = [];
+    let k = 0;
+    // At most a few rounds of the format, as printf repeats it for arguments left over.
+    for (let round = 0; round < 8 && (round === 0 || k < rest.length); round++) {
+      const before = k;
+      parts.push(fmt.replace(conv, (m, c: string | undefined) => (m === "%%" ? "%" : c ? String(rest[k++] ?? "") : m)));
+      if (k === before) break;
+    }
+    return [decodeShellEscapes(parts.join(""), "printf")];
+  }
+  return [];
+}
+
+/** Segments of one `{ ...; }` group the destructive reader reads as a pipe's producers. */
+const GROUP_PRODUCERS_MAX = 32;
+/** The words that open a group, an if, a loop or a case whose output is that of its commands (R3-53). */
+const GROUP_OPENERS = new Set(["{", "if", "while", "until", "for", "select", "case"]);
+/** The words that close one. */
+const GROUP_CLOSERS = new Set(["}", "fi", "done", "esac"]);
+/** Reserved words that may lead a command inside one; the command after them is what runs. */
+const GROUP_LEADS = new Set(["then", "else", "elif", "do", "!"]);
+/** Openers whose segment is a header, not a command (`for x in a b`, `case $x in`). */
+const GROUP_HEADERS = new Set(["for", "select", "case"]);
+
+/** The reserved words at the start of a segment (`then if`, `do`, `{`, `done`). */
+function leadWords(seg: string): string[] {
+  const out: string[] = [];
+  for (const w of seg.trim().split(/\s+/)) {
+    if (!GROUP_OPENERS.has(w) && !GROUP_CLOSERS.has(w) && !GROUP_LEADS.has(w)) break;
+    out.push(w);
+  }
+  return out;
+}
+
+/** A segment of a group read as a producer: its leading reserved words taken off, a loop or case header dropped. */
+function producerText(seg: string): string {
+  const lead = leadWords(seg);
+  if (lead.some((w) => GROUP_HEADERS.has(w))) return "";
+  let t = seg.trim();
+  for (const w of lead) t = t.slice(w.length).trimStart();
+  return t;
+}
+
+/**
+ * The commands whose output a pipe reads when the segment at `end` closes a compound command (R2-36, R3-53): a `{ ...; }`
+ * group ended by a lone `}`, a `( ... )` subshell (splitOps `open` and `close`), or an if, loop or case ended by `fi`,
+ * `done` or `esac` (`{ echo 'DROP TABLE t;'; } | sqlite3 app.db`, `if true; then echo ...; fi | sqlite3 app.db`). Their
+ * leading reserved words are taken off. Null when `parts[end]` closes none of them or its opener is not found.
+ */
+function groupProducers(parts: readonly OpPart[], end: number): string[] | null {
+  const last = parts[end];
+  if (!last) return null;
+  if (last.close) {
+    let need = 0;
+    for (let k = end; k >= 0 && end - k <= GROUP_PRODUCERS_MAX; k--) {
+      need += (parts[k].close ?? 0) - (parts[k].open ?? 0);
+      if (need <= 0) return parts.slice(k, end + 1).map((p) => producerText(p.seg)).filter((t) => t.trim());
+    }
+    return null;
+  }
+  if (!GROUP_CLOSERS.has(leadWords(last.seg)[0] ?? "")) return null;
+  let depth = 0;
+  for (let k = end - 1; k >= 0 && end - k <= GROUP_PRODUCERS_MAX; k--) {
+    for (const w of leadWords(parts[k].seg).reverse()) {
+      if (GROUP_CLOSERS.has(w)) depth++;
+      else if (GROUP_OPENERS.has(w)) {
+        if (depth === 0) return parts.slice(k, end).map((p) => producerText(p.seg)).filter((t) => t.trim());
+        depth--;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * What several echo or printf producers write together, as the command after the pipe reads it (R3-53): an echo
+ * ends its text with a line break (not with -n), printf does not (`{ printf 'DR'; printf 'OP TABLE t;'; }` writes `DROP
+ * TABLE t;`). Up to two readings (a plain echo's escapes as written, and decoded: echoedTexts); none for one producer.
+ */
+function joinedOutput(producers: readonly string[]): string[] {
+  if (producers.length < 2) return [];
+  const first: string[] = [];
+  const last: string[] = [];
+  for (const seg of producers) {
+    const texts = echoedTexts(seg);
+    if (!texts.length) continue;
+    const prog = resolveProgram(simpleCommand(seg, false).words);
+    let nl = "";
+    if (prog?.name === "echo") {
+      const flags = prog.args.map((w) => w.text);
+      let n = false;
+      for (let i = 0; /^-[neE]+$/.test(flags[i] ?? ""); i++) if (flags[i].includes("n")) n = true;
+      nl = n ? "" : "\n";
+    }
+    first.push(texts[0] + nl);
+    last.push(texts[texts.length - 1] + nl);
+  }
+  if (first.length < 2) return [];
+  const a = first.join("");
+  const b = last.join("");
+  return a === b ? [a] : [a, b];
+}
+
 // ---- Driver --------------------------------------------------------------------------------------------------------
 
 const WIN_PATH_IN_TEXT = /(^|[\s"'=,])[A-Za-z]:\\/;
@@ -1476,59 +1802,32 @@ function countHeredocs(text: string): number {
   return n;
 }
 
-/**
- * splitOps for a command line read the Windows way: a backslash is a path separator, not an escape, and a PowerShell
- * backtick at the end of a line continues the line.
- */
-function splitOpsWindows(cmd: string): { seg: string; op: string | null }[] {
-  const text = cmd.replace(/`\r?\n/g, " ");
-  const out: { seg: string; op: string | null }[] = [];
-  let cur = "";
-  let quote: string | null = null;
-  let pending: string[] = [];
-  const push = () => {
-    if (cur.trim()) {
-      if (out.length) out[out.length - 1].op = pending.find((o) => o !== "(" && o !== ")") ?? pending[0] ?? null;
-      out.push({ seg: cur.trim(), op: null });
-      pending = [];
-    }
-    cur = "";
-  };
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (quote) {
-      cur += c;
-      if (c === quote) quote = null;
-      continue;
-    }
-    if (c === "'" || c === '"') {
-      quote = c;
-      cur += c;
-      continue;
-    }
-    if (c === ";" || c === "\n" || c === "|" || (c === "&" && text[i + 1] === "&") || c === "(" || c === ")") {
-      push();
-      const double = (c === "&" || c === "|") && text[i + 1] === c;
-      pending.push(double ? c + c : c);
-      if (double) i++;
-      continue;
-    }
-    cur += c;
-  }
-  push();
-  return out;
-}
 const clip = (s: string, max: number): string => (s.length <= max ? s : `${s.slice(0, max - 3)}...`);
+
+/** What the `source` and `.` commands of one text run in this shell (sourcedTexts), and how many a split has passed. */
+interface Sourced {
+  readonly list: readonly (string | null | undefined)[];
+  next: number;
+}
 
 class Run {
   readonly hits: DestructiveHit[] = [];
   private readonly seen = new Set<string>();
   private texts = 0;
   private cds = 0;
+  /** CDPATH is named in a text read so far: a bare relative cd may go to any folder it lists (cdOperand, R3-13). */
+  private cdpath = false;
   /** The folder and branch states the top-level line passed through, the first one where it started. */
   private readonly places: Place[] = [];
   private placesOverflow = false;
   private readonly allow: Allow;
+  /** Commands `env -C` or `sudo -D` moved whose nested texts were read in that folder (piece, R3-33). */
+  private readonly movedPieces = new Set<string>();
+  /**
+   * GIT_DIR, GIT_WORK_TREE or GIT_COMMON_DIR was exported or assigned on its own in a text read so far (`export
+   * GIT_WORK_TREE=<repo>; git clean -fdx`): a later git command's work tree and repository are not known (R3-34).
+   */
+  private gitEnv = false;
 
   constructor(ctx: DestructiveContext) {
     const names = Array.isArray(ctx.rmAllow) ? ctx.rmAllow.filter((n): n is string => typeof n === "string" && !!n && !/[\\/]/.test(n) && n !== "." && n !== "..") : [];
@@ -1542,8 +1841,12 @@ class Run {
     if (this.hits.length < MAX_HITS) this.hits.push({ rule: "rm_recursive_force", segment: TOO_LONG_SEGMENT, target: null, cwd: null });
   }
 
-  /** Read one command line (and its substitutions, `env -S` strings and `ssh` remote commands). */
-  text(input: string, ctx: DestructiveContext, depth: number): void {
+  /**
+   * Read one command line (and its substitutions, `env -S` strings and `ssh` remote commands). `shared`: the text runs
+   * in the current shell (an `eval` text, a sourced stdin or `<(...)`), so its `cd`s move this place, which the commands
+   * after it use (R3-33).
+   */
+  text(input: string, ctx: DestructiveContext, depth: number, shared: Place | null = null): void {
     if (this.hits.length >= MAX_HITS) return;
     if (typeof input !== "string" || !input.trim()) return;
     if (depth > MAX_DEPTH || this.texts >= MAX_TEXTS) {
@@ -1551,6 +1854,7 @@ class Run {
       return;
     }
     this.texts++;
+    if (/CDPATH/.test(input)) this.cdpath = true;
     // The middle of a very long text is not read: say so, and still read both ends for named hits.
     if (input.length > MAX_TEXT) this.tooLong();
     const text = input.length > MAX_TEXT ? `${input.slice(0, HALF_TEXT)}\n${input.slice(-HALF_TEXT)}` : input;
@@ -1564,17 +1868,62 @@ class Run {
     const bodies = scan ? scan.bodies : [];
     const stripped = scan ? scan.text : text;
     const top = depth === 0 && this.places.length === 0;
-    this.pass(splitOps(stripped), ctx, bodies, depth, false, top);
+    // gateText: a `#` comment, a backslash-newline and a `$'...'` are read as the shell reads them, so a quote inside a
+    // comment (`# don't`) or an escaped quote in `$'\''` does not hide the lines after it, and `r\<newline>m` is `rm`.
+    const plain = gateText(stripped);
+    // What each `source` or `.` command runs in this shell, in order: splitOps reads `. <(...)` as `. <` and the
+    // substitution, so piece takes them by count (R3-33). Each split counts from the first.
+    const sourced = sourcedTexts(text);
+    this.pass(splitOps(plain), ctx, bodies, depth, false, top, shared, { list: sourced, next: 0 });
+    // The other readings of a text run in the current shell move a copy of its place: when one ends somewhere else, the
+    // folder after the text is not known (fail closed).
+    const other = (): Place | null => (shared ? { cwd: absCwd(ctx.cwd), branch: typeof ctx.branch === "string" && ctx.branch ? ctx.branch : null } : null);
+    const settle = (p: Place | null): void => {
+      if (shared && p && (p.cwd !== shared.cwd || p.branch !== shared.branch)) {
+        shared.cwd = null;
+        shared.branch = null;
+      }
+    };
+    // A heredoc Align could not read the way bash does (the scan is open): the text is also read one line at a time, so
+    // a quote in a body line (`it's`) hides no command on the lines after it (lineParts, R2-29).
+    if (scan?.open && stripped.includes("\n")) {
+      const p = other();
+      this.pass(lineParts(stripped).map((x) => ({ seg: x.seg, op: null })), ctx, bodies, depth, false, false, p, { list: sourced, next: 0 });
+      settle(p);
+    }
     // cmd.exe and PowerShell do not escape with a backslash (`"C:\x\" && rd /s /q C:\` ends the quote at `\"`), and a
     // PowerShell backtick at the end of a line continues it: a line that looks like Windows is also split that way.
     // On a Windows machine every line is read that way too: `cd ..\other && <a git reset>` holds no drive letter.
     const onWindows = ctx.platform === "win32" || [ctx.cwd, ctx.repo_root, ctx.home].some((p) => typeof p === "string" && /^(?:[A-Za-z]:[\\/]|\\\\)/.test(p));
     if (onWindows || WIN_PATH_IN_TEXT.test(stripped) || WINDOWS_PROGRAM.test(stripped) || /`\r?\n/.test(stripped)) {
-      this.pass(splitOpsWindows(stripped), ctx, bodies, depth, true, false);
+      const p = other();
+      this.pass(splitOpsWindows(stripped), ctx, bodies, depth, true, false, p, { list: sourced, next: 0 });
+      settle(p);
     }
+    // Substitutions are found in the text as written (a heredoc body's run too) and in the plain text (a comment's
+    // quote or a `$'...'` does not hide the ones after it); both are read (fail closed). The body of a heredoc whose
+    // delimiter is not quoted is read the way bash expands it: a quote there is an ordinary character (`don't`, then
+    // `$(rm -rf ~)` runs rm). A body bash expands that was past the bodies read fails closed.
     const subs = substitutions(text);
-    if (subs.truncated) this.tooLong();
-    for (const inner of subs.list) this.text(inner, ctx, depth + 1);
+    const subsPlain = plain === text ? { list: [], truncated: false } : substitutions(plain);
+    if (subs.truncated || subsPlain.truncated || scan?.unread) this.tooLong();
+    const fromBodies = scan ? scan.bodies.flatMap((b, k) => (scan.expands[k] ? heredocSubstitutions(b) : [])) : [];
+    for (const inner of new Set([...subs.list, ...subsPlain.list, ...fromBodies])) this.text(inner, ctx, depth + 1);
+  }
+
+  /**
+   * The command line with each command `env -C` or `sudo -D` moved (whose nested texts piece read in that folder) put
+   * out of reach of nestedCommands, when it is written exactly once in the line as read; a command written more than
+   * once, or not as read, stays, so its texts are read from the line's folders as well (fail closed: a hit seen from
+   * two folders has no one folder).
+   */
+  withoutMovedPieces(cmd: string): string {
+    let rest = cmd;
+    for (const piece of this.movedPieces) {
+      const at = rest.indexOf(piece);
+      if (piece && at >= 0 && rest.indexOf(piece, at + 1) < 0) rest = `${rest.slice(0, at)}:${rest.slice(at + piece.length)}`;
+    }
+    return rest;
   }
 
   /** The contexts nested commands are read in: one per folder and branch the top-level line passed through. */
@@ -1591,61 +1940,122 @@ class Run {
     else this.places.push({ ...place });
   }
 
-  /** Read the segments of one split of a text, following `cd` and branch switches from the context's place. */
-  private pass(parts: { seg: string; op: string | null }[], ctx: DestructiveContext, bodies: string[], depth: number, literal: boolean, top: boolean): void {
-    const place: Place = { cwd: absCwd(ctx.cwd), branch: typeof ctx.branch === "string" && ctx.branch ? ctx.branch : null };
+  /**
+   * Read the segments of one split of a text, following `cd` and branch switches from the context's place, or moving
+   * `shared` (a text run in the current shell: Run.text).
+   */
+  private pass(parts: OpPart[], ctx: DestructiveContext, bodies: string[], depth: number, literal: boolean, top: boolean, shared: Place | null = null, sourced: Sourced = { list: [], next: 0 }): void {
+    const place: Place = shared ?? { cwd: absCwd(ctx.cwd), branch: typeof ctx.branch === "string" && ctx.branch ? ctx.branch : null };
     if (top) this.notePlace(place);
     for (let i = 0; i < parts.length; i++) {
       const piped = i > 0 && parts[i - 1].op === "|" ? parts[i - 1].seg : null;
-      const stdin = piped === null ? [] : [piped, ...(piped.includes("<<HEREDOC") ? bodies : [])];
+      // A `{ ...; }` group piped on: its commands are the producers (R2-36).
+      const producers = piped === null ? [] : groupProducers(parts, i - 1) ?? [piped];
+      const stdin = piped === null ? [] : [...producers, ...(producers.some((t) => t.includes("<<HEREDOC")) ? bodies : [])];
       for (const piece of splitBackground(parts[i].seg, literal)) {
-        this.piece(piece, ctx, place, stdin, bodies, depth, literal);
+        this.piece(piece, ctx, place, stdin, bodies, depth, literal, sourced);
         if (top) this.notePlace(place);
       }
     }
   }
 
-  private piece(piece: string, ctx: DestructiveContext, place: Place, stdin: string[], bodies: string[], depth: number, literal = false): void {
+  private piece(piece: string, ctx: DestructiveContext, place: Place, stdin: string[], bodies: string[], depth: number, literal = false, sourced: Sourced = { list: [], next: 0 }): void {
     let simple = simpleCommand(piece, literal);
-    let prog = resolveProgram(simple.words);
+    let prog = resolveProgram(simple.words, literal);
     const windows = literal || WIN_PATH_IN_TEXT.test(piece);
     if (!literal && prog && (PS_REMOVE.has(prog.name) || CMD_REMOVE.has(prog.name) || windows)) {
       simple = simpleCommand(piece, true);
-      prog = resolveProgram(simple.words);
+      prog = resolveProgram(simple.words, true);
     }
     if (prog?.name === WRAPPED) {
       this.tooLong();
       return;
     }
+    // `env -C dir` and `sudo -D dir` run this one command in `dir`: its hits are placed there, and later commands stay
+    // where they were (R2-13).
+    if (prog?.chdir?.length) {
+      const moved: Place = { cwd: place.cwd, branch: place.branch };
+      for (const w of prog.chdir) {
+        if (w === null || w.expand || w.glob) moved.cwd = null;
+        else {
+          const r = resolveTarget(w.text, w.tilde, moved.cwd, ctx.home, foldOf(ctx));
+          moved.cwd = r.kind === "abs" ? r.path : null;
+        }
+      }
+      const repo = absCwd(ctx.repo_root);
+      if (!moved.cwd || !repo || !ancestorOrEqual(repo, moved.cwd, withFold(pathsFor(repo, moved.cwd), foldOf(ctx)))) moved.branch = null;
+      place = moved;
+      // A shell or interpreter it starts runs there too (`env -C <repo> sh -c 'rm -rf src'`): its nested texts are read
+      // from that folder (R3-33), and destructiveShell leaves them out of the line's own nested reading.
+      const inner = nestedCommandsInfo(piece);
+      if (inner.truncated) this.tooLong();
+      if (inner.texts.length) {
+        this.movedPieces.add(piece.trim());
+        for (const t of inner.texts) this.text(t, { ...ctx, cwd: moved.cwd, branch: moved.branch }, depth + 1);
+      }
+    }
     const report: Report = (rule, target, where) => this.add(rule, piece, target, where === undefined ? place.cwd : where);
     // cd, pushd, popd, chdir and PowerShell's Set-Location family, also after `builtin` or `command`.
-    let at = simple.words.findIndex((w) => !KEYWORDS.has(w.text) && !ENV_ASSIGN.test(w.text));
+    let at = leadEnd(simple.words.map((w) => w.text), 0);
+    if (at >= simple.words.length) at = -1;
     if (at >= 0 && (simple.words[at].text === "builtin" || simple.words[at].text === "command") && at + 1 < simple.words.length) at++;
     if (at >= 0 && CD_NAMES.has(simple.words[at].text.toLowerCase())) {
       this.cd(simple.words.slice(at), place, ctx);
       return;
     }
-    if (!prog) return;
+    if (!prog) {
+      // An assignment on its own may be exported later or under `set -a` (fail closed: R3-34).
+      if (simple.words.some((w) => GIT_ENV_ASSIGN.test(w.text))) this.gitEnv = true;
+      return;
+    }
     if (prog.envSplit !== null) {
       this.text(prog.envSplit, ctx, depth + 1);
       return;
     }
+    // eval, and source or `.` of stdin or a static `<(...)`, run their text in this shell: it is read here, from this
+    // place, so a `cd` in it moves the commands after it (`eval cd <repo> && rm -rf src`, R3-33). A sourced text Align
+    // cannot read leaves the folder unknown. destructiveShell reads it once more as a nested text, from every folder.
+    if (prog.name === "eval") {
+      const t = prog.args.map((w) => w.text).join(" ");
+      if (t.trim()) this.text(t, { ...ctx, cwd: place.cwd, branch: place.branch }, depth + 1, place);
+      return;
+    }
+    if (prog.name === "source" || prog.name === ".") {
+      const body = sourced.next < sourced.list.length ? sourced.list[sourced.next++] : null;
+      if (body === null) {
+        place.cwd = null;
+        place.branch = null;
+      } else if (body !== undefined && body.trim()) this.text(body, { ...ctx, cwd: place.cwd, branch: place.branch }, depth + 1, place);
+      return;
+    }
+    // `export GIT_WORK_TREE=<repo>` (or declare -x, typeset -x): later git commands act on a work tree and repository
+    // Align does not place (R3-34).
+    if (EXPORTERS.has(prog.name) && prog.args.some((w) => GIT_ENV_NAME.test(w.text))) this.gitEnv = true;
     const heredocStdin = simple.heredoc ? bodies : [];
     // What stdin carries: a pipe, a here-string, a heredoc or a file may answer a prompt yes.
     const fed: Fed = { piped: stdin.length > 0, any: stdin.length > 0 || simple.hereString !== null || simple.heredoc || simple.stdinFile, producer: stdin[0] ?? null, literal: literal || windows };
     switch (prog.name) {
       case "git":
-      case "hub":
-        gitRule(prog.args, place, ctx, report, prog.assigns, fed.any, (t) => this.text(t, { ...ctx, cwd: place.cwd, branch: place.branch }, depth + 1));
+      case "hub": {
+        // A GIT_DIR or GIT_WORK_TREE exported earlier in the call reaches git unless the command names its own (R3-34).
+        const assigns = this.gitEnv ? [...GIT_ENV_UNKNOWN.filter((u) => !prog.assigns.some((a) => a.text.startsWith(u.text))), ...prog.assigns] : prog.assigns;
+        gitRule(prog.args, place, ctx, report, assigns, fed.any, (t) => this.text(t, { ...ctx, cwd: place.cwd, branch: place.branch }, depth + 1));
         return;
+      }
       case "find":
       case "gfind":
         findRule(prog.args, place, ctx, this.allow, report);
         return;
       case "sqlite3":
-      case "sqlite":
-        sqliteRule(prog.args, simple, [...stdin, ...heredocStdin], report);
+      case "sqlite": {
+        // What an `echo` or `printf` before the pipe writes, decoded (`echo "DR""OP TABLE t"`, `printf 'DR\x4fP ...'`),
+        // besides its text as written.
+        // Each producer of a `{ ...; }` group counts (R2-36).
+        // What they write together counts too: an SQL statement may be split across them (R3-53).
+        const echoed = stdin.flatMap((t) => echoedTexts(t));
+        sqliteRule(prog.args, simple, [...stdin, ...echoed, ...joinedOutput(stdin), ...heredocStdin], report);
         return;
+      }
       case "ssh": {
         const words = ["ssh", ...prog.args.map((w) => w.text)];
         const h = sshHost(words);
@@ -1687,10 +2097,19 @@ class Run {
       return;
     }
     const name = words[0].text.toLowerCase();
+    // cd, pushd, popd and chdir as cdOperand reads them: popd, a stack entry (`pushd +1`), `~-`, two operands (zsh's
+    // `cd OLD NEW`) and a CDPATH name are not followed, and `pushd -n` stays (R3-13). On Windows cmd's `/d` drive
+    // switch is no operand.
+    const windows = ctx.platform === "win32" || [ctx.cwd, ctx.repo_root, ctx.home].some((p) => typeof p === "string" && /^(?:[A-Za-z]:[\\/]|\\\\)/.test(p));
+    const texts = words.slice(1).map((w) => w.text).filter((t) => !(windows && /^\/d$/i.test(t)));
+    const op = CD_PROGRAMS.has(name) ? cdOperand(name, texts, this.cdpath) : undefined;
+    if (op === "stay") return;
     // Options (`-P`, PowerShell's `-Path`), and cmd's `/d` drive switch, are not the folder.
-    const dir = words.slice(1).find((w) => (!w.text.startsWith("-") || w.text === "-") && !/^\/d$/i.test(w.text));
+    const dir = op === null || op === "home" ? undefined
+      : op !== undefined ? words.slice(1).find((w) => w.text === op.word)
+      : words.slice(1).find((w) => (!w.text.startsWith("-") || w.text === "-") && !/^\/d$/i.test(w.text));
     const before = place.cwd;
-    if (name === "popd" || name === "pop-location" || (dir && (dir.text === "-" || dir.expand || dir.glob))) place.cwd = null;
+    if (op === null || name === "pop-location" || (dir && (dir.text === "-" || dir.expand || dir.glob))) place.cwd = null;
     else if (!dir) place.cwd = absCwd(ctx.home);
     else {
       const r = resolveTarget(dir.text, dir.tilde, before, ctx.home, foldOf(ctx));

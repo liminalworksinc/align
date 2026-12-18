@@ -80,6 +80,8 @@ export const REMOTE_USAGE = `usage: align remote slack setup --channel <id> --al
   status    whether Slack is set up, and whether Align's background service is connected to it
   test      post a test card to the channel
   off       stop using Slack; --forget also deletes the settings and the tokens from this computer
+
+Approve only what you started. An agent can run this command too.
 `;
 
 /** What the person turns on in their Slack app before setup (printed by setup, before the token prompts). */

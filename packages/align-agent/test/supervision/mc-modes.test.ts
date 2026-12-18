@@ -16,7 +16,9 @@ import {
   revokePass, setMode, strictLocalMode, type Capability, type CapabilityContext, type ModeName, type ModeRow, type Targets,
 } from "../../src/supervision/engine/modes.ts";
 import { AGENT_MODE_ROWS_MAX, AGENT_MODE_TTL_DEFAULT_MS, AGENT_MODE_TTL_MAX_MS, MISSION_PASS_MAX_MS, WIN32_LOCK_TTL_MAX_MS } from "../../src/supervision/engine/mc-thresholds.ts";
-import { normalizeTool } from "../../src/supervision/engine/normalize.ts";
+import { codeModeItems, commandText, normalizeTool } from "../../src/supervision/engine/normalize.ts";
+import { BRACE_WORDS_MAX, braceExpand, shellWriteTargets, splitOps } from "../../src/supervision/engine/commands.ts";
+import { nestedCommandsInfo } from "../../src/supervision/engine/shell-unwrap.ts";
 import { classifyOutbound, shellOutbound, type OutboundCall } from "../../src/supervision/engine/outbound.ts";
 import { applyRelaxAction, relaxRequestFor, type RelaxAction } from "../../src/supervision/engine/relax.ts";
 import { RECIPIENTS_TOO_LONG_TEXT, getAction } from "../../src/supervision/engine/actions.ts";
@@ -163,6 +165,39 @@ test("capabilitiesOf: edits, shell writes, git and outbound calls map to the tab
   }
 });
 
+test("capabilitiesOf: git commands that move a protected branch without a commit need git_main (reset, checkout -B, switch -C, fetch or pull into a local branch, rebase of a named branch) (R1-21)", () => {
+  const softReset = ["git", "reset", "--soft", "feature-x"].join(" ");
+  // On main: moving the checked-out branch to another commit.
+  for (const command of [softReset, "git reset feature-x", "git reset --keep feature-x", "git reset --mixed HEAD~2"]) {
+    assert.deepEqual(capsOf("Bash", { command }), ["git_local", "git_main"], command);
+  }
+  // From any branch: a command that names a protected branch and moves it.
+  for (const command of ["git checkout -B main feature-x", "git switch -C main feature-x", "git switch --force-create=main feature-x", "git fetch . feature-x:main",
+    "git fetch . +feature-x:refs/heads/main", "git fetch --depth 1 origin feature-x:main", "git pull . feature-x:main", "git rebase feature-x main", "git rebase --onto x feature-x main",
+    "git branch -f main feature-x", "git branch -M main old-main"]) {
+    const caps = capsOf("Bash", { command }, { ...CTX, git_branch: "feature-x" });
+    assert.ok(caps.includes("git_main") && caps.includes("git_local"), `${command}: ${caps.join(",")}`);
+    const draft = { mode: "draft_only" as const, allow_docs: 0, protect_main: 1 };
+    assert.equal(modeVerdict(draft, new Set(caps as Capability[]), false).decision, "deny", command);
+    assert.equal(modeVerdict({ mode: "design_only", allow_docs: 0, protect_main: 1 }, new Set(caps as Capability[]), false).decision, "deny", `${command} under design only`);
+  }
+  // What does not move a protected branch: a reset on a feature branch, an unstage, a fetch into remote-tracking refs,
+  // a rebase of the checked-out feature branch onto main, a new branch.
+  for (const command of [softReset, "git reset HEAD src/a.ts", "git reset feature-x -- src/a.ts", "git rebase main", "git checkout -B topic main", "git switch -C topic main", "git branch -D old"]) {
+    assert.deepEqual(capsOf("Bash", { command }, { ...CTX, git_branch: "feature-x" }), ["git_local"], command);
+  }
+  for (const command of ["git fetch origin", "git fetch origin main", "git fetch origin main:refs/remotes/origin/main", "git fetch --tags origin"]) {
+    assert.deepEqual(capsOf("Bash", { command }), ["read"], command);
+  }
+  // A single reset word that names a file in the folder is an unstage; one Align cannot find is read as a commit.
+  const repo =fakeWorktreeRepo(`reset-path-${++repoN}`, "main").main;
+  fs.mkdirSync(path.join(repo, "src"));
+  fs.writeFileSync(path.join(repo, "src", "a.ts"), "export {};\n");
+  const here: CapabilityContext = { ...CTX, cwd: repo, repo_root: repo };
+  assert.deepEqual(capsOf("Bash", { command: "git reset src/a.ts" }, here), ["git_local"]);
+  assert.deepEqual(capsOf("Bash", { command: "git reset src/missing.ts" }, here), ["git_local", "git_main"]);
+});
+
 test("capabilitiesOf: a path that only starts in /tmp, /dev or /var/folders and steps back out with `..` is a write where it lands", () => {
   const into = "/synthetic/relay-refactor/src/main.ts";
   const designOnly = { mode: "design_only" as const, allow_docs: 0, protect_main: 1 };
@@ -183,10 +218,15 @@ test("capabilitiesOf: a path that only starts in /tmp, /dev or /var/folders and 
     assert.equal(modeVerdict(designOnly, new Set(caps as Capability[]), false).decision, "deny", command);
     assert.notEqual(modeVerdict(gated, new Set(caps as Capability[]), false).decision, "allow", `${command} (gated, no pass)`);
   }
-  // A write into another repository this way is reported where it lands (writesElsewhere checks that repository).
+  // A write into another repository this way is reported where it lands (writesElsewhere checks that repository). The
+  // `..` is read as the shell reads it, from the folder /tmp is (on macOS /tmp is a link to /private/tmp, so /tmp/.. is
+  // /private: R1-20).
   const writes: string[] = [];
   capabilitiesOf(normalizeTool("Bash", { command: "touch /tmp/../synthetic/other-repo/src/x.ts" }, CTX.cwd).items, [], { ...CTX, onWrite: (folder) => writes.push(folder) });
-  assert.deepEqual(writes, ["/synthetic/other-repo/src"]);
+  assert.deepEqual(writes, [path.join(path.dirname(fs.realpathSync("/tmp")), "synthetic", "other-repo", "src")]);
+  const viaDev: string[] = [];
+  capabilitiesOf(normalizeTool("Bash", { command: "touch /dev/../synthetic/other-repo/src/x.ts" }, CTX.cwd).items, [], { ...CTX, onWrite: (folder) => viaDev.push(folder) });
+  assert.deepEqual(viaDev, ["/synthetic/other-repo/src"]);
   // Real temp files stay free.
   for (const command of ["echo x > /tmp/scratch.txt", "touch /tmp/a/../b.txt", "cp /tmp/a.ts /private/tmp/copy.ts", "echo x > /dev/null"]) {
     assert.ok(!capsOf("Bash", { command }).some((c) => c === "edit_code" || c === "edit_docs"), command);
@@ -889,4 +929,163 @@ test("gated with no Mission Pass: a commit on a protected branch is told to ask 
   const protectedRow = { scope: "mission" as const, mode: "gated" as const, allow_docs: 0, protect_main: 1 };
   assert.match(modeDenyText(protectedRow, "git_main", false), /Local changes need a Mission Pass for this mission, which only the person can grant \(align mission pass\)\. Commits to a protected branch stay blocked even under a pass; work on another branch\./);
   assert.match(modeDenyText(protectedRow, "git_main", true), /Commits to a protected branch stay blocked under a Mission Pass; work on another branch\./);
+});
+
+// ---- Round 1 final review, batch 2 ---------------------------------------------------------------------------------
+
+/** classifyOutbound's calls for a Bash command, as the hook reads them (nested texts included). */
+function hookOutbound(command: string, cwd = CTX.cwd ?? null): OutboundCall[] {
+  const items = normalizeTool("Bash", { command }, cwd).items;
+  return classifyOutbound({ harness: "claude", flavor: "claude", tool_name: "Bash", tool_input: { command }, cwd, items });
+}
+
+const DESIGN_ONLY = { mode: "design_only" as const, allow_docs: 0, protect_main: 1 };
+const designDecides = (caps: readonly string[]) => modeVerdict(DESIGN_ONLY, new Set(caps as Capability[]), false).decision;
+
+test("a redirection, tee or sed -i into a file Align cannot name needs edit_code (R1-7)", () => {
+  const commands = [
+    `echo x > "$OUT"`,
+    `printf x | tee "$F"`,
+    `echo x > src/$NAME.ts`,
+    `sed -i '' s/a/b/ "$FILE"`,
+    `echo x > src/*.ts`,
+    `for f in src/*.ts; do sed -i '' 's/a/b/' "$f"; done`,
+    `echo x >> "$(pwd)/src/a.ts"`,
+    `cd "$DIR" && echo x > a.ts`,
+  ];
+  for (const command of commands) {
+    const caps = capsOf("Bash", { command });
+    assert.ok(caps.includes("edit_code"), `${command}: ${caps.join(",")}`);
+    assert.equal(designDecides(caps), "deny", command);
+  }
+  // Writes Align can place keep their own capability; descriptor copies and temp files stay free.
+  assert.deepEqual(capsOf("Bash", { command: "echo x > /tmp/scratch.txt" }), ["run_local"]);
+  assert.deepEqual(capsOf("Bash", { command: "npm test 2>&1 | tee /tmp/out.log" }), ["run_local"]);
+  assert.deepEqual(capsOf("Bash", { command: "echo x >&2" }), ["run_local"]);
+  assert.deepEqual(capsOf("Bash", { command: 'echo "$X" > README.md' }), ["edit_docs", "run_local"]);
+});
+
+test("the clobber redirection >| is a write, not a pipe (R1-29)", () => {
+  for (const command of ["echo x >| src/a.ts", "echo x &>| src/a.ts", "echo x 1>| src/a.ts"]) {
+    assert.deepEqual(shellWriteTargets(command), ["src/a.ts"], command);
+    const caps = capsOf("Bash", { command });
+    assert.ok(caps.includes("edit_code"), `${command}: ${caps.join(",")}`);
+    assert.equal(designDecides(caps), "deny", command);
+  }
+  // A real pipe still splits.
+  assert.deepEqual(splitOps("echo x | tee out.txt").map((p) => p.seg.trim()), ["echo x", "tee out.txt"]);
+  assert.deepEqual(splitOps("echo x >| out.txt").map((p) => p.seg.trim()), ["echo x >| out.txt"]);
+});
+
+test("archives, find -delete and formatter runs need edit_code as the Proof Gate counts them (R1-15)", () => {
+  const code = [
+    "tar -xzf vendor.tgz",
+    "tar xf vendor.tar",
+    "tar --extract -f vendor.tar",
+    "unzip vendor.zip",
+    "unzip -o vendor.zip -d src",
+    "gunzip src/a.ts.gz",
+    "bunzip2 src/a.ts.bz2",
+    "unxz src/a.ts.xz",
+    "find . -name '*.ts' -delete",
+    "prettier --write src/a.ts",
+    "npx prettier --write src",
+    "eslint --fix src",
+    "gofmt -w main.go",
+    "cargo fmt",
+    "black .",
+    "npm run format",
+  ];
+  for (const command of code) {
+    const caps = capsOf("Bash", { command });
+    assert.ok(caps.includes("edit_code"), `${command}: ${caps.join(",")}`);
+    assert.equal(designDecides(caps), "deny", command);
+  }
+  // A formatter given only documents edits docs; checks, listings and stdout runs edit nothing.
+  assert.deepEqual(capsOf("Bash", { command: "prettier --write docs/plan.md README.md" }), ["edit_docs"]);
+  assert.deepEqual(capsOf("Bash", { command: "gunzip docs/notes.md.gz" }), ["edit_docs", "run_local"]);
+  for (const command of ["prettier --check src", "eslint src", "cargo fmt --check", "tar -tzf vendor.tgz", "gunzip -c src/a.ts.gz", "find . -name '*.ts'", "unzip -o vendor.zip -d /tmp/vendor", "unzip -l vendor.zip", "unzip -p vendor.zip a.ts"]) {
+    const caps = capsOf("Bash", { command });
+    assert.ok(!caps.includes("edit_code") && !caps.includes("edit_docs"), `${command}: ${caps.join(",")}`);
+  }
+  // unzip writes into -d (or where it runs), not beside the archive it reads.
+  const writes: string[] = [];
+  capabilitiesOf(normalizeTool("Bash", { command: "unzip /synthetic/downloads/v.zip -d /synthetic/other-repo/src" }, CTX.cwd).items, [], { ...CTX, onWrite: (folder) => writes.push(folder) });
+  assert.deepEqual(writes, ["/synthetic/other-repo/src"]);
+  // draft_only allows edit_code (cell), so these are allowed there.
+  const draftOnly = { mode: "draft_only" as const, allow_docs: 0, protect_main: 1 };
+  assert.equal(modeVerdict(draftOnly, new Set(capsOf("Bash", { command: "tar -xzf vendor.tgz" }) as Capability[]), false).decision, "allow");
+});
+
+test("a program named by $\"...\" or a brace list is read as the program it runs (R1-16)", () => {
+  assert.deepEqual(capsOf("Bash", { command: '$"git" push origin feature-x' }, CTX, []).filter((c) => c === "push"), ["push"]);
+  assert.ok(capsOf("Bash", { command: "{git,push,origin,feature-x}" }).includes("push"));
+  assert.ok(capsOf("Bash", { command: "{git,commit,-m,x}" }).includes("git_main"), "a commit on main");
+  assert.ok(capsOf("Bash", { command: "{touch,src/a.ts}" }).includes("edit_code"));
+  for (const command of ['$"git" push origin feature-x', "{git,push,origin,feature-x}"]) {
+    assert.deepEqual(hookOutbound(command).map((c) => c.class), ["public_push"], command);
+  }
+  assert.deepEqual(hookOutbound('$"gh" pr create --title t --body b').map((c) => c.class), ["send"]);
+  assert.ok(capsOf("Bash", { command: `$"r""m" -rf ~` }).includes("destructive"));
+  assert.ok(capsOf("Bash", { command: "{rm,-rf,~}" }).includes("destructive"));
+  // braceExpand: lists, nesting, sequences, and what is not a list.
+  assert.deepEqual(braceExpand("{git,push,origin,main}"), ["git", "push", "origin", "main"]);
+  assert.deepEqual(braceExpand("a{b,c{d,e}}f"), ["abf", "acdf", "acef"]);
+  assert.deepEqual(braceExpand("{a,b}{1,2}"), ["a1", "a2", "b1", "b2"]);
+  assert.deepEqual(braceExpand("x{1..3}"), ["x1", "x2", "x3"]);
+  assert.deepEqual(braceExpand("{08..10}"), ["08", "09", "10"]);
+  assert.deepEqual(braceExpand("{a..c}"), ["a", "b", "c"]);
+  assert.deepEqual(braceExpand("{,rm}"), ["rm"]);
+  for (const w of ["{}", "{a}", "${HOME}", "{a,b", "plain"]) assert.equal(braceExpand(w), null, w);
+  assert.equal(braceExpand("'{a,b}'", true), null, "a quoted list is not expanded when quotes are known");
+  assert.equal(braceExpand("{1..100000}")!.length, BRACE_WORDS_MAX);
+});
+
+test("a heredoc in CRLF text ends at its CRLF terminator: the commands after it are read (R1-17)", () => {
+  const push = "cat <<EOF\r\nnotes\r\nEOF\r\ngit push origin feature-x\r\n";
+  assert.deepEqual(hookOutbound(push).map((c) => c.class), ["public_push"]);
+  assert.ok(capsOf("Bash", { command: push }).includes("push"));
+  const send = "cat <<EOF\r\nnotes\r\nEOF\r\ngh pr create --title t --body b\r\n";
+  assert.deepEqual(hookOutbound(send).map((c) => c.class), ["send"]);
+  // nestedCommands too: a wrapper after a CRLF heredoc is still unwrapped.
+  const nested = "cat <<EOF\r\nnotes\r\nEOF\r\nbash -c 'git push origin feature-x'\r\n";
+  assert.ok(nestedCommandsInfo(nested).texts.some((t) => t.trim() === "git push origin feature-x"), JSON.stringify(nestedCommandsInfo(nested).texts));
+});
+
+test("an argument vector is read as the shell's -c text only when it is a shell; any other vector is its own words (R1-18)", () => {
+  const H = ["--", "hard"].join("");
+  const F = ["--", "force"].join("");
+  assert.equal(commandText({ command: ["bash", "-lc", "npm test"] }), "npm test");
+  assert.equal(commandText({ command: ["/opt/homebrew/bin/bash", "-o", "pipefail", "-c", "npm test"] }), "npm test");
+  assert.equal(commandText({ command: ["git", "-c", "user.name=x", "push", "origin", "main"] }), "git -c user.name=x push origin main");
+  assert.equal(commandText({ command: ["true", "-c", "npm test"] }), "true -c 'npm test'");
+  assert.equal(commandText({ command: ["bash", "script.sh", "-c", "npm test"] }), "bash script.sh -c 'npm test'");
+  const vecCaps = (command: string[]) => [...capabilitiesOf(normalizeTool("shell", { command }, CTX.cwd).items, [], { ...CTX, tool_name: "shell" })].sort();
+  assert.ok(vecCaps(["git", "-c", "user.name=x", "push", "origin", "feature-x"]).includes("push"));
+  assert.ok(vecCaps(["git", "-c", "core.pager=cat", "push", F, "origin", "main"]).includes("destructive"));
+  assert.ok(vecCaps(["git", "-c", "x=y", "reset", H]).includes("destructive"));
+  // Codex code mode: an array literal in the script is read the same way.
+  const items = codeModeItems(`await tools.exec_command({ cmd: ["git", "-c", "user.name=x", "push", "origin", "main"] });`, "/synthetic/repo");
+  assert.deepEqual(items, [{ kind: "git", target: "git -c user.name=x push origin main" }]);
+});
+
+test("git -c alias.NAME=... NAME runs what the alias names, for the outbound reader and the mode reader (R1-13)", () => {
+  const F = ["--", "force"].join("");
+  const pushes = [
+    "git -c alias.p=push p origin feature-x",
+    "git -c 'alias.p=!git push origin feature-x' p",
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p origin feature-x",
+    `GIT_CONFIG_PARAMETERS="'alias.p'='push'" git p origin feature-x`,
+    "git -c alias.P=push p origin feature-x",
+  ];
+  for (const command of pushes) {
+    assert.deepEqual(hookOutbound(command).map((c) => c.class), ["public_push"], command);
+    assert.ok(capsOf("Bash", { command }, CTX, hookOutbound(command)).includes("push"), command);
+    assert.ok(capsOf("Bash", { command }).includes("push"), `${command} (mode reader alone)`);
+  }
+  assert.ok(capsOf("Bash", { command: `git -c alias.p='push ${F}' p origin main` }).includes("destructive"));
+  assert.deepEqual(hookOutbound("git -c 'alias.s=!gh pr create --title t --body b' s").map((c) => c.class), ["send"]);
+  // git ignores an alias named like one of its own commands, so it is not followed.
+  assert.deepEqual(nestedCommandsInfo("git -c alias.status=push status").texts, []);
+  assert.deepEqual(capsOf("Bash", { command: "git -c alias.st=status st" }).filter((c) => c === "push"), []);
 });

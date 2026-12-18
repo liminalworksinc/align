@@ -30,6 +30,7 @@ import type { ToolItem } from "./normalize.ts";
 import { enqueueNotification } from "./notify.ts";
 import { commitMessageSources, OUTBOUND_TEXT_MAX, payloadSha256, type OutboundCall, type OutboundChannel, type ToolCallView } from "./outbound.ts";
 import { nestedCommandsInfo } from "./shell-unwrap.ts";
+import { worktreeUnder } from "./mode-rules.ts";
 import {
   countEmDashes, findLocalPaths, maskUser, pathContext, scanSecrets, SCAN_MAX_CHARS, termMatcher, type PathContext, type SecretScan, type TermMatcher,
 } from "./text-checks.ts";
@@ -951,8 +952,9 @@ function applies(row: BoundaryRow, input: GuardInput, session: GuardSession, cha
     // repository: it fails closed. So does a destructive command whose folder or target is not known.
     const unknown = (call !== null && callDir === null && typeof a.cwd_text === "string" && a.cwd_text !== "") || (places?.unknown ?? false);
     const folders = [session.repo_root, input.cwd, callDir, ...(places?.dirs ?? [])];
-    // A deletion of a folder above the repository (`rm -rf /synthetic`) deletes the repository too.
-    const above = (r: string) => (places?.targets ?? []).some((t) => inside(r, t, os) || inside(t, r, os));
+    // A deletion of a folder above the repository (`rm -rf /synthetic`) deletes the repository too, and so does one
+    // above any of its worktrees (by repository key: a lane worktree elsewhere, a symlinked spelling).
+    const above = (r: string) => (places?.targets ?? []).some((t) => inside(r, t, os) || inside(t, r, os) || worktreeAbove(r, t, keyOf));
     if (!unknown && !c.repos.some((r) => above(r) || inRepo(r, folders, session, os, keyOf))) return false;
   }
   if (channel !== null && c.channels?.length && !c.channels.includes(channel)) return false;
@@ -961,6 +963,17 @@ function applies(row: BoundaryRow, input: GuardInput, session: GuardSession, cha
 
 /** A folder's repository key (BoundaryEnv.repoKeyOf), memoized per check, null when unknown or on any fault. */
 type KeyOf = (dir: string | null) => string | null;
+
+/** Whether a worktree of repository `r` (by its key) is at or under the deleted folder `t`; false on any fault. */
+function worktreeAbove(r: string, t: string, keyOf: KeyOf): boolean {
+  const key = keyOf(r);
+  if (key === null) return false;
+  try {
+    return worktreeUnder(key, t) !== null;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Where a destructive hit acts: the folder it ran in (`dirs`) or, for a deletion, the absolute folder it deletes

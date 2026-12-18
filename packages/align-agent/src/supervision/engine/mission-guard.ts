@@ -20,17 +20,21 @@ import { recordBlocked, findApprovedForRetry, holdRefusal, openPendingAction, re
 import { checkBoundaries, heldSendText, liveBoundaries, unreadCall, type BoundaryDecision, type GuardInput, type GuardSession } from "./boundaries.ts";
 import { nullProofVerifier, type ProofVerifier } from "./confirm.ts";
 import { CALL_PAUSE_TEXT, isNetworkHeavyCall, joinCall } from "./fleet.ts";
-import { leaseConflict, leaseDenial } from "./lanes.ts";
-import { allLiveModes, allLiveModesRead, lockWriteCount, writeLockMirror } from "./lock-mirror.ts";
+import { anyLiveLease, LANE_NAME, leaseConflict, leaseDenial, listLanes } from "./lanes.ts";
+import { allLiveModes, allLiveModesRead, lockedRepoKeys, lockWriteCount, writeLockMirror } from "./lock-mirror.ts";
 import { lockWatchStale, reconcileLocks } from "./lock-watch.ts";
 import {
-  agentLaunched, atLeastAsStrict, capabilitiesOf, checkModes, effectiveRows, elsewhereDenyText, escapeCommand, escapeContextFor, laneCreateCommand, laneCreateText, liveModes,
-  mayEscape, modeVerdict,
-  planModeRelax, strictLaunchText, strictLocalRow, UNPLACED_WRITE_TEXT, writesElsewhere, type Capability, type ModeRow, type Targets,
+  agentLaunched, atLeastAsStrict, capabilitiesOf, checkModes, effectiveRows, elsewhereDenyText, escapeCommand, escapeContextFor, laneCreateCommand, laneCreateText, laneLandHold, liveModes,
+  lockedRemoteKeys, mayEscape, modeVerdict, outboundCapability,
+  planModeRelax, reachesRemote, REMOTE_UNKNOWN_TEXT, remoteReach, strictLaunchText, strictLocalRow, strictSteerText, supervisorSteerCommand, UNPLACED_WRITE_TEXT, writesElsewhere, writtenPaths, type Capability, type ModeRow,
+  type Targets,
 } from "./modes.ts";
 import type { ToolItem } from "./normalize.ts";
 import { classifyOutbound, type OutboundCall } from "./outbound.ts";
-import { missionForFolder } from "./missions.ts";
+import { missionForFolder, MISSION_ID } from "./missions.ts";
+import { PENDING_TTL_MS } from "./mc-thresholds.ts";
+import { literalTarget, stateOwnCommand } from "./own-args.ts";
+import { cancelNeedsKey, type WatchRow } from "./watches.ts";
 import {
   alignModeRequestsInfo, approvalsTamperReason, lockTamperReason, mcpApprovalsTamperReason, mcpTamperReason, missionOwnCommand, ownCommandText, type TamperContext,
 } from "./guard-text.ts";
@@ -263,6 +267,52 @@ function loosensMode(db: Db, verifier: ProofVerifier, cmd: string, cwd: string |
   return null;
 }
 
+/** How many live lanes signedByState reads for a lane landing that names no lane (or not literally). */
+const LAND_LANES_MAX = 50;
+
+/**
+ * The label of an `align` command (the words after `align`) that opens the person's approval window only in some
+ * states (own-args.ts stateOwnCommand), when the ledger shows it would open it now, or null (R2-43): a failover whose
+ * mission's newest stop was answered with Hold (mission-cli.ts failoverNow asks for the key to change it), a watch a
+ * person set or a lease (watches.ts cancelNeedsKey, D46), a session the budget breaker paused (cli.ts budgetResume),
+ * a lane whose landing a lock holds (modes.ts laneLandHold, read from the call's folder as lane-cli.ts reads it from
+ * its own; R3-45). A target that is not a literal id (own-args.ts literalTarget: a variable, a substitution, a glob)
+ * counts when any target would (R3-63). A ledger read that fails counts as no match: this is a second line behind the
+ * signed approval, and a throw here would end the guard before its later steps.
+ */
+function signedByState(db: Db, verifier: ProofVerifier, args: readonly string[], cwd: string | null, now: number): string | null {
+  const s = stateOwnCommand(args);
+  if (!s) return null;
+  try {
+    if (s.kind === "lane_land") {
+      const named = literalTarget(s.id) && LANE_NAME.test(s.id);
+      const lanes = named
+        ? listLanes(db, { live_only: true }).filter((l) => l.lane_id === `ln_${s.id}`)
+        : listLanes(db, { live_only: true }).slice(0, LAND_LANES_MAX);
+      return lanes.some((l) => laneLandHold(db, l, cwd, now, verifier) !== null) ? "align lane land" : null;
+    }
+    if (s.kind === "failover") {
+      const since = now - PENDING_TTL_MS;
+      const held = MISSION_ID.test(s.id)
+        ? (stmt(db, "SELECT status FROM failovers WHERE mission_id = ? AND created_at > ? ORDER BY created_at DESC, failover_id DESC LIMIT 1").get(s.id, since) as { status: string } | undefined)?.status === "held"
+        : !!stmt(db, "SELECT 1 AS x FROM failovers WHERE status = 'held' AND created_at > ? LIMIT 1").get(since);
+      return held ? "align mission failover" : null;
+    }
+    if (s.kind === "watch_cancel") {
+      const rows = (/^wt_[a-f0-9]{16}$/.test(s.id)
+        ? stmt(db, "SELECT created_by, status, expires_at FROM watches WHERE watch_id = ?").all(s.id)
+        : stmt(db, "SELECT created_by, status, expires_at FROM watches WHERE status = 'active' AND expires_at > ?").all(now)) as Pick<WatchRow, "created_by" | "status" | "expires_at">[];
+      return rows.some((r) => cancelNeedsKey(r, now)) ? "align watch cancel" : null;
+    }
+    const paused = literalTarget(s.id)
+      ? stmt(db, "SELECT 1 AS x FROM sessions WHERE session_id = ? AND status = 'paused' AND pause_origin = 'breaker'").get(s.id)
+      : stmt(db, "SELECT 1 AS x FROM sessions WHERE status = 'paused' AND pause_origin = 'breaker' LIMIT 1").get();
+    return paused ? "align supervise control" : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The mission `align mode --scope mission` with no --target names from `folder` (locks-cli.ts modeTarget), or null. */
 function folderMission(db: Db, folder: string, now: number): string | null {
   try {
@@ -392,7 +442,8 @@ export const TOO_MANY_WRITE_FOLDERS_TEXT =
  * besides the caller's own. The capabilities checked there are only the writes that land there.
  */
 function elsewhereDenial(
-  db: Db, verifier: ProofVerifier, session: GuardSession, writes: readonly { folder: string; cap: Capability }[], unplaced: ReadonlySet<Capability>, now: number,
+  db: Db, verifier: ProofVerifier, session: GuardSession, writes: readonly { folder: string; cap: Capability; tree?: boolean; carry?: boolean }[], unplaced: ReadonlySet<Capability>, now: number,
+  callCaps: ReadonlySet<Capability> | null = null,
 ): string | null {
   // A push, commit or destructive command in a folder Align cannot place may land in any repository: refused while a
   // lock on a repository, workstream or mission would refuse it there (CapabilityContext.onUnplaced).
@@ -402,7 +453,9 @@ function elsewhereDenial(
     if (read.rows.some((r) => r.scope !== "session" && r.mode !== "unrestricted" && modeVerdict(r, unplaced, false).decision !== "allow")) return UNPLACED_WRITE_TEXT;
   }
   if (!writes.length) return null;
-  const read = writesElsewhere(writes, session.repo_key ?? null, now);
+  // A deletion or move of a folder at or above a locked repository (a tree write) writes that repository too.
+  // A repository moved or linked to a new name in the call is checked against every capability of the call (R2-19).
+  const read = writesElsewhere(writes, session.repo_key ?? null, now, () => lockedRepoKeys(db, verifier, now), callCaps);
   if (read.truncated) return TOO_MANY_WRITE_FOLDERS_TEXT;
   for (const place of read.places) {
     const repo = resolveRepo(place.folder, now);
@@ -411,6 +464,42 @@ function elsewhereDenial(
     // A write there is never held for approval (no gated cell holds a local write); anything but allow is refused.
     if (v.decision !== "allow" && v.row && v.capability) return elsewhereDenyText(v.row, v.capability, v.pass === true, repo.repo_root ?? place.folder);
     if (v.decision !== "allow") return v.reason ?? COULD_NOT_CHECK;
+  }
+  return null;
+}
+
+/**
+ * D49: a push or pull request from any folder (a copy of a locked repository included) that reaches the origin remote
+ * of a repository under a live repo-scoped design_only or draft_only row is checked against that repository's rules
+ * (remoteReach, reachesRemote), and refused with the text naming it. One whose remote Align cannot read is refused with
+ * REMOTE_UNKNOWN_TEXT while such a lock would refuse it. Null when nothing applies; reads files only.
+ */
+function remoteLockDenial(db: Db, verifier: ProofVerifier, outbound: readonly OutboundCall[], userHome: string | null, now: number): string | null {
+  const calls = outbound.flatMap((c) => {
+    const reach = remoteReach(c, userHome);
+    return reach ? [{ cap: outboundCapability(c), reach }] : [];
+  });
+  if (!calls.length) return null;
+  const keys = new Set(allLiveModesRead(db, verifier, now).rows.filter((r) => r.scope === "repo" && (r.mode === "design_only" || r.mode === "draft_only")).map((r) => r.target_id));
+  for (const key of keys) {
+    const locked = { keys: lockedRemoteKeys(key, userHome), common_dir: key };
+    if (!locked.keys.length) continue;
+    const caps = new Set<Capability>();
+    const unknownCaps = new Set<Capability>();
+    for (const { cap, reach } of calls) {
+      if (reach.unknown) unknownCaps.add(cap);
+      else if (reachesRemote(reach, locked)) caps.add(cap);
+    }
+    if (!caps.size && !unknownCaps.size) continue;
+    const root = path.basename(key) === ".git" ? path.dirname(key) : key;
+    const repo = resolveRepo(root, now);
+    const t: Targets = { session_id: null, mission_id: folderMission(db, root, now), workstream_id: repo.repo_root ? repo.workstream_id : null, repo_root: repo.repo_root ?? root, repo_key: key };
+    if (caps.size) {
+      const v = checkModes(db, verifier, t, caps, now);
+      if (v.decision !== "allow" && v.row && v.capability) return elsewhereDenyText(v.row, v.capability, v.pass === true, repo.repo_root ?? root);
+      if (v.decision !== "allow") return v.reason ?? COULD_NOT_CHECK;
+    }
+    if (unknownCaps.size && checkModes(db, verifier, t, unknownCaps, now).decision !== "allow") return REMOTE_UNKNOWN_TEXT;
   }
   return null;
 }
@@ -425,21 +514,22 @@ function modeLayer(
   // A lock on another repository holds for writes into it from here (elsewhereDenial).
   const elsewhere = placeLocksSet(db, now);
   if (!modeRows.length && !elsewhere) return null;
-  const writes: { folder: string; cap: Capability }[] = [];
+  const writes: { folder: string; cap: Capability; tree?: boolean; carry?: boolean }[] = [];
   const unplaced = new Set<Capability>();
   const caps = capabilitiesOf(items, outbound, {
     git_branch: session.git_branch, cwd: input.cwd, repo_root: session.repo_root, home: userHome, platform, tool_name: input.tool_name,
-    onWrite: elsewhere ? (folder, cap) => writes.push({ folder, cap }) : null,
+    onWrite: elsewhere ? (folder, cap, tree, carry) => writes.push({ folder, cap, tree: tree === true, carry: carry === true }) : null,
     onUnplaced: elsewhere ? (cap) => unplaced.add(cap) : null,
   });
   if (!modeRows.length) {
-    const other = elsewhereDenial(db, verifier, session, writes, unplaced, now);
+    const other = elsewhereDenial(db, verifier, session, writes, unplaced, now, caps) ?? remoteLockDenial(db, verifier, outbound, userHome, now);
     return other ? deny(other, "mode") : null;
   }
   const strict = modeRows.find((r) => r.mode === "design_only") ?? modeRows.find((r) => r.mode === "draft_only");
   // A session or workstream lock does not follow work into another session: starting another coding agent from the
   // shell is the same hand-off align_delegate refuses (D35), and so is making a lane for other sessions to work in
-  // (PR 4 task 7a; the CLI's own check, laneCreateRefusal, cannot always tell which session runs it).
+  // (PR 4 task 7a; the CLI's own check, laneCreateRefusal, cannot always tell which session runs it), and steering or
+  // waking another session through the supervisor channel (`align supervise steer|wake`, D50).
   const local = strictLocalRow(modeRows);
   if (local) {
     for (const it of items) {
@@ -447,6 +537,8 @@ function modeLayer(
       const program = agentLaunched(it.target);
       if (program) return deny(strictLaunchText(local.mode, program), "mode");
       if (laneCreateCommand(it.target)) return deny(laneCreateText(local.mode, true), "mode");
+      const steerSub = supervisorSteerCommand(it.target);
+      if (steerSub) return deny(strictSteerText(local.mode, steerSub), "mode");
     }
   }
   if (strict) {
@@ -461,22 +553,33 @@ function modeLayer(
   }
   const v = checkModes(db, verifier, t, caps, now);
   if (v.decision === "deny") return deny(v.reason ?? COULD_NOT_CHECK, "mode");
-  // Before any hold: an approval of this call must not carry a write another repository's lock refuses.
-  const other = elsewhereDenial(db, verifier, session, writes, unplaced, now);
+  // Before any hold: an approval of this call must not carry a write another repository's lock refuses, nor a push
+  // or pull request to a locked repository's remote (D49).
+  const other = elsewhereDenial(db, verifier, session, writes, unplaced, now, caps) ?? (elsewhere ? remoteLockDenial(db, verifier, outbound, userHome, now) : null);
   if (other) return deny(other, "mode");
   if (v.decision === "approve") return settleModeApproval(db, verifier, input, session, outbound, caps, settled, v.reason ?? "this call needs the person's approval", now, platform);
   return null;
 }
 
 /**
- * Step 8 (PR 4): file leases. Every file_edit item of the call (an edit tool's file, a file a shell command writes) is
- * checked with leaseConflict; the first file another live lane leases refuses the call with the B7 text (leaseDenial).
+ * Step 8 (PR 4): file leases. Every file_edit item of the call (an edit tool's file, a file a redirection, tee or sed -i
+ * writes) is checked with leaseConflict, and so is every path a shell or git command writes, deletes or moves
+ * (writtenPaths, the mode layer's reader: rm, mv, cp, touch, patch, find -delete, a formatter's files, git rm, git mv,
+ * git checkout and git restore of paths, git clean; a path that goes as a whole, such as `rm -r src`, is checked
+ * against every lease under it; R1-27). The first file another live lane leases refuses the call with the B7 text
+ * (leaseDenial). A path Align cannot name (a variable, the files a diff names) is not checked: leases are cooperative.
  * Null without any query when the call edits no file. Runs with or without a live lock: a lease is not a lock.
  */
-function leaseLayer(db: Db, input: GuardInput, items: readonly ToolItem[], platform: NodeJS.Platform): GuardResult | null {
+function leaseLayer(db: Db, input: GuardInput, items: readonly ToolItem[], platform: NodeJS.Platform, userHome: string | null): GuardResult | null {
   for (const it of items) {
     if (it.kind !== "file_edit" || typeof it.target !== "string" || it.target === "") continue;
     const c = leaseConflict(db, { cwd: input.cwd ?? null, target: it.target, session_id: input.session_id }, platform);
+    if (c) return deny(leaseDenial(c), "lease");
+  }
+  if (!items.some((it) => (it.kind === "shell" || it.kind === "git") && typeof it.target === "string") || !anyLiveLease(db, platform)) return null;
+  const cwd = input.cwd ?? null;
+  for (const w of writtenPaths(items, { git_branch: null, cwd, repo_root: null, home: userHome, platform })) {
+    const c = leaseConflict(db, { cwd, target: w.path, session_id: input.session_id, tree: w.tree }, platform);
     if (c) return deny(leaseDenial(c), "lease");
   }
   return null;
@@ -518,7 +621,7 @@ export function checkMission(
       if (t) return deny(t, "tamper");
       // (8) File leases hold without any lock.
       where.probe?.("leases");
-      return leaseLayer(db, input, Array.isArray(input.items) ? input.items : [], platform) ?? ALLOW;
+      return leaseLayer(db, input, Array.isArray(input.items) ? input.items : [], platform, userHome) ?? ALLOW;
     }
     // (2) The outbound calls, once; the failure rule below needs them.
     where.probe?.("classify");
@@ -546,7 +649,7 @@ export function checkMission(
     const pid = where.pid === undefined ? process.pid : where.pid;
     for (const it of items) {
       if ((it.kind !== "shell" && it.kind !== "git") || typeof it.target !== "string") continue;
-      const own = missionOwnCommand(it.target, { pid });
+      const own = missionOwnCommand(it.target, { pid, signed: (args) => signedByState(db, verifier, args, input.cwd ?? null, now) });
       if (own) return deny(ownCommandText(own), "own_command");
       const looser = loosensMode(db, verifier, it.target, input.cwd, sessionIn.mission_id, userHome, now);
       if (looser) return deny(ownCommandText(looser), "own_command");
@@ -579,7 +682,7 @@ export function checkMission(
     for (const id of m?.taken ?? []) boundaryTaken.push(id);
     const taken = [...boundaryTaken];
     where.probe?.("leases");
-    const lease = leaseLayer(db, input, items, platform);
+    const lease = leaseLayer(db, input, items, platform, userHome);
     if (lease) {
       giveBack(db, taken, now);
       return lease;
