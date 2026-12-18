@@ -1481,7 +1481,9 @@ try {
       reHook.code === 0 && reMe === [W, SIDE_W].sort().join() &&
       (reTold.system ?? "") ===
         `Align: this machine can reach Ledger Co in Align again. To share this session there again, type \`::align share\` here (it counts toward "${GOAL_TITLE}" again). It was stopped or held from the web, so tools stay blocked until it is shared again (you can type \`::align share\` in this session), after which the stop or hold, if still in place, can be lifted from the web.` && reTold2.system === null &&
-      (reShare.json?.reason ?? "") === `Align: sharing requested toward "${GOAL_TITLE}". The next sync asks the Align server for it (within a few seconds); once it is shared, your next prompt carries the goal.` &&
+      (reShare.json?.reason ?? "").split("\n\n")[0] === `Align: sharing requested toward "${GOAL_TITLE}". The next sync asks the Align server for it (within a few seconds); once it is shared, your next prompt carries the goal.` &&
+      // Confirming never accepts the commit notice; a person is asked separately, after the share (founder decision 2026-12-17).
+      (reShare.json?.reason ?? "").split("\n\n")[1]?.startsWith("Also record commits for everything this computer shares with Ledger Co, including sessions and folders shared before?") === true &&
       q1Back?.state === "shared" && q1Back.ended_reason === null && q1Back.device_id === deviceBefore && q1Local === "shared (Ledger Co)" &&
       scRow()?.state === "shared" && scRow()?.device_id === deviceBefore && scLocal() === "shared (Side Co)" && liveDevice() === deviceBefore && miloDevices === 1,
     `${reInv.status} ${rePreview.text} ${reAccept.text} ${JSON.stringify(reAudit)} ${reHook.stderr} ${reMe} told=${reTold.stdout} told2=${reTold2.stdout} share=${reShare.stdout} ${JSON.stringify(q1Back)} ${q1Local} ${JSON.stringify(scRow())} ${scLocal()} ${miloDevices}`,
