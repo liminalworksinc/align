@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-17: align CLI 0.4.0 is the published release
+
+- `agent-v0.4.0` is published, built from `main` at `50d12f69` with attested provenance, and the Homebrew formula installs it. The Apps tab's install line, `scripts/install.sh` and the public page now name 0.4.0 and its checksums. Update the CLI: `align ask` from 0.3.0 does not work with an updated server.
+
 ## 2026-12-17: A late deny is remembered
 
 - When a stopped or held session's tool call is denied because the hook ran out of time, Align records that the agent was told, as it does for any other deny. The agent is then told when the stop or hold is lifted.
