@@ -96,6 +96,7 @@ export function readLockMirror(home: string, _now: number = Date.now(), platform
         expires_at: endTime(m.expires_at),
         session_ids: strings(m.session_ids),
         places: places(m.places),
+        ...(Array.isArray(m.origin_urls) ? { origin_urls: strings(m.origin_urls) } : {}),
       }));
     const passes = (Array.isArray(raw.passes) ? raw.passes : [])
       .filter((p): p is Record<string, unknown> => !!p && typeof p === "object" && Number.isFinite(Number((p as { until?: unknown }).until)))
@@ -378,11 +379,11 @@ function decide(k: Cores, mirror: LockMirrorV1, home: string, harness: string, c
   if (mirror.incomplete) rows.push(INCOMPLETE_ROW);
   // A lock on another repository holds for writes into it from here, as in align-d (mission-guard.ts elsewhereDenial).
   const placeRows = mirror.modes.filter((r) => notEnded(r, now) && r.scope !== "session");
-  const writes: { folder: string; cap: import("./engine/mode-rules.ts").Capability }[] = [];
+  const writes: { folder: string; cap: import("./engine/mode-rules.ts").Capability; tree?: boolean; carry?: boolean }[] = [];
   const unplaced = new Set<import("./engine/mode-rules.ts").Capability>();
   const caps = k.modes.capabilitiesOf(items, outbound, {
     git_branch: branch, cwd, repo_root: repo.repo_root, home: userHome, platform, tool_name: c.tool_name,
-    onWrite: placeRows.length ? (folder, cap) => writes.push({ folder, cap }) : null,
+    onWrite: placeRows.length ? (folder, cap, tree, carry) => writes.push({ folder, cap, tree: tree === true, carry: carry === true }) : null,
     onUnplaced: placeRows.length ? (cap) => unplaced.add(cap) : null,
   });
   // A push, commit or destructive command in a folder Align cannot place may land in any locked repository.
@@ -390,7 +391,12 @@ function decide(k: Cores, mirror: LockMirrorV1, home: string, harness: string, c
     return FALLBACK_TEXT;
   }
   if (writes.length) {
-    const read = k.modes.writesElsewhere(writes, key, now);
+    // A deletion or move of a folder at or above a locked repository (a tree write) writes that repository too: the
+    // mirror names the repositories of repo locks and the places of mission locks (a workstream lock's repository is not
+    // in the mirror, so offline it is found only when the path is inside that repository).
+    const lockedKeys = () => [...new Set(placeRows.flatMap((r) => (r.mode === "unrestricted" ? [] : r.scope === "repo" ? [r.target_id] : r.places.map((p) => p.repo_key))))];
+    // A repository moved or linked to a new name in the call is checked against every capability of the call (R2-19).
+    const read = k.modes.writesElsewhere(writes, key, now, lockedKeys, caps);
     if (read.truncated) return FALLBACK_TEXT;
     for (const place of read.places) {
       const there = k.workstream.resolveRepo(place.folder, now);
@@ -403,16 +409,35 @@ function decide(k: Cores, mirror: LockMirrorV1, home: string, harness: string, c
       if (live.some((r) => k.modes.modeVerdict(r, place.caps, passThere).decision !== "allow")) return FALLBACK_TEXT;
     }
   }
+  // D49: a push or pull request from any folder to the origin of a repository under a repo-scoped design_only or
+  // draft_only row, as in align-d (mission-guard.ts remoteLockDenial). The mirror carries each such origin; the
+  // repository's config is read too.
+  const strictRepo = placeRows.filter((r) => r.scope === "repo" && (r.mode === "design_only" || r.mode === "draft_only"));
+  if (strictRepo.length) {
+    const reaches = outbound.flatMap((o) => {
+      const reach = k.modes.remoteReach(o, userHome);
+      return reach ? [{ cap: k.modes.outboundCapability(o), reach }] : [];
+    });
+    for (const r of reaches.length ? strictRepo : []) {
+      const locked = { keys: [...new Set([...(r.origin_urls ?? []), ...k.modes.lockedRemoteKeys(r.target_id, userHome)])], common_dir: r.target_id };
+      if (!locked.keys.length) continue;
+      const caps = new Set(reaches.filter((x) => x.reach.unknown || k.modes.reachesRemote(x.reach, locked)).map((x) => x.cap));
+      if (caps.size && k.modes.modeVerdict(r, caps, false).decision !== "allow") return FALLBACK_TEXT;
+    }
+  }
   if (!rows.length) return null;
   const effective = k.modes.effectiveRows(rows as unknown as Parameters<Modes["effectiveRows"]>[0], () => true);
   if (!effective.length) return null;
   const strict = effective.find((r) => r.mode === "design_only") ?? effective.find((r) => r.mode === "draft_only");
-  // A session or workstream lock does not follow work into another session: no other coding agent is started (D35).
+  // A session or workstream lock does not follow work into another session: no other coding agent is started (D35),
+  // and no other session is steered or woken through the supervisor channel (D50).
   const local = k.modes.strictLocalRow(effective);
   if (local) {
     for (const text of shellTexts) {
       const program = k.modes.agentLaunched(text);
       if (program) return k.modes.strictLaunchText(local.mode, program);
+      const steerSub = k.modes.supervisorSteerCommand(text);
+      if (steerSub) return k.modes.strictSteerText(local.mode, steerSub);
     }
   }
   if (strict) {

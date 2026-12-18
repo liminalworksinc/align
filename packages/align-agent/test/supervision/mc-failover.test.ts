@@ -20,9 +20,11 @@ import { clearDispatchMemory, FAILOVER_DISPATCH_ERROR_TEXT, failoverDispatch } f
 import {
   AGENT_SHELL_NOTE, AUTO_FAILOVER_SPACING_MS, DEFAULT_LADDER, FAILOVER_QUIET_MS, FAILOVER_REOPEN_MS, FAILOVER_TASK, FAILOVER_TASK_OVERLOAD, FailoverError, LADDER_MAX,
   autoFailoverDue, autoFailoverOn, decideFailover, failoverCard, failoverNotice, failoverPayloadSha256, firstHealthy, getFailover, ladderFor, listFailovers, needsPushNote,
-  noMissionNote, noTargetText, openFailover, pickTarget, reopenFailover, resetText, setAutoFailover, setFailoverTarget,
-  type FailoverDispatch, type FailoverRow,
+  noMissionNote, noTargetText, openFailover, pickTarget, reopenFailover, resetText, setAutoFailover, setFailoverTarget, FAILOVER_HOLD_COMMAND, failoverHoldBinding,
+  failoverHoldRequest, failoverHoldSha256, type FailoverDispatch, type FailoverRow,
 } from "../../src/supervision/engine/failover.ts";
+import { relaxWhat } from "../../src/supervision/engine/confirm.ts";
+import { approveHoldChange } from "./mc-support/approvals.ts";
 import { readPacket } from "../../src/supervision/engine/handoff.ts";
 import { ingestEvent } from "../../src/supervision/engine/ingest.ts";
 import { clearMissionCaches } from "../../src/supervision/engine/missions.ts";
@@ -656,11 +658,11 @@ test("reopen: the terminal command decides the waiting row, or a copy of a switc
   assert.equal(count(db, "SELECT COUNT(*) AS n FROM failovers WHERE mission_id = ?", a.m.id), 2);
   // A day later an old row is not brought back.
   const b = stopped(db);
-  await decideFailover(db, b.row.failover_id, { decision: "hold", by: "human_cli", via: null }, null, T);
-  assert.ok(reopenFailover(db, b.m.id, T + 23 * HOUR, true));
+  const bHeld = await decideFailover(db, b.row.failover_id, { decision: "hold", by: "human_cli", via: null }, null, T);
+  assert.ok(reopenFailover(db, b.m.id, T + 23 * HOUR, true, approveHoldChange(db, bHeld, { mission_id: b.m.id, title: b.m.title }, null, T + 23 * HOUR)));
   const c = stopped(db);
-  await decideFailover(db, c.row.failover_id, { decision: "hold", by: "human_cli", via: null }, null, T);
-  assert.equal(reopenFailover(db, c.m.id, T + 25 * HOUR, true), null);
+  const cHeld = await decideFailover(db, c.row.failover_id, { decision: "hold", by: "human_cli", via: null }, null, T);
+  assert.equal(reopenFailover(db, c.m.id, T + 25 * HOUR, true, approveHoldChange(db, cHeld, { mission_id: c.m.id, title: c.m.title }, null, T + 25 * HOUR)), null);
 });
 
 test("an agent's shell cannot undo the person's Hold, and a switch it makes is never recorded as the person's", async () => {
@@ -674,9 +676,31 @@ test("an agent's shell cannot undo the person's Hold, and a switch it makes is n
   assert.equal(reopenFailover(db, a.m.id, T + 2 * MIN, false), null);
   assert.equal(count(db, "SELECT COUNT(*) AS n FROM failovers WHERE mission_id = ?", a.m.id), 1);
   assert.deepEqual({ ...getFailover(db, a.row.failover_id)! }, { ...held }, "the row is as the person left it");
-  // The person may change their own answer.
-  const again = reopenFailover(db, a.m.id, T + 3 * MIN, true);
+  // A terminal alone is not a person (an agent passes that check under a pseudo-terminal): without the person's signed
+  // approval the held row stays as it is, nothing is written, and the same holds for an approval of another row or
+  // another target, or one that no longer verifies.
+  const asPerson = { mission_id: a.m.id, title: a.m.title };
+  assert.equal(reopenFailover(db, a.m.id, T + 2 * MIN, true), null, "the terminal check alone");
+  const other = stopped(db);
+  const otherHeld = await decideFailover(db, other.row.failover_id, { decision: "hold", by: "human_remote", via: "slack" }, null, T + MIN);
+  const forOther = approveHoldChange(db, otherHeld, { mission_id: other.m.id, title: other.m.title }, "codex", T + 2 * MIN);
+  assert.equal(reopenFailover(db, a.m.id, T + 2 * MIN, true, forOther), null, "an approval for another row");
+  const forGemini = approveHoldChange(db, held, asPerson, "gemini-cli", T + 2 * MIN);
+  assert.equal(reopenFailover(db, a.m.id, T + 2 * MIN, true, { ...forGemini, to: "codex" }), null, "an approval for another target");
+  const unverified = approveHoldChange(db, held, asPerson, "codex", T + 2 * MIN);
+  assert.equal(reopenFailover(db, a.m.id, T + 2 * MIN, true, { ...unverified, verifier: { covers: () => false, deviceId: () => null } }), null, "an approval the verifier refuses");
+  assert.equal(reopenFailover(db, a.m.id, T + 2 * MIN, false, unverified), null, "an approval passed from an agent's shell");
+  assert.equal(count(db, "SELECT COUNT(*) AS n FROM failovers WHERE mission_id = ?", a.m.id), 1);
+  assert.equal(count(db, "SELECT COUNT(*) AS n FROM human_confirmations WHERE bound_at IS NOT NULL"), 0, "no approval was spent");
+  // The person may change their own answer, with their approval for this row and target, spent once.
+  const change = approveHoldChange(db, held, asPerson, "codex", T + 3 * MIN);
+  const request = failoverHoldRequest(held, asPerson, "codex");
+  assert.equal(request.what, relaxWhat("cli_override", { command: FAILOVER_HOLD_COMMAND, target: held.failover_id, sha256: failoverHoldSha256(held, "codex") }));
+  assert.match(request.statement, /^Change your Hold to a switch\? Mission: relay-refactor-\d+ \(ms_[0-9a-f]{16}\)\. Claude Code stopped and you answered Hold\. Align hands the work to Codex now, /);
+  assert.notEqual(failoverHoldSha256(held, "codex"), failoverHoldSha256({ ...held, decided_by: "human_cli" }, "codex"), "bound to the Hold as the person left it");
+  const again = reopenFailover(db, a.m.id, T + 3 * MIN, true, change);
   assert.equal(again?.status, "prompted");
+  assert.equal(String((db.prepare("SELECT bound_to FROM human_confirmations WHERE confirmation_id = ?").get(change.proof_id) as { bound_to: string }).bound_to), failoverHoldBinding(held.failover_id));
 
   // A stop nobody answered yet: an agent's shell may switch (as align_delegate would), and the row says who asked.
   const b = stopped(db);

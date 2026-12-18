@@ -15,8 +15,11 @@ import { pushWithin, type Receipt, type WakeDeps } from "../engine/wake.ts";
 import { rawCompleteSince } from "../engine/retention.ts";
 import { untrusted } from "../untrusted.ts";
 import type { Schema } from "./validate.ts";
-import type { PushChecks } from "../engine/dispatch.ts";
+import { steerSessions, type PushChecks } from "../engine/dispatch.ts";
 import type { Actor } from "../engine/confirm.ts";
+import { packetHome } from "../engine/handoff.ts";
+import { configuredGuardVerifier } from "../engine/mission-guard.ts";
+import { dbProofVerifier, homeProofVerifier } from "../engine/modes.ts";
 
 export interface ToolCtx {
   db: Db;
@@ -37,8 +40,9 @@ export interface ToolCtx {
    */
   pushChecks?: PushChecks | null;
   /**
-   * Who is calling, for the columns that record it (sessions.paused_by, B3). Only in-process callers that know set it
-   * (align supervise control passes human_cli or agent_cli); a request over MCP cannot, and unset reads as agent_mcp.
+   * Who is calling, for the columns that record it (sessions.paused_by, B3) and for align_steer (D50: only a person's
+   * steer keeps the supervisor label and every option). Only in-process callers that know set it (align supervise
+   * control and steer pass human_cli or agent_cli); a request over MCP cannot, and unset reads as agent_mcp.
    */
   actor?: Actor;
 }
@@ -340,10 +344,18 @@ const alignCollisions: Tool = {
   },
 };
 
+/** Callers align_steer treats as the person (D50): only in-process callers set these; a request over MCP never does. */
+const PERSON_ACTORS: ReadonlySet<string> = new Set<Actor>(["human_cli", "human_ui", "human_remote"]);
+
+/** What align_steer replies when it sent an agent's message (D50). */
+export const AGENT_STEER_NOTE = "Sent as a message from another agent session, not from the person, and the receiving session sees it labeled that way. " +
+  "Interrupts, stop gates, guardrails, force and answers to a session's questions stay with the person.";
+
 const alignSteer: Tool = {
   name: "align_steer",
   description:
-    "Send a steering message to a worker session (or every live session in a workstream). Modes: mid_turn_advisory (context at the next tool call), mid_turn_interrupt (the next tool call is refused with your message), stop_gate (delivered when the worker tries to stop; it keeps working), next_turn (at the next prompt). Optionally answers an open escalation and attaches guardrails. At most 2 rounds per session per 10 minutes unless force is true.",
+    "Send a steering message to a worker session (or every live session in a workstream). Modes: mid_turn_advisory (context at the next tool call), mid_turn_interrupt (the next tool call is refused with your message), stop_gate (delivered when the worker tries to stop; it keeps working), next_turn (at the next prompt). Optionally answers an open escalation and attaches guardrails. At most 2 rounds per session per 10 minutes unless force is true. " +
+    "Sent from an agent session (over MCP, or from a shell without a person at it), the message goes as a message from another agent session: an interrupt is sent as mid_turn_advisory, a stop gate as next_turn, and guardrails, force and the escalation answer are left out.",
   inputSchema: {
     type: "object",
     properties: {
@@ -365,9 +377,45 @@ const alignSteer: Tool = {
       const known = ctx.db.prepare("SELECT 1 FROM sessions WHERE session_id = ?").get(a.target);
       a = { ...a, target: !known && a.target.includes("@") ? { workstream_id: a.target } : { session_id: a.target } };
     }
-    return steerReceipts(ctx, steer(ctx.db, { ...(a as SteerInput), from_session_id: workerSession(ctx) ?? undefined }, ctx.now));
+    // The person's own steer (align supervise steer at a terminal that passed the person check) keeps every option and
+    // the supervisor label. Any other caller is an agent (D50).
+    if (ctx.actor !== undefined && PERSON_ACTORS.has(ctx.actor)) {
+      return steerReceipts(ctx, steer(ctx.db, { ...(a as SteerInput), from_session_id: workerSession(ctx) ?? undefined }, ctx.now));
+    }
+    return agentSteer(ctx, a as SteerInput);
   },
 };
+
+/**
+ * align_steer from an agent (D50): any MCP caller, and `align supervise steer` from a shell that did not pass the person
+ * check. The message is stored and delivered as a message from another agent session (engine/dispatch.ts
+ * steerSessions: scrubbed, at most PEER_STEER_MAX_CHARS, rate limited per sender, origin 'agent_peer', shown under the
+ * peer header), as the mission steer sends it: mid_turn_interrupt goes as mid_turn_advisory, stop_gate as next_turn,
+ * and guardrails, force and reply_to_escalation_id are left out; the reply lists what was removed. When the MCP session
+ * is bound to a sender (workerSession), a sender under a session- or workstream-scoped strict lock is refused
+ * (refuseStrictSender, `strict_mode`).
+ */
+async function agentSteer(ctx: ToolCtx, a: SteerInput) {
+  const removed: string[] = [];
+  let mode: Mode = a.mode;
+  if (mode === "mid_turn_interrupt") {
+    mode = "mid_turn_advisory";
+    removed.push("mid_turn_interrupt (sent as mid_turn_advisory)");
+  } else if (mode === "stop_gate") {
+    mode = "next_turn";
+    removed.push("stop_gate (sent as next_turn)");
+  }
+  if (Array.isArray(a.guardrails) && a.guardrails.length) removed.push("guardrails");
+  if (a.force) removed.push("force");
+  if (a.reply_to_escalation_id) removed.push("reply_to_escalation_id");
+  const session = workerSession(ctx);
+  const verifier = configuredGuardVerifier() ?? (ctx.home ? homeProofVerifier(ctx.home) : dbProofVerifier(ctx.db));
+  const r = await steerSessions(ctx.db, { target: a.target, mode, message: a.message, priority: a.priority, ttl_minutes: a.ttl_minutes }, {
+    wake: ctx.wake ?? null, gate: ctx.pushChecks?.gate ?? null, delivery: ctx.pushChecks?.delivery ?? null,
+    caller: session ? { session_id: session, harness: null, cwd: ctx.session_cwd ?? null } : undefined, home: packetHome(), verifier,
+  }, ctx.now);
+  return { ...(await steerReceipts(ctx, r)), sent_as: "agent_message", note: AGENT_STEER_NOTE, ...(removed.length ? { removed } : {}) };
+}
 
 /** What a steer stored: its messages, any guardrails it attached, the escalation it answered, and receipts if made. */
 export interface SteerOutcome {

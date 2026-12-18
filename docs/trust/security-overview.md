@@ -200,8 +200,19 @@ with a one-time code that lasts 60 seconds, is handed over in a launch file insi
 any command line, and is traded for a session token held only in the service's memory. Every request must pass strict
 Host and Origin checks, and the page has a strict content security policy and cannot be framed. <!-- packages/align-agent/src/supervision/ui/server.ts; packages/align-agent/src/supervision/ui/web-popover.ts -->
 Agents can only tighten what their sessions may do. Loosening a lock, approving a held send or granting a pass needs the
-person's confirmation (Touch ID on a Mac, an approval key in the terminal on Linux), and the background service checks
-that signed answer itself; Windows has no such confirmation yet, so loosening is refused there. <!-- packages/align-agent/src/supervision/ui/routes.ts; packages/align-agent/src/supervision/ui/confirm.ts; packages/align-agent/src/supervision/engine/confirm.ts -->
+person's confirmation (Touch ID on a Mac, an approval key in the terminal on Linux, or for a held send or a pass only,
+the optional Slack remote below), and the background service checks that signed answer itself; Windows has no such
+confirmation yet, so loosening is refused there, and the Slack remote cannot be set up there either. <!-- packages/align-agent/src/supervision/ui/routes.ts; packages/align-agent/src/supervision/ui/confirm.ts; packages/align-agent/src/supervision/engine/confirm.ts -->
+The Slack remote is off until the person runs `align remote slack setup`, which is confirmed with the approval key and
+names the workspace, the channel and the Slack users allowed to answer. After that, a press by one of those users on a
+card the service posted can approve one held send or grant a Mission Pass; it can loosen nothing else (the other
+buttons deny, pause, hold, or move a stopped mission to another coding app). Each card carries a
+single-use code that lasts 5 minutes; the press is turned into a proof signed with a key that lives only in the running
+service's memory, so it stops counting when the service restarts, and it is recorded as the person's decision made
+from Slack. The Slack settings file in the supervision home holds the two Slack tokens, and any program that runs as
+the person, an agent included, can read it: such a program can receive a press in place of the service and can edit a
+card a listed user sees, so a press on one button can be taken as another of that card's answers. Align does not
+detect an edited card. <!-- packages/align-agent/src/supervision/remote/decisions.ts; packages/align-agent/src/supervision/remote/tokens.ts; packages/align-agent/src/supervision/remote/config.ts; packages/align-agent/README.md -->
 Outbound connectors are off until the person turns them on, run from the person's machine under the person's own
 accounts (their GitHub CLI login, their Slack app), and carry scrubbed summaries only: a Slack card shows a masked
 recipient and a subject with secrets and email addresses removed, never the body of a send. Nothing from Mission

@@ -77,7 +77,7 @@ export interface UpdateFacts {
    * time of the result.
    */
   readonly external: { readonly sent: readonly ActionLine[]; readonly drafted: readonly ActionLine[]; readonly failed: readonly ActionLine[]; readonly pending: readonly ActionLine[] };
-  /** How many of each `external` list the window holds in all, by channel (the lists stop at 20). */
+  /** How many of each `external` list the window holds in all, by channel (the lists stop at 20); github_pr is split by operation (actionKey). */
   readonly external_totals: { readonly sent: Readonly<Record<string, number>>; readonly drafted: Readonly<Record<string, number>>; readonly failed: Readonly<Record<string, number>>; readonly pending: Readonly<Record<string, number>> };
   readonly resolved: readonly string[];
   readonly unresolved: readonly { readonly kind: UnresolvedKind; readonly text: string }[];
@@ -218,13 +218,35 @@ function fileLabel(file: string, roots: readonly string[], c: Clean): string {
 /** How a person's sign-off was given (engine/confirm.ts ApprovalMethod). */
 const METHOD_WORDS: Readonly<Record<string, string>> = Object.freeze({ touch_id: "Touch ID", tty_ed25519: "terminal confirmation", remote_token: "phone approval" });
 
-/** A channel in a sentence ("the held email", "2 Slack messages"). */
+/**
+ * A channel in a sentence ("the held email", "2 Slack messages"). The github_pr channel covers every GitHub write an
+ * agent or Align makes (a new pull request, a comment, a review, a merge, an edit, a gh api call), so it is worded by
+ * its operation (actionKey): only opening a pull request is "a GitHub pull request".
+ */
 const CHANNEL_NOUNS: Readonly<Record<string, string>> = Object.freeze({
   email: "email", slack: "Slack message", chat: "chat message", github_pr: "GitHub pull request", github_push: "git push",
+  github_pr_comment: "GitHub comment", github_pr_review: "pull request review", github_pr_merge: "pull request merge", github_pr_change: "GitHub change",
   gdrive: "Google Drive change", linkedin: "LinkedIn post", buffer: "Buffer post", form: "web form submission", cloud_vm: "cloud machine",
   package_registry: "package release", deploy: "deploy", calendar: "calendar invite", issue_tracker: "issue tracker change", other: "outside action",
 });
-const noun = (channel: string): string => (Object.hasOwn(CHANNEL_NOUNS, channel) ? CHANNEL_NOUNS[channel] : CHANNEL_NOUNS.other);
+const noun = (key: string): string => (Object.hasOwn(CHANNEL_NOUNS, key) ? CHANNEL_NOUNS[key] : CHANNEL_NOUNS.other);
+
+/**
+ * The CHANNEL_NOUNS key for an action: its channel, except github_pr, which is split by operation (gh `pr_create`,
+ * `pr_comment`, `pr_merge`, `api_post`; MCP `create_pull_request`, `add_issue_comment`, `merge_pull_request`; Align's
+ * own receipt is `pr_comment`). Underscores or spaces (ActionLine.operation has spaces) both match.
+ */
+export function actionKey(channel: string, operation: string | null | undefined): string {
+  if (channel !== "github_pr") return channel;
+  const op = String(operation ?? "").toLowerCase().replace(/[\s_]+/g, "_");
+  if (/(?:^|_)comment(?:_|$)/.test(op)) return "github_pr_comment";
+  if (/(?:^|_)merge(?:_|$)/.test(op)) return "github_pr_merge";
+  if (/(?:^|_)review(?:_|$)/.test(op)) return "github_pr_review";
+  if (op === "pr_create" || op === "create_pull_request") return "github_pr";
+  return "github_pr_change";
+}
+/** What an action line is, in a sentence ("GitHub comment", "email"). */
+const lineNoun = (l: { readonly channel: string; readonly operation: string }): string => noun(actionKey(l.channel, l.operation));
 const nouns = (channel: string): string => {
   const n = noun(channel);
   return /(?:sh|ch|s|x)$/.test(n) ? `${n}es` : `${n}s`;
@@ -455,7 +477,7 @@ export function gatherUpdateFacts(db: Db, m: MissionRef, o: { now: number; windo
   for (const a of answered) resolved.push(`${harnessLabel(a.harness)}'s question was answered`);
   for (const r of decided) {
     const line = actionLine(r, c);
-    resolved.push(`The held ${noun(line.channel)} to ${line.target} was ${r.status === "denied" ? "denied" : "approved"}`);
+    resolved.push(`The held ${lineNoun(line)} to ${line.target} was ${r.status === "denied" ? "denied" : "approved"}`);
   }
 
   // Unresolved, most urgent first.
@@ -471,7 +493,7 @@ export function gatherUpdateFacts(db: Db, m: MissionRef, o: { now: number; windo
   if (v.state === "unverified") {
     unresolved.push({ kind: "unverified_edits", text: v.last_check ? `Code changed after the last ${decisive} run` : "Code changed and no test, build or lint run checked it" });
   }
-  for (const p of external.pending) unresolved.push({ kind: "pending_approval", text: `The held ${noun(p.channel)} to ${p.target}${p.summary ? ` (${p.summary})` : ""} is waiting for approval` });
+  for (const p of external.pending) unresolved.push({ kind: "pending_approval", text: `The held ${lineNoun(p)} to ${p.target}${p.summary ? ` (${p.summary})` : ""} is waiting for approval` });
   for (const q of open) unresolved.push({ kind: "question", text: `${harnessLabel(q.harness)} asked a question that has no answer yet (since ${utc(Number(q.created_at))})` });
   for (const [file, sessions] of [...collided.entries()].slice(0, 3)) unresolved.push({ kind: "collision", text: `${file} was edited by ${plural(sessions.size, "session")} at the same time` });
   if (pr !== null && pr_ci === "failing") unresolved.push({ kind: "alert", text: `CI is failing on PR #${pr}` });
@@ -481,7 +503,7 @@ export function gatherUpdateFacts(db: Db, m: MissionRef, o: { now: number; windo
   for (const r of rows) {
     if (r.approved_at === null || r.approved_by === null || r.approved_at < win.from || r.approved_at >= win.to) continue;
     const line = actionLine(r, c);
-    signoffs.push({ what: `Approved the held ${noun(line.channel)} to ${line.target}`, method: r.approval_method ? METHOD_WORDS[r.approval_method] ?? null : null, at: r.approved_at });
+    signoffs.push({ what: `Approved the held ${lineNoun(line)} to ${line.target}`, method: r.approval_method ? METHOD_WORDS[r.approval_method] ?? null : null, at: r.approved_at });
   }
   const confirmations = tolerant(() => stmt(db,
     `SELECT confirmation_id, kind, method, decided_at FROM human_confirmations
@@ -578,10 +600,13 @@ export function gatherUpdateFacts(db: Db, m: MissionRef, o: { now: number; windo
   };
 }
 
-/** How many rows of a list there are per channel. */
+/** How many rows of a list there are per channel (actionKey: github_pr by operation). */
 function channelCounts(rows: readonly ActionRow[]): Record<string, number> {
   const out: Record<string, number> = {};
-  for (const r of rows) out[r.channel] = (out[r.channel] ?? 0) + 1;
+  for (const r of rows) {
+    const key = actionKey(r.channel, r.operation);
+    out[key] = (out[key] ?? 0) + 1;
+  }
   return out;
 }
 
@@ -592,16 +617,17 @@ function channelCounts(rows: readonly ActionRow[]): Record<string, number> {
 function actionTotals(db: Db, mission_id: string, since: number, win: { from: number; to: number }, now: number): UpdateFacts["external_totals"] | null {
   return tolerant(() => {
     const rows = stmt(db,
-      `SELECT status, channel, COUNT(*) AS n FROM external_actions
+      `SELECT status, channel, operation, COUNT(*) AS n FROM external_actions
        WHERE mission_id = ? AND ts >= ? AND (
          (status IN ('sent','drafted','failed') AND MAX(ts, COALESCE(updated_at, 0)) >= ? AND MAX(ts, COALESCE(updated_at, 0)) < ?)
          OR (status = 'pending_approval' AND ts > ? AND ts < ?))
-       GROUP BY status, channel`,
-    ).all(mission_id, since, win.from, win.to, now - PENDING_TTL_MS, win.to) as { status: string; channel: string; n: number }[];
+       GROUP BY status, channel, operation`,
+    ).all(mission_id, since, win.from, win.to, now - PENDING_TTL_MS, win.to) as { status: string; channel: string; operation: string; n: number }[];
     const out = { sent: {} as Record<string, number>, drafted: {} as Record<string, number>, failed: {} as Record<string, number>, pending: {} as Record<string, number> };
     for (const r of rows) {
       const list = r.status === "pending_approval" ? out.pending : r.status === "sent" ? out.sent : r.status === "drafted" ? out.drafted : out.failed;
-      list[r.channel] = (list[r.channel] ?? 0) + (Number(r.n) || 0);
+      const key = actionKey(r.channel, r.operation);
+      list[key] = (list[key] ?? 0) + (Number(r.n) || 0);
     }
     return out;
   }, null);
@@ -693,7 +719,7 @@ export function nextSteps(f: UpdateFacts): string[] {
     if (out.length < 2 && !out.includes(s)) out.push(s);
   };
   const held = f.external.pending[0];
-  if (held) add(`Decide on the held ${noun(held.channel)} (${held.summary ?? held.target})`);
+  if (held) add(`Decide on the held ${lineNoun(held)} (${held.summary ?? held.target})`);
   const v = f.verification;
   if (v.state === "failing") add(`Fix the failing ${v.check ?? "check"} run`);
   if (v.state === "stuck_loop") {
@@ -745,8 +771,27 @@ export function renderTeam(f: UpdateFacts, now: number): string {
 
 /** Text as Markdown prose: no raw HTML (a stray `<!--` would hide the rest of a comment). */
 const md = (s: string): string => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-/** On GitHub, `@name` notifies that account; a receipt never does. */
-const noMention = (s: string): string => s.replace(/(^|[\s(])@([A-Za-z0-9][A-Za-z0-9-]*)/g, "$1`@$2`");
+/**
+ * On GitHub, `@name` (or `@org/team`) notifies that account after any character that is not a letter, digit or
+ * underscore (a space, `*`, `[`, `:`, a quote, `/`), and `owner/repo#12` puts a link to this pull request in another
+ * repository's timeline. A receipt does neither: each is wrapped as inline code, where GitHub links neither.
+ * - Backticks in the text become apostrophes first, so no code span of the text's own can open or close around the
+ *   wrapping (`x @name` would otherwise end the agent's span and leave the mention live).
+ * - Every backslash is doubled (Markdown shows `\\` as one backslash), so a backslash in the text cannot escape the
+ *   wrapping's opening backtick (`\@name` would otherwise leave no code span and the mention live; R2-41).
+ * - An underscore before the token counts as a boundary too: `_x_@name` closes the emphasis at the second underscore,
+ *   and the text after it starts with `@name` (R2-41).
+ * - Names or references written together (`@a@b`, `o/r#1@b`, `@o/r#1`) are one run, wrapped once: wrapping only the
+ *   first would start the text after the code span with the next one, live (R2-41).
+ * - A full issue, pull request, discussion or commit URL (`https://github.com/o/r/issues/45`, with or without the
+ *   scheme, the host in any letter case) puts the same link in that repository's timeline as `o/r#45`: it is wrapped
+ *   whole, up to the next blank (R3-66).
+ */
+const NAME = String.raw`@[A-Za-z0-9][A-Za-z0-9-]*(?:\/[A-Za-z0-9][A-Za-z0-9_.-]*)?`;
+const REF = String.raw`[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+#[0-9]+`;
+const URL_REF = String.raw`(?:https?:\/\/|(?<![A-Za-z0-9.@\/-]))(?:www\.)?github\.com\/[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+\/(?:issues|pulls?|discussions|commits?)\/\S*`;
+const LIVE_RUN = new RegExp(String.raw`(?:${URL_REF}|(?<![A-Za-z0-9])${NAME}|(?<![A-Za-z0-9./-])${REF})(?:${NAME}|${REF}|#[0-9]+)*`, "gi");
+export const noMention = (s: string): string => s.replace(/`/g, "'").replace(/\\/g, "\\\\").replace(LIVE_RUN, "`$&`");
 const prText = (s: string): string => noMention(md(s));
 const cell = (s: string): string => prText(s).replace(/\|/g, "\\|");
 
@@ -833,7 +878,7 @@ export function renderJira(f: UpdateFacts, now: number): { markdown: string; jso
     sv.push({ kind: "files", text: `${plural(f.files_total, "file")} edited: ${shown.join(", ")}${more > 0 ? ` (+${more} more)` : ""}`, at: null, evidence: null });
   }
   const sentLine = (kind: string, verb: string, l: ActionLine): RubricItem => ({
-    kind, text: `${verb} ${noun(l.channel)} to ${l.target}${l.summary ? ` (${l.summary})` : ""}`, at: iso(l.at), evidence: l.url,
+    kind, text: `${verb} ${lineNoun(l)} to ${l.target}${l.summary ? ` (${l.summary})` : ""}`, at: iso(l.at), evidence: l.url,
   });
   for (const l of f.external.sent) sv.push(sentLine("external_sent", "Sent", l));
   for (const l of f.external.drafted) sv.push(sentLine("external_drafted", "Drafted", l));

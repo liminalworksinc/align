@@ -41,7 +41,7 @@ import {
   revokeConfirmation, revokedSignatures, type Actor, type ProofVerifier,
 } from "./confirm.ts";
 import { pausedByAllIds, pausedSetSha256, readFleet, restoreCallPause, restoreFleetAllPause, type CallPausedSession, type CallPauseSnapshot } from "./fleet.ts";
-import { lockWriteCount, writeLockMirror } from "./lock-mirror.ts";
+import { LOCK_MIRROR_MAX_BYTES, lockMirrorContent, lockMirrorPath, lockMirrorText, lockWriteCount, writeLockMirror } from "./lock-mirror.ts";
 import { latchFile, PAUSE_ORIGINS, type PauseOrigin } from "./mailbox.ts";
 import { LOCK_WATCH_INTERVAL_MS, SCOPE_MODE_RETENTION_MS } from "./mc-thresholds.ts";
 import { modeEndVerifies, modeRowHolds, modeRowOf, restoreModeRow, type ModeRow } from "./modes.ts";
@@ -340,6 +340,13 @@ class WatchState {
   ident: { dev: number; ino: number } | null = null;
   replacedNoted: string | null = null;
   pin: PinState | null = null;
+  /**
+   * The verifier the watch's own lock mirror writes list Mission Passes with (LockWatch.useMirrorVerifier): align-d's
+   * joined verifier, so a rewrite here lists the same passes as every other align-d writer. Null: the reconcile's own.
+   */
+  mirrorVerifier: ProofVerifier | null = null;
+  /** The lock mirror file as this watch last saw it (mirrorStatKey), so a write by another process shows (R2-47). */
+  mirrorKey: string | null = null;
   readonly logged = new Set<string>();
 
   readonly db: Db;
@@ -840,6 +847,50 @@ function dropExpired(w: WatchState, now: number, out: ReconcileResult): void {
   for (const [id, b] of w.boundaries) if (expired(b.expires_at, now)) (w.boundaries.delete(id), out.left.push(id));
 }
 
+/** A mirror's Mission Passes as one comparable text: each mission id and end time, sorted. */
+function passesKey(passes: unknown): string {
+  if (!Array.isArray(passes)) return "";
+  return passes.map((p) => `${String((p as { mission_id?: unknown })?.mission_id)}:${String((p as { until?: unknown })?.until)}`).sort().join(",");
+}
+
+/**
+ * The lock mirror file's identity, size and change time ("none" when it is missing or cannot be read). An atomic
+ * rewrite (writeAtomic renames a new file into place) changes it, so a write by another process shows here even when it
+ * committed nothing to the ledger.
+ */
+function mirrorStatKey(home: string): string {
+  if (typeof home !== "string" || !home) return "none";
+  try {
+    const st = fs.statSync(lockMirrorPath(home), { throwIfNoEntry: false });
+    return st ? `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}` : "none";
+  } catch {
+    return "none";
+  }
+}
+
+/**
+ * Whether <home>/mission-locks.json lists other Mission Passes than `verifier` lists now (R2-47): checked only while
+ * some mission has a pass that has not ended, so the usual read costs one query. The text compared is the one
+ * writeLockMirror would write (lockMirrorText drops the passes of a mirror too large to hold them), so a mirror that
+ * cannot hold them is not rewritten on every read. A file that is missing, unreadable, oversized or not JSON while a
+ * pass is live counts as stale.
+ */
+function mirrorPassesStale(db: Db, home: string, verifier: ProofVerifier, now: number): boolean {
+  if (typeof home !== "string" || !home) return false;
+  if (!stmt(db, "SELECT 1 AS x FROM missions WHERE mission_pass_until > ? LIMIT 1").get(now)) return false;
+  const want = lockMirrorContent(db, verifier, now);
+  if (!want) return false;
+  const wantKey = passesKey((JSON.parse(lockMirrorText(want)) as { passes?: unknown }).passes);
+  try {
+    const file = lockMirrorPath(home);
+    const st = fs.statSync(file, { throwIfNoEntry: false });
+    if (!st || !st.isFile() || st.size > LOCK_MIRROR_MAX_BYTES * 2) return true;
+    return passesKey((JSON.parse(fs.readFileSync(file, "utf8")) as { passes?: unknown } | null)?.passes) !== wantKey;
+  } catch {
+    return true;
+  }
+}
+
 function run(w: WatchState, home: string, verifier: ProofVerifier, now: number): ReconcileResult {
   const out: ReconcileResult = { read: false, restored: [], left: [], joined: 0, notified: [] };
   if (w.stopped) return out;
@@ -849,12 +900,18 @@ function run(w: WatchState, home: string, verifier: ProofVerifier, now: number):
   const v = dataVersion(w.db);
   const writes = lockWriteCount();
   const first = !w.started;
+  // compare() judges end and removal proofs with `verifier`; the mirror lists Mission Passes with align-d's joined
+  // verifier when it set one, since a pass granted from the Slack remote verifies only with that (remote/tokens.ts).
+  // With the pinned one, every rewrite here would drop that pass from the mirror the hooks read on a late answer.
+  const mirrorVerifier = w.mirrorVerifier ?? verifier;
+  let wrote = false;
   if (!w.started || v !== w.v || writes !== w.writes || latchFileGone(w, home)) {
     out.read = true;
     compare(w, home, verifier, now, out);
     w.started = true;
     if (out.restored.length) {
-      writeLockMirror(w.db, home, verifier, now);
+      writeLockMirror(w.db, home, mirrorVerifier, now);
+      wrote = true;
       queue(w, { dedupe_key: "lock_watch:lock_restored", severity: "high", title: "Align put a lock back", body: LOCK_RESTORED_TEXT }, now, out);
       w.log(`Align: a lock was removed or changed outside Align and was put back (${out.restored.join(", ")}).`);
     }
@@ -865,7 +922,22 @@ function run(w: WatchState, home: string, verifier: ProofVerifier, now: number):
   // it runs"), the hooks would read no mirror, wait only the short unlocked time for align-d and run no offline check
   // on a late answer. Rewriting it here repairs that at the next tick. The first snapshot needs none: align-d writes the
   // mirror when it starts.
-  if (!out.restored.length && (out.left.length || (out.joined && !first))) writeLockMirror(w.db, home, verifier, now);
+  if (!out.restored.length && (out.left.length || (out.joined && !first))) {
+    writeLockMirror(w.db, home, mirrorVerifier, now);
+    wrote = true;
+  }
+  // Another process's mirror write that changed no lock row (the CLI's pass grant or `mission pass off`, a lane
+  // command, align deny-action, a boundary that was already set) lists passes with that process's verifier, which
+  // cannot verify a pass granted from the Slack remote, so the pass drops out of the file. When the file changed since
+  // this watch last saw it and its passes differ from align-d's, it is rewritten (R2-47). The first snapshot needs no
+  // check: align-d writes the mirror when it starts.
+  let key = mirrorStatKey(home);
+  if (!wrote && !first && key !== w.mirrorKey && mirrorPassesStale(w.db, home, mirrorVerifier, now)) {
+    writeLockMirror(w.db, home, mirrorVerifier, now);
+    wrote = true;
+  }
+  if (wrote) key = mirrorStatKey(home);
+  w.mirrorKey = key;
   w.v = v;
   w.writes = lockWriteCount();
   if (w.pin) {
@@ -918,6 +990,11 @@ export interface LockWatch {
   readonly timer: NodeJS.Timeout | null;
   /** One reconcile now. */
   reconcile(now?: number): ReconcileResult;
+  /**
+   * The verifier the watch's lock mirror rewrites list Mission Passes with (align-d's ctx.verifier, the pinned key
+   * joined with the remote one). End and removal proofs are still judged with the pinned `verifier`.
+   */
+  useMirrorVerifier(v: ProofVerifier): void;
   /** Stop the timer, close the approvals store and stop answering lockWatchStale. */
   stop(): void;
 }
@@ -963,6 +1040,9 @@ export function startLockWatch(ctx: LockWatchContext): LockWatch {
     pin,
     timer,
     reconcile,
+    useMirrorVerifier(v) {
+      w.mirrorVerifier = v;
+    },
     stop() {
       if (timer) clearInterval(timer);
       w.stopped = true;

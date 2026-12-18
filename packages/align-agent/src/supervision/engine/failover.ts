@@ -33,7 +33,7 @@ import type { Db } from "../db/open.ts";
 import { stmt, tx } from "../db/open.ts";
 import { HOUR, MIN } from "../time.ts";
 import { canonicalJson } from "../v3/canonical.ts";
-import { confirmationCovers, newestBoundConfirmation, type ProofVerifier } from "./confirm.ts";
+import { bindConfirmation, confirmationCovers, newestBoundConfirmation, relaxWhat, type ProofVerifier, type RelaxRequest } from "./confirm.ts";
 import { PROVIDER_ERROR_TOOLS, providerUnavailable } from "./detectors.ts";
 import type { FailoverDispatch } from "./dispatch.ts";
 import { materializeHandoff } from "./handoff.ts";
@@ -388,15 +388,72 @@ function targetOf(row: FailoverRow, to: string): string {
   return h;
 }
 
+// ---- changing a Hold ------------------------------------------------------------------------------------------------
+//
+// Hold is the person's answer. A terminal alone is not proof of a person (an agent passes the terminal check under a
+// pseudo-terminal with its markers removed, D34), so turning a held stop back into a switch takes the person's signed
+// approval for exactly that row and the coding app asked for (kind cli_override, command failover_reopen_held), spent
+// in the transaction that reopens the row.
+
+/** The cli_override command of `align mission failover <id>` on a stop the person answered with Hold, and what its approval is bound to. */
+export const FAILOVER_HOLD_COMMAND = "failover_reopen_held";
+export const failoverHoldBinding = (failover_id: string): string => `${FAILOVER_HOLD_COMMAND}:${failover_id}`;
+
+/**
+ * The SHA-256 a Hold change carries: the row and the coding app asked for (failoverPayloadSha256; null: Align picks
+ * one), and the Hold as the person left it (who answered, on what, and when).
+ */
+export function failoverHoldSha256(row: FailoverRow, to: string | null): string {
+  return createHash("sha256").update(canonicalJson({
+    v: 1, kind: "failover_hold_change", payload_sha256: failoverPayloadSha256(row, to ?? null), status: row.status, decided_by: row.decided_by ?? null,
+    decided_via: row.decided_via ?? null, decided_at: row.decided_at == null ? null : Math.trunc(Number(row.decided_at)),
+  })).digest("hex");
+}
+
+/**
+ * What the person is asked to confirm before a held stop becomes a switch. Fixed words plus the mission's title
+ * (cleaned to one line), the harness labels and the mission id; what is signed names the row id and the hash, never
+ * the title.
+ */
+export function failoverHoldRequest(row: FailoverRow, mission: { mission_id: string; title: string | null }, to: string | null): RelaxRequest {
+  const title = line(mission.title ?? "", TITLE_MAX) || mission.mission_id;
+  const dest = to ? harnessLabel(to) : "another of your coding apps";
+  return {
+    kind: "cli_override",
+    what: relaxWhat("cli_override", { command: FAILOVER_HOLD_COMMAND, target: row.failover_id, sha256: failoverHoldSha256(row, to) }),
+    statement: `Change your Hold to a switch? Mission: ${title} (${mission.mission_id}). ${harnessLabel(row.from_harness)} stopped and you answered Hold. `
+      + `Align hands the work to ${dest} now, and that app then uses your plan or credit there.`,
+  };
+}
+
+/** The person's approval to change a Hold: the recorded confirmation (confirmCli), the coding app asked for, and the verifier that checks it. */
+export interface HoldChange {
+  readonly proof_id: string;
+  readonly to: string | null;
+  readonly verifier: ProofVerifier;
+}
+
+/** True when `change` is the person's signed approval for exactly this held row and target; it is spent (bound) here. */
+function spendHoldChange(db: Db, row: FailoverRow, change: HoldChange | null, now: number): boolean {
+  if (!change || typeof change.proof_id !== "string") return false;
+  const sha = failoverHoldSha256(row, change.to);
+  const covers = confirmationCovers(db, change.verifier, change.proof_id, "cli_override", (w) => {
+    const o = w as { command?: unknown; target?: unknown; sha256?: unknown };
+    return o.command === FAILOVER_HOLD_COMMAND && o.target === row.failover_id && o.sha256 === sha;
+  });
+  return covers && bindConfirmation(db, change.proof_id, failoverHoldBinding(row.failover_id), now);
+}
+
 /**
  * The row `align mission failover <mission id>` decides: the mission's newest row that still waits for an answer
  * (prompted in the last 24 hours), else a new prompted row copied from its newest row of the last 24 hours that
  * switched nothing (failed, held or no_target), so the command a failed switch prints can be run. Null when the
  * mission has no such row: nothing stopped, or the mission was already handed over (a dispatched row is never run
- * again). `person` says whether a person runs the command: Hold is the person's answer, so for anyone else a held row
- * is not reopened (null) and stays as the person left it.
+ * again). `person` says whether a person runs the command. Hold is the person's answer: a held row is reopened only
+ * for a person who also gives `hold`, their signed approval for exactly that row (failoverHoldRequest), which is spent
+ * in the same transaction. Otherwise it is not reopened (null) and stays as the person left it.
  */
-export function reopenFailover(db: Db, mission_id: string, now: number, person: boolean): FailoverRow | null {
+export function reopenFailover(db: Db, mission_id: string, now: number, person: boolean, hold: HoldChange | null = null): FailoverRow | null {
   if (typeof mission_id !== "string" || !MISSION_ID.test(mission_id)) return null;
   return tx(db, () => {
     const newest = stmt(db, `SELECT ${COLS} FROM failovers WHERE mission_id = ? AND created_at > ? ORDER BY created_at DESC, failover_id DESC LIMIT 1`).get(mission_id, now - PENDING_TTL_MS) as Raw | undefined;
@@ -404,7 +461,7 @@ export function reopenFailover(db: Db, mission_id: string, now: number, person: 
     const last = toRow(newest);
     if (last.status === "prompted") return last;
     if (last.status === "dispatched") return null;
-    if (last.status === "held" && person !== true) return null;
+    if (last.status === "held" && (person !== true || !spendHoldChange(db, last, hold, now))) return null;
     return insertRow(db, { mission_id, session_id: last.session_id, from_harness: last.from_harness, to_harness: last.to_harness, reason: last.reason, status: "prompted", note: null, decided_at: null }, now);
   });
 }

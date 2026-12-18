@@ -89,6 +89,7 @@ export const HELP = `align ${VERSION}: Align local agent
                                a pull request or a Jira review; it does not update Align. --post-pr posts the pull
                                request receipt as one comment (a person only, with their approval key; on Linux with
                                no key yet, --allow-software-key sets one up)
+                               Approve only what you started. An agent can run this command too.
   align audit [--last <n> | --days <n>] [--show-text] [--json]
                                read your own recent coding sessions on this machine and print what you keep
                                repeating and where you may have corrected the agent, with one change to try
@@ -151,6 +152,7 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
                                each finished lane folder and each archived mission's folder (a checkout with its .git)
                                into <folder>, checks the archive, then removes the folder (a person only, with their
                                approval key; the list is printed first; refused on Windows for now)
+                               Approve only what you started. An agent can run this command too.
   align focus list | set <focus key> <percent> | clear <focus key>
                                the share of agent spend you aim for per focus key; align audit --spend shows the drift
   align audit --pr-receipt | --rubric [--window 7d] [--mission <mission id>] [--redact-blocked]
@@ -159,6 +161,7 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
                                or a review with three sections, with other projects and machine paths left out;
                                --post-pr posts it as one comment on pull request <n> (a person only, with their
                                approval key)
+                               Approve only what you started. An agent can run this command too.
   align mission list [--all] [--json]
                                missions with activity in the last 7 days, newest first; --all adds older and archived ones
   align mission show <mission id> [--json]
@@ -168,6 +171,7 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
   align mission pass <mission id> <1h..24h|off> [--allow-software-key]
                                under a gated lock, let agents on that mission do local reversible work without asking until
                                the time ends (a person only, with their approval key); off ends the pass now
+                               Approve only what you started. An agent can run this command too.
   align mode [design-only|draft-only|gated|unrestricted|off|status] [--scope session|mission|repo] [--target <id>]
              [--ttl 2h] [--allow-docs] [--no-protect-main] [--reason <text>] [--allow-software-key]
                                lock what agents may do in this repository (every worktree), a mission or a session;
@@ -175,6 +179,7 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
                                mode needs a person and their approval key; status shows the locks here
                                On Windows a lock needs --ttl (1h to 30d) and ends then; loosening one is refused there,
                                and a send or push a gated lock holds for approval cannot be approved there yet
+                               Approve only what you started. An agent can run this command too.
   align boundary list
                                the boundaries every agent call is checked against; an agent sees how many terms, never the terms
   align boundary add <kind> [--terms "a, b"] [--enforcement block|approve|observe] [--channels email,slack]
@@ -188,27 +193,32 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
                                and a send it holds for approval cannot be approved there yet
   align boundary remove <boundary id> [--allow-software-key]
                                a person only, with their approval key
+                               Approve only what you started. An agent can run this command too.
   align fleet call on|status
   align fleet call off [--allow-software-key]
                                On a Call: pause the sessions doing network-heavy work while you are on a call; off ends the
                                call and resumes them (a person only, with their approval key)
+                               Approve only what you started. An agent can run this command too.
   align fleet pause-all|status
   align fleet resume-all [--allow-software-key]
                                pause-all pauses coding sessions; align pause pauses Align's own review requests;
                                resume-all needs a person and their approval key
                                On Windows call on and pause-all are refused, because nothing could end them there yet
+                               Approve only what you started. An agent can run this command too.
   align fleet quiet-hours <HH:MM>-<HH:MM>|off
                                local hours (a range may cross midnight) when Align shows no desktop notice of medium or
                                low importance; high ones always show; only a person can set them or turn them off
   align approve-action <held send id> [--allow-software-key]
                                approve one held send (ea_...) so the agent can make the same call again, once (a person
                                only, with their approval key)
+                               Approve only what you started. An agent can run this command too.
   align deny-action <held send id>
                                deny a held send; it does not run
   align mission enable [--allow-spawn] [--allow-software-key]
                                --allow-spawn also lets Align start a worker session in a new lane for a task no open
                                session can take, while Align's background service runs with --wake (a person only,
                                with their approval key)
+                               Approve only what you started. An agent can run this command too.
   align lane create <name> [--leases "<glob>,<glob>"] [--base <branch>] [--mission <mission id>] [--ports <a-b>]
              [--verify "<command>"] [--allow-software-key]
                                a worktree of this repository on branch lane/<name> with its own ports and the only
@@ -217,6 +227,7 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
                                refused when your session or its workstream is under a design-only or draft-only lock,
                                and for another mission's lane while this folder's mission is; names starting with dl-
                                are kept for the lanes Align makes for delegated tasks
+                               Approve only what you started. An agent can run this command too.
   align lane list [--all] [--json]
                                live lanes, oldest first; --all adds landed and dropped ones
   align lane land [<name>] [--all] [--unverified] [--allow-software-key]
@@ -224,10 +235,12 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
                                the lane (with no name, the lane this folder is in); --all lands every verified lane of
                                this repository; --unverified, or a lock that holds the base branch or a session that
                                may be running the command, needs a person and their approval key
+                               Approve only what you started. An agent can run this command too.
   align lane drop <name> [--force] [--allow-software-key]
                                remove the lane's folder and keep its branch; --force (a folder with changes) needs a
                                person and their approval key; under a lock that holds local git commands (design-only,
                                or gated with no passing check) even a plain drop needs a person
+                               Approve only what you started. An agent can run this command too.
   align watch add --pid <n> | --pr <n> [--auto-heal] [--heal-session <id>] | --ci <run> | --session <id> [--idle]
              | --file <path> [--regex <r> | --contains <text>]
              [--repo <owner/name>] [--label <text>] [--ttl 2h] [--notify desktop,terminal,slack] [--mission <mission id>]
@@ -235,16 +248,20 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
                                shows a text, or a session finishes; Align's background service checks it with no
                                model call; --auto-heal sends a failed check's log to a session so it can fix it (a
                                person only, with their approval key; refused on Windows for now)
+                               Approve only what you started. An agent can run this command too.
   align watch list [--all] [--json] | cancel <watch id> [--allow-software-key]
                                the watches and when each was last checked; a watch a person set, and one Align keeps
                                on a cloud VM or a notebook, can only be cancelled by a person, with their approval key
+                               Approve only what you started. An agent can run this command too.
   align remote slack setup --channel <id> --allow <user-id>[,<user-id>] [--allow-software-key] | status | test | off [--forget]
                                get alerts and approve held sends from Slack, using a Slack app you create (setup: a
                                person only, with their approval key; it is refused on Windows for now)
+                               Approve only what you started. An agent can run this command too.
   align mission failover <mission id> [--to <harness>] | --auto on|off [--allow-software-key]
                                hand a mission whose coding app stopped on a usage limit or on repeated provider
                                errors to another coding app now, or let Align make that switch without asking
                                (--auto on: a person only, with their approval key; refused on Windows for now)
+                               Approve only what you started. An agent can run this command too.
 
 <session> is a local id, a native session id prefix, or "latest".`;
 

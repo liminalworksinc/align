@@ -8,15 +8,19 @@ import { assertNoShimRun } from "./mc-support/no-network.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import type { Db } from "../../src/supervision/db/open.ts";
+import fs from "node:fs";
+import path from "node:path";
+import { openDb, type Db } from "../../src/supervision/db/open.ts";
 import { getAction, takeApproval, type ActionRow } from "../../src/supervision/engine/actions.ts";
 import { anyVerifier, relaxWhat, type ProofVerifier } from "../../src/supervision/engine/confirm.ts";
-import { clearDispatchMemory } from "../../src/supervision/engine/dispatch.ts";
+import { clearDispatchMemory, dispatchTick, reapSpawned, SPAWN_LOCK_RENEW_MS } from "../../src/supervision/engine/dispatch.ts";
 import { failoverNotice, failoverPayloadSha256, getFailover, openFailover, setFailoverTarget, type FailoverDispatch } from "../../src/supervision/engine/failover.ts";
 import { steer, SteerError } from "../../src/supervision/engine/mailbox.ts";
 import { REMOTE_TOKEN_TTL_MS } from "../../src/supervision/engine/mc-thresholds.ts";
 import { clearMissionCaches } from "../../src/supervision/engine/missions.ts";
-import { passUntil } from "../../src/supervision/engine/modes.ts";
+import { LOCK_MIRROR, lockMirrorContent, lockMirrorText, writeLockMirror } from "../../src/supervision/engine/lock-mirror.ts";
+import { startLockWatch } from "../../src/supervision/engine/lock-watch.ts";
+import { passUntil, setMode } from "../../src/supervision/engine/modes.ts";
 import { enqueueNotification } from "../../src/supervision/engine/notify.ts";
 import { handleDecision, type DecisionDeps } from "../../src/supervision/remote/decisions.ts";
 import {
@@ -676,6 +680,117 @@ test("a Mission Pass card grants the pass through the relax path, as the person'
   bindMessage(other.db, matched, `${CHANNEL}:${SECOND_TS}`);
   assert.deepEqual(await handleDecision(event(matched, { action_id: relaxActionId(pass2), decision: "approve", message_ref: `${CHANNEL}:${SECOND_TS}` }), direct.deps, T + 3 * SEC), { applied: true, result: PASS_GRANTED_TEXT });
   assert.equal(count(other.db, REMOTE_DECISIONS), 1);
+});
+
+test("a Mission Pass granted from Slack stays in the lock mirror when the lock watch or the worker reap rewrites it", async () => {
+  // align-d lists passes in the mirror with its joined verifier (the pinned key and this process's remote key). The
+  // hooks read that mirror when align-d answers late, so a writer that used the pinned key alone would drop the pass
+  // and refuse gated edits the live pass allows.
+  const r = await rig();
+  const mission = String(seedMission(r.db).mission_id);
+  setMode(r.db, { scope: "mission", target_id: mission, mode: "gated", allow_docs: false, protect_main: true, expires_at: null, reason: null, set_by: "human_cli" }, T, "linux");
+  const pass = { kind: "mission_pass" as const, mission_id: mission, until: T + 4 * 3_600_000 };
+  enqueueNotification(r.db, {
+    dedupe_key: `pass:${mission}`, source_type: "attention", severity: "high", title: "Mission Pass requested", body: "A synthetic request.", mission_id: mission, channels: ["slack"],
+    card: { action_kind: "relax", action_id: relaxActionId(pass), payload_sha256: sha(relaxWhat("mission_pass", { mission_id: mission, until: pass.until })),
+      buttons: [{ id: "approve", label: "Grant pass" }, { id: "deny", label: "Deny" }], checks: [] },
+  }, T);
+  await r.tick();
+  await r.press({ button: "approve", token: r.cards()[0].token, action_id: relaxActionId(pass) });
+  const now = T + 10 * SEC;
+  assert.equal(passUntil(r.db, r.verifier, mission, now), pass.until);
+  assert.deepEqual(lockMirrorContent(r.db, r.pinned, now)?.passes ?? [], [], "the pinned key alone does not list a pass granted from Slack");
+  const listed = (): string[] =>
+    (JSON.parse(fs.readFileSync(path.join(r.home, LOCK_MIRROR), "utf8")) as { passes: { mission_id: string }[] }).passes.map((p) => p.mission_id);
+
+  // The lock watch: started with the pinned key, as align-d starts it, then given align-d's verifier for the mirror.
+  // A short session lock ends, so the watch rewrites the mirror.
+  setMode(r.db, { scope: "session", target_id: "ses_synthetic_short", mode: "gated", allow_docs: false, protect_main: true, expires_at: now + MIN, reason: null, set_by: "human_cli" }, now, "linux");
+  writeLockMirror(r.db, r.home, r.verifier, now);
+  assert.deepEqual(listed(), [mission]);
+  const watch = startLockWatch({ db: r.db, home: r.home, base: r.pinned, intervalMs: null, now: () => now, log: () => {} });
+  try {
+    watch.useMirrorVerifier(r.verifier);
+    const out = watch.reconcile(now + 2 * MIN);
+    assert.equal(out.left.length, 1, "the short lock ended, so the watch rewrote the mirror");
+    assert.deepEqual(listed(), [mission], "the lock watch's rewrite still lists the pass");
+  } finally {
+    watch.stop();
+  }
+
+  // The reap: a worker still running whose draft-only lock is due is locked again, and the mirror is rewritten with
+  // the verifier align-d passes, both at align-d's start (reapSpawned) and from the dispatch tick (deps.verifier).
+  const worker = (pid: number, dispatch_id: string): string => {
+    const id = String(seedSession(r.db, { harness: "claude-code", mission_id: mission, started_at: now, last_active_at: now + 2 * MIN }).session_id);
+    setMode(r.db, { scope: "session", target_id: id, mode: "draft_only", allow_docs: false, protect_main: true, expires_at: now + SPAWN_LOCK_RENEW_MS - MIN, reason: "Align started a Claude Code worker", set_by: "auto_policy" }, now, "linux");
+    r.db.prepare(`INSERT INTO dispatches (dispatch_id, mission_id, harness, task_sha256, task, rung, state, target_session_id, lane_id, spawn_pid, created_at, updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(dispatch_id, mission, "claude-code", "0".repeat(64), "Synthetic.", "spawn", "linked", id, null, pid, now, now);
+    return id;
+  };
+  const renewed = (id: string): number => count(r.db, "SELECT COUNT(*) AS n FROM scope_modes WHERE scope = 'session' AND target_id = ? AND set_by = 'auto_policy'", id);
+  const alive = (pid: number): boolean => pid === 7301 || pid === 7302;
+  const first = worker(7301, "dp_0a1b2c3d00000077");
+  writeLockMirror(r.db, r.home, r.pinned, now);
+  assert.deepEqual(listed(), [], "a mirror written with the pinned key alone");
+  assert.equal(reapSpawned(r.db, r.home, now + 3 * MIN, () => {}, alive, r.verifier), 0);
+  assert.equal(renewed(first), 2, "the worker's lock was renewed");
+  assert.deepEqual(listed(), [mission], "the reap's rewrite lists the pass");
+  const second = worker(7302, "dp_0a1b2c3d00000078");
+  writeLockMirror(r.db, r.home, r.pinned, now);
+  assert.deepEqual(listed(), []);
+  await dispatchTick(r.db, { wake: null, deliver: false, supervisionHome: r.home, reap: alive, verifier: r.verifier, log: () => {} }, now + 4 * MIN);
+  assert.equal(renewed(second), 2, "the tick's reap renewed the second worker's lock");
+  assert.deepEqual(listed(), [mission], "the tick's rewrite lists the pass");
+});
+
+test("R2-47: the lock watch puts a Slack-granted pass back in the mirror after another process's mirror write drops it", async () => {
+  // The CLI writes the mirror with its own verifier, which cannot verify a pass granted from Slack. A CLI command that
+  // changes no lock row (a pass for another mission, a lane command, align deny-action) commits to the ledger; one that
+  // finds its boundary already set writes the mirror alone. The watch repairs both.
+  const r = await rig();
+  const a = String(seedMission(r.db).mission_id);
+  setMode(r.db, { scope: "mission", target_id: a, mode: "gated", allow_docs: false, protect_main: true, expires_at: null, reason: null, set_by: "human_cli" }, T, "linux");
+  const pass = { kind: "mission_pass" as const, mission_id: a, until: T + 4 * 3_600_000 };
+  enqueueNotification(r.db, {
+    dedupe_key: `pass:${a}`, source_type: "attention", severity: "high", title: "Mission Pass requested", body: "A synthetic request.", mission_id: a, channels: ["slack"],
+    card: { action_kind: "relax", action_id: relaxActionId(pass), payload_sha256: sha(relaxWhat("mission_pass", { mission_id: a, until: pass.until })),
+      buttons: [{ id: "approve", label: "Grant pass" }, { id: "deny", label: "Deny" }], checks: [] },
+  }, T);
+  await r.tick();
+  await r.press({ button: "approve", token: r.cards()[0].token, action_id: relaxActionId(pass) });
+  const now = T + 10 * SEC;
+  assert.equal(passUntil(r.db, r.verifier, a, now), pass.until);
+  const file = path.join(r.home, LOCK_MIRROR);
+  const listed = (): string[] => (JSON.parse(fs.readFileSync(file, "utf8")) as { passes: { mission_id: string }[] }).passes.map((p) => p.mission_id);
+  writeLockMirror(r.db, r.home, r.verifier, now);
+  assert.deepEqual(listed(), [a]);
+  const watch = startLockWatch({ db: r.db, home: r.home, base: r.pinned, intervalMs: null, now: () => now, log: () => {} });
+  const other = openDb(path.join(r.home, "align.db"));
+  try {
+    watch.useMirrorVerifier(r.verifier);
+    // (1) A second connection commits a change that is no lock row, then writes the mirror with the pinned key alone.
+    const b = String(seedMission(other, { title: "relay-docs" }).mission_id);
+    other.prepare("UPDATE missions SET updated_at = ? WHERE mission_id = ?").run(now, b);
+    writeLockMirror(other, r.home, r.pinned, now);
+    assert.deepEqual(listed(), [], "the other writer dropped the pass");
+    const out = watch.reconcile(now + SEC);
+    assert.deepEqual([out.read, out.left.length, out.joined, out.restored.length], [true, 0, 0, 0], "no lock row changed");
+    assert.deepEqual(listed(), [a], "the watch put the pass back");
+    // Nothing changed since: the next reconcile leaves the file alone.
+    const ino = fs.statSync(file).ino;
+    watch.reconcile(now + 2 * SEC);
+    assert.equal(fs.statSync(file).ino, ino, "an unchanged mirror is not rewritten");
+    // (2) Another process rewrites the file alone (nothing committed): the watch sees the file change.
+    fs.writeFileSync(`${file}.synthetic-tmp`, lockMirrorText(lockMirrorContent(r.db, r.pinned, now)!), { mode: 0o600 });
+    fs.renameSync(`${file}.synthetic-tmp`, file);
+    assert.deepEqual(listed(), []);
+    const out2 = watch.reconcile(now + 3 * SEC);
+    assert.equal(out2.read, false, "the ledger did not change");
+    assert.deepEqual(listed(), [a], "the watch put the pass back after a mirror-only write");
+  } finally {
+    other.close();
+    watch.stop();
+  }
 });
 
 test("the test card: posted on request, and its button changes nothing but the card", async () => {

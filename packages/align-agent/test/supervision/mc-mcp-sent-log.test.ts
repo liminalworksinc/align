@@ -250,6 +250,24 @@ test("window and status: 24h, 7d and 30d; pending is held or approved; blocked r
   db.close();
 });
 
+test("a send held before the window and sent inside it is in the window, dated by its send (R1-26)", async () => {
+  const { db } = tmpDb();
+  const now = Date.now();
+  const mission_id = String(seedMission(db, { title: "relay-sent-held" }).mission_id);
+  const s = "ses_synthetic_sent_held";
+  const held = hold(db, s, mission_id, now - 25 * HOUR, "Held overnight");
+  const sentAt = now - 10 * HOUR;
+  // The approved retry is sent: recordActionResult settles the held row, so ts stays the hold time.
+  db.prepare("UPDATE external_actions SET status = 'sent', blocked_reason = NULL, receipt_url = 'gmail:18c0ffee00000001', updated_at = ? WHERE action_id = ?").run(sentAt, held.action_id);
+  const plain = sent(db, { session: s, mission: mission_id, ts: now - 2 * HOUR });
+  const day = await call(db, { mission_id, window: "24h", status: "sent" }, { now });
+  assert.deepEqual(day.out.actions.map((a: { action_id: string }) => a.action_id), [plain.action_id, held.action_id], "an agent checking before it sends sees the send");
+  assert.equal(day.out.actions[1].at, new Date(sentAt).toISOString());
+  const all = await call(db, { mission_id, window: "24h" }, { now });
+  assert.deepEqual(all.out.actions.map((a: { action_id: string }) => a.action_id), [plain.action_id, held.action_id]);
+  db.close();
+});
+
 test("pending counts what still waits on the person or a retry, whatever the window", async () => {
   const { db } = tmpDb();
   const now = Date.now();

@@ -255,3 +255,33 @@ test("the v3 gate: the ledger flags are not the person-only --show, and landing 
   assert.equal(ownCommand("align lane drop relay-a --force"), "align lane drop --force");
   for (const cmd of ["align lane land relay-a", "align lane drop relay-a", "align lane create relay-a --leases 'src/**'", "align lane list --json"]) assert.equal(ownCommand(cmd), null, cmd);
 });
+
+test("sentCommand windows and dates a held send by when it was sent, not when it was held (R1-26)", async () => {
+  const h = machine(true);
+  const db = h.db!;
+  const m = seedMission(db, { title: "relay-refactor" });
+  const now = Date.parse("2026-12-11T19:00:00Z");
+  const heldAt = Date.parse("2026-12-10T18:00:00Z");
+  const sentAt = Date.parse("2026-12-11T09:06:00Z");
+  // Held at 18:00, approved the next morning and sent at 09:06: ts keeps the hold time, updated_at the send.
+  seedPendingSend(db, { ts: heldAt, updated_at: sentAt, mission_id: m.mission_id, status: "sent", blocked_reason: null, receipt_url: "gmail:18c0ffee00000001", subject_or_summary: "Held then sent (synthetic)" });
+  // A plain send inside the window, and one whose hold and send are both before it.
+  sentPr(db, now - 2 * HOUR, { mission_id: m.mission_id });
+  seedPendingSend(db, { ts: now - 3 * DAY, updated_at: now - 2 * DAY, mission_id: m.mission_id, status: "sent", blocked_reason: null, subject_or_summary: "Sent two days ago (synthetic)" });
+  db.close();
+  const day = io();
+  assert.equal(await sentCommand(["--window", "24h"], { ...h.env, ALIGN_HOME: h.sup }, { io: day.io, now: () => now }), 0, day.o.err);
+  const lines = day.o.out.trimEnd().split("\n");
+  assert.equal(lines.length, 4, day.o.out);
+  assert.match(lines[2], /^2026-12-11 17:00\s+\| github_pr/, "newest outcome first");
+  assert.match(lines[3], /^2026-12-11 09:06\s+\| email\s+\| sent\s+\| person@example\.test\s+\| Held then sent \(synthetic\)/);
+  assert.doesNotMatch(day.o.out, /Sent two days ago/);
+  const json = io();
+  assert.equal(await sentCommand(["--window", "24h", "--json"], { ...h.env, ALIGN_HOME: h.sup }, { io: json.io, now: () => now }), 0);
+  const parsed = JSON.parse(json.o.out) as { actions: { at: string; summary: string }[] };
+  assert.deepEqual(parsed.actions.map((a) => a.at), [new Date(now - 2 * HOUR).toISOString(), new Date(sentAt).toISOString()]);
+  const week = io();
+  assert.equal(await sentCommand(["--window", "7d"], { ...h.env, ALIGN_HOME: h.sup }, { io: week.io, now: () => now }), 0);
+  assert.match(week.o.out, /2026-12-11 09:06\s+\| email\s+\| sent/);
+  assert.doesNotMatch(week.o.out, /2026-12-10 18:00/, "the hold time is not shown as the send time");
+});

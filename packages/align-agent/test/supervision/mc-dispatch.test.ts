@@ -12,8 +12,8 @@ import { fileURLToPath } from "node:url";
 import type { Db } from "../../src/supervision/db/open.ts";
 import { pruneMissionControl } from "../../src/supervision/engine/compactor.ts";
 import {
-  callerSession, clearDispatchMemory, DEFERRED_MAX_PAGES, DEFERRED_MAX_PER_TICK, DEFERRED_PAGE, delegate, dispatchTick, peerMessagesSent, provenCaller, REPUSH_INTERVAL_MS,
-  REQUESTED_MODEL_MAX_CHARS, resolveTargets, steerMission, steerSessions, STEER_FANOUT_IDLE_MS, WORK_PACKET_MAX_CHARS, workPacket,
+  callerSession, clearDispatchMemory, DEFERRED_MAX_PAGES, DEFERRED_MAX_PER_TICK, DEFERRED_PAGE, delegate, dispatchTick, linkByIdSql, linkByLaneSql, peerMessagesSent, provenCaller,
+  REPUSH_INTERVAL_MS, repushPageSql, REQUESTED_MODEL_MAX_CHARS, resolveTargets, steerMission, steerSessions, STEER_FANOUT_IDLE_MS, syncDeliveredSql, WORK_PACKET_MAX_CHARS, workPacket,
 } from "../../src/supervision/engine/dispatch.ts";
 import { buildHandoff, HANDOFF_DIRECTIVE, HANDOFF_HEADER, readPacket, refreshPackets } from "../../src/supervision/engine/handoff.ts";
 import { drain, MAX_BODY_CHARS, MAX_ROUNDS, PEER_HEADER, quotedMessageIds, SteerError } from "../../src/supervision/engine/mailbox.ts";
@@ -1466,4 +1466,26 @@ test("a tick hands over at most DEFERRED_MAX_PER_TICK held tasks; the rest go on
   for (let k = 0; k < Math.ceil(total / MAX_ROUNDS); k++) session(db, m, `cx-${k}`, "codex", "active", { started_at: at, last_active_at: at });
   assert.equal((await dispatchTick(db, { wake: null }, at + 1000)).delivered, DEFERRED_MAX_PER_TICK);
   assert.equal((await dispatchTick(db, { wake: null }, at + 2000)).delivered, total - DEFERRED_MAX_PER_TICK);
+});
+
+test("the tick's statements over queued and spawned dispatches search dispatches_open and never scan every past dispatch", () => {
+  // Finished dispatches stay 30 days, and the tick runs every 2 s: a statement that names only `state = 'queued'`
+  // cannot use the partial index (its WHERE must hold the index's own term), so it would read all of them.
+  const { db } = tmpDb();
+  const plan = (sql: string): string[] =>
+    (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...Array<number>((sql.match(/\?/g) ?? []).length).fill(0)) as { detail: string }[]).map((r) => r.detail);
+  const all: [string, string][] = [
+    ["syncDelivered", syncDeliveredSql(false)], ["linkSpawned by id", linkByIdSql(false)], ["linkSpawned by lane", linkByLaneSql(false)], ["repush page", repushPageSql()],
+  ];
+  for (const [name, sql] of all) {
+    const p = plan(sql);
+    assert.ok(p.some((d) => /^SEARCH (?:dispatches|d) USING INDEX dispatches_open\b/.test(d)), `${name}:\n${p.join("\n")}`);
+    assert.ok(!p.some((d) => /^SCAN (?:dispatches|d)\b/.test(d)), `${name}:\n${p.join("\n")}`);
+  }
+  // The same statements for one dispatch still read it by its id.
+  for (const [name, sql] of [["syncDelivered", syncDeliveredSql(true)], ["linkSpawned by id", linkByIdSql(true)], ["linkSpawned by lane", linkByLaneSql(true)]] as const) {
+    const p = plan(sql);
+    assert.ok(p.some((d) => /^SEARCH dispatches USING INDEX sqlite_autoindex_dispatches_1 \(dispatch_id=\?\)/.test(d)), `${name}:\n${p.join("\n")}`);
+  }
+  db.close();
 });

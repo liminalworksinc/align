@@ -616,7 +616,30 @@ test("detector: candidates are the sessions with a control error in the window, 
   assert.deepEqual(quotaCandidateSessions(db, Number.NaN), []);
   const plan = (sql: string, ...args: (string | number)[]): string => (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as { detail: string }[]).map((r) => r.detail).join("\n");
   assert.match(
-    plan("SELECT ts FROM exec_events INDEXED BY ev_control_err WHERE kind = 'control' AND status = 'error' AND ts >= ? AND ts <= ? AND session_id = ? ORDER BY ts, event_id LIMIT ?", 0, 1, "x", 1),
+    plan("SELECT ts FROM exec_events INDEXED BY ev_control_err WHERE kind = 'control' AND status = 'error' AND ts >= ? AND ts <= ? AND session_id = ? AND tool_name IN (?, ?) ORDER BY ts, event_id LIMIT ?", 0, 1, "x", "ProviderError", "StopFailure", 1),
     /ev_control_err/,
   );
+});
+
+/** A failed tool call Align does not classify: stored as kind `control`, status `error`, so it shares ev_control_err. */
+function failedTool(db: Db, session_id: string, at: number, tool_name: string, harness = "codex"): void {
+  ingestEvent(db, { ts: at, session_id, harness, kind: "control", tool_name, target: "turn", status: "error", error: "rate_limit 429 quota" }, at);
+}
+
+test("detector: failed tool calls of other names never crowd a usage limit out of the capped reads (rows and sessions)", () => {
+  // (a) More failed Skill calls than the per-session row cap (200), all older than one real usage limit. Each says the
+  // words of a usage limit, so only the tool name tells them apart.
+  const { db, session } = sessionDb();
+  for (let i = 0; i < 210; i++) failedTool(db, session, MC_T0 - 9 * MIN + i * 2_000, "Skill", "claude-code");
+  assert.equal(quotaOrOverload(db, session, MC_T0), null, "failed tool calls alone are not a provider error");
+  perr(db, session, MC_T0 - MIN, "usage_limit_reached 429 quota", "u-crowd", RESETS_S * 1000);
+  assert.deepEqual(quotaOrOverload(db, session, MC_T0)?.detail, { harness: "claude-code", reason: "usage_limit", resets_at: new Date(RESETS_S * 1000).toISOString(), failures: 1 });
+  assert.deepEqual(quotaCandidateSessions(db, MC_T0), [session]);
+  // (b) A usage-limited session and more sessions than the candidate cap (50), each with one newer failed update_plan.
+  const { db: db2 } = tmpDb();
+  ingestEvent(db2, { ts: MC_T0 - 30 * MIN, session_id: "cx-synthetic-limited", harness: "codex", kind: "file_read", target: "/synthetic/relay-refactor/a.ts", status: "ok", cwd: "/synthetic/relay-refactor" }, MC_T0 - 30 * MIN);
+  perr(db2, "cx-synthetic-limited", MC_T0 - 2 * MIN, "usage_limit - quota", `rl:${RESETS_S * 1000}`, RESETS_S * 1000, "codex");
+  for (let i = 0; i < 60; i++) failedTool(db2, `cx-synthetic-noise-${String(i).padStart(2, "0")}`, MC_T0 - 30_000 + i, "update_plan");
+  assert.deepEqual(quotaCandidateSessions(db2, MC_T0), ["cx-synthetic-limited"], "only sessions with a provider error row are candidates");
+  assert.deepEqual(quotaOrOverloadItems(db2, MC_T0, undefined, detectorConfig()).map((a) => a.session_id), ["cx-synthetic-limited"]);
 });

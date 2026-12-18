@@ -293,8 +293,157 @@ test("capabilitiesOf reports where pushes, destructive commands and moved commit
   assert.deepEqual(run("cd ../wt-main && git commit -m x").caps, ["git_local", "git_main", "run_local"]);
   assert.ok(run("cd ../wt-main && git commit -m x").log.includes("/synthetic/r/wt-main:git_main"));
   assert.deepEqual(run(`cd "$X" && git commit -m y`).log, ["?:git_main"]);
-  assert.deepEqual(run("rm -rf /synthetic/r/B/src").log, ["/synthetic/r/B/src:destructive", "/synthetic/r/B:edit_code"]);
-  assert.deepEqual(run("git -C /synthetic/r/B reset --hard HEAD~3").log, ["/synthetic/r/B:destructive", "/synthetic/r/B:git_local"]);
+  // A deletion is placed at the path it deletes (a repository at or under it goes with it), not at its parent.
+  assert.deepEqual(run("rm -rf /synthetic/r/B/src").log, ["/synthetic/r/B/src:destructive", "/synthetic/r/B/src:edit_code"]);
+  // A reset to another commit moves the branch checked out there, which Align cannot read here, so it counts as a
+  // protected one (R1-21).
+  assert.deepEqual(run("git -C /synthetic/r/B reset --hard HEAD~3").log, ["/synthetic/r/B:destructive", "/synthetic/r/B:git_local", "/synthetic/r/B:git_main"]);
   assert.deepEqual(run("git -C /synthetic/r/B push origin main").log, ["/synthetic/r/B:push"]);
   assert.deepEqual(run(`cd "$X" && git push origin main`).log, ["?:push"]);
+});
+
+test("deleting or moving a folder at or above a locked repository, or above one of its linked worktrees, is held there, online and offline (R1-19)", posixOnly, async () => {
+  const { db, home } = tmpDb();
+  setGuardVerifier(V);
+  try {
+    const base = fs.realpathSync(tmpDir("align-mc-xrepo-tree-"));
+    const parent = path.join(base, "code");
+    fs.mkdirSync(parent);
+    const locked = fakeWorktreeRepo("locked", "main", parent);
+    fs.mkdirSync(path.join(locked.main, "src"));
+    fs.writeFileSync(path.join(locked.main, "src", "x.ts"), "export const x = 1;\n");
+    // A linked worktree of the locked repository in a folder of its own, outside `parent`.
+    const lanes = path.join(base, "lanes");
+    const laneRoot = path.join(lanes, "lane-1");
+    const laneGit = path.join(locked.gitDir, "worktrees", "lane-1");
+    fs.mkdirSync(laneGit, { recursive: true });
+    fs.mkdirSync(laneRoot, { recursive: true });
+    fs.writeFileSync(path.join(laneGit, "HEAD"), "ref: refs/heads/lane/one\n");
+    fs.writeFileSync(path.join(laneGit, "commondir"), "../..\n");
+    fs.writeFileSync(path.join(laneGit, "gitdir"), `${path.join(laneRoot, ".git")}\n`);
+    fs.writeFileSync(path.join(laneRoot, ".git"), `gitdir: ${laneGit}\n`);
+    const other = fakeWorktreeRepo("other", "feature-x", base).main;
+    fs.mkdirSync(path.join(base, "scratch"));
+    lock(db, "repo", gitCommonDirFor(locked.main, T)!, "design_only");
+    writeLockMirror(db, home, V, T);
+    const REFUSED = /^Align: the repository at .* is set to design only, so (a destructive command|editing code) is not allowed\./;
+    const denied = [
+      `rm -rf ${parent}`,
+      `rm -r ${parent}`,
+      `rm -r ${locked.main}`,
+      `rmdir ${parent}`,
+      `mv ${parent} ${path.join(base, "gone")}`,
+      `mv ${locked.main} ${path.join(base, "gone")}`,
+      `rm -rf ${lanes}`,
+      `mv ${lanes} ${path.join(base, "gone-lanes")}`,
+      `find ${parent} -name '*.ts' -delete`,
+    ];
+    let n = 0;
+    for (const command of denied) {
+      const out = hook(db, home, ++n, "ses_synthetic_tree_other", other, "Bash", { command });
+      assert.equal(out.code, 2, command);
+      assert.match(out.reason!, REFUSED, command);
+      assert.equal(await localMissionDenial(home, "claude", { session_id: "ses_synthetic_tree_offline", cwd: other, tool_name: "Bash", tool_input: { command } }, T + ++n), FALLBACK_TEXT, command);
+    }
+    // A folder with no locked repository at or under it stays free, and so does a move into the parent folder.
+    const allowed = [`rm -rf ${path.join(base, "scratch")}`, `mv ${path.join(base, "scratch")} ${path.join(base, "scratch2")}`, `rm -rf ${path.join(other, "build")}`];
+    for (const command of allowed) {
+      assert.equal(hook(db, home, ++n, "ses_synthetic_tree_other", other, "Bash", { command }).code, 0, command);
+      assert.equal(await localMissionDenial(home, "claude", { session_id: "ses_synthetic_tree_offline", cwd: other, tool_name: "Bash", tool_input: { command } }, T + ++n), null, command);
+    }
+  } finally {
+    setGuardVerifier(null);
+  }
+});
+
+test("a mission lock holds for deleting the folder above its repository, online and offline (R1-19)", posixOnly, async () => {
+  const { db, home } = tmpDb();
+  setGuardVerifier(V);
+  try {
+    const base = fs.realpathSync(tmpDir("align-mc-xrepo-treem-"));
+    const parent = path.join(base, "code");
+    fs.mkdirSync(parent);
+    const locked = fakeWorktreeRepo("mlocked", "main", parent).main;
+    const other = fakeWorktreeRepo("mother", "feature-x", base).main;
+    const mission_id = repoMissionKey(gitCommonDirFor(locked, T)!, locked, "main").mission_id;
+    seedMission(db, { mission_id, title: "synthetic-mission-tree", repo_root: locked, git_branch: "main" });
+    lock(db, "mission", mission_id, "design_only");
+    writeLockMirror(db, home, V, T);
+    const command = `rm -rf ${parent}`;
+    const out = hook(db, home, 1, "ses_synthetic_treem_other", other, "Bash", { command });
+    assert.equal(out.code, 2);
+    assert.match(out.reason!, /^Align: the mission of the repository at .* is set to design only/);
+    assert.equal(await localMissionDenial(home, "claude", { session_id: "ses_synthetic_treem_offline", cwd: other, tool_name: "Bash", tool_input: { command } }, T + 2), FALLBACK_TEXT);
+  } finally {
+    setGuardVerifier(null);
+  }
+});
+
+// R1-20: the temp test and the placement follow links. The links live in /tmp (a temp folder as written) and lead into
+// a repository outside every temp folder, so this case needs a temp folder that is not where the repositories are.
+const linkCaseSkip = process.platform === "win32" ? "symbolic links need extra rights on Windows"
+  : /^\/(private\/)?tmp(\/|$)/.test(fs.realpathSync(tmpDir("align-mc-xrepo-probe-"))) ? "the test repositories are in /tmp on this system" : false;
+
+test("a symbolic or hard link in /tmp or in another repository carries no write into a locked repository, online and offline (R1-20)", { skip: linkCaseSkip }, async () => {
+  const { db, home } = tmpDb();
+  setGuardVerifier(V);
+  const tl = fs.mkdtempSync("/tmp/align-mc-links-");
+  try {
+    const base = fs.realpathSync(tmpDir("align-mc-xrepo-link-"));
+    const locked = fakeWorktreeRepo("linked-locked", "main", base).main;
+    const other = fakeWorktreeRepo("linked-other", "feature-x", base).main;
+    const src = path.join(locked, "src");
+    fs.mkdirSync(src);
+    fs.writeFileSync(path.join(src, "x.ts"), "export const x = 1;\n");
+    fs.symlinkSync(src, path.join(tl, "s"));
+    fs.symlinkSync(path.join(src, "new.ts"), path.join(tl, "dangling"));
+    fs.linkSync(path.join(src, "x.ts"), path.join(tl, "h"));
+    fs.symlinkSync(src, path.join(other, "vendor-src"));
+    lock(db, "repo", gitCommonDirFor(locked, T)!, "design_only");
+    writeLockMirror(db, home, V, T);
+    let n = 0;
+    const viaTmp = path.join(tl, "s", "x.ts");
+    const viaRepo = path.join(other, "vendor-src", "x.ts");
+    const fromOther: [string, Record<string, unknown>][] = [
+      ["Bash", { command: `echo synthetic > ${viaTmp}` }],
+      ["Bash", { command: `echo synthetic > ${path.join(tl, "dangling")}` }],
+      // `..` after a link is read from the folder the link led to, as the shell reads it.
+      ["Bash", { command: `echo synthetic > ${tl}/s/../y.ts` }],
+      ["Bash", { command: `sed -i '' s/1/2/ ${viaTmp}` }],
+      ["Bash", { command: `echo synthetic | tee ${viaTmp}` }],
+      ["Bash", { command: `touch ${path.join(tl, "s", "z.ts")}` }],
+      ["Bash", { command: `tar -xf ${path.join(tl, "a.tar")} -C ${path.join(tl, "s")}` }],
+      ["Write", { file_path: viaTmp, content: "synthetic" }],
+      ["Edit", { file_path: viaTmp, old_string: "1", new_string: "2" }],
+      ["Bash", { command: `echo synthetic > ${viaRepo}` }],
+      ["Write", { file_path: viaRepo, content: "synthetic" }],
+      // Making a link to a file or folder of the locked repository is a write there: a hard link is a second name.
+      ["Bash", { command: `ln ${path.join(src, "x.ts")} ${path.join(tl, "h2")}` }],
+      ["Bash", { command: `ln -s ${src} ${path.join(tl, "q")}` }],
+      ["Bash", { command: `cp -l ${path.join(src, "x.ts")} ${path.join(tl, "h3")}` }],
+    ];
+    const REFUSED = /^Align: the repository at .* is set to design only, so editing code is not allowed\./;
+    for (const [tool, input] of fromOther) {
+      const out = hook(db, home, ++n, "ses_synthetic_link_other", other, tool, input);
+      assert.equal(out.code, 2, `${tool} ${JSON.stringify(input)}`);
+      assert.match(out.reason!, REFUSED, `${tool} ${JSON.stringify(input)}`);
+      assert.equal(await localMissionDenial(home, "claude", { session_id: "ses_synthetic_link_offline", cwd: other, tool_name: tool, tool_input: input }, T + ++n), FALLBACK_TEXT, `${tool} ${JSON.stringify(input)}`);
+    }
+    // The locked session itself, through a link someone else made: a write there is a write in its own repository.
+    const fromLocked = [`echo synthetic > ${viaTmp}`, `sed -i '' s/1/2/ ${viaTmp}`, `echo synthetic | tee ${viaTmp}`, `echo synthetic > ${path.join(tl, "h")}`];
+    for (const command of fromLocked) {
+      assert.equal(hook(db, home, ++n, "ses_synthetic_link_locked", locked, "Bash", { command }).code, 2, command);
+      assert.equal(await localMissionDenial(home, "claude", { session_id: "ses_synthetic_link_locked_off", cwd: locked, tool_name: "Bash", tool_input: { command } }, T + ++n), FALLBACK_TEXT, command);
+    }
+    // Real temp files stay free, and removing a link removes the link, not what it leads to.
+    for (const [sid, cwd] of [["ses_synthetic_link_other", other], ["ses_synthetic_link_locked", locked]] as const) {
+      for (const command of [`echo synthetic > ${path.join(tl, "plain.txt")}`, `rm ${path.join(tl, "s")}`, `cat ${viaTmp}`, `echo synthetic > /dev/null`]) {
+        assert.equal(hook(db, home, ++n, sid, cwd, "Bash", { command }).code, 0, `${command} from ${cwd}`);
+        assert.equal(await localMissionDenial(home, "claude", { session_id: `${sid}_off`, cwd, tool_name: "Bash", tool_input: { command } }, T + ++n), null, `${command} from ${cwd}`);
+      }
+    }
+  } finally {
+    setGuardVerifier(null);
+    fs.rmSync(tl, { recursive: true, force: true });
+  }
 });

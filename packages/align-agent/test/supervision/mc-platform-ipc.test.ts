@@ -32,15 +32,30 @@ const IPC_SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../.
 // Socket folders under /tmp, removed when the file finishes.
 const sockDirs: string[] = [];
 const servers: net.Server[] = [];
+// Every connection a proof peer accepted. They are destroyed before the servers close: server.close waits for its open
+// connections, so a client socket a test left open (a connectIpc that wrongly resolved) would hang the file (R1-43).
+const peerSockets = new Set<net.Socket>();
 function sockDir(): string {
   const dir = fs.mkdtempSync("/tmp/align-mc-");
   sockDirs.push(dir);
   return dir;
 }
 after(async () => {
+  for (const c of peerSockets) c.destroy();
   for (const s of servers) if (s.listening) await new Promise<void>((resolve) => s.close(() => resolve()));
   for (const d of sockDirs) fs.rmSync(d, { recursive: true, force: true });
 });
+
+/**
+ * `p` (a connectIpc that should be refused) with any socket it gives back destroyed, so a wrong resolve fails the
+ * assert.rejects around it at once and leaves no connection open.
+ */
+function refused(p: Promise<net.Socket>): Promise<net.Socket> {
+  return p.then((socket) => {
+    socket.destroy();
+    return socket;
+  });
+}
 
 /** A net server listening on a Unix socket path (the path is left as Node made it). */
 async function rawListen(p: string): Promise<net.Server> {
@@ -108,6 +123,8 @@ async function proofPeer(salt: string, mode: PeerMode): Promise<{ path: string; 
   const p = path.join(sockDir(), "peer.sock");
   const chunks: Buffer[] = [];
   const server = net.createServer((sock) => {
+    peerSockets.add(sock);
+    sock.on("close", () => peerSockets.delete(sock));
     sock.on("error", () => {});
     let answered = false;
     const mine: Buffer[] = [];
@@ -129,7 +146,11 @@ async function proofPeer(salt: string, mode: PeerMode): Promise<{ path: string; 
   return { path: p, received: () => Buffer.concat(chunks) };
 }
 
-/** One HTTP request over requestOptions(endpoint); resolves [status, body] or rejects with the transport error. */
+/**
+ * One HTTP request over requestOptions(endpoint); resolves [status, body] or rejects with the transport error. A request
+ * with no answer in 5 s fails with code ETIMEDOUT (a peer that was wrongly accepted and never answers HTTP must fail the
+ * test, not hang it).
+ */
 function httpCall(endpoint: string, route: string, body?: string, o: { proofTimeoutMs?: number } = {}): Promise<[number, string]> {
   return new Promise((resolve, reject) => {
     const req = http.request({ ...requestOptions(endpoint, o), method: body === undefined ? "GET" : "POST", path: route }, (res) => {
@@ -138,6 +159,7 @@ function httpCall(endpoint: string, route: string, body?: string, o: { proofTime
       res.on("data", (c: string) => (text += c));
       res.on("end", () => resolve([res.statusCode ?? 0, text]));
     });
+    req.setTimeout(5_000, () => req.destroy(Object.assign(new Error(`no answer from ${route} in 5 s`), { code: "ETIMEDOUT" })));
     req.on("error", reject);
     req.end(body);
   });
@@ -930,7 +952,7 @@ test("D40 connectIpc: wrong, extra, closed and missing proofs are refused as unr
     const pipe = PIPE_PREFIX + crypto.randomBytes(8).toString("hex");
     const peer = await proofPeer(SALT_A, mode);
     redirectPipe(t, pipe, peer.path);
-    await assert.rejects(connectIpc(pipe, { salt: SALT_A, timeoutMs: 2000 }), (err: NodeJS.ErrnoException & { proof?: string }) => {
+    await assert.rejects(refused(connectIpc(pipe, { salt: SALT_A, timeoutMs: 2000 })), (err: NodeJS.ErrnoException & { proof?: string }) => {
       assert.equal(err.code, "ECONNREFUSED", mode);
       assert.equal(err.proof, proof, mode);
       assert.equal(err.message.startsWith(`Align is not running at ${pipe}: `), true, mode);
@@ -946,7 +968,7 @@ test("D40 connectIpc: a peer that never answers fails as 'late' at the client's 
   const peer = await proofPeer(SALT_A, "never");
   redirectPipe(t, pipe, peer.path);
   const started = performance.now();
-  await assert.rejects(connectIpc(pipe, { salt: SALT_A, timeoutMs: IPC_PROOF_TIMEOUT_MS }), { code: "ECONNREFUSED", proof: "late" });
+  await assert.rejects(refused(connectIpc(pipe, { salt: SALT_A, timeoutMs: IPC_PROOF_TIMEOUT_MS })), { code: "ECONNREFUSED", proof: "late" });
   assert.ok(performance.now() - started < 1000, "the hook limit (50 ms) ends the wait");
   assert.equal(peer.received().length, 32);
 });
@@ -955,12 +977,12 @@ test("D40 connectIpc: with no salt known for the name nothing is sent, and a nam
   const pipe = PIPE_PREFIX + "5555666677778888";
   const peer = await proofPeer(SALT_A, "right");
   redirectPipe(t, pipe, peer.path);
-  await assert.rejects(connectIpc(pipe, { timeoutMs: 2000 }), { code: "ECONNREFUSED", proof: "no-salt" });
-  await assert.rejects(connectIpc(pipe, { salt: "short", timeoutMs: 2000 }), { code: "ECONNREFUSED", proof: "no-salt" });
+  await assert.rejects(refused(connectIpc(pipe, { timeoutMs: 2000 })), { code: "ECONNREFUSED", proof: "no-salt" });
+  await assert.rejects(refused(connectIpc(pipe, { salt: "short", timeoutMs: 2000 })), { code: "ECONNREFUSED", proof: "no-salt" });
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(peer.received().length, 0, "no nonce and no payload");
-  await assert.rejects(connectIpc(UNSET), { code: "ENOENT" });
-  await assert.rejects(connectIpc("\\\\.\\pipe\\other"), { code: "ENOENT" });
+  await assert.rejects(refused(connectIpc(UNSET)), { code: "ENOENT" });
+  await assert.rejects(refused(connectIpc("\\\\.\\pipe\\other")), { code: "ENOENT" });
 });
 
 test("D40 requestOptions: a pipe name that is not a proven Align pipe (the unset name, another program's) never gets a bare socketPath, and nothing reaches it", posixOnly, async (t) => {

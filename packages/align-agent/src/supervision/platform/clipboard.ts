@@ -8,10 +8,17 @@
 //           under WSL), in the order the session suggests: a Wayland session (WAYLAND_DISPLAY) tries wl-copy first, an
 //           X11 session (DISPLAY only) tries xclip and xsel first, and WSL with neither tries clip.exe first. When one
 //           fails the next is tried, so a program installed for the other display server cannot stop the copy.
-//   win32   clip.exe, given UTF-16 with a byte order mark, the form it reads as Unicode
+//   win32   clip.exe from System32 by its full path (systemProgramPath, as Align starts every Windows system
+//           program), given UTF-16 with a byte order mark, the form it reads as Unicode. PATH is asked only when
+//           System32 holds none, so a clip.exe planted in a folder on PATH is not run in its place.
+//
+// A PATH search reads only full folder paths: an empty or relative entry ("." or "bin") would find a program in
+// whatever folder the command runs in, such as a repository an agent wrote.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { WIN32_ABS_DIR } from "./exec.ts";
+import { systemProgramPath } from "./perms.ts";
 
 /** What one copy did; note is a plain sentence fragment when ok is false ("" when it worked). */
 export interface CopyResult {
@@ -37,6 +44,8 @@ export interface ClipboardDeps {
   which?: (name: string) => string | null;
   /** Whether this Linux is WSL (default: WSL_DISTRO_NAME or WSL_INTEROP set, or "microsoft" in the kernel release). */
   wsl?: boolean;
+  /** Whether a file exists, for the System32 clip.exe on win32 (default fs.existsSync). */
+  exists?: (file: string) => boolean;
 }
 
 /** Longest time a clipboard program may take before it is stopped and the copy counts as failed. */
@@ -86,11 +95,17 @@ function isWsl(env: NodeJS.ProcessEnv): boolean {
   }
 }
 
-/** A search of PATH (and PATHEXT on win32) for a regular file this user may run; the full path, or null. */
+/**
+ * A search of PATH (and PATHEXT on win32) for a regular file this user may run; the full path, or null. Only full
+ * folder paths are searched (a drive or UNC folder on win32, a folder from / elsewhere): an empty or relative entry
+ * would find a program in the current folder.
+ */
 export function pathLookup(platform: NodeJS.Platform | string, env: NodeJS.ProcessEnv): (name: string) => string | null {
   const win = platform === "win32";
   const p = win ? path.win32 : path.posix;
-  const dirs = (env.PATH ?? env.Path ?? "").split(win ? ";" : ":").filter(Boolean);
+  const dirs = (env.PATH ?? env.Path ?? "").split(win ? ";" : ":")
+    .map((d) => (win ? d.trim().replace(/^"(.*)"$/, "$1") : d))
+    .filter((d) => (win ? WIN32_ABS_DIR.test(d) : d.startsWith("/")));
   const exts = win ? ["", ...(env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean).map((e) => e.toLowerCase())] : [""];
   return (name: string): string | null => {
     for (const dir of dirs) {
@@ -194,9 +209,8 @@ export function clipboardFor(platform: NodeJS.Platform | string, env: NodeJS.Pro
     return file ? adapter(PBCOPY, file, runner) : null;
   }
   if (platform === "win32") {
-    const root = env.SystemRoot ?? env.SYSTEMROOT ?? env.windir ?? "C:\\Windows";
-    const fallback = path.win32.join(root, "System32", "clip.exe");
-    const file = which("clip.exe") ?? (!deps.which && fs.existsSync(fallback) ? fallback : null);
+    const system = systemProgramPath("clip", env);
+    const file = ((deps.exists ?? fs.existsSync)(system) ? system : null) ?? which("clip.exe");
     return file ? adapter(CLIP_EXE, file, runner) : null;
   }
   if (platform === "linux") {

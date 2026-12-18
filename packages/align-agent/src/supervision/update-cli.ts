@@ -63,6 +63,7 @@ export const UPDATE_USAGE = [
   "                     your approval key (on Linux with no key yet, --allow-software-key sets one up)",
   "  --json             with --for jira: print the review as JSON",
   "  --redact-blocked   replace blocked terms by [removed] instead of stopping",
+  "Approve only what you started. An agent can run this command too.",
 ].join("\n");
 
 export const UPDATE_AUDIENCES: readonly UpdateAudience[] = ["cofounder", "team", "pr", "jira"];

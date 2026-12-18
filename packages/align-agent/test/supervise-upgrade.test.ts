@@ -11,6 +11,7 @@ import { install as legacyInstall } from "../src/supervision/install/install.ts"
 import { openDb } from "../src/supervision/db/open.ts";
 import { startDaemon } from "../src/supervision/daemon.ts";
 import { ingestEvent } from "../src/supervision/engine/ingest.ts";
+import { steer, type Mode } from "../src/supervision/engine/mailbox.ts";
 
 test("legacy upgrade preserves workspace and changed Claude config, and restores the old install exactly", (t) => {
   const home = fs.realpathSync(fs.mkdtempSync("/tmp/align-upgrade-"));
@@ -333,8 +334,10 @@ test("the unified installer keeps hosted MCP and registers passive hooks for Ant
       ["antigravity", "ok"], ["antigravity", "denied"], ["opencode", "ok"], ["opencode", "denied"],
     ]);
 
-    function queue(target: string, mode: string, message: string): string {
-      return JSON.parse(run("steer", JSON.stringify({ target, mode, message, force: true }))).messages[0].message_id;
+    // The person's own steer, stored as `align supervise steer` stores it at their terminal: run here with no terminal,
+    // the CLI is an agent's shell and its message would go as an agent's, with no interrupt or stop gate (D50).
+    function queue(target: string, mode: Mode, message: string): string {
+      return steer(daemon.ctx.db, { target: { session_id: target }, mode, message, force: true }, Date.now()).messages[0].message_id;
     }
     const status = (id: string) => daemon.ctx.db.prepare("SELECT status FROM mailbox_messages WHERE message_id = ?").get(id).status;
     const geminiNote = queue(tool.session_id, "next_turn", "Antigravity synthetic note.");

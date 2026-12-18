@@ -243,6 +243,14 @@ export function harnessLabel(harness: string | null | undefined): string {
   return HARNESS_LABELS[h] ?? (h.replace(/[^A-Za-z0-9._-]+/g, "").slice(0, 40) || "unknown harness");
 }
 
+/**
+ * True for a harness id Align itself writes ("claude-code", "codex", ...). Any other stored harness (an OTLP
+ * service.name, a ledger row an agent wrote) is agent-written text.
+ */
+export function isKnownHarness(harness: string | null | undefined): boolean {
+  return typeof harness === "string" && Object.hasOwn(HARNESS_LABELS, harness);
+}
+
 /** The sender's harness label for an agent peer row, or null when Align cannot tell. */
 export type PeerLabeler = (m: MessageRow) => string | null;
 

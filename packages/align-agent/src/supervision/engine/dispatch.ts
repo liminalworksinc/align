@@ -964,19 +964,27 @@ function insertDispatch(db: Db, d: DispatchInsert, now: number): void {
 }
 
 /**
+ * The open states, word for word as the partial index dispatches_open (db/schema.ts) names them. SQLite uses a partial
+ * index only when the statement's WHERE holds the index's own term, so `state = 'queued'` alone scans every past
+ * dispatch (finished rows stay 30 days); a statement over open rows adds this term as well.
+ */
+const OPEN_STATES_SQL = "state IN ('queued','spawning','spawned')";
+
+/** syncDelivered's UPDATE, for every queued dispatch or (one) for one dispatch id; searches dispatches_open (mc-v14-schema test). */
+export const syncDeliveredSql = (one: boolean): string =>
+  `UPDATE dispatches SET state = 'delivered', updated_at = ? WHERE ${OPEN_STATES_SQL} AND state = 'queued'${one ? " AND dispatch_id = ?" : ""}
+       AND EXISTS (SELECT 1 FROM mailbox_messages m WHERE m.message_id = dispatches.message_id AND m.status = 'delivered')
+     RETURNING mission_id`;
+
+/**
  * queued -> delivered for dispatches whose mailbox message was handed over. Returns how many moved. Their missions'
  * stored handoffs are marked stale: a delivered task is no longer an open item, and nothing else tells the refresh loop
  * (the session that took the task may send no further hook).
  */
 function syncDelivered(db: Db, now: number, dispatch_id?: string): number {
-  const one = dispatch_id ? " AND dispatch_id = ?" : "";
   const args: (string | number)[] = [now];
   if (dispatch_id) args.push(dispatch_id);
-  const moved = stmt(db,
-    `UPDATE dispatches SET state = 'delivered', updated_at = ? WHERE state = 'queued'${one}
-       AND EXISTS (SELECT 1 FROM mailbox_messages m WHERE m.message_id = dispatches.message_id AND m.status = 'delivered')
-     RETURNING mission_id`,
-  ).all(...args) as { mission_id: string }[];
+  const moved = stmt(db, syncDeliveredSql(!!dispatch_id)).all(...args) as { mission_id: string }[];
   markPacketsChanged(db, moved.map((r) => r.mission_id));
   return moved.length;
 }
@@ -1682,9 +1690,16 @@ function renewWorkerLock(
  * gone (pidAlive). A worker still running keeps its D38 lock (renewWorkerLock, then the lock mirror is rewritten). A
  * dispatch left 'spawning' with no pid for SPAWN_ORPHAN_MS (its process stopped while starting the worker) is
  * recorded the same way, so it stops holding a live place. Returns how many were recorded. `alive` is a test seam.
- * Never throws.
+ * `verifier` lists Mission Passes in the rewritten mirror: align-d passes its own (ctx.verifier), so a pass granted
+ * from the Slack remote, which only that verifier accepts, stays listed. It has no default, so a caller that leaves it
+ * out fails the type check rather than listing passes with a weaker verifier (R2-48; pass `undefined` for `log` or
+ * `alive` to keep theirs). Never throws.
  */
-export function reapSpawned(db: Db, home: string | null, now: number, log: (line: string) => void = stderrLog, alive: WorkerAlive = pidAlive): number {
+export function reapSpawned(
+  db: Db, home: string | null, now: number, log: ((line: string) => void) | undefined, alive: WorkerAlive | undefined, verifier: ProofVerifier,
+): number {
+  log ??= stderrLog;
+  alive ??= pidAlive;
   type Row = { dispatch_id: string; spawn_pid: number; created_at: number; harness: string; lane_id: string | null; target_session_id: string | null };
   let rows: Row[];
   let orphans: { dispatch_id: string }[];
@@ -1724,7 +1739,7 @@ export function reapSpawned(db: Db, home: string | null, now: number, log: (line
   }
   if (renewed && home) {
     try {
-      writeLockMirror(db, home, homeProofVerifier(home), now);
+      writeLockMirror(db, home, verifier, now);
     } catch (err) {
       log(`align-d: ${new Date(now).toISOString()} the lock mirror was not rewritten after a worker's lock was renewed: ${oneSentence(errText(err))}`);
     }
@@ -1743,11 +1758,11 @@ let reapedAt = new WeakMap<Db, number>();
  * still running when a new align-d started, which exits later, would otherwise keep spawn_pid set and hold a
  * SPAWN_MAX_LIVE_PER_MISSION place until SPAWN_LIVE_MAX_MS. Never throws.
  */
-function reapDue(db: Db, home: string | null, now: number, log: (line: string) => void, alive: WorkerAlive): void {
+function reapDue(db: Db, home: string | null, now: number, log: (line: string) => void, alive: WorkerAlive, verifier: ProofVerifier): void {
   const last = reapedAt.get(db);
   if (last !== undefined && now - last < SPAWN_REAP_EVERY_MS && now >= last) return;
   reapedAt.set(db, now);
-  reapSpawned(db, home, now, log, alive);
+  reapSpawned(db, home, now, log, alive, verifier);
 }
 
 /** Worker output files older than SPAWN_OUTPUT_KEEP_MS (their exit was seen by no running process) are removed. */
@@ -1791,27 +1806,30 @@ function readHead(file: string, max: number): string {
   }
 }
 
+/** linkSpawned's UPDATE for Claude Code workers (by the session id Align chose); searches dispatches_open (mc-v14-schema test). */
+export const linkByIdSql = (one: boolean): string =>
+  `UPDATE dispatches SET state = 'linked', updated_at = ? WHERE ${OPEN_STATES_SQL} AND state IN ('spawning','spawned') AND harness = 'claude-code' AND target_session_id IS NOT NULL${one ? " AND dispatch_id = ?" : ""}
+       AND EXISTS (SELECT 1 FROM sessions s WHERE s.session_id = dispatches.target_session_id) RETURNING dispatch_id, mission_id, target_session_id`;
+
+/** linkSpawned's UPDATE for Codex workers (by the lane owner claim); searches dispatches_open (mc-v14-schema test). */
+export const linkByLaneSql = (one: boolean): string =>
+  `UPDATE dispatches SET state = 'linked', target_session_id = (SELECT l.owner_session_id FROM lanes l WHERE l.lane_id = dispatches.lane_id), updated_at = ?
+       WHERE ${OPEN_STATES_SQL} AND state IN ('spawning','spawned') AND harness = 'codex' AND lane_id IS NOT NULL${one ? " AND dispatch_id = ?" : ""}
+         AND EXISTS (SELECT 1 FROM lanes l JOIN sessions s ON s.session_id = l.owner_session_id
+           WHERE l.lane_id = dispatches.lane_id AND s.harness = 'codex' AND s.started_at >= dispatches.created_at)
+     RETURNING dispatch_id, mission_id, target_session_id`;
+
 /**
  * Link spawned dispatches to their session (state 'linked'): Claude Code by the --session-id Align chose (a sessions
  * row with that id exists); Codex by the lane owner claim (lanes.ts claimLaneOwner at the session's start in the
  * lane: a Codex session that started after the dispatch owns its lane, and becomes target_session_id, and gets the
  * session-scoped D38 lock until the dispatch's lock ends). Each link is logged with how it was made. Reads through the
- * dispatches_open index. Returns how many were linked.
+ * dispatches_open index (OPEN_STATES_SQL). Returns how many were linked.
  */
 function linkSpawned(db: Db, now: number, log: (line: string) => void, dispatch_id?: string): number {
-  const one = dispatch_id ? " AND dispatch_id = ?" : "";
   const args = (...a: (string | number)[]): (string | number)[] => (dispatch_id ? [...a, dispatch_id] : a);
-  const byId = stmt(db,
-    `UPDATE dispatches SET state = 'linked', updated_at = ? WHERE state IN ('spawning','spawned') AND harness = 'claude-code' AND target_session_id IS NOT NULL${one}
-       AND EXISTS (SELECT 1 FROM sessions s WHERE s.session_id = dispatches.target_session_id) RETURNING dispatch_id, mission_id, target_session_id`,
-  ).all(...args(now)) as { dispatch_id: string; mission_id: string; target_session_id: string }[];
-  const byLane = stmt(db,
-    `UPDATE dispatches SET state = 'linked', target_session_id = (SELECT l.owner_session_id FROM lanes l WHERE l.lane_id = dispatches.lane_id), updated_at = ?
-       WHERE state IN ('spawning','spawned') AND harness = 'codex' AND lane_id IS NOT NULL${one}
-         AND EXISTS (SELECT 1 FROM lanes l JOIN sessions s ON s.session_id = l.owner_session_id
-           WHERE l.lane_id = dispatches.lane_id AND s.harness = 'codex' AND s.started_at >= dispatches.created_at)
-     RETURNING dispatch_id, mission_id, target_session_id`,
-  ).all(...args(now)) as { dispatch_id: string; mission_id: string; target_session_id: string }[];
+  const byId = stmt(db, linkByIdSql(!!dispatch_id)).all(...args(now)) as { dispatch_id: string; mission_id: string; target_session_id: string }[];
+  const byLane = stmt(db, linkByLaneSql(!!dispatch_id)).all(...args(now)) as { dispatch_id: string; mission_id: string; target_session_id: string }[];
   // A Codex worker's session id is known only now: its D38 lock follows that session from here on (setWorkerLock).
   for (const r of byLane) {
     try {
@@ -1966,7 +1984,13 @@ function checkBudgets(db: Db, home: string | null, now: number, log: (line: stri
 
 // ---- background tick --------------------------------------------------------------------------------------------------
 
-export interface DispatchTickDeps {
+/**
+ * What dispatchTick needs. With `reap` set, `verifier` is required (R2-48): the reap rewrites the lock mirror, and only
+ * align-d's own verifier lists a Mission Pass granted from the Slack remote.
+ */
+export type DispatchTickDeps = DispatchTickBase & DispatchTickReap;
+
+interface DispatchTickBase {
   /** Active push (align-d's --wake); null turns re-pushes off. */
   wake: WakeDeps | null;
   /** align-d's SteeringDelivery, so a re-push never races a hook offer of the same message. */
@@ -1992,13 +2016,16 @@ export interface DispatchTickDeps {
    * it (tests, one-shot callers) the tick waits for its pushes.
    */
   track?: (settled: Promise<void>) => unknown;
-  /**
-   * Look for workers that ended while no running process watched them (reapSpawned) at most once per
-   * SPAWN_REAP_EVERY_MS: true with the real process check (align-d), or the check itself (a test seam). Off by default,
-   * so a one-shot caller never reads process state.
-   */
-  reap?: boolean | WorkerAlive;
 }
+
+/**
+ * `reap`: look for workers that ended while no running process watched them (reapSpawned) at most once per
+ * SPAWN_REAP_EVERY_MS: true with the real process check (align-d), or the check itself (a test seam). Off by default,
+ * so a one-shot caller never reads process state. Set, it needs `verifier`: the one the reap's lock mirror rewrite
+ * lists Mission Passes with, align-d's ctx.verifier, the one every other align-d mirror writer uses (a pass granted
+ * from the Slack remote verifies only with it).
+ */
+type DispatchTickReap = { reap?: false; verifier?: ProofVerifier } | { reap: true | WorkerAlive; verifier: ProofVerifier };
 
 export interface DispatchTickResult {
   /** queued dispatches whose message was handed over since the last tick */
@@ -2221,6 +2248,22 @@ function checkModels(db: Db, now: number, log: (line: string) => void): number {
 }
 
 /**
+ * repush's page of queued tasks for idle sessions: the open-states term (OPEN_STATES_SQL) lets it search the partial
+ * index dispatches_open instead of scanning every past dispatch (mc-v14-schema test).
+ */
+export function repushPageSql(): string {
+  const pushable = [...PUSHABLE].map((h) => `'${h}'`).join(",");
+  return `SELECT d.dispatch_id, d.mission_id, d.harness AS dispatch_harness, d.task, d.verify_cmd, d.budget_micros, d.from_harness, d.from_cwd, d.from_session_id,
+            d.message_id, d.created_at, s.session_id AS target_id, s.mission_id AS target_mission, s.status AS target_status, s.last_active_at AS target_active,
+            s.harness, s.idle_since FROM dispatches d
+       JOIN mailbox_messages m ON m.message_id = d.message_id JOIN sessions s ON s.session_id = d.target_session_id
+     WHERE d.${OPEN_STATES_SQL} AND d.state = 'queued' AND d.created_at > ? AND (d.created_at > ? OR (d.created_at = ? AND d.dispatch_id > ?))
+       AND m.status = 'pending' AND (m.expires_at IS NULL OR m.expires_at > ?) AND s.status = 'idle' AND s.harness IN (${pushable})
+       AND (d.from_session_id IS NULL OR EXISTS (SELECT 1 FROM sessions f WHERE f.session_id = d.from_session_id AND f.mission_id IS s.mission_id))
+     ORDER BY d.created_at, d.dispatch_id LIMIT ${DEFERRED_PAGE}`;
+}
+
+/**
  * With active push on: a task still waiting in the mailbox of a target that turned idle is pushed once for that idle
  * period, each message at most once per REPUSH_INTERVAL_MS and at most REPUSH_MAX_PER_TICK per tick, only to
  * harnesses engine/wake.ts can push to (filtered in the query), and only as pushHold allows: the dispatch's sender
@@ -2235,17 +2278,7 @@ async function repush(db: Db, deps: DispatchTickDeps, now: number, log: (line: s
   const seen = repushSeen(db);
   const live = flights(db);
   for (const [id, r] of seen) if (now - r.at > DEFERRED_DISPATCH_TTL_MS || r.at > now + DEFERRED_DISPATCH_TTL_MS) seen.delete(id);
-  const pushable = [...PUSHABLE].map((h) => `'${h}'`).join(",");
-  const page = stmt(db,
-    `SELECT d.dispatch_id, d.mission_id, d.harness AS dispatch_harness, d.task, d.verify_cmd, d.budget_micros, d.from_harness, d.from_cwd, d.from_session_id,
-            d.message_id, d.created_at, s.session_id AS target_id, s.mission_id AS target_mission, s.status AS target_status, s.last_active_at AS target_active,
-            s.harness, s.idle_since FROM dispatches d
-       JOIN mailbox_messages m ON m.message_id = d.message_id JOIN sessions s ON s.session_id = d.target_session_id
-     WHERE d.state = 'queued' AND d.created_at > ? AND (d.created_at > ? OR (d.created_at = ? AND d.dispatch_id > ?))
-       AND m.status = 'pending' AND (m.expires_at IS NULL OR m.expires_at > ?) AND s.status = 'idle' AND s.harness IN (${pushable})
-       AND (d.from_session_id IS NULL OR EXISTS (SELECT 1 FROM sessions f WHERE f.session_id = d.from_session_id AND f.mission_id IS s.mission_id))
-     ORDER BY d.created_at, d.dispatch_id LIMIT ${DEFERRED_PAGE}`,
-  );
+  const page = stmt(db, repushPageSql());
   type Row = Omit<DeferredRow, "harness"> & {
     dispatch_harness: string; message_id: string; target_id: string; target_mission: string | null; target_status: string; target_active: number;
     harness: string; idle_since: number | null;
@@ -2305,7 +2338,7 @@ export async function dispatchTick(db: Db, deps: DispatchTickDeps, now: number):
   const log = deps.log ?? stderrLog;
   const home = deps.home ?? packetHome();
   const on = deps.deliver !== false;
-  if (deps.reap) reapDue(db, deps.supervisionHome ?? null, now, log, deps.reap === true ? pidAlive : deps.reap);
+  if (deps.reap) reapDue(db, deps.supervisionHome ?? null, now, log, deps.reap === true ? pidAlive : deps.reap, deps.verifier);
   const synced = syncDelivered(db, now);
   const delivered = on ? deliverDeferred(db, now, home, log) : 0;
   const linked = linkSpawned(db, now, log);

@@ -18,13 +18,13 @@ import {
   callerSession, delegate, maskHomePaths, provenCaller, steerMission, steerSessions, BUDGET_USD_MAX, DELEGATE_TASK_MAX_CHARS, PEER_STEER_MODES, REQUESTED_MODEL_MAX_CHARS,
   VERIFY_CMD_MAX_CHARS,
 } from "../engine/dispatch.ts";
-import { listActions, LIST_ACTIONS_MAX, type ActionRow, type ActionStatus } from "../engine/actions.ts";
+import { listActions, listActionsByResult, LIST_ACTIONS_MAX, resultAt, type ActionRow, type ActionStatus } from "../engine/actions.ts";
 import {
   AGENT_MODE_TTL_DEFAULT_MS, AGENT_MODE_TTL_MAX_MS, APPROVED_TTL_MS, PEER_MSG_PER_WINDOW, PEER_STEER_MAX_CHARS, PENDING_TTL_MS,
 } from "../engine/mc-thresholds.ts";
 import { materializeHandoff, packetHome, readPacket, type HandoffPacketV1, type StoredPacket } from "../engine/handoff.ts";
 import { boundaryLines, liveBoundaries } from "../engine/boundaries.ts";
-import { openEscalation, SteerError } from "../engine/mailbox.ts";
+import { isKnownHarness, openEscalation, SteerError } from "../engine/mailbox.ts";
 import { setVerifyCmd } from "../engine/verify-gate.ts";
 import {
   cancelWatch, listWatches, MAX_ACTIVE_WATCHES, prepareWatch, storeWatch, WatchError, type AddWatchInput, type WatchKind, type WatchRow, type WatchTarget,
@@ -170,6 +170,11 @@ function reportFor(ctx: ToolCtx, window: WindowSpec, resolved: ResolvedWindow): 
 
 const wrap = (s: string): string => untrusted(SOURCE, s);
 const wrapNullable = (s: string | null): string | null => (s == null ? null : wrap(s));
+/**
+ * A stored harness: an id Align writes passes as it is; anything else (an OTLP service.name, a ledger row an agent
+ * wrote) is agent-written text and is wrapped like a model name.
+ */
+const wrapHarness = (h: string): string => (isKnownHarness(h) ? h : wrap(h));
 
 /**
  * Leak evidence: place and file names are path-derived and model names come from transcripts (a harness, or anything
@@ -215,11 +220,11 @@ const presentDisk = (d: DiskStatus): DiskStatus => ({ root: MCP_DISK_ROOT, total
 export function presentAudit(r: AuditReport, sections?: readonly AuditSection[]): AuditReport & { trimmed_to_fit?: string[] } {
   const out: AuditReport = {
     ...r,
-    coverage: { ...r.coverage, notes: [MCP_AUDIT_NOTE, ...r.coverage.notes] },
+    coverage: { ...r.coverage, harnesses: r.coverage.harnesses.map(wrapHarness), notes: [MCP_AUDIT_NOTE, ...r.coverage.notes] },
     focus: r.focus.map((f) => ({ ...f, key: wrap(f.key), label: wrap(f.label) })),
     leaks: r.leaks.map((l) => ({ ...l, text: wrap(l.text), evidence: wrapEvidence(l.evidence) })),
     shipped: r.shipped.map((s) => ({ ...s, label: wrap(s.label) })),
-    models: r.models.map((m) => ({ ...m, model: wrap(m.model), display: wrap(m.display) })),
+    models: r.models.map((m) => ({ ...m, harness: wrapHarness(m.harness), model: wrap(m.model), display: wrap(m.display) })),
     resources: r.resources && {
       ...r.resources,
       disk: r.resources.disk && presentDisk(r.resources.disk),
@@ -804,7 +809,8 @@ function sentText(s: string, max = SENT_TEXT_SHOWN): string {
 function sentEntry(r: ActionRow): Record<string, unknown> {
   return {
     action_id: r.action_id,
-    at: new Date(r.ts).toISOString(),
+    // When it happened: a send held yesterday and sent today is dated by its send (resultAt), not its hold.
+    at: new Date(resultAt(r)).toISOString(),
     channel: r.channel,
     operation: PLAIN_OPERATION.test(r.operation) ? r.operation : sentText(r.operation),
     status: r.status,
@@ -863,7 +869,9 @@ export const alignSentLog: Tool = {
     const pending = waiting.length;
     // status "pending" lists only what still waits (the count's rows): a hold or approval whose time ran out, or an
     // approval a retry already used, is not pending, though the sweep may not have changed its status yet.
-    const rows = a.status === "pending" ? waiting.filter((r) => r.ts >= since).slice(0, limit) : listActions(ctx.db, { ...filter, since, status, limit });
+    // The window and the order go by when each outcome happened (listActionsByResult): a send held before the window
+    // and sent inside it is listed, so an agent checking before it sends does not send it again.
+    const rows = a.status === "pending" ? waiting.filter((r) => r.ts >= since).slice(0, limit) : listActionsByResult(ctx.db, { ...filter, since, status, limit }).rows;
     const out: Record<string, unknown> & { actions: unknown[] } = { scope, window, actions: [], pending };
     if (pending) out.pending_note = "Held for the person's approval: do not send these again another way. Make the same call again after they approve it.";
     const entries = rows.map(sentEntry);

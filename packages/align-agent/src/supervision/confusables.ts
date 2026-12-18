@@ -22,10 +22,17 @@ const LOOK_ALIKES: Record<string, string> = {
   "\u0391": "a", "\u0392": "b", "\u0395": "e", "\u0396": "z", "\u0397": "h", "\u0399": "i", "\u039a": "k", "\u039c": "m", "\u039d": "n",
   "\u039f": "o", "\u03a1": "p", "\u03a4": "t", "\u03a5": "y", "\u03a7": "x", "\u03b1": "a", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
   "\u03bf": "o", "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+  // Greek small eta, read as n (R3-65)
+  "\u03b7": "n",
   // Armenian
   "\u0578": "n", "\u057d": "u", "\u0585": "o", "\u0581": "g",
-  // Latin letters from other alphabets: script g, dotless i, small capitals
-  "\u0261": "g", "\u0131": "i", "\u026a": "i", "\u029f": "l", "\u0274": "n", "\u1d00": "a", "\u1d07": "e", "\u1d1b": "t",
+  // Latin letters from other alphabets: script g, dotless i
+  "\u0261": "g", "\u0131": "i",
+  // Latin small capitals, every letter that has one (IPA Extensions, Phonetic Extensions, Latin Extended-D; R3-65): a
+  // word spelled all in small capitals (a closing envelope tag, an Align header) reads as the word
+  "\u1d00": "a", "\u0299": "b", "\u1d04": "c", "\u1d05": "d", "\u1d07": "e", "\ua730": "f", "\u0262": "g", "\u029c": "h", "\u026a": "i",
+  "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l", "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o", "\u1d18": "p", "\ua7af": "q", "\u0280": "r",
+  "\ua731": "s", "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w", "\u028f": "y", "\u1d22": "z",
 };
 
 /**

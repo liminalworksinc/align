@@ -38,8 +38,11 @@
 //   - Otherwise (an agent's shell) the task is only queued: the command gives an agent nothing align_delegate does
 //     not, and never the active push the person did not turn on.
 // `--auto on` lets Align make the switch with nobody asked, so it takes a person and a signed confirmation (confirmCli,
-// kind cli_override, command failover_auto_on, bound to the mission); `--auto off` tightens and needs nothing. The
-// failovers table and missions.auto_failover are written only through engine/failover.ts (D13).
+// kind cli_override, command failover_auto_on, bound to the mission); `--auto off` tightens and needs nothing. A stop
+// the person answered with Hold is theirs: a shell that fails the terminal check is refused, and a terminal changes it
+// only with the person's signed confirmation for that row and target (command failover_reopen_held, spent by
+// reopenFailover when it reopens the row), because an agent passes the terminal check under a pseudo-terminal (D34).
+// The failovers table and missions.auto_failover are written only through engine/failover.ts (D13).
 //
 // env is the supervision environment (supervisionEnv: ALIGN_HOME is the supervision home; HOME, CLAUDE_CONFIG_DIR,
 // CODEX_HOME, CURSOR_HOME, GEMINI_CLI_HOME and XDG_CONFIG_HOME locate the coding apps' files, as for install).
@@ -55,8 +58,8 @@ import {
 } from "./engine/confirm.ts";
 import { failoverDispatch, type FailoverDispatch, type SpawnDeps } from "./engine/dispatch.ts";
 import {
-  AUTO_FAILOVER_SPACING_MS, autoFailoverConfirmed, autoFailoverOn, decideFailover, FAILOVER_AUTO_COMMAND, failoverAutoBinding, failoverAutoSha256, FailoverError, HELD_BY_PERSON_TEXT,
-  reopenFailover, setAutoFailover,
+  AUTO_FAILOVER_SPACING_MS, autoFailoverConfirmed, autoFailoverOn, decideFailover, FAILOVER_AUTO_COMMAND, failoverAutoBinding, failoverAutoSha256, FailoverError,
+  failoverHoldRequest, getFailover, HELD_BY_PERSON_TEXT, reopenFailover, setAutoFailover, type FailoverRow, type HoldChange,
 } from "./engine/failover.ts";
 import { buildHandoff, homeless, materializeHandoff, packetHome, readPacket, type HandoffPacketV1 } from "./engine/handoff.ts";
 import { harnessLabel } from "./engine/mailbox.ts";
@@ -141,7 +144,9 @@ export const MISSION_USAGE = `usage: align mission enable | disable | status | l
                           (a person only, confirmed with their approval key; on Linux with no key yet,
                           --allow-software-key sets one up); --allow-spawn also lets Align start new worker sessions,
                           each in a lane of its own, for tasks no open session can take, while Align's background
-                          service runs with --wake; enable without it turns that off again
+                          service runs with --wake; enable without it turns that off again. A worker gets no
+                          permission option: your own Claude Code or Codex settings decide what it may edit, and
+                          which settings let it edit without stopping at a prompt has not been checked
   disable                 turn mission mode off and switch the registrations back to the default tools
   status                  whether mission mode is on, whether Align may start worker sessions, and which MCP
                           registrations carry the mission tools
@@ -157,14 +162,17 @@ export const MISSION_USAGE = `usage: align mission enable | disable | status | l
   failover <mission id> [--to <harness>]
                           hand a mission whose coding app stopped on a usage limit, or on repeated provider errors,
                           to another coding app now: the one you name (claude-code, codex, antigravity, cursor,
-                          gemini-cli or opencode), else the one Align suggested
+                          gemini-cli or opencode), else the one Align suggested; a stop you answered with Hold
+                          changes only when you confirm with your approval key (on Linux with no key yet,
+                          add --allow-software-key)
   failover <mission id> --auto on|off [--allow-software-key]
                           on: let Align make that switch without asking, at most once in 6 hours per mission, while
                           its background service runs with --wake (a person only, confirmed with their approval key;
                           refused on Windows for now); off: Align asks you again
 
 A mission id is ms_ and 16 more characters; align mission list shows them. Coding sessions that are already open load
-an enable or disable when they restart.
+an enable or disable when they restart. An approval window names the command and what it acts on; approve only what
+you started, because an agent can start a command that opens the window.
 `;
 
 /** What align mission show, align mission archive and align handoff print for an id the ledger does not hold. */
@@ -1027,7 +1035,7 @@ async function failoverCommand(args: readonly string[], env: NodeJS.ProcessEnv, 
   const to = p.one.get("to");
   if (auto !== undefined && auto !== "on" && auto !== "off") return usage(`--auto takes on or off (got ${plain(auto).slice(0, 20)}).`);
   if (auto !== undefined && to !== undefined) return usage("Give --to to switch now, or --auto to set the automatic switch, not both.");
-  if (p.flags.has("allow-software-key") && auto !== "on") return usage("--allow-software-key goes with --auto on.");
+  if (p.flags.has("allow-software-key") && auto === "off") return usage("--allow-software-key goes with --auto on, or with a switch.");
   const target = to === undefined ? null : normalizeHarness(to);
   if (to !== undefined && !target) return usage(`--to takes a coding app: ${HARNESS_NAMES} (got ${plain(to).slice(0, 40)}).`);
   if (!MISSION_ID.test(id)) {
@@ -1041,7 +1049,7 @@ async function failoverCommand(args: readonly string[], env: NodeJS.ProcessEnv, 
     return await failoverAutoOn(home, id, env, deps, io, p.flags.has("allow-software-key"), now);
   }
   if (auto === "off") return failoverAutoOff(home, id, io, now);
-  return await failoverNow(home, id, target, env, deps, io, now);
+  return await failoverNow(home, id, target, env, deps, io, p.flags.has("allow-software-key"), now);
 }
 
 /** A mission's name for a sentence: its title and id. */
@@ -1148,8 +1156,12 @@ async function serviceState(home: string, deps: MissionDeps): Promise<ServiceSta
   return health.wake !== null && typeof health.wake === "object" ? "push" : "running";
 }
 
-/** align mission failover <id> [--to <harness>]: answer the mission's open stop with a switch, now. */
-async function failoverNow(home: string, id: string, to: string | null, env: NodeJS.ProcessEnv, deps: MissionDeps, io: McIo, now: number): Promise<number> {
+/**
+ * align mission failover <id> [--to <harness>]: answer the mission's open stop with a switch, now. A stop the person
+ * answered with Hold changes only with the person's signed approval for that row and target (D34): the terminal check
+ * alone is not proof of a person.
+ */
+async function failoverNow(home: string, id: string, to: string | null, env: NodeJS.ProcessEnv, deps: MissionDeps, io: McIo, allowSoftwareKey: boolean, now: number): Promise<number> {
   const db = failoverLedger(home, io);
   if (typeof db === "number") return db;
   try {
@@ -1161,8 +1173,8 @@ async function failoverNow(home: string, id: string, to: string | null, env: Nod
     // Looked at before anything is written: a target that is the harness that stopped is the caller's to fix, and
     // must not leave a reopened stop behind.
     const person = personPresentIn(env, deps.personPresent);
-    const newest = stmt(db, "SELECT from_harness, status FROM failovers WHERE mission_id = ? AND created_at > ? ORDER BY created_at DESC, failover_id DESC LIMIT 1")
-      .get(id, now - PENDING_TTL_MS) as { from_harness: string; status: string } | undefined;
+    const newest = stmt(db, "SELECT failover_id, from_harness, status FROM failovers WHERE mission_id = ? AND created_at > ? ORDER BY created_at DESC, failover_id DESC LIMIT 1")
+      .get(id, now - PENDING_TTL_MS) as { failover_id: string; from_harness: string; status: string } | undefined;
     if (!newest || newest.status === "dispatched") {
       io.err(`align: ${NOTHING_TO_SWITCH_TEXT} To move it yourself, run align handoff ${id} and give the result to a session of the other coding app.\n`);
       return 1;
@@ -1171,56 +1183,85 @@ async function failoverNow(home: string, id: string, to: string | null, env: Nod
       io.err(`align: ${harnessLabel(to)} is the coding app that stopped. Name another one with --to.\n`);
       return 2;
     }
-    // Hold is the person's answer. A session's shell cannot turn it back into a switch.
+    // Hold is the person's answer. A session's shell cannot turn it back into a switch, and a terminal alone does not
+    // prove a person (an agent passes that check under a pseudo-terminal): the person's signed approval for this held
+    // row and this target is asked for, and reopenFailover spends it in the transaction that reopens the row.
     if (!person && newest.status === "held") {
       io.err(`align: ${HELD_BY_PERSON_TEXT} ${PERSON_ONLY_HINT}\n`);
       return 1;
+    }
+    if (newest.status === "held") {
+      const held = getFailover(db, newest.failover_id)!;
+      const port = deps.approvalPort ?? v3ApprovalPort(env, { allowSoftwareKey, ...(deps.platform ? { platform: deps.platform } : {}), ...(deps.now ? { now: deps.now } : {}) });
+      const request = failoverHoldRequest(held, mission, to);
+      confirmPreflight(env, port, request);
+      const ownVerifier = deps.verifier ? null : v3ProofVerifier(home, deps.now ? { now: deps.now } : {});
+      const verifier = deps.verifier ?? ownVerifier!;
+      try {
+        const hold: HoldChange = { proof_id: await confirmCli(env, port, db, verifier, request, now, deps.clock ?? Date.now), to, verifier };
+        const reopened = reopenFailover(db, id, now, person, hold);
+        if (!reopened) {
+          io.err(`align: ${HOLD_CHANGED_TEXT}\n`);
+          return 1;
+        }
+        return await switchStop(db, home, mission, reopened, to, person, env, deps, io, now);
+      } finally {
+        ownVerifier?.close();
+      }
     }
     const row = reopenFailover(db, id, now, person);
     if (!row) {
       io.err(`align: ${NOTHING_TO_SWITCH_TEXT}\n`);
       return 1;
     }
-    const service = await serviceState(home, deps);
-    const dispatch = deps.failoverDispatch !== undefined
-      ? deps.failoverDispatch
-      : await cliFailoverDispatch(home, env, {
-        person, service, workspaceHome: deps.workspaceHome ?? path.join(env.HOME || os.homedir(), ".align"),
-        ...(deps.wake ? { wake: deps.wake } : {}), ...(deps.spawn !== undefined ? { spawn: deps.spawn } : {}), ...(deps.pushWaitMs !== undefined ? { waitMs: deps.pushWaitMs } : {}),
-      });
-    if (person && service !== "push" && deps.failoverDispatch === undefined) io.out(`Handing ${missionName(mission)} over. Waking a session can take up to a minute.\n`);
-    let decided;
-    try {
-      // Written from the path taken (D3): a person's terminal, or an agent's shell (no person decided).
-      decided = await decideFailover(db, row.failover_id, { decision: "failover", by: person ? "human_cli" : "agent_cli", ...(to ? { to } : {}) }, dispatch, now);
-    } catch (err) {
-      if (!(err instanceof FailoverError)) throw err;
-      io.err(`align: ${sentence(plain(err.message))}\n`);
-      return err.code === "unknown_harness" || err.code === "same_harness" ? 2 : 1;
-    }
-    const note = sentence(plain(String(decided.note ?? "")).replace(/\s+/g, " ").trim());
-    // Someone else answered this stop between the look and the decision (the phone, or the automatic switch).
-    const elsewhere = decided.decided_by !== (person ? "human_cli" : null) || decided.decided_at !== now;
-    const from = harnessLabel(decided.from_harness);
-    if (decided.status === "dispatched") {
-      const dest = decided.to_harness ? harnessLabel(decided.to_harness) : "another coding app";
-      io.out(`${elsewhere ? "This stop was already answered. " : ""}${missionName(mission)}: handed from ${from} to ${dest}.${note ? ` ${note}` : ""}\n`);
-      if (!elsewhere && service === "down") io.out(`${FAILOVER_SERVICE_DOWN_TEXT}\n`);
-      return 0;
-    }
-    if (decided.status === "no_target") {
-      io.err(`align: ${note || "Align found no other coding app to switch to."}${to ? "" : " Name one with --to <harness>."}\n`);
-      return 1;
-    }
-    if (decided.status === "held") {
-      io.err(`align: This stop was already answered with Hold. ${note}\n`);
-      return 1;
-    }
-    io.err(`align: ${missionName(mission)} was not handed over. ${note}\n`);
-    return 1;
+    return await switchStop(db, home, mission, row, to, person, env, deps, io, now);
   } finally {
     db.close();
   }
+}
+
+/** Why a Hold change approved in the window was not used: the stop changed while the person was asked. */
+export const HOLD_CHANGED_TEXT = "This stop changed while you were asked, so your approval was not used and nothing was handed over. Run the command again.";
+
+/** Hand the reopened (prompted) row over: the dispatch port for who runs the command, the decision, and what to print. */
+async function switchStop(db: Db, home: string, mission: MissionRow, row: FailoverRow, to: string | null, person: boolean, env: NodeJS.ProcessEnv, deps: MissionDeps, io: McIo, now: number): Promise<number> {
+  const service = await serviceState(home, deps);
+  const dispatch = deps.failoverDispatch !== undefined
+    ? deps.failoverDispatch
+    : await cliFailoverDispatch(home, env, {
+      person, service, workspaceHome: deps.workspaceHome ?? path.join(env.HOME || os.homedir(), ".align"),
+      ...(deps.wake ? { wake: deps.wake } : {}), ...(deps.spawn !== undefined ? { spawn: deps.spawn } : {}), ...(deps.pushWaitMs !== undefined ? { waitMs: deps.pushWaitMs } : {}),
+    });
+  if (person && service !== "push" && deps.failoverDispatch === undefined) io.out(`Handing ${missionName(mission)} over. Waking a session can take up to a minute.\n`);
+  let decided;
+  try {
+    // Written from the path taken (D3): a person's terminal, or an agent's shell (no person decided).
+    decided = await decideFailover(db, row.failover_id, { decision: "failover", by: person ? "human_cli" : "agent_cli", ...(to ? { to } : {}) }, dispatch, now);
+  } catch (err) {
+    if (!(err instanceof FailoverError)) throw err;
+    io.err(`align: ${sentence(plain(err.message))}\n`);
+    return err.code === "unknown_harness" || err.code === "same_harness" ? 2 : 1;
+  }
+  const note = sentence(plain(String(decided.note ?? "")).replace(/\s+/g, " ").trim());
+  // Someone else answered this stop between the look and the decision (the phone, or the automatic switch).
+  const elsewhere = decided.decided_by !== (person ? "human_cli" : null) || decided.decided_at !== now;
+  const from = harnessLabel(decided.from_harness);
+  if (decided.status === "dispatched") {
+    const dest = decided.to_harness ? harnessLabel(decided.to_harness) : "another coding app";
+    io.out(`${elsewhere ? "This stop was already answered. " : ""}${missionName(mission)}: handed from ${from} to ${dest}.${note ? ` ${note}` : ""}\n`);
+    if (!elsewhere && service === "down") io.out(`${FAILOVER_SERVICE_DOWN_TEXT}\n`);
+    return 0;
+  }
+  if (decided.status === "no_target") {
+    io.err(`align: ${note || "Align found no other coding app to switch to."}${to ? "" : " Name one with --to <harness>."}\n`);
+    return 1;
+  }
+  if (decided.status === "held") {
+    io.err(`align: This stop was already answered with Hold. ${note}\n`);
+    return 1;
+  }
+  io.err(`align: ${missionName(mission)} was not handed over. ${note}\n`);
+  return 1;
 }
 
 // ---- align handoff -------------------------------------------------------------------------------------------------

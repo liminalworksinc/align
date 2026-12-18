@@ -14,7 +14,7 @@ import type { Db } from "../../src/supervision/db/open.ts";
 import { DAY, MIN } from "../../src/supervision/time.ts";
 import { finalCheck, humanVoice, type HygieneOptions, type UpdateAudience } from "../../src/supervision/engine/human-voice.ts";
 import {
-  gatherUpdateFacts, missionRefFor, nextSteps, openDecisions, PR_RECEIPT_FOOTER, PR_RECEIPT_MARKER, renderCofounder, renderJira, renderPrReceipt,
+  actionKey, gatherUpdateFacts, missionRefFor, nextSteps, noMention, openDecisions, PR_RECEIPT_FOOTER, PR_RECEIPT_MARKER, renderCofounder, renderJira, renderPrReceipt,
   renderTeam, type MissionRef, type UpdateFacts,
 } from "../../src/supervision/engine/updates.ts";
 import { COMMENT_BODY_MAX, GH_FORBIDDEN_NOTE, jsonValues, upsertStickyComment } from "../../src/supervision/engine/gh-comment.ts";
@@ -280,6 +280,118 @@ test("a send is dated by its result: held before the window and sent inside it, 
   assert.deepEqual(f.external_totals.sent, { email: 2 });
   assert.match(renderTeam(f, NOW), /Sent 2 emails\./);
   assert.equal(held.status, "sent");
+});
+
+test("pr: no @name in a commit subject, title or file name notifies anyone, and no owner/repo#n links the pull request elsewhere", () => {
+  const { db, home, m } = seeded();
+  const subjects = [
+    "Fix **@octocat** crash", "thanks [@octocat]", "cc:@octocat", "\"@octocat\" review", "/@octocat", "(@octocat)", "@octocat first", "ask @org-name/team-x",
+    "`x @octocat`", "`abc @octocat", "plain `@octocat` ok", "see other-org/other-repo#45", "mail user@example.test", "_@octocat wrapped",
+  ];
+  seedSpan(db, {
+    session_id: SID, workstream_id: WS, ended_at: MC_T0 + 20 * MIN, commands_run: 1,
+    git_milestones_json: JSON.stringify(subjects.map((subject, i) => ({ sha: `${String(i).padStart(2, "0")}${"d".repeat(38)}`, subject, stat: null, branch: "main", at: MC_T0 + 10 * MIN + i }))),
+  });
+  db.prepare("UPDATE missions SET title = ? WHERE mission_id = ?").run("relay *@octocat* refactor", m.id);
+  const out = clean(renderPrReceipt(facts(db, missionRefFor(db, m.id)!, home), NOW), "pr", home);
+  for (const want of ["Fix **`@octocat`** crash", "thanks [`@octocat`]", "cc:`@octocat`", "/`@octocat`", "ask `@org-name/team-x`", "see `other-org/other-repo#45`", "'x `@octocat`'", "_`@octocat` wrapped",
+    // A masked address (u***@example.test) is a mention too: GitHub links @example after the `*`.
+    "mail u***`@example`.test"]) {
+    assert.ok(out.includes(want), `${want}\n${out}`);
+  }
+  assert.ok(out.includes("## Align receipt: relay *`@octocat`* refactor"), out);
+  assert.deepEqual(liveMentions(out), []);
+});
+
+/**
+ * What GitHub reads as a mention or a cross-repository reference outside inline code (backticks pair left to right; a
+ * code span's end starts a new text node). An underscore counts as a boundary (it can close emphasis right before the
+ * token), and a backtick after an odd run of backslashes is a literal backtick that opens no code span.
+ */
+function liveMentions(out: string): string[] {
+  const live: string[] = [];
+  for (const line of out.split("\n")) {
+    if (/(?:^|[^\\])(?:\\\\)*\\`/.test(line)) live.push(`escaped backtick in: ${line}`);
+    const plainText = line.split("`").filter((_, i) => i % 2 === 0).join(" ");
+    for (const hit of plainText.matchAll(/(?:^|[^A-Za-z0-9])(@[A-Za-z0-9][A-Za-z0-9-]*|[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+#[0-9]+)/g)) live.push(`${hit[1]} in: ${line}`);
+  }
+  return live;
+}
+
+test("R2-41: a backslash before @name, emphasis closing right before it, and names written together all stay inert", () => {
+  const { db, home, m } = seeded();
+  const subjects = [
+    "cc @first@octocat", "Fix \\@octocat crash", "_x_@octocat emphasis", "see \\other-org/other-repo#45", "ref other-org/other-repo#45@octocat",
+    "team @org-name/team-x#7 ask", "two \\\\@octocat backslashes", "dir work/_x_@acme-synthetic",
+  ];
+  seedSpan(db, {
+    session_id: SID, workstream_id: WS, ended_at: MC_T0 + 20 * MIN, commands_run: 1,
+    git_milestones_json: JSON.stringify(subjects.map((subject, i) => ({ sha: `${String(i).padStart(2, "0")}${"d".repeat(38)}`, subject, stat: null, branch: "main", at: MC_T0 + 10 * MIN + i }))),
+  });
+  db.prepare("UPDATE missions SET title = ? WHERE mission_id = ?").run("relay \\@octocat refactor", m.id);
+  const out = clean(renderPrReceipt(facts(db, missionRefFor(db, m.id)!, home), NOW), "pr", home);
+  assert.deepEqual(liveMentions(out), []);
+  for (const want of [
+    "cc `@first@octocat`", "Fix \\\\`@octocat` crash", "_x_`@octocat` emphasis", "see \\\\`other-org/other-repo#45`", "ref `other-org/other-repo#45@octocat`",
+    "team `@org-name/team-x#7` ask", "two \\\\\\\\`@octocat` backslashes", "dir work/_x_`@acme-synthetic`", "## Align receipt: relay \\\\`@octocat` refactor",
+  ]) assert.ok(out.includes(want), `${want}\n${out}`);
+  // The same rule straight through noMention, which audit.ts reuses.
+  assert.equal(noMention("a\\b"), "a\\\\b", "every backslash is doubled, so Markdown shows the text as written");
+});
+
+/** GitHub issue, pull request, discussion and commit URLs outside inline code (the timeline cross-reference R3-66 names). */
+function liveUrls(out: string): string[] {
+  return out.split("\n").flatMap((line) => [...line.split("`").filter((_, i) => i % 2 === 0).join(" ")
+    .matchAll(/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+\/(?:issues|pulls?|discussions|commits?)\//gi)].map((m) => `${m[0]} in: ${line}`));
+}
+
+test("R3-66: a full GitHub issue, pull request, discussion or commit URL in a receipt is wrapped as inline code, as owner/repo#n is", () => {
+  const { db, home, m } = seeded();
+  const subjects = [
+    "see https://github.com/other-org/other-repo/issues/45 crash", "fix github.com/other-org/other-repo/pull/7", "per HTTPS://GitHub.com/other-org/other-repo/discussions/3",
+    "after http://www.github.com/other-org/other-repo/commit/1a2b3c4d.", "(https://github.com/other-org/other-repo/pull/9#issuecomment-1)", "home https://github.com/other-org",
+    "docs https://example.invalid/other-org/other-repo/issues/45",
+  ];
+  seedSpan(db, {
+    session_id: SID, workstream_id: WS, ended_at: MC_T0 + 20 * MIN, commands_run: 1,
+    git_milestones_json: JSON.stringify(subjects.map((subject, i) => ({ sha: `${String(i).padStart(2, "0")}${"d".repeat(38)}`, subject, stat: null, branch: "main", at: MC_T0 + 10 * MIN + i }))),
+  });
+  db.prepare("UPDATE missions SET title = ? WHERE mission_id = ?").run("relay see https://github.com/other-org/other-repo/issues/12", m.id);
+  const out = clean(renderPrReceipt(facts(db, missionRefFor(db, m.id)!, home), NOW), "pr", home);
+  assert.deepEqual(liveUrls(out), []);
+  assert.deepEqual(liveMentions(out), []);
+  for (const want of [
+    "see `https://github.com/other-org/other-repo/issues/45` crash", "fix `github.com/other-org/other-repo/pull/7`", "per `HTTPS://GitHub.com/other-org/other-repo/discussions/3`",
+    "after `http://www.github.com/other-org/other-repo/commit/1a2b3c4d.`", "(`https://github.com/other-org/other-repo/pull/9#issuecomment-1)`",
+    "## Align receipt: relay see `https://github.com/other-org/other-repo/issues/12`",
+    // A link to an account, or to another host, makes no cross-reference and stays as written.
+    "home https://github.com/other-org", "docs https://example.invalid/other-org/other-repo/issues/45",
+  ]) assert.ok(out.includes(want), `${want}\n${out}`);
+  assert.equal(noMention("see github.com/o/r/issues/1 and @octocat"), "see `github.com/o/r/issues/1` and `@octocat`");
+});
+
+test("GitHub actions are worded by what was done: only opening a pull request reads as a pull request", () => {
+  const { db, home, m } = seeded();
+  const sent = { mission_id: m.id, session_id: SID, status: "sent", blocked_reason: null, approval_expires_at: null, channel: "github_pr", recipient_or_target: "sample-org/relay #12" };
+  const ops = ["pr_comment", "pr_comment", "add_issue_comment", "pr_create", "merge_pull_request", "pr_review", "api_post"];
+  ops.forEach((operation, i) => seedPendingSend(db, { ...sent, ts: MC_T0 + 10 * MIN + i, operation, receipt_url: `https://github.example.test/x${i}` }));
+  seedPendingSend(db, { mission_id: m.id, session_id: SID, ts: MC_T0 + 20 * MIN, channel: "github_pr", operation: "pr_comment", recipient_or_target: "sample-org/relay #12" });
+  const f = facts(db, m, home);
+  assert.deepEqual(f.external_totals.sent, { email: 1, github_pr_comment: 3, github_pr: 1, github_pr_merge: 1, github_pr_review: 1, github_pr_change: 1 });
+  const team = renderTeam(f, NOW);
+  assert.match(team, /Sent 3 GitHub comments, 1 email, 1 GitHub pull request, 1 GitHub change, 1 pull request merge and 1 pull request review\./, team);
+  assert.doesNotMatch(team, /GitHub pull requests/);
+  assert.match(team, /Decide on the held GitHub comment/, team);
+  const { json } = renderJira(f, NOW);
+  const lines = json.source_verified.filter((x) => x.kind === "external_sent").map((x) => x.text);
+  assert.ok(lines.some((t) => t.startsWith("Sent GitHub comment to ")), lines.join("\n"));
+  assert.ok(lines.some((t) => t.startsWith("Sent pull request merge to ")), lines.join("\n"));
+  assert.equal(lines.filter((t) => t.startsWith("Sent GitHub pull request to ")).length, 1, lines.join("\n"));
+  assert.ok(json.unresolved.some((u) => u.text.startsWith("The held GitHub comment to ")), JSON.stringify(json.unresolved));
+  // The rows the list read (when the grouped count cannot run) are counted the same way.
+  assert.deepEqual(actionKey("github_pr", "pr comment"), "github_pr_comment");
+  assert.deepEqual(["pr_create", "create_pull_request", "pr_close", "update_pull_request", "create_pull_request_review"].map((op) => actionKey("github_pr", op)), ["github_pr", "github_pr", "github_pr_change", "github_pr_change", "github_pr_review"]);
+  assert.equal(actionKey("email", "pr_comment"), "email");
 });
 
 test("check labels name no place: a path in a check is relative to the repository or its last folder, and a posted text drops the ssh host", () => {

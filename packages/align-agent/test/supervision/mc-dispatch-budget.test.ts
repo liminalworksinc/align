@@ -16,6 +16,7 @@ import { BUDGET_PAUSE_RESUME_TEXT, control, latchFile, SteerError } from "../../
 import { clearMissionCaches } from "../../src/supervision/engine/missions.ts";
 import { callTool } from "../../src/supervision/mcp/server.ts";
 import { localPauseReason } from "../../src/supervision/pause.ts";
+import { homeProofVerifier } from "../../src/supervision/engine/modes.ts";
 import { MC_T0, seedMission, seedSession } from "./mc-support/fixtures.ts";
 import { supervise } from "../../src/supervision/cli.ts";
 import { v3ApprovalPort } from "../../src/supervision/engine/confirm.ts";
@@ -98,7 +99,7 @@ test("a spawned worker still running a day after its dispatch is still checked: 
   spend(db, "cc-long", T + 60 * MIN, 3_000_000);
   spend(db, "cc-gone", T + 60 * MIN, 3_000_000);
   // Both workers alive: under budget after the first day.
-  const tick = (at: number, alive: (pid: number) => boolean) => dispatchTick(db, { wake: null, supervisionHome: home, log: () => {}, reap: alive }, at);
+  const tick = (at: number, alive: (pid: number) => boolean) => dispatchTick(db, { wake: null, supervisionHome: home, log: () => {}, reap: alive, verifier: homeProofVerifier(home) }, at);
   assert.equal((await tick(T + 24 * 60 * MIN, () => true)).budget_trips, 0);
   // The second worker exits unseen (an earlier align-d started it); the next reap, a minute later, records it.
   assert.equal(one(db, "SELECT spawn_pid FROM dispatches WHERE dispatch_id = 'dp_00000000000000c2'").spawn_pid, 4343);

@@ -11,23 +11,35 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { commandHelp } from "../../src/commands/common.ts";
+import { ADVANCED_HELP, commandHelp, HELP } from "../../src/commands/common.ts";
 import { REMOTE_TEST_TOO_SOON_TEXT, startDaemon } from "../../src/supervision/daemon.ts";
 import { openDb, type Db } from "../../src/supervision/db/open.ts";
 import {
   confirmationCovers, needsKeyText, notEnrolledHint, recordConfirmation, relaxStatement, relaxWhat, v3ApprovalPort, windowsOverrideText,
 } from "../../src/supervision/engine/confirm.ts";
 import { clearDispatchMemory, type FailoverDispatch } from "../../src/supervision/engine/dispatch.ts";
-import { AGENT_SHELL_NOTE, autoFailoverConfirmed, autoFailoverOn, decideFailover, failoverCard, HELD_BY_PERSON_TEXT, openFailover, setAutoFailover, type FailoverRow } from "../../src/supervision/engine/failover.ts";
+import {
+  AGENT_SHELL_NOTE, autoFailoverConfirmed, autoFailoverOn, decideFailover, failoverCard, failoverHoldBinding, failoverHoldRequest, HELD_BY_PERSON_TEXT, openFailover,
+  setAutoFailover, type FailoverRow,
+} from "../../src/supervision/engine/failover.ts";
 import { badgeCounts, enqueueNotification, markSent, openAlerts, planDelivery } from "../../src/supervision/engine/notify.ts";
 import { clearMissionCaches } from "../../src/supervision/engine/missions.ts";
 import { findOnPath, withWakePath } from "../../src/supervision/engine/wake.ts";
 import { LOCK_OWN, lockOwnCommand } from "../../src/supervision/engine/own-args.ts";
 import { layout, localId } from "../../src/shared/layout.ts";
 import { mcMain } from "../../src/supervision/mc-cli.ts";
+import { PASS_USAGE } from "../../src/supervision/locks-cli.ts";
+import { SUPERVISE_USAGE } from "../../src/supervision/cli.ts";
+import { CLEAN_USAGE } from "../../src/supervision/clean-cli.ts";
+import { FOCUS_USAGE } from "../../src/supervision/focus-cli.ts";
+import { OPEN_USAGE } from "../../src/supervision/ui-cli.ts";
+import { TOP_USAGE } from "../../src/supervision/ui/tui.ts";
+import { UPDATE_USAGE } from "../../src/supervision/update-cli.ts";
+import { WATCH_USAGE } from "../../src/supervision/watch-cli.ts";
 import { McStop, personOnlyText, PERSON_ONLY_HINT } from "../../src/supervision/mc-person.ts";
 import {
-  CLI_PUSH_WAIT_MS, FAILOVER_SERVICE_DOWN_TEXT, MISSION_USAGE, NOTHING_TO_SWITCH_TEXT, UNKNOWN_MISSION, failoverAutoRequest, failoverAutoSha256, missionCommand, type MissionDeps,
+  CLI_PUSH_WAIT_MS, FAILOVER_SERVICE_DOWN_TEXT, HOLD_CHANGED_TEXT, MISSION_USAGE, NOTHING_TO_SWITCH_TEXT, UNKNOWN_MISSION, failoverAutoRequest, failoverAutoSha256, missionCommand,
+  type MissionDeps,
 } from "../../src/supervision/mission-cli.ts";
 import { SLACK_APPROVERS_MAX, SLACK_SETUP_UNCONFIRMED_TEXT, readSlackConfig, remoteDir, slackConfigFile, slackSetupSha256, writeSlackConfig } from "../../src/supervision/remote/config.ts";
 import {
@@ -900,8 +912,7 @@ test("mission failover usage errors exit 2, and a mission Align does not know is
     [[s.id, "--auto", "maybe"], "align: --auto takes on or off (got maybe)."],
     [[s.id, "--auto", "on", "--to", "codex"], "align: Give --to to switch now, or --auto to set the automatic switch, not both."],
     [[s.id, "--to", "notepad"], "align: --to takes a coding app: claude-code, codex, antigravity, cursor, gemini-cli or opencode (got notepad)."],
-    [[s.id, "--allow-software-key"], "align: --allow-software-key goes with --auto on."],
-    [[s.id, "--auto", "off", "--allow-software-key"], "align: --allow-software-key goes with --auto on."],
+    [[s.id, "--auto", "off", "--allow-software-key"], "align: --allow-software-key goes with --auto on, or with a switch."],
     [[s.id, "--force"], "align: Unknown option --force."],
     [[s.id, "--to"], "align: --to needs a value."],
   ];
@@ -1063,26 +1074,82 @@ test("mission failover <id> with its own dispatch: who runs it and what the back
   }
 
   // The person answered Hold (here on the phone). A session's shell cannot turn that into a switch: nothing is
-  // written, nothing is handed over, and the row stays the person's. The person can still change their own answer.
-  const heldBy = async (person: boolean) => {
+  // written, nothing is handed over, and the row stays the person's. A terminal alone does not prove a person either
+  // (an agent passes that check under a pseudo-terminal with its markers removed), so changing the Hold takes the
+  // person's signed approval for that row and target.
+  const heldBy = async (person: boolean, over: MissionDeps | ((s: Stopped) => MissionDeps) = {}) => {
     const s = stopped(t, { codex: "idle" });
     const d = s.db();
     const fo = String((d.prepare("SELECT failover_id FROM failovers").get() as { failover_id: string }).failover_id);
-    await decideFailover(d, fo, { decision: "hold", by: "human_remote", via: "slack" }, null, NOW - 30_000);
+    const held = await decideFailover(d, fo, { decision: "hold", by: "human_remote", via: "slack" }, null, NOW - 30_000);
     d.close();
     const wake = fakeWake({ now: () => NOW });
-    const r = await s.run([s.id, "--to", "codex"], { personPresent: person, serviceHealth: async () => ({ ok: true, wake: { relay: false } }), wake: wake.deps, spawn: null, workspaceHome: path.join(s.l.home, ".align"), pushWaitMs: 5_000 });
-    const out = { r, decided: failovers(s.db()), rows: dispatches(s.db()) };
+    let r: Ran | McStop;
+    try {
+      r = await s.run([s.id, "--to", "codex"], { personPresent: person, serviceHealth: async () => ({ ok: true, wake: { relay: false } }), wake: wake.deps, spawn: null, workspaceHome: path.join(s.l.home, ".align"), pushWaitMs: 5_000, ...(typeof over === "function" ? over(s) : over) });
+    } catch (err) {
+      if (!(err instanceof McStop)) throw err;
+      r = err;
+    }
+    const confirmations = s.db().prepare("SELECT kind, actor, bound_to FROM human_confirmations ORDER BY created_at, confirmation_id").all().map((x) => ({ ...x }));
+    const out = { s, held, r, decided: failovers(s.db()), rows: dispatches(s.db()), confirmations };
     s.db().close();
     return out;
   };
+  const untouched = (h: Awaited<ReturnType<typeof heldBy>>, label: string): void => {
+    assert.deepEqual(h.decided, [{ status: "held", from_harness: "claude-code", to_harness: null, decided_by: "human_remote", decided_via: "slack" }], label);
+    assert.deepEqual(h.rows, [], `${label}: no task was queued, so the service wakes nothing`);
+  };
   const agentHeld = await heldBy(false);
   assert.deepEqual(agentHeld.r, { code: 1, out: "", err: `align: ${HELD_BY_PERSON_TEXT} Run this command yourself in a terminal; an agent can't run it.\n` });
-  assert.deepEqual(agentHeld.decided, [{ status: "held", from_harness: "claude-code", to_harness: null, decided_by: "human_remote", decided_via: "slack" }]);
-  assert.deepEqual(agentHeld.rows, [], "no task was queued, so the service wakes nothing");
-  const personHeld = await heldBy(true);
+  untouched(agentHeld, "agent shell");
+  // The terminal check passes (as under script(1)) but no approval key answers: the "needs your key" refusal, nothing changes.
+  const noKey = await asTerminal(() => heldBy(true, { approvalPort: fakeApprovalPort({ refuse: "not_enrolled", now: () => NOW }), verifier: fakeVerifier({ deviceId: null }) }));
+  assert.ok(noKey.r instanceof McStop, JSON.stringify(noKey.r));
+  assert.deepEqual([noKey.r.code, noKey.r.message, noKey.r.hint], [1, needsKeyText("align mission failover"), notEnrolledHint("darwin")]);
+  untouched(noKey, "no key");
+  assert.deepEqual(noKey.confirmations, []);
+  // The terminal check passes by override only (stdin and stdout are not a terminal): refused before any window.
+  const port = fakeApprovalPort({ now: () => NOW });
+  const piped = await heldBy(true, { approvalPort: port, verifier: fakeVerifier() });
+  assert.ok(piped.r instanceof McStop);
+  assert.deepEqual([piped.r.message, piped.r.hint], [personOnlyText("align mission failover"), PERSON_ONLY_HINT]);
+  assert.equal(port.requests.length, 0);
+  untouched(piped, "not a terminal");
+  // Windows has no approval key: refused before any window.
+  const winPort = fakeApprovalPort({ platform: "win32", now: () => NOW });
+  const windows = await asTerminal(() => heldBy(true, { approvalPort: winPort, verifier: fakeVerifier(), platform: "win32" }));
+  assert.ok(windows.r instanceof McStop);
+  assert.equal(windows.r.message, windowsOverrideText("align mission failover"));
+  assert.equal(winPort.requests.length, 0);
+  untouched(windows, "windows");
+  // The person with their key: one window for this row and target, spent on the row, and the switch is theirs.
+  const keyPort = fakeApprovalPort({ now: () => NOW });
+  const personHeld = await asTerminal(() => heldBy(true, { approvalPort: keyPort, verifier: fakeVerifier() }));
+  assert.ok(!(personHeld.r instanceof McStop), String(personHeld.r));
   assert.equal(personHeld.r.code, 0, personHeld.r.err);
   assert.deepEqual(personHeld.decided.map((d) => [d.status, d.decided_by]), [["held", "human_remote"], ["dispatched", "human_cli"]]);
+  assert.deepEqual(keyPort.requests, [failoverHoldRequest(personHeld.held, { mission_id: personHeld.s.id, title: personHeld.s.title }, "codex")]);
+  assert.equal(isSafeStatement(relaxStatement(keyPort.requests[0].statement)), true, "the approval window shows it as written");
+  assert.deepEqual(personHeld.confirmations, [{ kind: "cli_override", actor: "human_cli", bound_to: failoverHoldBinding(personHeld.held.failover_id) }]);
+  // The Hold changes while the window is open (here another program rewrites who answered it): the approval names the
+  // Hold the person was shown, so it is not spent on the row as it is now, and nothing is handed over.
+  const later = fakeApprovalPort({ now: () => NOW });
+  const changed = await asTerminal(() => heldBy(true, (s) => ({
+    approvalPort: {
+      platform: "darwin",
+      confirm: async (req) => {
+        s.db().prepare("UPDATE failovers SET decided_by = 'human_cli', decided_via = NULL").run();
+        return later.confirm(req);
+      },
+    },
+    verifier: fakeVerifier(),
+  })));
+  if (changed.r instanceof McStop) assert.fail(changed.r.message);
+  assert.deepEqual(changed.r, { code: 1, out: "", err: `align: ${HOLD_CHANGED_TEXT}\n` });
+  assert.deepEqual(changed.decided.map((d) => d.status), ["held"]);
+  assert.deepEqual(changed.rows, []);
+  assert.deepEqual(changed.confirmations, [{ kind: "cli_override", actor: "human_cli", bound_to: null }], "recorded, never spent");
 
   // No live session of the other harness: the task waits for one; this command starts no worker session.
   const nobody = await run({ person: true, health: null, codex: null });
@@ -1133,10 +1200,10 @@ test("mission failover as the real CLI routes it: the workspace's stop is read f
 test("help: align remote --help and align mission --help print the new lines, and the registry routes remote", async (t) => {
   const help = commandHelp("remote");
   assert.ok(help.startsWith("  align remote slack setup --channel <id> --allow <user-id>[,<user-id>] [--allow-software-key] | status | test | off [--forget]\n"), help);
-  assert.match(help, /a\n {31}person only, with their approval key; it is refused on Windows for now\)$/);
+  assert.match(help, /a\n {31}person only, with their approval key; it is refused on Windows for now\)\n {31}Approve only what you started\. An agent can run this command too\.$/);
   const mission = commandHelp("mission");
   // The failover line names both causes (D44) and, like the Slack setup line, the Windows refusal of --auto on.
-  assert.match(mission, /\n {2}align mission failover <mission id> \[--to <harness>\] \| --auto on\|off \[--allow-software-key\]\n {31}hand a mission whose coding app stopped on a usage limit or on repeated provider\n {31}errors to another coding app now, or let Align make that switch without asking\n {31}\(--auto on: a person only, with their approval key; refused on Windows for now\)$/);
+  assert.match(mission, /\n {2}align mission failover <mission id> \[--to <harness>\] \| --auto on\|off \[--allow-software-key\]\n {31}hand a mission whose coding app stopped on a usage limit or on repeated provider\n {31}errors to another coding app now, or let Align make that switch without asking\n {31}\(--auto on: a person only, with their approval key; refused on Windows for now\)\n {31}Approve only what you started\. An agent can run this command too\.$/);
   assert.match(commandHelp("watch"), /--auto-heal sends a failed check's log to a session so it can fix it \(a\n {31}person only, with their approval key; refused on Windows for now\)\n/);
   assert.ok(mission.startsWith("  align mission enable|disable|status|list|show|archive|pass\n"), "the short help line is unchanged");
   for (const line of `${help}\n${mission}`.split("\n")) assert.ok(line.length <= 160, line);
@@ -1211,4 +1278,57 @@ test("as a person at a terminal without a key this terminal can use, mission fai
   assert.equal(fs.existsSync(path.join(s.l.sup, "approvals", "bin")), false, "the CLI neither built nor put the approval window program in place");
   assert.equal(fs.existsSync(path.join(s.l.home, ".align")), false);
   assertNoShimRun();
+});
+
+test("the README and help state each known limit a person meets: headless workers, the key pin, the code page, approving only what you started", () => {
+  const readme = fs.readFileSync(fileURLToPath(new URL("../../README.md", import.meta.url)), "utf8");
+  const section = (heading: string): string => {
+    const at = readme.indexOf(heading);
+    assert.ok(at >= 0, heading);
+    const end = readme.indexOf("\n#", at + heading.length);
+    return readme.slice(at, end < 0 ? undefined : end);
+  };
+  const cannot = section("### What Align cannot stop");
+  // A worker started with --allow-spawn gets no permission option, and which harness settings let it edit is unknown.
+  assert.match(cannot, /`align mission enable --allow-spawn`[^\n]*no permission option[^\n]*has not been checked/);
+  // The key pin is rebuilt at start: replacing the key and approvals/pin.json while the service is stopped is not seen.
+  assert.match(cannot, /\*\*The background service stopped\.\*\*[^\n]*`approvals\/pin\.json`[^\n]*while the service is stopped is not detected/);
+  assert.match(cannot, /Approve only what you started\./);
+  // D50 (R3-4): the person check behind the supervisor label is best effort.
+  assert.match(cannot, /\*\*Who ran `align supervise steer`\.\*\*[^\n]*pseudo-terminal[^\n]*strong hint, not proof/);
+  // R3-68: file leases are compared as text, are not checked while the service is stopped, and miss paths Align cannot read.
+  assert.match(cannot, /\*\*File leases between lanes\.\*\*[^\n]*symbolic link[^\n]*while the background service is stopped the hooks do not check them[^\n]*variable/);
+  // icacls prints a user or domain name in the console code page, so the read-back fails for such a name too.
+  assert.match(section("### Windows"), /\*\*The supervision home must stay private\.\*\*[^\n]*user name or domain name[^\n]*console code page/);
+  assert.match(MISSION_USAGE, /A worker gets no\s+permission option: your own Claude Code or Codex settings decide what it may edit/);
+  for (const help of [MISSION_USAGE, PASS_USAGE]) assert.match(help, /approve only what\s+you started, because an agent can start a command that opens the window\./);
+  // Known limit 5 (R2-46): the help of every command that opens the approval window says it too, in align advanced and
+  // in align <command> --help.
+  const blocks = `${HELP}\n${ADVANCED_HELP}`.split(/\n(?=  align )/);
+  const keyed = blocks.filter((b) => b.includes("approval key"));
+  assert.ok(keyed.length >= 15, `${keyed.length} blocks name the approval key`);
+  for (const b of keyed) assert.match(b, /\n {31}Approve only what you started\. An agent can run this command too\.(?:\n|$)/, b.split("\n")[0]);
+  for (const cmd of ["approve-action", "mode", "boundary", "fleet", "mission", "audit", "update", "lane", "watch", "remote", "clean"]) {
+    assert.match(commandHelp(cmd), /Approve only what you started\./, cmd);
+  }
+  // R3-64: the usage text a command prints itself (`align <command> help`, a bare command, a usage error) says it too,
+  // wherever it names the approval key.
+  const usages: Record<string, string> = {
+    WATCH_USAGE, CLEAN_USAGE, UPDATE_USAGE, REMOTE_USAGE, SUPERVISE_USAGE, MISSION_USAGE, PASS_USAGE, OPEN_USAGE,
+    FOCUS_USAGE, TOP_USAGE,
+  };
+  const named = Object.entries(usages).filter(([, text]) => text.includes("approval key"));
+  assert.ok(named.length >= 7, named.map(([n]) => n).join(", "));
+  for (const [name, text] of named) assert.match(text.replace(/\s+/g, " "), /approve only what you started/i, name);
+  for (const text of Object.values(usages)) assert.doesNotMatch(text, /[\u2013\u2014]/);
+  for (const text of [cannot, MISSION_USAGE, PASS_USAGE]) assert.doesNotMatch(text, /[\u2013\u2014]/);
+  // R2-44: the failover label rests on the terminal check, and the README says so where it promises the label and in
+  // the limit that lists what rests on that check. It no longer says a shell's switch is never recorded as yours.
+  const watches = section("### Watches and phone approvals");
+  assert.doesNotMatch(watches, /never recorded as your decision/);
+  assert.match(watches, /\*\*Failover:\*\*[^\n]*That label rests on the terminal check[^\n]*has its switch recorded as yours\./);
+  assert.match(watches, /\*\*A person's terminal\.\*\*[^\n]*So does the label of a failover switch: one asked for from a terminal is recorded as your decision/);
+  // R2-43: while a lock is set, a Hold change is refused from a session's shell, and the README names what is not.
+  assert.match(watches, /while a lock is set the service refuses that command from a session's shell before any approval window opens\./);
+  assert.match(cannot, /\*\*Approving a window you did not start\.\*\*[^\n]*changing a Hold to a switch, cancelling a watch you set or a lease, resuming a session the budget breaker paused[^\n]*`align lane create --verify` is not refused/);
 });

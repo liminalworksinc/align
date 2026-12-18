@@ -2209,6 +2209,39 @@ test("handleHook: an edit of another lane's leased file is refused in every flav
   assert.equal(denyReason("claude", call("ses_synthetic_l_in_b", WT_B, "Edit", { file_path: `${WT_B}/src/relay/a.ts`, old_string: "a", new_string: "b" })), B7);
 });
 
+test("handleHook: a shell or git command that deletes, moves, copies onto, touches, patches or restores another lane's leased file is refused with the B7 text (R1-27)", () => {
+  const { db, home } = tmpDb();
+  seedLane(db, { name: "relay-a", globs: ["src/relay/**"], owner_session_id: "ses_synthetic_lane_owner", owner_harness: "codex" });
+  seedLane(db, { name: "ui-b", port_start: 24110, port_end: 24119 });
+  let n = 0;
+  const call = (session_id: string, cwd: string, command: string) =>
+    handleHook(db, home, parseHookInput("claude", "PreToolUse", { session_id, cwd, tool_name: "Bash", tool_input: { command }, tool_use_id: `call_l27_${++n}` }, new Map())!, MC_T0 + n, true, null, false, true, true);
+  const B7 = /^File `[^`]*` is leased by lane `ln_relay-a` \(Codex\)\. Work on your leased files or request handoff\.$/;
+  const refused = [
+    "rm src/relay/a.ts", "rm -f src/relay/a.ts src/ui/b.ts", "unlink src/relay/a.ts", "mv src/a.ts src/relay/x.ts", "mv src/relay/a.ts src/other.ts", "cp template.ts src/relay/a.ts",
+    "cp /tmp/x.ts src/relay/a.ts", "cp template.ts src/relay/", "touch src/relay/x.ts", "truncate -s 0 src/relay/a.ts", "patch src/relay/x.ts < p.diff",
+    "git rm src/relay/a.ts", "git rm -r src/relay", "git mv src/relay/a.ts src/other.ts", "git checkout -- src/relay/a.ts", "git checkout HEAD~1 src/relay/a.ts",
+    "git restore src/relay/a.ts", "git restore --source HEAD~2 src/relay", "git clean -fd src", "rm -rf src/relay", "rm -rf src", "rm src/relay/*.ts",
+    "find src/relay -name '*.ts' -delete", "npx prettier --write src/relay", `rm -rf ${REPO}`,
+  ];
+  for (const [sid, cwd] of [["ses_synthetic_l27_main", REPO], ["ses_synthetic_l27_ui", WT_B]] as const) {
+    for (const command of refused) {
+      const out = call(sid, cwd, command);
+      assert.equal(isDenyOutput("claude", out), true, `${command} from ${cwd}: ${out.stdout}`);
+      assert.match(denyReason("claude", out), B7, `${command} from ${cwd}`);
+    }
+  }
+  // What the lease does not cover: files outside it, reads and copies of a leased file, a branch switch, a delete of
+  // files that match no lease, and the lane's own worktree.
+  for (const command of ["rm src/ui/a.ts", "git rm src/ui/a.ts", "cp src/relay/a.ts /tmp/copy.ts", "git checkout main", "rm *.log", "rm -rf build", "git status", "ls src/relay", "touch src/ui/x.ts"]) {
+    const out = call("ses_synthetic_l27_main", REPO, command);
+    assert.equal(isDenyOutput("claude", out), false, `${command}: ${out.stdout}`);
+  }
+  for (const command of ["rm src/relay/a.ts", "git checkout -- src/relay/a.ts", "rm -rf src/relay"]) {
+    assert.equal(isDenyOutput("claude", call("ses_synthetic_l27_in_a", WT_A, command)), false, `${command} in the lane's own worktree`);
+  }
+});
+
 test("checkMission: a lease refusal gives back the approval an earlier step took, and a fault in the lease step follows the failure rule", async () => {
   const { db, home } = tmpDb();
   const { checkMission, resetGuardLogForTests } = await import("../../src/supervision/engine/mission-guard.ts");

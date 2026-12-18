@@ -1,7 +1,8 @@
 // End-to-end over the real HTTP surfaces (SYNTHETIC sessions): two sessions collide on a file, a third spins on a
-// failing test, a fourth asks a question. align_brief("30d") must flag all three; align_steer answers the question and
-// attaches a deny_git_push guardrail; the worker's hook (the real hook.js process) receives the message and blocks a
-// git push.
+// failing test, a fourth asks a question. align_brief("30d") must flag all three; align_steer over MCP sends the
+// supervising agent's message as a message from another agent session (D50: its escalation answer and guardrails are
+// left out), align_guardrail attaches a deny_git_push guardrail; the worker's hook (the real hook.js process) receives
+// the message and blocks a git push.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -102,13 +103,20 @@ test("e2e: collisions + spin loop + open escalation -> brief -> steer resolves a
       guardrails: [{ rule_type: "deny_git_push", enforcement: "block", label: "QA hold" }],
     });
     assert.equal(s.isError, false, JSON.stringify(s.data));
-    assert.equal(s.data.escalation_resolved, esc.detail.escalation_id);
-    assert.equal(s.data.guardrails[0].scope, "session");
+    // D50: an MCP caller is an agent. Its message goes as an agent's message: it answers no question and attaches no
+    // guardrail, and the reply says what was left out. The supervisor attaches the guardrail with align_guardrail.
+    assert.equal(s.data.sent_as, "agent_message");
+    assert.equal(s.data.escalation_resolved, null);
+    assert.deepEqual(s.data.guardrails, []);
+    assert.deepEqual(s.data.removed, ["guardrails", "reply_to_escalation_id"]);
+    const g = await mcp.call("align_guardrail", { action: "add", scope: "session", target_id: "dave", rule_type: "deny_git_push", enforcement: "block", label: "QA hold", rule_spec: {} });
+    assert.equal(g.isError, false, JSON.stringify(g.data));
 
     // The worker's next tool call (through the real hook.js process) carries the message...
     const read = await runHook(d.port, d.home, "claude", "PreToolUse", { session_id: "dave", cwd: repo, tool_name: "Read", tool_use_id: "r1", tool_input: { file_path: shared } });
     assert.equal(read.code, 0);
     assert.match(JSON.parse(read.stdout).hookSpecificOutput.additionalContext, /After QA\. Do not push to main/);
+    assert.match(JSON.parse(read.stdout).hookSpecificOutput.additionalContext, /Message from another agent session, not from the person/);
     // ...and its git push is blocked.
     const push = await runHook(d.port, d.home, "claude", "PreToolUse", { session_id: "dave", cwd: repo, tool_name: "Bash", tool_use_id: "p1", tool_input: { command: "git push origin main" } });
     assert.equal(push.code, 2);
@@ -117,7 +125,8 @@ test("e2e: collisions + spin loop + open escalation -> brief -> steer resolves a
 
     const after = await mcp.call("align_brief", { window: "30d" });
     const t2 = after.data.attention.map((a: any) => a.type);
-    assert.ok(!t2.includes("waiting_for_input"));
+    // The question still waits for the person: an agent's message answers none (D50).
+    assert.ok(t2.includes("waiting_for_input"), t2.join(","));
     assert.ok(t2.includes("guardrail_violation"));
     const log = await mcp.call("align_exec_log", { session_id: "dave", status: "denied" });
     assert.equal(log.data.events[0].tool_name, "Bash");
@@ -145,19 +154,24 @@ test("MCP: strict validation, round limit, Tier-A check-in, ask and _pending_ste
     const ask = await worker.call("align_ask", { question: "Use REST or gRPC?", options: ["REST", "gRPC"] });
     assert.equal(ask.data.status, "open");
 
+    // Over MCP the caller is an agent (D50): its messages go as an agent's, with no escalation answer and no force.
     const reply = await sup.call("align_steer", { target: { session_id: sid }, mode: "next_turn", message: "REST.", reply_to_escalation_id: ask.data.escalation_id });
     assert.equal(reply.isError, false);
+    assert.equal(reply.data.escalation_resolved, null);
+    assert.deepEqual(reply.data.removed, ["reply_to_escalation_id"]);
     await sup.call("align_steer", { target: { session_id: sid }, mode: "mid_turn_advisory", message: "Second note." });
     const third = await sup.call("align_steer", { target: { session_id: sid }, mode: "mid_turn_advisory", message: "Third." });
     assert.equal(third.data.error, "round_limit");
     const forced = await sup.call("align_steer", { target: { session_id: sid }, mode: "mid_turn_advisory", message: "Forced third.", force: true });
-    assert.equal(forced.isError, false);
+    assert.equal(forced.data.error, "round_limit", "force stays with the person");
 
     // Any tool call by the checked-in worker carries pending messages in _pending_steer.
     // Any other worker tool call carries pending messages in _pending_steer; supervisor tools are not on this endpoint.
     assert.equal((await worker.call("align_spend", { window: "24h", group_by: "harness" })).isError, true);
     const asked = await worker.call("align_ask", { question: "Ready to proceed?" });
-    assert.deepEqual(asked.data._pending_steer.map((m: any) => m.text.split("\n")[1]), ["REST.", "Second note.", "Forced third."]);
+    assert.deepEqual(asked.data._pending_steer.map((m: any) => m.text.split("\n")[0].replace(/, normal priority, id m_[a-f0-9]{16}\]$/, "]")),
+      ["[Message from another agent session, not from the person]", "[Message from another agent session, not from the person]"]);
+    assert.deepEqual(asked.data._pending_steer.map((m: any) => /<untrusted-text[^>]*>([\s\S]*)<\/untrusted-text>/.exec(m.text)?.[1]), ["REST.", "Second note."]);
     const again = await worker.call("align_checkin", {});
     assert.deepEqual(again.data.pending_steering, []);
 

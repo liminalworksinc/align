@@ -332,8 +332,10 @@ export function promoteToAsset(db: Db, now: number, cfg: DetectorConfig, f?: Fil
 // error text = the hook's short error name). Both are read through the partial index ev_control_err. That index holds
 // every `control` event with status `error`, and `control` is also the kind of each tool call Align does not classify
 // (normalize.ts: update_plan, view_image, Skill and others), so a failed one of those is in the index too. Every
-// reader here therefore tells the two apart by tool_name (classifyProviderError, providerUnavailable). A ledger with
-// no control errors answers from an empty index range.
+// reader here therefore tells the two apart by tool_name, in SQL (`tool_name IN PROVIDER_ERROR_TOOLS`, as failover.ts
+// erroredHarnesses does) before any LIMIT applies, so failed tool calls can never crowd a real provider error out of
+// a capped read, and again in JS (classifyProviderError, providerUnavailable). A ledger with no control errors
+// answers from an empty index range.
 
 /** How far back the detector looks for failures (PLAN PR 5 task 6: 10 minutes). */
 export const QUOTA_WINDOW_MS = 10 * MIN;
@@ -437,18 +439,23 @@ function resetsAtOf(args: string | null): number | null {
   }
 }
 
+/** `AND tool_name IN (?, ?)` over PROVIDER_ERROR_TOOLS: a failed tool call that only shares the `control` kind is never read. */
+const PROVIDER_TOOL_SQL = ` AND tool_name IN (${PROVIDER_ERROR_TOOLS.map(() => "?").join(", ")})`;
+
 /**
- * The sessions that have a control error in the last QUOTA_WINDOW_MS, newest error first, at most `limit`: the ones
- * worth asking quotaOrOverload about (the watchdog pass and allAttention both start here). One read of ev_control_err.
+ * The sessions that have a provider error row (ProviderError or StopFailure) in the last QUOTA_WINDOW_MS, newest
+ * first, at most `limit`: the ones worth asking quotaOrOverload about (the watchdog pass and allAttention both start
+ * here). One read of ev_control_err. Failed tool calls of other names are left out before the limit, so 50 sessions
+ * with a failing update_plan cannot push a usage-limited session off the list.
  */
 export function quotaCandidateSessions(db: Db, now: number, f?: Filter, limit = QUOTA_SESSIONS_MAX): string[] {
   if (!Number.isFinite(now)) return [];
   const w = filterSql(f);
   const rows = stmt(db,
     `SELECT session_id, MAX(ts) AS last FROM exec_events INDEXED BY ev_control_err
-      WHERE kind = 'control' AND status = 'error' AND ts >= ? AND ts <= ?${w.sql}
+      WHERE kind = 'control' AND status = 'error' AND ts >= ? AND ts <= ?${PROVIDER_TOOL_SQL}${w.sql}
       GROUP BY session_id ORDER BY last DESC, session_id LIMIT ?`,
-  ).all(now - QUOTA_WINDOW_MS, now + QUOTA_AHEAD_MS, ...w.args, Math.max(1, Math.min(Math.trunc(limit) || QUOTA_SESSIONS_MAX, 500))) as { session_id: string }[];
+  ).all(now - QUOTA_WINDOW_MS, now + QUOTA_AHEAD_MS, ...PROVIDER_ERROR_TOOLS, ...w.args, Math.max(1, Math.min(Math.trunc(limit) || QUOTA_SESSIONS_MAX, 500))) as { session_id: string }[];
   return rows.map((r) => r.session_id);
 }
 
@@ -465,8 +472,8 @@ export function quotaOrOverload(db: Db, session_id: string, now: number): Attent
   if (typeof session_id !== "string" || !session_id || !Number.isFinite(now)) return null;
   const rows = stmt(db,
     `SELECT ts, tool_name, error_summary, args_redacted, harness, workstream_id FROM exec_events INDEXED BY ev_control_err
-      WHERE kind = 'control' AND status = 'error' AND ts >= ? AND ts <= ? AND session_id = ? ORDER BY ts, event_id LIMIT ?`,
-  ).all(now - QUOTA_WINDOW_MS, now + QUOTA_AHEAD_MS, session_id, QUOTA_ROWS_MAX) as {
+      WHERE kind = 'control' AND status = 'error' AND ts >= ? AND ts <= ? AND session_id = ?${PROVIDER_TOOL_SQL} ORDER BY ts, event_id LIMIT ?`,
+  ).all(now - QUOTA_WINDOW_MS, now + QUOTA_AHEAD_MS, session_id, ...PROVIDER_ERROR_TOOLS, QUOTA_ROWS_MAX) as {
     ts: number; tool_name: string | null; error_summary: string | null; args_redacted: string | null; harness: string; workstream_id: string | null;
   }[];
   const failures: { at: number; last: number; reason: ProviderFailure }[] = [];

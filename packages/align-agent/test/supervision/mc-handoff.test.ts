@@ -708,6 +708,26 @@ test("PR 4: receipts are the mission's newest three ledger rows of the window (l
   assert.match(b.md, /- Sends and pushes: github pr sent at \d\d:\d\d; email pending approval at \d\d:\d\d; email pending approval at \d\d:\d\d; targets in the repo_and_logs block\./);
 });
 
+test("R2-40: receipts are chosen, ordered and dated by outcome time: a send held before the window and sent inside it is listed at its send time", () => {
+  const { db } = tmpDb();
+  const m = missionWith(db);
+  edit(db, m, m.ids[0], "src/a.ts", T - 10 * MIN);
+  const sent = { status: "sent", blocked_reason: null, approval_expires_at: null };
+  // Held 25 hours ago, approved and sent an hour ago: its hold time is before the 24 hour window.
+  seedPendingSend(db, { ...sent, mission_id: m.mission_id, ts: T - 25 * HOUR, updated_at: T - HOUR, recipient_or_target: "held-long@example.test" });
+  // Held 23 hours ago, sent a minute ago: its hold time is older than the three holds below.
+  seedPendingSend(db, { ...sent, mission_id: m.mission_id, ts: T - 23 * HOUR, updated_at: T - MIN, recipient_or_target: "held-day@example.test" });
+  for (const h of [2, 3, 4]) seedPendingSend(db, { mission_id: m.mission_id, ts: T - h * HOUR, recipient_or_target: `waiting${h}@example.test` });
+  // Held 30 hours ago and sent 25 hours ago: its outcome is before the window.
+  seedPendingSend(db, { ...sent, mission_id: m.mission_id, ts: T - 30 * HOUR, updated_at: T - 25 * HOUR, recipient_or_target: "old-send@example.test" });
+  const r = parse(buildHandoff(db, m.mission_id, T)!.json).source_verified.receipts;
+  assert.deepEqual(r.map((x) => [x.to, x.status, x.at]), [
+    ["held-day@example.test", "sent", new Date(T - MIN).toISOString()],
+    ["held-long@example.test", "sent", new Date(T - HOUR).toISOString()],
+    ["waiting2@example.test", "pending_approval", new Date(T - 2 * HOUR).toISOString()],
+  ]);
+});
+
 test("PR 4: verified lanes stay in the constraints beside active ones; landed and dropped lanes leave", () => {
   const { db } = tmpDb();
   const m = missionWith(db);
