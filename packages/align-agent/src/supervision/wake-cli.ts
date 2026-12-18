@@ -1,5 +1,5 @@
 import http from "node:http";
-import { isPrivateSocket } from "./endpoint.ts";
+import { isPrivateSocket, requestOptions } from "./endpoint.ts";
 import type { Receipt } from "./engine/wake.ts";
 
 export async function wakeMessage(socketPath: string, args: string[]): Promise<Receipt> {
@@ -9,7 +9,7 @@ export async function wakeMessage(socketPath: string, args: string[]): Promise<R
   if (!isPrivateSocket(socketPath)) throw new Error("Start the local supervisor with --wake first.");
   return new Promise<Receipt>((resolve, reject) => {
     const request = http.request({
-      socketPath, method: "POST", path: "/wake/" + args[0], signal: AbortSignal.timeout(75_000),
+      ...requestOptions(socketPath), method: "POST", path: "/wake/" + args[0], signal: AbortSignal.timeout(75_000),
     }, (response) => {
       let raw = "";
       response.setEncoding("utf8");
@@ -44,7 +44,7 @@ export async function wakeMessage(socketPath: string, args: string[]): Promise<R
 export async function supervisorSteering(socketPath: string): Promise<boolean | null> {
   if (!isPrivateSocket(socketPath)) return null;
   return new Promise<boolean | null>((resolve) => {
-    const request = http.request({ socketPath, method: "GET", path: "/health", signal: AbortSignal.timeout(2_000) }, (response) => {
+    const request = http.request({ ...requestOptions(socketPath), method: "GET", path: "/health", signal: AbortSignal.timeout(2_000) }, (response) => {
       let raw = "";
       response.setEncoding("utf8");
       response.on("data", (chunk: string) => {

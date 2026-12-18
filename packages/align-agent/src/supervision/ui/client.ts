@@ -7,17 +7,20 @@
 // time limit (code ETIMEDOUT), a reply over 64 KB, and a reply cut off part way (code ECONNRESET, with plain words:
 // Node destroys such a reply with its own ECONNRESET "aborted" error, which is kept as the cause). If a reply ever
 // closed with neither an end nor an error, the time limit would still settle the request. No request carries an
-// Origin header, because the private socket refuses any request that has one (daemon.ts:317).
+// Origin header, because the private socket refuses any request that has one (daemon.ts:525).
 //
 // Before any request on a socket path or pipe name, the endpoint must pass isPrivateEndpoint, the same check the hook
-// clients make (workspace-hook.ts:32 and :104, wake-cli.ts:9): on macOS and Linux a socket owned by this user with no
-// group or other bits, on Windows only Align's exact pipe shape. Anything else (a missing socket, a socket other users
-// can open, the Windows "unset" name another user could have created) rejects with code ENOENT, which callers show as
-// "the background service is not running", and no connection is made. A port number (the TCP test daemon) is not
-// checked.
+// clients make (workspace-hook.ts:86 and :174, wake-cli.ts:9 and :45, through endpoint.ts isPrivateSocket): on macOS
+// and Linux a socket owned by this user with no group or other bits, on Windows only Align's exact pipe shape.
+// Anything else (a missing socket, a socket other users can open, the Windows "unset" name another user could have
+// created) rejects with code ENOENT, which callers show as "the background service is not running", and no connection
+// is made. A port number (the TCP test daemon) is not checked. On a Windows pipe the connection then runs the D40 proof
+// (platform/ipc.ts) before any request byte is sent: a pipe whose holder does not prove it holds this home's salt
+// rejects with code ECONNREFUSED (and a `proof` field), the same "not running" path; the proof gets at most 1 s of the
+// request's time limit.
 import http from "node:http";
 import { requestOptions, type Endpoint } from "../endpoint.ts";
-import { isPrivateEndpoint } from "../platform/ipc.ts";
+import { IPC_PROOF_CLI_TIMEOUT_MS, isPrivateEndpoint } from "../platform/ipc.ts";
 
 export interface UiClient {
   get(path: string): Promise<{ status: number; json: any }>;
@@ -27,7 +30,7 @@ export interface UiClient {
 const DEFAULT_TIMEOUT_MS = 2_000;
 /** The longest delay setTimeout takes. Node runs a timer with a longer delay after 1 ms instead (TimeoutOverflowWarning). */
 const MAX_TIMER_MS = 2_147_483_647;
-/** Same reply cap as the hook client (workspace-hook.ts:6) and `align supervise wake` (wake-cli.ts:18). */
+/** Same reply cap as the hook client (workspace-hook.ts:10) and `align supervise wake` (wake-cli.ts:18). */
 const MAX_REPLY = 64 * 1024;
 
 /** What a caller shows when align-d's reply stops part way, for example because align-d stopped while answering. */
@@ -72,12 +75,14 @@ function exchange(endpoint: Endpoint, timeoutMs: number, method: "GET" | "POST",
 
     const req = http.request(
       {
-        ...requestOptions(endpoint),
+        // A new connection per request: a pooled keep-alive connection the service already closed would fail the next
+        // poll with ECONNRESET, and over a local socket a fresh connection costs almost nothing. On a Windows pipe
+        // requestOptions brings its own agent (one connection per request, after the D40 proof), which must win over
+        // `agent: false`: with `agent: false` Node would connect without the proof. So `agent: false` comes first.
+        agent: false,
+        ...requestOptions(endpoint, { proofTimeoutMs: Math.min(timeoutMs, IPC_PROOF_CLI_TIMEOUT_MS) }),
         method,
         path,
-        // A new connection per request: a pooled keep-alive connection the service already closed would fail the next
-        // poll with ECONNRESET, and over a local socket a fresh connection costs almost nothing.
-        agent: false,
         headers: data
           ? { accept: "application/json", "content-type": "application/json", "content-length": data.length }
           : { accept: "application/json" },

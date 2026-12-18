@@ -14,8 +14,8 @@
 //     refused before anything is asked or written), the two tokens, the two Slack checks, then the approval window,
 //     which names the workspace, the channel and the approvers. An approval is asked only for settings that are
 //     ready to be saved; when the file then cannot be written, the approval is revoked. A new setup revokes every
-//     earlier one. On Windows, where Align has no approval key and its background service does not run yet, setup
-//     is refused (D21).
+//     earlier one. On Windows, where Align has no approval key, setup is refused (D21). status and test ask the
+//     background service there as elsewhere, over its named pipe (PR 6).
 //   - The two tokens are typed at a prompt that does not show them. They are never taken from the command line or
 //     the environment, never printed, and never part of an error. Their shape is checked before Slack is asked
 //     anything; then Slack is asked twice, each call with one token: auth.test (the bot token; gives the workspace)
@@ -30,13 +30,12 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { openDb } from "./db/open.ts";
-import { isPrivateSocket } from "./endpoint.ts";
+import { isPrivateSocket, requestOptions } from "./endpoint.ts";
 import {
   bindConfirmation, confirmCli, confirmPreflight, relaxWhat, revokeBoundConfirmationsWithPrefix, revokeConfirmation, v3ApprovalPort, v3ProofVerifier,
   type ApprovalPort, type ProofVerifier, type RelaxRequest,
 } from "./engine/confirm.ts";
 import { redactSecrets, stripUnsafeText } from "./engine/text-checks.ts";
-import { serviceRunsOn } from "./lock-refusal.ts";
 import { parseOptions } from "./mc-cli.ts";
 import { McStop, requirePersonFor } from "./mc-person.ts";
 import { layout } from "./paths.ts";
@@ -93,7 +92,6 @@ export const SLACK_APP_STEPS = `In your Slack app's settings (api.slack.com/apps
 export const SETUP_DONE_TEXT = "Slack is set up. Align picks this up within a minute. Run `align remote slack test` to try a button.";
 /** Printed (exit 1) when nothing answers at the service's socket. */
 export const SERVICE_DOWN_TEXT = "The Align background service is not running. Start it with `align supervise up`.";
-export const SERVICE_WINDOWS_TEXT = "Align's background service does not run on Windows yet, so there is nothing to ask.";
 /** Why a running service has no watches, alerts or Slack remote, and what to do. The two causes cannot be told apart from outside. */
 export const SERVICE_WITHOUT_MC_HINT =
   "It is an earlier version, or it was started with --no-mission-control or ALIGN_MISSION_CONTROL=0. Stop it and start it again with `align supervise up`.";
@@ -154,7 +152,8 @@ function preflightRequest(channel: string): RelaxRequest {
 
 function socketRequest(socket: string, method: "GET" | "POST", route: string, timeoutMs: number): Promise<{ status: number; body: unknown }> {
   return new Promise((resolve, reject) => {
-    const request = http.request({ socketPath: socket, method, path: route, signal: AbortSignal.timeout(timeoutMs) }, (response) => {
+    // { socketPath } on macOS and Linux; on Windows the pipe agent that runs the D40 proof before this request is sent.
+    const request = http.request({ ...requestOptions(socket), method, path: route, signal: AbortSignal.timeout(timeoutMs) }, (response) => {
       let raw = "";
       response.setEncoding("utf8");
       response.on("data", (chunk: string) => {
@@ -399,10 +398,6 @@ async function statusCommand(r: Run, args: readonly string[]): Promise<number> {
     // names none can be told apart here.
     else if (cfg.proof_id === null) r.out(`Approval: none. ${SLACK_SETUP_UNCONFIRMED_TEXT}`);
   }
-  if (!serviceRunsOn(r.platform)) {
-    r.out("Background service: does not run on Windows yet, so nothing is sent to Slack from this computer.");
-    return 0;
-  }
   let health: unknown = null;
   try {
     health = await (r.deps.health ?? daemonHealth)(r.socket);
@@ -428,7 +423,6 @@ async function statusCommand(r: Run, args: readonly string[]): Promise<number> {
 
 async function testCommand(r: Run, args: readonly string[]): Promise<number> {
   if (args.length) usage("align remote slack test takes no arguments.");
-  if (!serviceRunsOn(r.platform)) throw new McStop(SERVICE_WINDOWS_TEXT, 1);
   let answer: { status: number; body: unknown };
   try {
     answer = await (r.deps.post ?? daemonPost)(r.socket, "/remote/test");

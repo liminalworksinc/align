@@ -1133,11 +1133,12 @@ function recipientCut(full: string): { recipient_cut?: true } {
   return typeof full === "string" && oneLine(full, RECIPIENT_MAX + 1).length > RECIPIENT_MAX ? { recipient_cut: true } : {};
 }
 
-/** Where a call's folder shows in its recipient: git pushes and gh calls name the repository through it. */
+/** Where a call's folder shows in its recipient: git pushes, gh calls and align --post-pr name the repository through it. */
 function withFolder(f: Found, folder: string | null): string {
   if (!folder) return f.recipient;
   const shown = maskUser(folder);
   if (f.tool === "gh" && f.recipient.includes("this repository")) return f.recipient.replace("this repository", `the repository in ${shown}`);
+  if (f.tool === "align" && f.recipient.includes("the repository in this folder")) return f.recipient.replace("this folder", shown);
   if (f.source === "git" || f.tool === "gh") return `${f.recipient} in ${shown}`;
   if (f.channel === "package_registry" || f.channel === "deploy") return `${f.recipient} from ${shown}`;
   return f.recipient;
@@ -1499,6 +1500,41 @@ function ghCalls(argv: readonly string[], args: string[], c: Cmd, env: readonly 
     ...common, class: "send", channel: "github_pr", operation: `api_${method.toLowerCase()}`, recipient: endpoint || "api.github.com",
     subject: `gh api ${method} ${endpoint}`.trim(), texts: [...fieldTexts, input === null ? null : read("--input", input)], confidence: "low",
   }]);
+}
+
+/** Programs that run a script; `node <dir>/cli.js ...` is the align CLI when the script is named cli or align. */
+const ALIGN_RUNNERS: ReadonlySet<string> = new Set(["node", "bun", "tsx", "deno"]);
+const ALIGN_SCRIPT = /^(?:cli|align)(?:\.[cm]?[jt]s)?$/;
+
+/**
+ * `align update ... --post-pr <n>` and `align audit ... --post-pr <n>` (PLAN PR 6 task 4): Align's own CLI posting a
+ * receipt as a comment on a GitHub pull request from the person's GitHub account. The command word is the first word
+ * that is not an option; `--post-pr` counts with one or two dashes, with its value inline or next. The comment's text
+ * is built by the command when it runs, so it is not on the command line: it is named in args.unread, and a boundary
+ * that scans outbound text holds the call. The CLI itself asks for the person and their approval key before it posts.
+ */
+function alignCalls(argv: readonly string[], args: readonly string[]): Found[] {
+  const at = args.findIndex((a) => !a.startsWith("-") || a === "-");
+  const sub = at < 0 ? "" : args[at];
+  if (sub !== "update" && sub !== "audit") return [];
+  const rest = args.slice(at + 1);
+  let pr: string | null = null;
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (!a.startsWith("-") || a === "-") continue;
+    const eq = a.indexOf("=");
+    if ((eq > 0 ? a.slice(0, eq) : a).replace(/^--?/, "") !== "post-pr") continue;
+    pr = eq > 0 ? a.slice(eq + 1) : (rest[i + 1] ?? "");
+    break;
+  }
+  if (pr === null) return [];
+  const n = pr.replace(/^#/, "");
+  return [{
+    class: "send", channel: "github_pr", operation: "pr_comment", source: "shell", tool: "align",
+    recipient: /^\d{1,10}$/.test(n) ? `pull request #${n} of the repository in this folder` : "a pull request of the repository in this folder",
+    subject: `Align PR receipt (align ${sub} --post-pr)`, texts: [], args: { argv: [...argv] }, confidence: "high",
+    unread: [`the receipt text align ${sub} builds when it runs`],
+  }];
 }
 
 // Package publishing: program, the subcommand words that publish, and options that take a value before them.
@@ -1870,6 +1906,13 @@ function classifyProgram(c: Cmd, name: string, args: string[], env: readonly str
     return found.map((f) => ({ ...f, folder: at.dir, folderText: at.text }));
   }
   if (name === "gh") return ghCalls(argv, args, c, env);
+  if (name === "align" || name === "align-agent") return alignCalls(argv, args);
+  if (ALIGN_RUNNERS.has(name)) {
+    // The script is the first word named cli or align (cli.js, align.mjs, cli.ts ...); runner options may come first.
+    const at = args.findIndex((a) => !a.startsWith("-") && ALIGN_SCRIPT.test(progName(a)));
+    const found = at >= 0 ? alignCalls(argv, args.slice(at + 1)) : [];
+    if (found.length) return found;
+  }
   if (PS_HTTP.has(name) || ((name === "curl" || name === "wget") && args.some((a) => PS_STYLE.test(a)))) return psHttpCalls(name, argv, args);
   if (name === "send-mailmessage") return psMailCalls(argv, args);
   if (name === "curl") return curlCalls(argv, args, c);
@@ -1882,7 +1925,8 @@ function classifyProgram(c: Cmd, name: string, args: string[], env: readonly str
  * The outbound calls in one shell command line: git push (remote, branch and force read per refspec), git
  * send-email, gh pr/issue/release/repo/gist/api writes, package publishing, deploys, cloud machine creation, curl and
  * wget writes to a host other than this machine (PowerShell Invoke-RestMethod, Invoke-WebRequest and their curl and
- * wget aliases too), mail programs and Send-MailMessage. A dry run is not outbound (`--dry-run=false` is). Commands
+ * wget aliases too), mail programs and Send-MailMessage, and Align's own `align update|audit ... --post-pr <n>` (a
+ * pull request comment, github_pr / pr_comment). A dry run is not outbound (`--dry-run=false` is). Commands
  * inside `$(...)` count; wrappers that run another shell or interpreter (`bash -c`, `script`, `tmux send-keys`) are
  * not looked into here: pass each nestedCommands text too. `cwd` is the folder the command line starts in (the hook's
  * cwd); `cd`, `pushd` and `git -C` move it, and each call's args carry the folder it runs in, so an approval for a push

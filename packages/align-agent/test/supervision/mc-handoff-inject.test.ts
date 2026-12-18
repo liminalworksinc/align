@@ -73,6 +73,7 @@ interface Harness {
   ack(token: string): Promise<number>;
   /** Mission mode on (a person's signed enable, as align-d verifies it) or off. */
   mission(on: boolean): Promise<void>;
+  stop(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -95,10 +96,13 @@ async function harness(t: test.TestContext, over: Parameters<typeof startDaemon>
       if (on) await enableMissionAsPerson(h.home);
       else setMissionMode(h.home, false, Date.now());
     },
-    async close() {
+    async stop() {
       if (closed) return;
       closed = true;
       await d.close();
+    },
+    async close() {
+      await h.stop();
       fs.rmSync(base, { recursive: true, force: true });
     },
   };
@@ -261,7 +265,10 @@ test("a compacted session gets the newer packet again, and compaction_count coun
   await claudeWork(h, "claude-d", repo.main, ["src/relay.ts"]);
   refresh(h);
   const first = await h.hook("codex", "SessionStart", codexStart("codex-d", repo.main));
-  assert.equal(await h.ack(first.offer.token), 200);
+  const retryKey = "67caad0e-49ae-4132-b490-4bf882ffff91";
+  const recordedAt = Date.now();
+  const firstAck = (at: number) => h.d.ctx.handoff.acknowledge(h.db, first.offer.token, at, retryKey);
+  assert.equal(firstAck(recordedAt), true);
   const firstSha = handoffSha(h, "codex-d");
 
   await claudeWork(h, "claude-d", repo.main, ["src/backoff.ts"]);
@@ -274,7 +281,9 @@ test("a compacted session gets the newer packet again, and compaction_count coun
   assertHandoffText(compacted.offer.text);
   assert.equal(compacted.offer.text, newer.packet_md);
   assert.equal((h.db.prepare("SELECT compaction_count FROM sessions WHERE session_id = ?").get("codex-d") as { compaction_count: number }).compaction_count, 1);
+  assert.equal(firstAck(Date.now()), true, "the earlier receipt remains valid until the new commit");
   assert.equal(await h.ack(compacted.offer.token), 200);
+  assert.equal(firstAck(Date.now()), false, "an unkeyed commit supersedes the earlier receipt");
   assert.equal(handoffSha(h, "codex-d"), newer.packet_sha256);
   assert.equal(handoffEvents(h, "codex-d"), 2);
 });
@@ -528,5 +537,47 @@ test("peerDeliveryOn: peer text goes out outside observation mode, and in it onl
   ];
   for (const [observeOnly, steering, missionOn, delivers] of table) {
     assert.equal(peerDeliveryOn(observeOnly, steering, missionOn), delivers, JSON.stringify({ observeOnly, steering, missionOn }));
+  }
+});
+
+test("a lost handoff reply can be recovered only by the same request after a restart", posixOnly, async (t) => {
+  const h = await harness(t);
+  await h.mission(true);
+  const repo = repoIn(h);
+  await claudeWork(h, "writer", repo.main, ["src/relay.ts"]);
+  refresh(h);
+  const { offer } = await h.hook("codex", "SessionStart", codexStart("reader", repo.main));
+  assert.ok(offer);
+  const route = "/steering/ack/" + offer.token;
+  const headers = { "x-align-retry-key": "03cde80b-0b6f-408e-aa6b-82308220bffb" };
+  const count = (db: Db) => Number(db.prepare("SELECT COUNT(*) AS n FROM session_steering_history WHERE session_id = 'reader'").get()?.n);
+  const before = count(h.db);
+  assert.equal((await post(h.socket, route, {}, headers)).status, 200);
+  // Discard that reply. No in-memory reservation survives a daemon restart.
+  const home = h.home;
+  await h.stop();
+  const restarted = await startDaemon({ home, workers: false, privateSocket: true, wake: null });
+  try {
+    const socket = restarted.socketPath!;
+    assert.equal((await post(socket, route, {})).status, 404);
+    assert.equal((await post(socket, route, {}, { "x-align-retry-key": "c03046bc-9992-43a8-9054-d900b677ff5e" })).status, 404);
+    assert.equal((await post(socket, route, {}, headers)).status, 200);
+    const db = restarted.ctx.db;
+    assert.equal(count(db), before + 1);
+    assert.equal(handoffEvents({ db }, "reader"), 1);
+    const row = db.prepare("SELECT handoff_at FROM sessions WHERE session_id = 'reader'").get();
+    const at = Number(row?.handoff_at);
+    const retryAt = (offset: number) =>
+      restarted.ctx.handoff.acknowledge(db, offer.token, at + offset, headers["x-align-retry-key"]);
+    assert.equal(retryAt(-1), false);
+    assert.equal(retryAt(0), true);
+    assert.equal(retryAt(59_999), true);
+    assert.equal(retryAt(60_000), false);
+    assert.equal(count(db), before + 1);
+    assert.equal(handoffEvents({ db }, "reader"), 1);
+    db.exec("UPDATE sessions SET handoff_at = 0 WHERE session_id = 'reader'");
+    assert.equal((await post(socket, route, {}, headers)).status, 404);
+  } finally {
+    await restarted.close();
   }
 });

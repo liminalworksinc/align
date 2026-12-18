@@ -8,7 +8,6 @@
 // not check in time is refused, never let through. A Stop of the main agent asks align-d for the Proof Gate's answer
 // (x-align-mission: 1) and waits up to MISSION_STOP_TIMEOUT_MS for it; with no answer in time the stop goes through.
 import fs from "node:fs";
-import path from "node:path";
 import { resolveHotAdapter } from "./adapters/hot.ts";
 import type { CanonicalHookEvent, FormattedHookResponse, HookDecision } from "./adapters/types.ts";
 import { alignHomeForHook, layout, localId } from "./shared/layout.ts";
@@ -33,6 +32,7 @@ import { MIN_NODE, unsupportedNode } from "./node-version.ts";
 import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, blockRuleWaitMs, inputFolders, uncheckedOnOldNode } from "./supervision/block-rules.ts";
 import { defaultSupervisionHome, FALLBACK_TEXT, LOCKED_OBSERVATION_TIMEOUT_MS, lockMirrorPresent, offlineRefusal } from "./supervision/lock-refusal.ts";
 import { localPauseReason } from "./supervision/pause.ts";
+import { ipcEndpoint, isAlignPipe } from "./supervision/platform/ipc.ts";
 import { gateArmed, recordedSupervisionHome } from "./supervision/v3/armed.ts";
 import type { HookDenial, SteeringOffer } from "./supervision/workspace-hook.ts";
 
@@ -76,9 +76,14 @@ const startedAt = performance.now();
 /** The offline lock check, once offlineLockDenial loaded it (failure() then reads the mirror the way it does). */
 let lockCheck: typeof import("./supervision/mission-lock.ts") | undefined;
 
+/**
+ * align-d's endpoint for this supervision home, or undefined when align-d cannot be there: on macOS and Linux the
+ * socket file is missing; on Windows the home has no usable ipc-salt, so ipcEndpoint gave the "unset" name, which is
+ * never listened on (a pipe is not a file, so there is nothing to look for; the D40 proof settles who answers).
+ */
 function supervisionSocket(): string | undefined {
-  const socketPath = path.join(supervisionHome, "supervise.sock");
-  if (fs.existsSync(socketPath)) return socketPath;
+  const p = ipcEndpoint(supervisionHome, process.platform);
+  if (process.platform === "win32" ? isAlignPipe(p) : fs.existsSync(p)) return p;
 }
 
 function deniedByWorkspace(out: HookOutput): boolean {

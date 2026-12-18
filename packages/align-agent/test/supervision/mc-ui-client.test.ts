@@ -9,7 +9,8 @@ import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
-import { PIPE_PREFIX } from "../../src/supervision/platform/ipc.ts";
+import crypto from "node:crypto";
+import { PIPE_PREFIX, ensureIpcSalt, ipcEndpoint, listenIpc } from "../../src/supervision/platform/ipc.ts";
 import { uiClient } from "../../src/supervision/ui/client.ts";
 
 const posixOnly = { skip: process.platform === "win32" ? "Unix sockets are POSIX only (no Windows runner)" : false };
@@ -387,6 +388,55 @@ test("on Windows only Align's exact pipe shape reaches a request; every other na
   assert.equal(requests.mock.callCount(), 1, "the exact shape is tried once");
   assert.equal((requests.mock.calls[0].arguments[0] as http.RequestOptions).socketPath, pipe);
   assert.equal(seen.length, before, "no test server saw anything");
+});
+
+test("on Windows the pipe's holder must pass the D40 proof: align-d behind listenIpc answers; a squatter gets only the nonce and the client says not running", posixOnly, async (t) => {
+  // The pipe name is redirected to a Unix socket under /tmp (net.createConnection and the server's listen are the only
+  // calls replaced), and the host platform is set to win32 so the client takes its Windows branch.
+  const home = fs.mkdtempSync("/tmp/align-mc-");
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  ensureIpcSalt(home, { secureFile: () => {} });
+  const pipe = ipcEndpoint(home, "win32");
+  const alignSock = path.join(home, "a.sock");
+  const squatSock = path.join(home, "s.sock");
+  let target = alignSock;
+  const realConnect = net.createConnection;
+  t.mock.method(net, "createConnection", ((p: unknown, ...rest: unknown[]) => (realConnect as (...a: unknown[]) => net.Socket).call(net, p === pipe ? target : p, ...rest)) as typeof net.createConnection);
+  const alignD = http.createServer(handler);
+  servers.push(alignD);
+  (alignD as unknown as { listen: (p: string, cb: () => void) => void }).listen = (_p, cb) => {
+    net.Server.prototype.listen.call(alignD, alignSock, cb);
+  };
+  await listenIpc(alignD, pipe, "win32");
+  const got: Buffer[] = [];
+  const squatter = net.createServer((sock) => {
+    sock.on("error", () => {});
+    sock.on("data", (d: Buffer) => {
+      got.push(d);
+      if (Buffer.concat(got).length >= 32) sock.write(crypto.randomBytes(32));
+    });
+  });
+  await new Promise<void>((resolve) => squatter.listen(squatSock, resolve));
+  t.after(() => new Promise<void>((resolve) => squatter.close(() => resolve())));
+
+  const real = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...real, value: "win32" });
+  try {
+    assert.deepEqual(await uiClient(pipe).get("/ui/state"), { status: 200, json: { v: 1, missions: [{ title: "relay-refactor" }] } });
+    assert.deepEqual(await uiClient(pipe).post("/ui/echo", { synthetic: true }), { status: 200, json: { ok: true } });
+    target = squatSock;
+    const before = seen.length;
+    await assert.rejects(uiClient(pipe).post("/ui/echo", { secret: "synthetic-secret" }), (err: NodeJS.ErrnoException & { proof?: string }) => {
+      assert.equal(err.code, "ECONNREFUSED");
+      assert.equal(err.proof, "wrong");
+      return true;
+    });
+    assert.equal(Buffer.concat(got).length, 32, "the squatter received the nonce and nothing else");
+    assert.doesNotMatch(Buffer.concat(got).toString("latin1"), /synthetic-secret|POST/);
+    assert.equal(seen.length, before);
+  } finally {
+    Object.defineProperty(process, "platform", real);
+  }
 });
 
 test("a path that does not start with / or a body that is not JSON rejects without a request", async () => {

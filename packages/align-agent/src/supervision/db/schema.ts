@@ -703,6 +703,7 @@ export const ADDED_COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "sessions", column: "paused_by", ddl: "ALTER TABLE sessions ADD COLUMN paused_by TEXT CHECK (paused_by IS NULL OR paused_by IN ('human_cli','human_ui','human_remote','agent_mcp','agent_cli','auto_policy'))" },
   { table: "mailbox_messages", column: "origin", ddl: "ALTER TABLE mailbox_messages ADD COLUMN origin TEXT CHECK (origin IS NULL OR origin IN ('agent_peer'))" },
   { table: "sessions", column: "handoff_sha", ddl: "ALTER TABLE sessions ADD COLUMN handoff_sha TEXT" },
+  { table: "sessions", column: "handoff_retry_hash", ddl: "ALTER TABLE sessions ADD COLUMN handoff_retry_hash TEXT" },
   { table: "sessions", column: "handoff_at", ddl: "ALTER TABLE sessions ADD COLUMN handoff_at INTEGER" },
   { table: "sessions", column: "proof_gate_retries", ddl: "ALTER TABLE sessions ADD COLUMN proof_gate_retries INTEGER NOT NULL DEFAULT 0" },
   { table: "sessions", column: "proof_gate_state", ddl: "ALTER TABLE sessions ADD COLUMN proof_gate_state TEXT" },
@@ -720,6 +721,7 @@ export const ADDED_COLUMNS: { table: string; column: string; ddl: string }[] = [
 
 /** Indexes over added columns; created after the migration so older databases get them too. */
 export const POST_MIGRATION = `
+CREATE UNIQUE INDEX IF NOT EXISTS sessions_handoff_retry ON sessions(handoff_retry_hash) WHERE handoff_retry_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS spans_milestone ON exec_spans(milestone_at) WHERE milestone_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS sessions_idle_since ON sessions(idle_since) WHERE idle_since IS NOT NULL;
 CREATE INDEX IF NOT EXISTS mailbox_delivered ON mailbox_messages(delivered_at) WHERE delivered_at IS NOT NULL;

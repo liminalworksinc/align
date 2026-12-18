@@ -347,7 +347,11 @@ test("confirmCli names the command in its refusals", async () => {
     [{ kind: "fleet_resume", what: relaxWhat("fleet_resume", { scope: "resume_all", paused_sha256: "e".repeat(64) }), statement: "s" }, "align fleet resume-all"],
     [{ kind: "cli_override", what: relaxWhat("cli_override", { command: "mission_enable", target: "synthetic/repo", sha256: "f".repeat(64) }), statement: "s" }, "align mission enable"],
     [{ kind: "cli_override", what: relaxWhat("cli_override", { command: "supervise_install_change", target: "/synthetic/home", sha256: "f".repeat(64) }), statement: "s" }, "align supervise install"],
-    [{ kind: "cli_override", what: relaxWhat("cli_override", { command: "clean_caches", target: "/synthetic/cache", sha256: "f".repeat(64) }), statement: "s" }, "This command"],
+    // A command with no label falls back to plain words.
+    [{ kind: "cli_override", what: relaxWhat("cli_override", { command: "synthetic_unlabelled", target: "/synthetic/cache", sha256: "f".repeat(64) }), statement: "s" }, "This command"],
+    // PR 6 task 14: deleting cache folders and archiving finished folders.
+    [{ kind: "cli_override", what: relaxWhat("cli_override", { command: "clean_caches", target: "2 folders", sha256: "f".repeat(64) }), statement: "s" }, "align clean --caches"],
+    [{ kind: "cli_override", what: relaxWhat("cli_override", { command: "clean_archive", target: "/synthetic/archive", sha256: "f".repeat(64) }), statement: "s" }, "align clean --archive-to"],
     // PR 5: setting up the phone remote, and letting Align switch a mission's harness without asking.
     [{ kind: "cli_override", what: relaxWhat("cli_override", { command: "remote_setup", target: "C0TEST0001", sha256: "f".repeat(64) }), statement: "s" }, "align remote slack setup"],
     [{ kind: "cli_override", what: relaxWhat("cli_override", { command: "failover_auto_on", target: "ms_0000aaaa0000aaaa", sha256: "f".repeat(64) }), statement: "s" }, "align mission failover --auto on"],

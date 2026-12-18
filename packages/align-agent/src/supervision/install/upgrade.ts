@@ -4,6 +4,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { loadManifests, renderMcpEntry, type Manifest } from "../adapters/manifest.ts";
 import { layout } from "../paths.ts";
+import { isPrivateDirStat } from "../platform/private-file.ts";
 import { harnessPaths, readRecord, type FileEdit, type InstallRecord } from "./install.ts";
 import { jsonText, sha256File, writeAtomic } from "./fsx.ts";
 import { launchdPlist, serviceFile, systemdUnit, type ServiceSpec } from "./service.ts";
@@ -290,9 +291,12 @@ function current(file: string): string | null {
   return entry ? digest(bytes(file)) : null;
 }
 
-function stopped(home: string): void {
-  const state = layout(home);
-  if (fs.lstatSync(state.socket, { throwIfNoEntry: false })) {
+function stopped(home: string, platform: NodeJS.Platform = process.platform): void {
+  const state = layout(home, platform);
+  // A Windows pipe is not a file to lstat, and this check is synchronous (its caller, retireLegacyRegistrations, is
+  // called without await by supervision/cli.ts), so probeIpc cannot run here. On Windows the PID check below decides;
+  // a legacy install (launchd or systemd) never existed there.
+  if (platform !== "win32" && fs.lstatSync(state.socket, { throwIfNoEntry: false })) {
     throw new Error("Stop the supervision service and remove any stale socket before migrating.");
   }
   if (!fs.lstatSync(state.pidFile, { throwIfNoEntry: false })) return;
@@ -333,7 +337,7 @@ function restorePlan(recovery: Recovery): void {
 /** Retire the recorded legacy installation, preserving its ledger and exact recovery images. */
 export function retireLegacyRegistrations(home: string, env: NodeJS.ProcessEnv): number {
   const dir = fs.lstatSync(home);
-  if (!dir.isDirectory() || (process.getuid && dir.uid !== process.getuid()) || (dir.mode & 0o077)) {
+  if (!isPrivateDirStat(dir, process.platform)) {
     throw new Error("Supervision recovery requires an owned private directory.");
   }
   stopped(home);

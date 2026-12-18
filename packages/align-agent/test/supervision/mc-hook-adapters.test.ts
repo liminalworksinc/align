@@ -24,8 +24,8 @@ import { setMode } from "../../src/supervision/engine/modes.ts";
 import { writeLockMirror } from "../../src/supervision/engine/lock-mirror.ts";
 import { handleHook, isDenyOutput, parseHookInput, type HookInput } from "../../src/supervision/hooks/handler.ts";
 import type { Manifest } from "../../src/supervision/adapters/manifest.ts";
-import { FALLBACK_TEXT, LATE_TEXT, WINDOWS_OFFLINE_TEXT, localMissionDenial, offlineRefusal } from "../../src/supervision/mission-lock.ts";
-import { createObservationPlugin } from "../../src/supervision/opencode-plugin.ts";
+import { FALLBACK_TEXT, LATE_TEXT, localMissionDenial, offlineRefusal } from "../../src/supervision/mission-lock.ts";
+import { alignHomeFromPluginUrl, createObservationPlugin } from "../../src/supervision/opencode-plugin.ts";
 import { LOCKED_OBSERVATION_TIMEOUT_MS, OBSERVATION_TIMEOUT_MS, observeHook, observationTimeout } from "../../src/supervision/workspace-hook.ts";
 import { mcChildEnv } from "./mc-support/no-network.ts";
 import { MC_T0, fakeApprovalPort, fakeVerifier, fakeWorktreeRepo } from "./mc-support/fixtures.ts";
@@ -369,11 +369,10 @@ test("a checked call waits longer for align-d while a lock is mirrored in the ho
   assert.equal(offlineRefusal(CALL_PAUSE_TEXT, true), CALL_PAUSE_TEXT);
   assert.equal(offlineRefusal(null, true), null);
   assert.doesNotMatch(LATE_TEXT, /supervise up/);
-  // Where align-d cannot run (Windows in this build), the refusal does not tell the agent to start it.
-  assert.equal(offlineRefusal(FALLBACK_TEXT, false, "win32"), WINDOWS_OFFLINE_TEXT);
-  assert.equal(offlineRefusal(FALLBACK_TEXT, false, "linux"), FALLBACK_TEXT);
-  assert.equal(offlineRefusal(CALL_PAUSE_TEXT, false, "win32"), CALL_PAUSE_TEXT);
-  assert.doesNotMatch(WINDOWS_OFFLINE_TEXT, /supervise up/);
+  // align-d runs on Windows too (PR 6, over its named pipe), so there is no Windows text: telling the agent to have it
+  // started holds on every platform.
+  assert.equal(offlineRefusal.length, 2, "offlineRefusal takes no platform");
+  assert.match(FALLBACK_TEXT, /supervise up/);
 });
 
 // ---- The clients' offline check (align-d not running) ---------------------------------------------------------------
@@ -772,4 +771,15 @@ test("a stalled align-d under a live lock: the supervision hook (observe and TCP
   assert.equal(jsonOut(tcp).hookSpecificOutput?.permissionDecisionReason, LATE_TEXT);
   assert.equal(adapter.code, 0, adapter.stderr);
   assert.deepEqual(jsonOut(adapter), { decision: "deny", deny: true, reason: LATE_TEXT });
+});
+
+test("the OpenCode plugin finds its Align home from its own file URL on Windows (drive letter, a space) and on POSIX", () => {
+  // URL.pathname would give "/C:/Users/Sample%20User/.align", which is no Windows path.
+  assert.equal(alignHomeFromPluginUrl("file:///C:/Users/Sample%20User/.align/bin/current/opencode-plugin.js", "win32"), "C:\\Users\\Sample User\\.align");
+  assert.equal(alignHomeFromPluginUrl("file:///D:/Profiles/sample/.align/bin/current/supervision/opencode-plugin.js", "win32"), "D:\\Profiles\\sample\\.align");
+  assert.equal(alignHomeFromPluginUrl("file:///Users/sample%20user/.align/bin/current/supervision/opencode-plugin.js", "darwin"), "/Users/sample user/.align");
+  assert.equal(alignHomeFromPluginUrl("file:///home/sample/.align/bin/current/opencode-plugin.js", "linux"), "/home/sample/.align");
+  // Anywhere else (a source checkout, a test run), or a URL that is no file: null, so the default home is used.
+  assert.equal(alignHomeFromPluginUrl("file:///home/sample/src/supervision/opencode-plugin.ts", "linux"), null);
+  assert.equal(alignHomeFromPluginUrl("https://example.test/bin/current/opencode-plugin.js", "linux"), null);
 });

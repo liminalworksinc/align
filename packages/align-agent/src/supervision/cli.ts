@@ -193,6 +193,14 @@ function inside(parent: string, candidate: string): boolean {
   return relative === "" || (!path.isAbsolute(relative) && relative.split(path.sep)[0] !== "..");
 }
 
+/**
+ * The signals that stop `align supervise up` cleanly (close() removes the pid file and closes the ledger). On Windows
+ * also Ctrl+Break (SIGBREAK) and a closed console window, which Node reports as SIGHUP.
+ */
+export function upStopSignals(platform: NodeJS.Platform): NodeJS.Signals[] {
+  return platform === "win32" ? ["SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"] : ["SIGINT", "SIGTERM"];
+}
+
 export function supervisionEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const workspace = resolvePaths(env);
   const directory = physicalPath(path.resolve(env.ALIGN_SUPERVISION_HOME || path.join(workspace.home, ".align-local")));
@@ -323,15 +331,16 @@ async function superviseCommand(argv: string[], parentEnv: NodeJS.ProcessEnv, de
         home: lay.home, env, privateSocket: true, workspaceHome, ingress,
         guardrails: rest.includes("--guardrails"), steering: rest.includes("--steering"), enableWake, ...(wake ? { wake } : {}), missionControl,
       });
-      process.stdout.write("Align supervision is listening at " + lay.socket + "\n");
+      // The endpoint startDaemon listened on: on Windows the pipe name it worked out after ipc-salt existed, which a
+      // layout() taken before the first start would give as the "unset" name.
+      process.stdout.write("Align supervision is listening at " + (d.socketPath ?? lay.socket) + "\n");
       await new Promise<void>((resolve, reject) => {
+        const signals = upStopSignals(process.platform);
         const stop = () => {
-          process.off("SIGINT", stop);
-          process.off("SIGTERM", stop);
+          for (const sig of signals) process.off(sig, stop);
           void d.close().then(resolve, reject);
         };
-        process.once("SIGINT", stop);
-        process.once("SIGTERM", stop);
+        for (const sig of signals) process.once(sig, stop);
       });
       return 0;
     }

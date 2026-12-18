@@ -469,8 +469,9 @@ const KIND_LABELS: Readonly<Record<Exclude<RelaxKind, "fleet_resume" | "cli_over
   boundary_remove: "align boundary remove",
   action_approve: "align approve-action",
 };
-// Only commands whose CLI name exists today are named; the rest read "This command".
-const OVERRIDE_LABELS: Readonly<Partial<Record<CliOverrideCommand, string>>> = {
+// Only commands whose CLI name exists today are named; the rest read "This command". Exported for ui/confirm.ts
+// terminalCommand, which builds the command a person runs from these names rather than a second table.
+export const OVERRIDE_LABELS: Readonly<Partial<Record<CliOverrideCommand, string>>> = {
   mission_enable: "align mission enable",
   supervise_uninstall: "align supervise uninstall",
   supervise_rollback_legacy: "align supervise rollback-legacy",
@@ -484,6 +485,10 @@ const OVERRIDE_LABELS: Readonly<Partial<Record<CliOverrideCommand, string>>> = {
   failover_auto_on: "align mission failover --auto on",
   watch_auto_heal: "align watch add --auto-heal",
   watch_cancel: "align watch cancel",
+  update_post_pr: "align update --post-pr",
+  audit_post_pr: "align audit --post-pr",
+  clean_caches: "align clean --caches",
+  clean_archive: "align clean --archive-to",
 };
 
 /** The command a request is for, as the person typed it, for the person-only and needs-your-key sentences. */

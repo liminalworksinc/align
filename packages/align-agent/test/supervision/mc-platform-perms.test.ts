@@ -12,40 +12,60 @@ import assert from "node:assert/strict";
 import child_process from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { permsFor, systemProgramPath, type RunSync } from "../../src/supervision/platform/perms.ts";
+import { aclReadBackRefusal, checkSupervisionHome, checkSupervisionHomePlace, inspectSupervisionHome, permsFor, systemProgramPath, type PermsPort, type RunSync } from "../../src/supervision/platform/perms.ts";
 import { ensureHome, lockFile } from "../../src/supervision/paths.ts";
+import { localPauseReason, pauseFile } from "../../src/supervision/pause.ts";
+import { isPrivateDirStat, isPrivateFileStat } from "../../src/supervision/platform/private-file.ts";
 import { tmpDir } from "./helpers.ts";
 
 const posixOnly = { skip: process.platform === "win32" ? "mode bits are POSIX only (no Windows runner)" : false };
 const WIN_HOME = "C:\\Users\\sampleuser\\.align-local";
-const ICACLS_ARGS = [WIN_HOME, "/inheritance:r", "/grant:r", "SYNTH\\sampleuser:(OI)(CI)F", "/T", "/Q"];
+// D42: /L so icacls never acts on the target of a link (this argv gained "/L" in PR 6 chunk 2).
+const ICACLS_ARGS = [WIN_HOME, "/inheritance:r", "/grant:r", "SYNTH\\sampleuser:(OI)(CI)F", "/T", "/L", "/Q"];
+/** The D42 read-back: icacls lists the access lists of the home and everything in it (/T), without following a link. */
+const READBACK_ARGS = [WIN_HOME, "/T", "/L"];
+const isReadBack = (args: readonly string[]): boolean => args.length === 3 && args[1] === "/T" && args[2] === "/L";
+const ICACLS_SUMMARY = "Successfully processed 1 files; Failed processing 0 files";
 
-/** A run that records every call and throws unless the call is exactly the expected icacls argv. */
+/**
+ * What icacls prints when it lists home (English Windows, CRLF line ends): the home and the first entry, each further
+ * entry indented under it, a blank line and the summary. Accounts are SYNTHETIC.
+ */
+function readBackOf(home: string, entries: readonly string[] = ["SYNTH\\sampleuser:(OI)(CI)(F)"]): string {
+  const pad = " ".repeat(home.length + 1);
+  return [`${home} ${entries[0]}`, ...entries.slice(1).map((e) => pad + e), "", ICACLS_SUMMARY, ""].join("\r\n");
+}
+
+/**
+ * A run that records every call and throws unless the call is exactly the expected icacls grant (answered with
+ * nothing) or the read-back of the same home (answered with readBackOf that home).
+ */
 function strictRun(expected: readonly unknown[] | null = null): { run: RunSync; calls: [string, string[]][] } {
   const calls: [string, string[]][] = [];
   const run: RunSync = (cmd, args) => {
     calls.push([cmd, [...args]]);
-    if (!expected || cmd !== "icacls" || JSON.stringify(args) !== JSON.stringify(expected)) {
-      throw new Error(`unexpected program in a test: ${cmd} ${JSON.stringify(args)}`);
-    }
+    if (expected && cmd === "icacls" && JSON.stringify(args) === JSON.stringify(expected)) return "";
+    if (expected && cmd === "icacls" && JSON.stringify(args) === JSON.stringify([expected[0], "/T", "/L"])) return readBackOf(String(expected[0]));
+    throw new Error(`unexpected program in a test: ${cmd} ${JSON.stringify(args)}`);
   };
   return { run, calls };
 }
 
 const modeOf = (p: string): number => fs.statSync(p).mode & 0o777;
 
-test("win32 secureHomeAcl runs icacls once with the exact argv and reports ok", () => {
+test("win32 secureHomeAcl runs icacls twice, the exact grant argv with /L and then the read-back, and reports ok", () => {
+  // Was "runs icacls once" before D42: the read-back is the second run.
   const { run, calls } = strictRun(ICACLS_ARGS);
   const perms = permsFor("win32", run, { USERNAME: "sampleuser", USERDOMAIN: "SYNTH" });
   assert.deepEqual(perms.secureHomeAcl(WIN_HOME), { ok: true, message: null });
-  assert.deepEqual(calls, [["icacls", ICACLS_ARGS]]);
+  assert.deepEqual(calls, [["icacls", ICACLS_ARGS], ["icacls", READBACK_ARGS]]);
 });
 
 test("win32 reads USERNAME and USERDOMAIN without regard to case, as Windows does", () => {
   const { run, calls } = strictRun(ICACLS_ARGS);
   const perms = permsFor("win32", run, { username: "sampleuser", UserDomain: "SYNTH" });
   assert.deepEqual(perms.secureHomeAcl(WIN_HOME), { ok: true, message: null });
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
 });
 
 test("win32 refuses without USERNAME or USERDOMAIN and runs nothing", () => {
@@ -88,13 +108,21 @@ test("win32 refuses an account name with a character Windows does not allow, and
   }
 });
 
-/** A run that records every icacls call and accepts it when the argv is the pinned grant for that home. */
+/**
+ * A run that records the home of every icacls grant and accepts it when the argv is the pinned grant for that home;
+ * the read-back of a home it granted is answered with readBackOf that home.
+ */
 function grantRun(): { run: RunSync; homes: string[] } {
   const homes: string[] = [];
   const run: RunSync = (cmd, args) => {
     assert.equal(cmd, "icacls");
+    if (isReadBack(args)) {
+      assert.equal(args[0], homes.at(-1), "the read-back is of the home just granted");
+      return readBackOf(args[0]);
+    }
     assert.deepEqual(args.slice(1), ICACLS_ARGS.slice(1));
     homes.push(args[0]);
+    return "";
   };
   return { run, homes };
 }
@@ -222,7 +250,7 @@ test("win32 secureHomeAcl falls back to stdout, then the message, then the code,
     throw err;
   }, ENV_OK).secureHomeAcl(WIN_HOME);
   const shaped = (o: { stderr?: unknown; stdout?: unknown; status?: unknown; code?: unknown }, message: string) => Object.assign(new Error(message), o);
-  const echo = `Command failed: icacls ${WIN_HOME} /inheritance:r /grant:r SYNTH\\sampleuser:(OI)(CI)F /T /Q`;
+  const echo = `Command failed: icacls ${WIN_HOME} /inheritance:r /grant:r SYNTH\\sampleuser:(OI)(CI)F /T /L /Q`;
   const cases: [unknown, string][] = [
     // No stderr: the stdout summary.
     [shaped({ stderr: Buffer.from(""), stdout: Buffer.from(`\r\n${SUMMARY}\r\n`), status: 5 }, echo), `${SUMMARY} (exit code 5)`],
@@ -280,15 +308,28 @@ test("win32 secureHomeAcl keeps the reason to one plain line: no line or paragra
   assert.equal(lone.message, `${PREFIX}synthetic \uFFFD reason`);
 });
 
-test("win32 default run starts icacls by its full System32 path, with System32 as the working folder", (t) => {
-  const exec = t.mock.method(child_process, "execFileSync", () => Buffer.from(""));
+test("win32 default run starts icacls by its full System32 path, with System32 as the working folder, and reads its output", (t) => {
+  // The read-back (the second run, argv [home, "/T", "/L"]) is answered with what icacls prints; the grant prints nothing.
+  const exec = t.mock.method(child_process, "execFileSync", ((_file: string, args: string[]) =>
+    Buffer.from(isReadBack(args) ? readBackOf(WIN_HOME) : "")) as never);
   const env = { ...ENV_OK, SystemRoot: "C:\\Windows" };
   assert.deepEqual(permsFor("win32", undefined, env).secureHomeAcl(WIN_HOME), { ok: true, message: null });
-  assert.equal(exec.mock.callCount(), 1);
-  const [file, args, opts] = exec.mock.calls[0].arguments as unknown as [string, string[], Record<string, unknown>];
-  assert.equal(file, "C:\\Windows\\System32\\icacls.exe", "never the bare name, which Windows looks up in the current folder first");
-  assert.deepEqual(args, ICACLS_ARGS);
-  assert.deepEqual(opts, { cwd: "C:\\Windows\\System32", stdio: "pipe", timeout: 10_000, windowsHide: true });
+  assert.equal(exec.mock.callCount(), 2);
+  for (const [i, want] of [ICACLS_ARGS, READBACK_ARGS].entries()) {
+    const [file, args, opts] = exec.mock.calls[i].arguments as unknown as [string, string[], Record<string, unknown>];
+    assert.equal(file, "C:\\Windows\\System32\\icacls.exe", "never the bare name, which Windows looks up in the current folder first");
+    assert.deepEqual(args, want);
+    // maxBuffer: the recursive read-back lists every file in the home, past Node's 1 MiB default.
+    assert.deepEqual(opts, { cwd: "C:\\Windows\\System32", stdio: "pipe", timeout: 10_000, windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
+  }
+
+  // Output the default run reads back is checked: another account on the list is not ok.
+  exec.mock.mockImplementation(((_file: string, args: string[]) =>
+    Buffer.from(isReadBack(args) ? readBackOf(WIN_HOME, ["SYNTH\\sampleuser:(OI)(CI)(F)", "Everyone:(OI)(CI)(RX)"]) : "")) as never);
+  const open = permsFor("win32", undefined, env).secureHomeAcl(WIN_HOME);
+  assert.equal(open.ok, false);
+  assert.match(open.message ?? "", /another account still has access to it \(Everyone\)/);
+  assert.equal(exec.mock.callCount(), 4);
 
   // A failure from the default run is reported like any other.
   exec.mock.mockImplementation(() => {
@@ -298,7 +339,7 @@ test("win32 default run starts icacls by its full System32 path, with System32 a
 
   // The POSIX ports start no program at all.
   for (const platform of ["darwin", "linux"] as const) permsFor(platform, undefined, env).secureHomeAcl("/synthetic/home");
-  assert.equal(exec.mock.callCount(), 2);
+  assert.equal(exec.mock.callCount(), 5);
 });
 
 test("systemProgramPath uses SystemRoot only when it is a plain full drive path", () => {
@@ -608,7 +649,7 @@ const CLEAN_TREE: Record<string, FakeEntry> = {
   [`${LINK_HOME}\\updates\\m1\\report-jira.json`]: { kind: "file" },
 };
 
-test("win32 walks the whole home without following links before icacls runs, and runs it once when nothing links out", (t) => {
+test("win32 walks the whole home without following links before icacls runs, and runs the grant once when nothing links out", (t) => {
   const { lstats } = fakeWindowsFs(t, { tree: CLEAN_TREE });
   const { out, homes } = aclOn(LINK_HOME);
   assert.deepEqual(out, { ok: true, message: null });
@@ -718,4 +759,367 @@ test("win32 secureHomeAcl's whole message is one plain line, the home, quoted en
     assert.equal(notPlain(message ?? ""), false, JSON.stringify(message));
     assert.equal((message ?? "").split(/\r\n|[\n\r]/).length, 1);
   }
+});
+
+const ACCOUNT = "SYNTH\\sampleuser";
+
+test("D42 read-back: accepts only the current user, SYSTEM and Administrators, any letter case, CRLF or LF line ends", () => {
+  const good: string[][] = [
+    ["SYNTH\\sampleuser:(OI)(CI)(F)"],
+    ["synth\\SAMPLEUSER:(OI)(CI)(F)"],
+    ["SYNTH\\sampleuser:(OI)(CI)(F)", "NT AUTHORITY\\SYSTEM:(OI)(CI)(F)", "BUILTIN\\Administrators:(OI)(CI)(F)"],
+    ["NT AUTHORITY\\SYSTEM:(I)(OI)(CI)(F)", "SYNTH\\sampleuser:(F)"],
+    ["SYNTH\\sampleuser:(OI)(CI)(RX,W)", "SYNTH\\sampleuser:(DENY)(D)"],
+  ];
+  for (const entries of good) {
+    const text = readBackOf(WIN_HOME, entries);
+    assert.equal(aclReadBackRefusal(text, WIN_HOME, ACCOUNT), null, JSON.stringify(entries));
+    assert.equal(aclReadBackRefusal(text.replace(/\r\n/g, "\n"), WIN_HOME, ACCOUNT), null, `LF: ${JSON.stringify(entries)}`);
+  }
+  // A home with a space in it: the first entry starts after the home exactly as given.
+  const spaced = "C:\\Users\\sample user\\.align-local";
+  assert.equal(aclReadBackRefusal(readBackOf(spaced, ["SYNTH\\sample user:(OI)(CI)(F)"]), spaced, "SYNTH\\sample user"), null);
+});
+
+test("D42 read-back: any other account, an unknown line or a missing summary is a refusal (strict, fails closed)", () => {
+  const other: [string[], RegExp][] = [
+    [["SYNTH\\sampleuser:(OI)(CI)(F)", "Everyone:(OI)(CI)(RX)"], /another account still has access to it \(Everyone\)/],
+    [["SYNTH\\sampleuser:(OI)(CI)(F)", "NT AUTHORITY\\Authenticated Users:(OI)(CI)(M)"], /\(NT AUTHORITY\\Authenticated Users\)/],
+    [["SYNTH\\sampleuser:(OI)(CI)(F)", "CREATOR OWNER:(OI)(CI)(IO)(F)"], /\(CREATOR OWNER\)/],
+    [["SYNTH\\sampleuser:(OI)(CI)(F)", "S-1-5-21-1000-2000-3000-1001:(OI)(CI)(F)"], /\(S-1-5-21-1000-2000-3000-1001\)/],
+    [["SYNTH\\otheruser:(OI)(CI)(F)"], /\(SYNTH\\otheruser\)/],
+    [["OTHERDOMAIN\\sampleuser:(F)", "SYNTH\\sampleuser:(F)"], /\(OTHERDOMAIN\\sampleuser\)/],
+    // A localized built-in account name (a Windows set to another display language) fails closed.
+    [["SYNTH\\sampleuser:(OI)(CI)(F)", "NT-AUTORITAET\\SYSTEM:(OI)(CI)(F)"], /\(NT-AUTORITAET\\SYSTEM\)/],
+    // No entry for the current user: the grant did not take.
+    [["NT AUTHORITY\\SYSTEM:(OI)(CI)(F)"], /does not give the current user access/],
+  ];
+  for (const [entries, why] of other) assert.match(aclReadBackRefusal(readBackOf(WIN_HOME, entries), WIN_HOME, ACCOUNT) ?? "", why, JSON.stringify(entries));
+
+  const good = readBackOf(WIN_HOME);
+  const unknown: [string, string][] = [
+    ["", "nothing"],
+    ["\r\n\r\n", "nothing"],
+    [good.replace(ICACLS_SUMMARY, "Successfully processed 1 files; Failed processing 1 files"), "Failed processing 1 files"],
+    [good.replace(ICACLS_SUMMARY, "1 Dateien erfolgreich verarbeitet, bei 0 Dateien ist ein Verarbeitungsfehler aufgetreten."), "Dateien"],
+    [good.replace(`\r\n\r\n${ICACLS_SUMMARY}\r\n`, "\r\n"), "summary line is missing"],
+    [good + "extra line\r\n", "extra line"],
+    [good.replace(WIN_HOME, "C:\\Users\\sampleuser\\other"), "other"],
+    [readBackOf(WIN_HOME, ["SYNTH\\sampleuser:(OI)(CI)(F)", "NT AUTHORITY\\SYSTEM:(OI)(CI)(F)"]).replace(/\r\n {10,}NT/, "\r\nNT"), "NT AUTHORITY"],
+    [readBackOf(WIN_HOME, ["SYNTH\\sampleuser:(oi)(ci)(f)"]), "(oi)"],
+    [readBackOf(WIN_HOME, ["SYNTH\\sampleuser:F"]), ":F"],
+    [readBackOf(WIN_HOME, ["SYNTH\\sampleuser"]), "sampleuser"],
+    [readBackOf(WIN_HOME, ["SYNTH\\sampleuser:(OI)(CI)(F) trailing"]), "trailing"],
+    [`${WIN_HOME}  SYNTH\\sampleuser:(F)\r\n\r\n${ICACLS_SUMMARY}\r\n`, "sampleuser"],
+    [`${WIN_HOME}: Access is denied.\r\n\r\n${ICACLS_SUMMARY}\r\n`, "Access is denied"],
+  ];
+  for (const [text, shown] of unknown) {
+    const why = aclReadBackRefusal(text, WIN_HOME, ACCOUNT);
+    assert.ok(why, JSON.stringify(text));
+    assert.ok(why!.includes(shown), `${JSON.stringify(text)} -> ${why}`);
+    assert.equal(notPlain(why!), false);
+  }
+  // A non-string output is nothing.
+  assert.match(aclReadBackRefusal(undefined as unknown as string, WIN_HOME, ACCOUNT) ?? "", /printed nothing/);
+});
+
+/**
+ * What `icacls <home> /T /L` prints for the home and files in it (English Windows, CRLF): one block per object, each
+ * first line "<path> <entry>" with the rest indented under it, blank lines between, then the summary counting them.
+ */
+function treeReadBackOf(home: string, objects: readonly [string, readonly string[]][]): string {
+  const lines: string[] = [];
+  for (const [rel, entries] of objects) {
+    const p = rel ? `${home}\\${rel}` : home;
+    const pad = " ".repeat(p.length + 1);
+    lines.push(`${p} ${entries[0]}`, ...entries.slice(1).map((e) => pad + e), "");
+  }
+  return [...lines, `Successfully processed ${objects.length} files; Failed processing 0 files`, ""].join("\r\n");
+}
+
+test("D42 read-back is recursive: an explicit entry for another account on a file inside the home is refused, not only one on the home", () => {
+  const homeEntries = ["SYNTH\\sampleuser:(OI)(CI)(F)", "NT AUTHORITY\\SYSTEM:(OI)(CI)(F)"];
+  const good = treeReadBackOf(WIN_HOME, [
+    ["", homeEntries],
+    ["ipc-salt", ["SYNTH\\sampleuser:(I)(F)", "NT AUTHORITY\\SYSTEM:(I)(F)"]],
+    ["approvals", ["BUILTIN\\Administrators:(I)(OI)(CI)(F)", "SYNTH\\sampleuser:(I)(OI)(CI)(F)"]],
+    // A file name with spaces, and one that holds an allowed account's name: split from the end, so both read right.
+    ["updates\\ms_0123456789abcdef\\a review (1).json", ["SYNTH\\sampleuser:(I)(F)"]],
+    ["a Everyone", ["SYNTH\\sampleuser:(I)(F)"]],
+  ]);
+  assert.equal(aclReadBackRefusal(good, WIN_HOME, ACCOUNT), null);
+  assert.equal(aclReadBackRefusal(good.replace(/\r\n/g, "\n"), WIN_HOME, ACCOUNT), null);
+  // ipc-salt restored from a backup with an explicit entry for another account: the home alone would pass.
+  const salt = (entries: readonly string[]) => treeReadBackOf(WIN_HOME, [["", homeEntries], ["ipc-salt", entries]]);
+  assert.equal(aclReadBackRefusal(salt(["SYNTH\\sampleuser:(I)(F)", "Everyone:(R)"]), WIN_HOME, ACCOUNT), "another account still has access to ipc-salt inside it (Everyone).");
+  assert.equal(aclReadBackRefusal(salt(["SYNTH\\otheruser:(R)", "SYNTH\\sampleuser:(I)(F)"]), WIN_HOME, ACCOUNT), "another account still has access to something inside it (ipc-salt SYNTH\\otheruser).");
+  assert.match(aclReadBackRefusal(salt(["BUILTIN\\Users:(I)(RX)"]), WIN_HOME, ACCOUNT) ?? "", /another account still has access to something inside it \(ipc-salt BUILTIN\\Users\)/);
+  // A file name that ends in an allowed account's name cannot hide another account's entry: the line ends in that account.
+  const tricky = treeReadBackOf(WIN_HOME, [["", homeEntries], ["x SYNTH", ["Everyone:(R)"]]]);
+  assert.match(aclReadBackRefusal(tricky, WIN_HOME, ACCOUNT) ?? "", /another account still has access to something inside it/);
+  // Every block counts: a summary that does not match the blocks listed, or a block outside the home, fails closed.
+  assert.match(aclReadBackRefusal(good.replace("processed 5 files", "processed 4 files"), WIN_HOME, ACCOUNT) ?? "", /does not recognize .*processed 4 files/);
+  const outside = treeReadBackOf(WIN_HOME, [["", homeEntries]]).replace("Successfully processed 1", `C:\\Users\\sampleuser\\other SYNTH\\sampleuser:(F)\r\n\r\nSuccessfully processed 2`);
+  assert.match(aclReadBackRefusal(outside, WIN_HOME, ACCOUNT) ?? "", /does not recognize .*other/);
+  // A child block with no rights after its account, or an entry line that is not indented, is unknown.
+  assert.match(aclReadBackRefusal(salt(["SYNTH\\sampleuser"]), WIN_HOME, ACCOUNT) ?? "", /does not recognize/);
+  assert.match(aclReadBackRefusal(salt(["SYNTH\\sampleuser:(I)(F)", "Everyone:(R)"]).replace(/\r\n +Everyone/, "\r\nEveryone"), WIN_HOME, ACCOUNT) ?? "", /does not recognize .*Everyone/);
+  // The home block must come first and carry the current user.
+  assert.match(aclReadBackRefusal(treeReadBackOf(WIN_HOME, [["ipc-salt", ["SYNTH\\sampleuser:(I)(F)"]], ["", homeEntries]]), WIN_HOME, ACCOUNT) ?? "", /does not recognize/);
+  // Through secureHomeAcl: the read-back is [home, "/T", "/L"], and a child file's entry makes it not ok.
+  const run: RunSync = (_cmd, args) => (isReadBack(args) ? salt(["SYNTH\\sampleuser:(I)(F)", "Everyone:(R)"]) : "");
+  assert.deepEqual(permsFor("win32", run, ENV_OK).secureHomeAcl(WIN_HOME), {
+    ok: false, message: "Could not limit C:\\Users\\sampleuser\\.align-local to the current user: another account still has access to ipc-salt inside it (Everyone).",
+  });
+});
+
+test("D42 secureHomeAcl is not ok when the read-back shows another account, fails, or prints nothing", () => {
+  const withReadBack = (answer: (() => string) | string) => {
+    const calls: string[][] = [];
+    const run: RunSync = (cmd, args) => {
+      calls.push([cmd, ...args]);
+      if (JSON.stringify(args) === JSON.stringify(ICACLS_ARGS)) return "";
+      assert.deepEqual(args, READBACK_ARGS);
+      return typeof answer === "function" ? answer() : answer;
+    };
+    return { out: permsFor("win32", run, ENV_OK).secureHomeAcl(WIN_HOME), calls };
+  };
+  const open = withReadBack(readBackOf(WIN_HOME, ["SYNTH\\sampleuser:(OI)(CI)(F)", "BUILTIN\\Users:(OI)(CI)(RX)"]));
+  assert.deepEqual(open.out, { ok: false, message: "Could not limit C:\\Users\\sampleuser\\.align-local to the current user: another account still has access to it (BUILTIN\\Users)." });
+  assert.equal(open.calls.length, 2);
+  const failed = withReadBack(() => {
+    throw Object.assign(new Error("Command failed: icacls"), { stderr: Buffer.from("synthetic: Access is denied.\r\n"), status: 5 });
+  });
+  assert.deepEqual(failed.out, { ok: false, message: "Could not limit C:\\Users\\sampleuser\\.align-local to the current user: reading the access list back failed: synthetic: Access is denied. (exit code 5)" });
+  const silent = withReadBack("");
+  assert.equal(silent.out.ok, false);
+  assert.match(silent.out.message ?? "", /icacls printed nothing when Align read the access list back\.$/);
+  const forged = withReadBack(readBackOf(WIN_HOME, [`SYNTH\\sampleuser:(F)`, `Every${LS}one${RLO}:(F)`]));
+  assert.equal(forged.out.ok, false);
+  assert.equal(notPlain(forged.out.message ?? ""), false, "an account name in the read-back is shown as one plain line");
+});
+
+/** A PermsPort that records secureHomeAcl calls and answers with the given result; the other two methods must not run. */
+function aclPort(result: { ok: boolean; message: string | null }): { perms: PermsPort; homes: string[] } {
+  const homes: string[] = [];
+  return {
+    homes,
+    perms: {
+      secureDir: () => assert.fail("secureDir is not part of the home check"),
+      secureFile: () => assert.fail("secureFile is not part of the home check"),
+      secureHomeAcl: (home) => {
+        homes.push(home);
+        return result;
+      },
+      readHomeAcl: () => assert.fail("the start check secures the access list; doctor's read-only check is inspectSupervisionHome"),
+    },
+  };
+}
+
+test("D41 checkSupervisionHome on darwin and linux is ok and runs nothing", () => {
+  for (const platform of ["darwin", "linux"] as const) {
+    const { perms, homes } = aclPort({ ok: false, message: "must not be asked" });
+    assert.deepEqual(checkSupervisionHome("/synthetic/elsewhere/.align-local", platform, perms, {}), { ok: true });
+    assert.deepEqual(homes, []);
+  }
+});
+
+test("D41 checkSupervisionHome on win32 accepts a home inside the profile or LocalAppData (real paths, any case) once the ACL read-back is ok", () => {
+  for (const home of [WIN_HOME, "c:\\users\\SAMPLEUSER\\.align-local", "C:\\Users\\sampleuser\\AppData\\Local\\Align", "C:\\Users\\sampleuser\\projects\\align-home"]) {
+    const { perms, homes } = aclPort({ ok: true, message: null });
+    assert.deepEqual(checkSupervisionHome(home, "win32", perms, WIN_ENV), { ok: true }, home);
+    assert.deepEqual(homes, [home], "the ACL is secured and read back once");
+  }
+  // LocalAppData alone, on another drive than the profile.
+  const { perms } = aclPort({ ok: true, message: null });
+  assert.deepEqual(checkSupervisionHome("E:\\Local\\Align", "win32", perms, { ...ENV_OK, LOCALAPPDATA: "E:\\Local" }), { ok: true });
+  // With the real secureHomeAcl (grant and read-back through a fake run).
+  const { run, homes } = grantRun();
+  assert.deepEqual(checkSupervisionHome(WIN_HOME, "win32", permsFor("win32", run, WIN_ENV), WIN_ENV), { ok: true });
+  assert.deepEqual(homes, [WIN_HOME]);
+});
+
+test("D41 checkSupervisionHome on win32 refuses a home outside the profile, the profile itself, or one with no known profile, and runs nothing", () => {
+  const FIX = "Keep the Align home inside your user profile: set ALIGN_SUPERVISION_HOME to a folder there, for example C:\\Users\\sampleuser\\.align-local, then try again.";
+  const cases: [string, NodeJS.ProcessEnv, string][] = [
+    ["D:\\align-home", WIN_ENV, "it is not inside your user profile folder (C:\\Users\\sampleuser) or your local application data folder (C:\\Users\\sampleuser\\AppData\\Local), so other accounts on this computer may be able to read or change it."],
+    ["C:\\align-local", WIN_ENV, "it is not inside your user profile folder"],
+    ["C:\\Users\\sampleuser-other\\.align-local", WIN_ENV, "it is not inside your user profile folder"],
+    ["C:\\Users\\sampleuser", WIN_ENV, "it is your user profile folder (C:\\Users\\sampleuser) itself, and Align needs a folder of its own inside it."],
+    ["\\\\server\\share\\align-home", WIN_ENV, "it is not inside your user profile folder"],
+    ["relative\\home", WIN_ENV, "it is not a full Windows path."],
+    [WIN_HOME, ENV_OK, "Align could not tell where your user profile folder is (USERPROFILE and LOCALAPPDATA are not set)."],
+    [WIN_HOME, { ...ENV_OK, USERPROFILE: "sampleuser", LOCALAPPDATA: "\\Users\\x" }, "Align could not tell where your user profile folder is"],
+  ];
+  for (const [home, env, why] of cases) {
+    const { perms, homes } = aclPort({ ok: true, message: null });
+    const out = checkSupervisionHome(home, "win32", perms, env);
+    assert.equal(out.ok, false, home);
+    const message = (out as { message: string }).message;
+    assert.ok(message.startsWith(`Align cannot use ${home} as its supervision home on Windows: `), message);
+    assert.ok(message.includes(why), `${home}: ${message}`);
+    assert.ok(message.endsWith(env.USERPROFILE === WIN_ENV.USERPROFILE ? FIX : "Keep the Align home inside your user profile: set ALIGN_SUPERVISION_HOME to a folder there, then try again."), message);
+    assert.deepEqual(homes, [], `no ACL change for a refused home: ${home}`);
+    assert.equal(notPlain(message), false);
+    // The place half alone gives the same refusal and needs no permission port.
+    assert.deepEqual(checkSupervisionHomePlace(home, "win32", env), out, home);
+  }
+  assert.deepEqual(checkSupervisionHomePlace("/synthetic/elsewhere/.align-local", "darwin", {}), { ok: true });
+  assert.deepEqual(checkSupervisionHomePlace("/synthetic/elsewhere/.align-local", "linux", {}), { ok: true });
+});
+
+test("D41 refusal names HOME when the refused home is the default under a HOME outside the profile (an MSYS2 or Cygwin shell)", () => {
+  const msys = { ...WIN_ENV, HOME: "C:\\msys64\\home\\sampleuser" };
+  const home = "C:\\msys64\\home\\sampleuser\\.align-local";
+  const out = checkSupervisionHomePlace(home, "win32", msys);
+  assert.equal(out.ok, false);
+  assert.equal((out as { message: string }).message,
+    "Align cannot use C:\\msys64\\home\\sampleuser\\.align-local as its supervision home on Windows: it is not inside your user profile folder (C:\\Users\\sampleuser) " +
+    "or your local application data folder (C:\\Users\\sampleuser\\AppData\\Local), so other accounts on this computer may be able to read or change it. " +
+    "Align chose this folder from HOME (C:\\msys64\\home\\sampleuser), which is not your user profile folder. " +
+    "Keep the Align home inside your user profile: set ALIGN_SUPERVISION_HOME to a folder there, for example C:\\Users\\sampleuser\\.align-local, then try again.");
+  // A home named some other way (ALIGN_SUPERVISION_HOME or --home) does not blame HOME.
+  const named = checkSupervisionHomePlace("D:\\align-home", "win32", msys) as { message: string };
+  assert.equal(named.message.includes("from HOME"), false, named.message);
+  // HOME equal to the profile folder (any case) is not named either.
+  const same = checkSupervisionHome("C:\\Users\\sampleuser", "win32", aclPort({ ok: true, message: null }).perms, { ...WIN_ENV, HOME: "c:\\users\\SAMPLEUSER" }) as { message: string };
+  assert.equal(same.message.includes("from HOME"), false, same.message);
+});
+
+test("D41 checkSupervisionHome compares real paths: a junction out of the profile is refused, a short name into it is accepted", (t) => {
+  fakeWindowsFs(t, {
+    real: {
+      "C:\\Users\\sampleuser\\.align-local": "D:\\shared\\align",
+      "C:\\Users\\SAMPLE~1\\align": "C:\\Users\\sampleuser\\align",
+      "C:\\Users\\sampleuser": "C:\\Users\\sampleuser",
+    },
+    realThrows: { "C:\\Users\\sampleuser\\locked": "EACCES" },
+  });
+  const out = (home: string) => {
+    const port = aclPort({ ok: true, message: null });
+    return { out: checkSupervisionHome(home, "win32", port.perms, WIN_ENV), homes: port.homes };
+  };
+  const junction = out(WIN_HOME);
+  assert.equal(junction.out.ok, false);
+  assert.match((junction.out as { message: string }).message, /it is not inside your user profile folder/);
+  assert.deepEqual(junction.homes, []);
+  assert.deepEqual(out("C:\\Users\\SAMPLE~1\\align").out, { ok: true });
+  const locked = out("C:\\Users\\sampleuser\\locked");
+  assert.match((locked.out as { message: string }).message, /Align could not look up the folder's real path\./);
+});
+
+test("D41 checkSupervisionHome on win32 refuses when the ACL cannot be secured or confirmed, and says why", () => {
+  const { perms, homes } = aclPort({ ok: false, message: "Could not limit C:\\Users\\sampleuser\\.align-local to the current user: another account still has access to it (Everyone)." });
+  const out = checkSupervisionHome(WIN_HOME, "win32", perms, WIN_ENV);
+  assert.deepEqual(out, {
+    ok: false,
+    message: "Align cannot use C:\\Users\\sampleuser\\.align-local as its supervision home on Windows: Align could not confirm that only you can use it. " +
+      "Could not limit C:\\Users\\sampleuser\\.align-local to the current user: another account still has access to it (Everyone). " +
+      "Keep the Align home inside your user profile: set ALIGN_SUPERVISION_HOME to a folder there, for example C:\\Users\\sampleuser\\.align-local, then try again.",
+  });
+  assert.deepEqual(homes, [WIN_HOME]);
+  // Through the real port: the read-back lists another account.
+  const run: RunSync = (_cmd, args) => (isReadBack(args) ? readBackOf(WIN_HOME, ["SYNTH\\sampleuser:(F)", "Everyone:(RX)"]) : "");
+  const real = checkSupervisionHome(WIN_HOME, "win32", permsFor("win32", run, WIN_ENV), WIN_ENV);
+  assert.equal(real.ok, false);
+  assert.match((real as { message: string }).message, /another account still has access to it \(Everyone\)/);
+});
+
+test("inspectSupervisionHome (doctor) gives the D41/D42 verdict reading only: one icacls /T /L, never the grant", () => {
+  const calls: string[] = [];
+  const reading = (entries?: readonly string[]): RunSync => (cmd, args) => {
+    calls.push(`${cmd} ${args.join(" ")}`);
+    if (cmd === "icacls" && isReadBack(args)) return readBackOf(String(args[0]), entries);
+    throw new Error(`unexpected program in a test: ${cmd} ${args.join(" ")}`);
+  };
+  assert.deepEqual(inspectSupervisionHome(WIN_HOME, "win32", permsFor("win32", reading(), WIN_ENV), WIN_ENV), { ok: true });
+  assert.deepEqual(calls, [`icacls ${READBACK_ARGS.join(" ")}`], "the read-back only");
+  // Another account on the list: the same refusal align-d would give, and still only the read-back ran.
+  calls.length = 0;
+  const other = inspectSupervisionHome(WIN_HOME, "win32", permsFor("win32", reading(["SYNTH\\sampleuser:(F)", "Everyone:(RX)"]), WIN_ENV), WIN_ENV);
+  assert.deepEqual(other, {
+    ok: false,
+    message: "Align cannot use C:\\Users\\sampleuser\\.align-local as its supervision home on Windows: Align could not confirm that only you can use it. " +
+      "Could not confirm the access list of C:\\Users\\sampleuser\\.align-local: another account still has access to it (Everyone). " +
+      "Keep the Align home inside your user profile: set ALIGN_SUPERVISION_HOME to a folder there, for example C:\\Users\\sampleuser\\.align-local, then try again.",
+  });
+  assert.deepEqual(calls, [`icacls ${READBACK_ARGS.join(" ")}`]);
+  // A failing icacls, and a missing account, are failures in one plain line.
+  const failing = permsFor("win32", () => { throw new Error("Access is denied.\r\nsecond"); }, WIN_ENV).readHomeAcl(WIN_HOME);
+  assert.equal(failing.ok, false);
+  assert.equal(notPlain(failing.message ?? ""), false);
+  assert.match(failing.message ?? "", /^Could not confirm the access list of C:\\Users\\sampleuser\\\.align-local: reading the access list failed: /);
+  assert.deepEqual(permsFor("win32", () => assert.fail("nothing runs"), { USERDOMAIN: "SYNTH" }).readHomeAcl(WIN_HOME), { ok: false, message: "Could not confirm the access list of C:\\Users\\sampleuser\\.align-local: USERNAME is not set." });
+  // A home outside the profile is refused by the place half and nothing runs.
+  calls.length = 0;
+  const outside = inspectSupervisionHome("D:\\align-home", "win32", permsFor("win32", reading(), WIN_ENV), WIN_ENV);
+  assert.equal(outside.ok, false);
+  assert.deepEqual(outside, checkSupervisionHomePlace("D:\\align-home", "win32", WIN_ENV));
+  assert.deepEqual(calls, []);
+  // darwin and linux: ok, nothing runs (doctor checks mode bits there).
+  for (const platform of ["darwin", "linux"] as const) {
+    assert.deepEqual(inspectSupervisionHome("/synthetic/home/.align-local", platform, permsFor(platform, () => assert.fail("nothing runs"), {}), {}), { ok: true });
+    assert.deepEqual(permsFor(platform, () => assert.fail("nothing runs"), {}).readHomeAcl("/synthetic/home/.align-local"), { ok: true, message: null });
+  }
+});
+
+test("private-file checks per platform: type, size cap and mode bits on POSIX; type and size only on win32", posixOnly, () => {
+  const root = tmpDir("align-mc-private-");
+  const file = (name: string, mode: number, bytes = 16) => {
+    const p = path.join(root, name);
+    fs.writeFileSync(p, "x".repeat(bytes));
+    fs.chmodSync(p, mode);
+    return fs.lstatSync(p);
+  };
+  const dir = (name: string, mode: number) => {
+    const p = path.join(root, name);
+    fs.mkdirSync(p);
+    fs.chmodSync(p, mode);
+    return fs.lstatSync(p);
+  };
+  const f600 = file("private.json", 0o600);
+  const f644 = file("shared.json", 0o644);
+  const f666 = file("open.json", 0o666);
+  const big = file("big.json", 0o600, 9000);
+  const d700 = dir("private-dir", 0o700);
+  const d755 = dir("shared-dir", 0o755);
+  fs.symlinkSync(path.join(root, "private.json"), path.join(root, "link.json"));
+  const link = fs.lstatSync(path.join(root, "link.json"));
+  // [what, file check (darwin, linux, win32), dir check (darwin, linux, win32)]
+  const table: [string, fs.Stats | undefined, number | undefined, boolean[], boolean[]][] = [
+    ["0600 file", f600, undefined, [true, true, true], [false, false, false]],
+    ["0644 file", f644, undefined, [false, false, true], [false, false, false]],
+    ["0666 file", f666, undefined, [false, false, true], [false, false, false]],
+    ["oversize file", big, 8192, [false, false, false], [false, false, false]],
+    ["file at the cap", file("cap.json", 0o600, 8192), 8192, [true, true, true], [false, false, false]],
+    ["0700 folder", d700, undefined, [false, false, false], [true, true, true]],
+    ["0755 folder", d755, undefined, [false, false, false], [false, false, true]],
+    ["symlink", link, undefined, [false, false, false], [false, false, false]],
+    ["missing", undefined, undefined, [false, false, false], [false, false, false]],
+  ];
+  for (const [what, st, cap, fileWant, dirWant] of table) {
+    (["darwin", "linux", "win32"] as const).forEach((platform, i) => {
+      assert.equal(isPrivateFileStat(st, platform, cap), fileWant[i], `${what} file ${platform}`);
+      assert.equal(isPrivateDirStat(st, platform), dirWant[i], `${what} dir ${platform}`);
+    });
+  }
+});
+
+test("a win32 pause latch with mode 0666 is honored by localPauseReason (the home's ACL is the privacy there); POSIX ignores it", posixOnly, () => {
+  const home = tmpDir("align-mc-pause-");
+  const session = "synthetic-session-0666";
+  const file = pauseFile(home, session);
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, JSON.stringify({ session_id: session, local_supervision: true, reason: "synthetic hold" }));
+  fs.chmodSync(file, 0o666);
+  assert.equal(localPauseReason(home, session, "win32"), "Align: this session is paused locally (synthetic hold). Resume it from the terminal.");
+  for (const platform of ["darwin", "linux"] as const) assert.equal(localPauseReason(home, session, platform), null, platform);
+  fs.chmodSync(file, 0o600);
+  assert.equal(localPauseReason(home, session, "darwin"), "Align: this session is paused locally (synthetic hold). Resume it from the terminal.");
+});
+
+test("perms.ts text has no em or en dashes, and its header marks the Windows paths as not verified on Windows", () => {
+  const src = fs.readFileSync(new URL("../../src/supervision/platform/perms.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(src, /[\u2013\u2014]/);
+  assert.match(src.slice(0, src.indexOf("import ")), /Not verified on Windows/);
 });

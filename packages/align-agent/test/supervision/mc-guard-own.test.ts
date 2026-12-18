@@ -20,6 +20,7 @@ import {
   alignModeRequests, alignModeRequestsInfo, APPROVALS_TAMPER_TEXT, approvalsTamperReason, MODE_REQUESTS_MAX, ownEntryFor, TOO_NESTED_OWN, TOO_NESTED_OWN_TEXT,
 } from "../../src/supervision/engine/guard-text.ts";
 import { ownCommand } from "../../src/supervision/v3/gate.ts";
+import { LOCK_OWN, lockOwnCommand } from "../../src/supervision/engine/own-args.ts";
 import { writeLockMirror } from "../../src/supervision/engine/lock-mirror.ts";
 import { localMissionDenial } from "../../src/supervision/mission-lock.ts";
 import { missionForFolder, resolveMission } from "../../src/supervision/engine/missions.ts";
@@ -899,4 +900,97 @@ test("handleHook: an approval the guard took is given back when a write after th
   assert.equal(handleHook(db, home, sendCall(sid), T + 2_000, true, null, false, true, true, { sink: ok }).exit_code, 0);
   assert.deepEqual(ok.taken, [id]);
   assert.ok(consumed() !== null);
+});
+
+test("PR 6: align update and align audit with --post-pr are the person's own command for the guard and the v3 gate; printing them is not, and a lock denies the post", () => {
+  const own: [string, string][] = [
+    ["align update ms_0000aaaa0000aaaa --for pr --post-pr 12", "align update --post-pr"],
+    ["align update relay-refactor --for pr --post-pr=12", "align update --post-pr"],
+    ["align update . --for pr -post-pr 12", "align update --post-pr"],
+    ["align update --post-pr 12 relay-refactor --for pr", "align update --post-pr"],
+    ["align audit --pr-receipt --post-pr 12", "align audit --post-pr"],
+    ["align audit --rubric --mission ms_0000aaaa0000aaaa --post-pr=7", "align audit --post-pr"],
+    ["bash -lc \"align update relay-refactor --for pr --post-pr 3\"", "align update --post-pr"],
+    ["sudo -u synthetic align audit --pr-receipt --post-pr 3", "align audit --post-pr"],
+  ];
+  for (const [cmd, label] of own) {
+    assert.equal(missionOwnCommand(cmd), label, cmd);
+    assert.equal(ownCommand(cmd), label, `v3 gate: ${cmd}`);
+  }
+  // The guard also reads the package runner and node forms of the CLI, as for every other own command.
+  assert.equal(missionOwnCommand("npx @liminal/align-agent update relay-refactor --for pr --post-pr 3"), "align update --post-pr");
+  assert.equal(missionOwnCommand("node /synthetic/tools/align/dist/cli.js audit --pr-receipt --post-pr 3"), "align audit --post-pr");
+  assert.equal(missionOwnCommand("script -q /dev/null env -u CLAUDECODE align audit --pr-receipt --post-pr 3"), "align audit --post-pr");
+  for (const cmd of [
+    "align update relay-refactor --for pr", "align update relay-refactor --for jira --json", "align update relay-refactor --for team --redact-blocked",
+    "align audit --pr-receipt", "align audit --rubric --mission ms_0000aaaa0000aaaa", "align audit --window 7d --json",
+    "echo align update relay-refactor --for pr --post-pr 3", "align mission list", "align sent --external",
+  ]) {
+    assert.equal(missionOwnCommand(cmd), null, cmd);
+    assert.equal(ownCommand(cmd), null, `v3 gate: ${cmd}`);
+  }
+  assert.match(ownCommandText("align update --post-pr"), /^Align: `align update --post-pr` can only be run by a person in their own terminal while a lock is set\./);
+  // With a lock live the hook denies the post, plain and wrapped, and records the denial; printing the receipt runs.
+  const { db, home } = tmpDb();
+  addBoundary(db, "deny_destructive_shell", {}, "block", "human_cli", T);
+  let n = 0;
+  for (const cmd of ["align update relay-refactor --for pr --post-pr 12", "align audit --pr-receipt --post-pr 12"]) {
+    for (const line of [cmd, `bash -lc "${cmd}"`]) {
+      const session = `ses_synthetic_post_${++n}`;
+      const out = handleHook(db, home, bashCall(line, { session, call: `call_synthetic_post_${n}` }), T + n, true, null, false, true, true);
+      assert.equal(out.exit_code, 2, line);
+      assert.match(JSON.parse(out.stdout).hookSpecificOutput.permissionDecisionReason, /can only be run by a person in their own terminal while a lock is set\./, line);
+      assert.deepEqual(recorded(db, session).map((r) => r.status), ["denied"], line);
+    }
+  }
+  assert.equal(handleHook(db, home, bashCall("align audit --pr-receipt", { session: "ses_synthetic_print" }), T + ++n, true, null, false, true, true).exit_code, 0);
+});
+
+test("PR 6: align clean --caches and --archive-to are the person's own command for the guard and the v3 gate; --preview is not, and a lock denies both", () => {
+  assert.ok((LOCK_OWN as readonly string[]).includes("clean --caches") && (LOCK_OWN as readonly string[]).includes("clean --archive-to"));
+  assert.ok(!(LOCK_OWN as readonly string[]).some((w) => w.startsWith("clean --preview")));
+  for (const [args, want] of [
+    [["clean", "--caches"], "clean --caches"],
+    [["clean", "-caches"], "clean --caches"],
+    [["clean", "--caches=yes"], "clean --caches"],
+    [["clean", "--caches", "--allow-software-key"], "clean --caches"],
+    [["clean", "--archive-to", "/synthetic/archive"], "clean --archive-to"],
+    [["clean", "--archive-to=/synthetic/archive"], "clean --archive-to"],
+    [["clean", "-archive-to", "/synthetic/archive", "--allow-software-key"], "clean --archive-to"],
+    [["clean", "--archive-to", "/synthetic/archive", "--caches"], "clean --caches"],
+  ] as const) assert.equal(lockOwnCommand(args), want, args.join(" "));
+  for (const args of [["clean", "--preview"], ["clean"], ["clean", "--help"], ["clean", "caches"], ["audit", "--caches"]]) assert.equal(lockOwnCommand(args), null, args.join(" "));
+  const own: [string, string][] = [
+    ["align clean --caches", "align clean --caches"],
+    ["align clean --archive-to /synthetic/archive", "align clean --archive-to"],
+    ["align clean --archive-to=/synthetic/archive --allow-software-key", "align clean --archive-to"],
+    ["bash -lc \"align clean --caches\"", "align clean --caches"],
+    ["sudo -u synthetic align clean --archive-to /synthetic/archive", "align clean --archive-to"],
+    ["script -q /dev/null env -u CLAUDECODE align clean --caches", "align clean --caches"],
+  ];
+  for (const [cmd, label] of own) {
+    assert.equal(missionOwnCommand(cmd), label, cmd);
+    assert.equal(ownCommand(cmd), label, `v3 gate: ${cmd}`);
+  }
+  assert.equal(missionOwnCommand("npx @liminal/align-agent clean --caches"), "align clean --caches");
+  assert.equal(missionOwnCommand("node /synthetic/tools/align/dist/cli.js clean --archive-to /synthetic/archive"), "align clean --archive-to");
+  for (const cmd of ["align clean --preview", "echo align clean --caches", "align audit --window 7d", "git clean -n"]) {
+    assert.equal(missionOwnCommand(cmd), null, cmd);
+    assert.equal(ownCommand(cmd), null, `v3 gate: ${cmd}`);
+  }
+  assert.match(ownCommandText("align clean --caches"), /^Align: `align clean --caches` can only be run by a person in their own terminal while a lock is set\./);
+  // With a lock live the hook denies both, plain and wrapped, and records the denial; the preview runs.
+  const { db, home } = tmpDb();
+  addBoundary(db, "deny_destructive_shell", {}, "block", "human_cli", T);
+  let n = 0;
+  for (const cmd of ["align clean --caches", "align clean --archive-to /synthetic/archive"]) {
+    for (const line of [cmd, `bash -lc "${cmd}"`]) {
+      const session = `ses_synthetic_clean_${++n}`;
+      const out = handleHook(db, home, bashCall(line, { session, call: `call_synthetic_clean_${n}` }), T + n, true, null, false, true, true);
+      assert.equal(out.exit_code, 2, line);
+      assert.match(JSON.parse(out.stdout).hookSpecificOutput.permissionDecisionReason, /can only be run by a person in their own terminal while a lock is set\./, line);
+      assert.deepEqual(recorded(db, session).map((r) => r.status), ["denied"], line);
+    }
+  }
+  assert.equal(handleHook(db, home, bashCall("align clean --preview", { session: "ses_synthetic_clean_preview" }), T + ++n, true, null, false, true, true).exit_code, 0);
 });

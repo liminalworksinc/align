@@ -38,7 +38,6 @@ import {
   watchCancelRequest, watchCancelSha256, watchHealBinding, watchHealRequest,
   type AddWatchInput, type WatchCreator, type WatchKind, type WatchRow, type WatchTarget,
 } from "./engine/watches.ts";
-import { serviceRunsOn } from "./lock-refusal.ts";
 import { parseOptions, type ParsedOptions } from "./mc-cli.ts";
 import { McStop, personPresentIn, requirePersonFor } from "./mc-person.ts";
 import { layout } from "./paths.ts";
@@ -105,12 +104,11 @@ align watch --pr 12 --auto-heal (no add) is the same as align watch add --pr 12 
 
 /** Printed (exit 1) when a pull request or CI watch names no repository and the GitHub CLI is not installed. */
 export const GH_MISSING_TEXT = "Install the GitHub CLI (gh) or pass --repo.";
-/** Added after a watch when nothing answers at the service's socket, and on Windows, where the service does not run yet. */
+/** Added after a watch when nothing answers at the service's socket (its named pipe on Windows). */
 export const SERVICE_NOT_RUNNING_NOTE = "The Align background service is not running, so nothing checks this watch yet. Start it with `align supervise up`.";
 /** Added after a watch when a service answers but checks no watches. */
 export const SERVICE_NO_WATCHES_NOTE =
   "The Align background service that is running does not check watches, so nothing checks this watch yet. It is an earlier version, or it was started with --no-mission-control or ALIGN_MISSION_CONTROL=0. Stop it and start it again with `align supervise up`.";
-export const SERVICE_WINDOWS_NOTE = "Align's background service does not run on Windows yet, so nothing checks this watch there.";
 /** The subject of the person-only text when an agent's shell cancels a watch a person set. */
 export const CANCEL_PERSON_WATCH = "align watch cancel for a watch a person set";
 /** The same for a watch Align keeps on a cloud VM or a notebook (created by Align itself). */
@@ -294,12 +292,13 @@ function wanted(p: ParsedOptions): Wanted {
  * service answers but runs no Mission Control worker (an earlier version, or one started with it off).
  */
 async function watchesChecked(r: Run): Promise<"yes" | "down" | "without"> {
-  const socket = layout(r.home).socket;
+  const socket = layout(r.home, r.platform).socket;
   let health: unknown = null;
   try {
-    // No file, nothing to ask (and nothing more to load).
+    // No socket file, nothing to ask (and nothing more to load). A Windows named pipe is no file to look for: it is
+    // asked, and nothing answering there is "down" as well.
     if (r.deps.health) health = await r.deps.health(socket);
-    else if (fs.existsSync(socket)) health = await (await import("./remote-cli.ts")).daemonHealth(socket);
+    else if (r.platform === "win32" || fs.existsSync(socket)) health = await (await import("./remote-cli.ts")).daemonHealth(socket);
   } catch {
     health = null;
   }
@@ -461,12 +460,9 @@ async function addCommand(r: Run, args: readonly string[]): Promise<number> {
       : "This folder has no mission and no session was named, so a failing check is reported to you and no fix is asked for. Add --heal-session <id> to name the session.");
   }
   if ((row.kind === "file_mtime" || row.kind === "file_regex") && onAnotherDevice(r, row)) r.out(OTHER_DEVICE_NOTE);
-  if (!serviceRunsOn(r.platform)) r.out(SERVICE_WINDOWS_NOTE);
-  else {
-    const checked = await watchesChecked(r);
-    if (checked === "down") r.out(SERVICE_NOT_RUNNING_NOTE);
-    else if (checked === "without") r.out(SERVICE_NO_WATCHES_NOTE);
-  }
+  const checked = await watchesChecked(r);
+  if (checked === "down") r.out(SERVICE_NOT_RUNNING_NOTE);
+  else if (checked === "without") r.out(SERVICE_NO_WATCHES_NOTE);
   return 0;
 }
 

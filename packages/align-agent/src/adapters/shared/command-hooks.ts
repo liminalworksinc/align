@@ -46,8 +46,9 @@ export function hasCommandHooks(hooks: unknown, expected: Record<string, HookEnt
     if (!Array.isArray(installed)) return false;
     const candidates = handlers(installed);
     return handlers(entries).every(wanted => {
-      const command = safeObj(wanted.handler)?.command;
-      const matches = candidates.filter(item => safeObj(item.handler)?.command === command);
+      const command = handlerCommand(wanted.handler);
+      if (command === undefined) return false;
+      const matches = candidates.filter(item => handlerCommand(item.handler) === command);
       return matches.length === 1 && isDeepStrictEqual(matches[0], wanted);
     });
   });
@@ -81,12 +82,18 @@ export function isWorkspaceCommand(command: unknown, script: string, event?: str
 
 type Ownership = string | ReadonlySet<string>;
 
-function ownedHandler(entry: unknown, owner: Ownership, event: string): boolean {
+function handlerCommand(entry: unknown): string | undefined {
   const handler = safeObj(entry);
-  if (!handler || typeof handler.command !== "string") return false;
-  if (handler.type !== "command" || "hooks" in handler) return false;
-  if (typeof owner !== "string") return owner.has(handler.command);
-  return isWorkspaceCommand(handler.command, owner, event);
+  if (handler?.type === "command" && !("hooks" in handler) && typeof handler.command === "string") {
+    return handler.command;
+  }
+}
+
+function ownedHandler(entry: unknown, owner: Ownership, event: string): boolean {
+  const command = handlerCommand(entry);
+  if (command === undefined) return false;
+  if (typeof owner !== "string") return owner.has(command);
+  return isWorkspaceCommand(command, owner, event);
 }
 
 /** Handle both current direct commands and legacy groups, retaining unrelated entries verbatim. */

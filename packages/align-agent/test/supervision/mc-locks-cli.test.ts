@@ -31,8 +31,8 @@ import { liveModes, modeEndVerifies, modeRowOf, passUntil, setMode } from "../..
 import { handleHook, parseHookInput } from "../../src/supervision/hooks/handler.ts";
 import { supervise } from "../../src/supervision/cli.ts";
 import {
-  AGENT_LOCK_TEXT, AGENT_LOCK_WINDOWS_TEXT, approvedSendText, LOCK_COMMANDS, locksCommand, MIRROR_UNWRITTEN_HINT, MIRROR_UNWRITTEN_SERVICE_TEXT, MIRROR_UNWRITTEN_TEXT, PASS_USAGE,
-  queuedText, wakeThroughAlignD, WIN32_BOUNDARY_TEXT, WIN32_GATED_TEXT, WIN32_TTL_TEXT, type LocksCliDeps,
+  AGENT_LOCK_TEXT, AGENT_LOCK_WINDOWS_TEXT, approvedSendText, LOCK_COMMANDS, locksCommand, MIRROR_UNWRITTEN_SERVICE_TEXT, PASS_USAGE,
+  queuedText, wakeThroughAlignD, WIN32_GATED_TEXT, WIN32_TTL_TEXT, type LocksCliDeps,
 } from "../../src/supervision/locks-cli.ts";
 import { lockMirrorPresent } from "../../src/supervision/lock-refusal.ts";
 import { MC_COMMANDS } from "../../src/supervision/mc-cli.ts";
@@ -557,15 +557,15 @@ test("on Windows a lock needs --ttl: without it mode design-only and boundary ad
   assert.equal((await lock(l, "mode", ["design-only", "--target", l.repo, "--ttl", "2h"], win)).code, 0);
   const added = await lock(l, "boundary", ["add", "deny_destructive_shell", "--ttl", "2h"], win);
   assert.equal(added.code, 0);
-  // The person is told what a boundary does on Windows while align-d cannot run there.
-  assert.ok(added.out.endsWith(`\n${WIN32_BOUNDARY_TEXT}\n`), added.out);
-  assert.doesNotMatch(WIN32_BOUNDARY_TEXT, /supervise up/);
+  // align-d runs on Windows too (PR 6) and checks the boundary's sends there, so the output is the same as elsewhere:
+  // one line, with no Windows note.
+  assert.match(added.out, /^Boundary added: [^\n]+\n$/, added.out);
   const watched = await lock(l, "boundary", ["add", "deny_em_dash_external", "--enforcement", "observe", "--ttl", "2h"], win);
   assert.equal(watched.code, 0);
-  assert.equal(watched.out.includes(WIN32_BOUNDARY_TEXT), false, "an observe boundary refuses nothing");
+  assert.match(watched.out, /^Boundary added: [^\n]+\n$/, watched.out);
   const mac = await lock(l, "boundary", ["add", "deny_em_dash_external", "--ttl", "2h"], { ...win, platform: "darwin" });
   assert.equal(mac.code, 0);
-  assert.equal(mac.out.includes(WIN32_BOUNDARY_TEXT), false, "elsewhere align-d checks the call");
+  assert.match(mac.out, /^Boundary added: [^\n]+\n$/, mac.out);
   assert.equal(modeRows(l.db)[0].expires_at, MC_T0 + 2 * HOUR);
   assert.equal(liveBoundaries(l.db, V, MC_T0)[0].expires_at, MC_T0 + 2 * HOUR);
 
@@ -585,7 +585,7 @@ test("on Windows a lock needs --ttl: without it mode design-only and boundary ad
   assert.equal((await lock(l, "mode", ["status", "--target", l.repo], win)).out, 'No lock applies here.\nMission Pass for "relay-refactor (main)": off.\n');
 });
 
-test("on Windows a lock whose mirror cannot be written exits 1 and says it is not enforced yet; running it again writes the file", async () => {
+test("a lock whose mirror cannot be written is saved and says so on stderr, on Windows as elsewhere (align-d enforces it from the ledger); running it again writes the file", async () => {
   const l = lab();
   const clock = fakeClock();
   const mirror = path.join(l.sup, "mission-locks.json");
@@ -598,25 +598,25 @@ test("on Windows a lock whose mirror cannot be written exits 1 and says it is no
     throw Object.assign(new Error("EPERM: operation not permitted, rename (synthetic)"), { code: "EPERM" });
   };
   const win: LocksCliDeps = { platform: "win32", personPresent: true, verifier: fakeVerifier(), now: clock.now, writeMirror: held };
-  for (const [cmd, args] of [
-    ["mode", ["design-only", "--scope", "session", "--target", "ses_synthetic_win_mirror", "--ttl", "2h"]],
-    ["boundary", ["add", "deny_destructive_shell", "--ttl", "2h"]],
+  for (const [cmd, args, done] of [
+    ["mode", ["design-only", "--scope", "session", "--target", "ses_synthetic_win_mirror", "--ttl", "2h"], /^Lock set: /],
+    ["boundary", ["add", "deny_destructive_shell", "--ttl", "2h"], /^Boundary added: /],
   ] as const) {
     refusals = 0;
     const r = await lock(l, cmd, [...args], win);
-    assert.equal(r.code, 1, `${cmd}: ${r.out}${r.err}`);
-    assert.equal(r.err, `align: ${MIRROR_UNWRITTEN_TEXT} ${MIRROR_UNWRITTEN_HINT}\n`, cmd);
-    assert.equal(r.out.includes("Lock set") || r.out.includes("Boundary added"), false, "no success line");
+    assert.equal(r.code, 0, `${cmd}: ${r.out}${r.err}`);
+    assert.equal(r.err, `${MIRROR_UNWRITTEN_SERVICE_TEXT}\n`, cmd);
+    assert.match(r.out, done);
     assert.equal(refusals, 5, "the rename is tried again a few times before it gives up");
     assert.equal(fs.existsSync(mirror), false);
     assert.equal(lockMirrorPresent(l.sup, clock.now()), false);
-    // The same command again, once the file is free: written, and the lock is enforced offline.
+    // The same command again, once the file is free: written, and the lock is enforced offline as well.
     const again = await lock(l, cmd, [...args], { ...win, writeMirror: undefined });
     assert.equal(again.code, 0, `${cmd}: ${again.err}`);
     assert.equal(lockMirrorPresent(l.sup, clock.now()), true);
     fs.rmSync(mirror);
   }
-  // A rename refused for a moment only: the retry writes it and the command succeeds.
+  // A rename refused for a moment only: the retry writes it and the command succeeds with nothing on stderr.
   let tries = 0;
   const brief = (file: string, text: string) => {
     if (++tries < 3) throw Object.assign(new Error("EBUSY: resource busy (synthetic)"), { code: "EBUSY" });
@@ -624,23 +624,24 @@ test("on Windows a lock whose mirror cannot be written exits 1 and says it is no
   };
   const ok = await lock(l, "mode", ["draft-only", "--scope", "session", "--target", "ses_synthetic_win_brief", "--ttl", "2h"], { ...win, writeMirror: brief });
   assert.equal(ok.code, 0, ok.err);
+  assert.equal(ok.err, "");
   assert.equal(tries, 3);
   assert.equal(lockMirrorPresent(l.sup, clock.now()), true);
-  // Where align-d runs, it enforces from the ledger: the command says the file is behind and goes on.
+  // A Mac says the same.
   const mac = await lock(l, "mode", ["design-only", "--scope", "session", "--target", "ses_synthetic_mac_mirror"], { ...win, platform: "darwin", writeMirror: held });
   assert.equal(mac.code, 0);
   assert.equal(mac.err, `${MIRROR_UNWRITTEN_SERVICE_TEXT}\n`);
   assert.match(mac.out, /^Lock set: /);
 });
 
-test("on Windows a gated lock says at once that what it would hold is refused there; stricter modes and other platforms do not", async () => {
+test("on Windows a gated lock says at once that what it holds cannot be approved on that computer; stricter modes and other platforms do not", async () => {
   const l = lab();
   const clock = fakeClock();
   const win: LocksCliDeps = { platform: "win32", personPresent: true, verifier: fakeVerifier(), now: clock.now };
   const gated = await lock(l, "mode", ["gated", "--scope", "session", "--target", "ses_synthetic_win_gated", "--ttl", "8h"], win);
   assert.equal(gated.code, 0, gated.err);
   assert.ok(gated.out.endsWith(`\n${WIN32_GATED_TEXT}\n`), gated.out);
-  assert.doesNotMatch(WIN32_GATED_TEXT, /supervise up|align mode off/);
+  assert.doesNotMatch(WIN32_GATED_TEXT, /supervise up|align mode off|background service|[\u2013\u2014]/);
   const agentGated = await lock(l, "mode", ["gated", "--scope", "session", "--target", "ses_synthetic_win_agent", "--ttl", "2h"], { ...win, personPresent: false, approval: fakeApprovalPort() });
   assert.equal(agentGated.code, 0, agentGated.err);
   assert.ok(agentGated.out.includes(WIN32_GATED_TEXT), agentGated.out);
@@ -1007,7 +1008,11 @@ test("align mode --help prints the mode lines; every lock command has its own he
   assert.match(commandHelp("fleet"), /\n {2}align fleet quiet-hours <HH:MM>-<HH:MM>\|off\n {31}local hours \(a range may cross midnight\) when Align shows no desktop notice of medium or\n {31}low importance; high ones always show; only a person can set them or turn them off$/);
   assert.match(commandHelp("mode"), /On Windows a lock needs --ttl \(1h to 30d\) and ends then; loosening one is refused there/);
   assert.match(commandHelp("boundary"), /On Windows a boundary needs --ttl \(1h to 30d\) and ends then; removing one is refused there/);
-  assert.match(commandHelp("boundary"), /until Align's background service runs on Windows, every send and push is refused while one lasts/);
+  // PR 6: align-d runs on Windows, so a send a lock or boundary holds waits for an approval Windows cannot give yet
+  // (D21); the old "until the background service runs on Windows" lines are gone.
+  assert.match(commandHelp("mode"), /and a send or push a gated lock holds for approval cannot be approved there yet/);
+  assert.match(commandHelp("boundary"), /and a send it holds for approval cannot be approved there yet/);
+  assert.doesNotMatch(`${commandHelp("mode")}${commandHelp("boundary")}`, /until Align's background service runs on Windows/);
   // Every flag align boundary add takes is in its help.
   const addHelp = commandHelp("boundary").split("\n").filter((x) => /^\s+(align boundary add|\[--)/.test(x)).join(" ");
   for (const flag of ["terms", "enforcement", "channels", "repos", "missions", "surfaces", "ttl", "protected-branches", "rm-allow", "soft-secrets"]) {

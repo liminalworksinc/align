@@ -14,6 +14,13 @@
 // clause, spend comes from raw spend_events (the daily rollups have no session), and transcript rows read during the
 // audit count only when their session is one of the mission's. Focus targets are left out (they are shares of all
 // spend), and disk space and temp folder burn still cover the whole machine.
+//
+// With a list of sessions (input.sessions: repoSessionIds, the sessions of the repository `align audit --pr-receipt`
+// or `--rubric` runs in) every figure is limited the same way. renderAuditReceipt and renderAuditRubric (PLAN PR 6 task
+// 4) show only the limited figures (spend, where, models, shipped, savings and waste), never the machine-wide ones, and
+// the CLI runs them through humanVoice and finalCheck before anything is printed or posted. A transcript request of a
+// session the ledger never recorded is said to be left out (coverage.unplaced_requests, the receipt's "Not counted"
+// line) only when its folder could be the scope's (unplacedScope): requests of other repositories are not mentioned.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -29,10 +36,12 @@ import { focusKey, foldDashes, readFocusTargets, safeLabel, targetMatches, type 
 import { inlineRunner, scanRowSettler, type ScanFile, type ScanResult, type ScanRunner, type SettledRow } from "./audit-scan.ts";
 import { BASIS, merge, windowRows } from "./brief.ts";
 import { isPollingCommand } from "./commands.ts";
+import { harnessLabel, plainAgentText } from "./human-voice.ts";
 import {
   BLOAT_TOKENS, BLOAT_TRANSCRIPT_BYTES, EXPLORATION_FRONTIER_USD, POLL_ALERT, TEMP_BURN_USD_PER_DAY, THRASH_ALERT,
 } from "./mc-thresholds.ts";
-import { MISSION_ID } from "./missions.ts";
+import { MISSION_ID, repoMissionKey } from "./missions.ts";
+import { gitCommonDirFor } from "../workstream.ts";
 import { cacheRoots, latestResourcesSnapshot, scanCachesOn, TEMP_BURN_WINDOW_MS, TempBurnTally, type CacheScan, type ResourcesSnapshot } from "./resources.ts";
 import { loadPolicy, rawCompleteSince, type RetentionPolicy } from "./retention.ts";
 
@@ -79,6 +88,18 @@ export interface AuditInput {
    * runAudit throws when it has none.
    */
   mission?: string;
+  /**
+   * Count only these sessions, by id (align audit --pr-receipt and --rubric inside a repository: repoSessionIds). Every
+   * figure is limited the way a mission audit's is, and focus targets are left out. Ignored when `mission` is given.
+   * An empty list counts nothing from the ledger or from transcripts.
+   */
+  sessions?: readonly string[];
+  /**
+   * The git common dir (realpath, workstream.ts gitCommonDirFor) of the repository a `sessions` audit is about (align
+   * audit --pr-receipt and --rubric inside a repository). Used only to decide which transcript rows of sessions the
+   * ledger never recorded count as left out of this audit (coverage.unplaced_requests): see unplacedScope.
+   */
+  repo?: string;
 }
 
 /** What the audit is doing: reading the ledger and listing files, reading transcripts, or adding up the results. */
@@ -181,6 +202,15 @@ export interface AuditReport {
     files_unread: number;
     bytes_unread: number;
     compressed_unread: number;
+    /**
+     * Present only in an audit limited to a mission or to listed sessions, when transcript requests in the window
+     * belong to sessions the ledger has not recorded, so they could not be placed and are left out of every figure.
+     * Only a request whose folder could belong to the scope counts (unplacedScope): one with no folder, or one in the
+     * repository (or a folder) of the scope. Requests of other repositories are not this audit's and are not counted,
+     * so a receipt neither overstates what it leaves out nor shows how much work happened elsewhere.
+     * The receipt and the rubric say so (receiptUnplaced); a note says so too.
+     */
+    unplaced_requests?: number;
     notes: string[];
     elapsed_ms: number;
   };
@@ -643,18 +673,30 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
   const db = deps.db;
   const caps = db ? ledgerCaps(db) : null;
 
-  // A mission audit: every ledger query below gets `inMission(<session column>)` with mArgs as its last parameters.
+  // A mission audit, or one limited to a list of sessions (a repository's): every ledger query below gets
+  // `inMission(<session column>)` with mArgs as its last parameters. A session list goes to SQLite as one JSON array.
   const mission = input.mission != null ? (db ? auditMissionOf(db, input.mission) : null) : null;
   if (input.mission != null && !mission) throw new Error(`No mission ${input.mission} in this Align ledger.`);
-  const mArgs: string[] = mission ? [mission.id] : [];
-  const inMission = (col: string): string => (mission ? ` AND ${col} IN (SELECT session_id FROM sessions WHERE mission_id = ?)` : "");
-  // The mission's sessions and transcript file names, for transcript rows and files read during the audit.
+  const scopeIds = !mission && input.sessions ? [...new Set(input.sessions.filter((s) => typeof s === "string" && s))].sort(cmpStr) : null;
+  const scoped = !!mission || scopeIds !== null;
+  const mArgs: string[] = mission ? [mission.id] : scopeIds ? [JSON.stringify(scopeIds)] : [];
+  const inMission = (col: string): string =>
+    mission ? ` AND ${col} IN (SELECT session_id FROM sessions WHERE mission_id = ?)` : scopeIds ? ` AND ${col} IN (SELECT value FROM json_each(?))` : "";
+  // The mission's (or the listed) sessions and their transcript file names, for transcript rows and files read during
+  // the audit.
   const missionSessions = new Set<string>();
   const missionTranscripts = new Set<string>();
   if (db && mission) {
     for (const r of stmt(db, "SELECT session_id, transcript_path FROM sessions WHERE mission_id = ?").all(mission.id) as { session_id: string; transcript_path: string | null }[]) {
       missionSessions.add(r.session_id);
       if (r.transcript_path) missionTranscripts.add(path.basename(r.transcript_path));
+    }
+  } else if (scopeIds) {
+    for (const id of scopeIds) missionSessions.add(id);
+    if (db && hasTable(db, "sessions") && columnsOf(db, "sessions").has("transcript_path")) {
+      for (const r of stmt(db, "SELECT transcript_path FROM sessions WHERE session_id IN (SELECT value FROM json_each(?)) AND transcript_path IS NOT NULL").all(mArgs[0]) as { transcript_path: string }[]) {
+        missionTranscripts.add(path.basename(r.transcript_path));
+      }
     }
   }
 
@@ -687,7 +729,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
       }
       return out;
     };
-    const rows = mission
+    const rows = scoped
       ? await missionRows()
       : caps.rollupSpend
       ? windowRows(db, win, undefined, rawQ, (d0, d1) => [
@@ -790,18 +832,21 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     // yield every PRICED_ROWS_PER_YIELD rows.
     const settle = scanRowSettler(db && caps?.spend ? db : null, scan, win, now);
     let settledCount = 0;
-    // A mission audit keeps only rows of the mission's sessions; a row whose session the ledger does not know yet
-    // cannot be placed in any mission, and the coverage notes say how many were left out.
+    // A mission audit (or one limited to listed sessions) keeps only rows of those sessions; a row whose session the
+    // ledger does not know yet cannot be placed in any mission, and the coverage notes say how many were left out.
     const known = new Map<string, boolean>();
     const knownSession = (sid: string): boolean => {
       let k = known.get(sid);
       if (k === undefined) known.set(sid, (k = !!(db && caps?.sessions && stmt(db, "SELECT 1 FROM sessions WHERE session_id = ?").get(sid))));
       return k;
     };
+    // Built on the first unrecorded row only: it reads the scope's folders and their git files.
+    let mayBelong: ((row: { cwd: string | null; repo_root: string | null }) => boolean) | null = null;
+    const belongs = (row: SettledRow): boolean => (mayBelong ??= unplacedScope(db, mission ? { mission: mission.id } : { sessions: mArgs[0] ?? "[]" }, input.repo))(row);
     for (const r of scan.rows) {
       const s = settle(r);
-      if (s && mission && !(s.session_id && missionSessions.has(s.session_id))) {
-        if (!s.session_id || !knownSession(s.session_id)) unplaced++;
+      if (s && scoped && !(s.session_id && missionSessions.has(s.session_id))) {
+        if ((!s.session_id || !knownSession(s.session_id)) && belongs(s)) unplaced++;
       } else if (s) settled.push(s);
       if (++settledCount % PRICED_ROWS_PER_YIELD === 0) await yieldNow();
     }
@@ -887,11 +932,11 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
   if (refused.length) notes.push(`${plural(refused.length, "transcript file")} skipped: symbolic links, or files that belong to another user.`);
   if (unreadable.length) notes.push(`${plural(unreadable.length, "transcript file")} could not be read.`);
   if (scan?.gaps) notes.push(`${plural(scan.gaps, "transcript line")} skipped: longer than 512 KiB or not readable.`);
-  if (unplaced) notes.push(`${plural(unplaced, "request")} read from transcripts belong to sessions the Align ledger has not recorded yet, so they cannot be placed in this mission and are not counted.`);
+  if (unplaced) notes.push(`${plural(unplaced, "request")} read from transcripts belong to sessions the Align ledger has not recorded yet, so they cannot be placed in ${mission ? "this mission" : "the sessions this audit counts"} and are not counted.`);
 
   // 4. Focus rows against the person's targets.
-  // Targets are shares of all spend, so a mission audit (a part of it) compares none.
-  const targets: FocusTarget[] = db && !mission ? readFocusTargets(db) : [];
+  // Targets are shares of all spend, so a mission audit or one limited to listed sessions (a part of it) compares none.
+  const targets: FocusTarget[] = db && !scoped ? readFocusTargets(db) : [];
   // A target names a key as the text prints it, with dashes folded (foldDashes), so a key copied from the text matches.
   const targetFor = (fk: FocusKey): number | null => targets.find((t) => targetMatches(t.match, fk))?.share ?? null;
   const focusTotal = [...tally.focus.values()].reduce((n, f) => n + Math.max(0, f.micros), 0);
@@ -1041,8 +1086,9 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
       const k = path.basename(p);
       big.set(k, Math.max(big.get(k) ?? 0, size));
     };
-    // A mission audit counts only the mission's sessions' own transcripts (by file name: Codex may have moved one).
-    const ofMission = (p: string): boolean => !mission || missionTranscripts.has(path.basename(p));
+    // A mission audit (or one limited to listed sessions) counts only those sessions' own transcripts (by file name:
+    // Codex may have moved one).
+    const ofMission = (p: string): boolean => !scoped || missionTranscripts.has(path.basename(p));
     if (db && caps?.tail) {
       for (const r of stmt(db, "SELECT path, size FROM tail_files WHERE parser = 'codex' AND size > ? AND updated_at >= ?").all(BLOAT_TRANSCRIPT_BYTES, win.from) as { path: string; size: number }[]) {
         if (ofMission(r.path)) bump(r.path, num(r.size));
@@ -1363,6 +1409,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
       files_unread,
       bytes_unread,
       compressed_unread: compressedCount,
+      ...(unplaced ? { unplaced_requests: unplaced } : {}),
       notes,
       elapsed_ms: Math.round(performance.now() - started),
     },
@@ -1472,6 +1519,276 @@ export function renderAuditText(r: AuditReport): string {
   if (!r.actions.length) out.push("  Nothing to run.");
   for (const a of r.actions) out.push(`  ${a.command}`, `      ${plain(a.why)}`);
   return `${out.join("\n")}\n`;
+}
+
+// ---- receipts for a pull request or a review (align audit --pr-receipt, --rubric) ---------------------------------
+
+/** First line of an audit receipt on a pull request (B7). Distinct from align update's and the v3 share card's. */
+export const AUDIT_RECEIPT_MARKER = "<!-- align-audit:v1 -->";
+/** The last line of every audit receipt. */
+export const AUDIT_RECEIPT_FOOTER = "Generated locally by Align from recorded agent sessions and spend. No source code or prompts are included.";
+/** Rows of each list a receipt shows before "and N more". */
+export const AUDIT_RECEIPT_ROWS_MAX = 10;
+
+/** What a receipt is about, as a person names it: the repository's folder name, or the mission's title. */
+export interface AuditReceiptOptions {
+  readonly title: string;
+  /** The first line (default AUDIT_RECEIPT_MARKER). */
+  readonly marker?: string;
+}
+
+/**
+ * A folder, model or leak text for a receipt read by other people: made inert (plainAgentText: controls, Markdown
+ * links and images, HTML, emoji), dashes folded, clipped. The caller still runs humanVoice and finalCheck over the
+ * whole receipt before it is printed or posted.
+ */
+const inert = (s: string, max: number): string => plainAgentText(plain(s), max);
+/** A table cell: inert, and a pipe cannot end the cell. */
+const cell = (s: string, max: number): string => inert(s, max).replace(/\|/g, "\\|");
+/**
+ * A place as a receipt names it: its last folder name only ("code/relay" is "relay", "temp/relay-ci" is "relay-ci"), so
+ * the folders above the repository on this machine never reach a pull request.
+ */
+const placeName = (label: string): string => label.split(/[\\/]/).filter(Boolean).pop() ?? label;
+/**
+ * A finding's text with every place label shortened by placeName, longest label first: the leak's own place
+ * (evidence.label; a session with no priced spend has no focus row, yet its leak names its folder), the focus rows'
+ * and the shipped rows'.
+ */
+function receiptLeakText(r: AuditReport, l: Leak): string {
+  const labels = new Set<string>();
+  if (typeof l.evidence?.label === "string") labels.add(l.evidence.label);
+  for (const f of r.focus) labels.add(f.label);
+  for (const s of r.shipped ?? []) labels.add(s.label);
+  let t = l.text;
+  for (const label of [...labels].filter((x) => /[\\/]/.test(x)).sort((a, b) => b.length - a.length || cmpStr(a, b))) {
+    t = t.split(label).join(placeName(label));
+  }
+  return t;
+}
+const utcText = (s: string): string => `${s.slice(0, 10)} ${s.slice(11, 16)} UTC`;
+
+/** The spend sentence both receipts open with. */
+function receiptSpend(r: AuditReport): string {
+  const t = r.totals;
+  const parts = [`${money(t.priced_usd)} priced across ${plural(t.sessions, "session")}`];
+  if (t.unpriced_requests) parts.push(`${plural(t.unpriced_requests, "request")} Align could not price`);
+  if (t.usage_not_reported_steps) parts.push(`${plural(t.usage_not_reported_steps, "Antigravity step")} with no usage reported`);
+  return `${parts.join("; ")}.`;
+}
+
+/**
+ * The sentence that says how many transcript requests a limited audit left out because the ledger does not know their
+ * sessions, or null when none were. Both receipts carry it, so a receipt never reads as complete when it is not.
+ */
+export function receiptUnplaced(r: AuditReport): string | null {
+  const n = r.coverage.unplaced_requests ?? 0;
+  if (!n) return null;
+  return `${plural(n, "request")} read from transcripts could not be matched to this ${r.mission ? "mission" : "repository"}'s sessions (the Align ledger has not recorded them), so the figures here leave ${n === 1 ? "it" : "them"} out.`;
+}
+
+/** One shipped row as a sentence. */
+function shippedLine(s: RepoOutcome): string {
+  const tests = s.tests_passed + s.tests_failed ? `tests ${s.tests_passed} passed, ${s.tests_failed} failed` : "no test runs";
+  return `${inert(placeName(s.label), 80)}: ${plural(s.commits, "commit")}, ${plural(s.files_edited, "file")} edited, ${tests}; ${s.verified ? "verified" : "not verified"}`;
+}
+
+/**
+ * The audit as a sticky pull request comment (Markdown): the marker first, spend, where it went, models, shipped and
+ * verified, savings and waste folded in a details block, and the footer last. Machine-wide figures (disk, build caches,
+ * temp folder burn, actions) are never in it: the caller limits the audit to one repository's or one mission's
+ * sessions (AuditInput.sessions or .mission), and only those sessions' figures are shown. Deterministic for a report.
+ */
+export function renderAuditReceipt(r: AuditReport, o: AuditReceiptOptions): string {
+  const out: string[] = [o.marker ?? AUDIT_RECEIPT_MARKER, `## Align audit: ${inert(o.title, 80) || "this repository"}`];
+  out.push(`Window: ${r.window.key} (${utcText(r.window.from)} to ${utcText(r.window.to)}). Counts only the agent sessions of this ${r.mission ? "mission" : "repository"}.`);
+  out.push("", `**Agent spend:** ${receiptSpend(r)}`);
+  const unplaced = receiptUnplaced(r);
+  if (unplaced) out.push("", `**Not counted:** ${unplaced}`);
+  const focus = r.focus.filter((f) => f.usd > 0 || f.sessions > 0);
+  if (focus.length) {
+    out.push("", "| Where | Spend | Share | Sessions |", "| --- | --- | --- | --- |");
+    for (const f of focus.slice(0, AUDIT_RECEIPT_ROWS_MAX)) {
+      out.push(`| ${cell(placeName(f.label), 60)}${f.temp ? " (temp folder)" : ""} | ${money(f.usd)} | ${f.share_pct.toFixed(1)}% | ${f.sessions} |`);
+    }
+    if (focus.length > AUDIT_RECEIPT_ROWS_MAX) out.push(`| and ${plural(focus.length - AUDIT_RECEIPT_ROWS_MAX, "more place")} | | | |`);
+  }
+  if (r.models.length) {
+    out.push("", "**Models**");
+    for (const m of r.models.slice(0, AUDIT_RECEIPT_ROWS_MAX)) {
+      const price = m.priced_usd != null ? money(m.priced_usd) : "not priced";
+      out.push(`- ${inert(m.display, 80)} on ${harnessLabel(m.harness)}: ${plural(m.requests, "request")}, ${price}`);
+    }
+    if (r.models.length > AUDIT_RECEIPT_ROWS_MAX) out.push(`- and ${plural(r.models.length - AUDIT_RECEIPT_ROWS_MAX, "more model")}`);
+  }
+  out.push("", "**Shipped and verified**");
+  if (!r.shipped.length) out.push("- No edits, commits or test runs recorded in this window.");
+  for (const s of r.shipped.slice(0, AUDIT_RECEIPT_ROWS_MAX)) out.push(`- ${shippedLine(s)}`);
+  if (r.shipped.length > AUDIT_RECEIPT_ROWS_MAX) out.push(`- and ${plural(r.shipped.length - AUDIT_RECEIPT_ROWS_MAX, "more place")}`);
+  out.push("", `<details><summary>Savings and waste (${r.leaks.length})</summary>`, "");
+  if (!r.leaks.length) out.push("- Nothing found in this window.");
+  for (const l of r.leaks.slice(0, AUDIT_RECEIPT_ROWS_MAX)) out.push(`- ${l.severity.toUpperCase()}: ${inert(receiptLeakText(r, l), 400)}`);
+  if (r.leaks.length > AUDIT_RECEIPT_ROWS_MAX) out.push(`- and ${plural(r.leaks.length - AUDIT_RECEIPT_ROWS_MAX, "more finding")}`);
+  if (r.recoverable_usd != null) out.push(`- Recoverable: about ${money(r.recoverable_usd)} (${SAVINGS_BASIS}).`);
+  out.push("", "</details>", "", AUDIT_RECEIPT_FOOTER);
+  return `${out.join("\n")}\n`;
+}
+
+/**
+ * The audit as a review with the three sections of align update --for jira (Source-Verified, Agent-Reported (not
+ * checked by Align), Unresolved), in Markdown. An audit reads tool results and spend only, never what an agent said,
+ * so the agent section says so. Limited to the caller's sessions, like renderAuditReceipt.
+ */
+export function renderAuditRubric(r: AuditReport, o: { readonly title: string }): string {
+  const out: string[] = [`## Security and Ops Review: ${inert(o.title, 80) || "this repository"}`];
+  out.push(`Window: ${r.window.key} (${utcText(r.window.from)} to ${utcText(r.window.to)}). Counts only the agent sessions of this ${r.mission ? "mission" : "repository"}.`);
+  out.push("", "### Source-Verified", `- Agent spend: ${receiptSpend(r)}`);
+  for (const s of r.shipped.slice(0, AUDIT_RECEIPT_ROWS_MAX)) out.push(`- ${shippedLine(s)}`);
+  for (const m of r.models.slice(0, 5)) out.push(`- ${inert(m.display, 80)} on ${harnessLabel(m.harness)}: ${plural(m.requests, "request")}`);
+  out.push("", "### Agent-Reported (not checked by Align)", "- None. This audit reads recorded tool results and spend, not what agents said.");
+  out.push("", "### Unresolved");
+  const open: string[] = [];
+  for (const l of r.leaks.slice(0, AUDIT_RECEIPT_ROWS_MAX)) open.push(`- ${l.severity.toUpperCase()}: ${inert(receiptLeakText(r, l), 400)}`);
+  for (const s of r.shipped) {
+    if (open.length >= 2 * AUDIT_RECEIPT_ROWS_MAX) break;
+    if (!s.verified && s.files_edited > 0) open.push(`- ${inert(placeName(s.label), 80)}: files were edited and no passing test checked the latest of them.`);
+  }
+  if (r.totals.unpriced_requests) open.push(`- ${plural(r.totals.unpriced_requests, "request")} could not be priced, so the spend above is incomplete.`);
+  const unplaced = receiptUnplaced(r);
+  if (unplaced) open.push(`- ${unplaced}`);
+  out.push(...(open.length ? open : ["- Nothing found in this window."]));
+  return `${out.join("\n")}\n`;
+}
+
+// ---- the sessions of one repository -------------------------------------------------------------------------------
+
+/** Whether child is folder itself or inside it (plain path comparison; case-folded on win32). */
+function folderHolds(folder: string, child: string): boolean {
+  const fold = (p: string): string => (process.platform === "win32" ? p.toLowerCase() : p);
+  const rel = path.relative(fold(path.resolve(folder)), fold(path.resolve(child)));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/** p with its deepest existing folder replaced by that folder's real path (links resolved), so a removed folder still compares. */
+function realOrNearest(p: string): string {
+  const abs = path.resolve(p);
+  const rest: string[] = [];
+  for (let dir = abs; ; ) {
+    try {
+      return path.join(fs.realpathSync.native(dir), ...rest.reverse());
+    } catch {
+      const parent = path.dirname(dir);
+      if (parent === dir) return abs;
+      rest.push(path.basename(dir));
+      dir = parent;
+    }
+  }
+}
+
+/**
+ * For a limited audit: whether a transcript row of a session the ledger never recorded could belong to the scope, so
+ * that leaving it out is worth saying (coverage.unplaced_requests). The scope's places are the git common dirs
+ * (gitCommonDirFor, realpath) of `repo` and of every folder the scope's sessions (and the mission row) name, and those
+ * folders themselves, plus for each common dir its main checkout and the managed `<parent>/<name>.worktrees` folder
+ * (lanes). A row with no folder may belong (it cannot be placed anywhere). A row whose folder resolves to a common dir
+ * belongs only when that dir is one of the scope's. A row whose folder resolves to none (a removed worktree, a folder
+ * outside git) belongs only when it lies inside one of the scope's folders. Reads git files only, never runs git.
+ * scope: the mission id, or the listed session ids as one JSON array; null (no ledger) uses `repo` alone.
+ */
+export function unplacedScope(db: Db | null, scope: { mission: string } | { sessions: string } | null, repo?: string): (row: { cwd: string | null; repo_root: string | null }) => boolean {
+  const dirs = new Set<string>();
+  const folders = new Set<string>();
+  const fold = (p: string): string => (process.platform === "win32" ? p.toLowerCase() : p);
+  const addDir = (dir: string | null): void => {
+    if (!dir) return;
+    dirs.add(fold(dir));
+    if (path.basename(dir) === ".git") {
+      const main = path.dirname(dir);
+      folders.add(main);
+      folders.add(path.join(path.dirname(main), `${path.basename(main)}.worktrees`));
+    }
+  };
+  const addFolder = (folder: unknown): void => {
+    if (typeof folder !== "string" || !folder) return;
+    folders.add(folder);
+    folders.add(realOrNearest(folder));
+    try {
+      addDir(gitCommonDirFor(folder));
+    } catch {
+      /* an unreadable .git: the folder itself still counts */
+    }
+  };
+  if (typeof repo === "string" && repo) addDir(repo);
+  if (db && scope && hasTable(db, "sessions")) {
+    const cols = columnsOf(db, "sessions");
+    const pick = ["cwd", "repo_root"].filter((c) => cols.has(c));
+    if (pick.length) {
+      const rows = "mission" in scope
+        ? cols.has("mission_id") ? stmt(db, `SELECT ${pick.join(", ")} FROM sessions WHERE mission_id = ?`).all(scope.mission) : []
+        : stmt(db, `SELECT ${pick.join(", ")} FROM sessions WHERE session_id IN (SELECT value FROM json_each(?))`).all(scope.sessions);
+      for (const r of rows as Record<string, unknown>[]) for (const c of pick) addFolder(r[c]);
+    }
+    if ("mission" in scope && hasTable(db, "missions") && columnsOf(db, "missions").has("repo_root")) {
+      addFolder((stmt(db, "SELECT repo_root FROM missions WHERE mission_id = ?").get(scope.mission) as { repo_root?: unknown } | undefined)?.repo_root);
+    }
+  }
+  const common = new Map<string, string | null>();
+  return (row) => {
+    const folder = row.repo_root ?? row.cwd;
+    if (!folder) return true;
+    let dir = common.get(folder);
+    if (dir === undefined) {
+      try {
+        dir = gitCommonDirFor(folder);
+      } catch {
+        dir = null;
+      }
+      common.set(folder, dir);
+    }
+    if (dir) return dirs.has(fold(dir));
+    const real = realOrNearest(folder);
+    for (const f of folders) if (folderHolds(f, folder) || folderHolds(f, real)) return true;
+    return false;
+  };
+}
+
+/** Distinct repository folders compared per repository audit, newest first; older ones are not matched. */
+export const REPO_ROOTS_MAX = 5_000;
+
+/**
+ * The ids of one repository's sessions, sorted: every session whose repository folder (sessions.repo_root) has this git
+ * common dir (realpath, workstream.ts gitCommonDirFor: the main checkout and all its worktrees), and every session filed
+ * under one of the repository's missions (key `git:<common dir>@<branch>`), so the sessions of a removed worktree still
+ * count. Reads git files only and never runs git. `commonDirOf` replaces gitCommonDirFor (tests). Empty when the ledger
+ * has no sessions table.
+ */
+export function repoSessionIds(db: Db, commonDir: string, opts: { commonDirOf?: (folder: string) => string | null; platform?: NodeJS.Platform } = {}): string[] {
+  if (typeof commonDir !== "string" || !commonDir || !hasTable(db, "sessions")) return [];
+  const cols = columnsOf(db, "sessions");
+  if (!cols.has("repo_root")) return [];
+  const platform = opts.platform ?? process.platform;
+  const of = opts.commonDirOf ?? ((folder: string) => gitCommonDirFor(folder));
+  const want = platform === "win32" ? commonDir.toLowerCase() : commonDir;
+  const same = (d: string | null): boolean => d !== null && (platform === "win32" ? d.toLowerCase() : d) === want;
+  const order = cols.has("last_active_at") ? "MAX(last_active_at) DESC, repo_root" : "repo_root";
+  const roots = (stmt(db, `SELECT repo_root FROM sessions WHERE repo_root IS NOT NULL GROUP BY repo_root ORDER BY ${order} LIMIT ${REPO_ROOTS_MAX}`).all() as { repo_root: string }[])
+    .map((r) => r.repo_root)
+    .filter((root) => {
+      try {
+        return same(of(root));
+      } catch {
+        return false;
+      }
+    });
+  const missions: string[] = [];
+  if (cols.has("mission_id") && cols.has("git_branch")) {
+    for (const r of stmt(db, "SELECT DISTINCT git_branch FROM sessions WHERE mission_id IS NOT NULL").all() as { git_branch: string | null }[]) {
+      missions.push(repoMissionKey(commonDir, "", r.git_branch, platform).mission_id);
+    }
+  }
+  const sql = `SELECT session_id FROM sessions WHERE repo_root IN (SELECT value FROM json_each(?))${missions.length ? " OR mission_id IN (SELECT value FROM json_each(?))" : ""} ORDER BY session_id`;
+  const args = missions.length ? [JSON.stringify(roots), JSON.stringify(missions)] : [JSON.stringify(roots)];
+  return (stmt(db, sql).all(...args) as { session_id: string }[]).map((r) => r.session_id);
 }
 
 // ---- fit for MCP -----------------------------------------------------------------------------------------------------

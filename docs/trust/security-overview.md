@@ -188,6 +188,25 @@ verified loopback local endpoint (such as Ollama, vLLM, or LM Studio). Those req
 direct TLS (or loopback HTTP for local models) after local secret redaction, approval confirmation, and exact-byte
 receipt recording. Neither the hosted nor local Align server makes any model requests.
 
+Local Mission Control (the background service `align supervise up`, with `align top` and `align open`) also runs only
+on the person's machine and makes no model call. Its state stays in the supervision home: a folder only the person can
+open (mode 0700, files 0600) on macOS and Linux, and on Windows a folder inside the person's profile or local
+application data folder whose access list is narrowed to the person, then read back for the folder and every file in
+it, and refused if it names any account other than the person, SYSTEM or Administrators. <!-- packages/align-agent/src/supervision/paths.ts; packages/align-agent/src/supervision/platform/perms.ts -->
+The command line and the coding apps' hooks reach the service through a socket file in that folder, or on Windows a
+named pipe whose server must first prove it holds a secret kept in that folder, so only the same user can use it. <!-- packages/align-agent/src/supervision/platform/ipc.ts -->
+The browser view exists only after the person runs `align open`. It listens on 127.0.0.1 alone, and a browser gets in
+with a one-time code that lasts 60 seconds, is handed over in a launch file inside the supervision home rather than on
+any command line, and is traded for a session token held only in the service's memory. Every request must pass strict
+Host and Origin checks, and the page has a strict content security policy and cannot be framed. <!-- packages/align-agent/src/supervision/ui/server.ts; packages/align-agent/src/supervision/ui/web-popover.ts -->
+Agents can only tighten what their sessions may do. Loosening a lock, approving a held send or granting a pass needs the
+person's confirmation (Touch ID on a Mac, an approval key in the terminal on Linux), and the background service checks
+that signed answer itself; Windows has no such confirmation yet, so loosening is refused there. <!-- packages/align-agent/src/supervision/ui/routes.ts; packages/align-agent/src/supervision/ui/confirm.ts; packages/align-agent/src/supervision/engine/confirm.ts -->
+Outbound connectors are off until the person turns them on, run from the person's machine under the person's own
+accounts (their GitHub CLI login, their Slack app), and carry scrubbed summaries only: a Slack card shows a masked
+recipient and a subject with secrets and email addresses removed, never the body of a send. Nothing from Mission
+Control is sent to [LEGAL ENTITY]. <!-- packages/align-agent/src/supervision/remote/slack.ts; packages/align-agent/src/supervision/remote/remote-text.ts; packages/align-agent/src/supervision/engine/gh-comment.ts -->
+
 ## How the code is made
 
 - The code is in git. Dependencies are locked with `package-lock.json`, and the sign-in library (Better Auth and its

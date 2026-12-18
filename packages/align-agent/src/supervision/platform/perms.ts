@@ -1,39 +1,56 @@
 // Who may read Align's local state. On macOS and Linux the supervision home is a 0700 folder and its files are 0600,
-// exactly as paths.ts ensureHome and lockFile do today. Windows has no mode bits, so secureHomeAcl runs icacls on the
-// home: it removes the inherited entries (SYSTEM, Administrators, Users, app containers) and gives the current user
-// full control, and files and folders inside the home inherit that. What the pinned call does not do: it leaves in
-// place any explicit entry that already names another account (/grant:r replaces only the current user's own), and
-// the folder's owner keeps the right to read and change the access list whoever that is. So a home Align made under
-// the user profile ends up naming only the user, but { ok: true } does not prove that for a folder another account
-// made or added an entry to. Closing that needs a read back of the access list and owner, or /reset and /setowner
-// runs before the grant; either changes the pinned argv and the "icacls runs once" test, so it is an open PLAN item
-// (B9, pr6.md 2.4). Until PLAN decides, nothing here claims more than the above.
+// exactly as paths.ts ensureHome and lockFile do. Windows has no mode bits, so secureHomeAcl runs icacls on the home:
+// it removes the inherited entries (SYSTEM, Administrators, Users, app containers) and gives the current user full
+// control, and files and folders inside the home inherit that. Then (DECISIONS-RUN2 D42) it reads the access lists of
+// the home and everything in it back with a second icacls run and returns ok only when every entry names the current
+// user (USERDOMAIN\USERNAME), NT AUTHORITY\SYSTEM or BUILTIN\Administrators, the current user has an entry on the
+// home, and every line of the output is one the parser knows. Any other account (an explicit entry the grant left in
+// place, a SID that does not resolve, a "CREATOR OWNER" entry) or any line it does not recognize is not ok, so an
+// unknown format fails closed, never passes.
+// checkSupervisionHome (D41) puts the result to use: on Windows align-d and `align supervise install` refuse a home
+// whose read-back is not ok, or that is not inside the person's profile folder or local application data folder.
+// inspectSupervisionHome gives `align supervise doctor` the same verdict without changing anything: the place check and
+// readHomeAcl, which is the read-back alone (one `icacls <home> /T /L`, never the grant).
+//
+// The read-back is recursive (`icacls <home> /T /L`): an explicit entry for another account on a file inside the home
+// (ipc-salt or the approvals folder restored from a backup, say) survives the grant, because /inheritance:r keeps
+// explicit entries and /grant:r replaces only the current user's, so reading back the home folder alone would miss it.
+//
+// Not verified on Windows: every win32 path in this module (the icacls argv, the /L and /T options, the read-back
+// output format and its summary line, systemProgramPath, the default run, homeRefusal, linkRefusal, the profile check)
+// was written from Microsoft's documentation and run only against fakes on macOS. The read-back parser expects
+// icacls's English output: per file or folder, "<path> <entry>" on a first line and each further entry on an indented
+// line, the blocks separated by blank lines, then "Successfully processed <N> files; Failed processing 0 files" with N
+// the number of blocks. On a Windows set to another display language icacls
+// prints localized account names (for example a translated NT AUTHORITY or BUILTIN) and a localized summary, and the
+// read-back then fails closed, so align-d does not start there; the same happens for a user or domain name with
+// characters icacls prints in the console code page, which this module reads as UTF-8. Both are listed for the
+// Windows manual check.
 //
 // A pure factory: nothing runs at import, and the only outside program (icacls) goes through an injectable RunSync,
-// so tests build the win32 port on any host and see the exact argv. This module does not import paths.ts: the PR 6
-// chain makes paths.ts import platform/ipc.ts, which takes a PermsPort, and a platform module that imported paths.ts
-// would invite an import cycle. The POSIX bodies below therefore repeat paths.ts:45-58 on purpose.
+// so tests build the win32 port on any host and see the exact argv. This module does not import paths.ts: paths.ts
+// imports platform/ipc.ts, which takes a PermsPort, and a platform module that imported paths.ts would invite an
+// import cycle. The POSIX bodies below therefore repeat paths.ts ensureHome and lockFile on purpose.
 //
 // Builder decision (beyond what PLAN pins): the default win32 RunSync never runs a bare program name. Windows looks
 // for a bare name in the current folder before PATH (and tries .com before .exe), so `icacls` run from a folder that
 // holds a planted icacls.exe would run that file with the person's rights. The default run starts
-// <SystemRoot>\System32\<name>.exe by full path, with System32 as its working folder (systemProgramPath). The
-// injected argv stays run("icacls", [...]), as PLAN pins it. PR 6 wiring should start schtasks and rundll32 the same way.
+// <SystemRoot>\System32\<name>.exe by full path, with System32 as its working folder (systemProgramPath), and returns
+// what the program printed. The injected argv stays run("icacls", [...]), as PLAN pins it. install/service.ts starts
+// schtasks the same way.
 //
-// Builder decision (beyond what PLAN pins): the pinned icacls call is recursive (/T), strips inherited entries and,
-// having no /L, acts on the target of any link or junction it meets. So secureHomeAcl refuses, runs nothing and
-// returns { ok: false } for:
+// Builder decision (beyond what PLAN pins): the icacls call is recursive (/T) and strips inherited entries; /L (D42)
+// makes it act on a link itself rather than its target. Before it runs, secureHomeAcl still refuses, runs nothing
+// and returns { ok: false } for:
 // - a home that is not a folder of Align's own (homeRefusal): a drive or share root, an administrative share or a
 //   share on this computer, a root-relative or device path, the user profile, AppData, ProgramData, Program Files,
 //   the Windows folder, a folder holding one of those, or one inside Program Files or the Windows folder. Each is
 //   compared both as written and as its real path (fs.realpathSync.native), so 8.3 short names (C:\Users\SAMPLE~1),
 //   subst drives, junctions and letter case do not get past the check;
 // - a home that is itself a link, or holds a link, a junction, or a file with a second name (hard link) outside the
-//   home (linkRefusal), because icacls would then change the access list of something outside the home.
-// A home set to an existing data folder with no links in it (for example C:\dev) still gets the grant; that needs the
-// person to point ALIGN_SUPERVISION_HOME or --home at it, and icacls /reset /T undoes it. The link check and the
-// icacls run are two steps, so a link made between them is still followed; adding /L to the pinned argv would close
-// that, and is an open PLAN item (B9, pr6.md 2.4).
+//   home (linkRefusal), because a recursive access list change there would reach something outside the home.
+// /L closes the gap between the link check and the icacls run for links; a hard link made between them still shares
+// its access list with the name outside the home.
 //
 // child_process and fs are used through their default objects (child_process.execFileSync, fs.realpathSync.native,
 // fs.lstatSync, fs.readdirSync), so a test can replace them with mock.method: no real program starts, and the win32
@@ -49,18 +66,29 @@ export interface PermsPort {
   secureFile(file: string): void;
   /**
    * Narrow the whole supervision home to the current user. A no-op that reports ok on macOS and Linux (the 0700 folder
-   * already does this). On Windows ok: true means icacls ran: the inherited entries are gone and the user has full
-   * control; explicit entries for other accounts and the owner's rights are left as they were (see the header). Never
+   * already does this). On Windows ok: true means icacls ran and the access lists read back afterwards, of the home and
+   * of every file and folder in it, name only the current user, SYSTEM and Administrators (D42, see the header). Never
    * throws: a failure comes back as { ok: false, message } with one plain line (no control, format, line separator or
-   * paragraph separator characters), which align-d logs before carrying on.
+   * paragraph separator characters). checkSupervisionHome turns a failure into a refusal to start (D41).
    */
   secureHomeAcl(home: string): { ok: boolean; message: string | null };
+  /**
+   * The read-back half of secureHomeAcl alone, for `align supervise doctor`: it changes nothing. A no-op that reports
+   * ok on macOS and Linux (doctor checks mode bits there). On Windows it runs `icacls <home> /T /L` once (never the
+   * grant) and reports ok only when the D42 rule holds (aclReadBackRefusal). Never throws; a failure is one plain line.
+   */
+  readHomeAcl(home: string): { ok: boolean; message: string | null };
 }
 
-/** Runs one program with an argument list (never a shell) and throws when it fails. */
-export type RunSync = (cmd: string, args: readonly string[]) => void;
+/** Runs one program with an argument list (never a shell), returns what it printed (stdout), and throws when it fails. */
+export type RunSync = (cmd: string, args: readonly string[]) => string;
 
 const RUN_TIMEOUT_MS = 10_000;
+/**
+ * The most output a system program may print before the run fails (execFileSync maxBuffer; Node's default is 1 MiB).
+ * The D42 read-back lists every file and folder in the home, up to linkRefusal's 50,000 entries of a few hundred bytes.
+ */
+const RUN_OUTPUT_MAX = 64 * 1024 * 1024;
 
 /** Where Windows lives when SystemRoot is missing or is not a plain full drive path. */
 const DEFAULT_SYSTEM_ROOT = "C:\\Windows";
@@ -88,14 +116,16 @@ export function systemProgramPath(name: string, env: NodeJS.ProcessEnv = process
 }
 
 /**
- * The default RunSync for the win32 port: the program is started by its full System32 path (systemProgramPath), with
- * System32 as the working folder, argv only (never a shell), output captured (not shown), a 10 s limit and no console
- * window.
+ * The default RunSync for win32: the program is started by its full System32 path (systemProgramPath), with System32
+ * as the working folder, argv only (never a shell), output captured (not shown, up to RUN_OUTPUT_MAX), a 10 s limit
+ * and no console window.
+ * Returns stdout read as UTF-8 (empty when the program printed nothing). Exported for install/service.ts (schtasks).
  */
-function win32SystemRun(env: NodeJS.ProcessEnv): RunSync {
+export function win32SystemRun(env: NodeJS.ProcessEnv = process.env): RunSync {
   return (cmd, args) => {
     const exe = systemProgramPath(cmd, env);
-    child_process.execFileSync(exe, [...args], { cwd: path.win32.dirname(exe), stdio: "pipe", timeout: RUN_TIMEOUT_MS, windowsHide: true });
+    const out: unknown = child_process.execFileSync(exe, [...args], { cwd: path.win32.dirname(exe), stdio: "pipe", timeout: RUN_TIMEOUT_MS, windowsHide: true, maxBuffer: RUN_OUTPUT_MAX });
+    return Buffer.isBuffer(out) ? out.toString("utf8") : typeof out === "string" ? out : "";
   };
 }
 
@@ -391,6 +421,90 @@ function linkRefusal(home: string): string | null {
   return null;
 }
 
+/** The two built-in accounts D42 allows next to the current user, as icacls prints them on an English Windows. */
+const ALLOWED_BUILTIN_ACCOUNTS = ["nt authority\\system", "builtin\\administrators"];
+/** One access entry: an account name with no ":" or parentheses, then one or more groups of upper case rights. */
+const ACL_ENTRY = /^([^:()]+):((?:\([A-Z]+(?:,[A-Z]+)*\))+)$/;
+/** The rights part of an entry, as ACL_ENTRY reads it. */
+const ACL_RIGHTS = /^(?:\([A-Z]+(?:,[A-Z]+)*\))+$/;
+/**
+ * The summary icacls prints after listing: how many files and folders it listed, and no failure. Any other wording
+ * (another language, a failure) fails closed.
+ */
+const ACL_SUMMARY = /^Successfully processed (\d{1,9}) files; Failed processing 0 files$/;
+
+/**
+ * Why the access lists icacls printed for home and everything below it (`icacls <home> /T /L`) do not show a folder
+ * only the current user (account, as DOMAIN\user) can use, or null when they do (D42). The output must be a list of
+ * blocks, one per file or folder, separated by blank lines, then the summary line, and nothing else. A block is a first
+ * line "<path> <entry>" and then each further entry on its own indented line. The first block is the home exactly as
+ * given; every other block names a path inside it (home + "\\"). Every entry, in every block, must name account (any
+ * letter case), NT AUTHORITY\SYSTEM or BUILTIN\Administrators; the home must have an entry for account; the summary
+ * must count exactly the blocks listed. An entry a grant left on a file inside the home (an explicit entry for another
+ * account survives /inheritance:r and /grant:r) is therefore caught, not only one on the home itself. Anything else,
+ * a line of any other shape included, is a refusal: the parser is strict on purpose, since neither the argv nor the
+ * output was checked on a Windows machine.
+ *
+ * A path inside the home may hold spaces, so the first line of such a block is split from its end: the rights after
+ * the last ":(", then one of the three allowed account names before them. A first line that ends in any other account
+ * is a refusal whatever the path, so a file name cannot make another account's entry read as an allowed one.
+ */
+export function aclReadBackRefusal(output: string, home: string, account: string): string | null {
+  const unknown = (line: string) => `icacls printed a line Align does not recognize when it read the access list back (${cut(plainLine(line.trim()), 120)}).`;
+  const other = (where: string, who: string) => `another account still has access to ${where} (${cut(plainLine(who), 120)}).`;
+  const lines = String(output ?? "").split(/\r?\n/);
+  while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
+  if (lines.length === 0) return "icacls printed nothing when Align read the access list back.";
+  const last = lines[lines.length - 1];
+  const summary = ACL_SUMMARY.exec(last.trim());
+  if (!summary) return unknown(/^\s/.test(last) || last.startsWith(home) ? "the summary line is missing" : last);
+  const body = lines.slice(0, -1);
+  if (body.length === 0 || body[body.length - 1].trim() !== "") return unknown(body.length ? body[body.length - 1] : "the access list is missing");
+  const own = account.toLowerCase();
+  const allowed = [own, ...ALLOWED_BUILTIN_ACCOUNTS];
+  const inside = home + "\\";
+  let blocks = 0;
+  let ownOnHome = false;
+  for (let i = 0; i < body.length;) {
+    if (body[i].trim() === "") {
+      i++;
+      continue;
+    }
+    const first = body[i];
+    const isHome = blocks === 0;
+    let where: string;
+    if (isHome) {
+      if (!first.startsWith(home + " ")) return unknown(first);
+      const m = ACL_ENTRY.exec(first.slice(home.length + 1));
+      if (!m) return unknown(first.slice(home.length + 1));
+      const who = m[1].toLowerCase();
+      if (who === own) ownOnHome = true;
+      else if (!allowed.includes(who)) return other("it", m[1]);
+      where = "it";
+    } else {
+      if (!first.startsWith(inside) || first.length <= inside.length) return unknown(first);
+      const colon = first.lastIndexOf(":(");
+      if (colon < 0 || !ACL_RIGHTS.test(first.slice(colon + 1))) return unknown(first);
+      const head = first.slice(0, colon);
+      const hit = allowed.find((a) => head.toLowerCase().endsWith(" " + a) && head.length - a.length - 1 > inside.length);
+      if (!hit) return other("something inside it", first.slice(inside.length, colon));
+      where = `${cut(plainLine(head.slice(inside.length, head.length - hit.length - 1)), 120)} inside it`;
+    }
+    blocks++;
+    for (i++; i < body.length && body[i].trim() !== ""; i++) {
+      if (!/^\s+\S/.test(body[i])) return unknown(body[i]);
+      const m = ACL_ENTRY.exec(body[i].trim());
+      if (!m) return unknown(body[i]);
+      const who = m[1].toLowerCase();
+      if (isHome && who === own) ownOnHome = true;
+      else if (!allowed.includes(who)) return other(where, m[1]);
+    }
+  }
+  if (Number(summary[1]) !== blocks) return unknown(last);
+  if (!ownOnHome) return "the access list read back does not give the current user access to it.";
+  return null;
+}
+
 function posixPorts(): PermsPort {
   return {
     secureDir(dir) {
@@ -408,6 +522,9 @@ function posixPorts(): PermsPort {
       }
     },
     secureHomeAcl() {
+      return { ok: true, message: null };
+    },
+    readHomeAcl() {
       return { ok: true, message: null };
     },
   };
@@ -441,19 +558,143 @@ function win32Ports(run: RunSync, env: NodeJS.ProcessEnv): PermsPort {
       const linked = linkRefusal(home);
       if (linked) return fail(linked);
       try {
-        run("icacls", [home, "/inheritance:r", "/grant:r", `${domain}\\${user}:(OI)(CI)F`, "/T", "/Q"]);
+        // /L: act on a link itself, never on what it points to (D42).
+        run("icacls", [home, "/inheritance:r", "/grant:r", `${domain}\\${user}:(OI)(CI)F`, "/T", "/L", "/Q"]);
       } catch (err) {
         return fail(`icacls failed: ${failureLine(err)}`);
       }
+      // D42: confirm by reading the access lists back, of the home and of everything below it (/T), without following
+      // a link (/L); only the current user, SYSTEM and Administrators may be on any of them.
+      let listed: string;
+      try {
+        listed = run("icacls", [home, "/T", "/L"]);
+      } catch (err) {
+        return fail(`reading the access list back failed: ${failureLine(err)}`);
+      }
+      const readBack = aclReadBackRefusal(typeof listed === "string" ? listed : "", home, `${domain}\\${user}`);
+      if (readBack) return fail(readBack);
       return { ok: true, message: null };
+    },
+    readHomeAcl(home) {
+      const fail = (why: string) => ({ ok: false, message: plainLine(`Could not confirm the access list of ${String(home)}: ${why}`) });
+      if (typeof home !== "string" || !home) return fail("no folder was given.");
+      const user = envValue(env, "USERNAME", true);
+      if (!user) return fail("USERNAME is not set.");
+      const domain = envValue(env, "USERDOMAIN", true);
+      if (!domain) return fail("USERDOMAIN is not set.");
+      if (BAD_ACCOUNT_CHARS.test(user) || BAD_ACCOUNT_CHARS.test(domain)) {
+        return fail("USERNAME or USERDOMAIN holds a character Windows does not allow in an account name.");
+      }
+      let listed: string;
+      try {
+        listed = run("icacls", [home, "/T", "/L"]);
+      } catch (err) {
+        return fail(`reading the access list failed: ${failureLine(err)}`);
+      }
+      const readBack = aclReadBackRefusal(typeof listed === "string" ? listed : "", home, `${domain}\\${user}`);
+      return readBack ? fail(readBack) : { ok: true, message: null };
     },
   };
 }
 
+/** The folders a Windows supervision home must be inside (D41), from the environment (names read without regard to case). */
+const PROFILE_FOLDERS: { key: string; label: string }[] = [
+  { key: "USERPROFILE", label: "your user profile folder" },
+  { key: "LOCALAPPDATA", label: "your local application data folder" },
+];
+
+/**
+ * Why home is not inside the person's profile folder or local application data folder, or null when it is. Both
+ * sides are compared as their real paths (realWinPath: links, junctions, subst drives, 8.3 short names) folded to lower
+ * case. A profile variable that is not a full drive path is ignored; with neither usable, or a home whose real path
+ * cannot be looked up, the home is refused.
+ */
+function profileRefusal(home: string, env: NodeJS.ProcessEnv): string | null {
+  if (typeof home !== "string" || !home || (!DRIVE_PATH.test(home) && !SHARE_PATH.test(home))) return "it is not a full Windows path.";
+  const real = realWinPath(home);
+  if (real.unresolved) return "Align could not look up the folder's real path.";
+  const homeKey = winKey(real.path ?? home);
+  const named: string[] = [];
+  for (const f of PROFILE_FOLDERS) {
+    const raw = envValue(env, f.key, true);
+    if (!raw || !DRIVE_PATH.test(raw) || /[\x00-\x1f"*?<>|]/.test(raw)) continue;
+    named.push(`${f.label} (${raw})`);
+    const baseKey = winKey(realWinPath(raw).path ?? raw);
+    if (baseKey.length <= 3) continue;
+    if (homeKey === baseKey) return `it is ${f.label} (${raw}) itself, and Align needs a folder of its own inside it.`;
+    if (homeKey.startsWith(baseKey + "\\")) return null;
+  }
+  if (named.length === 0) return "Align could not tell where your user profile folder is (USERPROFILE and LOCALAPPDATA are not set).";
+  return `it is not inside ${named.join(" or ")}, so other accounts on this computer may be able to read or change it.`;
+}
+
+export type HomeCheck = { ok: true } | { ok: false; message: string };
+
+/**
+ * The refusal line for a Windows home (D41): what is wrong, where the home came from when it was the default under a
+ * HOME other than the profile folder (an MSYS2 or Cygwin shell sets HOME), and the fix: set ALIGN_SUPERVISION_HOME to a
+ * folder inside the user profile, with <USERPROFILE>\.align-local as the example when USERPROFILE is a full drive path.
+ */
+function refuseSupervisionHome(home: string, why: string, env: NodeJS.ProcessEnv): HomeCheck {
+  const profile = envValue(env, "USERPROFILE", true);
+  const profileOk = !!profile && DRIVE_PATH.test(profile);
+  const userHome = envValue(env, "HOME", true);
+  const fromHome = typeof home === "string" && !!userHome && DRIVE_PATH.test(userHome) && winKey(path.win32.join(userHome, ".align-local")) === winKey(home) &&
+    (!profileOk || winKey(userHome) !== winKey(profile!));
+  const source = fromHome ? ` Align chose this folder from HOME (${userHome}), which is not your user profile folder.` : "";
+  const fix = `Keep the Align home inside your user profile: set ALIGN_SUPERVISION_HOME to a folder there${profileOk ? `, for example ${path.win32.join(profile!, ".align-local")}` : ""}, then try again.`;
+  return { ok: false, message: cut(plainLine(`Align cannot use ${String(home)} as its supervision home on Windows: ${why}${source} ${fix}`), 600) };
+}
+
+/**
+ * The place half of the D41 check, which runs no program and needs nothing on disk: on win32, a refusal when home is
+ * not inside the profile folder or local application data folder (profileRefusal; a home that does not exist yet is
+ * judged by the real path of its nearest existing folder plus the rest). Callers run it before they make the home, so
+ * a refused home is never created. macOS and Linux: always ok.
+ */
+export function checkSupervisionHomePlace(home: string, platform: NodeJS.Platform, env: NodeJS.ProcessEnv = process.env): HomeCheck {
+  if (platform !== "win32") return { ok: true };
+  const place = profileRefusal(home, env);
+  return place ? refuseSupervisionHome(home, place, env) : { ok: true };
+}
+
+/**
+ * Whether align-d (and `align supervise install`) may use home as the supervision home (DECISIONS-RUN2 D41). macOS
+ * and Linux: always ok, nothing runs (the 0700 folder is handled by ensureHome). Windows: refused, before anything
+ * runs, when the home is not inside the profile folder or local application data folder (checkSupervisionHomePlace);
+ * otherwise perms.secureHomeAcl runs on the existing home (icacls, then the D42 read-back) and any failure there is
+ * refused too. The message is one plain line that says what is wrong and that the fix is to keep the Align home inside
+ * the user profile (refuseSupervisionHome). There is no override: an agent can pass any flag a person can.
+ */
+export function checkSupervisionHome(home: string, platform: NodeJS.Platform, perms: PermsPort, env: NodeJS.ProcessEnv = process.env): HomeCheck {
+  if (platform !== "win32") return { ok: true };
+  const placed = checkSupervisionHomePlace(home, platform, env);
+  if (!placed.ok) return placed;
+  const acl = perms.secureHomeAcl(home);
+  if (!acl.ok) return refuseSupervisionHome(home, `Align could not confirm that only you can use it. ${acl.message ?? "The access list could not be secured."}`, env);
+  return { ok: true };
+}
+
+/**
+ * The same verdict as checkSupervisionHome without changing anything, for `align supervise doctor`: on win32 the place
+ * check (checkSupervisionHomePlace), then perms.readHomeAcl (the D42 read-back alone, no grant). The message on a
+ * failure is the same refusal line align-d and the installer print, so doctor shows what would stop align-d from
+ * starting. macOS and Linux: always ok, nothing runs (doctor checks mode bits there).
+ */
+export function inspectSupervisionHome(home: string, platform: NodeJS.Platform, perms: PermsPort, env: NodeJS.ProcessEnv = process.env): HomeCheck {
+  if (platform !== "win32") return { ok: true };
+  const placed = checkSupervisionHomePlace(home, platform, env);
+  if (!placed.ok) return placed;
+  const acl = perms.readHomeAcl(home);
+  if (!acl.ok) return refuseSupervisionHome(home, `Align could not confirm that only you can use it. ${acl.message ?? "The access list could not be read."}`, env);
+  return { ok: true };
+}
+
 /**
  * The permission port for a platform. win32 uses icacls through run (default: the program's full System32 path with
- * System32 as the working folder, execFileSync with argv only, 10 s limit, no console window); every other platform
- * uses mode bits and runs no program. env (default process.env) is read when secureHomeAcl runs.
+ * System32 as the working folder, execFileSync with argv only, 10 s limit, no console window), twice per
+ * secureHomeAcl: the grant, then the recursive read-back (D42); every other platform uses mode bits and runs no program. env
+ * (default process.env) is read when secureHomeAcl runs.
  */
 export function permsFor(platform: NodeJS.Platform, run?: RunSync, env: NodeJS.ProcessEnv = process.env): PermsPort {
   return platform === "win32" ? win32Ports(run ?? win32SystemRun(env), env) : posixPorts();
