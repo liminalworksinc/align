@@ -8,6 +8,7 @@ import { iso, MIN, type ResolvedWindow } from "../time.ts";
 import { untrusted } from "../untrusted.ts";
 import { commandWords, sshHost, verifySegment } from "./commands.ts";
 import { codeFileSql } from "./codefiles.ts";
+import { BLOCKED_FRESH_MS } from "./detectors.ts";
 
 export type VerificationState = "verified" | "failing" | "stuck_loop" | "unverified" | "idle";
 
@@ -117,7 +118,13 @@ export function narrativeFacts(db: Db, where: Where, win: ResolvedWindow, files_
   const s = stmt(db, `SELECT COUNT(*) AS n, SUM(commands_run) AS c, SUM(commands_failed) AS f, MAX(ended_at) AS last FROM exec_spans WHERE ${where.sql} AND ended_at >= ? AND started_at < ?`)
     .get(...where.args, win.from, win.to) as { n: number; c: number | null; f: number | null; last: number | null };
   const inGroup = `session_id IN (SELECT session_id FROM sessions WHERE ${where.sql})`;
-  const q = (stmt(db, `SELECT COUNT(*) AS n FROM escalations WHERE status = 'open' AND ${inGroup}`).get(...where.args) as { n: number }).n;
+  const asked = (stmt(db, `SELECT COUNT(*) AS n FROM escalations WHERE status = 'open' AND ${inGroup}`).get(...where.args) as { n: number }).n;
+  // Blocked Claude Code sessions that say what they need count as questions too (see blockedSessions).
+  const blocked = (stmt(db,
+      `SELECT COUNT(*) AS n FROM agent_blocked WHERE ask_kind IN ('needs_input','question') AND seen_at >= ? AND ${inGroup}
+         AND session_id NOT IN (SELECT session_id FROM escalations WHERE status = 'open')`,
+    ).get(win.to - BLOCKED_FRESH_MS, ...where.args) as { n: number }).n;
+  const q = asked + blocked;
   const g = stmt(db, `SELECT COUNT(*) AS n, SUM(decision = 'blocked') AS b FROM guardrail_hits WHERE ts >= ? AND ts < ? AND ${inGroup}`)
     .get(win.from, win.to, ...where.args) as { n: number; b: number | null };
   return {

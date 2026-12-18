@@ -25,6 +25,8 @@ import { recordSpend } from "../spend/record.ts";
 import { ingestEvent } from "./ingest.ts";
 import { formatMessages, type MessageRow } from "./mailbox.ts";
 import { safeWakeUrl } from "../endpoint.ts";
+import { scrubText } from "../scrub.ts";
+import { lastReply } from "../../shared/drift.ts";
 
 export type DeliveryState = "pushed_live" | "woke_via_resume" | "queued_for_busy_turn" | "queued_target_idle" | "waking" | "delivered_hook";
 
@@ -138,6 +140,7 @@ interface ClaudeAgent {
   /** Background sessions report state instead (seen: "blocked"), with no status field. */
   state?: string;
   waitingFor?: string;
+  cwd?: string;
   pid?: number;
 }
 
@@ -214,6 +217,116 @@ export async function probeQuietSessions(db: Db, deps: WakeDeps, now = Date.now(
     if (isBusy) n++;
   }
   return n;
+}
+
+export type AskKind = "needs_input" | "question" | "limit" | "unstated";
+export const ASK_MAX_CHARS = 400;
+
+/** Markdown emphasis, list and quote marks around a line, so "**needs input:** x" and "> needs input: x" both read. */
+const bare = (line: string) => line.replace(/^[\s>*_#`-]+/, "").replace(/[\s*_`]+$/, "").replace(/\*\*|__/g, "");
+
+/**
+ * What a finished reply asks of the person: its last "needs input:" line when it has one (the background-job
+ * convention), else its closing line when that is a question. Scrubbed and bounded; null text when it states neither.
+ */
+const clip = (t: string) => {
+  const s = scrubText(t.replace(/\s+/g, " ").trim());
+  return s.length <= ASK_MAX_CHARS ? s : s.slice(0, ASK_MAX_CHARS - 3).trimEnd() + "...";
+};
+
+export function extractAsk(reply: string | null): { ask: string | null; kind: AskKind } {
+  const lines = String(reply ?? "").replace(/\r/g, "").split("\n").map(bare);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = /^needs input:\s*(.*)$/i.exec(lines[i]);
+    if (!m) continue;
+    const text = m[1].trim() || lines.slice(i + 1).find((l) => l.trim()) || "";
+    if (text.trim()) return { ask: clip(text), kind: "needs_input" };
+  }
+  const last = [...lines].reverse().find((l) => l.trim());
+  if (last && /\?\s*$/.test(last)) return { ask: clip(last), kind: "question" };
+  return { ask: null, kind: "unstated" };
+}
+
+const SESSION_ID = /^[0-9a-zA-Z][0-9a-zA-Z_-]{7,63}$/;
+
+/** A Claude Code session's transcript: <claudeDir>/projects/<project>/<session>.jsonl, whichever project holds it. */
+export function findClaudeTranscript(claudeDir: string, sessionId: string): string | null {
+  if (!SESSION_ID.test(sessionId)) return null;
+  const root = path.join(claudeDir, "projects");
+  let dirs: string[];
+  try {
+    dirs = fs.readdirSync(root);
+  } catch {
+    return null;
+  }
+  for (const d of dirs) {
+    const f = path.join(root, d, `${sessionId}.jsonl`);
+    if (fs.existsSync(f)) return f;
+  }
+  return null;
+}
+
+/**
+ * What Claude Code's own record of a background job says it needs: <claudeDir>/jobs/<first 8 of the session id>/
+ * state.json, field `needs`. Claude Code writes it for a blocked job (the job's ask, a pending permission choice, or
+ * "rate limited ..."), and it outlives the transcript. The file is Claude Code's, not a documented interface, so every
+ * read is defensive: a missing, oversized, unparsable or mismatched record is null and the transcript is used instead.
+ */
+export function jobNeeds(claudeDir: string, sessionId: string): { ask: string; kind: AskKind } | null {
+  if (!SESSION_ID.test(sessionId)) return null;
+  const file = path.join(claudeDir, "jobs", sessionId.slice(0, 8), "state.json");
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size > 1024 * 1024) return null;
+    const j = JSON.parse(fs.readFileSync(file, "utf8")) as { sessionId?: unknown; state?: unknown; needs?: unknown };
+    if (j.sessionId !== sessionId || j.state !== "blocked" || typeof j.needs !== "string" || !j.needs.trim()) return null;
+    return { ask: clip(j.needs), kind: /^rate limited\b/i.test(j.needs.trim()) ? "limit" : "needs_input" };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Ask `claude agents` which Claude Code sessions are blocked and replace agent_blocked with the answer. A background
+ * job that ends its turn asking for a decision opens no escalation and reads as idle in the ledger, so without this
+ * the brief reports nobody waiting. Each row carries what the job says it needs: Claude Code's job record when it has
+ * one (jobNeeds), else the closing ask of its last reply, read from the end of its transcript on this machine. Sessions the ledger has never seen are kept too. Returns how many are blocked, or -1 when
+ * `claude agents` could not be read (the table is left as it was and goes stale by seen_at).
+ */
+export async function probeBlockedSessions(db: Db, deps: WakeDeps, now = Date.now(), claudeDir?: string): Promise<number> {
+  const listed = await claudeAgents(deps);
+  if ("error" in listed) return -1;
+  const dir = claudeDir ?? deps.env.CLAUDE_CONFIG_DIR ?? path.join(deps.env.HOME || os.homedir(), ".claude");
+  const blocked = new Map<string, ClaudeAgent>();
+  for (const a of listed.agents) {
+    if (typeof a.sessionId === "string" && SESSION_ID.test(a.sessionId) && String(a.state ?? "").toLowerCase() === "blocked") blocked.set(a.sessionId, a);
+  }
+  const rows = [...blocked.values()].map((a) => {
+    const id = a.sessionId as string;
+    const known = stmt(db, "SELECT workstream_id, transcript_path FROM sessions WHERE session_id = ?").get(id) as { workstream_id: string; transcript_path: string | null } | undefined;
+    const prior = stmt(db, "SELECT transcript_path FROM agent_blocked WHERE session_id = ?").get(id) as { transcript_path: string | null } | undefined;
+    const transcript = prior?.transcript_path ?? known?.transcript_path ?? findClaudeTranscript(dir, id);
+    const { ask, kind } = jobNeeds(dir, id) ?? extractAsk(transcript ? lastReply({ transcript_path: transcript }) : null);
+    return { id, workstream: known?.workstream_id ?? "", name: typeof a.name === "string" ? scrubText(a.name).slice(0, 120) : null, cwd: typeof a.cwd === "string" ? a.cwd : null, transcript, ask, kind };
+  });
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    for (const r of stmt(db, "SELECT session_id FROM agent_blocked").all() as { session_id: string }[]) {
+      if (!blocked.has(r.session_id)) stmt(db, "DELETE FROM agent_blocked WHERE session_id = ?").run(r.session_id);
+    }
+    for (const r of rows) {
+      stmt(db,
+        `INSERT INTO agent_blocked (session_id, workstream_id, name, cwd, transcript_path, ask, ask_kind, first_seen_at, seen_at) VALUES (?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(session_id) DO UPDATE SET workstream_id = excluded.workstream_id, name = excluded.name, cwd = excluded.cwd,
+           transcript_path = excluded.transcript_path, ask = excluded.ask, ask_kind = excluded.ask_kind, seen_at = excluded.seen_at`,
+      ).run(r.id, r.workstream, r.name, r.cwd, r.transcript, r.ask, r.kind, now, now);
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  return rows.length;
 }
 
 /**
