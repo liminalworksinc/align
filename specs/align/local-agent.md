@@ -6,7 +6,7 @@ kind: area
 
 # Local agent
 
-The local agent is the package `@liminal/align-agent` (version `0.3.0`, Node 24 or later, no runtime
+The local agent is the package `@liminal/align-agent` (version `0.4.0`, Node 24 or later, no runtime
 dependencies; see "Unsupported Node is refused with one message"). Its workspace functions have three jobs:
 
 1. **Meter locally.** It reads local transcripts and rollouts across supported coding harnesses (Claude Code, Codex,
@@ -85,7 +85,7 @@ the supervisor records only the path of the paired agent's home and reads the si
 | `align on [--provider <openai\|anthropic\|openai-compatible>] [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]` | Sets up and turns on BYOK provider, approval key, zero-Docker `patch_worktree` or sealed-container sandbox, and Teammate Inbox |
 | `align off [--forget-keys]` | Ends every rule, stops containers, turns requests off; keeps the record |
 | `align status [--json]` | Unified read-only summary across paired workspaces, hooks, BYOK provider, limits, rules, sandbox tier, Teammate Inbox, and approval window latency |
-| `align ask <email> <cwd> <prompt> [--change]` | Sends a redacted review or edit request to a teammate or mints a zero-bytes-at-rest `/app/h/<token>` handoff invite link |
+| `align ask <email> <cwd> <prompt> [--change]` | Sends a redacted review or edit request to a teammate or mints a zero-bytes-at-rest `/app/h/<token>` handoff invite link. The person at the computer approves each one in the Align window first |
 | `align pause`, `align resume` | Stops everything at once; resume shows the approval window, then allows new work and restarts nothing |
 | `align sent [--since <Nh\|Nd>] [--conversation <id>] [--show <sha256>] [--share-card <id>] [--json]` | What was sent, with exact bytes (`--show`) or zero-code Markdown PR safety receipt (`--share-card`); alias `align receipt` |
 | `align undo [--cwd <folder>]` | Reverses the most recent applied sandbox change in that repository |
@@ -237,7 +237,7 @@ workspace token ever reaches the agent.
 
 The `align` CLI SHALL print its help for `align`, `align help`, `--help` or `-h`, and for `align <command> --help`
 (or `-h`, before any `--`) that command's lines of it (plus the `<session>` note when they name one), exit 0, never
-`no session matches "--help"` (cycle 11, section 5), print `0.3.0` for
+`no session matches "--help"` (cycle 11, section 5), print `0.4.0` for
 `align version` or `--version`, report errors on stderr as `align: <message>`, and exit 2 for the usage errors it
 detects itself (such as an unknown command, not being signed in for a command that needs it, a missing, unmatched or ambiguous `<session>`, a missing `--goal`, an unknown
 workspace, a non-bindable goal, `align bind` on a session that was never shared, sharing a session that is already
@@ -862,7 +862,7 @@ whose share ends at a sign-out SHALL expire here ("The developer answers request
 
 ### Requirement: Status, latch and doctor diagnostics
 
-The `align status` command SHALL print, offline, `Align 0.3.0  home <ALIGN_HOME>` followed by exactly one `Identity:`
+The `align status` command SHALL print, offline, `Align 0.4.0  home <ALIGN_HOME>` followed by exactly one `Identity:`
 line (signed in or out, never both; a two-logins note is a `Pairing:` line of its own after it, E2E-AGENT cycle 10
 C10-1) (the name
 and email as the last `GET /api/v2/me` gave them, not as at pairing, and the device as `device <name> (<id>)`; when signed out, why in words, from the refusal's
@@ -1446,6 +1446,7 @@ the output it had already decided, otherwise nothing, except that `PreToolUse` S
 is latched: once the input's `session_id` is known, only when that session's own stop latch or goal-hold file exists
 or cannot be checked; before the input is read, or when it carries no session id, when any latch file exists or the
 latch folder cannot be read. A stopped session SHALL therefore never block tool calls in another session whose hook fails.
+A `PreToolUse` that a local block rule could cover SHALL also deny when it was not checked (next requirement).
 Unknown harness arguments and unknown events SHALL produce no output.
 
 #### Scenario: Stalled stdin
@@ -1462,6 +1463,37 @@ Unknown harness arguments and unknown events SHALL produce no output.
 
 - **WHEN** 30 hook runs alternate `SessionStart`, `UserPromptSubmit` and `PreToolUse` for a shared session with all network access blocked (test `hooks` "p95 latency under 150 ms with networking blocked")
 - **THEN** every run exits 0 and the 95th-percentile duration is under 150 ms, where a bare Node process timed between the hook runs has a 95th percentile of at most 60 ms; above that the machine is busy and the limit grows by the factor bare Node slowed by (150 ms times its 95th percentile over 60 ms), and past a bare 95th percentile of 160 ms the run is reported as skipped with its numbers, never as passed
+
+### Requirement: An unchecked block rule stops the action
+
+While the Align background service runs with `--guardrails` it SHALL keep `block-rules.json` (0600) in the supervision
+home: the sessions, workstreams and repositories its active `block` rules name. Commands that add or remove a rule SHALL
+refresh it; starting the service without `--guardrails`, and `align supervise uninstall`, SHALL remove it. When that
+record names the call's session or folder, or cannot be read, the tool hooks of Claude Code, Codex, Cursor, Gemini CLI,
+Antigravity, OpenCode and custom adapters SHALL wait for the service's answer inside their 300 ms deadline and SHALL deny the
+call unless the service says it checked the rules. The reason SHALL say that Align could not check the rule, and SHALL
+NOT say that a rule was broken. Every other call SHALL behave as it does without guardrails: a wait of at most 75 ms,
+then no effect. `observe` rules SHALL never deny. A workspace stop, goal hold or local pause SHALL keep its own reason.
+
+On a Node too old for Align the reason SHALL name the Node version and the fix. (A Node without `node:sqlite` cannot start
+the `align` command a custom adapter calls; its app then decides what a failed hook means.) Input a custom adapter cannot pass on (over
+4 MB, or not a JSON object) SHALL be denied the same way. The service SHALL check a call that names no session by its
+folder (the first one, when the app names several), and SHALL deny it when a block rule names a session of the same app. `align supervise uninstall` SHALL remove the
+record without opening the database, also when nothing is installed, once nothing answers on the service's socket; a
+socket file left by a killed service SHALL NOT count as running.
+
+This is not a security boundary: a process running as the same user can remove rules, stop the service or change the
+record. Codex hosted tools do not reach `PreToolUse`, so no rule covers them.
+
+#### Scenario: The service is slow, off, or unreadable
+
+- **WHEN** a block rule names a session, and the service is stopped, never answers, answers with something unreadable, or allows the call without saying it checked the rules (test `serial/block-rules` "a call a block rule could cover is not run without an answer")
+- **THEN** each harness's hook denies the call with the could-not-check reason
+
+#### Scenario: No block rule applies
+
+- **WHEN** the same happens with guardrails off, with only an `observe` rule, or in a session no block rule names (test `serial/block-rules` "nothing changes without guardrails, ...")
+- **THEN** the call runs
 
 ### Requirement: Hooks start a short background sync
 

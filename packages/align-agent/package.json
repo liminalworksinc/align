@@ -1,6 +1,6 @@
 {
   "name": "@liminal/align-agent",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": false,
   "license": "MIT",
   "description": "Align local agent: CLI, daemon, multi-harness hooks, local metering, sandboxed reviews, and Teammate Inbox.",
@@ -60,7 +60,7 @@
     "test:complete": "bash scripts/test-complete.sh"
   },
   "devDependencies": {
-    "@types/node": "26.6.4",
+    "@types/node": "26.6.12",
     "typescript": "7.0.2"
   }
 }

@@ -838,7 +838,13 @@ try {
   const localRun = await mustStart({ ALIGN_DATA_DIR: localDir, ALIGN_LOCAL_CODES_PER_HOUR: String(LOCAL_CEILING) });
   dbFile = path.join(localDir, "v2", "align.sqlite");
   const routes = v2Routes();
-  const probes = await Promise.all(routes.flatMap((r) => [call("anon", "GET", r), call("anon", "POST", r, { body: {} })]));
+  // 20 routes at a time (40 connections). call() sends `connection: close`, so every probe is a new TCP connection; all
+  // routes at once (288 connections for 144 routes) overflows macOS's accept queue (kern.ipc.somaxconn, 128) and the run
+  // dies here with `fetch failed` (ECONNRESET on connect) while the server is healthy. The order of `probes` is unchanged.
+  const probes = [];
+  for (let i = 0; i < routes.length; i += 20) {
+    probes.push(...await Promise.all(routes.slice(i, i + 20).flatMap((r) => [call("anon", "GET", r), call("anon", "POST", r, { body: {} })])));
+  }
   // The old flag answered {"error":"Not found"} from proxy.ts; a route's own 404 is {"error":"not_found"} (or Better Auth's).
   const closed = routes.filter((_, i) => [probes[2 * i], probes[2 * i + 1]].some((r) => r.status === 404 && r.json?.error === "Not found"));
   check(`local: all ${routes.length} v2 paths (/app pages and /api/v2 routes) are served with no flag set`, routes.length >= 40 && closed.length === 0, `closed: ${closed.join(" ")}`);
@@ -1195,10 +1201,10 @@ try {
     "v2_excerpt_share_ids", "v2_excerpt_storage_cleanup", "v2_model_send_windows", "v2_model_check_blocks",
     "ba_user", "ba_passkey",
   ];
-  // Local mode (Mode L) defaults to SCHEMA_VERSION (39) so Teammate Inbox works out of the box; hosted mode
+  // Local mode (Mode L) defaults to SCHEMA_VERSION (40) so Teammate Inbox works out of the box; hosted mode
   // remains pinned at STABLE_SCHEMA_VERSION (36) unless ALIGN_SCHEMA_MAX is set explicitly.
-  check(`storage: WAL, migrated to local schema ceiling (user_version ${pragmas.uv} = ${SCHEMA_VERSION}; lib/v2/core.mts SCHEMA_VERSION ${SCHEMA_VERSION} = 39), v2 tables and Better Auth tables, limits on goals and goal versions`,
-    SCHEMA_VERSION === 39 && pragmas.jm === "wal" && pragmas.uv === SCHEMA_VERSION &&
+  check(`storage: WAL, migrated to local schema ceiling (user_version ${pragmas.uv} = ${SCHEMA_VERSION}; lib/v2/core.mts SCHEMA_VERSION ${SCHEMA_VERSION} = 40), v2 tables and Better Auth tables, limits on goals and goal versions`,
+    SCHEMA_VERSION === 40 && pragmas.jm === "wal" && pragmas.uv === SCHEMA_VERSION &&
     requiredTables.every((table) => pragmas.tables.includes(table)) && limitCols.every(Boolean), `${JSON.stringify(pragmas)} ${limitCols}`);
   const launchCols = withDb((d) => [["v2_change_requests", ["launch", "approved_json", "launch_by", "launch_at"]], ["v2_change_request_revisions", ["condition", "acknowledged_by", "acknowledged_at"]]].every(([t, cols]) => cols.every((c) => d.prepare(`PRAGMA table_info(${t})`).all().some((x) => x.name === c))));
   const budgetIndexes = withDb((d) => [
@@ -9281,16 +9287,19 @@ try {
     await s2.next((e) => e.event === "hello");
     const mMark = sM.events.length;
     const vMark = sV.events.length;
+    // On a failure the detail shows any event that should not have come, the two before it, and when each write was sent.
+    const tElse = Date.now();
     const x2 = await la(LX, "POST", "/goals", { title: "Elsewhere goal", visibility: "workspace" }, LW2);
     const xSees = await s2.next((e) => e.event === "change", 3000);
     const oPrivMark = sO.events.length;
+    const tPriv = Date.now();
     const priv = await la(LO, "POST", "/goals", { title: "Owner's private plan", visibility: "private" });
     const oPriv = await sO.next((e) => e.event === "change" && e.data.views.includes("goals"), 3000, oPrivMark);
     await sleep(1200);
     check(
       "live: writes in another workspace reach that workspace's streams and none of this one's; a private goal reaches its owner's stream but no member's or viewer's (their reads didn't move, so nothing is sent)",
       x2.status === 201 && !!xSees && priv.status === 201 && !!oPriv && sM.events.length === mMark && sV.events.length === vMark && !JSON.stringify(s2.events).includes(LW) && !JSON.stringify(sM.events).includes(LW2),
-      `${x2.status} ${!!xSees} ${priv.status} ${!!oPriv} m+${sM.events.length - mMark} v+${sV.events.length - vMark}`,
+      `${x2.status} ${!!xSees} ${priv.status} ${!!oPriv} m+${sM.events.length - mMark} v+${sV.events.length - vMark} ${JSON.stringify({ t: { approved: t0, elsewhere: tElse, private: tPriv }, m: sM.events.slice(Math.max(0, mMark - 2)), v: sV.events.slice(Math.max(0, vMark - 2)) }).slice(0, 2000)}`,
     );
     s2.close();
 
@@ -13766,6 +13775,146 @@ try {
       firstLimited === 29 && burst.slice(0, 29).every((r) => r.status === 403) && burst.slice(29).every((r) => r.status === 429 && r.json?.error === "rate_limited") && sameDump(before7, dump()),
       `first 429 at ${firstLimited}: ${burst.map((r) => r.status).join(",")}`,
     );
+
+    // LIM-2514, in Chrome: the forecast follows the workspace while the approver reads it. Fern opens Approve and launch
+    // on a new request (3 sessions on the goal).
+    //  1. A fourth session joins the goal: the forecast reads again by itself, says 4, says it was updated and marks
+    //     the changed line, never blanking to "Working out…".
+    //  2. The tab is hidden and a fifth joins: no preview is sent while it is hidden; the panel notes the move, and
+    //     reads once the tab is back (5).
+    //  3. The next re-read is dropped when a sixth joins: the 5-session forecast stays, says it couldn't be updated and
+    //     offers Try again, which brings 6.
+    //  4. Femi withdraws the request: the forecast ends (or its confirmation closes) and never offers a Try again
+    //     that can't work.
+    // Every step waits on what the page shows, not on a fixed time.
+    if (existsSync(CHROME)) {
+      const { default: puppeteer } = await import("puppeteer-core");
+      const fBrowser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+      // Femi's request above is still open, and a person has one open request per goal: withdraw it first.
+      const wd6 = await fa(FM, "POST", crPathF(FG?.id, cr6?.id, "withdraw"), { revision: 1 });
+      const crU = await propose("Cut onboarding to one day, live forecast");
+      const bind = async (n) => {
+        const k = sessionKey(FD, FW, "claude-code", `foresight-live-${n}`);
+        await call("FO", "PUT", `/api/v2/workspaces/${FW}/sessions/${k}`, { bearer: FD.access, body: { harness: "claude-code", repo_key: repoKey(FD, FW, "/src/fern"), repo_alias: "fern-repo", started_at: fStart, title: `Fern live session ${n}` } });
+        return call("FO", "POST", `/api/v2/workspaces/${FW}/sessions/${k}/epochs`, { bearer: FD.access, body: { root_turn: null, cause: "manual", epoch_id: epochId(), goal_id: FG?.id, starts_at: new Date().toISOString() } });
+      };
+      const out = { blanked: false, previews: 0 };
+      try {
+        const pg = await fBrowser.newPage();
+        await pg.setViewport({ width: 1440, height: 900 });
+        await pg.setCookie(...FO.cookie.split("; ").map((c) => ({ name: c.slice(0, c.indexOf("=")), value: c.slice(c.indexOf("=") + 1), url: BASE })));
+        await pg.setRequestInterception(true);
+        let dropPreview = false;
+        pg.on("request", (r) => {
+          const isPreview = r.method() === "POST" && new URL(r.url()).pathname.endsWith(`/change-requests/${crU?.id}/preview`);
+          if (isPreview) out.previews++;
+          if (isPreview && dropPreview) {
+            dropPreview = false;
+            out.dropped = true;
+            void r.abort();
+          } else void r.continue();
+        });
+        await pg.goto(`${BASE}/app/w/${FW}?review=${FG?.id}.${crU?.id}`, { waitUntil: "networkidle0" });
+        const actions = `[data-review-actions="${crU?.id}"]`;
+        await pg.waitForSelector(`${actions} [data-decision="Approve and launch"]`, { visible: true, timeout: 15000 });
+        await pg.click(`${actions} [data-decision="Approve and launch"]`);
+        await pg.evaluate((sel) => [...document.querySelectorAll(`${sel} button`)].find((b) => b.textContent?.trim() === "Review this decision")?.click(), actions);
+        const agentsText = () => pg.evaluate(() => document.querySelector('[data-foresight-line="agents"]')?.textContent?.trim() ?? null);
+        const agentsSay = (n, more = "true") =>
+          pg
+            .waitForFunction(`new RegExp("^${n} agent sessions switch").test(document.querySelector('[data-foresight-line="agents"]')?.textContent?.trim() ?? "") && (${more})`, { timeout: 30000 })
+            .then(() => agentsText())
+            .catch(() => null);
+        const setVisibility = (state) =>
+          pg.evaluate((s) => {
+            Object.defineProperty(document, "visibilityState", { configurable: true, get: () => s });
+            document.dispatchEvent(new Event("visibilitychange"));
+          }, state);
+        await pg.waitForSelector('[data-foresight-line="agents"]', { visible: true, timeout: 15000 });
+        out.first = await agentsText();
+        out.updatedBefore = await pg.evaluate(() => !!document.querySelector("[data-foresight-updated]"));
+        // Watch for a blank (the lines gone, or "Working out…" shown, after the first answer), and for a Try again.
+        await pg.evaluate(() => {
+          window.__fBlank = false;
+          window.__fWatchRetry = false;
+          window.__fDeadRetry = false;
+          const p = document.querySelector("[data-foresight]");
+          new MutationObserver(() => {
+            if (!window.__fWatchRetry && (!p.querySelector("[data-foresight-lines]") || /Working out what this would do/.test(p.textContent ?? ""))) window.__fBlank = true;
+            if (window.__fWatchRetry && document.querySelector("[data-foresight-retry]")) window.__fDeadRetry = true;
+          }).observe(document.body, { subtree: true, childList: true, characterData: true });
+        });
+        // The page's live stream must be up first: a write made while it connects is told by the next change, not
+        // the hello (LIM-2503).
+        out.live = await pg.waitForSelector('[data-live-status="live"]', { timeout: 15000 }).then(() => true).catch(() => false);
+
+        // 1. A fourth session joins.
+        out.bind4 = (await bind(4)).status;
+        out.second = await agentsSay(4, `!!document.querySelector("[data-foresight-updated]")`);
+        out.updated = await pg.evaluate(() => document.querySelector("[data-foresight-updated]")?.textContent?.trim() ?? null);
+        out.marked = await pg.evaluate(() => [...document.querySelectorAll("[data-foresight-changed]")].map((e) => e.getAttribute("data-foresight-line")));
+        out.blanked = await pg.evaluate(() => window.__fBlank);
+
+        // 2. Hidden: a fifth joins. The panel notes the move and sends nothing until the tab is back.
+        await setVisibility("hidden");
+        const sentBeforeHidden = out.previews;
+        out.bind5 = (await bind(5)).status;
+        out.waiting = await pg.waitForSelector("[data-foresight-waiting]", { timeout: 30000 }).then(() => true).catch(() => false);
+        out.sentWhileHidden = out.previews - sentBeforeHidden;
+        out.keptHidden = await agentsText();
+        await setVisibility("visible");
+        out.third = await agentsSay(5);
+        out.waitingGone = await pg.evaluate(() => !document.querySelector("[data-foresight-waiting]"));
+
+        // 3. The next re-read fails.
+        dropPreview = true;
+        out.bind6 = (await bind(6)).status;
+        out.retryShown = await pg.waitForSelector("[data-foresight-retry]", { visible: true, timeout: 30000 }).then(() => true).catch(() => false);
+        out.kept = await agentsText();
+        out.stale = await pg.evaluate(() => document.querySelector("[data-foresight-stale]")?.textContent?.trim() ?? null);
+        await pg.click("[data-foresight-retry]");
+        out.fourth = await agentsSay(6);
+        out.retryGone = await pg.evaluate(() => !document.querySelector("[data-foresight-retry]") && !document.querySelector("[data-foresight-stale]"));
+
+        // 4. The request is withdrawn elsewhere.
+        await pg.evaluate(() => {
+          window.__fWatchRetry = true;
+        });
+        out.withdraw = (await fa(FM, "POST", crPathF(FG?.id, crU?.id, "withdraw"), { revision: 1 })).status;
+        out.ended = await pg
+          .waitForFunction(() => (document.querySelector("[data-foresight-ended]") ? "ended" : !document.querySelector("[data-foresight]") ? "closed" : false), { timeout: 45000 })
+          .then((h) => h.jsonValue())
+          .catch(() => null);
+        out.endedText = await pg.evaluate(() => document.querySelector("[data-foresight-ended]")?.textContent?.trim() ?? null);
+        out.deadRetry = await pg.evaluate(() => window.__fDeadRetry || !!document.querySelector("[data-foresight-retry]"));
+        await pg.close();
+      } catch (e) {
+        out.error = String(e?.stack ?? e).slice(0, 400);
+      } finally {
+        await fBrowser.close();
+      }
+      const ok = (s) => [200, 201].includes(s);
+      check(
+        "laneb foresight (LIM-2514, Chrome 1440): with Approve and launch's confirmation open, a fourth session joining the goal makes the forecast read again by itself: \"4 agent sessions switch…\", an \"Updated\" note and the changed line marked, never blanking to \"Working out…\"",
+        wd6.status === 200 && /^3 agent sessions switch/.test(out.first ?? "") && out.updatedBefore === false && out.live && ok(out.bind4) && /^4 agent sessions switch/.test(out.second ?? "") && /^Updated/.test(out.updated ?? "") && out.marked?.includes("agents") && out.blanked === false,
+        JSON.stringify({ wd6: wd6.status, first: out.first, live: out.live, bind4: out.bind4, second: out.second, updated: out.updated, marked: out.marked, blanked: out.blanked, error: out.error }),
+      );
+      check(
+        "laneb foresight (LIM-2514 audit M3, Chrome 1440): while the tab is hidden a fifth session joining sends no preview, the 4-session forecast stays and the panel notes the move; back in view it reads once and says 5",
+        ok(out.bind5) && out.waiting && out.sentWhileHidden === 0 && /^4 agent sessions switch/.test(out.keptHidden ?? "") && /^5 agent sessions switch/.test(out.third ?? "") && out.waitingGone,
+        JSON.stringify({ bind5: out.bind5, waiting: out.waiting, sentWhileHidden: out.sentWhileHidden, keptHidden: out.keptHidden, third: out.third, waitingGone: out.waitingGone, error: out.error }),
+      );
+      check(
+        "laneb foresight (LIM-2514, Chrome 1440): a failed re-read keeps the 5-session forecast, says it couldn't be updated and offers Try again, which brings 6",
+        ok(out.bind6) && out.dropped === true && out.retryShown && /^5 agent sessions switch/.test(out.kept ?? "") && /Couldn.t update this forecast/.test(out.stale ?? "") && /^6 agent sessions switch/.test(out.fourth ?? "") && out.retryGone,
+        JSON.stringify({ bind6: out.bind6, dropped: out.dropped, retryShown: out.retryShown, kept: out.kept, stale: out.stale, fourth: out.fourth, retryGone: out.retryGone, error: out.error }),
+      );
+      check(
+        "laneb foresight (LIM-2514 audit M1, Chrome 1440): when the request is withdrawn elsewhere the forecast ends (it says it no longer applies, or its confirmation closes) and never offers a Try again that can't work",
+        out.withdraw === 200 && (out.ended === "closed" || (out.ended === "ended" && /no longer applies/.test(out.endedText ?? ""))) && out.deadRetry === false,
+        JSON.stringify({ withdraw: out.withdraw, ended: out.ended, endedText: out.endedText, deadRetry: out.deadRetry, previews: out.previews, error: out.error }),
+      );
+    }
   }
   // ==== end laneb:foresight ====
 
@@ -15232,6 +15381,39 @@ try {
           await page.waitForSelector(`[data-goal-review-question="${g.id}"]`, { visible: true });
         };
         await signIn(owner);
+        // The link sits under Home's Needs list. It must first appear with the list already read, so it never drops
+        // by the list's height under a pointer (a click on it used to land on a row now and then). Recorded by the
+        // page itself at the moment the link first exists.
+        {
+          const probe = await page.evaluateOnNewDocument(() => {
+            const seen = () => {
+              if (window.__linkFirst || !document.body) return;
+              if (![...document.querySelectorAll("a")].some((a) => a.textContent.trim() === "Review the goal list")) return;
+              window.__linkFirst = { reading: !!document.querySelector("[data-needs-loading]"), rows: document.querySelectorAll("[data-needs] ol > li").length };
+              // Where the link is in the next frames: whatever is above it must already be in place.
+              const top = () => Math.round([...document.querySelectorAll("a")].find((a) => a.textContent.trim() === "Review the goal list")?.getBoundingClientRect().top ?? -1);
+              window.__linkTops = [top()];
+              const until = performance.now() + 1000;
+              const frame = () => {
+                if (window.__linkTops.at(-1) !== top()) window.__linkTops.push(top());
+                if (performance.now() < until) requestAnimationFrame(frame);
+                else window.__linkDone = true;
+              };
+              requestAnimationFrame(frame);
+            };
+            new MutationObserver(seen).observe(document, { childList: true, subtree: true });
+          });
+          for (const width of [1280, 390]) {
+            await page.setViewport({ width, height: 844 });
+            await page.goto(app, { waitUntil: "domcontentloaded" });
+            await find("a", "Review the goal list");
+            await page.waitForFunction(() => window.__linkDone === true);
+            const { first, tops } = await page.evaluate(() => ({ first: window.__linkFirst ?? null, tops: window.__linkTops }));
+            check(`LIM-2525 (Home, ${width}px): Review the goal list first appears once the Needs list and the first-run card above it have been read, so it does not move under a click`,
+              !!first && first.reading === false && first.rows > 0 && tops.length === 1, JSON.stringify({ first, tops }));
+          }
+          await page.removeScriptToEvaluateOnNewDocument(probe.identifier);
+        }
         for (const width of [1280, 390]) {
           await page.setViewport({ width, height: 844 });
           await page.goto(app, { waitUntil: "domcontentloaded" });

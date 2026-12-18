@@ -218,10 +218,20 @@ themselves. When the CLI runs inside an agent (the environment markers `agentMay
 command SHALL refuse with a message naming the person who must approve it. Preview or confirmation codes SHALL NOT be
 printed to a non-terminal output.
 
+Typed in a session, `::align share --signals` and `::align share --dir --signals` SHALL turn work signals on only where
+Align can tell that a person is typing, as the terminal command requires a person. Elsewhere, including in Codex, they
+SHALL change nothing and name the terminal command. Sharing without work signals, existing shares and folder rules, and
+turning work signals off SHALL work as before.
+
 #### Scenario: An agent tries to enable excerpts
 
 - **WHEN** Claude Code runs `align data-sharing excerpts on` through Bash
 - **THEN** the CLI exits non-zero without a request, and a direct `PUT /api/v2/devices/self/data-sharing {tier:4, enabled:true}` with the device token returns `403 consent_requires_person`
+
+#### Scenario: Work signals from chat in a session a program started
+
+- **WHEN** a person previews `::align share --signals` in Claude Code, and a program-run session of it then types the confirmation, or a Codex session types `::align share --dir --signals`
+- **THEN** each reply says nothing changed and names the terminal command, no share or folder rule is saved, and `::align share confirm` without `--signals` still shares the session
 
 ### Requirement: Consent changes apply in order
 
@@ -356,16 +366,39 @@ requirements above differ, these govern; enforcement PR 1 reconciles the text.
 
 Settled (founder, Dec 7, 2026):
 
-6. **Vendor provider accounts (BYOK-only for Free and Team).** Vendor sends SHALL NOT use Liminal's own provider account
-   for Free or Team tiers; Align does not relay redacted prompts through a server LLM proxy. Any managed enterprise proxy
-   is deferred to post-Series A Enterprise if demanded.
-7. **Server-held author previews and volume snapshots.** Align SHALL NOT store unencrypted author previews on the server
+6. **Vendor model checks: three tiers (founder ruling, Dec 11, 2026; supersedes the Dec 7 text below).**
+   - **Default: the person's own coding agent, on their machine.** The CLI starts a fresh, separate session of the agent
+     the person already uses (Claude Code or Codex) to run the check. No key and no Liminal cost; Align's server never sees
+     the words. When both agents are installed, the check runs on the other provider (cross-check); otherwise it is
+     labelled "independent session", never presented as an independent model.
+   - **Upgrade: bring your own key.** Pasted once, kept in the OS keychain, sent directly from the device to the provider.
+   - **Managed: Liminal's account, relayed by Align, disclosed.** The owner turns it on; the preview and every receipt line
+     say Align relays the redacted prompt; off under the Regulated preset. (Her Dec 4 answer, "Align relays, disclosed".)
+   - **Terms gate on the default (founder ruling, Dec 11, "Safe split").** Anthropic's published terms
+     (`code.claude.com/docs/en/legal-and-compliance.md`, read Dec 11) forbid third parties to "route requests through Free,
+     Pro, Max, or Ultra plan credentials on behalf of their users" and allow an end user "signing in to the unmodified
+     Claude Code binary with their own Claude subscription"; they do not say whether a tool starting the user's own
+     `claude -p` is routing. So: the default runs automatically only when the person's agent authenticates with an API key
+     or a third-party inference provider credential. On a subscription login, Align shows the exact check command for the
+     person to run themselves on their machine, or offers BYOK. Anthropic is asked in parallel; automatic subscription use
+     waits for its answer. OpenAI's terms for Codex (checked Dec 11) do not clearly address this case either, so Codex
+     is gated the same way.
+
+   *Superseded Dec 11. Recorded Dec 7 as "Vendor provider accounts (BYOK-only for Free and Team). Vendor sends SHALL NOT
+   use Liminal's own provider account for Free or Team tiers; Align does not relay redacted prompts through a server LLM
+   proxy. Any managed enterprise proxy is deferred to post-Series A Enterprise if demanded." It differed from her Dec 4
+   answer and ADR 0007; its source has been asked about (Dec 11).*
+7. **Open: conflicts with the founder's Dec 4 answer, needs her ruling.** On Dec 4 she chose "Store outside backups" for
+   a server-held excerpt preview. The text below (recorded Dec 7; its source has been asked about) says previews never
+   live on the server. Until she rules, no server-held preview is built, which satisfies both.
+   **Server-held author previews and volume snapshots.** Align SHALL NOT store unencrypted author previews on the server
    volume (including the 7-day Fly volume snapshot window). Previews stay strictly local on the author's computer (as
    migration 38 live relay does for `v3_handoffs`); if cross-device author preview is ever enabled later, each preview
    must be encrypted with a per-item random DEK kept only in memory or KMS-shredded on delete or expiry so cryptographic
    erasure holds independently of volume snapshots.
 8. **Existing testers re-approval.** Launch of `app.align.dev` starts from a clean slate: all users give fresh explicit
-   consent on the production deployment, and no legacy prototype consent rows are carried over.
+   consent on the production deployment, and no legacy prototype consent rows are carried over. (Consistent with her Dec 4
+   answer "Yes, approve again".)
 
 ## Proposed harness-native amendment (NON-AUTHORITATIVE)
 

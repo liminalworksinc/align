@@ -3,6 +3,7 @@ import { softDeleteWorkspace } from "./core.mts";
 import { admitCreation, checkMemberCap, checkRestoreCaps, precheckCreation } from "./creation";
 import { V2Error, badRequest, conflict, forbidden, notFound } from "./errors";
 import { newId, nowIso, secretToken, sha256hex } from "./ids";
+import { hasInviteSetting } from "./invite-policy";
 import { authorize, type Action, type PodRole, type PolicyObject, type PolicyPrincipal, type WsRole } from "./policy";
 import type { Principal, WebPrincipal } from "./http";
 import { config } from "../config";
@@ -103,10 +104,9 @@ export function canReviewGoalList(pp: PolicyPrincipal) {
 }
 
 const hasHandoffInvitesTable = () => !!get("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'v3_handoff_invites'");
-const hasHandoffInvitePolicyColumn = () => (get<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0) >= 39;
 
 export function workspaceDetail(pp: PolicyPrincipal) {
-  const ws = hasHandoffInvitePolicyColumn()
+  const ws = hasInviteSetting()
     ? get<{ id: string; name: string; created_at: string; steering: "off" | "on"; members_may_send_handoff_invites: number }>(
         "SELECT id, name, created_at, steering, members_may_send_handoff_invites FROM v2_workspaces WHERE id = ?",
         pp.wsId,
@@ -145,7 +145,7 @@ export function workspaceDetail(pp: PolicyPrincipal) {
 }
 
 /** PATCH { name?, steering?, members_may_send_handoff_invites? } (owners): rename the workspace, turn steering on or
- *  off (lib/v2/steering.ts), and/or toggle teammate handoff invite permission. At least one of them; all in one tx. */
+ *  off (lib/v2/steering.ts), and/or let members invite people from outside (lib/v2/invite-policy.ts). At least one of them; all in one tx. */
 export async function updateWorkspace(pp: PolicyPrincipal, b: Body) {
   need(pp, "workspace.manage");
   if (b.name === undefined && b.steering === undefined && b.members_may_send_handoff_invites === undefined) {
@@ -158,8 +158,8 @@ export async function updateWorkspace(pp: PolicyPrincipal, b: Body) {
     if (typeof b.members_may_send_handoff_invites !== "boolean") {
       throw badRequest("members_may_send_handoff_invites must be true or false");
     }
-    if (!hasHandoffInvitePolicyColumn()) {
-      throw new V2Error(503, "relay_schema_unavailable", "Shareable handoff links are not available on this server yet.");
+    if (!hasInviteSetting()) {
+      throw new V2Error(503, "relay_schema_unavailable", "This setting is not available on this server yet. Only owners can invite people from outside.");
     }
     handoffInvites = b.members_may_send_handoff_invites;
   }
@@ -176,7 +176,7 @@ export async function updateWorkspace(pp: PolicyPrincipal, b: Body) {
     }
     return b.steering === undefined ? workspaceSteering(pp.wsId) : writeSteering(pp, b.steering, at);
   });
-  const row = hasHandoffInvitePolicyColumn()
+  const row = hasInviteSetting()
     ? get<{ name: string; members_may_send_handoff_invites: number }>("SELECT name, members_may_send_handoff_invites FROM v2_workspaces WHERE id = ?", pp.wsId)!
     : get<{ name: string; members_may_send_handoff_invites?: number }>("SELECT name FROM v2_workspaces WHERE id = ?", pp.wsId)!;
   return {
