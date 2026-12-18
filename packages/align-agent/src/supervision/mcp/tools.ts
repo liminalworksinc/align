@@ -38,14 +38,14 @@ export interface Tool {
   handler: (ctx: ToolCtx, args: any) => unknown | Promise<unknown>;
 }
 
-const WINDOW: Schema = {
+export const WINDOW: Schema = {
   anyOf: [
     { type: "string", pattern: WINDOW_PATTERN, maxLength: 8 },
     { type: "object", properties: { from: { type: "string", minLength: 1 }, to: { type: "string", minLength: 1 } }, required: ["from", "to"], additionalProperties: false },
   ],
 };
-const ID: Schema = { type: "string", minLength: 1, maxLength: 512 };
-const FILTER: Schema = {
+export const ID: Schema = { type: "string", minLength: 1, maxLength: 512 };
+export const FILTER: Schema = {
   type: "object",
   properties: { project_id: ID, session_id: ID, workstream_id: ID, harness: ID, repo_root: ID, cwd: { type: "string", minLength: 1, maxLength: 4096 } },
   additionalProperties: false,

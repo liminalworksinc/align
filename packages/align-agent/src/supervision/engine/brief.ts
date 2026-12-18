@@ -19,7 +19,7 @@ type Q = [string, unknown[]];
  * Run a windowed aggregate as raw queries over the partial-day edges plus one rollup query over whole days. Callers
  * merge the returned rows. A session filter forces raw rows (rollups are not per session).
  */
-function windowRows(db: Db, win: ResolvedWindow, f: Filter | undefined, raw: (from: number, to: number) => Q, rollup: (d0: number, d1: number) => Q, expiring = true): any[] {
+export function windowRows(db: Db, win: ResolvedWindow, f: Filter | undefined, raw: (from: number, to: number) => Q, rollup: (d0: number, d1: number) => Q, expiring = true): any[] {
   // Spend rows never expire, so only execution-event reads round an old edge out to the whole day.
   const parts = splitWindow(win, !!f?.session_id, expiring ? rawCompleteSince(db) : null);
   const rows: any[] = [];
@@ -35,7 +35,7 @@ function windowRows(db: Db, win: ResolvedWindow, f: Filter | undefined, raw: (fr
 }
 
 /** Sum numeric fields of rows that share the same key fields. */
-function merge(rows: any[], keys: string[], sums: string[]): any[] {
+export function merge(rows: any[], keys: string[], sums: string[]): any[] {
   const m = new Map<string, any>();
   for (const r of rows) {
     const k = keys.map((x) => String(r[x])).join("\u0000");
@@ -76,7 +76,7 @@ interface SpendAgg {
 }
 
 /** Antigravity checkpoint rows get their own bucket in the spend summary. */
-const BASIS = "CASE WHEN model = 'antigravity-checkpoint' THEN 'checkpoint' ELSE pricing_basis END";
+export const BASIS = "CASE WHEN model = 'antigravity-checkpoint' THEN 'checkpoint' ELSE pricing_basis END";
 
 function summarySection(db: Db, win: ResolvedWindow, f: Filter | undefined) {
   const w = filterSql(f);

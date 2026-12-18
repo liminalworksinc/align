@@ -32,7 +32,8 @@ const USAGE = `usage: align supervise <command>
   control <json>             pause, resume or cancel a session's queued steering
   retention status           raw-event retention windows, rows per class, and where raw history is complete from
   compact                    checkpoint the write-ahead log and rewrite the database to return free space
-  mcp-stdio                  stdio MCP shim for clients without HTTP MCP support
+  mcp-stdio [--harness <id>] [--profile mission]
+                             stdio MCP shim for clients without HTTP MCP support; --profile mission adds the mission tools
   adapter-hook <id> <event>  send a mapped custom hook event from stdin
   ingress-url <target>       print a private URL for anthropic, openai, google or otlp
   version
@@ -239,8 +240,9 @@ export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = p
       return 0;
     }
     case "mcp-stdio": {
-      const { runStdio } = await import("./mcp-stdio.ts");
-      await runStdio(lay.socket);
+      // --home, when given, is always the last two words (taken off above), so --harness and --profile come before it.
+      const { harnessFromArgv, profileFromArgv, runStdio } = await import("./mcp-stdio.ts");
+      await runStdio(lay.socket, false, process.cwd(), harnessFromArgv(rest, parentEnv), profileFromArgv(rest, parentEnv));
       return 0;
     }
     default:

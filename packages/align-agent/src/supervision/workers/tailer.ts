@@ -5,63 +5,19 @@
 // held in the file's state and billed from their last copy once the file has been idle 10 minutes. Tool calls found in
 // transcripts become exec events only for sessions with no native hooks (hooks are the better record when present).
 import fs from "node:fs";
-import path from "node:path";
 import type { Db } from "../db/open.ts";
 import { tx, stmt } from "../db/open.ts";
 import { ingestEvent, recordAssistantSummary, recordContextTokens, recordPrompt, touchSession } from "../engine/ingest.ts";
 import { rawCompleteSince } from "../engine/retention.ts";
 import { codeModeOutcomes, isCodeModeScript, normalizeTool } from "../engine/normalize.ts";
-import type { Manifest } from "../adapters/manifest.ts";
-import { pick } from "../adapters/manifest.ts";
-import { parseGeminiJsonlLine, type GeminiMeterState } from "../../adapters/gemini-cli.ts";
-import { initAntigravityState, parseAntigravityLine } from "../spend/antigravity.ts";
-import { initClaudeState, parseClaudeLine } from "../spend/claude.ts";
-import { initCodexState, parseCodexLine } from "../spend/codex.ts";
 import type { ParsedEvent, UsageEvent } from "../spend/events.ts";
-import { providerForModel } from "../spend/provider.ts";
 import { recordSpend, retractSpend } from "../spend/record.ts";
 import { DAY, MIN } from "../time.ts";
 import { captureRepoRules, updateSessionSteering } from "../engine/steering.ts";
+import { initParserState, parseLineFor, transcriptPatterns, type ParserId, type ParserState, type TranscriptRoots } from "./transcripts.ts";
 
-export interface TailerRoots {
-  claudeDir: string;
-  codexHome: string;
-  geminiDir: string;
-  cursorDir?: string;
-  manifests: Map<string, Manifest>;
-}
-
-type ParserId = "claude" | "codex" | "antigravity" | "cursor" | "gemini-cli" | `manifest:${string}`;
-
-interface CursorTailState {
-  session_id: string;
-  cwd: string | null;
-  announced: boolean;
-}
-
-function parseCursorTranscriptLine(line: string, st: CursorTailState): ParsedEvent[] {
-  if (!line.trim()) return [];
-  let row: Record<string, unknown>;
-  try {
-    const parsed = JSON.parse(line);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
-    row = parsed as Record<string, unknown>;
-  } catch {
-    return [{ kind: "gap", reason: "malformed_line" }];
-  }
-  const str = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
-  const sid = str(row.conversation_id) ?? str(row.session_id) ?? str(row.sessionId) ?? st.session_id;
-  st.session_id = sid;
-  const cwd = str(row.cwd) ?? str(row.workspace_root);
-  const rawTs = row.timestamp ?? row.ts ?? row.createdAt ?? row.created_at;
-  const ts = typeof rawTs === "string" || typeof rawTs === "number" ? new Date(rawTs).toISOString() : null;
-  if ((cwd && cwd !== st.cwd) || !st.announced) {
-    if (cwd) st.cwd = cwd;
-    st.announced = true;
-    return [{ kind: "session", harness: "cursor", native_session_id: sid, cwd: st.cwd, ts }];
-  }
-  return [];
-}
+export type TailerRoots = TranscriptRoots;
+export { parseManifestLine } from "./transcripts.ts";
 
 interface FileState {
   parser: ParserId;
@@ -107,20 +63,7 @@ export class Tailer {
 
   /** Transcript globs and the parser for each. */
   private patterns(): [string, ParserId][] {
-    const { claudeDir, codexHome, geminiDir } = this.roots;
-    const cursorDir = this.roots.cursorDir ?? path.join(path.dirname(geminiDir), ".cursor");
-    const out: [string, ParserId][] = [
-      [path.join(claudeDir, "projects", "*", "*.jsonl"), "claude"],
-      [path.join(claudeDir, "projects", "*", "*", "subagents", "*.jsonl"), "claude"],
-      [path.join(codexHome, "sessions", "**", "rollout-*.jsonl"), "codex"],
-      // Antigravity keeps transcripts under a dot-directory, which "**" does not descend into: name it explicitly.
-      [path.join(geminiDir, "antigravity", "brain", "*", ".system_generated", "logs", "transcript.jsonl"), "antigravity"],
-      [path.join(geminiDir, "**", "transcript.jsonl"), "antigravity"],
-      [path.join(geminiDir, "tmp", "*", "chats", "*.jsonl"), "gemini-cli"],
-      [path.join(cursorDir, "projects", "*", "agent-transcripts", "*.jsonl"), "cursor"],
-    ];
-    for (const m of this.roots.manifests.values()) for (const g of m.transcript?.globs ?? []) out.push([g, `manifest:${m.id}`]);
-    return out;
+    return transcriptPatterns(this.roots);
   }
 
   private remember(f: string, parser: ParserId, mtimeMs: number, now: number): void {
@@ -252,29 +195,8 @@ export class Tailer {
     return { parser, mtime: 0, ino, size: 0, offset: 0, state: this.initState(file, parser) };
   }
 
-  private initState(file: string, parser: ParserId): any {
-    if (parser === "claude") return { p: initClaudeState(file), pending: {} };
-    if (parser === "codex") return { p: initCodexState(`codex:${file}`), pending: {} };
-    if (parser === "antigravity") return { p: initAntigravityState(file), pending: {} };
-    if (parser === "gemini-cli") {
-      const p: GeminiMeterState = {
-        session_id: path.basename(file).replace(/\.jsonl$/i, "") || "gemini-session",
-        cwd: null,
-        model: null,
-        announced: false,
-        seen_ids: [],
-      };
-      return { p, pending: {} };
-    }
-    if (parser === "cursor") {
-      const p: CursorTailState = {
-        session_id: path.basename(file).replace(/\.jsonl$/i, "") || "cursor-session",
-        cwd: null,
-        announced: false,
-      };
-      return { p, pending: {} };
-    }
-    return { p: {}, pending: {} };
+  private initState(file: string, parser: ParserId): ParserState {
+    return initParserState(file, parser);
   }
 
   /** Returns true when the file still has unread bytes after this call. */
@@ -359,13 +281,7 @@ export class Tailer {
   }
 
   private parse(parser: ParserId, line: string, p: any): ParsedEvent[] {
-    if (parser === "claude") return parseClaudeLine(line, p);
-    if (parser === "codex") return parseCodexLine(line, p);
-    if (parser === "antigravity") return parseAntigravityLine(line, p);
-    if (parser === "gemini-cli") return parseGeminiJsonlLine(line, p);
-    if (parser === "cursor") return parseCursorTranscriptLine(line, p);
-    const m = this.roots.manifests.get(parser.slice("manifest:".length));
-    return m ? parseManifestLine(m, line) : [];
+    return parseLineFor(parser, line, p, this.roots.manifests);
   }
 
   /**
@@ -515,39 +431,4 @@ export class Tailer {
     this.captureRules(ev.native_session_id, ts, now);
     this.stats.exec++;
   }
-}
-
-/** Tier B transcript lines: dotted field paths from the manifest, optional equality match on other fields. */
-export function parseManifestLine(m: Manifest, line: string): ParsedEvent[] {
-  const t = m.transcript;
-  if (!t || !line.trim()) return [];
-  let row: unknown;
-  try {
-    row = JSON.parse(line);
-  } catch {
-    return [{ kind: "gap", reason: "malformed_line" }];
-  }
-  for (const [k, v] of Object.entries(t.match ?? {})) if (pick(row, k) !== v) return [];
-  const f = t.fields;
-  const session = pick(row, f.session_id);
-  const model = pick(row, f.model);
-  if (typeof session !== "string" || typeof model !== "string") return [];
-  const n = (k: string): number | null => {
-    if (!f[k]) return 0;
-    const v = pick(row, f[k]);
-    return v == null ? 0 : Number.isSafeInteger(v) && (v as number) >= 0 ? (v as number) : null;
-  };
-  const counts = { input: n("input_tokens"), output: n("output_tokens"), cache_read: n("cache_read_tokens"), cache_write_5m: 0, cache_write_1h: 0, cache_write_unsplit: n("cache_write_tokens") };
-  const valid = Object.values(counts).every((x) => x !== null);
-  const reqId = f.request_id ? pick(row, f.request_id) : null;
-  const ts = f.ts ? pick(row, f.ts) : null;
-  const tsIso = typeof ts === "string" || typeof ts === "number" ? new Date(ts).toISOString() : null;
-  return [
-    { kind: "session", harness: m.id, native_session_id: session, cwd: f.cwd ? ((pick(row, f.cwd) as string) ?? null) : null, ts: tsIso },
-    {
-      kind: "request", harness: m.id, provider: f.provider ? String(pick(row, f.provider) ?? providerForModel(model)) : providerForModel(model),
-      provider_id: typeof reqId === "string" || typeof reqId === "number" ? String(reqId) : `${session}:${tsIso}:${counts.input}:${counts.output}`,
-      native_session_id: session, ts: tsIso, model, query_source: "main", counts: valid ? (counts as any) : null, finalized: true, root_turn: null, source: "manifest",
-    },
-  ];
 }

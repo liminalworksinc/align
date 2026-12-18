@@ -39,6 +39,25 @@ export function openDb(file: string): Db {
 }
 
 /**
+ * Open an existing Align database for reading only, or return null when the file does not exist. It never creates the
+ * file, never runs the schema or a migration and never writes, so a reader (align audit, align top --offline) leaves
+ * the ledger as it found it and also works on an older schema: check hasTable and PRAGMA table_info before touching
+ * newer tables or columns.
+ */
+export function openDbReadOnly(file: string): Db | null {
+  if (!fs.existsSync(file)) return null;
+  const db = new DatabaseSync(file, { readOnly: true, timeout: 5000 });
+  assertOwnDatabase(db, file);
+  db.exec("PRAGMA query_only=1;");
+  return db;
+}
+
+/** Whether the database has a table with this name. */
+export function hasTable(db: Db, name: string): boolean {
+  return db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined;
+}
+
+/**
  * Refuse a database some other program (or an earlier, incompatible Align such as align-agent) created at this path:
  * CREATE TABLE IF NOT EXISTS would silently keep its tables and the indexes would fail or, worse, mix data.
  */

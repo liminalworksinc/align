@@ -6,8 +6,31 @@ import path from "node:path";
 import { openDb, type Db } from "../../src/supervision/db/open.ts";
 import { ingestEvent, type ExecEventInput } from "../../src/supervision/engine/ingest.ts";
 
+const made: string[] = [];
+
+/**
+ * A new temporary folder, removed with everything in it when this test process exits (a test may remove it sooner).
+ * Test ledgers run to hundreds of megabytes, so folders left behind add up on a developer's disk run after run.
+ */
+export function tmpDir(prefix = "align-local-test-"): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  if (!made.length) {
+    process.on("exit", () => {
+      for (const d of made) {
+        try {
+          fs.rmSync(d, { recursive: true, force: true });
+        } catch {
+          /* a leftover temporary folder is harmless */
+        }
+      }
+    });
+  }
+  made.push(dir);
+  return dir;
+}
+
 export function tmpHome(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "align-local-test-"));
+  return tmpDir("align-local-test-");
 }
 
 export function tmpDb(): { db: Db; home: string } {

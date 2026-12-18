@@ -43,6 +43,24 @@ export function harnessFromArgv(argv: readonly string[] = process.argv, env: Nod
   return sanitizeHarness(env.ALIGN_MCP_HARNESS);
 }
 
+/**
+ * The MCP profile this program asks align-d for: "mission" for `--profile mission`, `--profile=mission` or
+ * ALIGN_MCP_PROFILE=mission, else null (the default endpoint). The first --profile flag decides; any other value is null.
+ */
+export function profileFromArgv(argv: readonly string[] = process.argv, env: NodeJS.ProcessEnv = process.env): "mission" | null {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--profile") return argv[i + 1] === "mission" ? "mission" : null;
+    if (arg.startsWith("--profile=")) return arg.slice("--profile=".length) === "mission" ? "mission" : null;
+  }
+  return env.ALIGN_MCP_PROFILE?.trim() === "mission" ? "mission" : null;
+}
+
+/** The align-d path this program posts to: the worker endpoint, the mission profile, or the default endpoint. */
+export function mcpRequestPath(worker: boolean, profile: "mission" | null): string {
+  return worker ? "/mcp?role=worker" : profile === "mission" ? "/mcp?profile=mission" : "/mcp";
+}
+
 function isInitialize(line: string): boolean {
   try {
     const msg = JSON.parse(line);
@@ -53,8 +71,10 @@ function isInitialize(line: string): boolean {
   }
 }
 
-export async function runStdio(endpoint: Endpoint, worker = false, cwd: string | null = process.cwd(), harness: string | null = harnessFromArgv()): Promise<void> {
+export async function runStdio(endpoint: Endpoint, worker = false, cwd: string | null = process.cwd(), harness: string | null = harnessFromArgv(),
+  profile: "mission" | null = profileFromArgv()): Promise<void> {
   let session: string | null = null;
+  const requestPath = mcpRequestPath(worker, profile === "mission" ? "mission" : null);
   const cleanHarness = sanitizeHarness(harness);
   const token = process.env.ALIGN_MCP_TOKEN?.trim() || null;
   const metaHeaders: Record<string, string> = {
@@ -68,7 +88,7 @@ export async function runStdio(endpoint: Endpoint, worker = false, cwd: string |
   function post(body: string): Promise<{ status: number; text: string; sid: string | null }> {
     return new Promise((resolve, reject) => {
       const req = http.request(
-        { ...requestOptions(endpoint), path: worker ? "/mcp?role=worker" : "/mcp", method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...metaHeaders, ...(session ? { "mcp-session-id": session } : {}) }, timeout: 90_000 },
+        { ...requestOptions(endpoint), path: requestPath, method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...metaHeaders, ...(session ? { "mcp-session-id": session } : {}) }, timeout: 90_000 },
         (res) => {
           let text = "";
           res.setEncoding("utf8");
@@ -160,5 +180,5 @@ export async function runStdio(endpoint: Endpoint, worker = false, cwd: string |
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const active = process.env.ALIGN_PORT ? Number(process.env.ALIGN_PORT) : undefined;
   const { layout } = await import("./paths.ts");
-  await runStdio(active ?? layout().socket, process.argv.includes("--worker") || process.env.ALIGN_MCP_ROLE === "worker");
+  await runStdio(active ?? layout().socket, process.argv.includes("--worker") || process.env.ALIGN_MCP_ROLE === "worker", process.cwd(), harnessFromArgv(), profileFromArgv());
 }
