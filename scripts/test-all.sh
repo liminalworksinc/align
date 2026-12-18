@@ -45,6 +45,8 @@ step paste-lines node scripts/test-paste-lines.mjs
 step mcp-authority node --test --test-reporter=tap scripts/test-mcp-authority.mjs
 step test-admin node scripts/test-admin.mjs
 step invite-races node scripts/test-invite-races.mjs
+# The read-only goal registry snapshot against the real migrations and goal code (no server).
+step goal-registry node scripts/test-goal-registry.mjs
 step budgets node scripts/test-budgets.mjs
 # The live relay's database rules and approval format against the local agent's own code, and the schema 36 to 37 to 38
 # backup, migrate and restore drill (no server).

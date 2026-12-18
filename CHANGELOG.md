@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Added a read-only goal registry snapshot, `GET /api/v2/workspaces/:ws/goal-registry`, off unless `ALIGN_GOAL_REGISTRY=1`. It lists the goals the caller may read, each with a digest of exactly what that caller sees, so another tool can keep a copy and tell when it is out of date. See `docs/v2/GOAL-REGISTRY.md`.
+
 ## 2026-12-17: Work signals in chat need a person
 
 - Work signals in chat need a person, like the terminal command. `::align share --signals` and `::align share --dir --signals` turn them on only where Align can tell that a person is typing. Elsewhere, including in Codex, they change nothing and name the terminal command. Sharing without work signals, existing shares and folder rules, and turning work signals off are unchanged.
