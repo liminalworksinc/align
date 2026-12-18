@@ -17,7 +17,7 @@
 // A command too long or too deeply nested to read in full counts too: it gives one rm_recursive_force hit with no
 // target and the segment TOO_LONG_SEGMENT.
 import path from "node:path";
-import { splitOps, sshHost, stripHeredocs } from "./commands.ts";
+import { scanHeredocs, splitOps, sshHost } from "./commands.ts";
 import { decodeShellEscapes, dollarQuoteEnd, nestedCommandsInfo, wslCommandText } from "./shell-unwrap.ts";
 
 // ---- Types and defaults (plans/pr3.md section 3, destructive.ts) ---------------------------------------------------
@@ -329,17 +329,6 @@ function splitBackground(seg: string, literalBackslash = false): string[] {
   }
   out.push(cur);
   return out.filter((s) => s.trim());
-}
-
-/** The bodies of the heredocs in a command line, in order (an unterminated one runs to the end). */
-function heredocBodies(text: string): string[] {
-  const out: string[] = [];
-  const re = /<<-?[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n([\s\S]*?)(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)/g;
-  for (const m of text.matchAll(re)) {
-    out.push(m[3]);
-    if (out.length >= 16) break;
-  }
-  return out;
 }
 
 /** The inner texts of `$(...)` and backtick substitutions outside single quotes (`$((...))` arithmetic excluded). */
@@ -1568,9 +1557,12 @@ class Run {
     // Counted in one linear pass before any heredoc pattern runs: too many heredocs fail closed.
     const heredocs = countHeredocs(text);
     if (heredocs > MAX_HEREDOCS) this.tooLong();
-    const readHeredocs = heredocs > 0 && heredocs <= MAX_HEREDOCS;
-    const bodies = readHeredocs ? heredocBodies(text) : [];
-    const stripped = readHeredocs ? stripHeredocs(text) : text;
+    // Heredoc bodies are read only as the input of a program that reads them (`bash <<EOF`). The delimiter is the whole
+    // word bash reads, and the lines after an opener that never finds its terminator are read as commands as well
+    // (keepOpen): an opener Align misjudged must never hide the commands that follow it (fail closed).
+    const scan = heredocs > 0 && heredocs <= MAX_HEREDOCS ? scanHeredocs(text, true) : null;
+    const bodies = scan ? scan.bodies : [];
+    const stripped = scan ? scan.text : text;
     const top = depth === 0 && this.places.length === 0;
     this.pass(splitOps(stripped), ctx, bodies, depth, false, top);
     // cmd.exe and PowerShell do not escape with a backslash (`"C:\x\" && rd /s /q C:\` ends the quote at `\"`), and a

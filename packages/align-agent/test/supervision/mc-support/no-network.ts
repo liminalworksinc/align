@@ -12,7 +12,14 @@
 //      URLs (the CLI talks to local test servers); anything else throws.
 //   4. Puts <this folder>/shims first on process.env.PATH. The shims stand in for gh, gcloud, codex, claude, osascript,
 //      notify-send, powershell, schtasks, launchctl, systemctl, systemd-run, swift and codesign (the approval window build): each
-//      records that it ran and exits 97, so no test runs the real program. A test that wants its own fake puts its folder before the shims; mcChildEnv keeps that.
+//      records that it ran and exits 97, so a program that is found on PATH is never the real one. A test that wants
+//      its own fake puts its folder before the shims; mcChildEnv keeps that. A shim cannot stand in for a program
+//      started by an absolute path. The product starts two that way: the macOS notifier (/usr/bin/osascript) and
+//      Windows PowerShell (src/supervision/platform/notify.ts). no-egress.mjs refuses those two in child_process
+//      before they start and writes them to the same marker file, in this process and in every Node child. Code that
+//      builds its own PATH for a child (engine/wake.ts withWakePath) keeps the caller's PATH first, so give it an
+//      env that went through mcChildEnv; an env with no PATH at all would find a real codex or claude in the usual
+//      install folders.
 //   5. Names a shim marker file for this process in ALIGN_MC_SHIM_MARKER (an `align-mc-shim-<pid>-<hex>.log` file in
 //      the OS temp folder). A shim appends "<name> <args>" to that file. When this process exits and the marker holds
 //      any line, the test file fails and the lines are printed (like test/hermetic.ts does for the real home). A test

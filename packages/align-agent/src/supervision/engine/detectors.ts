@@ -3,6 +3,7 @@ import { stmt } from "../db/open.ts";
 import type { Db } from "../db/open.ts";
 import { iso, MIN, type ResolvedWindow } from "../time.ts";
 import { untrusted } from "../untrusted.ts";
+import { isConnectionCode, PROVIDER_ERROR_TOOL } from "../spend/events.ts";
 import { filterSql, type Filter } from "./filter.ts";
 import { snapshotDrift } from "./steering.ts";
 
@@ -15,7 +16,8 @@ export type AttentionType =
   | "steering_drift"
   | "stalled_session"
   | "spend_spike"
-  | "promote_to_asset";
+  | "promote_to_asset"
+  | "quota_or_overload";
 
 export interface Attention {
   type: AttentionType;
@@ -322,6 +324,195 @@ export function promoteToAsset(db: Db, now: number, cfg: DetectorConfig, f?: Fil
   }));
 }
 
+// ---- provider usage limits and overloads (spec 5.2.3, PLAN PR 5 task 6) ------------------------------------------------
+//
+// The rows read here are `control` events with status `error`: "ProviderError" rows the transcript tailer stores for a
+// usage limit or a failed model call (workers/tailer.ts providerError, error text "<code> <http status or -> <quota or
+// transient>"), and "StopFailure" rows Claude Code's hook stores when a turn ends on an API error (hooks/handler.ts,
+// error text = the hook's short error name). Both are read through the partial index ev_control_err. That index holds
+// every `control` event with status `error`, and `control` is also the kind of each tool call Align does not classify
+// (normalize.ts: update_plan, view_image, Skill and others), so a failed one of those is in the index too. Every
+// reader here therefore tells the two apart by tool_name (classifyProviderError, providerUnavailable). A ledger with
+// no control errors answers from an empty index range.
+
+/** How far back the detector looks for failures (PLAN PR 5 task 6: 10 minutes). */
+export const QUOTA_WINDOW_MS = 10 * MIN;
+/**
+ * Separate failures needed before the detector fires. One usage-limit failure is enough: waiting does not cure a usage
+ * limit, the provider states when it resets, and Codex reports a limit once per reset time, so a rule of 2 could never
+ * fire for it. Overloads and plain rate-limit errors need 2 failures (of either kind) in the window, because one 502 is
+ * often gone on the next try.
+ */
+export const USAGE_LIMIT_MIN_FAILURES = 1;
+export const OVERLOAD_MIN_FAILURES = 2;
+/** Rows of one session this close to the first row of a failure are that same failure (its hook row and its transcript row). */
+export const QUOTA_COLLAPSE_MS = 30_000;
+/** At most this many sessions are checked per pass, newest failure first, and this many rows read per session. */
+export const QUOTA_SESSIONS_MAX = 50;
+const QUOTA_ROWS_MAX = 200;
+/** A row stamped slightly ahead of the clock (a transcript's own time) still counts. */
+const QUOTA_AHEAD_MS = MIN;
+const STOP_FAILURE_TOOL = "StopFailure";
+
+export type ProviderFailure = "usage_limit" | "overload";
+
+/**
+ * Errors another harness would not cure, or that are the person's to fix: sign-in, billing, a bad request, and a
+ * connection that failed (the machine is offline: every coding app on it is). Never counted.
+ */
+const NOT_PROVIDER_LOAD = /authentication|unauthori[sz]ed|oauth|billing|credit balance|invalid[_ ]request|permission|not[_ ]found|max_output_tokens|request_too_large|connection|network|offline|unreachable/;
+const USAGE_LIMIT_WORDS = /usage[_ ]limit|quota|limit reached|out of usage/;
+const OVERLOAD_WORDS = /overloaded|server[_ ]error|rate[_ ]limit|too many requests/;
+/**
+ * The codes of a transcript row (ProviderError) that say overload with no HTTP status beside them. "server_error" is
+ * not one of them: with a 5xx status it counts by the status, and with none it is what a transcript writes for a call
+ * that never got an answer (a failed connection), which is not the provider's load.
+ */
+const OVERLOAD_CODES = /overloaded|rate[_ ]limit|too[_ ]many[_ ]requests/;
+const OVERLOAD_STATUS: ReadonlySet<number> = new Set([429, 500, 502, 503, 504, 529]);
+const NOT_LOAD_STATUS: ReadonlySet<number> = new Set([400, 401, 402, 403, 404, 413]);
+
+/**
+ * What a stored control error says about the provider: a usage limit, an overload (429, 502, 529, "overloaded", and
+ * the other 5xx answers, which the StopFailure hook reports under one name, "server_error"), or null for everything
+ * else. Authentication, billing, invalid-request and failed-connection errors are never counted, whatever else the
+ * text says. A transcript row (ProviderError) is an overload by its HTTP status or by a code that names one
+ * (OVERLOAD_CODES); a bare "server_error" with no status is not enough.
+ */
+export function classifyProviderError(tool_name: string | null | undefined, error: string | null | undefined): ProviderFailure | null {
+  const text = typeof error === "string" ? error.trim().toLowerCase() : "";
+  if (!text) return null;
+  if (tool_name === PROVIDER_ERROR_TOOL) {
+    const m = /^([a-z_]{1,40}) (\d{3}|-) (quota|transient)$/.exec(text);
+    if (!m) return null;
+    const status = m[2] === "-" ? null : Number(m[2]);
+    if (NOT_PROVIDER_LOAD.test(m[1]) || (status !== null && NOT_LOAD_STATUS.has(status))) return null;
+    if (m[3] === "quota" || USAGE_LIMIT_WORDS.test(m[1])) return "usage_limit";
+    return (status !== null && OVERLOAD_STATUS.has(status)) || OVERLOAD_CODES.test(m[1]) ? "overload" : null;
+  }
+  if (tool_name !== STOP_FAILURE_TOOL) return null;
+  if (NOT_PROVIDER_LOAD.test(text)) return null;
+  if (USAGE_LIMIT_WORDS.test(text)) return "usage_limit";
+  return OVERLOAD_WORDS.test(text) || /\b(?:429|500|502|503|504|529)\b/.test(text) ? "overload" : null;
+}
+
+/** The tool names of the rows that report a provider error (the only control errors failover and this detector read). */
+export const PROVIDER_ERROR_TOOLS: readonly string[] = Object.freeze([PROVIDER_ERROR_TOOL, STOP_FAILURE_TOOL]);
+const CANNOT_SIGN_IN = /authentication|unauthori[sz]ed|oauth|billing|credit balance/;
+const CANNOT_SIGN_IN_STATUS: ReadonlySet<number> = new Set([401, 402, 403]);
+
+/**
+ * Whether a stored control error says its harness is no place to send work right now: a usage limit or an overload
+ * (classifyProviderError), or a sign-in or billing error (a harness that cannot sign in cannot take a mission). False
+ * for every other row: a failed tool call that only shares the `control` kind, a bad request, a reply cut at the
+ * output limit. Failover reads this to pass a harness over (failover.ts pickTarget).
+ */
+export function providerUnavailable(tool_name: string | null | undefined, error: string | null | undefined): boolean {
+  if (tool_name !== PROVIDER_ERROR_TOOL && tool_name !== STOP_FAILURE_TOOL) return false;
+  if (classifyProviderError(tool_name, error) !== null) return true;
+  const text = typeof error === "string" ? error.trim().toLowerCase() : "";
+  if (!text) return false;
+  if (tool_name === PROVIDER_ERROR_TOOL) {
+    const m = /^([a-z_]{1,40}) (\d{3}|-) (quota|transient)$/.exec(text);
+    return !!m && (CANNOT_SIGN_IN.test(m[1]) || (m[2] !== "-" && CANNOT_SIGN_IN_STATUS.has(Number(m[2]))));
+  }
+  return CANNOT_SIGN_IN.test(text);
+}
+
+/** Whether a transcript row (ProviderError) says the call failed because the connection did (events.ts isConnectionCode). */
+function connectionFailure(tool_name: string | null, error: string | null): boolean {
+  if (tool_name !== PROVIDER_ERROR_TOOL || typeof error !== "string") return false;
+  const m = /^([a-z_]{1,40}) (\d{3}|-) (quota|transient)$/.exec(error.trim().toLowerCase());
+  return !!m && isConnectionCode(m[1]);
+}
+
+/** The reset time a ProviderError row carries in its args (`{"resets_at": <ms>}`), or null. */
+function resetsAtOf(args: string | null): number | null {
+  if (!args || !args.includes("resets_at")) return null;
+  try {
+    const v = (JSON.parse(args) as { resets_at?: unknown } | null)?.resets_at;
+    return typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The sessions that have a control error in the last QUOTA_WINDOW_MS, newest error first, at most `limit`: the ones
+ * worth asking quotaOrOverload about (the watchdog pass and allAttention both start here). One read of ev_control_err.
+ */
+export function quotaCandidateSessions(db: Db, now: number, f?: Filter, limit = QUOTA_SESSIONS_MAX): string[] {
+  if (!Number.isFinite(now)) return [];
+  const w = filterSql(f);
+  const rows = stmt(db,
+    `SELECT session_id, MAX(ts) AS last FROM exec_events INDEXED BY ev_control_err
+      WHERE kind = 'control' AND status = 'error' AND ts >= ? AND ts <= ?${w.sql}
+      GROUP BY session_id ORDER BY last DESC, session_id LIMIT ?`,
+  ).all(now - QUOTA_WINDOW_MS, now + QUOTA_AHEAD_MS, ...w.args, Math.max(1, Math.min(Math.trunc(limit) || QUOTA_SESSIONS_MAX, 500))) as { session_id: string }[];
+  return rows.map((r) => r.session_id);
+}
+
+/**
+ * A session whose provider refuses it (spec 5.2.3): in the last 10 minutes, one usage-limit failure
+ * (USAGE_LIMIT_MIN_FAILURES), or at least 2 separate failures of any kind (OVERLOAD_MIN_FAILURES). Rows less than QUOTA_COLLAPSE_MS after the first
+ * row of a failure are that failure seen again (the StopFailure hook and the transcript line of one refused call), so
+ * they count once. A failure whose transcript row says the connection failed (the machine was offline) is not counted,
+ * and neither is the hook row of that failure. Returns one high item, or null. `detail.reason` is "usage_limit" when
+ * any failure in the window was one, else "overload"; `detail.resets_at` is the newest reset time the log gave (ISO),
+ * else null.
+ */
+export function quotaOrOverload(db: Db, session_id: string, now: number): Attention | null {
+  if (typeof session_id !== "string" || !session_id || !Number.isFinite(now)) return null;
+  const rows = stmt(db,
+    `SELECT ts, tool_name, error_summary, args_redacted, harness, workstream_id FROM exec_events INDEXED BY ev_control_err
+      WHERE kind = 'control' AND status = 'error' AND ts >= ? AND ts <= ? AND session_id = ? ORDER BY ts, event_id LIMIT ?`,
+  ).all(now - QUOTA_WINDOW_MS, now + QUOTA_AHEAD_MS, session_id, QUOTA_ROWS_MAX) as {
+    ts: number; tool_name: string | null; error_summary: string | null; args_redacted: string | null; harness: string; workstream_id: string | null;
+  }[];
+  const failures: { at: number; last: number; reason: ProviderFailure }[] = [];
+  let resets: number | null = null;
+  let harness: string | null = null;
+  let workstream: string | null = null;
+  // The transcript says which failures were a failed connection. The hook reports the same failure under a general
+  // name ("server_error"), so the hook row of such a failure (within the collapse window, whichever was stored
+  // first) is not counted either.
+  const offline = rows.filter((r) => connectionFailure(r.tool_name, r.error_summary)).map((r) => r.ts);
+  for (const r of rows) {
+    const reason = classifyProviderError(r.tool_name, r.error_summary);
+    if (!reason) continue;
+    if (r.tool_name === STOP_FAILURE_TOOL && offline.some((at) => Math.abs(r.ts - at) < QUOTA_COLLAPSE_MS)) continue;
+    harness = r.harness;
+    workstream = r.workstream_id;
+    if (reason === "usage_limit") resets = resetsAtOf(r.args_redacted) ?? resets;
+    const cur = failures[failures.length - 1];
+    if (cur && r.ts - cur.at < QUOTA_COLLAPSE_MS) {
+      cur.last = r.ts;
+      if (reason === "usage_limit") cur.reason = reason;
+    } else failures.push({ at: r.ts, last: r.ts, reason });
+  }
+  const usage = failures.filter((x) => x.reason === "usage_limit").length;
+  if (usage < USAGE_LIMIT_MIN_FAILURES && failures.length < OVERLOAD_MIN_FAILURES) return null;
+  return {
+    type: "quota_or_overload",
+    severity: "high",
+    ts: iso(failures[failures.length - 1].last),
+    session_id,
+    ...(workstream ? { workstream_id: workstream } : {}),
+    detail: { harness, reason: usage > 0 ? "usage_limit" : "overload", resets_at: resets === null ? null : iso(resets), failures: failures.length },
+  };
+}
+
+/** quotaOrOverload for every candidate session (quotaCandidateSessions), within the filter. */
+export function quotaOrOverloadItems(db: Db, now: number, f: Filter | undefined, cfg: DetectorConfig): Attention[] {
+  const out: Attention[] = [];
+  for (const id of quotaCandidateSessions(db, now, f)) {
+    const item = quotaOrOverload(db, id, now);
+    if (item) out.push(item);
+    if (out.length >= cfg.per_detector_limit) break;
+  }
+  return out;
+}
+
 export function allAttention(db: Db, win: ResolvedWindow, f: Filter | undefined, now: number, cfg = detectorConfig()): Attention[] {
   const items = [
     ...waitingForInput(db, f, cfg),
@@ -332,6 +523,8 @@ export function allAttention(db: Db, win: ResolvedWindow, f: Filter | undefined,
     ...stalledSessions(db, now, f, cfg),
     ...spendSpikes(db, win, f, cfg),
     ...(f?.session_id ? [] : promoteToAsset(db, now, cfg, f)),
+    // Last, so a ledger with no control errors gives the same list in the same order as before.
+    ...quotaOrOverloadItems(db, now, f, cfg),
   ];
   return items.sort((a, b) => SEV[a.severity] - SEV[b.severity] || (b.ts ?? "").localeCompare(a.ts ?? ""));
 }

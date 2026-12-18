@@ -476,7 +476,7 @@ test("observation mode: align_steer and align_delegate are unlisted and refused 
     refused(await callTool("align_control", { session_id: "claude-o", action: "pause", reason: "synthetic" }), "align_control");
   };
 
-  assert.deepEqual(await names(), [...OBSERVE_TOOL_NAMES, "align_audit", "align_handoff", "align_mode", "align_sent_log"]);
+  assert.deepEqual(await names(), [...OBSERVE_TOOL_NAMES, "align_audit", "align_handoff", "align_mode", "align_sent_log", "align_watch"]);
   refused(await callTool("align_steer", steerArgs), "align_steer, mission mode off");
   refused(await callTool("align_delegate", delegateArgs), "align_delegate, mission mode off");
   await stillRefused();
@@ -490,7 +490,7 @@ test("observation mode: align_steer and align_delegate are unlisted and refused 
   assert.deepEqual(modes.structuredContent.rows, []);
 
   await enableMissionAsPerson(d.ctx.layout.home);
-  assert.deepEqual(await names(), [...OBSERVE_TOOL_NAMES, "align_steer", "align_audit", "align_handoff", "align_delegate", "align_mode", "align_sent_log"]);
+  assert.deepEqual(await names(), [...OBSERVE_TOOL_NAMES, "align_steer", "align_audit", "align_handoff", "align_delegate", "align_mode", "align_sent_log", "align_watch"]);
   const steered = await callTool("align_steer", steerArgs);
   assert.equal(steered.isError, undefined, steered.content[0].text);
   assert.deepEqual(steered.structuredContent.messages.map((m: { to_session_id: string }) => m.to_session_id), ["claude-o"]);

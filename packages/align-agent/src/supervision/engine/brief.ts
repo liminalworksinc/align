@@ -10,7 +10,7 @@ import { filterSql, GROUP_COL, resolveCwd, type Filter, type GroupBy } from "./f
 import { splitWindow } from "./rollup.ts";
 import { unclassified } from "./projects.ts";
 import { tx } from "../db/open.ts";
-import { statusFields, type Where } from "./status.ts";
+import { checkOutcomeTail, statusFields, verificationFor, type Where } from "./status.ts";
 import { rawCompleteSince } from "./retention.ts";
 
 type Q = [string, unknown[]];
@@ -568,8 +568,24 @@ export function sinceLastBrief(db: Db, viewer: string, now: number, f?: Filter) 
         if (m.at > since && commits.length < 5) commits.push({ workstream_id: r.workstream_id, sha: String(m.sha).slice(0, 12), subject: untrusted("exec_log", m.subject) });
       }
     }
-    const passing = (stmt(db, `SELECT workstream_id, span_id, outcome_tail FROM exec_spans WHERE ended_at > ? AND ended_at <= ? AND close_reason = 'tests_passed_after_failures'${w.sql} ORDER BY ended_at DESC LIMIT 5`).all(since, now, ...w.args) as any[])
-      .map((r) => ({ workstream_id: r.workstream_id, span_id: r.span_id, ...(r.outcome_tail ? { outcome_tail: untrusted("exec_log", r.outcome_tail) } : {}) }));
+    // A recovery is historical evidence. Only call it passing while the
+    // scoped workstream still has a successful check after its latest edit.
+    const recoveries = stmt(db, `SELECT workstream_id, MAX(ended_at) AS recovered_at FROM exec_spans
+      WHERE ended_at > ? AND ended_at <= ? AND close_reason = 'tests_passed_after_failures'${w.sql}
+      GROUP BY workstream_id ORDER BY recovered_at DESC, workstream_id LIMIT 5`).all(since, now, ...w.args) as {
+        workstream_id: string; recovered_at: number;
+      }[];
+    const passing = recoveries.flatMap(({ workstream_id, recovered_at }) => {
+      const where = { sql: `workstream_id = ?${w.sql}`, args: [workstream_id, ...w.args] };
+      // The viewer window includes now. Verification uses an exclusive end.
+      const window = { from: recovered_at, to: now + 1, label: "since recovery" };
+      const { state, last_check } = verificationFor(db, where, window, now);
+      if (!last_check?.span_id || last_check.status !== "ok") return [];
+      // With no code edits since recovery the window is idle even after a pass.
+      if (state !== "idle" && state !== "verified") return [];
+      const tail = checkOutcomeTail(db, last_check.span_id);
+      return [{ workstream_id, span_id: last_check.span_id, ...(tail ? { outcome_tail: untrusted("exec_log", tail) } : {}) }];
+    });
     const failing = (stmt(db, `SELECT workstream_id, span_id, failure_onset_event_id, outcome_tail FROM exec_spans WHERE ended_at > ? AND ended_at <= ? AND status = 'failing'${w.sql} ORDER BY ended_at DESC LIMIT 5`).all(since, now, ...w.args) as any[])
       .map((r) => ({ workstream_id: r.workstream_id, span_id: r.span_id, failure_onset_event_id: r.failure_onset_event_id, ...(r.outcome_tail ? { outcome_tail: untrusted("exec_log", r.outcome_tail) } : {}) }));
     const idle = (stmt(db, `SELECT session_id, workstream_id FROM sessions WHERE idle_since > ? AND idle_since <= ?${w.sql} ORDER BY idle_since DESC LIMIT 5`).all(since, now, ...w.args) as any[]).map((r) => ({ ...r }));

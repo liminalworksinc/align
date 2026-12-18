@@ -51,9 +51,17 @@ export function positionalWords(args: readonly string[], valued: readonly string
   return pos;
 }
 
-/** The Mission Control commands that loosen a lock, as the words after `align`. */
-export const LOCK_OWN = ["approve-action", "mission pass", "mission enable", "mode off", "mode unrestricted", "boundary remove",
-  "fleet call off", "fleet resume-all", "remote slack setup", "lane land --unverified", "lane drop --force"] as const;
+/**
+ * The Mission Control commands that loosen a lock, as the words after `align`. `fleet quiet-hours` (PR 5) is the range
+ * form only: quiet hours keep notices off the person's screen; `off` shows more (the CLI still asks for a person for
+ * both, locks-cli.ts quietHoursCommand). `mission failover --auto on` (PR 5) lets Align move a mission to another
+ * harness, and spend there, with nobody asked; `--auto off` and a switch the person asks for now are not in the list.
+ * `watch add --auto-heal` (PR 5) makes Align send its own forced message to a session and wake it when a check fails,
+ * and opens the person's approval window; a watch without `--auto-heal`, `watch list` and `watch cancel` are not in
+ * the list.
+ */
+export const LOCK_OWN = ["approve-action", "mission pass", "mission enable", "mission failover --auto on", "mode off", "mode unrestricted", "boundary remove",
+  "fleet call off", "fleet resume-all", "fleet quiet-hours", "remote slack setup", "watch add --auto-heal", "lane land --unverified", "lane drop --force"] as const;
 export type LockOwn = (typeof LOCK_OWN)[number];
 
 /**
@@ -61,7 +69,13 @@ export type LockOwn = (typeof LOCK_OWN)[number];
  * command word is the first word that is not an option. `mode` is read as locks-cli.ts modeCommand reads it: the first
  * positional after the option values are consumed (`align mode --scope repo off` is `mode off`; `align mode draft-only
  * --reason off` sets draft-only). `boundary` is read as boundaryCommand reads it: the subcommand is the word right after
- * `boundary`, so `align boundary add deny_outbound_terms --terms remove` adds a boundary. `lane` is read as lane-cli.ts
+ * `boundary`, so `align boundary add deny_outbound_terms --terms remove` adds a boundary. `fleet quiet-hours` counts
+ * with any range after it, never with `off` or nothing. `mission failover` counts when it carries `--auto` (one or two
+ * dashes, `--auto on` or `--auto=on`) with any value but `off`: the CLI takes only on or off there, so reading any
+ * other value, or none, as on only errs toward denying. `watch` is read as watch-cli.ts watchCommand reads it: the
+ * word right after `watch` is `add`, or an option (`align watch --pr 12 --auto-heal` is an add), and `--auto-heal` is
+ * anywhere after it, with one or two dashes and with or without an inline value (read as the flag even where the CLI
+ * would take it for another option's value or refuse it, which only errs toward denying). `lane` is read as lane-cli.ts
  * reads it: the subcommand is the first positional once LANE_OPTIONS values are consumed, and `--unverified` (land) or
  * `--force` (drop) anywhere after it, with one or two dashes and with or without an inline value (the CLI refuses a
  * value on a flag, so reading one as the flag only errs toward denying). Pure.
@@ -78,6 +92,15 @@ export function lockOwnCommand(args: readonly string[]): LockOwn | null {
     case "mission":
       if (a1 === "enable") return "mission enable";
       if (a1 === "pass" && !pos.slice(2).some((x) => x === "off" || x === "status")) return "mission pass";
+      if (a1 === "failover") {
+        for (let i = 0; i < sub.length; i++) {
+          const a = sub[i];
+          if (!a.startsWith("-") || a === "-") continue;
+          const eq = a.indexOf("=");
+          if ((eq > 0 ? a.slice(0, eq) : a).replace(/^--?/, "") !== "auto") continue;
+          if ((eq > 0 ? a.slice(eq + 1) : sub[i + 1]) !== "off") return "mission failover --auto on";
+        }
+      }
       return null;
     case "mode": {
       const word = (positionalWords(sub, MODE_OPTIONS.one)[0] ?? "").replace(/_/g, "-");
@@ -88,9 +111,16 @@ export function lockOwnCommand(args: readonly string[]): LockOwn | null {
     case "fleet":
       if (a1 === "call" && pos.slice(2).includes("off")) return "fleet call off";
       if (a1 === "resume-all") return "fleet resume-all";
+      // The range form, however it is spaced (`22:00-07:00`, `22:00 - 07:00`); `off` and a bare `quiet-hours` are not.
+      if (a1 === "quiet-hours" && pos.length > 2 && pos.slice(2).join("") !== "off") return "fleet quiet-hours";
       return null;
     case "remote":
       return a1 === "slack" && pos.slice(2).includes("setup") ? "remote slack setup" : null;
+    case "watch": {
+      const first = sub[0] ?? "";
+      if (first !== "add" && !(first.startsWith("-") && first !== "-")) return null;
+      return sub.some((a) => a.startsWith("-") && a !== "-" && a.split("=")[0].replace(/^--?/, "") === "auto-heal") ? "watch add --auto-heal" : null;
+    }
     case "lane": {
       const word = positionalWords(sub, LANE_OPTIONS.one)[0];
       const flag = (name: string) => sub.some((a) => a.startsWith("-") && a !== "-" && a.split("=")[0].replace(/^--?/, "") === name);

@@ -2,7 +2,8 @@
 // bridge path /<token>/mcp?profile=mission). server.ts imports this module only for role "mission", so the default
 // endpoint loads nothing from here. align_audit (PR 1); align_handoff, align_delegate and the mission variant of
 // align_steer (PR 2), which takes the place of the default align_steer on this profile only; align_mode (PR 3);
-// align_sent_log (PR 4), the read-only view of the External Action Ledger.
+// align_sent_log (PR 4), the read-only view of the External Action Ledger; align_watch (PR 5), watches that Align's
+// background service checks with no model call.
 //
 // align_audit runs inside align-d, next to the hooks it answers, so it stays cheap: it reads the ledger only (hot mode),
 // never reads or lists transcript files, never scans caches (it uses the newest resources snapshot, which align-d's
@@ -14,7 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import { stmt, type Db } from "../db/open.ts";
 import {
-  callerSession, delegate, maskHomePaths, steerMission, steerSessions, BUDGET_USD_MAX, DELEGATE_TASK_MAX_CHARS, PEER_STEER_MODES, REQUESTED_MODEL_MAX_CHARS,
+  callerSession, delegate, maskHomePaths, provenCaller, steerMission, steerSessions, BUDGET_USD_MAX, DELEGATE_TASK_MAX_CHARS, PEER_STEER_MODES, REQUESTED_MODEL_MAX_CHARS,
   VERIFY_CMD_MAX_CHARS,
 } from "../engine/dispatch.ts";
 import { listActions, LIST_ACTIONS_MAX, type ActionRow, type ActionStatus } from "../engine/actions.ts";
@@ -25,6 +26,9 @@ import { materializeHandoff, packetHome, readPacket, type HandoffPacketV1, type 
 import { boundaryLines, liveBoundaries } from "../engine/boundaries.ts";
 import { openEscalation, SteerError } from "../engine/mailbox.ts";
 import { setVerifyCmd } from "../engine/verify-gate.ts";
+import {
+  cancelWatch, listWatches, MAX_ACTIVE_WATCHES, prepareWatch, storeWatch, WatchError, type AddWatchInput, type WatchKind, type WatchRow, type WatchTarget,
+} from "../engine/watches.ts";
 import {
   dbProofVerifier, homeProofVerifier, MODE_REASON_MAX, MODE_TARGET_MAX, modeStatus, modeTargetId, SCOPE_LEVELS, setMode, type ModeRow, type ScopeLevel, type Targets,
 } from "../engine/modes.ts";
@@ -37,7 +41,7 @@ import { AUDIT_MCP_MAX_BYTES, AUDIT_RESOURCES_MAX_AGE_MS, fitAudit, runAudit, ty
 import { latestResourcesSnapshot, type CacheFinding, type CacheScan } from "../engine/resources.ts";
 import { layout } from "../paths.ts";
 import { platformAdapter, type DiskStatus } from "../platform/os.ts";
-import { DAY, resolveWindow, type ResolvedWindow, type WindowSpec } from "../time.ts";
+import { DAY, HOUR, resolveWindow, type ResolvedWindow, type WindowSpec } from "../time.ts";
 import { untrusted } from "../untrusted.ts";
 import type { TranscriptRoots } from "../workers/transcripts.ts";
 import { resolveRepo } from "../workstream.ts";
@@ -884,5 +888,196 @@ export const alignSentLog: Tool = {
   },
 };
 
-export const MISSION_TOOLS: Tool[] = [alignAudit, alignHandoff, alignDelegate, alignSteerMission, alignMode, alignSentLog];
+// ---- align_watch -----------------------------------------------------------------------------------------------------
+
+/** Most watches align_watch list returns. */
+export const WATCH_LIST_MAX = 50;
+/** Largest align_watch list result, in bytes of JSON; active watches that do not fit are counted in `omitted_active`. */
+export const WATCH_LIST_MAX_BYTES = 6000;
+/** Bytes kept free in a list result for `omitted_active` and `omitted_note`. */
+const WATCH_LIST_NOTE_ROOM = 160;
+/** Source name on every <untrusted-text> envelope align_watch returns. */
+const WATCH_SOURCE = "align_watch";
+
+// What a watch watches, plus three settings of the watch itself (wake_session_id, ttl_hours, label), which the handler
+// lifts out before engine/watches.ts sees the target. No regex (agents match literal text only) and no lease fields.
+const WATCH_TARGET: Schema = {
+  type: "object",
+  properties: {
+    pid: { type: "integer", minimum: 1, maximum: 4194304 },
+    path: { type: "string", minLength: 1, maxLength: 1024 },
+    contains: { type: "string", minLength: 1, maxLength: 200 },
+    pr: { type: "integer", minimum: 1, maximum: 10000000 },
+    run_id: { type: "integer", minimum: 1 },
+    repo: { type: "string", pattern: "^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$" },
+    session_id: { type: "string", minLength: 1, maxLength: 512 },
+    idle_minutes: { type: "integer", minimum: 5, maximum: 1440 },
+    wake_session_id: { type: "string", minLength: 1, maxLength: 512 },
+    ttl_hours: { type: "integer", minimum: 1, maximum: 72 },
+    label: { type: "string", minLength: 1, maxLength: 120 },
+  },
+  additionalProperties: false,
+};
+
+const WATCH_SET_BY: Readonly<Record<string, string>> = {
+  human_cli: "person", human_ui: "person", human_remote: "person", agent_cli: "agent", agent_mcp: "agent", auto_watcher: "align",
+};
+
+/** A refusal of engine/watches.ts as this tool's error: its code (invalid reads invalid_arguments) and its sentence. */
+function watchRefusal(err: unknown): never {
+  if (err instanceof WatchError) throw new SteerError(err.code === "invalid" ? "invalid_arguments" : err.code, err.message);
+  throw err;
+}
+
+/** A watch's status as a reader sees it: an active row past its end time has ended, whether or not the service marked it. */
+const watchStatus = (row: WatchRow, now: number): string => (row.status === "active" && Number(row.expires_at) <= now ? "expired" : row.status);
+const watchIso = (ms: number | null | undefined): string | null => (ms == null || !Number.isFinite(Number(ms)) ? null : new Date(Number(ms)).toISOString());
+
+/** One watch as align_watch list returns it. Labels, summaries and reasons are untrusted text; no target is shown. */
+function watchEntry(row: WatchRow, now: number, caller: string | null): Record<string, unknown> {
+  const e: Record<string, unknown> = {
+    watch_id: row.watch_id,
+    kind: row.kind,
+    label: untrusted(WATCH_SOURCE, String(row.label ?? "")),
+    status: watchStatus(row, now),
+    set_by: WATCH_SET_BY[row.created_by] ?? "align",
+    yours: caller !== null && row.created_session_id === caller,
+    last_checked_at: watchIso(row.last_checked_at),
+    expires_at: watchIso(row.expires_at),
+    last_state_summary: row.last_state_summary == null ? null : untrusted(WATCH_SOURCE, String(row.last_state_summary)),
+  };
+  if (Number(row.auto_heal) === 1) e.auto_heal = true;
+  if (row.trigger_reason != null) e.trigger_reason = untrusted(WATCH_SOURCE, String(row.trigger_reason));
+  if (row.triggered_at != null) e.triggered_at = watchIso(row.triggered_at);
+  return e;
+}
+
+/** What the caller hears after an add: how often it is checked, until when, and where the result shows. */
+function watchNote(row: WatchRow): string {
+  const every = Number(row.poll_interval_ms) >= 60_000 ? `${Math.round(Number(row.poll_interval_ms) / 60_000)} min` : `${Math.round(Number(row.poll_interval_ms) / 1000)} s`;
+  const github = row.kind === "github_pr" || row.kind === "github_ci" ? " through the person's own gh login" : "";
+  const heal = Number(row.auto_heal) === 1 ? " When a check fails, its log is sent to your session so you can fix it, a few times at most." : "";
+  return `Align's background service checks this every ${every}${github} with no model call, and tells the person when it changes. align_watch list shows its state.${heal}`;
+}
+
+/** Why align_watch refuses auto_heal for a caller whose own hook did not record the call (engine/dispatch.ts provenCaller). */
+export const WATCH_HEAL_CALLER_TEXT =
+  "Align cannot tell for certain which session is asking, so it will not send automatic fixes on this watch. Add the watch without auto_heal, or ask the person to run align watch add with --auto-heal and --heal-session <your session id> in their terminal.";
+
+/**
+ * align_watch (PLAN PR 5 task 11): add, list or cancel a watch that Align's background service checks with no model
+ * call. A watch added here is an agent's (created_by agent_mcp, never taken from the arguments): engine/watches.ts
+ * keeps its file paths inside the caller's repository or working folder, its GitHub repository to one a git remote
+ * there names, its lifetime to 72 hours, and an automatic CI fix to the calling session. The calling session is the
+ * one the MCP session or the client's harness and folder name (modeCaller); a caller Align cannot place gets a watch
+ * with no session. That is a guess, good enough to scope a watch. An automatic fix (auto_heal) is Align's own message
+ * and a wake, so it is accepted only from the session whose own hook recorded this align_watch call (provenCaller);
+ * any other caller, and every harness that runs no hook before an MCP call, is refused (WATCH_HEAL_CALLER_TEXT). cancel ends a watch an agent added; a person's, and one Align
+ * keeps on a cloud VM or a notebook, is refused (not_allowed). It tightens and loosens nothing, so it is served in observation mode too.
+ */
+export const alignWatch: Tool = {
+  name: "align_watch",
+  description:
+    "A watch Align's background service checks with no model call, so you do not poll: it tells the person when a process exits (pid), a file " +
+    "changes (file_mtime) or gains a line containing some text (file_regex with target.contains), a pull request's checks or state change " +
+    "(github_pr with target.pr and target.repo as owner/name), a CI run finishes (github_ci with target.run_id and target.repo), or a session " +
+    "finishes (session_done) or sits idle (session_idle, target.idle_minutes). action add needs kind and target; target may also carry " +
+    "ttl_hours (1 to 72, default 24), label, and wake_session_id. auto_heal (github kinds) sends a failing check's log to your own session; " +
+    "it is refused when Align cannot tell for certain which session is calling. " +
+    "Files must be inside your repository or working folder. action list shows watches and their state (at most 50); action cancel needs " +
+    "watch_id and ends a watch an agent added, never one a person set or one Align keeps on a cloud VM or a notebook. It runs no shell command.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      action: { type: "string", enum: ["add", "list", "cancel"] },
+      kind: { type: "string", enum: ["pid", "file_mtime", "file_regex", "github_pr", "github_ci", "session_done", "session_idle"] },
+      target: WATCH_TARGET,
+      auto_heal: { type: "boolean" },
+      watch_id: { type: "string", pattern: "^wt_[a-f0-9]{16}$" },
+    },
+    required: ["action"],
+    additionalProperties: false,
+  },
+  handler: (ctx, a) => {
+    const caller = modeCaller(ctx);
+    const given = (name: string): boolean => a[name] !== undefined;
+    if (a.action === "list") {
+      const extra = ["kind", "target", "auto_heal", "watch_id"].find(given);
+      if (extra) throw new SteerError("invalid_arguments", `list takes no ${extra}.`);
+      // The caller's own running watches first, then the other running ones, then the ones that ended, each newest
+      // first. Every active watch is read (there are at most MAX_ACTIVE_WATCHES), so the count left out is exact.
+      const active = listWatches(ctx.db, { status: ["active"], limit: MAX_ACTIVE_WATCHES });
+      const ended = listWatches(ctx.db, { status: ["triggered", "failed", "cancelled", "expired"], limit: WATCH_LIST_MAX });
+      const mine = (row: WatchRow): boolean => caller !== null && row.created_session_id === caller.session_id;
+      const rows = [...active.filter(mine), ...active.filter((row) => !mine(row)), ...ended].slice(0, WATCH_LIST_MAX);
+      const out: Record<string, unknown> & { watches: unknown[] } = { watches: [] };
+      let shown = 0;
+      for (const row of rows) {
+        out.watches.push(watchEntry(row, ctx.now, caller?.session_id ?? null));
+        if (jsonBytes(out) > WATCH_LIST_MAX_BYTES - WATCH_LIST_NOTE_ROOM) {
+          out.watches.pop();
+          break;
+        }
+        shown++;
+      }
+      if (shown < active.length + ended.length) {
+        const left = Math.max(0, active.length - shown);
+        out.omitted_active = left;
+        out.omitted_note = left > 0 ? "More active watches did not fit. If you no longer need a watch you added yourself, cancel it." : "Older watches that ended are not shown.";
+      }
+      return out;
+    }
+    if (a.action === "cancel") {
+      const extra = ["kind", "target", "auto_heal"].find(given);
+      if (extra) throw new SteerError("invalid_arguments", `cancel takes watch_id, not ${extra}.`);
+      if (!a.watch_id) throw new SteerError("invalid_arguments", "cancel needs watch_id; align_watch list shows them.");
+      let row: WatchRow;
+      try {
+        row = cancelWatch(ctx.db, a.watch_id, "agent_mcp", ctx.now);
+      } catch (err) {
+        watchRefusal(err);
+      }
+      return {
+        watch_id: row.watch_id, kind: row.kind, label: untrusted(WATCH_SOURCE, String(row.label ?? "")), status: watchStatus(row, ctx.now),
+        note: row.status === "cancelled" ? "The watch is cancelled." : `The watch had already ended (${watchStatus(row, ctx.now)}).`,
+      };
+    }
+    if (given("watch_id")) throw new SteerError("invalid_arguments", "add takes kind and target, not watch_id.");
+    if (!a.kind || !a.target) throw new SteerError("invalid_arguments", "add needs kind and target, for example kind pid with target {pid: 4242}.");
+    const { wake_session_id, ttl_hours, label, ...fields } = a.target as Record<string, unknown>;
+    const cwd = typeof ctx.session_cwd === "string" && path.isAbsolute(ctx.session_cwd) && !ctx.session_cwd.includes("\0") ? ctx.session_cwd : null;
+    const repoRoot = cwd ? resolveRepo(cwd, ctx.now).repo_root : null;
+    // An automatic fix is Align's own forced message to the session that asked, and may wake it. The session that
+    // asked must therefore be known for certain, and modeCaller is a guess a caller can steer (its harness and folder
+    // are headers any client can send). Only the session whose own hook recorded this very call counts.
+    const proven = a.auto_heal === true ? provenCaller(ctx.db, { session_id: workerSession(ctx), harness: headerHarnessFor(ctx) }, "align_watch", ctx.now) : null;
+    const input: AddWatchInput = {
+      kind: a.kind as WatchKind,
+      target: fields as WatchTarget,
+      created_by: "agent_mcp",
+      created_session_id: proven ?? caller?.session_id ?? null,
+      ...(cwd ? { cwd } : {}),
+      ...(repoRoot ? { repo_root: repoRoot } : {}),
+      ...(a.auto_heal !== undefined ? { auto_heal: a.auto_heal as boolean } : {}),
+      ...(wake_session_id !== undefined ? { wake_session_id: wake_session_id as string } : {}),
+      ...(ttl_hours !== undefined ? { ttl_ms: (ttl_hours as number) * HOUR } : {}),
+      ...(label !== undefined ? { label: label as string } : {}),
+    };
+    let row: WatchRow;
+    try {
+      // Every other check first (a malformed request hears about its arguments), then the proof, then the row.
+      const ready = prepareWatch(ctx.db, input, ctx.now);
+      if (Number(ready.row.auto_heal) === 1 && !proven) throw new SteerError("not_allowed", WATCH_HEAL_CALLER_TEXT);
+      row = storeWatch(ctx.db, ready);
+    } catch (err) {
+      watchRefusal(err);
+    }
+    return {
+      watch_id: row.watch_id, kind: row.kind, label: untrusted(WATCH_SOURCE, String(row.label ?? "")), status: row.status,
+      expires_at: watchIso(row.expires_at), note: watchNote(row),
+    };
+  },
+};
+
+export const MISSION_TOOLS: Tool[] = [alignAudit, alignHandoff, alignDelegate, alignSteerMission, alignMode, alignSentLog, alignWatch];
 export const MISSION_TOOL_MAP = new Map(MISSION_TOOLS.map((t) => [t.name, t]));

@@ -102,3 +102,72 @@ test("re-reading a transcript after the fold adds no rows", async () => {
   assert.equal(rows(db, "call_id = 'tu_rr'").length, 1);
   void put;
 });
+
+test("a start delivered after its completion enriches the terminal row without reopening the call", (t) => {
+  const { db } = tmpDb();
+  t.after(() => db.close());
+  const call = { call_id: "delayed", kind: "file_edit" as const, target: "/synthetic/repo/a.ts" };
+  addGuardrail(db, { scope: "session", target_id: "s1", enforcement: "observe", rule_type: "deny_path_glob", rule_spec: { globs: ["**/a.ts"], ops: ["edit"] } });
+  const terminal = put(db, { ...call, at: T0 + 40, file_hash_after: "after" });
+  const priorSpans = db.prepare("SELECT * FROM exec_spans").all();
+  const start = put(db, { ...call, at: T0, status: "started", args: { path: call.target }, file_hash_before: "before" });
+  assert.equal(start.event_id, terminal.event_id);
+  assert.equal(start.span_id, terminal.span_id);
+  assert.ok(start.guardrail?.matches.length);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM guardrail_hits WHERE event_id = ?").get(terminal.event_id)?.n, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM open_calls").get()?.n, 0);
+  assert.equal(startedRollup(db), 0);
+  assert.deepEqual(db.prepare("SELECT * FROM exec_spans").all(), priorSpans);
+  const calls = rows(db);
+  assert.equal(calls.length, 1);
+  const [row] = calls;
+  assert.equal(row.duration_ms, 40);
+  assert.equal(row.file_hash_before, "before");
+  assert.equal(row.file_hash_after, "after");
+  assert.match(row.args_redacted, /a\.ts/);
+});
+
+test("a reused call ID in a new session or after a prior completion stays open", (t) => {
+  const { db } = tmpDb();
+  t.after(() => db.close());
+  const call = { call_id: "shared", kind: "file_read" as const, target: "/synthetic/repo/a.ts" };
+  put(db, { ...call, at: T0 + 50 });
+  put(db, { ...call, at: T0, status: "started", session_id: "other" });
+  put(db, { ...call, at: T0 + 51, status: "started" });
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM open_calls").get()?.n, 2);
+  assert.equal(startedRollup(db), 2);
+});
+
+test("an old completion cannot close a newer call with the same ID, even during backfill", (t) => {
+  const { db } = tmpDb();
+  t.after(() => db.close());
+  const call = { call_id: "reused", target: "/synthetic/repo/a.ts" };
+  const current = put(db, { ...call, at: T0 + 50, status: "started" });
+  const prior = put(db, { ...call, at: T0 + 30 });
+  scheduleFoldBackfill(db);
+  assert.equal(foldBackfillSlice(db).folded, 0);
+  const late = put(db, { ...call, at: T0 + 10, status: "started" });
+  assert.equal(late.event_id, prior.event_id);
+  assert.equal(db.prepare("SELECT event_id FROM open_calls").get()?.event_id, current.event_id);
+  assert.equal(startedRollup(db), 1);
+  put(db, { ...call, at: T0 + 70 });
+  assert.equal(startedRollup(db), 0);
+  assert.deepEqual(rows(db).map((row) => row.duration_ms), [20, 20]);
+});
+
+test("ambiguous completions or conflicting identities do not absorb a delayed start", (t) => {
+  const { db } = tmpDb();
+  t.after(() => db.close());
+  for (const call_id of ["multiple", "agent", "tool"]) {
+    const call = { call_id, target: "/synthetic/repo/a.ts", tool_name: "Read", subagent_id: "one" };
+    put(db, { ...call, at: T0 + 50 });
+    if (call_id === "multiple") put(db, { ...call, at: T0 + 40 });
+    put(db, {
+      ...call, at: T0, status: "started",
+      subagent_id: call_id === "agent" ? "two" : call.subagent_id,
+      tool_name: call_id === "tool" ? "Other" : call.tool_name,
+    });
+  }
+  assert.equal(startedRollup(db), 3);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM open_calls").get()?.n, 3);
+});

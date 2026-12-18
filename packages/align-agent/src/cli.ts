@@ -115,9 +115,9 @@ export async function main(argv: string[]): Promise<void> {
   // Plain audit retains the session report. Spending and mission filters select the local ledger.
   const spendAudit = cmd === "audit" && rest.some((arg) => /^(?:--spend|--cold|--pr-receipt|--rubric|--(?:window|mission)(?:=.*)?)$/.test(arg));
   if ((cmd !== "audit" && MC_COMMANDS.has(cmd)) || spendAudit || ledgerView) {
-    const { supervisionEnv } = await import("./supervision/cli.ts");
-    const { mcCommand } = await import("./supervision/mc-cli.ts");
-    const code = await mcCommand(ledgerView ? "sent" : cmd, spendAudit ? rest.filter((arg) => arg !== "--spend") : rest, supervisionEnv(process.env));
+    // mcMain gives the command the supervision environment, and the workspace home from this process's own.
+    const { mcMain } = await import("./supervision/mc-cli.ts");
+    const code = await mcMain(ledgerView ? "sent" : cmd, spendAudit ? rest.filter((arg) => arg !== "--spend") : rest, process.env);
     if (code) process.exitCode = code;
     return;
   }

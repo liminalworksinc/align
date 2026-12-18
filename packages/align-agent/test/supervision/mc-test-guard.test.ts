@@ -1,12 +1,13 @@
 // The Mission Control test guard itself (D39): every mc test loads it, children inherit it, real hosts are refused,
-// local sockets still work, and the outside-program shims stop the real gh, claude, osascript and the rest.
+// local sockets still work, the outside-program shims stop the real gh, claude and the rest that are found on PATH,
+// and the two programs the product starts by a fixed path (the macOS notifier, Windows PowerShell) are refused.
 // All repos, missions, people, hosts and payloads in this file are SYNTHETIC.
 import "./mc-support/no-network.ts";
 import {
   EGRESS_FILE, SHIM_EXIT_CODE, SHIM_MARKER_ENV, SHIM_NAMES, SHIMS_DIR, assertNoShimRun, mcChildEnv, shimMarkerFile, shimRuns,
   withEgressOption, withShimsPath,
 } from "./mc-support/no-network.ts";
-import { isLocalHost, isLocalPath, isLocalUrl } from "./mc-support/no-egress.mjs";
+import { PROGRAM_GUARD_CODE, fixedPathProgram, isLocalHost, isLocalPath, isLocalUrl } from "./mc-support/no-egress.mjs";
 import { MC_T0, fakeApprovalPort, fakeClock, fakeExec, fakeVerifier } from "./mc-support/fixtures.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -280,6 +281,61 @@ test("each shimmed outside program exits 97 and leaves the marker; gh first", po
     // This process's own marker is untouched.
     assert.deepEqual(shimRuns(), []);
     assertNoShimRun();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const FIXED_PATH_CHILD = `
+import childProcess, { execFile, execFileSync, spawn, spawnSync, exec, execSync } from "node:child_process";
+import { promisify } from "node:util";
+// A script that shows nothing, in case the guard were gone: "return 1" only returns a number.
+const OSA = ["/usr/bin/osascript", ["-e", "return 1"]];
+const PS = ["C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe", ["-NoProfile", "-Command", "exit 0"]];
+const code = async (fn) => { try { await fn(); return "started"; } catch (e) { return (e && e.code) || String(e); } };
+const out = {
+  execFile: await code(() => execFile(...OSA, () => {})),
+  execFileDefault: await code(() => childProcess.execFile(...OSA, () => {})),
+  execFilePromise: await code(() => promisify(execFile)(...OSA)),
+  execFileSync: await code(() => execFileSync(...OSA)),
+  spawn: await code(() => spawn(...OSA)),
+  spawnSync: await code(() => spawnSync(...OSA)),
+  exec: await code(() => exec("/usr/bin/osascript -e 'return 1'", () => {})),
+  execSync: await code(() => execSync("/usr/bin/osascript -e 'return 1'")),
+  powershell: await code(() => execFile(...PS, () => {})),
+  powershellSpawn: await code(() => spawn(...PS)),
+  // Any other program starts as before.
+  node: await code(() => execFileSync(process.execPath, ["-e", ""])),
+  shell: await code(() => execSync("exit 0")),
+};
+process.stdout.write(JSON.stringify(out));
+`;
+
+test("the macOS notifier and Windows PowerShell, which the product starts by a fixed path no shim can replace, are refused before they start and leave the marker", posixOnly, async () => {
+  assert.deepEqual(
+    ["/usr/bin/osascript", "osascript", "/opt/synthetic/osascript", "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "c:/windows/system32/windowspowershell/v1.0/POWERSHELL.EXE", "powershell", path.join(SHIMS_DIR, "powershell"), "/usr/bin/notify-send"].map(fixedPathProgram),
+    ["osascript", null, null, "powershell", "powershell", null, null, null],
+  );
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "align-mc-fixed-"));
+  const marker = path.join(dir, "marker.log");
+  try {
+    const file = path.join(dir, "probe.mjs");
+    fs.writeFileSync(file, FIXED_PATH_CHILD);
+    const r = await runNode([file], mcChildEnv({ ...process.env, [SHIM_MARKER_ENV]: marker }));
+    assert.equal(r.code, 0, r.stderr);
+    const out = JSON.parse(r.stdout) as Record<string, string>;
+    const refused = ["execFile", "execFileDefault", "execFilePromise", "execFileSync", "spawn", "spawnSync", "exec", "execSync", "powershell", "powershellSpawn"];
+    assert.deepEqual(Object.fromEntries(refused.map((k) => [k, out[k]])), Object.fromEntries(refused.map((k) => [k, PROGRAM_GUARD_CODE])));
+    assert.deepEqual([out.node, out.shell], ["started", "started"]);
+    assert.equal(PROGRAM_GUARD_CODE, "ERR_ALIGN_TEST_PROGRAM");
+    // Each refusal is in the marker the shims write, so the test file that caused it fails like one that ran a shim.
+    const runs = shimRuns(marker);
+    assert.equal(runs.length, refused.length);
+    assert.deepEqual(runs.slice(0, 6), Array.from({ length: 6 }, () => "osascript -e return 1"));
+    assert.ok(runs.slice(6, 8).every((line) => line === "osascript /usr/bin/osascript -e 'return 1'"), runs.join("|"));
+    assert.deepEqual(runs.slice(8), ["powershell -NoProfile -Command exit 0", "powershell -NoProfile -Command exit 0"]);
+    assert.throws(() => assertNoShimRun(marker), /ran an outside program/);
+    assert.deepEqual(shimRuns(), [], "this process's own marker is untouched");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

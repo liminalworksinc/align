@@ -7,7 +7,7 @@ import path from "node:path";
 import { after, describe, test } from "node:test";
 import { GEMINI_HOOK_TIMEOUT_MS } from "../../src/adapters/gemini-cli.ts";
 import { ADAPTERS, detectAllHarnesses, resolveHarnessPaths } from "../../src/adapters/registry.ts";
-import { backupsOf, ConfigEditor } from "../../src/adapters/shared/config-editor.ts";
+import { backupsOf, ConfigEditor, stripFlatCommandHooks } from "../../src/adapters/shared/config-editor.ts";
 import { install, uninstall } from "../../src/install.ts";
 import { makeEnv, PKG, runCli, type TestEnv } from "../helpers.ts";
 
@@ -220,6 +220,10 @@ describe("Antigravity vs Gemini CLI disambiguation under ~/.gemini", () => {
     const agyDoc = JSON.parse(fs.readFileSync(agyHooksFile, "utf8"));
     assert.deepEqual(Object.keys(agyDoc.hooks).sort(), ["PostToolUse", "PreInvocation", "PreToolUse", "SessionStart", "Stop"]);
     assert.equal(agyDoc.hooks.PreToolUse[0].matcher, "*");
+    for (const event of ["SessionStart", "PreInvocation", "Stop"]) {
+      assert.equal(agyDoc.hooks[event][0].type, "command");
+      assert.ok(agyDoc.hooks[event][0].command.endsWith(" antigravity " + event));
+    }
 
     // Uninstall reverts both cleanly!
     uninstall(
@@ -336,4 +340,13 @@ describe("Cursor, OpenCode, and unified CLI install flags", () => {
     assert.equal(fs.existsSync(path.join(userHome, ".cursor", "hooks.json")), false, "dry run writes nothing");
     assert.equal(fs.existsSync(path.join(userHome, ".gemini", "config", "hooks.json")), false, "dry run writes nothing");
   });
+});
+
+test("flat command removal keeps wrappers and commands that merely mention the script", () => {
+  const script = "/synthetic/bin/current/hook.js";
+  const command = "'/old/node' '" + script + "' cursor preToolUse";
+  const others = [{ command: "echo " + script }, { command: command + " && echo custom" }];
+  const hooks = { preToolUse: [{ command, failClosed: true }, ...others] };
+  assert.equal(stripFlatCommandHooks(hooks, script), 1);
+  assert.deepEqual(hooks.preToolUse, others);
 });

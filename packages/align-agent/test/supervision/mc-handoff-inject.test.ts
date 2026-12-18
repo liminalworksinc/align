@@ -10,7 +10,7 @@ import http from "node:http";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { peerDeliveryOn, startDaemon, type Daemon } from "../../src/supervision/daemon.ts";
-import type { Db } from "../../src/supervision/db/open.ts";
+import { openDbReadOnly, type Db } from "../../src/supervision/db/open.ts";
 import { delegate } from "../../src/supervision/engine/dispatch.ts";
 import { HANDOFF_DIRECTIVE, HANDOFF_HEADER, PACKET_MD_MAX_CHARS, hasSubstance, readPacket, refreshPackets } from "../../src/supervision/engine/handoff.ts";
 import { steer } from "../../src/supervision/engine/mailbox.ts";
@@ -139,11 +139,11 @@ function missionOf(h: Harness, session_id: string): string {
   return r.mission_id;
 }
 
-function handoffSha(h: Harness, session_id: string): string | null {
+function handoffSha(h: Pick<Harness, "db">, session_id: string): string | null {
   return (h.db.prepare("SELECT handoff_sha FROM sessions WHERE session_id = ?").get(session_id) as { handoff_sha: string | null }).handoff_sha;
 }
 
-function handoffEvents(h: Harness, session_id: string): number {
+function handoffEvents(h: Pick<Harness, "db">, session_id: string): number {
   return (h.db.prepare("SELECT COUNT(*) AS n FROM exec_events WHERE session_id = ? AND kind = 'control' AND tool_name = 'handoff'").get(session_id) as { n: number }).n;
 }
 
@@ -189,6 +189,37 @@ test("a Codex session after Claude activity gets the handoff once, and the ackno
   const again = await h.hook("codex", "SessionStart", codexStart("codex-a", repo.main));
   assert.equal(again.offer, undefined, "the same packet is never offered twice");
   assert.equal(handoffEvents(h, "codex-a"), 1);
+});
+
+test("a failed acknowledgement rolls back the handoff and leaves the offer retryable", posixOnly, async (t) => {
+  const h = await harness(t);
+  await h.mission(true);
+  const repo = repoIn(h);
+  await claudeWork(h, "author", repo.main, ["src/relay.ts"]);
+  refresh(h);
+  const { offer } = await h.hook("codex", "SessionStart", codexStart("reader", repo.main));
+  assert.ok(offer);
+  const packet = readPacket(h.db, missionOf(h, "reader"));
+  assert.ok(packet);
+  const db = openDbReadOnly(h.d.ctx.layout.db);
+  assert.ok(db);
+  t.after(() => db.close());
+  const history = db.prepare("SELECT COUNT(*) AS n FROM session_steering_history WHERE session_id = 'reader'");
+  const before = Number(history.get()?.n);
+  // Fail after the session and steering writes, before the transaction can commit.
+  h.db.exec(`CREATE TEMP TRIGGER reject_handoff BEFORE INSERT ON exec_events WHEN NEW.tool_name = 'handoff'
+    BEGIN SELECT RAISE(ABORT, 'synthetic rollback'); END`);
+  assert.throws(() => h.d.ctx.handoff.acknowledge(h.db, offer.token, Date.now()), /synthetic rollback/);
+  assert.equal(h.db.isTransaction, false);
+  assert.equal(handoffSha({ db }, "reader"), null);
+  assert.equal(handoffEvents({ db }, "reader"), 0);
+  assert.equal(history.get()?.n, before);
+  h.db.exec("DROP TRIGGER reject_handoff");
+  assert.equal(await h.ack(offer.token), 200);
+  assert.equal(await h.ack(offer.token), 404);
+  assert.equal(handoffSha({ db }, "reader"), packet.packet_sha256);
+  assert.equal(handoffEvents({ db }, "reader"), 1);
+  assert.equal(history.get()?.n, before + 1);
 });
 
 test("an unacknowledged handoff reservation expires: the ack is refused and nothing is recorded", posixOnly, async (t) => {

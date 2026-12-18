@@ -26,7 +26,7 @@ import { randomBytes } from "node:crypto";
 import { stmt, tx, type Db } from "../db/open.ts";
 import { bindConfirmation, confirmationCovers, type ApprovalMethod, type HumanActor, type ProofVerifier, type RemoteKind } from "./confirm.ts";
 import { APPROVED_TTL_MS, PENDING_TTL_MS } from "./mc-thresholds.ts";
-import { NOTIFY_BODY_MAX, enqueueNotification, type CardSpec } from "./notify.ts";
+import { NOTIFY_BODY_MAX, ackNotifications, enqueueNotification, type CardSpec } from "./notify.ts";
 import type { OutboundCall, OutboundChannel } from "./outbound.ts";
 import { redactSecrets, stripUnsafeText } from "./text-checks.ts";
 
@@ -218,7 +218,8 @@ const pendingLive = (row: ActionRow, now: number): boolean => row.ts + PENDING_T
  * and one notification is queued: dedupe key "ea:<id>", source boundary_approval, severity high, on the desktop, with
  * a card (approve and deny buttons, the check labels, the payload hash; never a token). The notification says "send"
  * for an outbound call, and names a held command, file edit or whole tool call as such (LOCAL_HOLDS). On
- * `platform` win32, where no approval key exists (D21) and the phone remote does not exist yet (PR 5), it says the
+ * `platform` win32, where no approval key exists (D21) and the phone remote cannot be used (it runs inside align-d,
+ * which does not run on Windows yet, and `align remote slack setup` is refused there), it says the
  * hold cannot be approved there and names `align deny-action`. Throws a TypeError on a missing session, harness or
  * payload hash, or for a call holdRefusal refuses (recipients cut to fit, a saved draft sent by id), and writes nothing then.
  */
@@ -267,7 +268,8 @@ export function openPendingAction(
 
     const local = Object.hasOwn(LOCAL_HOLDS, operation) ? LOCAL_HOLDS[operation] : null;
     const what = local ? local.what(subject) : `${CHANNEL_LABELS[channel]}: ${operation.replace(/_/g, " ")} to ${recipient}${subject ? ` (${subject})` : ""}.`;
-    // Windows (D21): no approval key and no phone remote yet (PR 5), so only deny-action works there.
+    // Windows (D21): no approval key, and the phone remote (PR 5) lives in align-d, which does not run there yet and
+    // cannot be set up there. So only deny-action works, and the text promises no phone approval.
     const how = platform === "win32"
       ? `Align cannot take your approval on Windows yet, so it will not go out from here. Deny it in your terminal with align deny-action ${id}, or leave it to end on its own.`
       : `Approve it in your terminal with align approve-action ${id}, or deny it with align deny-action ${id}.`;
@@ -361,8 +363,9 @@ const notWaiting = (status: ActionStatus): ActionResult => ({ ok: false, status:
  * (kind, what, person, channel, and that it is bound to this action, binding it here when it is not bound yet) but not
  * its signature, which it cannot reach; takeApproval verifies the signature on every read. It writes status
  * `approved`, approved_by and approved_via from `by`, approval_proof_id = by.confirmation_id, approval_method from the
- * confirmation row, approved_at = now and approval_expires_at = now + APPROVED_TTL_MS. 404 when there is no such
- * action; 409 when it is not a live pending hold, the payload differs, or the confirmation does not match.
+ * confirmation row, approved_at = now and approval_expires_at = now + APPROVED_TTL_MS, and acknowledges the notices
+ * that asked for the decision (decidedNotices). 404 when there is no such action; 409 when it is not a live pending
+ * hold, the payload differs, or the confirmation does not match.
  */
 export function approveActionRow(
   db: Db,
@@ -396,8 +399,18 @@ export function approveActionRow(
        WHERE action_id = ? AND status = 'pending_approval'`,
     ).run(by.actor, via, by.confirmation_id, c.method, at, at + APPROVED_TTL_MS, at, row.action_id);
     if (Number(r.changes) !== 1) return notWaiting(row.status);
+    decidedNotices(db, row.action_id, at);
     return { ok: true, row: getAction(db, row.action_id) as ActionRow };
   });
+}
+
+/**
+ * The person decided a held send, on whatever surface (a terminal, the phone, the local API): the notices that asked
+ * for the decision are acknowledged in the same transaction. They leave the badge and the open alerts, and a row
+ * still queued (held back by a call, or waiting for Slack) is not shown after the fact (planDelivery, acked).
+ */
+function decidedNotices(db: Db, action_id: string, at: number): void {
+  ackNotifications(db, { action_id }, at);
 }
 
 // ---- Retry ---------------------------------------------------------------------------------------------------------
@@ -531,7 +544,7 @@ export function takeApproval(db: Db, verifier: ProofVerifier, session_id: string
 /**
  * Deny a held send: pending_approval -> denied. Anyone may (tightening needs no proof, B10 rule 7), including for a
  * hold whose 24 hours ran out but that PR 4 has not marked expired yet. 404 when there is no such action, 409 when it
- * is not pending.
+ * is not pending. The notices that asked for the decision are acknowledged with it (decidedNotices).
  */
 export function denyAction(db: Db, action_id: string, now: number): { ok: true; row: ActionRow } | { ok: false; status: 404 | 409; error: string } {
   const at = assertTime(now, "A denial");
@@ -541,6 +554,7 @@ export function denyAction(db: Db, action_id: string, now: number): { ok: true; 
     if (row.status !== "pending_approval") return notWaiting(row.status);
     const r = stmt(db, "UPDATE external_actions SET status = 'denied', updated_at = ? WHERE action_id = ? AND status = 'pending_approval'").run(at, row.action_id);
     if (Number(r.changes) !== 1) return notWaiting(row.status);
+    decidedNotices(db, row.action_id, at);
     return { ok: true, row: getAction(db, row.action_id) as ActionRow };
   });
 }

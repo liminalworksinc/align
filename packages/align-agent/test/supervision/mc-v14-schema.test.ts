@@ -122,6 +122,23 @@ test("the dispatch tick's deferred and model-check reads search partial indexes,
   again.close();
 });
 
+test("a v14 ledger made before fleet_state.on_a_call_by gains the column on open, and a call already on is kept (additive, D12)", () => {
+  const file = tmpFile();
+  const raw0 = openDb(file);
+  raw0.prepare("UPDATE fleet_state SET on_a_call = 1, on_a_call_since = 1700000000000 WHERE id = 1").run();
+  raw0.close();
+  const raw = new DatabaseSync(file);
+  raw.exec("ALTER TABLE fleet_state DROP COLUMN on_a_call_by");
+  assert.ok(!columns(raw, "fleet_state").includes("on_a_call_by"));
+  raw.close();
+  const db = openDb(file);
+  assert.ok(columns(db, "fleet_state").includes("on_a_call_by"));
+  assert.equal(version(db), "14", "still version 14");
+  const row = db.prepare("SELECT on_a_call, on_a_call_since, on_a_call_by FROM fleet_state WHERE id = 1").get() as object;
+  assert.deepEqual({ ...row }, { on_a_call: 1, on_a_call_since: 1700000000000, on_a_call_by: null });
+  db.close();
+});
+
 test("a v14 ledger made before dispatches.from_session_id gains the column on open, rows kept (additive, D12)", () => {
   const file = tmpFile();
   const first = openDb(file);
@@ -415,11 +432,13 @@ test("pruneMissionControl: scope modes that ended over 90 days ago go; live and 
   db.close();
 });
 
-test("pruneMissionControl: finished notifications and watches go after 30 days; queued and active ones stay", () => {
+test("pruneMissionControl: finished notifications and watches go after 30 days; a row queued 7 days fails (PR 5); active watches stay", () => {
   const db = openDb(tmpFile());
   const now = T0;
   for (const status of ["sent", "suppressed", "failed", "queued"]) insert(db, "notifications", valid.notification({ notif_id: `nt_old_${status}`, status, created_at: now - 31 * DAY }));
   insert(db, "notifications", valid.notification({ notif_id: "nt_recent_sent", status: "sent", created_at: now - 29 * DAY }));
+  insert(db, "notifications", valid.notification({ notif_id: "nt_queued_8d", status: "queued", created_at: now - 8 * DAY }));
+  insert(db, "notifications", valid.notification({ notif_id: "nt_queued_6d", status: "queued", created_at: now - 6 * DAY }));
   insert(db, "watches", valid.watches({ watch_id: "wt_triggered_old", status: "triggered", created_at: now - 40 * DAY, triggered_at: now - 31 * DAY, expires_at: now - 20 * DAY }));
   insert(db, "watches", valid.watches({ watch_id: "wt_failed_old", status: "failed", created_at: now - 40 * DAY, last_checked_at: now - 35 * DAY, expires_at: now - 39 * DAY }));
   insert(db, "watches", valid.watches({ watch_id: "wt_cancelled_checked", status: "cancelled", created_at: now - 40 * DAY, last_checked_at: now - 10 * DAY, expires_at: now - 39 * DAY }));
@@ -427,10 +446,16 @@ test("pruneMissionControl: finished notifications and watches go after 30 days; 
   insert(db, "watches", valid.watches({ watch_id: "wt_expired_recent", status: "expired", created_at: now - 40 * DAY, expires_at: now - 5 * DAY }));
   insert(db, "watches", valid.watches({ watch_id: "wt_active_old", status: "active", created_at: now - 90 * DAY, expires_at: now - 60 * DAY }));
   const r = pruneMissionControl(db, now);
-  assert.equal(r.notifications, 3);
-  for (const status of ["sent", "suppressed", "failed"]) assert.equal(has(db, "notifications", "notif_id", `nt_old_${status}`), false, status);
-  assert.equal(has(db, "notifications", "notif_id", "nt_old_queued"), true, "a queued notification is never pruned");
+  // A row still queued 7 days after it was queued can never go (a high row held by a call left on): it is marked failed,
+  // and one queued more than 30 days ago is then deleted with the other finished rows.
+  assert.equal(r.notifications_expired, 2);
+  assert.equal(r.notifications, 4);
+  for (const status of ["sent", "suppressed", "failed", "queued"]) assert.equal(has(db, "notifications", "notif_id", `nt_old_${status}`), false, status);
   assert.equal(has(db, "notifications", "notif_id", "nt_recent_sent"), true);
+  const state = (id: string) => ({ ...(db.prepare("SELECT status, error FROM notifications WHERE notif_id = ?").get(id) as object) });
+  assert.deepEqual(state("nt_queued_8d"), { status: "failed", error: "Not delivered within 7 days." });
+  assert.deepEqual(state("nt_queued_6d"), { status: "queued", error: null }, "a row queued less than 7 days ago stays queued");
+  assert.equal(pruneMissionControl(db, now).notifications_expired, 0, "a second run changes nothing");
   assert.equal(r.watches, 3);
   for (const [id, kept] of [["wt_triggered_old", false], ["wt_failed_old", false], ["wt_cancelled_checked", true], ["wt_expired_old", false], ["wt_expired_recent", true], ["wt_active_old", true]] as const) {
     assert.equal(has(db, "watches", "watch_id", id), kept, id);
@@ -462,12 +487,56 @@ test("pruneMissionControl: old person proofs go unless a proof column still name
   db.close();
 });
 
+test("pruneMissionControl: remote tokens go 1 day after they expire, failovers 90 days after their last change", () => {
+  const db = openDb(tmpFile());
+  const now = T0;
+  const MIN = 60_000;
+  const token = (token_hash: string, expires_at: number, o: Record<string, string | number | null> = {}) =>
+    insert(db, "remote_tokens", valid.token({ token_hash, expires_at, created_at: expires_at - 5 * MIN, ...o }));
+  token("tok_live", now + 4 * MIN);
+  token("tok_expired_1h", now - 60 * MIN);
+  token("tok_expired_23h", now - DAY + MIN);
+  token("tok_expired_at_1d", now - DAY);
+  token("tok_expired_25h", now - DAY - 60 * MIN);
+  token("tok_used_recent", now - 2 * MIN, { consumed_at: now - 3 * MIN, consumed_by: "U0000000001", decision: "approve" });
+  token("tok_used_old", now - 2 * DAY, { consumed_at: now - 2 * DAY - MIN, consumed_by: "U0000000001", decision: "deny" });
+  token("tok_retired_old", now - 3 * DAY, { consumed_at: now - 3 * DAY + 60 * MIN, decision: "retired" });
+  const failover = (failover_id: string, created_at: number, o: Record<string, string | number | null> = {}) =>
+    insert(db, "failovers", valid.failover({ failover_id, created_at, ...o }));
+  failover("fo_prompted_old", now - 91 * DAY);
+  failover("fo_prompted_89d", now - 89 * DAY);
+  failover("fo_at_90d", now - 90 * DAY);
+  failover("fo_dispatched_old", now - 120 * DAY, { status: "dispatched", to_harness: "codex", decided_by: "human_cli", decided_at: now - 100 * DAY });
+  failover("fo_decided_recent", now - 91 * DAY, { status: "held", decided_by: "human_remote", decided_via: "slack", decided_at: now - 80 * DAY });
+  failover("fo_recent", now - 60_000);
+
+  const r = pruneMissionControl(db, now);
+  assert.equal(r.remote_tokens, 3);
+  for (const [hash, kept] of [
+    ["tok_live", true], ["tok_expired_1h", true], ["tok_expired_23h", true], ["tok_expired_at_1d", true], ["tok_expired_25h", false],
+    ["tok_used_recent", true], ["tok_used_old", false], ["tok_retired_old", false],
+  ] as const) {
+    assert.equal(has(db, "remote_tokens", "token_hash", hash), kept, hash);
+  }
+  assert.equal(r.failovers, 2);
+  for (const [fid, kept] of [
+    ["fo_prompted_old", false], ["fo_prompted_89d", true], ["fo_at_90d", true], ["fo_dispatched_old", false], ["fo_decided_recent", true], ["fo_recent", true],
+  ] as const) {
+    assert.equal(has(db, "failovers", "failover_id", fid), kept, fid);
+  }
+  const again = pruneMissionControl(db, now);
+  assert.deepEqual([again.remote_tokens, again.failovers], [0, 0], "a second run removes nothing");
+  db.close();
+});
+
 test("pruneStale keeps its return shape, and the 30-second sweep runs pruneMissionControl beside it", () => {
   const db = openDb(tmpFile());
   assert.deepEqual(Object.keys(pruneStale(db, T0)), ["open_calls", "watermarks", "mcp_clients"]);
-  // PR 4 adds the external action ledger's counts (actions.ts expireActions) after the PR 1 and PR 2 rules.
+  // PR 4 adds the external action ledger's counts (actions.ts expireActions) after the PR 1 and PR 2 rules; PR 5 the
+  // queued notifications that expired (notify.ts expireNotifications), then the remote tokens and the failovers.
   assert.deepEqual(Object.keys(pruneMissionControl(db, T0)), [
     "audit_snapshots", "scope_modes", "notifications", "watches", "human_confirmations", "dispatches", "external_actions", "external_actions_expired",
+    "notifications_expired", "remote_tokens", "failovers",
   ]);
   insert(db, "notifications", valid.notification({ notif_id: "nt_sweep", status: "sent", created_at: T0 - 31 * DAY }));
   insert(db, "audit_snapshots", valid.snapshot({ snapshot_id: "au_sweep", window_key: "24h", created_at: T0 - 31 * DAY }));

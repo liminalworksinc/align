@@ -1,5 +1,5 @@
 // `align mission enable | disable | status` (PR 1), `align mission list | show | archive` and `align handoff` (PR 2),
-// and `align mission pass` (PR 3, served by locks-cli.ts missionPassCommand); failover comes in a later PR.
+// `align mission pass` (PR 3, served by locks-cli.ts missionPassCommand) and `align mission failover` (PR 5).
 //
 // Mission mode is the switch file <supervision home>/mission-mode.json (mission-mode.ts) plus Align's own MCP
 // registrations: enable rewrites every MCP registration that align supervise install made so it starts
@@ -25,35 +25,59 @@
 // (platform/clipboard.ts) instead of printing it. Everything stays in the supervision home: the workspace home is
 // never created.
 //
+// `align mission failover <mission id> [--to <harness>]` answers a stop Align recorded for the mission (its harness hit
+// a usage limit, or its provider kept returning errors) with "switch": engine/failover.ts reopenFailover finds the row
+// and decideFailover hands the mission's handoff to another harness through a dispatch port built here, in the CLI
+// process (cliFailoverDispatch). Anyone may run it; what it can do depends on who does:
+//   - Align's background service runs with active push: this process pushes nothing. The task is queued and the
+//     service wakes the session, so the same task never starts two turns. A worker session is started here only in
+//     this case (the person allowed that only while the service runs with --wake, and the service is what watches a
+//     worker's budget and end).
+//   - Otherwise a person at the terminal gets a push from this process, through the same checks align-d makes before
+//     every push (cliWakeGate), and the command waits until the push has ended.
+//   - Otherwise (an agent's shell) the task is only queued: the command gives an agent nothing align_delegate does
+//     not, and never the active push the person did not turn on.
+// `--auto on` lets Align make the switch with nobody asked, so it takes a person and a signed confirmation (confirmCli,
+// kind cli_override, command failover_auto_on, bound to the mission); `--auto off` tightens and needs nothing. The
+// failovers table and missions.auto_failover are written only through engine/failover.ts (D13).
+//
 // env is the supervision environment (supervisionEnv: ALIGN_HOME is the supervision home; HOME, CLAUDE_CONFIG_DIR,
 // CODEX_HOME, CURSOR_HOME, GEMINI_CLI_HOME and XDG_CONFIG_HOME locate the coding apps' files, as for install).
+import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { commandHelp } from "../commands/common.ts";
 import { hasTable, openDb, openDbReadOnly, stmt, type Db } from "./db/open.ts";
 import {
   approvalKeyWithoutPassphrase, bindConfirmation, confirmationCovers, confirmCli, confirmPreflight, newestBoundConfirmation, revokeBoundConfirmations, revokeConfirmation, KEY_WITHOUT_PASSPHRASE_TEXT, relaxWhat, v3ApprovalPort, v3ProofVerifier,
-  type ApprovalPort, type ProofVerifier,
+  type ApprovalPort, type ProofVerifier, type RelaxRequest,
 } from "./engine/confirm.ts";
+import { failoverDispatch, type FailoverDispatch, type SpawnDeps } from "./engine/dispatch.ts";
+import {
+  AUTO_FAILOVER_SPACING_MS, autoFailoverConfirmed, autoFailoverOn, decideFailover, FAILOVER_AUTO_COMMAND, failoverAutoBinding, failoverAutoSha256, FailoverError, HELD_BY_PERSON_TEXT,
+  reopenFailover, setAutoFailover,
+} from "./engine/failover.ts";
 import { buildHandoff, homeless, materializeHandoff, packetHome, readPacket, type HandoffPacketV1 } from "./engine/handoff.ts";
 import { harnessLabel } from "./engine/mailbox.ts";
-import { DEFERRED_DISPATCH_TTL_MS } from "./engine/mc-thresholds.ts";
+import { DEFERRED_DISPATCH_TTL_MS, PENDING_TTL_MS } from "./engine/mc-thresholds.ts";
 import { SPAWN_NEEDS_PUSH_TEXT, SPAWN_PUSH_STEPS_TEXT } from "./engine/dispatch.ts";
 import { effectiveVerifySource, verifySourceLabel } from "./engine/verify-gate.ts";
 import {
-  archiveMission, getMission, LIVE_STATUSES, listMissions, MISSION_ID, MISSION_LIVE_WINDOW_MS, missionForFolder, type MissionRow, type MissionSummary,
+  archiveMission, getMission, LIVE_STATUSES, listMissions, MISSION_ID, MISSION_LIVE_WINDOW_MS, missionForFolder, normalizeHarness, type MissionRow, type MissionSummary,
 } from "./engine/missions.ts";
+import type { WakeDeps, WakeGate } from "./engine/wake.ts";
 import { writeAtomic } from "./install/fsx.ts";
 import { installedServiceWake, mcpProfileStatus, planMcpProfile, type McpProfile, type McpProfilePlan, type RegistrationProfile } from "./install/unified.ts";
-import type { McIo } from "./mc-cli.ts";
-import { requirePersonFor } from "./mc-person.ts";
+import { parseOptions, type McIo, type ParsedOptions } from "./mc-cli.ts";
+import { PERSON_ONLY_HINT, personPresentIn, requirePersonFor } from "./mc-person.ts";
 import {
   MISSION_CONFIRM_TEXT, MISSION_ENABLE_COMMAND, missionEnableSha256, missionEnableTarget, missionModeFile, readMissionMode, setMissionMode, type MissionModeV1,
 } from "./mission-mode.ts";
 import { layout } from "./paths.ts";
 import type { ClipboardAdapter } from "./platform/clipboard.ts";
 import { displayModel } from "./spend/tiers.ts";
-import { DAY } from "./time.ts";
+import { DAY, HOUR } from "./time.ts";
 import { resolveRepo } from "./workstream.ts";
 
 /** Writes one file atomically; mode undefined keeps the file's current mode. Injectable for failure tests. */
@@ -90,12 +114,27 @@ export interface MissionDeps {
    * besides --allow-spawn (default installedServiceWake of the home; null: not known).
    */
   serviceWake?: () => boolean | null;
-  /** align mission pass: the platform (default process.platform; tests pass win32). */
+  /** align mission pass and failover --auto on: the platform (default process.platform; tests pass win32). */
   platform?: NodeJS.Platform;
+  /**
+   * align mission failover: how the task is handed over (default cliFailoverDispatch, built from the fields below).
+   * Null: nothing can hand it over here, so the switch fails with the engine's own sentence.
+   */
+  failoverDispatch?: FailoverDispatch | null;
+  /** align mission failover: GET /health of the background service, null when nothing answers (default daemonHealth of remote-cli.ts). */
+  serviceHealth?: (socket: string) => Promise<Record<string, unknown> | null>;
+  /** align mission failover: the push ports of this process (default realWakeDeps over the environment align-d gives its own). */
+  wake?: WakeDeps;
+  /** align mission failover: starts a worker session (default: the real one, loaded when a session is started); null never starts one. */
+  spawn?: SpawnDeps | null;
+  /** align mission failover: the workspace home whose stop and hold marks a push respects (default ~/.align, as align-d's default). */
+  workspaceHome?: string;
+  /** align mission failover: how long a push from this process may take (default CLI_PUSH_WAIT_MS; tests pass less). */
+  pushWaitMs?: number;
 }
 
 export const MISSION_USAGE = `usage: align mission enable | disable | status | list | show <mission id> | archive <mission id>
-       | pass <mission id> <1h..24h|off>
+       | pass <mission id> <1h..24h|off> | failover <mission id> [--to <harness>] | --auto on|off
 
   enable [--allow-spawn] [--allow-software-key]
                           turn mission mode on: Align's MCP registrations offer your coding apps the mission tools
@@ -115,13 +154,18 @@ export const MISSION_USAGE = `usage: align mission enable | disable | status | l
   pass <mission id> <1h..24h|off> [--allow-software-key]
                           a Mission Pass: under a gated lock, agents on that mission do local reversible work without
                           asking until it ends (a person only, confirmed with their approval key); off ends it now
+  failover <mission id> [--to <harness>]
+                          hand a mission whose coding app stopped on a usage limit, or on repeated provider errors,
+                          to another coding app now: the one you name (claude-code, codex, antigravity, cursor,
+                          gemini-cli or opencode), else the one Align suggested
+  failover <mission id> --auto on|off [--allow-software-key]
+                          on: let Align make that switch without asking, at most once in 6 hours per mission, while
+                          its background service runs with --wake (a person only, confirmed with their approval key;
+                          refused on Windows for now); off: Align asks you again
 
 A mission id is ms_ and 16 more characters; align mission list shows them. Coding sessions that are already open load
 an enable or disable when they restart.
 `;
-
-/** Subcommands later PRs add; in this build they are usage errors. */
-const LATER = new Set(["failover"]);
 
 /** What align mission show, align mission archive and align handoff print for an id the ledger does not hold. */
 export const UNKNOWN_MISSION = "No mission with that id. Run align mission list.";
@@ -358,8 +402,8 @@ export async function missionCommand(argv: readonly string[], env: NodeJS.Proces
     io.err(`align: ${message}\n\n${MISSION_USAGE}`);
     return 2;
   };
-  if (!sub) return usage("Name a mission command: enable, disable, status, list, show, archive or pass.");
-  if (LATER.has(sub)) return usage(`align mission ${sub} is not available in this build.`);
+  if (!sub) return usage("Name a mission command: enable, disable, status, list, show, archive, pass or failover.");
+  if (sub === "failover") return await failoverCommand(args, env, deps, io, usage);
   if (sub === "pass") {
     if (!args.length) return usage("align mission pass takes a mission id and a time from 1h to 24h, or off.");
     const { missionPassCommand } = await import("./locks-cli.ts");
@@ -853,6 +897,327 @@ function archiveCommand(sup: string, mission_id: string, now: number, io: McIo):
       ? `${plain(before.title)} (${mission_id}) was already archived.\n`
       : `Archived ${plain(before.title)} (${mission_id}). align mission list no longer shows it; align mission list --all still does. A new session on the same work brings it back.\n`);
     return 0;
+  } finally {
+    db.close();
+  }
+}
+
+// ---- align mission failover ------------------------------------------------------------------------------------------
+
+const FAILOVER_AUTO_LABEL = "align mission failover --auto on";
+/** What `align mission failover <id>` prints (exit 1) when the mission has no stop to answer. */
+export const NOTHING_TO_SWITCH_TEXT =
+  "Align recorded no stop for this mission in the last 24 hours that is still open: its coding app did not stop on a usage limit or provider errors, or its work was already handed over. Nothing was switched.";
+/** Added (stdout) to a switch made while nothing answers at the service's socket. */
+export const FAILOVER_SERVICE_DOWN_TEXT =
+  "Align's background service is not running, so a task that is still waiting is not delivered until it runs. Start it with `align supervise up`.";
+/**
+ * How long a push this command makes itself may take before the command stops waiting: listing the Claude Code
+ * sessions (10 s, tried twice) and a relay (45 s) fit, with room. A CLI process has no background to finish a push in.
+ */
+export const CLI_PUSH_WAIT_MS = 90_000;
+/** The harnesses align-d's dispatch tick pushes to (dispatch.ts PUSHABLE): for these a queued task is woken by the service. */
+const SERVICE_PUSHES_TO: ReadonlySet<string> = new Set(["claude-code", "codex", "opencode"]);
+/** A reservation that is never given: with it, this process queues a task and starts no push of its own. */
+const SERVICE_DELIVERS = Object.freeze({ beginWake: (): boolean => false, endWake: (): void => {} });
+
+/**
+ * The checks align-d makes before every push (daemon.ts wakeBlock), for a push this process makes: a session the
+ * person paused, one that waits for input, and one the workspace stopped or whose goal it holds, is never pushed.
+ * Nothing is written: the workspace home is only read.
+ */
+export async function cliWakeGate(home: string, workspaceHome: string): Promise<WakeGate> {
+  const [{ localPauseReason }, { latchDenyUncounted }] = await Promise.all([import("./pause.ts"), import("../hooks/handlers.ts")]);
+  return (target) => {
+    const { session_id, harness, status, cwd } = target;
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(session_id)) return "session id cannot be used for wake";
+    if (status === "paused" || localPauseReason(home, session_id)) return "session is paused";
+    if (status === "waiting_for_input") return "session is waiting for input";
+    if (harness === "claude-code" || harness === "codex" || harness === "antigravity" || harness === "cursor" || harness === "gemini-cli") {
+      try {
+        if (latchDenyUncounted(workspaceHome, harness, { session_id, cwd: cwd ?? undefined }, { record: false })) return "workspace stopped the session or held its goal";
+      } catch {
+        return "workspace stop and hold status could not be checked";
+      }
+    }
+    return null;
+  };
+}
+
+/** What the background service said about itself: it runs with active push, it runs without, or nothing answered. */
+export type ServiceState = "push" | "running" | "down";
+
+export interface CliDispatchOptions {
+  /** Whether a person runs the command: only then does this process push a task itself. */
+  person: boolean;
+  service: ServiceState;
+  workspaceHome: string;
+  wake?: WakeDeps;
+  spawn?: SpawnDeps | null;
+  waitMs?: number;
+}
+
+/**
+ * The dispatch port of `align mission failover` (the cases are at the top of this file). `env` is the supervision
+ * environment; the push ports get the environment align-d gives its own (the workspace home as ALIGN_HOME).
+ */
+export async function cliFailoverDispatch(home: string, env: NodeJS.ProcessEnv, o: CliDispatchOptions): Promise<FailoverDispatch> {
+  const servicePushes = o.service === "push";
+  if (!servicePushes && !o.person) return failoverDispatch({ wake: null, home, spawn: null });
+  const wake = o.wake ?? (await import("./engine/wake.ts")).realWakeDeps({ ...env, ALIGN_HOME: o.workspaceHome, ALIGN_SUPERVISION_HOME: home });
+  const gate = await cliWakeGate(home, o.workspaceHome);
+  if (!servicePushes) return failoverDispatch({ wake, home, gate, waitMs: o.waitMs ?? CLI_PUSH_WAIT_MS, spawn: null });
+  const inner = failoverDispatch({ wake, home, gate, delivery: SERVICE_DELIVERS, ...(o.spawn !== undefined ? { spawn: o.spawn } : {}) });
+  return async (db, input, at) => {
+    const r = await inner(db, input, at);
+    if (!r.ok || !r.session_id || !SERVICE_PUSHES_TO.has(input.harness)) return r;
+    // The wake rung was chosen and this process left the push to the service: say that, not that the wake failed.
+    const d = stmt(db, "SELECT rung, state FROM dispatches WHERE mission_id = ? AND target_session_id = ? AND created_at = ? ORDER BY dispatch_id DESC LIMIT 1")
+      .get(input.mission_id, r.session_id, at) as { rung: string; state: string } | undefined;
+    if (d?.rung !== "wake" || d.state !== "queued") return r;
+    return { ...r, note: `The task is queued for the idle ${harnessLabel(input.harness)} session, and Align's background service wakes it.` };
+  };
+}
+
+export { failoverAutoSha256 };
+
+/** The request `align mission failover <id> --auto on` asks the person to confirm. */
+export function failoverAutoRequest(mission: Pick<MissionRow, "mission_id" | "title">): RelaxRequest {
+  const title = plain(String(mission.title ?? "")).replace(/\s+/g, " ").trim().slice(0, 80);
+  return {
+    kind: "cli_override",
+    what: relaxWhat("cli_override", { command: FAILOVER_AUTO_COMMAND, target: mission.mission_id, sha256: failoverAutoSha256(mission.mission_id) }),
+    statement: `Let Align move this mission to another coding app without asking you? Mission: ${title || mission.mission_id}. `
+      + "When its coding app stops on a usage limit or on provider errors, Align hands the work to another of your coding apps on its own, and that app then uses your plan or credit there.",
+  };
+}
+
+class FailoverUsage extends Error {}
+
+const HARNESS_NAMES = "claude-code, codex, antigravity, cursor, gemini-cli or opencode";
+
+/** Open the ledger for a failover command that writes; a number is the exit code to return (already reported). */
+function failoverLedger(home: string, io: McIo): Db | number {
+  const file = layout(home).db;
+  if (!fs.existsSync(file)) {
+    io.err(`${UNKNOWN_MISSION}\n`);
+    return 2;
+  }
+  try {
+    return openDb(file);
+  } catch (err) {
+    io.err(`align mission failover: could not open the Align ledger at ${plain(file)} (${plain((err as Error).message)}).\n`);
+    return 1;
+  }
+}
+
+async function failoverCommand(args: readonly string[], env: NodeJS.ProcessEnv, deps: MissionDeps, io: McIo, usage: (message: string) => number): Promise<number> {
+  let p: ParsedOptions;
+  try {
+    p = parseOptions(args, { one: ["to", "auto"], flags: ["allow-software-key"] }, (message) => {
+      throw new FailoverUsage(message);
+    });
+  } catch (err) {
+    if (err instanceof FailoverUsage) return usage(err.message);
+    throw err;
+  }
+  if (p.pos.length !== 1) return usage("align mission failover takes one mission id, for example align mission failover ms_0123456789abcdef --to codex.");
+  const id = p.pos[0];
+  const auto = p.one.get("auto");
+  const to = p.one.get("to");
+  if (auto !== undefined && auto !== "on" && auto !== "off") return usage(`--auto takes on or off (got ${plain(auto).slice(0, 20)}).`);
+  if (auto !== undefined && to !== undefined) return usage("Give --to to switch now, or --auto to set the automatic switch, not both.");
+  if (p.flags.has("allow-software-key") && auto !== "on") return usage("--allow-software-key goes with --auto on.");
+  const target = to === undefined ? null : normalizeHarness(to);
+  if (to !== undefined && !target) return usage(`--to takes a coding app: ${HARNESS_NAMES} (got ${plain(to).slice(0, 40)}).`);
+  if (!MISSION_ID.test(id)) {
+    io.err(`${UNKNOWN_MISSION}\n`);
+    return 2;
+  }
+  const home = layout(env.ALIGN_HOME ? path.resolve(env.ALIGN_HOME) : undefined).home;
+  const now = (deps.now ?? Date.now)();
+  if (auto === "on") {
+    requirePersonFor(FAILOVER_AUTO_LABEL, env, deps.personPresent);
+    return await failoverAutoOn(home, id, env, deps, io, p.flags.has("allow-software-key"), now);
+  }
+  if (auto === "off") return failoverAutoOff(home, id, io, now);
+  return await failoverNow(home, id, target, env, deps, io, now);
+}
+
+/** A mission's name for a sentence: its title and id. */
+const missionName = (m: Pick<MissionRow, "mission_id" | "title">): string => `${plain(String(m.title ?? "")).trim().slice(0, 120) || "This mission"} (${m.mission_id})`;
+
+function failoverAutoOff(home: string, id: string, io: McIo, now: number): number {
+  const db = failoverLedger(home, io);
+  if (typeof db === "number") return db;
+  try {
+    const mission = getMission(db, id);
+    if (!mission) {
+      io.err(`${UNKNOWN_MISSION}\n`);
+      return 2;
+    }
+    const was = autoFailoverOn(db, id);
+    setAutoFailover(db, id, false, now);
+    // The approval goes with the switch: one given earlier never covers a flag that is set again later.
+    revokeBoundConfirmations(db, "cli_override", failoverAutoBinding(id));
+    io.out(was
+      ? `Automatic failover is off for ${missionName(mission)}. When its coding app stops on a usage limit, Align asks you before it switches.\n`
+      : `Automatic failover was already off for ${missionName(mission)}.\n`);
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * align mission failover <id> --auto on (D34): the person's signed confirmation, recorded and bound to
+ * "failover_auto_on:<mission id>" in the ledger, then the switch. Refused (not a person, Windows, no approval) before
+ * anything is written. A mission whose switch is already on needs no window.
+ */
+async function failoverAutoOn(home: string, id: string, env: NodeJS.ProcessEnv, deps: MissionDeps, io: McIo, allowSoftwareKey: boolean, now: number): Promise<number> {
+  // Read first, read-only: an unknown mission is said before any window, and a refused run upgrades no ledger.
+  const ro = readLedger(home, io, "mission failover");
+  if (ro === 1) return 1;
+  let mission: MissionRow | null = null;
+  let on = false;
+  if (ro) {
+    try {
+      mission = hasTable(ro, "missions") ? getMission(ro, id) : null;
+      on = !!mission && (ro.prepare("PRAGMA table_info(missions)").all() as { name: string }[]).some((c) => c.name === "auto_failover") && autoFailoverOn(ro, id);
+    } finally {
+      ro.close();
+    }
+  }
+  if (!mission) {
+    io.err(`${UNKNOWN_MISSION}\n`);
+    return 2;
+  }
+  const ownVerifier = deps.verifier ? null : v3ProofVerifier(home, deps.now ? { now: deps.now } : {});
+  const verifier = deps.verifier ?? ownVerifier!;
+  try {
+    // "Already on" only when the approval stands behind the flag (verify on read): a flag some program set, or one
+    // whose approval is gone, is confirmed now like a switch that is off.
+    if (on) {
+      const check = openDbReadOnly(layout(home).db);
+      let confirmed = false;
+      try {
+        confirmed = !!check && autoFailoverConfirmed(check, verifier, id);
+      } finally {
+        check?.close();
+      }
+      if (confirmed) {
+        io.out(`Automatic failover is already on for ${missionName(mission)}.\n`);
+        return 0;
+      }
+    }
+    const port = deps.approvalPort ?? v3ApprovalPort(env, { allowSoftwareKey, ...(deps.platform ? { platform: deps.platform } : {}), ...(deps.now ? { now: deps.now } : {}) });
+    const request = failoverAutoRequest(mission);
+    confirmPreflight(env, port, request);
+    const db = failoverLedger(home, io);
+    if (typeof db === "number") return db;
+    try {
+      const proof = await confirmCli(env, port, db, verifier, request, now, deps.clock ?? Date.now);
+      if (!bindConfirmation(db, proof, failoverAutoBinding(id), now)) {
+        io.err("align: Automatic failover was not changed. That approval was already used. Run the command again.\n");
+        return 1;
+      }
+      if (!setAutoFailover(db, id, true, now)) {
+        io.err(`${UNKNOWN_MISSION}\n`);
+        return 2;
+      }
+    } finally {
+      db.close();
+    }
+    io.out(`Automatic failover is on for ${missionName(mission)}. When its coding app stops on a usage limit or on provider errors, Align hands the work to another coding app without asking, at most once in ${Math.round(AUTO_FAILOVER_SPACING_MS / HOUR)} hours.\n`
+      + `It does so only while Align's background service runs with --wake; without it, Align still asks you. Turn it off with align mission failover ${id} --auto off.\n`);
+    return 0;
+  } finally {
+    ownVerifier?.close();
+  }
+}
+
+/** What the background service at this home's socket says about itself. */
+async function serviceState(home: string, deps: MissionDeps): Promise<ServiceState> {
+  let health: Record<string, unknown> | null = null;
+  try {
+    health = await (deps.serviceHealth ?? (await import("./remote-cli.ts")).daemonHealth)(layout(home).socket);
+  } catch {
+    health = null;
+  }
+  if (!health || typeof health !== "object") return "down";
+  return health.wake !== null && typeof health.wake === "object" ? "push" : "running";
+}
+
+/** align mission failover <id> [--to <harness>]: answer the mission's open stop with a switch, now. */
+async function failoverNow(home: string, id: string, to: string | null, env: NodeJS.ProcessEnv, deps: MissionDeps, io: McIo, now: number): Promise<number> {
+  const db = failoverLedger(home, io);
+  if (typeof db === "number") return db;
+  try {
+    const mission = getMission(db, id);
+    if (!mission) {
+      io.err(`${UNKNOWN_MISSION}\n`);
+      return 2;
+    }
+    // Looked at before anything is written: a target that is the harness that stopped is the caller's to fix, and
+    // must not leave a reopened stop behind.
+    const person = personPresentIn(env, deps.personPresent);
+    const newest = stmt(db, "SELECT from_harness, status FROM failovers WHERE mission_id = ? AND created_at > ? ORDER BY created_at DESC, failover_id DESC LIMIT 1")
+      .get(id, now - PENDING_TTL_MS) as { from_harness: string; status: string } | undefined;
+    if (!newest || newest.status === "dispatched") {
+      io.err(`align: ${NOTHING_TO_SWITCH_TEXT} To move it yourself, run align handoff ${id} and give the result to a session of the other coding app.\n`);
+      return 1;
+    }
+    if (to && (normalizeHarness(newest.from_harness) ?? newest.from_harness) === to) {
+      io.err(`align: ${harnessLabel(to)} is the coding app that stopped. Name another one with --to.\n`);
+      return 2;
+    }
+    // Hold is the person's answer. A session's shell cannot turn it back into a switch.
+    if (!person && newest.status === "held") {
+      io.err(`align: ${HELD_BY_PERSON_TEXT} ${PERSON_ONLY_HINT}\n`);
+      return 1;
+    }
+    const row = reopenFailover(db, id, now, person);
+    if (!row) {
+      io.err(`align: ${NOTHING_TO_SWITCH_TEXT}\n`);
+      return 1;
+    }
+    const service = await serviceState(home, deps);
+    const dispatch = deps.failoverDispatch !== undefined
+      ? deps.failoverDispatch
+      : await cliFailoverDispatch(home, env, {
+        person, service, workspaceHome: deps.workspaceHome ?? path.join(env.HOME || os.homedir(), ".align"),
+        ...(deps.wake ? { wake: deps.wake } : {}), ...(deps.spawn !== undefined ? { spawn: deps.spawn } : {}), ...(deps.pushWaitMs !== undefined ? { waitMs: deps.pushWaitMs } : {}),
+      });
+    if (person && service !== "push" && deps.failoverDispatch === undefined) io.out(`Handing ${missionName(mission)} over. Waking a session can take up to a minute.\n`);
+    let decided;
+    try {
+      // Written from the path taken (D3): a person's terminal, or an agent's shell (no person decided).
+      decided = await decideFailover(db, row.failover_id, { decision: "failover", by: person ? "human_cli" : "agent_cli", ...(to ? { to } : {}) }, dispatch, now);
+    } catch (err) {
+      if (!(err instanceof FailoverError)) throw err;
+      io.err(`align: ${sentence(plain(err.message))}\n`);
+      return err.code === "unknown_harness" || err.code === "same_harness" ? 2 : 1;
+    }
+    const note = sentence(plain(String(decided.note ?? "")).replace(/\s+/g, " ").trim());
+    // Someone else answered this stop between the look and the decision (the phone, or the automatic switch).
+    const elsewhere = decided.decided_by !== (person ? "human_cli" : null) || decided.decided_at !== now;
+    const from = harnessLabel(decided.from_harness);
+    if (decided.status === "dispatched") {
+      const dest = decided.to_harness ? harnessLabel(decided.to_harness) : "another coding app";
+      io.out(`${elsewhere ? "This stop was already answered. " : ""}${missionName(mission)}: handed from ${from} to ${dest}.${note ? ` ${note}` : ""}\n`);
+      if (!elsewhere && service === "down") io.out(`${FAILOVER_SERVICE_DOWN_TEXT}\n`);
+      return 0;
+    }
+    if (decided.status === "no_target") {
+      io.err(`align: ${note || "Align found no other coding app to switch to."}${to ? "" : " Name one with --to <harness>."}\n`);
+      return 1;
+    }
+    if (decided.status === "held") {
+      io.err(`align: This stop was already answered with Hold. ${note}\n`);
+      return 1;
+    }
+    io.err(`align: ${missionName(mission)} was not handed over. ${note}\n`);
+    return 1;
   } finally {
     db.close();
   }

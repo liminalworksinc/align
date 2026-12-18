@@ -175,6 +175,9 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
                                pause-all pauses coding sessions; align pause pauses Align's own review requests;
                                resume-all needs a person and their approval key
                                On Windows call on and pause-all are refused, because nothing could end them there yet
+  align fleet quiet-hours <HH:MM>-<HH:MM>|off
+                               local hours (a range may cross midnight) when Align shows no desktop notice of medium or
+                               low importance; high ones always show; only a person can set them or turn them off
   align approve-action <held send id> [--allow-software-key]
                                approve one held send (ea_...) so the agent can make the same call again, once (a person
                                only, with their approval key)
@@ -203,6 +206,23 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
                                remove the lane's folder and keep its branch; --force (a folder with changes) needs a
                                person and their approval key; under a lock that holds local git commands (design-only,
                                or gated with no passing check) even a plain drop needs a person
+  align watch add --pid <n> | --pr <n> [--auto-heal] [--heal-session <id>] | --ci <run> | --session <id> [--idle]
+             | --file <path> [--regex <r> | --contains <text>]
+             [--repo <owner/name>] [--label <text>] [--ttl 2h] [--notify desktop,terminal,slack] [--mission <mission id>]
+                               tell you when a process exits, a pull request or CI run changes, a file changes or
+                               shows a text, or a session finishes; Align's background service checks it with no
+                               model call; --auto-heal sends a failed check's log to a session so it can fix it (a
+                               person only, with their approval key; refused on Windows for now)
+  align watch list [--all] [--json] | cancel <watch id> [--allow-software-key]
+                               the watches and when each was last checked; a watch a person set, and one Align keeps
+                               on a cloud VM or a notebook, can only be cancelled by a person, with their approval key
+  align remote slack setup --channel <id> --allow <user-id>[,<user-id>] [--allow-software-key] | status | test | off [--forget]
+                               get alerts and approve held sends from Slack, using a Slack app you create (setup: a
+                               person only, with their approval key; it is refused on Windows for now)
+  align mission failover <mission id> [--to <harness>] | --auto on|off [--allow-software-key]
+                               hand a mission whose coding app stopped on a usage limit or on repeated provider
+                               errors to another coding app now, or let Align make that switch without asking
+                               (--auto on: a person only, with their approval key; refused on Windows for now)
 
 <session> is a local id, a native session id prefix, or "latest".`;
 
@@ -222,28 +242,7 @@ export function commandHelp(cmd: string): string {
   return [...linesOut, ...(linesOut.some((l) => l.includes("<session")) ? ["", SESSION_FOOTNOTE] : [])].join("\n");
 }
 
-/**
- * The node binary hooks should call. process.execPath is fully resolved (for Homebrew, a versioned Cellar path that
- * disappears on `brew upgrade`), so prefer the first `node` on PATH that resolves to the same binary.
- */
-export function stableNodePath(env: NodeJS.ProcessEnv): string {
-  let real = process.execPath;
-  try {
-    real = fs.realpathSync(process.execPath);
-  } catch {
-    /* keep execPath */
-  }
-  for (const dir of (env.PATH || "").split(path.delimiter)) {
-    if (!dir) continue;
-    const cand = path.join(dir, "node");
-    try {
-      if (fs.realpathSync(cand) === real) return cand;
-    } catch {
-      /* not here */
-    }
-  }
-  return process.execPath;
-}
+export { stableNodePath } from "../shared/node-path.ts";
 
 export function prepare(ctx: Ctx): void {
   ingestSpool(ctx);

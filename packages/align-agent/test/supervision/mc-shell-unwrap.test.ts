@@ -361,6 +361,9 @@ test("v3 gate programs(): wrapped executors and wrapped own commands are seen, n
     ["python3 -c \"import os; os.system('align fleet call off')\"", "align fleet call off"],
     ["align mode --scope repo unrestricted", "align mode unrestricted"],
     ["align remote slack setup --channel C0SYNTH", "align remote slack setup"],
+    ["script -q /dev/null align mission failover ms_0000aaaa0000aaaa --auto on", "align mission failover --auto on"],
+    ["script -q /dev/null env -u CLAUDECODE align watch add --pr 12 --repo sample-org/app --auto-heal", "align watch add --auto-heal"],
+    ["unbuffer align watch --ci 4242 --auto-heal", "align watch add --auto-heal"],
     // The v3 commands are still found, wrapped too.
     ["script -q /dev/null align v3 on", "align v3 on"],
     ["unbuffer align on", "align on"],
@@ -369,6 +372,7 @@ test("v3 gate programs(): wrapped executors and wrapped own commands are seen, n
   for (const cmd of [
     "align mode design-only", "align mode status", "align mission pass ms_0000aaaa0000aaaa off", "align mission pass status",
     "align mission disable", "align boundary list", "align fleet call on", "align fleet pause-all", "align remote slack status",
+    "align mission failover ms_0000aaaa0000aaaa --auto off", "align mission failover ms_0000aaaa0000aaaa --to codex",
     "unbuffer align mission status", "echo align mode off", "git commit -m 'align mode off'",
   ]) {
     assert.equal(ownCommand(cmd), null, cmd);

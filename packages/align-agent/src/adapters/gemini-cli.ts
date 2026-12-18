@@ -12,7 +12,7 @@ import {
   stripMatcherGroupHooks,
   walkFiles,
 } from "./shared/config-editor.ts";
-import { shellQuote } from "./shared/hook-wire.ts";
+import { hookCommand } from "./shared/command-hooks.ts";
 import { probeToDoctorCheck, runSyntheticHookProbe } from "./shared/probe.ts";
 import type {
   AdapterDoctorContext,
@@ -42,7 +42,7 @@ const GEMINI_HANDLER_NAMES: Readonly<Record<string, string>> = {
 };
 
 export function geminiHookCommand(nodePath: string, hookJs: string, event: string): string {
-  return `${shellQuote(nodePath)} ${shellQuote(hookJs)} gemini-cli ${event}`;
+  return hookCommand(nodePath, hookJs, "gemini-cli", event);
 }
 
 export interface GeminiMeterState {

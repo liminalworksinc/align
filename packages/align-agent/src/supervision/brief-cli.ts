@@ -4,6 +4,7 @@ import http from "node:http";
 import { readRecord, alignHomeFor } from "./install/install.ts";
 import { DEFAULT_PORT } from "./version.ts";
 import { endpointName, requestOptions, type Endpoint } from "./endpoint.ts";
+import { harnessLabel } from "./engine/mailbox.ts";
 import { ago } from "./engine/status.ts";
 
 function post(port: Endpoint, body: unknown, sid: string | null): Promise<{ sid: string | null; result: unknown }> {
@@ -82,7 +83,20 @@ const money = (n: number) => `$${n.toFixed(2)}`;
 const short = (s: string, n: number) => (s.length > n ? s.slice(0, n - 3) + "..." : s);
 const hhmm = (isoTs: string) => new Date(isoTs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
-function attentionLine(a: any): string {
+/**
+ * The words for a session whose provider refuses it (detectors.ts quotaOrOverload): the same words the failover
+ * notice uses, with the reset time in local time when the log gave one that is still ahead.
+ */
+function providerLine(d: any, now: number): string {
+  const app = typeof d.harness === "string" && d.harness ? harnessLabel(d.harness) : "The coding app";
+  if (d.reason !== "usage_limit") return `${app} keeps failing with provider errors (${Number(d.failures) || 2} in the last 10m)`;
+  const at = typeof d.resets_at === "string" ? Date.parse(d.resets_at) : Number.NaN;
+  if (!Number.isFinite(at) || at <= now) return `${app} reached its usage limit`;
+  const day = new Date(at).toDateString() === new Date(now).toDateString() ? "" : ` on ${new Date(at).toLocaleDateString([], { month: "short", day: "numeric" })}`;
+  return `${app} reached its usage limit, resets at ${hhmm(d.resets_at)}${day}`;
+}
+
+function attentionLine(a: any, now: number): string {
   const who = a.session_id ?? (a.sessions ? a.sessions.join(" + ") : "");
   const d = a.detail ?? {};
   const what =
@@ -94,6 +108,7 @@ function attentionLine(a: any): string {
     a.type === "stalled_session" ? `${d.reason === "tool_call_open" ? `tool call open ${d.minutes}m (${d.oldest_tool ?? "tool"})` : `interrupt undelivered ${d.minutes}m`}` :
     a.type === "promote_to_asset" ? `${d.steers_7d} steers in 7d${d.project_id ? ` to ${d.project_id}` : ""}: ${d.hint}` :
     a.type === "spend_spike" ? (d.reason === "session_30m_over_threshold" ? `${money(d.peak_30m_usd)} in 30m` : `span ${money(d.cost_usd)} vs median ${money(d.median_usd)}`) :
+    a.type === "quota_or_overload" ? providerLine(d, now) :
     JSON.stringify(d);
   return `  ${a.severity === "high" ? "HIGH" : a.severity === "medium" ? "med " : "low "}  ${a.type.padEnd(19)} ${short(who, 24).padEnd(24)} ${what}`;
 }
@@ -121,7 +136,8 @@ export function renderBrief(b: any): string {
   }
   if (b.attention) {
     out.push("", b.attention.length ? "Needs attention" : "Needs attention: nothing");
-    for (const a of b.attention) out.push(attentionLine(a));
+    const now = Date.parse(b.generated_at ?? b.window.to);
+    for (const a of b.attention) out.push(attentionLine(a, Number.isFinite(now) ? now : Date.now()));
     if (b.attention_more) out.push(`  (+ ${Object.entries(b.attention_more).map(([k, v]) => `${v} more ${k}`).join(", ")})`);
   }
   if (b.workstreams) {

@@ -459,8 +459,9 @@ test("on Windows the hold notification says it cannot be approved there yet and 
   const row = hold(db, MC_T0, { platform: "win32" });
   const [n] = notifications(db);
   assert.match(n.body, /Align cannot take your approval on Windows yet/);
-  // No command this build does not have (the phone remote arrives in PR 5), and no terminal approval (no key there).
-  assert.doesNotMatch(n.body, /align remote|from your phone/);
+  // No phone approval is promised (D21: the phone remote runs in align-d, which does not run on Windows yet, and
+  // align remote slack setup is refused there), and no terminal approval (no key there).
+  assert.doesNotMatch(n.body, /align remote|phone|Slack/i);
   assert.doesNotMatch(n.body, /align approve-action/);
   assert.match(n.body, new RegExp(`align deny-action ${row.action_id}`));
   db.close();

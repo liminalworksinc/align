@@ -466,14 +466,14 @@ test("a worker that ends unlinked is spawn_failed; one whose edits its settings 
   const d = one(db, "SELECT state, spawn_pid FROM dispatches WHERE dispatch_id = 'dp_00000000000000e1'");
   assert.deepEqual({ ...d }, { state: "spawn_failed", spawn_pid: null });
   assert.ok(logs.some((l) => l.includes("before Align saw its session")));
-  const n = rows(db, "SELECT severity, title, body FROM notifications WHERE dedupe_key = 'dispatch_no_edit:dp_00000000000000e1'");
+  const n = rows(db, "SELECT severity, title, body FROM notifications WHERE dedupe_key = 'dispatch_no_edit:dp_00000000000000e1' AND channel = 'terminal'");
   assert.equal(n.length, 1);
   assert.equal(n[0].severity, "medium");
   assert.equal(n[0].title, `relay-exit: ${WORKER_NO_EDIT_TEXT}`);
   assert.match(n[0].body, /lane dl-0a1b2c3d was refused file edits by its own settings/);
   assert.equal(fs.existsSync(out1), false, "the output file is removed");
   // The person hears that a worker ended before it started, and its lane is free for the next delegate.
-  const early = rows(db, "SELECT severity, title, body FROM notifications WHERE dedupe_key = 'dispatch_spawn_failed:dp_00000000000000e1'");
+  const early = rows(db, "SELECT severity, title, body FROM notifications WHERE dedupe_key = 'dispatch_spawn_failed:dp_00000000000000e1' AND channel = 'terminal'");
   assert.equal(early.length, 1);
   assert.equal(early[0].severity, "medium");
   assert.equal(early[0].title, "relay-exit: a worker Align started ended early");
@@ -514,7 +514,7 @@ test("reapSpawned at align-d's start: a worker whose process is gone is recorded
   assert.deepEqual(st("dp_00000000000000f4"), { state: "spawned", spawn_pid: 7004 }, "older than the budget window: not read");
   assert.deepEqual(st("dp_00000000000000f5"), { state: "linked", spawn_pid: null });
   assert.ok(logs.some((l) => l.includes("dispatch dp_00000000000000f1: its worker (pid 7001) is no longer running")));
-  assert.equal(rows(db, "SELECT 1 FROM notifications WHERE dedupe_key = 'dispatch_spawn_failed:dp_00000000000000f1'").length, 1);
+  assert.equal(rows(db, "SELECT 1 FROM notifications WHERE dedupe_key = 'dispatch_spawn_failed:dp_00000000000000f1' AND channel = 'terminal'").length, 1);
   assert.equal(spawnCapReason(db, mission_id, now), null, "the ended workers no longer hold the live places");
   assert.equal(reapSpawned(db, sup, now, () => {}, (pid) => pid === 7003), 0, "nothing left to record");
 });

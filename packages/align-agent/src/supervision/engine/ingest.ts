@@ -18,16 +18,17 @@ import { anchoredNogitCwd, resolveRepo, workstreamId } from "../workstream.ts";
 import { commandPrefix, gitSubcommands, isTestCommand, isVerifyCommand, judgeCheck } from "./commands.ts";
 import { recordOutcome } from "./outcomes.ts";
 import { isCodeFile } from "./codefiles.ts";
-import { compactEvent, markWaste } from "./compactor.ts";
+import { compactEvent, hasLaterSpan, markWaste } from "./compactor.ts";
 import { checkGuardrails, recordHits, type CheckResult } from "./guardrails.ts";
 import { bumpEvent, detectCollision } from "./rollup.ts";
-import { foldStartedFor } from "./maintenance.ts";
+import { copyStartFields, foldStartedFor, terminalForLateStart } from "./maintenance.ts";
 import { reopenArchived, resolveMission } from "./missions.ts";
 import { laneWorkstreamFor } from "./lanes.ts";
 import { bloatTokens, breakerSafely, checkContextBloat, updateBreakers } from "./breakers.ts";
 import { recordActionResult } from "./actions.ts";
 import { classifyEvent } from "./outbound.ts";
 import { afterVerifyIngest, missionVerifyInfo, verifyTail } from "./verify-gate.ts";
+import { registerLeases } from "./leases.ts";
 
 export type EventKind = "file_edit" | "file_read" | "shell" | "mcp" | "git" | "search" | "subagent_spawn" | "model_step" | "steer_delivered" | "control";
 export type EventStatus = "started" | "ok" | "error" | "denied" | "unconfirmed";
@@ -62,6 +63,13 @@ export interface ExecEventInput {
   transcript_path?: string | null;
   /** The tool's output text, when known: feeds outcome tails and commit milestones (never stored whole). */
   output?: string | null;
+  /**
+   * True for a row that reports something about the session and is not something the session did: a transcript line
+   * that says the provider refused its last call, read after the turn ended. The row is stored as any other, and the
+   * session's liveness is left as it is: an idle or ended session stays so, its last activity time does not move, and
+   * an archived mission is not reopened.
+   */
+  report?: boolean;
 }
 
 export interface IngestResult {
@@ -81,6 +89,7 @@ const TARGET_MAX_BYTES = 1024;
 const NO_GUARDRAIL_KINDS = new Set(["model_step", "steer_delivered", "control"]);
 
 interface SessionRow {
+  last_active_at: number;
   session_id: string;
   repo_root: string | null;
   git_branch: string | null;
@@ -130,7 +139,7 @@ function sessionWorkstream(db: Db, existing: SessionRow | undefined, repo_root: 
 }
 
 /** Create or refresh the session row and return the effective repo context for this event. */
-export function touchSession(db: Db, ev: ExecEventInput, ts: number, now = Date.now()): SessionRow {
+export function touchSession(db: Db, ev: ExecEventInput, ts: number, now = Date.now()): SessionRow & { historical?: boolean } {
   const existing = stmt(db, "SELECT * FROM sessions WHERE session_id = ?").get(ev.session_id) as SessionRow | undefined;
   let repo_root = ev.repo_root ?? null;
   let git_branch = ev.git_branch ?? null;
@@ -148,6 +157,20 @@ export function touchSession(db: Db, ev: ExecEventInput, ts: number, now = Date.
   }
   const moved = !existing || existing.repo_root !== repo_root || existing.git_branch !== git_branch;
   const workstream_id = sessionWorkstream(db, existing, repo_root, git_branch, cwd, moved);
+  // Keep late activity and provider reports under their own workspace without
+  // moving the live session, joining a mission or waking an idle session.
+  if (existing && (ev.report || ts < existing.last_active_at)) {
+    return {
+      ...existing, repo_root, git_branch, workstream_id,
+      // A prompt or proxy update can advance last_active_at ahead of an
+      // otherwise chronological stream of tool events in this workspace.
+      historical: ev.report || moved || existing.status !== "active" || hasLaterSpan(db, ev.session_id, ts),
+      cwd: moved ? ev.cwd ?? repo_root : cwd,
+      model: ev.model ?? existing.model,
+      mission_id: moved ? null : existing.mission_id,
+      current_steering_id: moved ? null : existing.current_steering_id,
+    };
+  }
   // The mission is resolved only for a new session, one without a mission yet, or one whose repository or branch
   // changed. Otherwise this adds no query and no file read.
   const needMission = moved || existing?.mission_id == null;
@@ -156,17 +179,19 @@ export function touchSession(db: Db, ev: ExecEventInput, ts: number, now = Date.
     : (existing?.mission_id ?? null);
   // New live work on a mission the person archived brings it back to the list: a session that joins it, or one of its
   // sessions that resumes after going idle. History read later (an old event) does not.
-  if (mission_id && isRecent(ts, now)) {
+  const live = !ev.report && isRecent(ts, now);
+  if (mission_id && live) {
     const joined = needMission && mission_id !== (existing?.mission_id ?? null);
     const resumed = !!existing && (existing.status === "idle" || existing.status === "ended");
     if (joined || resumed) reopenArchived(db, mission_id, now);
   }
   if (!existing) {
+    const status = live ? "active" : "idle";
     stmt(db,
       `INSERT INTO sessions (session_id, harness, capture_tier, repo_root, git_branch, workstream_id, cwd, model, transcript_path, current_steering_id, status, started_at, last_active_at, mission_id)
        VALUES (?,?,?,?,?,?,?,?,?,?,?, ?, ?, ?)`,
-    ).run(ev.session_id, ev.harness, ev.capture_tier ?? "native", repo_root, git_branch, workstream_id, cwd, ev.model ?? null, ev.transcript_path ?? null, ev.steering_snapshot_id ?? null, isRecent(ts, now) ? "active" : "idle", ts, ts, mission_id);
-    return { session_id: ev.session_id, repo_root, git_branch, workstream_id, cwd, model: ev.model ?? null, current_steering_id: ev.steering_snapshot_id ?? null, status: "active", mission_id };
+    ).run(ev.session_id, ev.harness, ev.capture_tier ?? "native", repo_root, git_branch, workstream_id, cwd, ev.model ?? null, ev.transcript_path ?? null, ev.steering_snapshot_id ?? null, status, ts, ts, mission_id);
+    return { session_id: ev.session_id, repo_root, git_branch, workstream_id, cwd, model: ev.model ?? null, current_steering_id: ev.steering_snapshot_id ?? null, status, last_active_at: ts, mission_id, historical: ev.report };
   }
   stmt(db,
     `UPDATE sessions SET repo_root = ?, git_branch = ?, workstream_id = ?, cwd = ?, model = COALESCE(?, model),
@@ -175,8 +200,12 @@ export function touchSession(db: Db, ev: ExecEventInput, ts: number, now = Date.
        status = CASE WHEN status IN ('idle','ended') AND ? THEN 'active' ELSE status END,
        mission_id = CASE WHEN ? THEN ? ELSE mission_id END
      WHERE session_id = ?`,
-  ).run(repo_root, git_branch, workstream_id, cwd, ev.model ?? null, ev.transcript_path ?? null, ts, isRecent(ts, now) ? 1 : 0, isRecent(ts, now) ? 1 : 0, needMission ? 1 : 0, mission_id, ev.session_id);
-  return { ...existing, repo_root, git_branch, workstream_id, cwd, model: ev.model ?? existing.model, mission_id };
+  ).run(repo_root, git_branch, workstream_id, cwd, ev.model ?? null, ev.transcript_path ?? null, ts, live ? 1 : 0, live ? 1 : 0, needMission ? 1 : 0, mission_id, ev.session_id);
+  return {
+    ...existing, repo_root, git_branch, workstream_id, cwd, model: ev.model ?? existing.model, mission_id,
+    last_active_at: ts,
+    status: live && (existing.status === "idle" || existing.status === "ended") ? "active" : existing.status,
+  };
 }
 
 /** Scrub and bound the event target: commands can carry tokens, and paths can be absurdly long. */
@@ -198,8 +227,10 @@ export function recentEditCount(db: Db, session_id: string, target: string, sinc
 
 function detectSpin(db: Db, session_id: string, kind: string, status: string, target: string | null, ts: number): string | null {
   if ((kind === "shell" || kind === "git") && status === "error") {
-    const rows = stmt(db, "SELECT status, cmd_prefix FROM exec_events WHERE session_id = ? AND kind IN ('shell','git') AND status IN ('ok','error') ORDER BY event_id DESC LIMIT 20")
-      .all(session_id) as { status: string; cmd_prefix: string | null }[];
+    const rows = stmt(db,
+      `SELECT status, cmd_prefix FROM exec_events WHERE session_id = ? AND ts <= ?
+       AND kind IN ('shell','git') AND status IN ('ok','error') ORDER BY ts DESC, event_id DESC LIMIT 20`,
+    ).all(session_id, ts) as { status: string; cmd_prefix: string | null }[];
     const prefix = rows[0]?.cmd_prefix;
     if (!prefix) return null;
     let n = 0;
@@ -224,6 +255,7 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
   return tx(db, () => {
     const ts = toMs(ev.ts, now);
     const session = touchSession(db, ev, ts, now);
+    const historical = session.historical === true;
     const target = cleanTarget(ev.target);
     const isCommand = ev.kind === "shell" || ev.kind === "git";
     // Classify from the full command: the stored target is cut at 1 KB, which can sever a heredoc from its terminator.
@@ -242,15 +274,9 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
 
     // A terminal event for a call we saw start is a completion: it closes the open call and is not re-checked
     // against guardrails (the started event already was).
-    let completion = false;
-    if (ev.call_id) {
-      if (ev.status === "started") {
-        // event_id is patched below once known.
-        stmt(db, "INSERT OR REPLACE INTO open_calls (session_id, call_id, event_id, ts) VALUES (?,?,0,?)").run(ev.session_id, ev.call_id, ts);
-      } else {
-        completion = Number(stmt(db, "DELETE FROM open_calls WHERE session_id = ? AND call_id = ?").run(ev.session_id, ev.call_id).changes) > 0;
-      }
-    }
+    const completion = !!ev.call_id && ev.status !== "started" && Number(
+      stmt(db, "DELETE FROM open_calls WHERE session_id = ? AND call_id = ? AND ts <= ?").run(ev.session_id, ev.call_id, ts).changes,
+    ) > 0;
 
     const checkInput = {
       session_id: ev.session_id, workstream_id: session.workstream_id, repo_root: session.repo_root, harness: ev.harness,
@@ -258,10 +284,27 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
     };
     const guardrail = !completion && !NO_GUARDRAIL_KINDS.has(ev.kind) ? checkGuardrails(db, checkInput) : null;
 
+    // A delayed start can fill gaps in an existing completion. Its guardrail
+    // decision still runs above. The original call already owns the span,
+    // guardrail observations, breaker accounting and rollup.
+    if (historical && ev.call_id && ev.status === "started") {
+      const terminal = terminalForLateStart(db, { ...checkInput, ts, call_id: ev.call_id, subagent_id: ev.subagent_id ?? null });
+      if (terminal) {
+        copyStartFields(db, {
+          ts, args_redacted: redactArgs(ev.args), file_hash_before: ev.file_hash_before ?? null,
+          subagent_id: ev.subagent_id ?? null, tool_name: ev.tool_name ?? null,
+        }, terminal);
+        return {
+          event_id: terminal.event_id, span_id: terminal.span_id, session_id: ev.session_id,
+          workstream_id: session.workstream_id, repo_root: session.repo_root, guardrail, spin: null,
+        };
+      }
+    }
+
     const span_id = compactEvent(db, {
       ts, session_id: ev.session_id, harness: ev.harness, workstream_id: session.workstream_id, repo_root: session.repo_root,
       git_branch: session.git_branch, steering_snapshot_id: steering, kind: ev.kind, target, status, cmd_prefix, is_test,
-    });
+    }, historical);
 
     const res = stmt(db,
         `INSERT INTO exec_events (ts, session_id, subagent_id, harness, workstream_id, repo_root, git_branch, steering_snapshot_id, span_id, call_id,
@@ -280,7 +323,10 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
       );
     const event_id = Number(res.lastInsertRowid);
     if (ev.call_id && ev.status === "started") {
-      stmt(db, "UPDATE open_calls SET event_id = ? WHERE session_id = ? AND call_id = ?").run(event_id, ev.session_id, ev.call_id);
+      stmt(db, `INSERT INTO open_calls (session_id, call_id, event_id, ts) VALUES (?,?,?,?)
+        ON CONFLICT(session_id, call_id) DO UPDATE SET event_id = excluded.event_id, ts = excluded.ts
+        WHERE excluded.ts >= open_calls.ts`)
+        .run(ev.session_id, ev.call_id, event_id, ts);
     } else if (ev.call_id) {
       // One row per call: the started row of this call is folded into this terminal row.
       foldStartedFor(db, ev.session_id, ev.call_id, { event_id, ts });
@@ -295,7 +341,7 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
     detectCollision(db, rollupRow);
 
     const spin = detectSpin(db, ev.session_id, ev.kind, status, target, ts);
-    if (spin) markWaste(db, ev.session_id, spin);
+    if (spin && !historical) markWaste(db, ev.session_id, spin);
     // Circuit breakers (B4.4): live edits and shell commands only. A breaker fault never undoes the event.
     if ((ev.kind === "file_edit" || ev.kind === "shell") && isRecent(ts, now)) {
       breakerSafely(db, () => updateBreakers(db, { session_id: ev.session_id, kind: ev.kind, status, target, full, completion, ts, repo_root: session.repo_root }, now));
@@ -305,6 +351,12 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
       afterIngestSafely(db, "ledger", () => afterIngestLedger(db, ev, { ts, mission_id: session.mission_id, cwd: ev.cwd ?? session.cwd }));
       if (isCommand) {
         afterIngestSafely(db, "verify", () => afterVerifyIngest(db, { session_id: ev.session_id, workstream_id: session.workstream_id, event_id, kind: ev.kind, status, ts }, now));
+        // Cloud VM and Colab leases (PR 5 task 8): a live command that created one registers its watch with the event.
+        // registerLeases gets the event as it came in (its target is the whole command, not the stored 1 KB), returns
+        // before any SQL for a command that names neither, and checks kind, status and the 30-minute live window itself.
+        // The event id names the stored row, which now holds how long the call ran (its started row was folded in
+        // above): a lease is stamped with the time its command started, not the time it was read.
+        afterIngestSafely(db, "leases", () => registerLeases(db, ev, now, event_id));
       }
     }
 

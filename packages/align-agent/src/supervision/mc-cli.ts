@@ -9,7 +9,8 @@
 // of align sent: src/cli.ts sends `align sent` or `align receipt` here as "sent" (actions-cli.ts sentCommand) when
 // sentLedgerFlags finds a ledger flag (--external, --mission, --window, --pending), so `sent` is not in MC_COMMANDS.
 // Plain `align sent` and every v3 flag stay the v3 receipt; with v3 off it first prints sentLedgerHint on stderr when
-// the ledger holds sends.
+// the ledger holds sends. PR 5 adds align watch (watch-cli.ts), align remote (remote-cli.ts) and align mission
+// failover (routed by mission-cli.ts).
 
 /** Where a command writes: whole chunks of text, newlines included. */
 export interface McIo {
@@ -18,7 +19,7 @@ export interface McIo {
 }
 
 export const MC_COMMANDS: ReadonlySet<string> = new Set([
-  "audit", "clean", "mission", "handoff", "focus", "mode", "boundary", "fleet", "approve-action", "deny-action", "lane",
+  "audit", "clean", "mission", "handoff", "focus", "mode", "boundary", "fleet", "approve-action", "deny-action", "lane", "watch", "remote",
 ]);
 
 /** The options that select the External Action Ledger view of `align sent` (D23). */
@@ -37,14 +38,77 @@ export function sentLedgerFlags(args: readonly string[]): boolean {
   return false;
 }
 
+/** Command-line words split by parseOptions: positionals, single-value options and flags, by bare name. */
+export interface ParsedOptions {
+  pos: string[];
+  one: Map<string, string>;
+  flags: Set<string>;
+}
+
+/**
+ * Split a command's words the way the Mission Control commands read them: a word that starts with "-" (other than "-"
+ * itself) is an option, with one or two dashes; an option in `spec.one` takes `=value` or the next word as its value,
+ * whatever that word is; one in `spec.flags` takes none. An unknown option, a repeat, a missing value or a value on a
+ * flag calls `fail` with one sentence (the caller makes it a usage error). Pure: this module imports nothing.
+ */
+export function parseOptions(args: readonly string[], spec: { one?: readonly string[]; flags?: readonly string[] }, fail: (message: string) => never): ParsedOptions {
+  const out: ParsedOptions = { pos: [], one: new Map(), flags: new Set() };
+  const shown = (a: string): string => a.replace(/[\p{Cc}\p{Cf}]/gu, "").slice(0, 40);
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (!a.startsWith("-") || a === "-") {
+      out.pos.push(a);
+      continue;
+    }
+    const eq = a.indexOf("=");
+    const name = (eq > 0 ? a.slice(0, eq) : a).replace(/^--?/, "");
+    const inline = eq > 0 ? a.slice(eq + 1) : undefined;
+    if (spec.flags?.includes(name)) {
+      if (inline !== undefined) fail(`--${name} takes no value.`);
+      if (out.flags.has(name)) fail(`--${name} was given twice.`);
+      out.flags.add(name);
+      continue;
+    }
+    if (!spec.one?.includes(name)) fail(`Unknown option ${shown(a)}.`);
+    let value = inline;
+    if (value === undefined) {
+      if (i + 1 >= args.length) fail(`--${name} needs a value.`);
+      value = args[++i];
+    }
+    if (out.one.has(name)) fail(`--${name} was given twice.`);
+    out.one.set(name, value);
+  }
+  return out;
+}
+
 const defaultIo: McIo = { out: (t) => process.stdout.write(t), err: (t) => process.stderr.write(t) };
+
+/** What the supervision environment no longer says, for the commands that need it. */
+export interface McOptions {
+  /**
+   * The workspace agent's home (the caller's own ALIGN_HOME, default ~/.align). supervisionEnv replaces ALIGN_HOME with
+   * the supervision home, so a command that reads the workspace's stops and holds before it pushes to a session
+   * (align mission failover) is given the real one here, as align-d is (supervision/cli.ts).
+   */
+  workspaceHome?: string;
+}
+
+/**
+ * Run one Mission Control command as the real CLI does: `parentEnv` is the caller's own environment. The command gets
+ * the supervision environment (supervisionEnv), and the workspace home is read from `parentEnv` before that
+ * environment replaces ALIGN_HOME. Everything is imported here, on use.
+ */
+export async function mcMain(cmd: string, argv: readonly string[], parentEnv: NodeJS.ProcessEnv, io: McIo = defaultIo): Promise<number> {
+  const [{ supervisionEnv }, { resolvePaths }, path] = await Promise.all([import("./cli.ts"), import("../paths.ts"), import("node:path")]);
+  return mcCommand(cmd, argv, supervisionEnv(parentEnv), io, { workspaceHome: path.resolve(resolvePaths(parentEnv).alignHome) });
+}
 
 /**
  * Run one Mission Control command with the supervision environment (supervisionEnv: ALIGN_HOME is the supervision
  * home). Returns the exit code. A command that stops with McStop (for example the person check) prints
  * "align: <message> <hint>" on stderr and returns its code; any other error is thrown to the caller.
  */
-export async function mcCommand(cmd: string, argv: readonly string[], env: NodeJS.ProcessEnv, io: McIo = defaultIo): Promise<number> {
+export async function mcCommand(cmd: string, argv: readonly string[], env: NodeJS.ProcessEnv, io: McIo = defaultIo, opts: McOptions = {}): Promise<number> {
   try {
     switch (cmd) {
       case "audit": {
@@ -57,7 +121,7 @@ export async function mcCommand(cmd: string, argv: readonly string[], env: NodeJ
       }
       case "mission": {
         const { missionCommand } = await import("./mission-cli.ts");
-        return await missionCommand(argv, env, { io });
+        return await missionCommand(argv, env, { io, ...(opts.workspaceHome ? { workspaceHome: opts.workspaceHome } : {}) });
       }
       case "handoff": {
         const { handoffCommand } = await import("./mission-cli.ts");
@@ -74,6 +138,14 @@ export async function mcCommand(cmd: string, argv: readonly string[], env: NodeJ
       case "sent": {
         const { sentCommand } = await import("./actions-cli.ts");
         return await sentCommand(argv, env, { io });
+      }
+      case "watch": {
+        const { watchCommand } = await import("./watch-cli.ts");
+        return await watchCommand(argv, env, { out: (t) => io.out(t), err: (t) => io.err(t) });
+      }
+      case "remote": {
+        const { remoteCommand } = await import("./remote-cli.ts");
+        return await remoteCommand(argv, env, { out: (t) => io.out(t), err: (t) => io.err(t) });
       }
       case "mode":
       case "boundary":

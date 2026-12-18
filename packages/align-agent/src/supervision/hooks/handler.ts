@@ -767,6 +767,9 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
     case "stop_failure": {
       ensureSession(db, input, now);
       ingestEvent(db, { ts: now, session_id: input.session_id, harness: input.harness, kind: "control", tool_name: "StopFailure", target: "turn", status: "error", error: input.error }, now);
+      // The turn ended, in an error: the session waits at its prompt as after any stop (no Stop hook follows this
+      // one), so it is marked idle and its open calls end. A subagent's failure does not end its parent's turn.
+      if (!input.agent_id) markIdle(db, input.session_id, now);
       return ok();
     }
     case "notification": {

@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import type { Db } from "../../src/supervision/db/open.ts";
 import { pruneMissionControl } from "../../src/supervision/engine/compactor.ts";
 import {
-  callerSession, clearDispatchMemory, DEFERRED_MAX_PAGES, DEFERRED_MAX_PER_TICK, DEFERRED_PAGE, delegate, dispatchTick, peerMessagesSent, REPUSH_INTERVAL_MS,
+  callerSession, clearDispatchMemory, DEFERRED_MAX_PAGES, DEFERRED_MAX_PER_TICK, DEFERRED_PAGE, delegate, dispatchTick, peerMessagesSent, provenCaller, REPUSH_INTERVAL_MS,
   REQUESTED_MODEL_MAX_CHARS, resolveTargets, steerMission, steerSessions, STEER_FANOUT_IDLE_MS, WORK_PACKET_MAX_CHARS, workPacket,
 } from "../../src/supervision/engine/dispatch.ts";
 import { buildHandoff, HANDOFF_DIRECTIVE, HANDOFF_HEADER, readPacket, refreshPackets } from "../../src/supervision/engine/handoff.ts";
@@ -605,6 +605,47 @@ test("the caller is found from a folder inside its own, and only its own session
   session(db, m2, "cx-b", "codex", "active", { last_active_at: T - 50_000 });
   const d2 = await delegate(db, { mission_id: m2.id, harness: "codex", task: "Run the relay suite (synthetic).", from_harness: "codex", from_cwd: m2.repo }, { wake: null, home: HOME_ARG }, T);
   assert.equal(d2.target_session_id, "cx-b", "the other session in the caller's folder is not taken for the caller");
+});
+
+test("provenCaller: the one live session of the harness whose hook recorded an unfinished call to the tool, and nothing a caller only claims", () => {
+  const { db } = tmpDb();
+  const m = mission(db);
+  session(db, m, "cc-a", "claude-code", "active", { last_active_at: T - 1000 });
+  session(db, m, "cc-b", "claude-code", "active", { last_active_at: T - 500 });
+  session(db, m, "cx-a", "codex", "active", { last_active_at: T - 500 });
+  const claude = { harness: "claude-code", cwd: m.repo };
+  // No hook row: the folder guess names a session (callerSession), and proves none.
+  assert.equal(callerSession(db, claude, T), "cc-b");
+  assert.equal(provenCaller(db, claude, "align_watch", T), null);
+  // A call to another Align tool proves nothing for align_watch, though it does single out the caller for the guess.
+  callingAlign(db, m, "cc-a", T - 900, "align_steer");
+  assert.equal(callerSession(db, claude, T), "cc-a");
+  assert.equal(provenCaller(db, claude, "align_watch", T), null);
+  // The session's hook recorded an align_watch call: it is the caller, for its own harness only, whatever folder is claimed.
+  callingAlign(db, m, "cc-a", T - 800, "align_watch");
+  assert.equal(provenCaller(db, claude, "align_watch", T), "cc-a");
+  assert.equal(provenCaller(db, { harness: "claude", cwd: "/synthetic/elsewhere" }, "align_watch", T), "cc-a");
+  assert.equal(provenCaller(db, { harness: "codex", cwd: m.repo }, "align_watch", T), null, "another harness");
+  assert.equal(provenCaller(db, { cwd: m.repo }, "align_watch", T), null, "no harness");
+  assert.equal(provenCaller(db, undefined, "align_watch", T), null);
+  // An align_watch call also tells the folder guess which session calls.
+  assert.equal(callerSession(db, claude, T), "cc-a");
+  // A client that checked in as another session than the one in the call is not believed; the same session is.
+  assert.equal(provenCaller(db, { ...claude, session_id: "cc-b" }, "align_watch", T), null);
+  assert.equal(provenCaller(db, { ...claude, session_id: "cc-a" }, "align_watch", T), "cc-a");
+  // Later than 2 minutes after the call started, it is no longer this call (the session itself was active since).
+  db.prepare("UPDATE sessions SET last_active_at = ? WHERE session_id = 'cc-a'").run(T);
+  assert.equal(provenCaller(db, claude, "align_watch", T - 800 + 2 * MIN), "cc-a");
+  assert.equal(provenCaller(db, claude, "align_watch", T - 800 + 2 * MIN + 1), null);
+  // A second session in the same call: Align cannot tell which one this request is.
+  callingAlign(db, m, "cc-b", T - 400, "align_watch");
+  assert.equal(provenCaller(db, claude, "align_watch", T), null);
+  // A session that is not live does not count, so the other one is the only caller again.
+  db.prepare("UPDATE sessions SET status = 'ended' WHERE session_id = 'cc-b'").run();
+  assert.equal(provenCaller(db, claude, "align_watch", T), "cc-a");
+  // A finished call is not a call in progress.
+  db.prepare("UPDATE exec_events SET status = 'ok' WHERE session_id = 'cc-a' AND target = 'align/align_watch'").run();
+  assert.equal(provenCaller(db, claude, "align_watch", T), null);
 });
 
 test("a deferred task reaches a session in the caller's folder that is not the caller, never the caller itself", async () => {

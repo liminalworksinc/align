@@ -1,0 +1,491 @@
+// align-d with the Mission Control worker wired in (src/supervision/daemon.ts, PLAN PR 5 task 9): the worker starts
+// only when it is given ports, /health reports its counts and the state of the remote transport, the daemon's proof
+// verifier also accepts this process's own remote proofs, close() ends the transports, and POST /remote/test is the
+// one remote route. Slack is a fake (mc-support/fake-slack.ts). Every home, token, workspace, channel, user, key and
+// held send in this file is SYNTHETIC (temporary folders under /tmp/align-mc-*); nothing connects to a host.
+import "./mc-support/no-network.ts";
+import { assertNoShimRun, mcChildEnv } from "./mc-support/no-network.ts";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { REMOTE_TEST_BUSY_TEXT, REMOTE_TEST_SPACING_MS, REMOTE_TEST_TOO_SOON_TEXT, startDaemon } from "../../src/supervision/daemon.ts";
+import { openDbReadOnly } from "../../src/supervision/db/open.ts";
+import { relaxWhat } from "../../src/supervision/engine/confirm.ts";
+import { guardVerifier } from "../../src/supervision/engine/mission-guard.ts";
+import { writeSlackConfig, type SlackConfig } from "../../src/supervision/remote/config.ts";
+import { slackFactory, slackTransport } from "../../src/supervision/remote/slack.ts";
+import { TEST_RECEIVED_TEXT } from "../../src/supervision/remote/remote-text.ts";
+import { consumeToken, newTokenKey, remoteProof } from "../../src/supervision/remote/tokens.ts";
+import type { RemoteDecisionEvent, RemoteSet, RemoteTransportFactory } from "../../src/supervision/remote/transport.ts";
+import { REMOTE_NOT_CONNECTED_TEXT, REMOTE_NOT_SET_UP_TEXT, REMOTE_TEST_POSTED_TEXT, type MissionControlHealth, type MissionControlPorts } from "../../src/supervision/workers/watchdog.ts";
+import { fakePorts } from "./mc-support/fake-ports.ts";
+import { APP_TOKEN, APPROVER, BOT_TOKEN, CHANNEL, FIRST_TS, STRANGER, TEAM, fakeSlack, never, pressEnvelope, readCard, slackConfig, slackSummary, type FakeSlack } from "./mc-support/fake-slack.ts";
+import { setUpSlackAsPerson } from "./mc-support/slack-setup.ts";
+
+const posixOnly = { skip: process.platform === "win32" ? "private sockets need POSIX (no Windows runner)" : false };
+
+interface Answer { status: number; body: any }
+
+/** One request over the private socket, with the whole answer. */
+function call(socketPath: string, method: string, p: string, headers: Record<string, string> = {}): Promise<Answer> {
+  const data = method === "POST" ? "{}" : "";
+  return new Promise((resolve, reject) => {
+    const req = http.request({ socketPath, method, path: p, headers: { ...(data ? { "content-type": "application/json", "content-length": Buffer.byteLength(data) } : {}), ...headers } }, (res) => {
+      let raw = "";
+      res.setEncoding("utf8");
+      res.on("data", (c: string) => (raw += c));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body: raw ? JSON.parse(raw) : null }));
+    });
+    req.on("error", reject);
+    req.end(data);
+  });
+}
+
+/** One GET over loopback TCP. */
+function get(port: number, p: string): Promise<Answer> {
+  return new Promise((resolve, reject) => {
+    http.get({ host: "127.0.0.1", port, path: p }, (res) => {
+      let raw = "";
+      res.setEncoding("utf8");
+      res.on("data", (c: string) => (raw += c));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body: raw ? JSON.parse(raw) : null }));
+    }).on("error", reject);
+  });
+}
+
+/** A temporary root under /tmp (the macOS sun_path limit), removed when the test ends. */
+function tempRoot(t: { after(fn: () => unknown): void }): string {
+  const root = fs.realpathSync(fs.mkdtempSync("/tmp/align-mc-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+/** A random source that never touches the system: call n of seed s gives the first bytes of sha256("synthetic:s:n"). */
+function counterBytes(seed: number): (n: number) => Buffer {
+  let calls = 0;
+  return (n) => {
+    calls += 1;
+    return Buffer.from(createHash("sha256").update(`synthetic:${seed}:${calls}`).digest().subarray(0, n));
+  };
+}
+
+/**
+ * Slack set up for the supervision home `home` the way a person does it (the settings file names their approval, which
+ * the align-d started next pins and accepts), and a remote factory over a fake Slack that reads that file and counts
+ * how often align-d asked for the settings. Call it before startDaemon.
+ */
+async function slackPorts(home: string, slack: FakeSlack, over: Partial<MissionControlPorts> = {}): Promise<{ ports: MissionControlPorts; factoryCalls: () => number; cfg: SlackConfig }> {
+  const cfg = await setUpSlackAsPerson(home);
+  const read = slackFactory(slack.deps);
+  let calls = 0;
+  const remote: RemoteTransportFactory = (h) => {
+    calls += 1;
+    return read(h);
+  };
+  return { ports: fakePorts({ remote, ...over }), factoryCalls: () => calls, cfg };
+}
+
+const PRIVATE = { workers: false, privateSocket: true, wake: null, steering: true } as const;
+
+test("with Mission Control ports, /health reports the worker and one Slack entry, and align-d's verifier accepts this boot's remote proofs", posixOnly, async (t) => {
+  const root = tempRoot(t);
+  const d = await startDaemon({ home: path.join(root, "sup"), ...PRIVATE, missionControl: fakePorts({ randomBytes: counterBytes(11) }) });
+  const joined = d.ctx.verifier;
+  try {
+    assert.equal(guardVerifier(), joined, "the mission guard reads a retried send's approval with the same verifier");
+    assert.notEqual(joined, d.ctx.lockWatch.verifier, "the lock watch keeps the pinned verifier alone");
+    const health = (await call(d.socketPath!, "GET", "/health")).body;
+    const mc = health.mission_control as MissionControlHealth;
+    assert.ok(mc && typeof mc === "object");
+    assert.equal(mc.watches_active, 0);
+    assert.deepEqual(mc.remote, [{ kind: "slack", state: "off", last_connected_at: null, last_error: null, reconnects: 0 }]);
+    assert.deepEqual([mc.github, mc.cloud, mc.desktop, mc.probes_in_flight], ["off", "off", false, 0]);
+    assert.equal(d.ctx.missionControl!.health().remote[0].state, "off");
+
+    // The key align-d made at this start, rebuilt here from the same synthetic bytes.
+    const key = newTokenKey(counterBytes(11));
+    const proofFor = (what: string, k = key) => remoteProof(k, { what, transport: "slack", actor_id: APPROVER, team_id: TEAM, message_ref: `${CHANNEL}:${FIRST_TS}`, token_hash: "a".repeat(64), decided_at: Date.now() });
+    const send = relaxWhat("action_approve", { action_id: "ea_0123456789ab", payload_sha256: "b".repeat(64) });
+    const pass = relaxWhat("mission_pass", { mission_id: "ms_0123456789abcdef", until: Date.now() + 3_600_000 });
+    assert.equal(d.ctx.verifier.covers(send, proofFor(send)), true);
+    assert.equal(d.ctx.verifier.covers(pass, proofFor(pass)), true);
+    assert.equal(d.ctx.verifier.covers(send, proofFor(pass)), false, "a proof stands only for what it names");
+    assert.equal(d.ctx.verifier.covers(send, proofFor(send, newTokenKey(counterBytes(12)))), false, "another process's key proves nothing here");
+    const removal = relaxWhat("boundary_remove", { boundary_id: "bd_synthetic_1" });
+    assert.equal(d.ctx.verifier.covers(removal, proofFor(removal)), false, "a remote proof never removes a boundary");
+    assert.ok(d.ctx.verifier.deviceId()?.includes(`remote:${key.id}`));
+  } finally {
+    await d.close();
+  }
+  assert.notEqual(guardVerifier(), joined, "close() takes the verifier of this process off the mission guard");
+});
+
+test("without Mission Control ports nothing starts: /health says null, the verifier is the pinned one alone, and /remote/test does not exist", posixOnly, async (t) => {
+  for (const missionControl of [undefined, false] as const) {
+    const root = tempRoot(t);
+    const d = await startDaemon({ home: path.join(root, "sup"), ...PRIVATE, ...(missionControl === undefined ? {} : { missionControl }) });
+    try {
+      const health = (await call(d.socketPath!, "GET", "/health")).body;
+      assert.equal(health.ok, true);
+      assert.equal(health.mission_control, null);
+      assert.equal(d.ctx.missionControl, null);
+      assert.equal(d.ctx.verifier, d.ctx.lockWatch.verifier, "no remote verifier is joined in");
+      const key = newTokenKey(counterBytes(11));
+      const send = relaxWhat("action_approve", { action_id: "ea_0123456789ab", payload_sha256: "b".repeat(64) });
+      assert.equal(d.ctx.verifier.covers(send, remoteProof(key, { what: send, transport: "slack", actor_id: APPROVER, team_id: TEAM, message_ref: `${CHANNEL}:${FIRST_TS}`, token_hash: "a".repeat(64), decided_at: Date.now() })), false);
+      assert.equal((await call(d.socketPath!, "POST", "/remote/test")).status, 404);
+      assert.equal(d.ctx.db.prepare("SELECT COUNT(*) AS n FROM remote_tokens").get()!.n, 0);
+    } finally {
+      await d.close();
+    }
+  }
+});
+
+test("a remote factory is asked once at start, its transport connects through align-d, and /health carries no token, id or path", posixOnly, async (t) => {
+  const root = tempRoot(t);
+  const slack = fakeSlack();
+  const { ports, factoryCalls } = await slackPorts(path.join(root, "sup"), slack);
+  const d = await startDaemon({ home: path.join(root, "sup"), ...PRIVATE, missionControl: ports });
+  try {
+    assert.equal(factoryCalls(), 1);
+    await slack.flush();
+    assert.equal(slack.calls("apps.connections.open").length, 1);
+    assert.equal((await call(d.socketPath!, "GET", "/health")).body.mission_control.remote[0].state, "connecting");
+    slack.socket().hello();
+    const res = await call(d.socketPath!, "GET", "/health");
+    const remote = res.body.mission_control.remote;
+    assert.deepEqual([remote.length, remote[0].kind, remote[0].state, remote[0].last_error, remote[0].reconnects], [1, "slack", "connected", null, 0]);
+    const text = JSON.stringify(res.body.mission_control);
+    for (const secret of [APP_TOKEN, BOT_TOKEN, "xapp-", "xoxb-", TEAM, CHANNEL, APPROVER, root, "ticket"]) assert.ok(!text.includes(secret), `${secret} in /health`);
+    // First setup: the list of approvers went from nobody to one person, which is put in front of the person.
+    const notices = d.ctx.db.prepare("SELECT title, channel, severity FROM notifications").all().map((r) => ({ ...r }));
+    assert.deepEqual(notices, [{ title: "Slack approvers changed", channel: "desktop", severity: "high" }, { title: "Slack approvers changed", channel: "terminal", severity: "high" }]);
+  } finally {
+    await d.close();
+  }
+  assert.equal(slack.socket().closedBy !== null, true, "close() ended the connection");
+  assert.equal(slack.pending().length, 0);
+});
+
+test("close() resolves while a transport is still connecting, with its request aborted and no timer left", posixOnly, async (t) => {
+  const root = tempRoot(t);
+  const slack = fakeSlack();
+  slack.answer("apps.connections.open", never);
+  // A transport is used only next to settings the person confirmed.
+  const cfg = await setUpSlackAsPerson(path.join(root, "sup"));
+  const transport = slackTransport(cfg, slack.deps);
+  let disconnects = 0;
+  let disconnected = false;
+  const watched = {
+    kind: transport.kind,
+    connect: () => transport.connect(),
+    disconnect: async () => {
+      disconnects += 1;
+      await transport.disconnect();
+      // A turn of the event loop later: close() must still be waiting for this.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      disconnected = true;
+    },
+    sendAlert: transport.sendAlert.bind(transport),
+    sendApprovalCard: transport.sendApprovalCard.bind(transport),
+    onDecision: transport.onDecision.bind(transport),
+    status: () => transport.status(),
+    resolve: transport.resolve.bind(transport),
+  };
+  const remote: RemoteTransportFactory = () => ({ transports: [watched], config: [slackSummary(cfg)], mtimeKey: "synthetic:connecting" });
+  /** Timers that would keep this process alive (align-d's own are unref'd, so they are not counted). */
+  const timeouts = (): number => process.getActiveResourcesInfo().filter((r) => r === "Timeout").length;
+  const timeoutsBefore = timeouts();
+  const d = await startDaemon({ home: path.join(root, "sup"), ...PRIVATE, missionControl: fakePorts({ remote }) });
+  let closed = false;
+  try {
+    await slack.flush();
+    assert.equal(transport.status().state, "connecting");
+    assert.equal(slack.pending().length, 1, "the pending request's time limit");
+    assert.equal(slack.sockets.length, 0);
+    await d.close();
+    closed = true;
+  } finally {
+    if (!closed) await d.close();
+  }
+  assert.deepEqual([disconnects, disconnected], [1, true], "close() waited for the disconnect");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.ok(timeouts() <= timeoutsBefore, "close() leaves no timer behind");
+  assert.deepEqual([transport.status().state, slack.pending().length, slack.sockets.length], ["off", 0, 0]);
+  assert.equal(slack.calls("apps.connections.open")[0].aborted, true);
+});
+
+test("POST /remote/test: refused with a browser Origin, posts one test card, and is limited to one posted card a minute", posixOnly, async (t) => {
+  const root = tempRoot(t);
+  const slack = fakeSlack();
+  const { ports } = await slackPorts(path.join(root, "sup"), slack, { randomBytes: counterBytes(21) });
+  const d = await startDaemon({ home: path.join(root, "sup"), ...PRIVATE, missionControl: ports });
+  try {
+    await slack.flush();
+    const socket = d.socketPath!;
+    // Not connected yet: the answer says so, no card is posted, and the call does not use up the minute.
+    const early = await call(socket, "POST", "/remote/test");
+    assert.deepEqual([early.status, early.body], [200, { ok: false, result: REMOTE_NOT_CONNECTED_TEXT }]);
+    assert.equal(slack.calls("chat.postMessage").length, 0);
+    slack.socket().hello();
+    const browser = await call(socket, "POST", "/remote/test", { origin: "http://example.test" });
+    assert.deepEqual([browser.status, browser.body], [403, { error: "browser origin not allowed" }]);
+    assert.equal(slack.calls("chat.postMessage").length, 0, "a refused call posts nothing and does not use up the minute");
+    assert.equal((await call(socket, "GET", "/remote/test")).status, 405);
+    assert.equal((await call(socket, "POST", "/remote/test/extra")).status, 404);
+
+    // Right after the call that posted nothing: this one posts the card.
+    const first = await call(socket, "POST", "/remote/test");
+    assert.deepEqual([first.status, first.body], [200, { ok: true, result: REMOTE_TEST_POSTED_TEXT }]);
+    const posts = slack.calls("chat.postMessage");
+    assert.equal(posts.length, 1);
+    const card = readCard(posts[0]);
+    assert.deepEqual([card.header, card.block_id, card.buttons.length], ["Align test card", "test", 1]);
+    const stored = d.ctx.db.prepare("SELECT action_kind, action_id, message_ref, consumed_at FROM remote_tokens").all().map((r) => ({ ...r }));
+    assert.deepEqual(stored, [{ action_kind: "test", action_id: "test", message_ref: `${CHANNEL}:${FIRST_TS}`, consumed_at: null }]);
+
+    const second = await call(socket, "POST", "/remote/test");
+    assert.deepEqual([second.status, second.body], [429, { error: REMOTE_TEST_TOO_SOON_TEXT }]);
+    assert.equal(REMOTE_TEST_TOO_SOON_TEXT, "A test card was posted less than a minute ago. Try again in a minute.");
+    assert.equal(slack.calls("chat.postMessage").length, 1);
+    assert.equal(REMOTE_TEST_SPACING_MS, 60_000);
+
+    // One key per start: the worker made the card's token with the key align-d's verifier was joined with. A press
+    // on a button the card does not offer gets past the MAC check under that key and under no other, and spends nothing.
+    const key = newTokenKey(counterBytes(21));
+    assert.ok(d.ctx.verifier.deviceId()?.includes(`remote:${key.id}`));
+    const press: RemoteDecisionEvent = {
+      transport: "slack", actor_id: APPROVER, action_id: "test", approval_token: card.token, decision: "deny", received_at: Date.now(), team_id: TEAM, message_ref: `${CHANNEL}:${FIRST_TS}`,
+    };
+    assert.deepEqual([consumeToken(d.ctx.db, key, press, Date.now()).ok, (consumeToken(d.ctx.db, key, press, Date.now()) as { why?: string }).why], [false, "decision_not_allowed"]);
+    assert.equal((consumeToken(d.ctx.db, newTokenKey(counterBytes(22)), press, Date.now()) as { why?: string }).why, "bad_mac");
+
+    // The whole way through this align-d: Slack delivers the press over the socket, the approver is on the list the
+    // factory gave, the token is spent and the card is replaced by the result line.
+    slack.socket().message(pressEnvelope({ envelope_id: "e-daemon-1", button: "approve", token: card.token, action_id: "test" }));
+    for (let i = 0; i < 50 && slack.calls("chat.update").length === 0; i++) await slack.flush();
+    const update = slack.calls("chat.update");
+    assert.equal(update.length, 1);
+    assert.deepEqual((update[0].json!.blocks as { text: { text: string } }[]).map((b) => b.text.text), [TEST_RECEIVED_TEXT]);
+    const spent = d.ctx.db.prepare("SELECT consumed_by, decision FROM remote_tokens").all().map((r) => ({ ...r }));
+    assert.deepEqual(spent, [{ consumed_by: APPROVER, decision: "approve" }]);
+    // Someone who is not an approver presses a copy of the button: nothing, and one notice is queued (desktop and badge).
+    slack.socket().message(pressEnvelope({ envelope_id: "e-daemon-2", button: "approve", token: card.token, action_id: "test", user: STRANGER }));
+    await slack.flush();
+    assert.equal(slack.calls("chat.update").length, 1);
+    assert.deepEqual(d.ctx.db.prepare("SELECT channel FROM notifications WHERE dedupe_key = 'remote:refused:slack' ORDER BY channel").all().map((r) => r.channel), ["desktop", "terminal"]);
+  } finally {
+    await d.close();
+  }
+
+  // With no remote transport set up the call still answers, with a sentence and no card.
+  const bare = await startDaemon({ home: path.join(tempRoot(t), "sup"), ...PRIVATE, missionControl: fakePorts() });
+  try {
+    const res = await call(bare.socketPath!, "POST", "/remote/test");
+    assert.deepEqual([res.status, res.body], [200, { ok: false, result: REMOTE_NOT_SET_UP_TEXT }]);
+  } finally {
+    await bare.close();
+  }
+});
+
+test("a test right after setup finds the new settings at once, and a call that posted no card does not start the minute", { ...posixOnly, timeout: 30_000 }, async (t) => {
+  const root = tempRoot(t);
+  const home = path.join(root, "sup");
+  const slack = fakeSlack();
+  const d = await startDaemon({ home, ...PRIVATE, missionControl: fakePorts({ remote: slackFactory(slack.deps) }) });
+  try {
+    const socket = d.socketPath!;
+    const none = await call(socket, "POST", "/remote/test");
+    assert.deepEqual([none.status, none.body], [200, { ok: false, result: REMOTE_NOT_SET_UP_TEXT }]);
+
+    // The person finishes `align remote slack setup` and runs the test a moment later, long before the service's
+    // 30 second timer reads the settings again. The service reads them for the test: it is connecting, not "not set up".
+    // (No pin file is written for it: this align-d is running, and pins the first approval key it sees itself.)
+    await setUpSlackAsPerson(home, { pin: false });
+    const connecting = await call(socket, "POST", "/remote/test");
+    assert.deepEqual([connecting.status, connecting.body], [200, { ok: false, result: REMOTE_NOT_CONNECTED_TEXT }]);
+    await slack.flush();
+    assert.equal(slack.calls("apps.connections.open").length, 1, "the test call itself made align-d pick the settings up");
+    slack.socket().hello();
+
+    // Two calls at once: one card. The other is told a card is being posted (or, if it came after, that one just was).
+    // Slack answers a post only when the test says so. Every answer still owed is given in `finally`, so a failed check
+    // here ends the test with its message and leaves no request open.
+    const owed: ((v: unknown) => void)[] = [];
+    const postedOk = { ok: true, channel: CHANNEL, ts: FIRST_TS };
+    slack.answer("chat.postMessage", () => new Promise((resolve) => { owed.push(resolve); }));
+    try {
+      const a = call(socket, "POST", "/remote/test");
+      a.catch(() => undefined);
+      for (let i = 0; i < 50 && slack.calls("chat.postMessage").length === 0; i++) await slack.flush();
+      assert.equal(slack.calls("chat.postMessage").length, 1);
+      // The second call is started, not awaited: were it let through it would post a second card, whose answer is
+      // owed like the first. Wait until it is answered or that second card appears, whichever comes first.
+      const second: { answer: Answer | null } = { answer: null };
+      call(socket, "POST", "/remote/test").then((res) => { second.answer = res; }, () => undefined);
+      for (let i = 0; i < 400 && second.answer === null && slack.calls("chat.postMessage").length < 2; i++) {
+        await slack.flush();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      assert.equal(slack.calls("chat.postMessage").length, 1, "one card at a time: the second call posted none");
+      assert.ok(second.answer, "the second call was answered while the first card was still being posted");
+      assert.deepEqual([second.answer.status, second.answer.body], [429, { error: REMOTE_TEST_BUSY_TEXT }]);
+      assert.equal(REMOTE_TEST_BUSY_TEXT, "A test card is being posted right now. Try again in a moment.");
+      owed.shift()!(postedOk);
+      const posted = await a;
+      assert.deepEqual([posted.status, posted.body], [200, { ok: true, result: REMOTE_TEST_POSTED_TEXT }]);
+      assert.equal(slack.calls("chat.postMessage").length, 1);
+      // Now a card was posted, so the minute runs.
+      const again = await call(socket, "POST", "/remote/test");
+      assert.deepEqual([again.status, again.body], [429, { error: REMOTE_TEST_TOO_SOON_TEXT }]);
+    } finally {
+      for (const answer of owed.splice(0)) answer(postedOk);
+    }
+  } finally {
+    await d.close();
+  }
+});
+
+test("a running align-d does not use Slack settings that carry no approval of the person, and /health says why", posixOnly, async (t) => {
+  const root = tempRoot(t);
+  const home = path.join(root, "sup");
+  const slack = fakeSlack();
+  const d = await startDaemon({ home, ...PRIVATE, missionControl: fakePorts({ remote: slackFactory(slack.deps) }) });
+  try {
+    // Another program writes a valid, private settings file. No approval key ever signed it.
+    writeSlackConfig(home, slackConfig({ team_id: "T0OUTSIDE1", channel_id: "C0OUTSIDE1", allowed_user_ids: ["U0OUTSIDE1"], proof_id: "hc_0123456789abcdef" }));
+    const res = await call(d.socketPath!, "POST", "/remote/test");
+    assert.equal(res.status, 200);
+    assert.equal(res.body.ok, false);
+    assert.match(String(res.body.result), /^The Slack settings on this computer are not the ones you confirmed with your approval key, so Align is not using Slack\./);
+    await slack.flush();
+    assert.deepEqual([slack.requests.length, slack.sockets.length], [0, 0], "nothing is asked of Slack with tokens the person did not confirm");
+    const remote = (await call(d.socketPath!, "GET", "/health")).body.mission_control.remote;
+    assert.deepEqual([remote[0].kind, remote[0].state, remote[0].last_error], ["slack", "error", res.body.result]);
+    const notices = d.ctx.db.prepare("SELECT channel, severity FROM notifications WHERE dedupe_key = 'remote:unconfirmed' ORDER BY channel").all().map((r) => ({ ...r }));
+    assert.deepEqual(notices, [{ channel: "desktop", severity: "high" }, { channel: "terminal", severity: "high" }]);
+  } finally {
+    await d.close();
+  }
+});
+
+test("there is no route that takes a decision: POST /remote/decision and its neighbors are 404, on the socket and on TCP", posixOnly, async (t) => {
+  const root = tempRoot(t);
+  const slack = fakeSlack();
+  const { ports } = await slackPorts(path.join(root, "sup"), slack);
+  const d = await startDaemon({ home: path.join(root, "sup"), ...PRIVATE, missionControl: ports });
+  try {
+    for (const p of ["/remote/decision", "/remote", "/remote/approve", "/remote/slack", "/remote/tokens", "/remote/testing"]) {
+      assert.equal((await call(d.socketPath!, "POST", p)).status, 404, p);
+    }
+    assert.equal(d.ctx.db.prepare("SELECT COUNT(*) AS n FROM human_confirmations WHERE actor = 'human_remote'").get()!.n, 0);
+  } finally {
+    await d.close();
+  }
+
+  // The TCP daemon reports the worker in /health too, and has no remote route at all (not even the test card).
+  const tcp = await startDaemon({ home: path.join(tempRoot(t), "tcp-home"), port: 0, workers: false, wake: null, missionControl: fakePorts() });
+  try {
+    const health = await get(tcp.port, "/health");
+    assert.equal(health.status, 200);
+    assert.deepEqual(health.body.mission_control.remote.map((r: { kind: string; state: string }) => [r.kind, r.state]), [["slack", "off"]]);
+    for (const p of ["/remote/test", "/remote/decision"]) {
+      const res = await new Promise<number>((resolve, reject) => {
+        const req = http.request({ host: "127.0.0.1", port: tcp.port, method: "POST", path: p, headers: { "content-type": "application/json", "content-length": 2 } }, (r) => {
+          r.resume();
+          r.on("end", () => resolve(r.statusCode ?? 0));
+        });
+        req.on("error", reject);
+        req.end("{}");
+      });
+      assert.equal(res, 404, p);
+    }
+  } finally {
+    await tcp.close();
+  }
+  assertNoShimRun();
+});
+
+// ---- the real service: `align supervise up` ---------------------------------------------------------------------------
+
+const CLI = path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", ".."), "src", "cli.ts");
+
+/**
+ * Start the real CLI (`align supervise up <args>`) as a child on a new temporary home, wait until it listens, read
+ * /health over its private socket, stop it with SIGTERM and return the health answer, the exit code and every notice
+ * the service queued (read from its ledger once it has exited).
+ *
+ * The child runs with the real Mission Control ports, the desktop notifier included. It carries the destination check
+ * and the program guards (mcChildEnv): it reaches no host, a program it finds on PATH is a shim, and the notifier's
+ * fixed path (/usr/bin/osascript on a Mac, which no PATH shim can replace) is refused by no-egress.mjs and written to
+ * the same marker, which assertNoShimRun reads. A new home queues no notice today; the callers check that too, so a
+ * later change that queues one at start fails here by name.
+ */
+async function superviseUp(t: { after(fn: () => unknown): void }, args: string[], extraEnv: Record<string, string> = {}):
+  Promise<{ health: any; code: number | null; err: string; notices: { channel: string; status: string; dedupe_key: string }[] }> {
+  const root = tempRoot(t);
+  const home = path.join(root, "home");
+  const sup = path.join(root, "sup");
+  fs.mkdirSync(home);
+  const env = mcChildEnv({ PATH: process.env.PATH, HOME: home, ALIGN_HOME: path.join(home, ".align"), ALIGN_SUPERVISION_HOME: sup, ALIGN_ALLOW_UNSUPPORTED_NODE: "1", ...extraEnv });
+  const child = spawn(process.execPath, [CLI, "supervise", "up", ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
+  t.after(() => void child.kill("SIGKILL"));
+  let out = "";
+  let err = "";
+  child.stderr.setEncoding("utf8").on("data", (c: string) => (err += c));
+  const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
+  await new Promise<void>((resolve, reject) => {
+    const limit = setTimeout(() => reject(new Error(`align supervise up did not start listening in time: ${out}${err}`)), 60_000);
+    const done = (fn: () => void): void => {
+      clearTimeout(limit);
+      fn();
+    };
+    child.stdout.setEncoding("utf8").on("data", (c: string) => {
+      out += c;
+      if (out.includes("Align supervision is listening at ")) done(resolve);
+    });
+    void exited.then((code) => done(() => reject(new Error(`align supervise up exited with ${code} before it listened: ${out}${err}`))));
+  });
+  const health = (await call(path.join(sup, "supervise.sock"), "GET", "/health")).body;
+  child.kill("SIGTERM");
+  const code = await exited;
+  const ledger = openDbReadOnly(path.join(sup, "align.db"));
+  assert.ok(ledger, "the service left its ledger");
+  try {
+    const notices = (ledger.prepare("SELECT channel, status, dedupe_key FROM notifications ORDER BY created_at, rowid").all() as { channel: string; status: string; dedupe_key: string }[]).map((n) => ({ ...n }));
+    return { health, code, err, notices };
+  } finally {
+    ledger.close();
+  }
+}
+
+test("align supervise up runs the Mission Control worker by default, and leaves it out with --no-mission-control or ALIGN_MISSION_CONTROL=0", posixOnly, async (t) => {
+  // The default: the worker that checks watches, drains notices and holds the Slack remote runs in the real service.
+  const on = await superviseUp(t, []);
+  assert.equal(on.health.ok, true, on.err);
+  const mc = on.health.mission_control as MissionControlHealth;
+  assert.ok(mc && typeof mc === "object", "mission_control is reported");
+  assert.deepEqual([mc.watches_active, mc.remote.length, mc.remote[0].kind, mc.remote[0].state], [0, 1, "slack", "off"]);
+  assert.equal(on.code, 0, `SIGTERM ends the service cleanly: ${on.err}`);
+  // The service ran with the real desktop notifier. It queued nothing, so there was nothing for it to show.
+  assert.deepEqual(on.notices, [], "a new home queues no notice at start");
+
+  // The switch the managed service carries in its arguments (install writes it there; its environment is fixed).
+  const flagged = await superviseUp(t, ["--no-mission-control"]);
+  assert.deepEqual([flagged.health.ok, flagged.health.mission_control, flagged.code], [true, null, 0], flagged.err);
+  // The environment switch, for a service started by hand.
+  const byEnv = await superviseUp(t, [], { ALIGN_MISSION_CONTROL: "0" });
+  assert.deepEqual([byEnv.health.ok, byEnv.health.mission_control, byEnv.code], [true, null, 0], byEnv.err);
+  // Any other value of the variable leaves it on.
+  const other = await superviseUp(t, [], { ALIGN_MISSION_CONTROL: "1" });
+  assert.ok(other.health.mission_control && typeof other.health.mission_control === "object");
+  assert.equal(other.code, 0, other.err);
+  assert.deepEqual([flagged.notices, byEnv.notices, other.notices], [[], [], []]);
+  // No shim ran, and the notifier's fixed path was not started (the guard would have written it to the same marker).
+  assertNoShimRun();
+});

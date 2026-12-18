@@ -183,7 +183,7 @@ function writeSecret(file: string, value: string): void {
   writeFileAtomic(file, `${value}\n`, 0o600);
 }
 
-function promptSecret(question: string): Promise<string | null> {
+export function promptSecret(question: string): Promise<string | null> {
   const stdin = process.stdin;
   if (!stdin.isTTY || typeof stdin.setRawMode !== "function") return Promise.resolve(null);
   return new Promise(resolve => {

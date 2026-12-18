@@ -24,8 +24,13 @@ const CORE = `${REPO}/src/core.ts`;
 
 interface NoteRow { dedupe_key: string; source_type: string; severity: string; title: string; body: string; channel: string; mission_id: string | null; created_at: number }
 interface MsgRow { to_session_id: string; mode: string; body: string; origin: string | null; created_at: number; expires_at: number }
+// One row per notice: its terminal row. A breaker names no channel, so the severity picks them (engine/notify.ts
+// DEFAULT_NOTIFY_CHANNELS, PR 5): every severity includes the terminal, a nudge (medium) adds desktop, an alert (high)
+// desktop and slack; channelsOf checks the rest.
 const notes = (db: Db): NoteRow[] =>
-  (db.prepare("SELECT dedupe_key, source_type, severity, title, body, channel, mission_id, created_at FROM notifications ORDER BY created_at, rowid").all() as unknown as NoteRow[]).map((r) => ({ ...r }));
+  (db.prepare("SELECT dedupe_key, source_type, severity, title, body, channel, mission_id, created_at FROM notifications WHERE channel = 'terminal' ORDER BY created_at, rowid").all() as unknown as NoteRow[]).map((r) => ({ ...r }));
+const channelsOf = (db: Db, dedupe_key: string): string[] =>
+  (db.prepare("SELECT channel FROM notifications WHERE dedupe_key = ? ORDER BY channel").all(dedupe_key) as { channel: string }[]).map((r) => r.channel);
 const msgs = (db: Db): MsgRow[] =>
   (db.prepare("SELECT to_session_id, mode, body, origin, created_at, expires_at FROM mailbox_messages ORDER BY created_at, rowid").all() as unknown as MsgRow[]).map((r) => ({ ...r }));
 const spans = (db: Db) => (db.prepare("SELECT * FROM exec_spans ORDER BY span_id").all() as Record<string, unknown>[]).map((r) => ({ ...r }));
@@ -76,6 +81,8 @@ test("thrash: a nudge at the 4th edit and an alert at the 6th, each with a notic
   assert.equal(nudge.severity, "medium");
   assert.equal(nudge.channel, "terminal");
   assert.equal(nudge.dedupe_key, breakerKey({ kind: "thrash", level: "nudge", session_id: sid, key: CORE }));
+  assert.deepEqual(channelsOf(db, nudge.dedupe_key), ["desktop", "terminal"], "a medium notice: desktop and terminal");
+  assert.deepEqual(channelsOf(db, alert.dedupe_key), ["desktop", "slack", "terminal"], "a high notice: desktop, terminal and slack");
   assert.match(nudge.title, /Codex session keeps editing src\/core\.ts/);
   assert.match(nudge.body, /edited src\/core\.ts 4 times in 15 minutes with no passing test/);
   assert.equal(alert.severity, "high");

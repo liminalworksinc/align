@@ -10,6 +10,8 @@
 // - pauseAll / resumeAll: pause every live session (origin "fleet_all"); resume only those pauses, never a person's or
 //   an agent's own pause, a call pause or a breaker pause (Conflicts 26, F10).
 // - pauseMission: pause every live session of one mission (an ordinary "manual" pause).
+// - setQuietHours (PR 5): the only writer of fleet_state.quiet_hours_json; quietHoursActive is its reader, which the
+//   notification bus (engine/notify.ts planDelivery) asks before showing a desktop notice.
 //
 // callOff and resumeAll loosen what agents can do; a surface reaches them only through relax.ts applyRelaxAction with a
 // fleet_resume confirmation (D34). Here they are plain engine functions. Nothing here awaits inside tx().
@@ -31,6 +33,7 @@ import { CALL_PAUSE_TEXT, verifyPausePath } from "../pause.ts";
 import type { Actor } from "./confirm.ts";
 import { control, latchFile, PAUSE_ORIGINS, steer, type PauseOrigin } from "./mailbox.ts";
 import { isBrowserMcp, isNetworkHeavyCommand } from "./network-heavy.ts";
+import { enqueueNotification } from "./notify.ts";
 
 export { CALL_PAUSE_TEXT };
 export { isBrowserMcp, isNetworkHeavyCall, isNetworkHeavyCommand } from "./network-heavy.ts";
@@ -85,6 +88,34 @@ function writeCall(db: Db, on: boolean, since: number | null, ids: readonly stri
   stmt(db, "INSERT INTO fleet_state (id, on_a_call, updated_at) VALUES (1, 0, ?) ON CONFLICT(id) DO NOTHING").run(now);
   stmt(db, "UPDATE fleet_state SET on_a_call = ?, on_a_call_since = ?, paused_by_call_json = ?, updated_at = ? WHERE id = 1").run(on ? 1 : 0, since, JSON.stringify(ids), now);
 }
+
+const PERSON_ACTORS: ReadonlySet<string> = new Set(["human_cli", "human_ui", "human_remote"]);
+
+/** Who turned the call on (fleet_state.on_a_call_by), or null: no call, or a ledger from before the column. */
+export function callStartedBy(db: Db): Actor | null {
+  try {
+    const r = stmt(db, "SELECT on_a_call, on_a_call_by FROM fleet_state WHERE id = 1").get() as { on_a_call: number; on_a_call_by: string | null } | undefined;
+    return r && Number(r.on_a_call) === 1 && typeof r.on_a_call_by === "string" ? (r.on_a_call_by as Actor) : null;
+  } catch {
+    return null; // a read-only ledger a newer align-d has not opened yet has no such column
+  }
+}
+
+/**
+ * Whether the call changes how notices are delivered (engine/notify.ts): only a call a person turned on does. The
+ * hold exists because the person may be sharing their screen, and only the person knows that. `align fleet call on`
+ * is open to agents because pausing sessions only tightens; a call an agent's shell started therefore pauses
+ * sessions and holds or drops no notice. A call with no recorded starter holds none either.
+ */
+export function callHoldsAlerts(db: Db): boolean {
+  const by = callStartedBy(db);
+  return by !== null && PERSON_ACTORS.has(by);
+}
+
+/** The notice queued once when an agent's shell turns a call on: the person did not start it and may not know. */
+export const AGENT_CALL_TITLE = "An agent turned On a Call on";
+export const AGENT_CALL_BODY =
+  "A session ran align fleet call on. Sessions doing network-heavy work are paused until the call ends. Your alerts are not held: only a call you turn on yourself holds them. To end it, run align fleet call off.";
 
 /**
  * Active sessions that ran network-heavy work in the last NETWORK_WINDOW_MS (shell and git commands, browser MCP
@@ -150,7 +181,18 @@ export function callOn(db: Db, home: string | null, now: number, by: Actor, plat
       if (!list.includes(id)) list.push(id);
     }
     const since = fleet.on_a_call && fleet.since != null ? fleet.since : now;
+    // Who the call belongs to: a person once a person turned it on (a later agent call keeps that), else the agent.
+    const before = fleet.on_a_call ? callStartedBy(db) : null;
+    const owner = before !== null && PERSON_ACTORS.has(before) ? before : by;
     writeCall(db, true, since, list, now);
+    stmt(db, "UPDATE fleet_state SET on_a_call_by = ? WHERE id = 1").run(owner);
+    if (!PERSON_ACTORS.has(owner) && !fleet.on_a_call) {
+      // One notice per call (the key carries its start). It is delivered at once: this call holds nothing.
+      enqueueNotification(db, {
+        dedupe_key: `fleet:agent_call:${since}`, source_type: "attention", severity: "high",
+        title: AGENT_CALL_TITLE, body: AGENT_CALL_BODY, channels: ["desktop", "terminal"],
+      }, now);
+    }
     return { paused: todo, since };
   });
 }
@@ -205,6 +247,7 @@ export function callOff(db: Db, home: string | null, now: number): { resumed: st
     const { resume: resumed, keep: kept } = callResumeIds(db);
     for (const id of resumed) control(db, home, { session_id: id, action: "resume", reason: "call finished" }, now, false, { endCall: true });
     writeCall(db, false, null, [], now);
+    stmt(db, "UPDATE fleet_state SET on_a_call_by = NULL WHERE id = 1").run();
     const messages: WakeMessage[] = [];
     for (const id of resumed) {
       const m = steer(db, { target: { session_id: id }, mode: "next_turn", message: CALL_DONE_TEXT, force: true }, now).messages[0];
@@ -388,4 +431,110 @@ export function restoreFleetAllPause(
     }
     return { ended: false, repaused: done };
   });
+}
+
+
+// ---- Quiet hours (PR 5, B3) ---------------------------------------------------------------------------------------------
+
+/**
+ * Local hours when Align shows no desktop notice of medium or low severity (engine/notify.ts planDelivery). High
+ * notices (tamper, a key that changed, held sends, budget pauses) are never held back by them, and the status.json
+ * badge and remote channels are not affected. Times are "HH:MM" in the local time of the machine Align runs on; a
+ * range may cross midnight (22:00 to 07:00). The start is included and the end is not.
+ */
+export interface QuietHours {
+  readonly start: string;
+  readonly end: string;
+}
+
+/** Thrown by setQuietHours for a time outside 00:00 to 23:59 (the CLI prints it as a usage error). */
+export const QUIET_HOURS_INVALID_TEXT = "Quiet hours need a start and an end from 00:00 to 23:59, for example 22:00-07:00.";
+/** Thrown by setQuietHours when the start and the end are the same minute. */
+export const QUIET_HOURS_SAME_TEXT = "Quiet hours need a start and an end that differ.";
+
+const DAY_MINUTES = 24 * 60;
+const QUIET_TIME = /^(\d{1,2}):(\d{2})$/;
+
+/** "HH:MM" (or "H:MM") from 00:00 to 23:59 as minutes after midnight; null for anything else. */
+export function parseQuietTime(text: unknown): number | null {
+  if (typeof text !== "string") return null;
+  const m = QUIET_TIME.exec(text.trim());
+  if (!m) return null;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  return h <= 23 && min <= 59 ? h * 60 + min : null;
+}
+
+const hhmm = (minutes: number): string => `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+
+/**
+ * Quiet hours from a stored value (the JSON text of fleet_state.quiet_hours_json) or an object, normalized to "HH:MM";
+ * null when there are none or the value is not two valid, different times. An unreadable value reads as no quiet hours,
+ * so a damaged setting never hides a notice.
+ */
+export function quietHoursOf(value: unknown): QuietHours | null {
+  let v: unknown = value;
+  if (typeof v === "string") {
+    try {
+      v = JSON.parse(v);
+    } catch {
+      return null;
+    }
+  }
+  if (!v || typeof v !== "object") return null;
+  const start = parseQuietTime((v as { start?: unknown }).start);
+  const end = parseQuietTime((v as { end?: unknown }).end);
+  if (start === null || end === null || start === end) return null;
+  return { start: hhmm(start), end: hhmm(end) };
+}
+
+/**
+ * Set (or with null, clear) the quiet hours: the only writer of fleet_state.quiet_hours_json (B3). Stores
+ * `{"start":"HH:MM","end":"HH:MM"}` with zero-padded hours and returns what it stored. Throws a TypeError
+ * (QUIET_HOURS_INVALID_TEXT, QUIET_HOURS_SAME_TEXT) and writes nothing for a time outside 00:00 to 23:59 or a start
+ * equal to the end. Who may call it is the surface's rule (the CLI asks for a person, D28); here it is a plain setter.
+ */
+export function setQuietHours(db: Db, hours: { start: string; end: string } | null, now: number): QuietHours | null {
+  if (!Number.isFinite(now)) throw new TypeError("Quiet hours need a time.");
+  let stored: QuietHours | null = null;
+  if (hours !== null) {
+    const start = parseQuietTime(hours?.start);
+    const end = parseQuietTime(hours?.end);
+    if (start === null || end === null) throw new TypeError(QUIET_HOURS_INVALID_TEXT);
+    if (start === end) throw new TypeError(QUIET_HOURS_SAME_TEXT);
+    stored = { start: hhmm(start), end: hhmm(end) };
+  }
+  const json = stored ? JSON.stringify({ start: stored.start, end: stored.end }) : null;
+  tx(db, () => {
+    stmt(db, "INSERT INTO fleet_state (id, on_a_call, updated_at) VALUES (1, 0, ?) ON CONFLICT(id) DO NOTHING").run(now);
+    stmt(db, "UPDATE fleet_state SET quiet_hours_json = ?, updated_at = ? WHERE id = 1").run(json, now);
+  });
+  return stored;
+}
+
+/** The quiet hours as stored (quietHoursOf of fleet_state.quiet_hours_json), or null. */
+export function readQuietHours(db: Db): QuietHours | null {
+  const r = stmt(db, "SELECT quiet_hours_json AS v FROM fleet_state WHERE id = 1").get() as { v: string | null } | undefined;
+  return r?.v ? quietHoursOf(r.v) : null;
+}
+
+/**
+ * Whether quiet hours cover this local time, given as minutes after local midnight (localMinutes(now) in production;
+ * tests pass the minute, so the answer never depends on the machine's time zone). A range that crosses midnight covers
+ * the minutes from its start to midnight and from midnight to its end. The start minute is covered, the end minute is
+ * not. No quiet hours, or an unreadable value, is never quiet.
+ */
+export function quietHoursActive(hours: string | QuietHours | null | undefined, localMinute: number): boolean {
+  const q = quietHoursOf(hours);
+  if (!q || !Number.isFinite(localMinute)) return false;
+  const start = parseQuietTime(q.start) as number;
+  const end = parseQuietTime(q.end) as number;
+  const m = ((Math.floor(localMinute) % DAY_MINUTES) + DAY_MINUTES) % DAY_MINUTES;
+  return start < end ? m >= start && m < end : m >= start || m < end;
+}
+
+/** Minutes after local midnight at `now`, in the time zone of the process (the person's own machine). */
+export function localMinutes(now: number): number {
+  const d = new Date(now);
+  return d.getHours() * 60 + d.getMinutes();
 }

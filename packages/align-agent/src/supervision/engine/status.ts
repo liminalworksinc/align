@@ -178,6 +178,11 @@ export function narrative(v: Verification, f: NarrativeFacts, now: number): stri
   return `${LABEL[v.state]}: ${head}${check}${tail.length ? "; " + tail.join("; ") : ""}.`;
 }
 
+export function checkOutcomeTail(db: Db, spanId: string): string | null {
+  const row = stmt(db, "SELECT outcome_tail FROM exec_spans WHERE span_id = ?").get(spanId) as { outcome_tail: string | null } | undefined;
+  return row?.outcome_tail ?? null;
+}
+
 /**
  * Latest outcome evidence in the group: the newest commit, or else the output of the check that decided the
  * verification state (from that check's own span, so a passing check never shows an older failure's output).
@@ -189,7 +194,7 @@ export function latestOutcome(db: Db, where: Where, win: ResolvedWindow, check?:
        AND git_milestones_json IS NOT NULL ORDER BY ended_at DESC LIMIT 1`,
   ).get(...where.args, win.from, win.to) as { git_milestones_json: string | null; milestone_at: number | null } | undefined;
   const ms = r?.git_milestones_json ? (JSON.parse(r.git_milestones_json) as { sha: string; subject: string }[]) : [];
-  const tail = check?.span_id ? ((stmt(db, "SELECT outcome_tail FROM exec_spans WHERE span_id = ?").get(check.span_id) as { outcome_tail: string | null } | undefined)?.outcome_tail ?? null) : null;
+  const tail = check?.span_id ? checkOutcomeTail(db, check.span_id) : null;
   // Whichever came last: a check after the newest commit speaks for the current state.
   const commit = ms.length && !(tail && check && check.at > (r?.milestone_at ?? 0)) ? ms[ms.length - 1] : null;
   return { tail, commit };

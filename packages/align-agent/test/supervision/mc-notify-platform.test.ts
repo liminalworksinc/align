@@ -3,8 +3,9 @@
 // tested only against this Node binary running a one-line synthetic script, with its env from mcChildEnv. All titles,
 // bodies, paths and environment values in this file are SYNTHETIC.
 //
-// Owed by PR 5 (needs engine/notify.ts, which this leaf does not have): a check that engine/notify.ts reaches the OS
-// notifier only through notifyPortFor, never by importing child_process itself.
+// Case 6, engine half (PR 5): engine/notify.ts reaches the OS notifier only through notifyPortFor, which it re-exports;
+// its text never names child_process, and importing it (in this process and in a fresh Node process, so every module
+// it pulls in runs its top level) starts no program.
 import "./mc-support/no-network.ts";
 import { mcChildEnv, shimRuns } from "./mc-support/no-network.ts";
 import test, { mock } from "node:test";
@@ -14,10 +15,12 @@ import childProcess from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { tmpDir } from "./helpers.ts";
 import {
   WIN_TOAST_SCRIPT, notifyPortFor, realNotifyRunner, type NotifyRunner,
 } from "../../src/supervision/platform/notify.ts";
+import * as engineNotify from "../../src/supervision/engine/notify.ts";
 
 interface RunCall { file: string; args: string[]; opts: { timeoutMs: number; env: NodeJS.ProcessEnv } }
 
@@ -64,6 +67,51 @@ test("importing the module and building ports runs nothing; realNotifyRunner is 
     for (const m of mocks) m.mock.restore();
     syncBuiltinESMExports();
   }
+});
+
+const ENGINE_NOTIFY = fileURLToPath(new URL("../../src/supervision/engine/notify.ts", import.meta.url));
+
+test("case 6, engine half: engine/notify.ts re-exports notifyPortFor, never names child_process, and importing it starts nothing", async () => {
+  assert.equal(engineNotify.notifyPortFor, notifyPortFor, "the platform port, re-exported as is");
+  const text = fs.readFileSync(ENGINE_NOTIFY, "utf8");
+  assert.doesNotMatch(text, /child_process/);
+  assert.match(text, /^export \{ notifyPortFor, type NotifyPort \} from "\.\.\/platform\/notify\.ts";$/m);
+  // In this process: a fresh copy of engine/notify.ts is imported while every child_process starter throws.
+  const starters = ["execFile", "execFileSync", "spawn", "spawnSync", "exec", "execSync", "fork"] as const;
+  const started: string[] = [];
+  const mocks = starters.map((name) => mock.method(childProcess, name, (() => {
+    started.push(name);
+    throw new Error("a test must not start a program here");
+  }) as never));
+  syncBuiltinESMExports();
+  const before = shimRuns().length;
+  try {
+    const fresh = await import(`../../src/supervision/engine/notify.ts?fresh=${Date.now()}`);
+    assert.equal(typeof fresh.enqueueNotification, "function");
+    assert.equal(typeof fresh.notifyPortFor, "function");
+  } finally {
+    for (const m of mocks) m.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(started, [], "no child_process call");
+  // In a fresh Node process, where nothing is cached: the starters are replaced before the import, and the count of
+  // calls is printed.
+  const probe = [
+    "import cp from 'node:child_process';",
+    "import { syncBuiltinESMExports } from 'node:module';",
+    "let n = 0;",
+    "for (const k of ['execFile','execFileSync','spawn','spawnSync','exec','execSync','fork']) cp[k] = () => { n++; throw new Error('no'); };",
+    "syncBuiltinESMExports();",
+    `const m = await import(${JSON.stringify(new URL("../../src/supervision/engine/notify.ts", import.meta.url).href)});`,
+    "process.stdout.write(JSON.stringify({ n, fn: typeof m.notifyPortFor }));",
+  ].join("\n");
+  const home = tmpDir("align-mc-notify-engine-");
+  const r = childProcess.spawnSync(process.execPath, ["--input-type=module", "-e", probe], {
+    encoding: "utf8", timeout: 30_000, env: { ...mcChildEnv(), HOME: home, ALIGN_HOME: path.join(home, ".align-local") },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), { n: 0, fn: "function" });
+  assert.equal(shimRuns().length, before, "no outside program ran");
 });
 
 test("darwin: osascript with the fixed 8-item argv; title and body are argv items, never part of the script", async () => {
