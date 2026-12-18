@@ -1462,7 +1462,8 @@ Unknown harness arguments and unknown events SHALL produce no output.
 #### Scenario: Latency with networking blocked
 
 - **WHEN** 120 hook runs alternate `SessionStart`, `UserPromptSubmit` and `PreToolUse` for a shared session with all network access blocked (test `hooks` "p95 latency under 150 ms with networking blocked")
-- **THEN** every run exits 0 and the 95th-percentile duration is under 150 ms, where a bare Node process timed between the hook runs has a 95th percentile of at most 60 ms; above that the machine is busy and the limit grows by the factor bare Node slowed by (150 ms times its 95th percentile over 60 ms), and past a bare 95th percentile of 160 ms the run is reported as skipped with its numbers, never as passed; busy or not, the median hook run is under 2.75 times the median bare run
+- **THEN** every run exits 0 and the 95th-percentile duration is under 150 ms, where between the hook runs a bare Node process has a 95th percentile of at most 60 ms and two synced writes one of at most 10 ms; above that the machine is busy and the limit grows by the factor bare Node slowed by (150 ms times its 95th percentile over 60 ms) and by the writes' time above 10 ms, and past 160 ms for bare Node or 100 ms for the writes the run is reported as skipped with its numbers, never as passed
+- **AND** the median extra time of a hook run over the bare Node run beside it is under 70 ms, growing by the factor bare Node's median slowed by above 54 ms, so a hook that is 60 ms slower fails
 
 ### Requirement: An unchecked block rule stops the action
 
