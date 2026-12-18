@@ -3,7 +3,7 @@ import { stmt } from "../db/open.ts";
 import type { Db } from "../db/open.ts";
 import { iso, MIN, type ResolvedWindow } from "../time.ts";
 import { untrusted } from "../untrusted.ts";
-import { filterSql, type Filter } from "./filter.ts";
+import { CWD_SESSIONS, cwdArgs, filterSql, normalizeDir, type Filter } from "./filter.ts";
 import { snapshotDrift } from "./steering.ts";
 
 export type Severity = "high" | "medium" | "low";
@@ -77,8 +77,31 @@ export const BLOCKED_FRESH_MS = 10 * MIN;
  * states what it needs of the person is high. One held by a usage or rate limit, or that states nothing, is low and
  * says so, so neither poses as a decision.
  */
+/**
+ * A filter over agent_blocked (alias b). The table carries session_id, harness and workstream_id itself; a folder or
+ * repository filter also matches the folder `claude agents` reported for the session (b.cwd), because a blocked
+ * session the ledger never saw has no sessions row to resolve through.
+ */
+export function blockedFilterSql(f: Filter | undefined): { sql: string; args: string[] } {
+  const { cwd, repo_root, ...rest } = f ?? {};
+  const base = filterSql(rest, "b");
+  const under = "b.cwd = ? OR substr(b.cwd, 1, length(?) + 1) = ? || '/'";
+  let sql = base.sql;
+  const args = [...base.args];
+  if (typeof repo_root === "string" && repo_root) {
+    sql += ` AND (b.session_id IN (SELECT session_id FROM sessions WHERE repo_root = ?) OR ${under})`;
+    args.push(repo_root, repo_root, repo_root, repo_root);
+  }
+  if (typeof cwd === "string" && cwd) {
+    const dir = normalizeDir(cwd);
+    sql += ` AND (b.session_id IN (${CWD_SESSIONS}) OR ${under})`;
+    args.push(...cwdArgs(dir), dir, dir, dir);
+  }
+  return { sql, args };
+}
+
 export function blockedSessions(db: Db, now: number, f: Filter | undefined, cfg: DetectorConfig): Attention[] {
-  const w = filterSql(f, "b", ["repo_root", "harness"]);
+  const w = blockedFilterSql(f);
   const rows = stmt(db,
       `SELECT b.* FROM agent_blocked b WHERE b.seen_at >= ?
          AND NOT EXISTS (SELECT 1 FROM escalations e WHERE e.session_id = b.session_id AND e.status = 'open')${w.sql}

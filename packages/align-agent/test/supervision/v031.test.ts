@@ -12,7 +12,7 @@ import { cleanPrompt, ingestEvent, recordPrompt, touchSession } from "../../src/
 import { interestingCodexLine, initCodexState, parseCodexLine } from "../../src/supervision/spend/codex.ts";
 import { initAntigravityState, parseAntigravityLine } from "../../src/supervision/spend/antigravity.ts";
 import { priceRow } from "../../src/supervision/spend/prices.ts";
-import { extractAsk, findClaudeTranscript, jobNeeds, probeBlockedSessions, probeQuietSessions, pushMessage, whenBusy, type WakeDeps } from "../../src/supervision/engine/wake.ts";
+import { closingReply, extractAsk, findClaudeTranscript, jobNeeds, probeBlockedSessions, probeQuietSessions, pushMessage, whenBusy, type WakeDeps } from "../../src/supervision/engine/wake.ts";
 import { BLOCKED_FRESH_MS, blockedSessions, detectorConfig, promoteToAsset, stalledSessions } from "../../src/supervision/engine/detectors.ts";
 import { openEscalation, steer } from "../../src/supervision/engine/mailbox.ts";
 import { brief, fitBudget, LIMITS } from "../../src/supervision/engine/brief.ts";
@@ -203,6 +203,37 @@ test("extractAsk: the last needs-input line wins, else a closing question, else 
   assert.equal(long.ask!.length, 400);
   assert.ok(long.ask!.endsWith("..."));
   assert.ok(!extractAsk("needs input: use sk-ant-api03-" + "A".repeat(90) + " as the key?").ask!.includes("A".repeat(40)));
+  // Code is not prose: a reply that ends with a fenced block asks nothing, and a needs-input line inside one is code.
+  assert.deepEqual(extractAsk("Here is the query.\n\n```sql\nSELECT * FROM t WHERE id = ?\n```"), { ask: null, kind: "unstated" });
+  assert.deepEqual(extractAsk("Ran it.\n\n~~~\nneeds input: synthetic log line\n~~~\n\nAll green."), { ask: null, kind: "unstated" });
+  assert.deepEqual(extractAsk("```\ncode?\n```\n\nShip it today?"), { ask: "Ship it today?", kind: "question" });
+  // Linear time on a hostile line: this took seconds when the marks were trimmed with a regular expression.
+  const t0 = performance.now();
+  assert.deepEqual(extractAsk("a" + " ".repeat(200_000) + "x?"), { ask: null, kind: "unstated" });
+  assert.deepEqual(extractAsk(("pad \n").repeat(50_000) + "still there?"), { ask: "still there?", kind: "question" });
+  assert.ok(performance.now() - t0 < 500, `extractAsk took ${Math.round(performance.now() - t0)} ms`);
+});
+
+test("closingReply: only the reply a turn ended with counts; a turn stopped on a tool call has none", () => {
+  const dir = tmpHome();
+  const write = (name: string, rows: unknown[]) => {
+    const f = path.join(dir, name);
+    fs.writeFileSync(f, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    return f;
+  };
+  const say = (text: string, extra: Record<string, unknown> = {}) => ({ type: "assistant", message: { content: [{ type: "text", text }] }, ...extra });
+  const call = { type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name: "Bash", input: {} }] } };
+  const result = { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] } };
+  // Ended on text, with bookkeeping rows after it.
+  assert.deepEqual(closingReply(write("a.jsonl", [say("Why does this fail?"), call, result, say("Done. Merge it?"), { type: "system", subtype: "turn_duration" }, { type: "cost-state" }])), { text: "Done. Merge it?", limit: false });
+  // Stopped on a tool call (a permission prompt): the earlier rhetorical question is not the ask.
+  assert.equal(closingReply(write("b.jsonl", [say("Why does this fail?"), call])), null);
+  assert.equal(closingReply(write("c.jsonl", [say("Why does this fail?"), call, result])), null);
+  // A subagent's text never stands in for the session's own.
+  assert.equal(closingReply(write("d.jsonl", [call, say("Should the parent retry?", { isSidechain: true })])), null);
+  assert.deepEqual(closingReply(write("e.jsonl", [say("You've hit your weekly limit", { isApiErrorMessage: true })])), { text: "You've hit your weekly limit", limit: true });
+  assert.equal(closingReply(path.join(dir, "missing.jsonl")), null);
+  assert.equal(closingReply(write("f.txt", [say("Not a transcript?")])), null);
 });
 
 test("blocked Claude Code sessions reach the brief as waiting on a person, with each one's own ask", async () => {
@@ -247,7 +278,7 @@ test("blocked Claude Code sessions reach the brief as waiting on a person, with 
     { sessionId: "sess-limit-3", kind: "background", state: "blocked" },
     { sessionId: "sess-busy-4", kind: "background", state: "working", status: "busy" },
     { kind: "background", state: "blocked" },
-    { sessionId: "jobgone5-0000", kind: "background", state: "blocked", name: "permission job" },
+    { sessionId: "jobgone5-0000", kind: "background", state: "blocked", name: "permission job", cwd: "/synthetic/elsewhere" },
     { sessionId: "joblimit6-000", kind: "background", state: "blocked", name: "limited job" },
   ]);
   assert.equal(await probeBlockedSessions(db, w.deps, now, claudeDir), 5);
@@ -281,6 +312,17 @@ test("blocked Claude Code sessions reach the brief as waiting on a person, with 
   // A brief filtered to one session shows only that session's ask.
   const one = blockedSessions(db, now, { session_id: "sess-limit-3" }, detectorConfig());
   assert.deepEqual(one.map((a) => a.session_id), ["sess-limit-3"]);
+  // Scoped briefs keep sessions the ledger never saw: harness is the table's own column, and a folder or repository
+  // filter matches the folder `claude agents` reported.
+  const scoped = (f: Record<string, string>) => blockedSessions(db, now, f, detectorConfig()).map((a) => a.session_id).sort();
+  assert.equal(scoped({ harness: "claude-code" }).length, 5);
+  assert.deepEqual(scoped({ harness: "codex" }), []);
+  assert.deepEqual(scoped({ cwd: "/synthetic/elsewhere" }), ["jobgone5-0000"]);
+  // Under /synthetic: the two ledger sessions (their repository is /synthetic/repo) and the untracked job by its folder.
+  assert.deepEqual(scoped({ cwd: "/synthetic" }), ["jobgone5-0000", "sess-asking-1", "sess-limit-3"]);
+  assert.deepEqual(scoped({ repo_root: "/synthetic/elsewhere" }), ["jobgone5-0000"]);
+  assert.equal((brief(db, { window: "2h", group_by: "workstream", filter: { cwd: "/synthetic/elsewhere/sub" } }, now) as any).summary.sessions.waiting_for_input, 0);
+  assert.equal((brief(db, { window: "2h", group_by: "workstream", filter: { harness: "claude-code" } }, now) as any).summary.sessions.blocked, 5);
 
   // A session with its own open escalation is reported once, by the escalation.
   openEscalation(db, { session_id: "sess-asking-1", harness: "claude-code", workstream_id: "repo@main", kind: "clarification", question: "synthetic question" }, now);

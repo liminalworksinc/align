@@ -26,7 +26,7 @@ import { ingestEvent } from "./ingest.ts";
 import { formatMessages, type MessageRow } from "./mailbox.ts";
 import { safeWakeUrl } from "../endpoint.ts";
 import { scrubText } from "../scrub.ts";
-import { lastReply } from "../../shared/drift.ts";
+import { tailLines } from "../../shared/drift.ts";
 
 export type DeliveryState = "pushed_live" | "woke_via_resume" | "queued_for_busy_turn" | "queued_target_idle" | "waking" | "delivered_hook";
 
@@ -222,29 +222,83 @@ export async function probeQuietSessions(db: Db, deps: WakeDeps, now = Date.now(
 export type AskKind = "needs_input" | "question" | "limit" | "unstated";
 export const ASK_MAX_CHARS = 400;
 
-/** Markdown emphasis, list and quote marks around a line, so "**needs input:** x" and "> needs input: x" both read. */
-const bare = (line: string) => line.replace(/^[\s>*_#`-]+/, "").replace(/[\s*_`]+$/, "").replace(/\*\*|__/g, "");
+const LEAD = new Set([" ", "\t", ">", "*", "_", "#", "`", "-"]);
+const TRAIL = new Set([" ", "\t", "*", "_", "`"]);
+const LINE_MAX = 2_000;
+const TAIL_LINES = 200;
 
 /**
- * What a finished reply asks of the person: its last "needs input:" line when it has one (the background-job
- * convention), else its closing line when that is a question. Scrubbed and bounded; null text when it states neither.
+ * Markdown emphasis, list and quote marks around a line, so "**needs input:** x" and "> needs input: x" both read.
+ * Plain loops over a bounded line: a regular expression here went quadratic on a long run of spaces, and align-d
+ * answers hooks on the same thread.
  */
+function bare(raw: string): string {
+  const line = raw.length > LINE_MAX ? raw.slice(0, LINE_MAX) : raw;
+  let a = 0;
+  let b = line.length;
+  while (a < b && LEAD.has(line[a])) a++;
+  while (b > a && TRAIL.has(line[b - 1])) b--;
+  return line.slice(a, b).split("**").join("").split("__").join("");
+}
+
 const clip = (t: string) => {
-  const s = scrubText(t.replace(/\s+/g, " ").trim());
+  const s = scrubText(t.split(/\s+/).filter(Boolean).join(" "));
   return s.length <= ASK_MAX_CHARS ? s : s.slice(0, ASK_MAX_CHARS - 3).trimEnd() + "...";
 };
 
+/**
+ * What a finished reply asks of the person: its last "needs input:" line when it has one (the background-job
+ * convention), else its closing line when that is a question. Lines inside a fenced code block never count, so a
+ * reply that ends with `WHERE id = ?` is not a question. Scrubbed and bounded; null text when it states neither.
+ */
 export function extractAsk(reply: string | null): { ask: string | null; kind: AskKind } {
-  const lines = String(reply ?? "").replace(/\r/g, "").split("\n").map(bare);
+  const prose: string[] = [];
+  let fenced = false;
+  for (const raw of String(reply ?? "").split("\n")) {
+    const lead = raw.trimStart();
+    if (lead.startsWith("```") || lead.startsWith("~~~")) {
+      fenced = !fenced;
+      continue;
+    }
+    if (!fenced) prose.push(raw.endsWith("\r") ? raw.slice(0, -1) : raw);
+  }
+  const lines = prose.slice(-TAIL_LINES).map(bare);
   for (let i = lines.length - 1; i >= 0; i--) {
-    const m = /^needs input:\s*(.*)$/i.exec(lines[i]);
-    if (!m) continue;
-    const text = m[1].trim() || lines.slice(i + 1).find((l) => l.trim()) || "";
+    if (lines[i].slice(0, 12).toLowerCase() !== "needs input:") continue;
+    const text = lines[i].slice(12).trim() || lines.slice(i + 1).find((l) => l.trim()) || "";
     if (text.trim()) return { ask: clip(text), kind: "needs_input" };
   }
   const last = [...lines].reverse().find((l) => l.trim());
-  if (last && /\?\s*$/.test(last)) return { ask: clip(last), kind: "question" };
+  if (last && last.trimEnd().endsWith("?")) return { ask: clip(last), kind: "question" };
   return { ask: null, kind: "unstated" };
+}
+
+/**
+ * The reply a Claude Code session closed its turn with, from the end of its transcript: the text of its last
+ * main-thread row when that row is the assistant speaking. A turn that stopped on a tool call or a tool result has no
+ * closing reply (null), and earlier text is never used in its place: an old "why does this fail?" is not what a
+ * session blocked on a permission prompt is asking. `limit` marks Claude Code's own API-error notice (a usage or rate
+ * limit, a rejected request).
+ */
+export function closingReply(transcript: string): { text: string; limit: boolean } | null {
+  if (!transcript.endsWith(".jsonl")) return null;
+  const lines = tailLines(transcript);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].trim()) continue;
+    let row: Record<string, any>;
+    try {
+      row = JSON.parse(lines[i]);
+    } catch {
+      continue;
+    }
+    if (!row || typeof row !== "object" || row.isSidechain) continue;
+    if (row.type === "user") return null;
+    if (row.type !== "assistant") continue; // bookkeeping rows after the turn (cost, summaries, hooks)
+    const content = row.message?.content;
+    const text = typeof content === "string" ? content : Array.isArray(content) ? content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text as string).join("\n") : "";
+    return text.trim() ? { text, limit: row.isApiErrorMessage === true } : null;
+  }
+  return null;
 }
 
 const SESSION_ID = /^[0-9a-zA-Z][0-9a-zA-Z_-]{7,63}$/;
@@ -290,7 +344,7 @@ export function jobNeeds(claudeDir: string, sessionId: string): { ask: string; k
  * Ask `claude agents` which Claude Code sessions are blocked and replace agent_blocked with the answer. A background
  * job that ends its turn asking for a decision opens no escalation and reads as idle in the ledger, so without this
  * the brief reports nobody waiting. Each row carries what the job says it needs: Claude Code's job record when it has
- * one (jobNeeds), else the closing ask of its last reply, read from the end of its transcript on this machine. Sessions the ledger has never seen are kept too. Returns how many are blocked, or -1 when
+ * one (jobNeeds), else the closing ask of the reply it ended its turn with (closingReply), read on this machine. Sessions the ledger has never seen are kept too. Returns how many are blocked, or -1 when
  * `claude agents` could not be read (the table is left as it was and goes stale by seen_at).
  */
 export async function probeBlockedSessions(db: Db, deps: WakeDeps, now = Date.now(), claudeDir?: string): Promise<number> {
@@ -306,7 +360,8 @@ export async function probeBlockedSessions(db: Db, deps: WakeDeps, now = Date.no
     const known = stmt(db, "SELECT workstream_id, transcript_path FROM sessions WHERE session_id = ?").get(id) as { workstream_id: string; transcript_path: string | null } | undefined;
     const prior = stmt(db, "SELECT transcript_path FROM agent_blocked WHERE session_id = ?").get(id) as { transcript_path: string | null } | undefined;
     const transcript = prior?.transcript_path ?? known?.transcript_path ?? findClaudeTranscript(dir, id);
-    const { ask, kind } = jobNeeds(dir, id) ?? extractAsk(transcript ? lastReply({ transcript_path: transcript }) : null);
+    const closing = transcript ? closingReply(transcript) : null;
+    const { ask, kind } = jobNeeds(dir, id) ?? (closing?.limit ? { ask: clip(closing.text), kind: "limit" as AskKind } : extractAsk(closing?.text ?? null));
     return { id, workstream: known?.workstream_id ?? "", name: typeof a.name === "string" ? scrubText(a.name).slice(0, 120) : null, cwd: typeof a.cwd === "string" ? a.cwd : null, transcript, ask, kind };
   });
   db.exec("BEGIN IMMEDIATE");
@@ -323,7 +378,7 @@ export async function probeBlockedSessions(db: Db, deps: WakeDeps, now = Date.no
     }
     db.exec("COMMIT");
   } catch (err) {
-    db.exec("ROLLBACK");
+    if (db.isTransaction) db.exec("ROLLBACK");
     throw err;
   }
   return rows.length;
