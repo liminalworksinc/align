@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-17: Work signals in chat need a person
+
+- Work signals in chat need a person, like the terminal command. `::align share --signals` and `::align share --dir --signals` turn them on only where Align can tell that a person is typing. Elsewhere, including in Codex, they change nothing and name the terminal command. Sharing without work signals, existing shares and folder rules, and turning work signals off are unchanged.
+
 ## 2026-12-16: Block rules when the service does not answer
 
 - Where an `align supervise` block rule could cover an action, the action runs only after Align has checked it. The hook waits for the local service inside its 300 ms deadline; with no usable answer the action is not run, and the agent is told that Align could not check it and what to do. Rules that only warn, and sessions no block rule names, are not held up.
