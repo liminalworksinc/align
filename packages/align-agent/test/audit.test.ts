@@ -381,7 +381,7 @@ test("the change to try is a hypothesis from a fixed table, and can only carry a
   const restated: Target = { label: "verify before relying on it", sessions: 5, statements: 14, laterCorrections: 0, sessionIds: [] };
   const found = changeToTry(restated, { ...NONE, files: 9, mentions: 42, checked: 11 });
   assert.match(found, /^You repeated "verify before relying on it" 14 times across 5 sessions, and similar wording is on 42 lines in 9 of your instruction files\. Check whether those files apply to the agents doing this work\. If they do, try enforcing it at the point of action/);
-  assert.match(found, /Run this audit again after ten new sessions to see whether you repeat it less\.$/);
+  assert.match(found, /After ten new sessions, run `align audit --since` with the date of your change to see whether you repeat it less\.$/);
   assert.equal(/will not hold|broken|make it a mechanism/i.test(found), false);
   assert.match(changeToTry(restated, { ...NONE, checked: 4 }), /was not found in the 4 instruction files checked\. If it is not written down anywhere, try writing it once/);
   for (const gap of [{ unreadable: 1 }, { notRead: 1 }, { foldersSkipped: 2 }]) assert.match(changeToTry(restated, { ...NONE, checked: 4, ...gap }), /checked\. Some instruction files were not read, so look there first\./);
