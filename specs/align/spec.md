@@ -63,6 +63,7 @@ agent hooks and screens), not the framework, hosting, or language choices.
 - `budgets`: monthly team budgets, estimated team spend and recorded requests for more
 - `metrics`: content-free product events, operator-recorded LOIs and the operator's metrics report
 - `local-agent`: the `align` CLI (`0.4.0`), its hooks across six coding harnesses (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, and OpenCode), the one-pass sync, local metering, multi-provider BYOK reviews, and zero-Docker `patch_worktree` / sealed-container sandboxes
+- `session-audit`: `align audit`, the local audit of a person's own coding sessions, and its comparison of the days before and after a change
 - `transfer-authorization`: server-issued single-use grants bound to exact redacted digests, browser and native consent boundaries, standing rules, author outbox, owner ceiling presets, zero-bytes-at-rest `/app/h/<token>` handoff invites, and weekly receipts
 - `interface`: the public `/` landing preview, the web app under `/app` (including `/app/inbox`, `/app/h/<token>`, and `/app/approval-key`), and the OAuth consent page
 - `work-record`: stamps that tie agent commits and PRs to the goal version in context, and the work record of each shared session per goal version with its review (specified, not built)

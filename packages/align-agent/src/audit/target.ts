@@ -58,7 +58,7 @@ const times = (n: number) => `${n} ${n === 1 ? "time" : "times"}`;
  *  instruction file does not show that the file applied to those sessions or that the agent loaded it. */
 const NOTHING_STANDS_OUT = ["No rule stands out in these sessions, so there is nothing to change yet.", "Run it again over a longer window with --days 30."];
 const CHECK_AND_ENFORCE = ["Check whether those files apply to the agents doing this work.", "If they do, try enforcing it at the point of action: a hook that checks it before the agent stops, or a guardrail (see `align supervise --help`)."];
-const RUN_AGAIN = "Run this audit again after ten new sessions to see whether you repeat it less.";
+const RUN_AGAIN = "After ten new sessions, run `align audit --since` with the date of your change to see whether you repeat it less.";
 const NOT_READ = "Some instruction files were not read, so look there first.";
 const WRITE_ONCE = "If it is not written down anywhere, try writing it once in CLAUDE.md or AGENTS.md.";
 /** The fixed sentences of the change to try. The JSON check sets these aside with the labels, so a person who pasted
