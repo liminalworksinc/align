@@ -174,15 +174,15 @@ const NO_RELEASE_CLI = `For goal context inside Claude Code and Codex sessions, 
 // The no-administrator install (first-time tester report: `npm install -g` failed with EACCES): into ~/.local, then
 // align by its full path.
 const LOCAL = `npm install --global --prefix "$HOME/.local" ./liminal-align-agent-0.2.0.tgz && "$HOME/.local/bin/align" install && "$HOME/.local/bin/align" login`;
-// The published release (https://github.com/liminalworksinc/align/releases/tag/agent-v0.4.0): its asset's
+// The published release (https://github.com/liminalworksinc/align/releases/tag/agent-v0.5.0): its asset's
 // sha256 as checked against the downloaded asset and its build attestation.
-const PUBLISHED = { version: "0.4.0", sha256: "346f09d35f067578003940543a187e7707fc0329688cafbdf8086aa6a4fa82b7" };
-const PUBLISHED_LOCAL = `npm install --global --prefix "$HOME/.local" ./liminal-align-agent-0.4.0.tgz && "$HOME/.local/bin/align" install && "$HOME/.local/bin/align" login`;
+const PUBLISHED = { version: "0.5.0", sha256: "c973437eb91307278305120b79dc6243477467d8bacb3ffd542c39ee7aea44e8" };
+const PUBLISHED_LOCAL = `npm install --global --prefix "$HOME/.local" ./liminal-align-agent-0.5.0.tgz && "$HOME/.local/bin/align" install && "$HOME/.local/bin/align" login`;
 const portableVerify = (sha, file) => `echo '${sha}  ${file}' | { if command -v sha256sum >/dev/null 2>&1; then sha256sum -c -; else shasum -a 256 -c -; fi; }`;
 check(
-  "the align CLI switch names the published release agent-v0.4.0: the Apps tab line pins its URL and checksum and installs into ~/.local (no administrator rights); the view says what the approval page asks and how to check it worked, points at the align CLI when there is no line, and shows step 5 only with one",
+  "the align CLI switch names the published release agent-v0.5.0: the Apps tab line pins its URL and checksum and installs into ~/.local (no administrator rights); the view says what the approval page asks and how to check it worked, points at the align CLI when there is no line, and shows step 5 only with one",
   JSON.stringify(AGENT_RELEASE) === JSON.stringify(PUBLISHED) &&
-    agentInstallLine(URL) === `curl -fsSLO ${AGENT_REPO}/releases/download/agent-v0.4.0/liminal-align-agent-0.4.0.tgz && ${portableVerify(PUBLISHED.sha256, "liminal-align-agent-0.4.0.tgz")} && ${PUBLISHED_LOCAL} --server 'http://127.0.0.1:3331'` &&
+    agentInstallLine(URL) === `curl -fsSLO ${AGENT_REPO}/releases/download/agent-v0.5.0/liminal-align-agent-0.5.0.tgz && ${portableVerify(PUBLISHED.sha256, "liminal-align-agent-0.5.0.tgz")} && ${PUBLISHED_LOCAL} --server 'http://127.0.0.1:3331'` &&
     agentInstallLine(`${HOSTED_ORIGIN}/api/mcp`)?.endsWith(`&& "$HOME/.local/bin/align" install && "$HOME/.local/bin/align" login`) === true &&
     !/ -g |sudo/.test(agentInstallLine(URL) ?? "sudo") &&
     agentInstallLine(URL, null) === null &&

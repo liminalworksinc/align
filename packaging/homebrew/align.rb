@@ -4,7 +4,7 @@
 class Align < Formula
   desc "Keep every coding agent on the approved plan"
   homepage "https://github.com/liminalworksinc/align"
-  url "https://github.com/liminalworksinc/align/releases/download/agent-v0.4.0/liminal-align-agent-0.4.0.tgz"
+  url "https://github.com/liminalworksinc/align/releases/download/agent-v0.5.0/liminal-align-agent-0.5.0.tgz"
   sha256 "REPLACE_WITH_TARBALL_SHA256"
   license "MIT"
 
@@ -12,7 +12,7 @@ class Align < Formula
 
   on_macos do
     resource "confirm-helper" do
-      url "https://github.com/liminalworksinc/align/releases/download/agent-v0.4.0/align-confirm-helper-0.4.0-darwin-universal.tar.gz"
+      url "https://github.com/liminalworksinc/align/releases/download/agent-v0.5.0/align-confirm-helper-0.5.0-darwin-universal.tar.gz"
       sha256 "REPLACE_WITH_HELPER_SHA256"
     end
   end
