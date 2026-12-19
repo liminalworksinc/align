@@ -5,7 +5,7 @@
 # and the five modules it imports (lib/v2/core.mts, lib/v2/retention-core.mts, lib/v2/metrics-core.mts,
 # lib/v2/excerpt-retention.mts, lib/v2/v3-relay-retention.mts), which the runtime gets so `fly ssh console` can run it.
 # The trust documents (docs/trust, docs/RETENTION.md) enter the build stage only.
-FROM node:24-bookworm-slim AS build
+FROM node:26-bookworm-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
@@ -19,7 +19,7 @@ COPY docs/RETENTION.md ./docs/RETENTION.md
 RUN npx next build
 
 # Runtime: production dependencies and the build output only, run as the unprivileged node user.
-FROM node:24-bookworm-slim
+FROM node:26-bookworm-slim
 WORKDIR /app
 ENV NODE_ENV=production HOSTED=1 ALIGN_DATA_DIR=/data PORT=8080
 COPY package.json package-lock.json ./
