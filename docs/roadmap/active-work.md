@@ -32,6 +32,16 @@ queue item or let `docs/roadmap/` become a plan archive.
 Check the parent only after every required subtask and evidence item passes. Add the
 release-visible outcome to `CHANGELOG.md`; Git preserves prior queue states.
 
+### [ ] INBOX-001: Review workspace decisions from Home
+
+- **Owner:** Workspace Home
+- **Direction:** Resume the most important decisions with their sources and next responsible person visible.
+- **Scope:** A read-only brief over the existing ranked workspace list. Preserve permissions, explicit holds, due outcomes and partial-read warnings. No additional data collection.
+- **Completion prerequisites:** none
+- **Evidence:**
+  - [x] Selection, conflicting states, partial coverage and links to the original reviews passed in `node --test scripts/test-decision-inbox.mjs`.
+  - [ ] Exercise Home with a keyboard and a narrow viewport.
+
 ### [ ] ALIGN-003: Preserve consent and turn evidence through sync and upgrades
 
 - **Priority:** P0

@@ -73,6 +73,8 @@ as accepting an invite with it ticked does (audited `device.workspace_added`); t
 for a device or workspace that is not mine, 409 `already_granted`.
 
 ## Goals feed
+`GET /api/v2/workspaces/:ws/goal-registry` (cookie or Bearer; off unless `ALIGN_GOAL_REGISTRY=1`, else 404): a read-only snapshot of the goals the caller may read, each with a view digest, for tools that keep their own copy of a workspace's goals. See [GOAL-REGISTRY.md](GOAL-REGISTRY.md).
+
 `GET /api/v2/workspaces/:ws/goals` (Bearer; `If-None-Match` supported → 304)
 → `{ "version": "<short hash>", "goals": [ Goal ] }` with header `ETag: "<version>"`.
 `Goal = { "id", "version": <int>, "title", "measures": [ { "id", "text", "target": string|null } ], "status": "active"|"achieved"|"dropped", "level": "company"|"team", "visibility": "private"|"team"|"workspace", "owner": { "id", "name" }, "team": { "id", "name" } | null, "anchors": { "repos": [string], "branch_patterns": [string], "issues": [string] }, "bindable": boolean }`
