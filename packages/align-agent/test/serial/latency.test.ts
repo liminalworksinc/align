@@ -20,17 +20,17 @@ const LIMIT_MS = 150;
  *  although the hook was fast. With 120, seven runs have to reach the limit. All of them count: none is dropped or
  *  repeated. */
 const RUNS = 120;
-/** p95 of a Node process that does nothing, on a machine with spare cores. Above this, the machine is busy. */
-const QUIET_BARE_P95_MS = 60;
-/** p95 of two synced writes like the ones a hook makes, on a quiet disk. Above this, the disk is busy. */
-const QUIET_DISK_P95_MS = 10;
-/** Past either of these the machine is too busy for the run to say anything about the hook's slowest runs. */
+/** A Node process that does nothing, on a machine with spare cores: its p95, and its median. Above these, the machine is
+ *  busy. Linux CI machines start Node in 20 to 34 ms, so the macOS numbers would call a swamped one quiet. */
+const QUIET_BARE_P95_MS = process.platform === "linux" ? 50 : 60;
+const QUIET_BARE_MEDIAN_MS = process.platform === "linux" ? 36 : 54;
+/** Two synced writes like the ones a hook makes take at most this long on a quiet disk. */
+const QUIET_DISK_MS = 10;
+/** Past either of these the machine is too busy to judge the hook's slowest runs. */
 const TOO_BUSY_BARE_P95_MS = 160;
 const TOO_BUSY_DISK_P95_MS = 100;
 /** What a typical hook run adds to the bare Node run beside it: 26 to 48 ms on quiet CI machines. */
 const TYPICAL_EXTRA_MS = 70;
-/** The bare Node median from which the extra time may grow, by the factor bare Node slowed by. */
-const QUIET_BARE_MEDIAN_MS = 54;
 
 const p95 = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.ceil(xs.length * 0.95) - 1];
 const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
@@ -56,23 +56,26 @@ function diskMs(home: string): number {
 /** Two checks, with the numbers printed on every run.
  *  - The slowest runs: p95 under 150 ms on a quiet machine. Bare Node runs and synced writes are interleaved with the
  *    hook runs. On a busy machine every process slows by about the same factor, so the limit grows by the factor bare
- *    Node slowed by (150 ms times bare p95 over 60 ms), and on a busy disk by the writes' p95 above 10 ms. Neither
+ *    Node slowed by (150 ms times bare p95 over its quiet p95), and on a busy disk by the writes' p95 above 10 ms. Neither
  *    number comes from the hook, so a slower hook still fails.
  *  - The typical run: on a fast machine a hook can get much slower and stay under 150 ms, so the median extra time over
- *    the bare Node run beside it is limited too.
- *  Past a bare p95 of 160 ms or a disk p95 of 100 ms the case is skipped with its numbers, never passed. */
+ *    the bare Node run beside it is limited too, and that limit grows with the medians of bare Node
+ *    and the writes in the same way.
+ *  Past a bare p95 of 160 ms the case is skipped with its numbers, never passed. Past a disk p95 of 100 ms only the
+ *  slowest runs can't be judged: the typical run is still checked, and the case is then skipped with its numbers. */
 function assertWithinLimit(tcase: { diagnostic(message: string): void; skip(message?: string): void }, { hook, bare, disk }: Samples): void {
   const h = p95(hook), b = p95(bare), d = p95(disk);
-  const limit = LIMIT_MS * Math.max(1, b / QUIET_BARE_P95_MS) + Math.max(0, d - QUIET_DISK_P95_MS);
+  const limit = LIMIT_MS * Math.max(1, b / QUIET_BARE_P95_MS) + Math.max(0, d - QUIET_DISK_MS);
   const slowest = `hook p95 ${h.toFixed(1)} ms, bare Node p95 ${b.toFixed(1)} ms, disk p95 ${d.toFixed(1)} ms, limit ${limit.toFixed(1)} ms`;
   const extra = median(hook.map((ms, i) => ms - bare[i]));
-  const extraLimit = TYPICAL_EXTRA_MS * Math.max(1, median(bare) / QUIET_BARE_MEDIAN_MS);
-  const typical = `hook median extra ${extra.toFixed(1)} ms over bare Node (median ${median(bare).toFixed(1)} ms), limit ${extraLimit.toFixed(1)} ms`;
+  const extraLimit = TYPICAL_EXTRA_MS * Math.max(1, median(bare) / QUIET_BARE_MEDIAN_MS) + Math.max(0, median(disk) - QUIET_DISK_MS);
+  const typical = `hook median extra ${extra.toFixed(1)} ms over bare Node (median ${median(bare).toFixed(1)} ms), disk median ${median(disk).toFixed(1)} ms, limit ${extraLimit.toFixed(1)} ms`;
   tcase.diagnostic(slowest);
   tcase.diagnostic(typical);
-  if (b > TOO_BUSY_BARE_P95_MS || d > TOO_BUSY_DISK_P95_MS) return tcase.skip(`machine too busy to measure hook latency: ${slowest}`);
-  assert.ok(h < limit, slowest);
+  if (b > TOO_BUSY_BARE_P95_MS) return tcase.skip(`machine too busy to measure hook latency: ${slowest}`);
   assert.ok(extra < extraLimit, typical);
+  if (d > TOO_BUSY_DISK_P95_MS) return tcase.skip(`disk too busy to measure the slowest hook runs, typical run checked: ${slowest}`);
+  assert.ok(h < limit, slowest);
 }
 
 function setup() {
@@ -109,8 +112,8 @@ function measure(sid: string, spentUsdMicros: number, nodeArgs: string[] = []): 
   return { hook, bare, disk };
 }
 
-/** Keeps the hook process busy for `ms` before its code runs. */
-const slowedBy = (ms: number): string[] => ["--import", `data:text/javascript,const t=performance.now();while(performance.now()-t<${ms});`];
+/** Makes the hook process use `ms` more CPU time before its code runs, as slower code would. */
+const slowedBy = (ms: number): string[] => ["--import", `data:text/javascript,const u=()=>{const c=process.cpuUsage();return c.user+c.system},t=u();while(u()-t<${ms * 1000});`];
 
 describe("claude hooks", () => {
   test("p95 latency under 150 ms with networking blocked", (tcase) => {
@@ -119,9 +122,9 @@ describe("claude hooks", () => {
   test("p95 latency under 150 ms with a budget below 80 percent and networking blocked", (tcase) => {
     assertWithinLimit(tcase, measure("sess-latency-below", 79));
   });
-  test("a hook that is 60 ms slower fails the same measurement", (tcase) => {
+  test("a hook that uses 60 ms more CPU time fails the same measurement", (tcase) => {
     const slowed = measure("sess-latency-slowed", 100, slowedBy(60));
-    if (p95(slowed.bare) > TOO_BUSY_BARE_P95_MS || p95(slowed.disk) > TOO_BUSY_DISK_P95_MS) return assertWithinLimit(tcase, slowed);
+    if (p95(slowed.bare) > TOO_BUSY_BARE_P95_MS) return assertWithinLimit(tcase, slowed);
     assert.throws(() => assertWithinLimit(tcase, slowed), /limit/);
   });
 });
