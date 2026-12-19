@@ -86,7 +86,8 @@ function attentionLine(a: any): string {
   const who = a.session_id ?? (a.sessions ? a.sessions.join(" + ") : "");
   const d = a.detail ?? {};
   const what =
-    a.type === "waiting_for_input" ? `"${short(plain(d.question), 90)}"${d.options?.length ? ` [${d.options.join(" / ")}]` : ""}` :
+    a.type === "waiting_for_input" && d.question == null ? `${d.name ? `${short(plain(d.name), 40)}: ` : ""}${d.reason ? `usage or rate limit (${short(plain(d.reason), 70)})` : "blocked, reason not stated"}` :
+    a.type === "waiting_for_input" ? `${d.name ? `${short(plain(d.name), 40)}: ` : ""}"${short(plain(d.question), 90)}"${d.options?.length ? ` [${d.options.join(" / ")}]` : ""}` :
     a.type === "spin_loop" ? plain(d.reason) :
     a.type === "file_collision" ? `${plain(d.file)} edited by ${d.edits ?? 2}+ edits from ${a.sessions?.length ?? 2} sessions` :
     a.type === "guardrail_violation" ? `${d.label ?? d.rule_type} (${d.hits} hits, ${d.blocked} blocked)` :
@@ -106,6 +107,7 @@ export function renderBrief(b: any): string {
     const sp = s.spend;
     out.push(
       `${s.sessions.total} sessions (${s.sessions.live} live), ${s.exec_events} exec events, ${s.exec_spans} work spans. ` +
+        `${s.sessions.waiting_for_input ? `${s.sessions.waiting_for_input} waiting on you. ` : ""}${s.sessions.blocked_limited ? `${s.sessions.blocked_limited} held by a usage or rate limit. ` : ""}${s.sessions.blocked_unstated ? `${s.sessions.blocked_unstated} blocked without a stated reason. ` : ""}` +
         `Spend ${money(sp.estimated_usd)} estimated${sp.metered_usd ? ` + ${money(sp.metered_usd)} metered` : ""}` +
         `${sp.unpriced_requests ? `, ${sp.unpriced_requests} requests unpriced` : ""}${sp.checkpoint_requests ? `, ${sp.checkpoint_requests} Antigravity checkpoints (no model name, not priced)` : ""}. Waste ${money(s.waste_usd)}${s.waste_unpriced_spans ? " (lower bound)" : ""}.`,
     );
