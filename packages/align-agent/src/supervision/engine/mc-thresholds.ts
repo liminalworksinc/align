@@ -64,3 +64,10 @@ export const WIN32_LOCK_TTL_MAX_MS = 30 * 24 * 3_600_000;
 
 /** A dispatch whose worker could not be started is delivered to a matching live session within this time. */
 export const DEFERRED_DISPATCH_TTL_MS = 24 * 3_600_000;
+
+/**
+ * align-d's Mission Control loops: how often the tailer looks for new Codex rollouts (so a new thread has a session row,
+ * and can be steered, within about 2 s of its file), and how often stale handoff packets are rebuilt and the dispatch
+ * tick runs.
+ */
+export const CODEX_DISCOVER_MS = 2_000, MISSION_LOOP_MS = 2_000;

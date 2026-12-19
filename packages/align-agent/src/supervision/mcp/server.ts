@@ -9,8 +9,10 @@ import { VERSION } from "../version.ts";
 import { pendingFooter, TOOL_MAP, type ToolCtx } from "./tools.ts";
 import { LISTED, MISSION_LISTED, MISSION_TOOL_NAMES, SUPERVISOR_TOOL_NAMES, WORKER_TOOL_NAMES } from "./listed.ts";
 import { v3EnabledAt } from "../v3/config.ts";
+import { missionEnabled } from "../mission-mode.ts";
 import { v3Instructions } from "../v3/gate.ts";
 import type { WakeDeps } from "../engine/wake.ts";
+import type { PushChecks } from "../engine/dispatch.ts";
 import { validate } from "./validate.ts";
 
 export const PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -48,9 +50,17 @@ export type Role = "supervisor" | "worker" | "mission";
 /** The tools an observation-mode endpoint (the installed daemon's) serves: nothing that changes a session. */
 export const OBSERVE_TOOL_NAMES = ["align_brief", "align_exec_log", "align_steering", "align_spend", "align_collisions", "align_project"];
 
-export function toolsFor(role: Role, observeOnly = false): string[] {
+/**
+ * The tools a role serves. The mission role in observation mode adds the mission tools to the observe tools; the ones
+ * that reach other sessions (the mission align_steer and align_delegate) only while mission mode is on (`missionOn`,
+ * read from <home>/mission-mode.json). align_guardrail and align_control are never served in observation mode.
+ */
+export function toolsFor(role: Role, observeOnly = false, missionOn = false): string[] {
   if (role === "worker") return observeOnly ? [] : WORKER_TOOL_NAMES;
-  if (role === "mission") return [...(observeOnly ? OBSERVE_TOOL_NAMES : SUPERVISOR_TOOL_NAMES), ...MISSION_TOOL_NAMES];
+  if (role === "mission") {
+    if (!observeOnly) return [...SUPERVISOR_TOOL_NAMES, ...MISSION_TOOL_NAMES];
+    return [...OBSERVE_TOOL_NAMES, ...(missionOn ? ["align_steer"] : []), ...MISSION_TOOL_NAMES.filter((n) => missionOn || n !== "align_delegate")];
+  }
   if (observeOnly) return [...OBSERVE_TOOL_NAMES];
   return SUPERVISOR_TOOL_NAMES;
 }
@@ -120,10 +130,12 @@ export async function callTool(ctx: ToolCtx, name: string, args: unknown, role: 
 }
 
 export async function handleRpc(db: Db, home: string | null, mcpSession: string | null, req: RpcRequest, now = Date.now(), role: Role = "supervisor", wake: WakeDeps | null = null, observeOnly = false,
-  sessionCwd: string | null = null, harness: string | null = null): Promise<{ response: unknown | null; newSession?: string }> {
+  sessionCwd: string | null = null, harness: string | null = null, pushChecks: PushChecks | null = null): Promise<{ response: unknown | null; newSession?: string }> {
   if (!req || req.jsonrpc !== "2.0" || typeof req.method !== "string") return { response: rpcError((req as any)?.id, -32600, "invalid request") };
   const isNotification = req.id === undefined;
   if (isNotification) return { response: null };
+  // Mission mode widens the observation-mode mission listing (and what it may call); read only where it matters.
+  const missionOn = role === "mission" && observeOnly && !!home && missionEnabled(home, now);
   switch (req.method) {
     case "initialize": {
       const sid = crypto.randomBytes(16).toString("hex");
@@ -149,19 +161,20 @@ export async function handleRpc(db: Db, home: string | null, mcpSession: string 
       return { response: { jsonrpc: "2.0", id: req.id, result: {} } };
     case "tools/list": {
       const v3 = await v3Catalog(role, home);
-      const tools = toolsFor(role, observeOnly).map((n) => ({ name: n, ...(role === "mission" ? (MISSION_LISTED[n] ?? LISTED[n]) : LISTED[n]) }));
+      const tools = toolsFor(role, observeOnly, missionOn).map((n) => ({ name: n, ...(role === "mission" ? (MISSION_LISTED[n] ?? LISTED[n]) : LISTED[n]) }));
       if (v3) for (const n of v3.v3ToolNames(home)) tools.push({ name: n, ...v3.v3Listed(n, sessionCwd !== null) });
       return { response: { jsonrpc: "2.0", id: req.id, result: { tools } } };
     }
     case "tools/call": {
       const name = req.params?.name;
       if (typeof name !== "string") return { response: rpcError(req.id, -32602, "params.name is required") };
-      const live = observeOnly && !toolsFor(role, true).includes(name) ? await v3Catalog(role, home) : null;
-      if (observeOnly && !live?.V3_TOOL_MAP.has(name) && (!toolsFor(role, true).includes(name) || (name === "align_project" && req.params?.arguments?.action === "auto"))) {
+      const served = observeOnly ? toolsFor(role, true, missionOn) : null;
+      const live = served && !served.includes(name) ? await v3Catalog(role, home) : null;
+      if (served && !live?.V3_TOOL_MAP.has(name) && (!served.includes(name) || (name === "align_project" && req.params?.arguments?.action === "auto"))) {
         return { response: { jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text: "This tool action is unavailable in observation mode." }], isError: true } } };
       }
       if (mcpSession) db.prepare("UPDATE mcp_clients SET last_seen_at = ? WHERE mcp_session_id = ?").run(now, mcpSession);
-      const toolCtx: ToolCtx = { db, home, mcp_session_id: mcpSession, now, wake, session_cwd: sessionCwd };
+      const toolCtx: ToolCtx = { db, home, mcp_session_id: mcpSession, now, wake, session_cwd: sessionCwd, pushChecks };
       if (harness) ctxHarness.set(toolCtx, harness);
       return { response: { jsonrpc: "2.0", id: req.id, result: await callTool(toolCtx, name, req.params?.arguments, role) } };
     }
@@ -184,7 +197,8 @@ export function sessionFolder(header: string | string[] | undefined): string | n
   }
 }
 
-export async function handleMcp(db: Db, home: string | null, req: http.IncomingMessage, res: http.ServerResponse, url?: URL, wake: WakeDeps | null = null, observeOnly = false): Promise<void> {
+export async function handleMcp(db: Db, home: string | null, req: http.IncomingMessage, res: http.ServerResponse, url?: URL, wake: WakeDeps | null = null, observeOnly = false,
+  pushChecks: PushChecks | null = null): Promise<void> {
   // POST /mcp serves supervisor tools; POST /mcp?role=worker serves the worker-only check-in tools; POST
   // /mcp?profile=mission adds the mission tools. role=worker wins; any other profile value is the default endpoint.
   const role: Role = url?.searchParams.get("role") === "worker" ? "worker" : url?.searchParams.get("profile") === "mission" ? "mission" : "supervisor";
@@ -234,7 +248,7 @@ export async function handleMcp(db: Db, home: string | null, req: http.IncomingM
   const responses: unknown[] = [];
   let newSession: string | undefined;
   for (const r of reqs) {
-    const out = await handleRpc(db, home, sid ?? newSession ?? null, r, Date.now(), role, wake, observeOnly, sessionCwd, harness);
+    const out = await handleRpc(db, home, sid ?? newSession ?? null, r, Date.now(), role, wake, observeOnly, sessionCwd, harness, pushChecks);
     if (out.newSession) newSession = out.newSession;
     if (out.response) responses.push(out.response);
   }

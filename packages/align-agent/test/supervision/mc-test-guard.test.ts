@@ -27,9 +27,12 @@ const TEST_ROOT = path.dirname(SUPERVISION);
 const BLOCK_NET = path.join(TEST_ROOT, "fixtures", "block-net.mjs");
 const posixOnly = { skip: process.platform === "win32" ? "the shims and Unix sockets are POSIX only (no Windows runner)" : false };
 
+/** The perf folder: the mc benchmarks there run apart (npm run test:supervision:perf) and follow the same rules. */
+const PERF = path.join(SUPERVISION, "perf");
+
 function mcTestFiles(): string[] {
   const pick = (dir: string) => fs.readdirSync(dir).filter((f) => /^mc-.*\.test\.ts$/.test(f)).map((f) => path.join(dir, f));
-  return [...pick(SUPERVISION), ...pick(TEST_ROOT)];
+  return [...pick(SUPERVISION), ...pick(TEST_ROOT), ...pick(PERF)];
 }
 
 /** The first import statement of a file (side-effect or binding form). */
@@ -43,6 +46,7 @@ test("every mc test file loads the guard first, and every one that starts a prog
   const files = mcTestFiles();
   assert.ok(files.some((f) => f.endsWith("mc-test-guard.test.ts")), "this file is found by the scan");
   assert.ok(files.length >= 3);
+  assert.ok(files.some((f) => path.dirname(f) === PERF), "the mc benchmarks in perf/ are scanned too");
   for (const file of files) {
     const rel = path.relative(TEST_ROOT, file);
     const src = fs.readFileSync(file, "utf8");

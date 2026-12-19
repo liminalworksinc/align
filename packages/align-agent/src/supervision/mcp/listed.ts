@@ -73,9 +73,32 @@ export const SUPERVISOR_TOOL_NAMES = ["align_brief", "align_exec_log", "align_st
 // are kept apart from LISTED so the default listing stays byte-identical. Each entry plus its comma must stay within
 // 500 bytes, and the whole mission listing within 7,600 (test/supervision/mc-mission-profile.test.ts).
 export const MISSION_LISTED: Record<string, { description: string; inputSchema: Schema }> = {
+  // The mission variant of align_steer: mission targets added; guardrails, reply_to_escalation_id and force left out,
+  // and mode narrowed to the two read-only modes, because every target gets a message from another agent session
+  // (D36). At most 200 bytes larger than the default entry.
+  align_steer: {
+    description: "Message other agent sessions: a session, workstream or mission (target: session_id, \"ms_...\", or {session_id}|{workstream_id}|{mission_id, harness?}). Reaches sessions busy, paused or active in the last 30 min; one such target is woken, several are not. Arrives as a message from another agent session, not the person (max 4,000 chars, 2 per session per 10 min). Returns delivery_state.",
+    inputSchema: {
+      type: "object",
+      properties: { target: W, mode: { enum: ["next_turn", "mid_turn_advisory"] }, message: S, priority: { enum: ["low", "normal", "high", "urgent"] }, ttl_minutes: { type: "integer" } },
+      required: ["target", "mode", "message"],
+    },
+  },
   align_audit: {
     description: "Where agent spend went (window default 7d): focus share per project vs targets, leaks with savings at list prices (temp-folder automation on frontier models, polling, file thrash, context bloat), shipped and verified work, models, disk. Read-only.",
     inputSchema: { type: "object", properties: { window: W, sections: { type: "array", items: { enum: ["focus", "leaks", "shipped", "models", "resources"] } } } },
   },
+  align_handoff: {
+    description: "Verified mission handoff (<=2.4 KB): constraints, source_verified (HEAD, last check, edited files), unresolved, agent_reported (untrusted). Default: your folder's mission.",
+    inputSchema: { type: "object", properties: { mission_id: S, cwd: S, format: { enum: ["json", "md"] }, refresh: { type: "boolean" } } },
+  },
+  align_delegate: {
+    description: "Hand a task to a mission harness (busy: next hook; idle: woken if wake is on; none: held until one starts). Returns dispatch_id.",
+    inputSchema: {
+      type: "object",
+      properties: { mission_id: S, harness: S, task: S, verify_cmd: S, budget_usd: { type: "number" }, requested_tier: { enum: ["frontier", "standard", "fast"] }, requested_model: S },
+      required: ["mission_id", "harness", "task"],
+    },
+  },
 };
-export const MISSION_TOOL_NAMES = ["align_audit"];
+export const MISSION_TOOL_NAMES = ["align_audit", "align_handoff", "align_delegate"];

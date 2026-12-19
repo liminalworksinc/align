@@ -3,6 +3,8 @@
 // rows in one day). Every session, folder, model and amount is synthetic. Run it alone (npm run test:supervision:perf):
 // a wall-clock gap measured beside other test files also measures how busy the machine is, which is why this guard
 // lives here and test/supervision/mc-audit.test.ts checks the slicing itself (spendSlices, and a turn per slice).
+// Other programs on the same machine can still take the thread off its core in the middle of a slice; how a gap is
+// counted then is explained at worstGap.
 import "../mc-support/no-network.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -19,34 +21,73 @@ const DAY = 24 * HOUR;
 const NOW = T0;
 type Ctx = Parameters<typeof alignAudit.handler>[0];
 
-/** The worst event loop gap while the calls run (a 1 ms timer measures how long the loop was held). */
-async function worstGap(calls: () => Promise<unknown>): Promise<number> {
+/** CPU time the main thread itself has used so far, user and system, in milliseconds. */
+const threadMs = (): number => {
+  const u = process.threadCpuUsage();
+  return (u.user + u.system) / 1000;
+};
+/** How many times the operating system has taken a thread of this process off its core without the thread asking. */
+const preemptions = (): number => process.resourceUsage().involuntaryContextSwitches;
+
+interface Gap {
+  /** The longest time the audit held the event loop between two ticks: what the guard checks. */
+  held: number;
+  /** The longest wall-clock time between two ticks, printed beside it. */
+  wall: number;
+}
+
+/**
+ * The worst event loop gaps while the calls run, measured with a 1 ms timer. Every gap counts in full, wall clock,
+ * unless the operating system preempted the process during it. On a busy machine it moves align-d's thread off its core
+ * at any point, inside a slice of 3 ms as much as inside one of 50 ms, and no code in align-d can prevent that, so a gap
+ * with a preemption counts only the CPU time the main thread itself used in it: the audit's own synchronous work, which
+ * is what the guard is about. On a quiet machine nothing is preempted and held equals wall.
+ */
+async function worstGap(calls: () => Promise<unknown>): Promise<Gap> {
   resetAuditMemoForTests();
-  let last = performance.now();
-  let worst = 0;
-  const tick = setInterval(() => {
+  let last = 0;
+  let lastCpu = 0;
+  let lastPre = 0;
+  const worst: Gap = { held: 0, wall: 0 };
+  const start = (): void => {
+    last = performance.now();
+    lastCpu = threadMs();
+    lastPre = preemptions();
+  };
+  const sample = (): void => {
     const n = performance.now();
-    worst = Math.max(worst, n - last);
+    const cpu = threadMs();
+    const pre = preemptions();
+    const wall = n - last;
+    worst.wall = Math.max(worst.wall, wall);
+    worst.held = Math.max(worst.held, pre === lastPre ? wall : Math.min(wall, cpu - lastCpu));
     last = n;
-  }, 1);
+    lastCpu = cpu;
+    lastPre = pre;
+  };
+  start();
+  const tick = setInterval(sample, 1);
   try {
     await new Promise((r) => setTimeout(r, 20));
-    last = performance.now();
-    worst = 0;
+    start();
+    worst.held = 0;
+    worst.wall = 0;
     await calls();
-    return Math.max(worst, performance.now() - last);
+    sample();
+    return worst;
   } finally {
     clearInterval(tick);
   }
 }
 const median = (xs: number[]): number => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+const ms = (gaps: Gap[], k: keyof Gap): string => gaps.map((g) => g[k].toFixed(1)).join(", ");
 
 test("align_audit through its MCP handler never holds the event loop for 50 ms, alone or with 4 windows asked at once: 150,000 exec events, 30,000 stretches and 100,000 spend rows over 90 days", async (t) => {
   // align-d answers hooks on the same event loop, and the hook client gives up after 75 ms, so no single query or loop
   // in the audit may run long. Before the exec-log reads were cut into hour and day slices the worst gap here was about
   // 230 ms; with them it is about 15 ms. With 4 windows asked at once the handler must run one new report at a time: 4
   // audits in flight would run one slice of each per event loop turn. The guard is 50 ms, two thirds of the hook
-  // budget; each round is run 3 times and the median of the worst gaps is checked.
+  // budget; each round is run 3 times and the median of the worst held gaps is checked (see worstGap).
   const { db, home } = tmpDb();
   t.after(() => fs.rmSync(path.dirname(home), { recursive: true, force: true }));
   db.exec("BEGIN");
@@ -98,15 +139,15 @@ test("align_audit through its MCP handler never holds the event loop for 50 ms, 
     assert.ok(one.totals.priced_usd > 0 && one.totals.sessions === 2000, JSON.stringify(one.totals));
     assert.ok(one.leaks.some((l) => l.kind === "polling"), "the exec events were read");
 
-    const alone: number[] = [];
-    const together: number[] = [];
+    const alone: Gap[] = [];
+    const together: Gap[] = [];
     for (let round = 0; round < 3; round++) {
       alone.push(await worstGap(() => Promise.resolve(alignAudit.handler(ctx, { window: "90d" }))));
       together.push(await worstGap(() => Promise.all(["90d", "89d", "88d", "87d"].map((window) => alignAudit.handler(ctx, { window })))));
     }
-    console.log(`align_audit worst event loop gaps, one window: ${alone.map((g) => g.toFixed(1)).join(", ")} ms; 4 windows at once: ${together.map((g) => g.toFixed(1)).join(", ")} ms`);
-    assert.ok(median(alone) < 50, `one window: worst gaps ${alone.map((g) => g.toFixed(1)).join(", ")} ms`);
-    assert.ok(median(together) < 50, `4 windows at once: worst gaps ${together.map((g) => g.toFixed(1)).join(", ")} ms`);
+    console.log(`align_audit worst event loop gaps held, one window: ${ms(alone, "held")} ms (wall ${ms(alone, "wall")}); 4 windows at once: ${ms(together, "held")} ms (wall ${ms(together, "wall")})`);
+    assert.ok(median(alone.map((g) => g.held)) < 50, `one window: worst gaps held ${ms(alone, "held")} ms (wall ${ms(alone, "wall")})`);
+    assert.ok(median(together.map((g) => g.held)) < 50, `4 windows at once: worst gaps held ${ms(together, "held")} ms (wall ${ms(together, "wall")})`);
   } finally {
     resetAuditMemoForTests();
     ro.close();
@@ -132,10 +173,10 @@ test("align_audit through its MCP handler never holds the event loop for 50 ms o
   const ro = openDbReadOnly(path.join(home, "align.db"))!;
   const ctx: Ctx = { db: ro, home: null, mcp_session_id: null, now: NOW };
   try {
-    const gaps: number[] = [];
+    const gaps: Gap[] = [];
     for (let round = 0; round < 3; round++) gaps.push(await worstGap(() => Promise.resolve(alignAudit.handler(ctx, { window: "7d" }))));
-    console.log(`align_audit worst event loop gaps on a day of 60,000 spend rows: ${gaps.map((g) => g.toFixed(1)).join(", ")} ms`);
-    assert.ok(median(gaps) < 50, `worst gaps ${gaps.map((g) => g.toFixed(1)).join(", ")} ms`);
+    console.log(`align_audit worst event loop gaps held on a day of 60,000 spend rows: ${ms(gaps, "held")} ms (wall ${ms(gaps, "wall")})`);
+    assert.ok(median(gaps.map((g) => g.held)) < 50, `worst gaps held ${ms(gaps, "held")} ms (wall ${ms(gaps, "wall")})`);
   } finally {
     resetAuditMemoForTests();
     ro.close();

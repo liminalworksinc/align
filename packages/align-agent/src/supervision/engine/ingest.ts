@@ -13,6 +13,7 @@ import { compactEvent, markWaste } from "./compactor.ts";
 import { checkGuardrails, recordHits, type CheckResult } from "./guardrails.ts";
 import { bumpEvent, detectCollision } from "./rollup.ts";
 import { foldStartedFor } from "./maintenance.ts";
+import { reopenArchived, resolveMission } from "./missions.ts";
 
 export type EventKind = "file_edit" | "file_read" | "shell" | "mcp" | "git" | "search" | "subagent_spawn" | "model_step" | "steer_delivered" | "control";
 export type EventStatus = "started" | "ok" | "error" | "denied" | "unconfirmed";
@@ -74,6 +75,8 @@ interface SessionRow {
   model: string | null;
   current_steering_id: string | null;
   status: string;
+  mission_id: string | null;
+  session_goal?: string | null;
 }
 
 function validate(ev: ExecEventInput): void {
@@ -107,21 +110,35 @@ export function touchSession(db: Db, ev: ExecEventInput, ts: number, now = Date.
     git_branch ??= existing.git_branch;
   }
   const workstream_id = workstreamId(repo_root, git_branch, cwd);
+  // The mission is resolved only for a new session, one without a mission yet, or one whose repository or branch
+  // changed. Otherwise this adds no query and no file read.
+  const needMission = !existing || existing.mission_id == null || existing.repo_root !== repo_root || existing.git_branch !== git_branch;
+  const mission_id = needMission
+    ? resolveMission(db, { repo_root, git_branch, cwd, session_goal: existing?.session_goal ?? null }, now)
+    : (existing?.mission_id ?? null);
+  // New live work on a mission the person archived brings it back to the list: a session that joins it, or one of its
+  // sessions that resumes after going idle. History read later (an old event) does not.
+  if (mission_id && isRecent(ts, now)) {
+    const joined = needMission && mission_id !== (existing?.mission_id ?? null);
+    const resumed = !!existing && (existing.status === "idle" || existing.status === "ended");
+    if (joined || resumed) reopenArchived(db, mission_id, now);
+  }
   if (!existing) {
     stmt(db,
-      `INSERT INTO sessions (session_id, harness, capture_tier, repo_root, git_branch, workstream_id, cwd, model, transcript_path, current_steering_id, status, started_at, last_active_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?, ?, ?)`,
-    ).run(ev.session_id, ev.harness, ev.capture_tier ?? "native", repo_root, git_branch, workstream_id, cwd, ev.model ?? null, ev.transcript_path ?? null, ev.steering_snapshot_id ?? null, isRecent(ts, now) ? "active" : "idle", ts, ts);
-    return { session_id: ev.session_id, repo_root, git_branch, workstream_id, cwd, model: ev.model ?? null, current_steering_id: ev.steering_snapshot_id ?? null, status: "active" };
+      `INSERT INTO sessions (session_id, harness, capture_tier, repo_root, git_branch, workstream_id, cwd, model, transcript_path, current_steering_id, status, started_at, last_active_at, mission_id)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?, ?, ?, ?)`,
+    ).run(ev.session_id, ev.harness, ev.capture_tier ?? "native", repo_root, git_branch, workstream_id, cwd, ev.model ?? null, ev.transcript_path ?? null, ev.steering_snapshot_id ?? null, isRecent(ts, now) ? "active" : "idle", ts, ts, mission_id);
+    return { session_id: ev.session_id, repo_root, git_branch, workstream_id, cwd, model: ev.model ?? null, current_steering_id: ev.steering_snapshot_id ?? null, status: "active", mission_id };
   }
   stmt(db,
     `UPDATE sessions SET repo_root = ?, git_branch = ?, workstream_id = ?, cwd = ?, model = COALESCE(?, model),
        transcript_path = COALESCE(?, transcript_path), last_active_at = MAX(last_active_at, ?),
        idle_since = CASE WHEN status IN ('idle','ended') AND ? THEN NULL ELSE idle_since END,
-       status = CASE WHEN status IN ('idle','ended') AND ? THEN 'active' ELSE status END
+       status = CASE WHEN status IN ('idle','ended') AND ? THEN 'active' ELSE status END,
+       mission_id = CASE WHEN ? THEN ? ELSE mission_id END
      WHERE session_id = ?`,
-  ).run(repo_root, git_branch, workstream_id, cwd, ev.model ?? null, ev.transcript_path ?? null, ts, isRecent(ts, now) ? 1 : 0, isRecent(ts, now) ? 1 : 0, ev.session_id);
-  return { ...existing, repo_root, git_branch, workstream_id, cwd, model: ev.model ?? existing.model };
+  ).run(repo_root, git_branch, workstream_id, cwd, ev.model ?? null, ev.transcript_path ?? null, ts, isRecent(ts, now) ? 1 : 0, isRecent(ts, now) ? 1 : 0, needMission ? 1 : 0, mission_id, ev.session_id);
+  return { ...existing, repo_root, git_branch, workstream_id, cwd, model: ev.model ?? existing.model, mission_id };
 }
 
 /** Scrub and bound the event target: commands can carry tokens, and paths can be absurdly long. */
@@ -234,7 +251,7 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
 
 export const PROMPT_MAX_CHARS = 300;
 /** Harness-injected wrappers that arrive as "user" text but are not something the user typed. */
-const WRAPPER_PREFIXES = ["Goal check-in:", "[Align supervisor", "<cross-session-message", "<agent-message", "Another Claude session sent a message", "Stop hook feedback:", "This session is being continued from a previous conversation", "<bash-", "<task-notification", "<local-command", "<system-reminder", "<command-name", "<command-message", "<command-args", "<environment_context", "<user_instructions", "<turn_aborted", "[Request interrupted", "Caveat: The messages below were generated"];
+const WRAPPER_PREFIXES = ["Goal check-in:", "[Align supervisor", "[Align handoff", "[Message from another agent session", "<cross-session-message", "<agent-message", "Another Claude session sent a message", "Stop hook feedback:", "This session is being continued from a previous conversation", "<bash-", "<task-notification", "<local-command", "<system-reminder", "<command-name", "<command-message", "<command-args", "<environment_context", "<user_instructions", "<turn_aborted", "[Request interrupted", "Caveat: The messages below were generated"];
 
 /** The user's own words, scrubbed and bounded, or null for empty text and harness wrappers. */
 export function cleanPrompt(text: unknown): string | null {
@@ -264,10 +281,20 @@ export function cleanPrompt(text: unknown): string | null {
  * Record a genuine user prompt: the session's latest pivot (only if newer than what is stored) and, the first time,
  * its goal (the first genuine prompt, never overwritten). Returns true when the pivot was stored.
  */
-export function recordPrompt(db: Db, session_id: string, text: unknown, ts: number): boolean {
+export function recordPrompt(db: Db, session_id: string, text: unknown, ts: number, now = Date.now()): boolean {
   const clean = cleanPrompt(text);
   if (!clean) return false;
-  stmt(db, "UPDATE sessions SET session_goal = ?, session_goal_at = ? WHERE session_id = ? AND session_goal IS NULL").run(clean, ts, session_id);
+  const goalSet = Number(stmt(db, "UPDATE sessions SET session_goal = ?, session_goal_at = ? WHERE session_id = ? AND session_goal IS NULL").run(clean, ts, session_id).changes) > 0;
+  // A session outside git with no project folder gets its mission from its first genuine prompt.
+  if (goalSet) {
+    const s = stmt(db, "SELECT cwd FROM sessions WHERE session_id = ? AND mission_id IS NULL AND repo_root IS NULL").get(session_id) as { cwd: string | null } | undefined;
+    if (s) {
+      const mission_id = resolveMission(db, { repo_root: null, git_branch: null, cwd: s.cwd, session_goal: clean }, now);
+      if (mission_id && Number(stmt(db, "UPDATE sessions SET mission_id = ? WHERE session_id = ? AND mission_id IS NULL AND repo_root IS NULL").run(mission_id, session_id).changes) && isRecent(ts, now)) {
+        reopenArchived(db, mission_id, now);
+      }
+    }
+  }
   return (
     Number(
       stmt(db, "UPDATE sessions SET latest_user_prompt = ?, latest_user_prompt_at = ? WHERE session_id = ? AND (latest_user_prompt_at IS NULL OR latest_user_prompt_at <= ?)").run(clean, ts, session_id, ts).changes,

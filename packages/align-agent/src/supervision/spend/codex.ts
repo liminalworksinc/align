@@ -124,16 +124,20 @@ export function parseCodexLine(line: string, st: CodexFileState): ParsedEvent[] 
       st.query_source = c.qs;
       st.auto_review = c.autoReview;
       if (str(payload.model)) st.model = str(payload.model);
-      if (st.native && c.qs === "main") out.push({ kind: "session", harness: "codex", native_session_id: st.native, cwd: str(payload.cwd), ts });
+      if (st.native && c.qs === "main") out.push({ kind: "session", harness: "codex", native_session_id: st.native, cwd: str(payload.cwd), ts, model: st.model });
       st.cwd = str(payload.cwd);
       return out;
     }
     case "turn_context": {
+      const prevModel = st.model;
       if (str(payload.model)) st.model = str(payload.model);
       const cwd = str(payload.cwd);
       if (cwd && st.native && st.query_source === "main" && st.cwd && cwd !== st.cwd && !(st.other_cwds || []).includes(cwd) && (st.other_cwds || []).length < 8) {
         st.other_cwds = [...(st.other_cwds || []), cwd];
-        out.push({ kind: "session", harness: "codex", native_session_id: st.native, cwd, ts });
+        out.push({ kind: "session", harness: "codex", native_session_id: st.native, cwd, ts, model: st.model });
+      } else if (st.model && st.model !== prevModel && st.native && st.query_source === "main") {
+        // Rollouts name the model in turn_context, not session_meta: tell the session row (cwd null keeps its folder).
+        out.push({ kind: "session", harness: "codex", native_session_id: st.native, cwd: null, ts, model: st.model });
       }
       st.root_turn = str(payload.root_turn_id) || str(payload.turn_id) || st.root_turn;
       return out;

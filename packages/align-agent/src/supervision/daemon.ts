@@ -10,6 +10,12 @@ import { loadManifests, type Manifest } from "./adapters/manifest.ts";
 import { listenAdapterBridge, readAdapterBridge } from "./adapters/mcp-bridge.ts";
 import { handleHook, parseHookInput, denyOutput } from "./hooks/handler.ts";
 import { SteeringDelivery } from "./hooks/steering-delivery.ts";
+import { HandoffDelivery } from "./hooks/handoff-delivery.ts";
+import type { SteeringOffer } from "./workspace-hook.ts";
+import { missionEnabled } from "./mission-mode.ts";
+import { packetHome, refreshPackets } from "./engine/handoff.ts";
+import { dispatchTick, type PushChecks } from "./engine/dispatch.ts";
+import { backfillMissionSlice, BACKFILL_WINDOW_MS } from "./engine/missions.ts";
 import { localPauseReason } from "./pause.ts";
 import { removeBlockRecord, writeBlockRecord } from "./engine/block-record.ts";
 import { latchFor, type MessageRow } from "./engine/mailbox.ts";
@@ -24,11 +30,11 @@ import { defaultRoots } from "./workers/transcripts.ts";
 import { loadPriceOverrides, type OverrideState } from "./spend/overrides.ts";
 import { loadTierOverrides, plainConfigText } from "./spend/tiers.ts";
 import { classifierConfig, classifyPass } from "./engine/projects.ts";
-import { findOnPath, probeQuietSessions, pushMessage, realWakeDeps, type WakeDeps, type WakeTarget } from "./engine/wake.ts";
+import { findOnPath, probeQuietSessions, pushMessage, realWakeDeps, type WakeDeps, type WakeGate, type WakeTarget } from "./engine/wake.ts";
 import { watchOnce } from "./workers/watcher.ts";
 import { openDb, journalMode, type Db } from "./db/open.ts";
 import { sweep } from "./engine/compactor.ts";
-import { RESOURCES_INTERVAL_MS } from "./engine/mc-thresholds.ts";
+import { CODEX_DISCOVER_MS, MISSION_LOOP_MS, RESOURCES_INTERVAL_MS } from "./engine/mc-thresholds.ts";
 import { resourcesSnapshot, writeResourcesSnapshot } from "./engine/resources.ts";
 import { platformAdapter, type PlatformDeps } from "./platform/os.ts";
 import { foldBackfillSlice, KEEP_FREE_PAGES, vacuumSlice } from "./engine/maintenance.ts";
@@ -56,6 +62,13 @@ export interface DaemonContext {
     retention: (RetentionPolicy & { error: string | null; expired: number; max_slice_ms: number; last_run_at: string | null; backlog: boolean }) | null;
     vacuum: { incremental: boolean; free_mb: number; returned_mb: number; max_slice_ms: number } | null;
   };
+  /**
+   * Whether mission mode is on for this supervision home (`<home>/mission-mode.json`, read at most once every 2 s).
+   * It turns on mission handoff offers, and offers of messages between agent sessions in observe mode without --steering.
+   */
+  missionOn: (now?: number) => boolean;
+  /** Handoff offers for a new session on a mission (spec 5.1); acknowledged through /steering/ack like a mailbox offer. */
+  handoff: HandoffDelivery;
 }
 
 export interface DaemonOptions {
@@ -94,6 +107,12 @@ export interface DaemonOptions {
   resourcesMs?: number;
   /** OS facts for the resources guard (platform, statfs, temp folders). Default: this machine. Tests pass fakes. */
   platform?: PlatformDeps;
+  /** How often the tailer looks for new Codex rollouts in the recent day folders (default CODEX_DISCOVER_MS, 2 s). Workers only. */
+  codexDiscoverMs?: number;
+  /** How often align-d rebuilds stale handoff packets and runs the dispatch tick (default MISSION_LOOP_MS, 2 s). Workers only. */
+  missionMs?: number;
+  /** How often a mission backfill slice runs until a whole round fills nothing (default 5 s). Workers only. */
+  backfillMs?: number;
 }
 
 export interface Daemon {
@@ -143,13 +162,46 @@ function tokenMatches(req: http.IncomingMessage, expected: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function routeTable(observeOnly: boolean, guardrails: boolean, steering: boolean, wakeHome: string | null, mcpToken: string | null = null): Map<string, Handler> {
+/**
+ * The mailbox offer reservations of one daemon: present with --steering, with terminal wake, and in observe mode (where
+ * mission mode can turn mailbox offers on without --steering). startDaemon shares it with the dispatch tick, so a
+ * re-push never races a hook offer of the same message.
+ */
+function steeringDeliveryFor(observeOnly: boolean, steering: boolean, wakeHome: string | null): SteeringDelivery | null {
+  return steering || wakeHome || observeOnly ? new SteeringDelivery() : null;
+}
+
+/**
+ * Whether text one agent session wrote for another may be handed over: always outside observation mode; in it, only
+ * with --steering or while mission mode is on (D17), the same rule as the hook offers. The dispatch tick reads this
+ * too, so `align mission disable` also stops held tasks from being delivered and waiting ones from being pushed.
+ */
+export function peerDeliveryOn(observeOnly: boolean, steering: boolean, missionOn: boolean): boolean {
+  return !observeOnly || steering || missionOn;
+}
+
+function routeTable(
+  observeOnly: boolean,
+  guardrails: boolean,
+  steering: boolean,
+  wakeHome: string | null,
+  mcpToken: string | null = null,
+  delivery: SteeringDelivery | null = steeringDeliveryFor(observeOnly, steering, wakeHome),
+  gate: WakeGate | null = null,
+): Map<string, Handler> {
   const r = new Map<string, Handler>();
-  const delivery = steering || wakeHome ? new SteeringDelivery() : null;
-  if (steering && delivery) r.set("/steering/ack", (req, res, url, ctx) => {
+  // Mission tools push peer messages through the same gate and reservations as the /wake route.
+  const pushChecks: PushChecks = { gate, delivery };
+  // Offers need this route to be acknowledged, so offers are only made where it exists (observe mode; --steering
+  // implies observe mode). A token is tried as a mailbox offer first, then as a handoff offer.
+  const ackable = steering || observeOnly;
+  if (ackable) r.set("/steering/ack", (req, res, url, ctx) => {
     if (req.method !== "POST") return sendJson(res, 405, { error: "POST only" });
     const token = /^\/steering\/ack\/([a-f0-9-]{36})$/.exec(url.pathname)?.[1];
-    if (!token || !delivery.acknowledge(ctx.db, token, Date.now())) return sendJson(res, 404, { error: "offer unavailable" });
+    const now = Date.now();
+    if (!token || !(delivery?.acknowledge(ctx.db, token, now) || ctx.handoff.acknowledge(ctx.db, token, now))) {
+      return sendJson(res, 404, { error: "offer unavailable" });
+    }
     sendJson(res, 200, { delivered: true });
   });
   if (wakeHome && delivery) r.set("/wake", async (req, res, url, ctx) => {
@@ -199,8 +251,21 @@ function routeTable(observeOnly: boolean, guardrails: boolean, steering: boolean
       const now = Date.now();
       const result = handleHook(ctx.db, ctx.layout.home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate);
       const adapterDenied = input.event === "pre_tool" && (enforceGuardrails || enforceGate) && result.stdout && JSON.parse(result.stdout).decision === "deny";
-      const offer = steering && !deniedReason && !result.stderr && !adapterDenied && req.headers["x-align-steering"] === "1"
-        ? delivery?.offer(ctx.db, input, now) : undefined;
+      // One offer slot per hook (B4.2): a pending handoff first, then a mailbox message. handleHook above already
+      // created the session and its mission, so a new session's first hook can carry its handoff.
+      const offering = req.headers["x-align-steering"] === "1" && ackable && !deniedReason && !result.stderr && !adapterDenied
+        && (steering || ctx.missionOn(now));
+      let offer: SteeringOffer | undefined;
+      if (offering) {
+        try {
+          offer = ctx.handoff.offer(ctx.db, input, now);
+        } catch (err) {
+          // A handoff problem never costs the hook its result or its mailbox offer.
+          process.stderr.write(`align-d: handoff offer for ${input.harness}/${input.native_event} failed: ${(err as Error).message}\n`);
+        }
+        // Mission mode alone offers only messages between agent sessions; the supervisor's own messages need --steering.
+        offer ??= delivery?.offer(ctx.db, input, now, { peerOnly: !steering });
+      }
       // Said only when it happened: an answer that follows an error below must not read as "no rule applies".
       const checked = enforceGuardrails && input.event === "pre_tool";
       return sendJson(res, 200, { ...result, ...(offer ? { offer } : {}), ...(checked ? { guardrails_checked: true } : {}) });
@@ -217,7 +282,7 @@ function routeTable(observeOnly: boolean, guardrails: boolean, steering: boolean
     if (mcpToken && !tokenMatches(req, mcpToken)) {
       return sendJson(res, 401, { error: "unauthorized" });
     }
-    return handleMcp(ctx.db, ctx.layout.home, req, res, url, ctx.wake, observeOnly);
+    return handleMcp(ctx.db, ctx.layout.home, req, res, url, ctx.wake, observeOnly, pushChecks);
   });
   return r;
 }
@@ -289,11 +354,21 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     }
     return next;
   };
-  const ctx: DaemonContext = { db, layout: lay, startedAt: Date.now(), manifests: loaded.manifests, manifestErrors: loaded.errors, tailer: null, prices: loadPrices(), wake, maintenance: { fold_started: null, retention: null, vacuum: null } };
+  const missionOn = (now: number = Date.now()): boolean => missionEnabled(lay.home, now);
+  const ctx: DaemonContext = {
+    db, layout: lay, startedAt: Date.now(), manifests: loaded.manifests, manifestErrors: loaded.errors, tailer: null, prices: loadPrices(), wake,
+    maintenance: { fold_started: null, retention: null, vacuum: null },
+    missionOn,
+    handoff: new HandoffDelivery({ enabled: () => missionOn(Date.now()) }),
+  };
   const guardrails = !!opts.privateSocket && !!opts.guardrails;
   const steering = !!opts.privateSocket && !!opts.steering;
   const mcpToken = opts.privateSocket ? null : (opts.mcpToken ?? env.ALIGN_MCP_TOKEN?.trim() ?? null) || null;
-  const routes = new Map([...routeTable(!!opts.privateSocket, guardrails, steering, opts.privateSocket && wake ? workspaceHome : null, mcpToken), ...(opts.routes ?? new Map())]);
+  const wakeHome = opts.privateSocket && wake ? workspaceHome : null;
+  const delivery = steeringDeliveryFor(!!opts.privateSocket, steering, wakeHome);
+  // The /wake route's checks (workspace stop or hold, local pause, waiting for input), for every other push align-d makes.
+  const gate: WakeGate = (target) => wakeBlock(ctx, workspaceHome, target);
+  const routes = new Map([...routeTable(!!opts.privateSocket, guardrails, steering, wakeHome, mcpToken, delivery, gate), ...(opts.routes ?? new Map())]);
   if (opts.privateSocket) {
     routes.delete("/proxy");
     routes.delete("/v1/traces");
@@ -549,6 +624,56 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         .catch((err) => process.stderr.write(`align-d: resources check failed: ${(err as Error).message}\n`))
         .finally(() => (resourcing = false));
     }, "resources");
+    // Mission Control loops (B13). Each is a timer job, never work inside a hook; a failure logs one line and the next
+    // run tries again.
+    // New Codex rollouts: the session row exists within about 2 s of the file, before the thread's first tool call.
+    every(opts.codexDiscoverMs ?? CODEX_DISCOVER_MS, () => {
+      if (!stopped) ctx.tailer?.discoverRecent(Date.now());
+    }, "codex discovery");
+    // Handoff packets: hooks only read a stored packet, so this rebuilds the stale ones (at most 4 and 30 ms a tick).
+    // Only while mission mode is on: the hooks offer a packet only then (HandoffDelivery), and every other reader
+    // (align_handoff, align mission handoff, a delegated task's work packet) rebuilds a stale one itself, so with
+    // mission mode off align-d builds no packet nobody reads.
+    every(opts.missionMs ?? MISSION_LOOP_MS, () => {
+      const now = Date.now();
+      if (!stopped && ctx.missionOn(now)) refreshPackets(db, now, { max: 4, budgetMs: 30, home: packetHome(env) });
+    }, "handoff refresh");
+    // Dispatches: hand deferred tasks to a session that appeared, sync delivery states, check models, re-push.
+    let dispatching = false;
+    every(opts.missionMs ?? MISSION_LOOP_MS, () => {
+      if (dispatching || stopped) return;
+      dispatching = true;
+      const now = Date.now();
+      const deliver = peerDeliveryOn(!!opts.privateSocket, steering, ctx.missionOn(now));
+      // Re-pushes settle on their own (track): a slow relay or `codex queue` never holds up the next tick.
+      track(dispatchTick(db, { wake: ctx.wake, delivery, gate, deliver, home: packetHome(env), track }, now))
+        .catch((err) => process.stderr.write(`align-d: dispatch tick failed: ${(err as Error).message}\n`))
+        .finally(() => (dispatching = false));
+    }, "dispatch tick");
+    // Sessions recorded before missions existed: 50 per slice, newest first. A slice can fill nothing while later
+    // sessions still need a mission (a run of sessions that resolve to nothing), so the loop stops only once the
+    // slices that filled nothing in a row cover every session still without one, plus one slice for the partial
+    // slice at the end of the window.
+    const BACKFILL_SLICE = 50;
+    let emptySlices = 0;
+    const backfillTimer = setInterval(() => {
+      if (stopped) return;
+      const t0 = performance.now();
+      try {
+        const now = Date.now();
+        if (backfillMissionSlice(db, now, BACKFILL_SLICE) > 0) emptySlices = 0;
+        else {
+          emptySlices++;
+          const left = (db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE mission_id IS NULL AND last_active_at >= ?").get(now - BACKFILL_WINDOW_MS) as { n: number }).n;
+          if (emptySlices * BACKFILL_SLICE >= left + BACKFILL_SLICE) clearInterval(backfillTimer);
+        }
+      } catch (err) {
+        process.stderr.write(`align-d: mission backfill failed: ${(err as Error).message}\n`);
+      }
+      slow("mission backfill", t0);
+    }, opts.backfillMs ?? 5_000);
+    backfillTimer.unref();
+    timers.push(backfillTimer);
     every(60_000, () => {
       const r = loadManifests(lay.adapters, env.HOME || os.homedir());
       ctx.manifests.clear();
