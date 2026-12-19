@@ -8,7 +8,7 @@ import {
   type ApprovalAssurance, type ApprovalKeyAlg,
 } from "../v3-approval.mts";
 import {
-  account, approvalKey, bump, close, closeOpen, CODE_ALPHABET, device, ensureAccount, KEY_REQUEST_MS,
+  account, approvalKey, bump, close, closeOpen, CODE_ALPHABET, device, endInvitesOfKey, ensureAccount, KEY_REQUEST_MS,
   KEY_REQUESTS_PER_HOUR, member, needLiveRelay, nextSeq, OPEN, ref, revokeRuleRow,
 } from "./shared";
 import { notifyRelayChange } from "./wakeup";
@@ -171,6 +171,7 @@ export async function confirmApprovalKey(user: string, input: unknown) {
           AND h.state IN (${OPEN}) ORDER BY h.seq`, old.key_id, user)) {
         close(h.id, h.sender_id === user ? "withdrawn" : "denied", user, now);
       }
+      endInvitesOfKey(old.key_id, user, now);
     }
     run(`INSERT INTO v3_approval_keys(device_id, user_id, key_id, public_key, key_alg, assurance, registered_at) VALUES(?,?,?,?,?,?,?)
       ON CONFLICT(device_id) DO UPDATE SET user_id = excluded.user_id, key_id = excluded.key_id,

@@ -8,7 +8,7 @@
 
 | Lane | Canonical token | Actual pigment | Assigned job in this prototype |
 | --- | --- | --- | --- |
-| Brand primary / judgment | `--wholeness` / `--judgment` | **Liminal Pink `#E90095`** | Brand glyph, deliberate human authorization surface, decision CTA |
+| Brand primary / judgment | `--wholeness` / `--judgment` | **Liminal Pink `#CF0396`** | Brand glyph, deliberate human authorization surface, decision CTA |
 | Brand second / diligence | `--clarity` / `--diligence` | **Ultramarine Violet `#8E66FB`** | AI analysis pane, suggested follow-up, keyboard focus |
 | Brand third / synthesis | `--cerulean` / `--synthesis` | **Cerulean `#197EEB`** | Proposed changes, source-link chips, app read evidence. Small-source text uses canonical lighter cerulean lift for contrast |
 | Brand fourth / connection | `--connection` / `--outreach` | **Connection Green `#31E682`** | Factual human authorization recorded / explicitly confirmed result. No green for unverified AI recommendation or merely connected app |

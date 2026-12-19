@@ -5,6 +5,8 @@ import { createHash } from "node:crypto";
 import { copyDir, jsonText, readJsonObject, writeAtomic } from "./fsx.ts";
 import { detectHarnesses, harnessPaths, hooksObject, stripHooks } from "./install.ts";
 import { layout } from "../paths.ts";
+import { isListening } from "../socket.ts";
+import { removeBlockRecord } from "../engine/block-record.ts";
 import { installService, launchdPlist, serviceFile, systemdUnit, UNIFIED_LABEL, uninstallService } from "./service.ts";
 import { withWakePath } from "../engine/wake.ts";
 import { detected, loadManifests, renderMcpEntry, type Manifest } from "../adapters/manifest.ts";
@@ -453,9 +455,11 @@ export async function uninstallUnified(home: string, env: NodeJS.ProcessEnv): Pr
   const p = harnessPaths(env);
   const manifest = statePath(home);
   const record = readManagedInstall(home);
-  if (!record) return;
-  if (fs.lstatSync(layout(home).socket, { throwIfNoEntry: false })) {
-    throw new Error("Stop supervision before removing it.");
+  if (await isListening(layout(home).socket)) throw new Error("Stop supervision before removing it.");
+  if (!record) {
+    // A service that was only run in the foreground has nothing installed, but its block rules hold while it is stopped.
+    removeBlockRecord(home);
+    return;
   }
   const unit = record.service;
   const expected = serviceFile(p.home, process.platform, UNIFIED_LABEL);
@@ -549,6 +553,7 @@ export async function uninstallUnified(home: string, env: NodeJS.ProcessEnv): Pr
   }
   if (pluginBytes) fs.unlinkSync(plugin);
   if (bridge) fs.unlinkSync(bridgeFile(home));
+  removeBlockRecord(home);
   if (overrides) fs.unlinkSync(ingressOverridesFile(home));
   if (unit && regular(unit.file)) {
     uninstallService(expected.kind, unit.file, { unload: env.ALIGN_NO_SERVICE !== "1", label: UNIFIED_LABEL });

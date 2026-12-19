@@ -45,7 +45,7 @@ function lockDown(file: string) {
 const STABLE_SCHEMA_MAX = STABLE_SCHEMA_VERSION;
 /**
  * Default schema ceiling when ALIGN_SCHEMA_MAX is unset: hosted mode stops at STABLE_SCHEMA_VERSION (36);
- * local mode migrates through SCHEMA_VERSION (39) so Teammate Inbox works out of the box.
+ * local mode migrates through SCHEMA_VERSION (40) so Teammate Inbox works out of the box.
  */
 export function defaultSchemaMax(env: NodeJS.ProcessEnv = process.env): number {
   return env.HOSTED === "1" ? STABLE_SCHEMA_MAX : SCHEMA_VERSION;

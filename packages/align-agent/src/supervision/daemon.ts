@@ -11,6 +11,7 @@ import { listenAdapterBridge, readAdapterBridge } from "./adapters/mcp-bridge.ts
 import { handleHook, parseHookInput, denyOutput } from "./hooks/handler.ts";
 import { SteeringDelivery } from "./hooks/steering-delivery.ts";
 import { localPauseReason } from "./pause.ts";
+import { removeBlockRecord, writeBlockRecord } from "./engine/block-record.ts";
 import { latchFor, type MessageRow } from "./engine/mailbox.ts";
 import { latchDenyUncounted } from "../hooks/handlers.ts";
 import { handleMcp, hasLoadedV3 } from "./mcp/server.ts";
@@ -30,6 +31,7 @@ import { loadPolicy, newRetentionState, retentionSlice, type RetentionPolicy, ty
 import { ensureHome, layout, lockFile, type Layout } from "./paths.ts";
 import { DEFAULT_PORT, VERSION } from "./version.ts";
 import { v3EnabledAt } from "./v3/config.ts";
+import { isListening } from "./socket.ts";
 
 export type Handler = (req: http.IncomingMessage, res: http.ServerResponse, url: URL, ctx: DaemonContext) => Promise<void> | void;
 
@@ -190,7 +192,9 @@ function routeTable(observeOnly: boolean, guardrails: boolean, steering: boolean
       const adapterDenied = input.event === "pre_tool" && (enforceGuardrails || enforceGate) && result.stdout && JSON.parse(result.stdout).decision === "deny";
       const offer = steering && !deniedReason && !result.stderr && !adapterDenied && req.headers["x-align-steering"] === "1"
         ? delivery?.offer(ctx.db, input, now) : undefined;
-      return sendJson(res, 200, offer ? { ...result, offer } : result);
+      // Said only when it happened: an answer that follows an error below must not read as "no rule applies".
+      const checked = enforceGuardrails && input.event === "pre_tool";
+      return sendJson(res, 200, { ...result, ...(offer ? { offer } : {}), ...(checked ? { guardrails_checked: true } : {}) });
     } catch (err) {
       // Logging failed. A paused session still fails closed; anything else fails open.
       if (!observeOnly && input.event === "pre_tool" && input.session_id && latchFor(ctx.db, input.session_id).paused) return sendJson(res, 200, denyOutput(input.flavor, "Align: this session is paused by the supervisor."));
@@ -226,21 +230,7 @@ async function listenPrivate(server: http.Server, socketPath: string): Promise<v
     }
     // Recover after an unclean shutdown only if nothing is listening and the
     // exact stale filesystem entry is still there after the probe.
-    await new Promise<void>((resolve, reject) => {
-      const probe = net.createConnection(socketPath);
-      probe.once("connect", () => {
-        probe.destroy();
-        reject(new Error(`Supervision is already running at ${socketPath}`));
-      });
-      probe.once("error", (error: NodeJS.ErrnoException) => {
-        if (error.code === "ECONNREFUSED" || error.code === "ENOENT") resolve();
-        else reject(error);
-      });
-      probe.setTimeout(500, () => {
-        probe.destroy();
-        reject(new Error(`Could not check the existing socket at ${socketPath}`));
-      });
-    });
+    if (await isListening(socketPath)) throw new Error(`Supervision is already running at ${socketPath}`);
     const current = fs.lstatSync(socketPath, { throwIfNoEntry: false });
     if (current) {
       if (!current.isSocket() || current.ino !== existing.ino || current.ctimeMs !== existing.ctimeMs) {
@@ -342,6 +332,8 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         });
       });
     }
+    if (guardrails) writeBlockRecord(db, lay.home);
+    else if (opts.privateSocket) removeBlockRecord(lay.home);
     if (bridge) adapterServer = await listenAdapterBridge(db, lay.home, bridge);
     if (opts.privateSocket && opts.ingress && (opts.ingress.proxy || opts.ingress.otlp)) ingress = await listenIngress(db, lay.home, opts.ingress, env);
   } catch (error) {
@@ -408,6 +400,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     timers.push(t);
   };
   every(opts.sweepMs ?? 30_000, () => sweep(db), "sweep");
+  if (guardrails) every(opts.sweepMs ?? 30_000, () => writeBlockRecord(db, lay.home), "block record");
   // Fold call pairs stored by earlier versions: one 15 ms slice every 250 ms until done (a few percent of one core).
   const fold = { done: false, folded: 0, cursor: 0, end: 0, max_slice_ms: 0 };
   const foldTimer = setInterval(() => {
