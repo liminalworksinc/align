@@ -12,6 +12,7 @@ import { canonicalJson } from "../../../src/supervision/v3/canonical.ts";
 import { enroll } from "../../../src/supervision/v3/rules.ts";
 import type { Enrollment } from "../../../src/supervision/v3/rules.ts";
 import type { V3Db } from "../../../src/supervision/v3/store.ts";
+import type { DecisionPayloadV2 } from "../../../src/supervision/v3/helper.ts";
 import type { Challenge, DecisionChoice, DecisionPayload, EnrollOutcome, HelperOutcome, HelperPort, V3Config } from "../../../src/supervision/v3/types.ts";
 
 export type ScriptedOutcome = "always" | "once" | "cancel" | "timeout" | "unavailable";
@@ -42,7 +43,13 @@ export async function mustEnroll(db: V3Db, cfg: V3Config, helper: HelperPort): P
 
 export const SOFTWARE_HELPER_VERSION = "software-test-double";
 
-export function softwareHelper(now: () => number): SoftwareHelper {
+/**
+ * `assurance: "software-key"` enrolls the key as a software key (decision payload v2 naming it), the kind the align CLI
+ * uses through a terminal prompt. A CLI child process then never sets up or runs the Swift approval window program
+ * (confirm.ts skips installHelper for a software key), so a test that runs the CLI cannot start a swift build, codesign
+ * or a real approval window (D39). The default stays a touch-id enrollment (payload v1), as the real helper signs.
+ */
+export function softwareHelper(now: () => number, opts: { readonly assurance?: "software-key" } = {}): SoftwareHelper {
   const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   const jwk = publicKey.export({ format: "jwk" });
   const x963 = Buffer.concat([Buffer.from([0x04]), Buffer.from(jwk.x!, "base64url"), Buffer.from(jwk.y!, "base64url")]);
@@ -56,17 +63,19 @@ export function softwareHelper(now: () => number): SoftwareHelper {
     createHash("sha256").update(challenge.statement, "utf8").digest("hex") === challenge.statementSha256;
 
   function signDecision(challenge: Challenge, decision: DecisionChoice): HelperOutcome & { status: "decided" } {
-    const payload: DecisionPayload = {
-      v: 1, kind: challenge.kind, challenge_id: challenge.id, nonce: challenge.nonce,
+    const base: Omit<DecisionPayload, "v"> = {
+      kind: challenge.kind, challenge_id: challenge.id, nonce: challenge.nonce,
       statement_sha256: challenge.statementSha256, decision, device_id: deviceId, policy_rev: challenge.policyRev,
       decided_at: now(), helper_version: SOFTWARE_HELPER_VERSION,
     };
+    const payload: DecisionPayload | DecisionPayloadV2 = opts.assurance ? { v: 2, ...base, assurance: opts.assurance } : { v: 1, ...base };
     const text = canonicalJson(payload);
     const signature = sign("sha256", Buffer.from(text, "utf8"), { key: privateKey, dsaEncoding: "der" }).toString("base64");
     return { status: "decided", decision: { payload: text, signature } };
   }
 
   return {
+    ...(opts.assurance ? { assurance: opts.assurance } : {}),
     calls,
     enrollments,
     publicKeyX963,

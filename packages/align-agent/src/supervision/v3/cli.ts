@@ -118,7 +118,7 @@ export interface V3CliDeps {
 }
 
 /** A command that cannot go on: what happened, the one next step, and the exit code. */
-class Stop extends Error {
+export class Stop extends Error {
   readonly next: string;
   readonly exit: number;
   constructor(message: string, next: string, exit = 1) {
@@ -165,13 +165,13 @@ function noMore(args: string[]): void {
   if (args.length) throw new Stop(`Unexpected argument: ${args[0]}`, "Run `align help`.", 2);
 }
 
-function isPersonPresent(env: NodeJS.ProcessEnv, deps: V3CliDeps): boolean {
+export function isPersonPresent(env: NodeJS.ProcessEnv, deps: V3CliDeps): boolean {
   if (deps.personPresent !== undefined) return deps.personPresent;
   // Tests that inject a software helper run without a TTY unless they explicitly pass personPresent.
   if (deps.helper !== undefined) return true;
   return !agentMayRead(!!process.stdout.isTTY && !!process.stdin.isTTY, env);
 }
-function requirePerson(what: string, env: NodeJS.ProcessEnv, deps: V3CliDeps): void {
+export function requirePerson(what: string, env: NodeJS.ProcessEnv, deps: V3CliDeps): void {
   if (!isPersonPresent(env, deps)) {
     throw new Stop(`${what} can only be run by a person in their own terminal.`, "Run this command yourself in a terminal; an agent can't run it.", 1);
   }
@@ -226,7 +226,7 @@ function daemonHealth(alignHomeDir: string): Promise<{ readonly guardrails?: boo
   });
 }
 
-interface Io { readonly out: (text: string) => void; readonly err: (text: string) => void }
+export interface Io { readonly out: (text: string) => void; readonly err: (text: string) => void }
 
 function openRuntime(env: NodeJS.ProcessEnv, deps: V3CliDeps): V3Runtime {
   // Never `recover`: a command must not end the daemon's work in progress.
@@ -269,7 +269,7 @@ const HELPER_PACKAGE = path.join(PACKAGE_ROOT, "native", "align-confirm-helper")
  * the bundled copy next to dist/, or a build from its source when there is none. Nothing a caller passes and nothing
  * in the environment (including NODE_PATH or parent node_modules) chooses it.
  */
-function installHelper(cfg: V3Config, io: Io): void {
+export function installHelper(cfg: V3Config, io: Pick<Io, "err">): void {
   const target = helperBinaryPath(cfg);
   const built = path.join(HELPER_PACKAGE, ".build", "release", "align-confirm-helper");
   const bundled = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "native", "align-confirm-helper");
@@ -1198,10 +1198,16 @@ function requestsCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps
   return 0;
 }
 
+/** A Mission Control held send id (B7: "ea_" + 12 hex). */
+const HELD_SEND_ID = /^ea_[0-9a-f]{12}$/;
+
 async function decideCommand(command: string, args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): Promise<number> {
   const id = args.shift();
   noMore(args);
   if (!id) throw new Stop("Give the request id.", "Run `align inbox` to list them.", 2);
+  // A Mission Control held send (ea_ + 12 hex, engine/actions.ts) is approved or denied by its own commands, never
+  // through the relay, so the id stops here before any relay call.
+  if (HELD_SEND_ID.test(id)) throw new Stop("That is a held send.", `Run align ${command === "approve" ? "approve-action" : "deny-action"} ${id}.`, 1);
   if (command === "approve") requirePerson("align approve", env, deps);
   const relay = needRelay(existing(env, deps), deps);
   const entry = command === "approve" ? await approve(relay, id) : command === "decline" ? await decline(relay, id) : await withdraw(relay, id);

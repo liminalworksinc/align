@@ -127,7 +127,8 @@ export interface Selection {
 
 // ---- Decisions and rules ---------------------------------------------------------------------------------------
 
-export type DecisionKind = "enroll" | "repo_rule" | "person_rule" | "raise_limit" | "scope" | "resume";
+/** relax: a Mission Control decision that loosens one Align safety setting (engine/confirm.ts, D14). */
+export type DecisionKind = "enroll" | "repo_rule" | "person_rule" | "raise_limit" | "scope" | "resume" | "relax";
 export type DecisionChoice = "always" | "once";
 
 export interface Challenge {
@@ -167,7 +168,14 @@ export interface DecisionPayload {
 export interface WindowTiming { readonly shownAt: number; readonly activeAt: number | null }
 
 export type HelperOutcome = { readonly status: "decided"; readonly decision: SignedDecision; readonly window?: WindowTiming } |
-  { readonly status: "cancelled" | "timeout" | "unavailable"; readonly window?: WindowTiming };
+  {
+    readonly status: "cancelled" | "timeout" | "unavailable"; readonly window?: WindowTiming;
+    /**
+     * Set only when the helper refused the challenge because it does not know its kind: a helper built before that
+     * kind existed (for example `relax`). Nothing else sets it; any other failure leaves it out.
+     */
+    readonly reason?: "unsupported_kind";
+  };
 
 /**
  * A new approval key, with the decision that key signed about its own enrollment. The key exists only because a

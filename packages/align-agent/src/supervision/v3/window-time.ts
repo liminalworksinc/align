@@ -10,7 +10,7 @@ import type { DecisionKind, WindowTiming } from "./types.ts";
 const LAST_WINDOW_KEY = "last_window";
 /** A window is given up on long before this. A longer time means the clock moved, and the figure is not kept. */
 const MAX_WAIT_MS = 15 * 60_000;
-const KINDS: readonly DecisionKind[] = ["enroll", "repo_rule", "person_rule", "raise_limit", "scope", "resume"];
+const KINDS: readonly DecisionKind[] = ["enroll", "repo_rule", "person_rule", "raise_limit", "scope", "resume", "relax"];
 
 const requestStart = new AsyncLocalStorage<number>();
 

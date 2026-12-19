@@ -333,6 +333,7 @@ private func checkLabels(_ run: inout SelfTestRun) {
         (.scope, "Allow changes outside the usual files?", "Allow"),
         (.enroll, "Use this Mac to approve Align requests?", "Use this Mac"),
         (.resume, "Allow Align requests again?", "Resume"),
+        (.relax, "Loosen an Align safety setting?", "Allow"),
     ]
     run.check("labels: every kind of decision has its own words") {
         Set(titles.map { $0.0.rawValue }) == Set(ApprovalKind.allCases.map(\.rawValue)) && titles.count == ApprovalKind.allCases.count &&
@@ -365,6 +366,12 @@ private func checkLabels(_ run: inout SelfTestRun) {
                 return !reason.isEmpty && !reason.hasSuffix(".") && reason.first?.isLowercase == true
             }
         }
+    }
+    run.check("labels: relax asks to loosen an Align safety setting, for either choice") {
+        ApprovalKind(rawValue: "relax") == .relax &&
+            approvalReason(kind: .relax, choice: .always) == "loosen an Align safety setting" &&
+            approvalReason(kind: .relax, choice: .once) == "loosen an Align safety setting" &&
+            approvalWindowModel(kind: .relax, choices: [.always], hasDetail: false).title == "Loosen an Align safety setting?"
     }
     run.check("labels: the exact content control appears only when there is detail") {
         let with = approvalWindowModel(kind: .repoRule, choices: [.always], hasDetail: true)

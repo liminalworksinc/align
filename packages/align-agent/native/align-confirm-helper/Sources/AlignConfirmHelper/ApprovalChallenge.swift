@@ -10,6 +10,8 @@ enum ApprovalKind: String, CaseIterable {
     case raiseLimit = "raise_limit"
     case scope
     case resume
+    /// Mission Control: loosen one Align safety setting (a lock, a boundary, a held send, a Mission Pass).
+    case relax
 }
 
 enum ApprovalChoice: String, CaseIterable {
