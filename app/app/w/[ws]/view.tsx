@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { NextAfterDecision, type NextItem } from "../../_ui/ds";
 import GoalLines from "../../_ui/home/goal-lines";
+import { restoreReviewFocus, reviewRowKey } from "../../_ui/home/decision-brief.mts";
 import { NeedsList } from "../../_ui/home/needs-list";
 import Since, { type SinceBudgetCrossing } from "../../_ui/home/since";
 import { useRead } from "../../_ui/ds/read";
@@ -126,31 +127,29 @@ export default function Home({ me, ws, creation }: { me: Me; ws: string; creatio
   // "Next" after a decision (round 2): NeedsList hands over its Needs-you rows in its own order; the keys when this
   // review opened are the snapshot; the rows after the decision are `fresh` (undefined while NeedsList reads again).
   const [items, setItems] = useState<NextItem[] | null | undefined>(undefined);
-  const [snap, setSnap] = useState<{ id: string; keys: string[] | null } | null>(null);
+  const [snap, setSnap] = useState<{ route: string; keys: string[] | null } | null>(null);
   const reviewId = review?.id ?? null;
+  const route = review ? `${review.goal}.${review.id}` : null;
   useEffect(() => {
-    // Taken once the list has read (a cold link opens the review before the list lands), so "the list changed" compares
-    // with what the person could see.
-    if (!reviewId || snap?.id === reviewId || items === undefined) return;
+    // Cold links open before the list arrives. Capture its first read, then
+    // preserve that order until the drawer closes or opens another review.
+    if (route === (snap?.route ?? null) || (route && items === undefined)) return;
     const keys = Array.isArray(items) ? items.map((i) => i.key) : null;
-    const t = setTimeout(() => setSnap({ id: reviewId, keys }), 0);
-    return () => clearTimeout(t);
-  }, [reviewId, items, snap]);
+    const timer = setTimeout(() => setSnap(route ? { route, keys } : null), 0);
+    return () => clearTimeout(timer);
+  }, [route, items, snap]);
+  const reviewKeys = snap?.route === route ? snap.keys : null;
+  const selected = reviewId ? reviewRowKey(reviewId, reviewKeys) : null;
   const [decided, setDecided] = useState<Set<string>>(new Set());
   const onDecided = useCallback((report?: NonNullable<ExpectationView["outcome"]>) => {
     if (reviewId) setDecided((d) => new Set(d).add(`${report ? "outcome" : "cr"}:${reviewId}`));
     reloadAll();
   }, [reviewId, reloadAll]);
-  /** Back to the list: close the review and put focus on its row, or on the row now in its place. */
   const backToList = useCallback(() => {
-    const at = snap?.keys?.indexOf(`cr:${reviewId}`) ?? -1;
+    if (!review) return;
     closeReview();
-    requestAnimationFrame(() => {
-      const links = [...document.querySelectorAll<HTMLAnchorElement>('[data-needs] ol > li a[href*="review="]')];
-      const own = links.find((a) => a.getAttribute("href")?.includes(`.${reviewId}`));
-      (own ?? links[Math.max(0, Math.min(at, links.length - 1))])?.focus();
-    });
-  }, [snap, reviewId, closeReview]);
+    requestAnimationFrame(() => restoreReviewFocus(document, review, reviewKeys));
+  }, [reviewKeys, review, closeReview]);
 
   const allCrs = c.data ? [...c.data.waiting_on_me, ...c.data.mine, ...c.data.others] : [];
   // A workspace with no goals: the page says so, and the empty state (FirstRun) leads. The list stays mounted for its
@@ -177,7 +176,7 @@ export default function Home({ me, ws, creation }: { me: Me; ws: string; creatio
         {h?.goals && h.apps && <FirstRun ws={ws} onSeen={reloadAll} onSettled={onFirstRunSettled} me={me.id} hasGoals={h.goals.length > 0} creation={creation} />}
 
         <div className={quietList ? "hidden" : "contents"}>
-          <NeedsList ws={ws} me={me.id} selected={review ? `cr:${review.id}` : null} heading={false} onCount={onCount} reloadToken={reloadToken} onItems={setItems} decided={decided} onOutcomeReported={reloadAll} />
+          <NeedsList key={JSON.stringify([ws, me.id])} ws={ws} me={me.id} selected={selected} onCount={onCount} reloadToken={reloadToken} onItems={setItems} decided={decided} onOutcomeReported={reloadAll} />
         </div>
         {/* Shown once the Needs list above it has been read (its count is known). The Home read lands a moment before
             the list's own reads, and the link used to appear under the one-line "Reading what needs you…", then drop by
@@ -207,7 +206,7 @@ export default function Home({ me, ws, creation }: { me: Me; ws: string; creatio
         <div className="[overflow-wrap:break-word]">
           {review && (
             <ReviewDrawer
-              key={`${review.id}:${review.choice ?? ""}`}
+              key={`${route}:${review.choice ?? ""}`}
               ws={ws}
               goal={review.goal}
               id={review.id}
@@ -218,8 +217,8 @@ export default function Home({ me, ws, creation }: { me: Me; ws: string; creatio
               onChanged={onDecided}
               after={
                 <NextAfterDecision
-                  current={`cr:${review.id}`}
-                  snapshot={snap?.id === review.id ? snap.keys : null}
+                  current={selected ?? `cr:${review.id}`}
+                  snapshot={reviewKeys}
                   fresh={items}
                   onBack={backToList}
                   onGo={(item) => {
