@@ -437,6 +437,23 @@ export function planMcpProfile(home: string, env: NodeJS.ProcessEnv, profile: Mc
   return profileScan(home, env, profile);
 }
 
+/**
+ * Whether the installed align-d service starts with active push (`--wake` on its command line, installUnified), read
+ * from the service file the install record names: true or false, or null when that cannot be told (no install, no
+ * service, an align-d started by hand, a file that cannot be read). Reads only.
+ */
+export function installedServiceWake(home: string): boolean | null {
+  try {
+    const file = readManagedInstall(home)?.service?.file;
+    if (typeof file !== "string" || !file) return null;
+    const text = regular(file)?.toString("utf8");
+    if (typeof text !== "string") return null;
+    return /(^|[\s>"'])--wake(?=[\s<"']|$)/m.test(text);
+  } catch {
+    return null;
+  }
+}
+
 /** Install the local service and namespaced MCP entry from the primary agent build. */
 export async function installUnified(home: string, env: NodeJS.ProcessEnv, dist: string, opts: { mcp: boolean; start: boolean; guardrails: boolean; steering: boolean; wake: boolean; workspaceHome: string; ingress: IngressOptions }): Promise<string[]> {
   if (regular(layout(home).installManifest)) {

@@ -13,7 +13,7 @@ import { openDb, type Db } from "../../src/supervision/db/open.ts";
 import { recordPrompt } from "../../src/supervision/engine/ingest.ts";
 import {
   MISSION_ID, MISSION_PROJECT_CACHE_MS, archiveMission, backfillMissionSlice, canonicalFolder, clearMissionCaches, ensureMission, folderChain, getMission,
-  listMissions, missionForFolder, missionCounters, missionForSession, missionKeyFor, missionPrefixMatch, missionSessions, normalizeHarness, projectMissionKey,
+  listMissions, mayBeInLane, missionForFolder, missionCounters, missionForSession, missionKeyFor, missionPrefixMatch, missionSessions, normalizeHarness, projectMissionKey,
   promptSlug, repoMissionKey, resolveMission, slugMissionKey, touchMission, type FolderSys,
 } from "../../src/supervision/engine/missions.ts";
 import { headCommit } from "../../src/supervision/engine/outcomes.ts";
@@ -351,6 +351,39 @@ test("the home folder with no prompt has no mission, and no title ever shows the
   assert.ok(!repoMissionKey(path.join(home, ".git"), home, "main", "linux").title.toLowerCase().includes(name.toLowerCase()));
   assert.equal(projectMissionKey("prj_synthetic_home", name).title, "project");
   for (const r of db.prepare("SELECT title FROM missions").all() as { title: string }[]) assert.ok(!r.title.toLowerCase().includes(name.toLowerCase()), r.title);
+});
+
+test("a session in a plain folder resolves on every event but never reads the live lanes; a folder under <name>.worktrees does", () => {
+  const { db } = tmpDb();
+  const plain = fs.realpathSync(tmpDir("align-mc-plain-"));
+  // A live lane elsewhere on the machine: the plain folder can never match it.
+  seedMission(db, { mission_id: "ms_00001111aaaabbbb", title: "relay-refactor", repo_root: "/synthetic/relay-refactor" });
+  db.prepare(`INSERT INTO lanes (lane_id, mission_id, repo_root, worktree_path, git_branch, base_branch, port_start, port_end, leased_globs_json, owner_session_id, owner_harness, status, created_at, updated_at)
+    VALUES ('ln_relay-a', 'ms_00001111aaaabbbb', '/synthetic/relay-refactor', '/synthetic/relay-refactor.worktrees/relay-a', 'lane/relay-a', 'main', 24100, 24109, '[]', NULL, NULL, 'active', ?, ?)`).run(T0, T0);
+  let laneQueries = 0;
+  const methods = ["run", "get", "all", "iterate"] as const;
+  const originals = methods.map((m) => StatementSync.prototype[m]);
+  methods.forEach((m, i) => {
+    (StatementSync.prototype as any)[m] = function (this: StatementSync, ...args: unknown[]) {
+      if (/\bFROM lanes\b/.test(this.sourceSQL)) laneQueries++;
+      return (originals[i] as any).apply(this, args);
+    };
+  });
+  const before = { ...missionCounters };
+  try {
+    for (let i = 0; i < 20; i++) inFolder(db, "syn-plain-1", plain, i);
+  } finally {
+    methods.forEach((m, i) => ((StatementSync.prototype as any)[m] = originals[i]));
+  }
+  assert.ok(missionCounters.resolves - before.resolves >= 20, "no mission, so every event resolves");
+  assert.equal(missionCounters.laneLookups - before.laneLookups, 0, "and none of them reads the live lanes");
+  assert.equal(laneQueries, 0);
+  // The prefilter keeps every folder a lane can hold, in either separator and any case.
+  for (const f of ["/synthetic/relay-refactor.worktrees/relay-a", "/synthetic/relay-refactor.worktrees/relay-a/src", "C:\\code\\Relay.WORKTREES\\relay-a", "/synthetic/X.Worktrees/y"]) assert.ok(mayBeInLane(f), f);
+  for (const f of ["/synthetic/relay-refactor", "/synthetic/worktrees/relay-a", "/synthetic/relay.worktrees-old/a", "C:\\code\\relay"]) assert.equal(mayBeInLane(f), false, f);
+  // A session inside the lane's folder still finds the lane's mission.
+  assert.equal(resolveMission(db, { repo_root: null, git_branch: null, cwd: "/synthetic/relay-refactor.worktrees/relay-a/src" }, T0), "ms_00001111aaaabbbb");
+  assert.equal(missionCounters.laneLookups - before.laneLookups, 1);
 });
 
 test("100 events of one session resolve its mission once and add no mission or project query after the first", () => {

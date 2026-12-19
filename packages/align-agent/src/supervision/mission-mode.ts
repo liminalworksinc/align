@@ -8,7 +8,8 @@
 // other permission bits; anything else is treated as off, because a widened file could have been written by anyone. On
 // win32 (no POSIX mode bits or owner ids) only the type and size are checked. The platform and user id are injectable
 // (MissionModeReadOptions) so the win32 rules are tested on any host.
-// allow_spawn is the separate opt-in for starting worker sessions (PR 4) and proof_id the signed confirmation (PR 3):
+// allow_spawn is the separate opt-in for starting worker sessions (PR 4, `align mission enable --allow-spawn`) and
+// proof_id the signed confirmation (PR 3):
 // `align mission enable` records a person's cli_override confirmation (D34) whose `what` names the command
 // (mission_enable), the supervision home (missionEnableTarget) and what the switch turns on (missionEnableSha256), and
 // writes its "hc_" id here. Inside align-d a check registered with setMissionModeCheck (D33 verify on read, the pinned
@@ -119,14 +120,24 @@ export function missionEnableSha256(allow_spawn: boolean): string {
 }
 
 /**
- * Write the switch (0600, atomically) and return what was written. allow_spawn is always false until PR 4. `proof_id`
- * is the "hc_" id of the person's confirmation for an enable (D34); a disable, and an id that is not one, write null.
- * Creates the supervision home (0700) when it does not exist yet. The cache entry for this home is dropped, so a later
+ * Write the switch (0600, atomically) and return what was written. `proof_id` is the "hc_" id of the person's
+ * confirmation for an enable (D34); a disable, and an id that is not one, write null. `allow_spawn` (PR 4, `align
+ * mission enable --allow-spawn`) is written true only for an enable with a proof id: the proof must be the one whose
+ * sha256 is missionEnableSha256(true), which align-d's check (lock-watch.ts missionModeCheck) verifies against the
+ * allow_spawn the file holds, so a switch whose allow_spawn was changed by hand reads as off there. Creates the
+ * supervision home (0700) when it does not exist yet. The cache entry for this home is dropped, so a later
  * missionEnabled() in this process reads the new value.
  */
-export function setMissionMode(home: string, enabled: boolean, now: number, write: MissionModeWriter = writeAtomic, proof_id: string | null = null): MissionModeV1 {
+export function setMissionMode(
+  home: string,
+  enabled: boolean,
+  now: number,
+  write: MissionModeWriter = writeAtomic,
+  proof_id: string | null = null,
+  allow_spawn = false,
+): MissionModeV1 {
   const proof = enabled && typeof proof_id === "string" && PROOF_ID.test(proof_id) ? proof_id : null;
-  const mode: MissionModeV1 = { v: 1, enabled, allow_spawn: false, proof_id: proof, changed_at: Math.trunc(now) };
+  const mode: MissionModeV1 = { v: 1, enabled, allow_spawn: proof !== null && allow_spawn === true, proof_id: proof, changed_at: Math.trunc(now) };
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
   write(missionModeFile(home), Buffer.from(JSON.stringify(mode) + "\n"), 0o600);
   cache.delete(home);

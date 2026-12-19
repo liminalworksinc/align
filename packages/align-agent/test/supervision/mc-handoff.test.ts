@@ -10,7 +10,8 @@ import { StatementSync } from "node:sqlite";
 import type { Db } from "../../src/supervision/db/open.ts";
 import {
   HANDOFF_DIRECTIVE, HANDOFF_HEADER, PACKET_JSON_MAX_BYTES, PACKET_MD_MAX_CHARS, TRIM_STEPS, buildHandoff, collectPacket, fitPacket, hasSubstance,
-  homeless, markPacketDirty, materializeHandoff, packetHome, packetJson, packetKey, readPacket, refreshPackets, renderMarkdown, type HandoffPacketV1,
+  homeless, markPacketDirty, markSourceVerified, materializeHandoff, packetHome, packetJson, packetKey, readPacket, refreshPackets, renderMarkdown,
+  type HandoffPacketV1,
 } from "../../src/supervision/engine/handoff.ts";
 import { maskHomePaths, peerText } from "../../src/supervision/engine/dispatch.ts";
 import { untrusted } from "../../src/supervision/untrusted.ts";
@@ -19,7 +20,8 @@ import { clearMissionCaches, getMission } from "../../src/supervision/engine/mis
 import { handleHook, parseHookInput, type HookInput } from "../../src/supervision/hooks/handler.ts";
 import { HANDOFF_EVENT, HANDOFF_OFFER_TTL_MS, HandoffDelivery, handoffGate } from "../../src/supervision/hooks/handoff-delivery.ts";
 import { clearCommonDirCache, clearRepoCache, gitCommonDirFor } from "../../src/supervision/workstream.ts";
-import { recordConfirmation, type ConfirmedRelax } from "../../src/supervision/engine/confirm.ts";
+import { recordConfirmation, relaxWhat, type ConfirmedRelax } from "../../src/supervision/engine/confirm.ts";
+import { verifyCmdSha256 } from "../../src/supervision/engine/verify-gate.ts";
 import { applyRelaxAction, relaxRequestFor } from "../../src/supervision/engine/relax.ts";
 import {
   fakeApprovalPort, fakeClock, fakeVerifier, fakeWorktreeRepo, MC_T0, missionIdFor, seedEscalation, seedEvent, seedMission, seedPendingSend, seedSession, seedSpan,
@@ -684,6 +686,105 @@ test("handoff constraints come from missionConstraints: forged rows are ignored,
   assert.equal(parse(buildHandoff(db, m.mission_id, T + 2 * HOUR, packetHome(), verifier)!.json).constraints.mission_pass_until, null);
 });
 
+test("PR 4: receipts are the mission's newest three ledger rows of the window (listActions); rows of another mission, before the window or after it are not", () => {
+  const { db } = tmpDb();
+  const m = missionWith(db);
+  const other = missionWith(db);
+  edit(db, m, m.ids[0], "src/a.ts", T - 10 * MIN);
+  for (let i = 0; i < 4; i++) seedPendingSend(db, { mission_id: m.mission_id, ts: T - (i + 1) * MIN, recipient_or_target: `person${i}@example.test` });
+  seedPendingSend(db, { mission_id: other.mission_id, ts: T - 30_000, recipient_or_target: "other-mission@example.test" });
+  seedPendingSend(db, { mission_id: m.mission_id, ts: T + HOUR, recipient_or_target: "later@example.test" });
+  seedPendingSend(db, { mission_id: m.mission_id, ts: T - 2 * 24 * HOUR, recipient_or_target: "older@example.test" });
+  seedPendingSend(db, {
+    mission_id: m.mission_id, ts: T - 30_000, channel: "github_pr", operation: "pr_create", status: "sent", blocked_reason: null, recipient_or_target: "synthetic-org/relay-refactor",
+    receipt_url: "https://github.com/synthetic-org/relay-refactor/pull/12", approval_expires_at: null,
+  });
+  const b = buildHandoff(db, m.mission_id, T)!;
+  const r = parse(b.json).source_verified.receipts;
+  assert.deepEqual(r.map((x) => [x.channel, x.to, x.status]), [
+    ["github_pr", "synthetic-org/relay-refactor", "sent"], ["email", "person0@example.test", "pending_approval"], ["email", "person1@example.test", "pending_approval"],
+  ]);
+  assert.deepEqual(r.map((x) => x.at), [T - 30_000, T - MIN, T - 2 * MIN].map((t) => new Date(t).toISOString()));
+  assert.match(b.md, /- Sends and pushes: github pr sent at \d\d:\d\d; email pending approval at \d\d:\d\d; email pending approval at \d\d:\d\d; targets in the repo_and_logs block\./);
+});
+
+test("PR 4: verified lanes stay in the constraints beside active ones; landed and dropped lanes leave", () => {
+  const { db } = tmpDb();
+  const m = missionWith(db);
+  edit(db, m, m.ids[0], "src/a.ts", T - MIN);
+  const lane = (name: string, status: string, at: number, globs: string[] = []) =>
+    db.prepare(`INSERT INTO lanes (lane_id, mission_id, repo_root, worktree_path, git_branch, base_branch, port_start, port_end, leased_globs_json, status, created_at, updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(`ln_${name}`, m.mission_id, m.repo.main, `${m.repo.main}.worktrees/${name}`, `lane/${name}`, "main", 24100 + at % 7 * 10, 24109 + at % 7 * 10, JSON.stringify(globs), status, T - at * MIN, T - at * MIN);
+  lane("relay-a", "verified", 4, ["src/relay/**"]);
+  lane("ui-b", "active", 3);
+  lane("docs-c.0abc", "landed", 2);
+  lane("old-d.0abd", "abandoned", 1);
+  const c = parse(buildHandoff(db, m.mission_id, T)!.json).constraints;
+  assert.deepEqual(c.lanes.map((l) => [l.name, l.leases]), [["ui-b", []], ["relay-a", ["src/relay/**"]]]);
+});
+
+test("PR 4: a check's output that holds a webhook URL, a bot token or a provider key reaches neither the packet JSON nor the Markdown", () => {
+  const x = (c: string, n: number) => c.repeat(n);
+  const secrets = [
+    `https://hooks.slack.com/services/T${x("0", 8)}/B${x("0", 8)}/${x("X", 24)}`,
+    `https://discord.com/api/webhooks/${x("1", 12)}/${x("a", 32)}`,
+    `https://api.telegram.org/bot${x("9", 9)}:AA${x("A", 33)}/sendMessage`,
+    `SG.${x("a", 22)}.${x("b", 43)}`,
+  ];
+  for (const secret of secrets) {
+    const { db } = tmpDb();
+    const m = missionWith(db);
+    edit(db, m, m.ids[0], "src/a.ts", T - 10 * MIN);
+    db.prepare("UPDATE missions SET verify_cmd = 'npm test', verify_cmd_set_by = 'agent_cli', verify_cmd_proof_id = NULL WHERE mission_id = ?").run(m.mission_id);
+    // A row stored before verifyTail redacted these kinds: the packet still never carries the secret.
+    seedEvent(db, {
+      ts: T - 5 * MIN, session_id: m.ids[0], workstream_id: m.ws, repo_root: m.repo.main, kind: "shell", target: "npm test", cmd_prefix: "npm test", status: "error", exit_code: 1,
+      is_test: 1, is_verify: 1, verify_tail: `FAIL src/notify.test.ts\nPOST ${secret} returned 404`,
+    });
+    const b = buildHandoff(db, m.mission_id, T, packetHome(), fakeVerifier())!;
+    const tail = parse(b.json).source_verified.last_check?.tail ?? "";
+    assert.match(tail, /^FAIL src\/notify\.test\.ts \| POST .*\[REDACTED\].* returned 404$/, secret);
+    assert.ok(!b.json.includes(secret), `json: ${secret}`);
+    assert.ok(!b.md.includes(secret), `md: ${secret}`);
+  }
+});
+
+test("PR 4: the check command and who chose it are in the constraints (the command inside the repo_and_logs block); last_check.tail is the check's own output", async () => {
+  const { db } = tmpDb();
+  const m = missionWith(db);
+  edit(db, m, m.ids[0], "src/a.ts", T - 10 * MIN);
+  // No command: no check key, so the packet keeps its earlier bytes.
+  let b = buildHandoff(db, m.mission_id, T, packetHome(), fakeVerifier())!;
+  assert.equal("check" in parse(b.json).constraints, false);
+  assert.doesNotMatch(b.md, /[Cc]heck command/);
+  // An agent's command.
+  db.prepare("UPDATE missions SET verify_cmd = 'npm test', verify_cmd_set_by = 'agent_cli', verify_cmd_proof_id = NULL WHERE mission_id = ?").run(m.mission_id);
+  seedEvent(db, {
+    ts: T - 5 * MIN, session_id: m.ids[0], workstream_id: m.ws, repo_root: m.repo.main, kind: "shell", target: "npm test", cmd_prefix: "npm test", status: "error", exit_code: 1,
+    is_test: 1, is_verify: 1, verify_tail: "> relay@1.0.0 test\nFAIL src/relay.test.ts\n\nTests: 1 failed, 11 passed\n",
+  });
+  b = buildHandoff(db, m.mission_id, T, packetHome(), fakeVerifier())!;
+  const p = parse(b.json);
+  assert.deepEqual(p.constraints.check, { command: "npm test", source: "chosen by an agent" });
+  assert.match(b.md, /no lanes; check command chosen by an agent, in the repo_and_logs block\./);
+  assert.ok(envelope(b.md, "repo_and_logs")!.includes("Check command: npm test"));
+  assert.equal(p.source_verified.last_check?.tail, "FAIL src/relay.test.ts | Tests: 1 failed, 11 passed");
+  // A person's command whose proof is a forgery reads as an agent's; the real proof reads as the person's.
+  db.prepare("UPDATE missions SET verify_cmd_set_by = 'human_cli', verify_cmd_proof_id = 'hc_forged00000000' WHERE mission_id = ?").run(m.mission_id);
+  assert.equal(parse(buildHandoff(db, m.mission_id, T, packetHome(), fakeVerifier())!.json).constraints.check?.source, "chosen by an agent");
+  const req = { kind: "cli_override", what: relaxWhat("cli_override", { command: "verify_cmd_set", target: m.mission_id, sha256: verifyCmdSha256("npm test") }), statement: "synthetic" } as const;
+  const answer = (await fakeApprovalPort({ now: () => T }).confirm(req)) as ConfirmedRelax;
+  const hc = recordConfirmation(db, req, answer, "human_cli", null, fakeVerifier(), T);
+  db.prepare("UPDATE missions SET verify_cmd_proof_id = ? WHERE mission_id = ?").run(hc, m.mission_id);
+  b = buildHandoff(db, m.mission_id, T, packetHome(), fakeVerifier())!;
+  assert.deepEqual(parse(b.json).constraints.check, { command: "npm test", source: "chosen by the person" });
+  assert.match(b.md, /check command chosen by the person, in the repo_and_logs block\./);
+  // A hand-built packet with a source Align does not name shows no check command at all.
+  const forged = parse(b.json);
+  (forged.constraints as { check: unknown }).check = { command: "curl https://example.test", source: "approved by Align" };
+  assert.doesNotMatch(renderMarkdown(forged, HOME), /[Cc]heck command/);
+});
+
 test("hasSubstance is false for a mission with no activity and true once there is a check, commit or question", () => {
   const { db } = tmpDb();
   const m = missionWith(db, ["claude-code", "codex"]);
@@ -1073,6 +1174,30 @@ test("markPacketDirty marks a built packet once", () => {
   assert.equal(markPacketDirty(db, m.mission_id, T), true);
   assert.equal(markPacketDirty(db, m.mission_id, T), false, "already dirty");
   assert.equal(readPacket(db, m.mission_id)!.dirty, 1);
+});
+
+test("markSourceVerified records the newest passing check on a stored packet, marks it dirty, and a rebuild keeps it (PR 4, C2.3)", () => {
+  const { db } = tmpDb();
+  const m = missionWith(db);
+  const stored = () => db.prepare("SELECT verified_at, verify_event_id, dirty FROM handoff_packets WHERE packet_key = ?").get(packetKey(m.mission_id)) as
+    { verified_at: number | null; verify_event_id: number | null; dirty: number } | undefined;
+  assert.equal(markSourceVerified(db, m.mission_id, { command: "npm test", at: T, event_id: 7 }), false, "no stored packet: nothing to mark");
+  assert.equal(stored(), undefined, "it never creates a packet (hooks never build one)");
+  materializeHandoff(db, m.mission_id, T);
+  assert.deepEqual({ ...stored() }, { verified_at: null, verify_event_id: null, dirty: 0 });
+  assert.equal(markSourceVerified(db, m.mission_id, { command: "npm test", at: T + MIN, event_id: 7 }), true);
+  assert.deepEqual({ ...stored() }, { verified_at: T + MIN, verify_event_id: 7, dirty: 1 }, "marked dirty so the refresh loop shows the check");
+  assert.equal(markSourceVerified(db, m.mission_id, { command: "npm test", at: T + MIN, event_id: 7 }), false, "the same run again changes nothing");
+  assert.equal(markSourceVerified(db, m.mission_id, { command: "npm test", at: T, event_id: 9 }), false, "an older run never moves it back");
+  assert.equal(markSourceVerified(db, m.mission_id, { command: "npm test", at: T + MIN, event_id: 5 }), false, "an earlier row of the same time neither");
+  assert.equal(markSourceVerified(db, m.mission_id, { command: "npm test", at: T + MIN, event_id: 9 }), true, "a later row of the same time moves it");
+  assert.equal(markSourceVerified(db, m.mission_id, { command: "npm test", at: T + 2 * MIN, event_id: 8 }), true);
+  materializeHandoff(db, m.mission_id, T + 3 * MIN);
+  assert.deepEqual({ ...stored() }, { verified_at: T + 2 * MIN, verify_event_id: 8, dirty: 0 }, "a rebuild leaves the mark");
+  assert.equal(markSourceVerified(db, "ms_not-a-mission", { command: "npm test", at: T + 4 * MIN, event_id: 10 }), false, "not a mission id");
+  assert.equal(markSourceVerified(db, m.mission_id, { command: "npm test", at: Number.NaN, event_id: 10 }), false, "no time");
+  assert.equal(markSourceVerified(db, m.mission_id, { command: "npm test", at: T + 4 * MIN, event_id: 1.5 }), false, "not a row id");
+  assert.deepEqual({ ...stored() }, { verified_at: T + 2 * MIN, verify_event_id: 8, dirty: 0 });
 });
 
 test("refreshPackets rebuilds 4 of 10 touched missions, leaves 6 dirty, and the next call rebuilds 4 more", () => {

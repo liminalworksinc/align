@@ -465,7 +465,10 @@ test("pruneMissionControl: old person proofs go unless a proof column still name
 test("pruneStale keeps its return shape, and the 30-second sweep runs pruneMissionControl beside it", () => {
   const db = openDb(tmpFile());
   assert.deepEqual(Object.keys(pruneStale(db, T0)), ["open_calls", "watermarks", "mcp_clients"]);
-  assert.deepEqual(Object.keys(pruneMissionControl(db, T0)), ["audit_snapshots", "scope_modes", "notifications", "watches", "human_confirmations", "dispatches"]);
+  // PR 4 adds the external action ledger's counts (actions.ts expireActions) after the PR 1 and PR 2 rules.
+  assert.deepEqual(Object.keys(pruneMissionControl(db, T0)), [
+    "audit_snapshots", "scope_modes", "notifications", "watches", "human_confirmations", "dispatches", "external_actions", "external_actions_expired",
+  ]);
   insert(db, "notifications", valid.notification({ notif_id: "nt_sweep", status: "sent", created_at: T0 - 31 * DAY }));
   insert(db, "audit_snapshots", valid.snapshot({ snapshot_id: "au_sweep", window_key: "24h", created_at: T0 - 31 * DAY }));
   assert.deepEqual(Object.keys(sweep(db, T0)), ["closed", "stalled", "idled", "expired"]);

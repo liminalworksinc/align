@@ -265,11 +265,31 @@ export function verifySegment(cmd: string | null | undefined): string | null {
 }
 
 /**
+ * Whether a segment's words (commandWords) equal one of `extra`, word for word: a segment of a mission's own check
+ * command (PR 4, verify-gate.ts verifyCheckWords), judged for masking like a known test or build run.
+ */
+function extraCheck(seg: string, extra: readonly (readonly string[])[] | undefined): boolean {
+  if (!extra || extra.length === 0) return false;
+  const words = commandWords(seg);
+  if (!words.length) return false;
+  return extra.some((e) => Array.isArray(e) && e.length === words.length && e.every((w, i) => w === words[i]));
+}
+
+/** A segment that is a check: a known test, build, lint or type-check run, or a segment of the mission's own command (`extra`). */
+function checkSegment(seg: string, extra: readonly (readonly string[])[] | undefined): boolean {
+  return segmentMatches(seg, TEST_AT) || segmentMatches(seg, VERIFY_AT) || extraCheck(seg, extra);
+}
+
+/**
  * True when the command's exit status is not the check's own: the check is piped into another command (`| tail`,
  * `| grep`) without pipefail, or more commands follow it with `;`, a newline or `||` (`npm test; echo done`,
  * `pytest || true`). Inside `ssh host '...'` the remote command is judged. Such a run cannot verify on exit 0 alone.
+ *
+ * `extra` (PR 4, optional): the words of each segment of the mission's own check command (verify-gate.ts
+ * verifyCheckWords). A segment whose words equal one of them is a check too, so `./scripts/check.sh | tail` is masked
+ * like `npm test | tail`. Without it the answer is exactly what it was before.
  */
-export function maskedVerify(cmd: string | null | undefined, depth = 0): boolean {
+export function maskedVerify(cmd: string | null | undefined, depth = 0, extra?: readonly (readonly string[])[]): boolean {
   if (!cmd) return false;
   const text = stripHeredocs(cmd);
   const parts = splitOps(text);
@@ -277,7 +297,7 @@ export function maskedVerify(cmd: string | null | undefined, depth = 0): boolean
   const errexit = /\bset\s+-[a-z]*e[a-z]*\b|\bset\s+-o\s+errexit\b/.test(text);
   const masked = (i: number) => {
     const words = commandWords(parts[i].seg);
-    if (words[0] === "ssh" && depth < 2 && words.length > 2 && maskedVerify(words[words.length - 1], depth + 1)) return true;
+    if (words[0] === "ssh" && depth < 2 && words.length > 2 && maskedVerify(words[words.length - 1], depth + 1, extra)) return true;
     // A pipe masks only the check's own pipeline: after `&&` a failing check never reaches the later commands.
     let own = true;
     for (let j = i; j < parts.length - 1; j++) {
@@ -292,7 +312,7 @@ export function maskedVerify(cmd: string | null | undefined, depth = 0): boolean
     }
     return false;
   };
-  return parts.some((p, i) => (segmentMatches(p.seg, TEST_AT) || segmentMatches(p.seg, VERIFY_AT)) && masked(i));
+  return parts.some((p, i) => checkSegment(p.seg, extra) && masked(i));
 }
 
 // Runner output that reports a failure no matter how the command exited: unittest and pytest summaries, node:test,
@@ -330,15 +350,15 @@ const FATAL = /\bssh: |Operation timed out|Connection (refused|timed out|closed)
  * Whether the check's own pipeline ends in a match filter (grep, rg, ...), whose exit 1 means "no lines matched", not
  * that the check failed. Over ssh, the remote pipeline is judged.
  */
-export function endsInMatchFilter(cmd: string | null | undefined, depth = 0): boolean {
+export function endsInMatchFilter(cmd: string | null | undefined, depth = 0, extra?: readonly (readonly string[])[]): boolean {
   if (!cmd) return false;
   const parts = splitOps(stripHeredocs(cmd));
   for (let i = 0; i < parts.length; i++) {
-    if (!segmentMatches(parts[i].seg, TEST_AT) && !segmentMatches(parts[i].seg, VERIFY_AT)) continue;
+    if (!checkSegment(parts[i].seg, extra)) continue;
     const words = commandWords(parts[i].seg);
     if (words[0] === "ssh" && depth < 2) {
       const h = sshHost(words);
-      if (h && h.next < words.length && endsInMatchFilter(words.slice(h.next).join(" "), depth + 1)) return true;
+      if (h && h.next < words.length && endsInMatchFilter(words.slice(h.next).join(" "), depth + 1, extra)) return true;
     }
     let j = i;
     while (j < parts.length - 1 && parts[j].op === "|") j++;
@@ -347,9 +367,14 @@ export function endsInMatchFilter(cmd: string | null | undefined, depth = 0): bo
   return false;
 }
 
-export function judgeCheck(cmd: string | null | undefined, status: string, output: string | null | undefined): { status: string; reason: string | null } {
+/**
+ * `extra` (PR 4, optional, the last parameter): the mission's own check command per segment (verify-gate.ts
+ * verifyCheckWords), passed to maskedVerify and endsInMatchFilter so a segment of that command is judged like a known
+ * check. Callers that leave it out get exactly the answer they got before.
+ */
+export function judgeCheck(cmd: string | null | undefined, status: string, output: string | null | undefined, extra?: readonly (readonly string[])[]): { status: string; reason: string | null } {
   if (status !== "ok" && status !== "error") return { status, reason: null };
-  const masked = maskedVerify(cmd);
+  const masked = maskedVerify(cmd, 0, extra);
   const verdict = output == null ? "unknown" : checkOutputVerdict(output.slice(-16_384));
   if (status === "ok") {
     if (verdict === "failed") return masked ? { status: "error", reason: "check output reports failures (exit status was the pipeline's)" } : { status: "unconfirmed", reason: "exit 0, but the output reports failures" };
@@ -358,7 +383,7 @@ export function judgeCheck(cmd: string | null | undefined, status: string, outpu
   }
   // An error is the filter's only when the pipeline ends in a match filter that may simply have found nothing, and
   // nothing in the output says the command itself failed (ssh exit 255, a timeout, command not found).
-  if (masked && verdict !== "failed" && endsInMatchFilter(cmd) && !FATAL.test(output ?? "")) return { status: "unconfirmed", reason: null };
+  if (masked && verdict !== "failed" && endsInMatchFilter(cmd, 0, extra) && !FATAL.test(output ?? "")) return { status: "unconfirmed", reason: null };
   return { status, reason: null };
 }
 

@@ -8,22 +8,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { tmpDir } from "./helpers.ts";
-import { fakeExec, type ExecOpts as FixtureExecOpts, type ExecResult as FixtureExecResult } from "./mc-support/fixtures.ts";
+import { fakeExec } from "./mc-support/fixtures.ts";
 import {
   realExec, type ExecFileError, type ExecFileFn, type ExecFileOptions, type ExecOpts, type ExecPort, type ExecResult,
 } from "../../src/supervision/platform/exec.ts";
 
 const NODE = process.execPath;
 const KEYS = ["code", "overflow", "stderr", "stdout", "timedOut"];
-
-// Type-level only: the port's types are the ones the PR 1 fixtures and the PR 5 ports were written against. These lines
-// fail only when this file is type-checked, and no gate does that today (`npm run typecheck` covers src/, and node
-// strips types when the tests run). The key test below ("same keys") is the run-time part. Noted for the PR 4 build.
-type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
-const sameResult: Same<ExecResult, FixtureExecResult> = true;
-const sameOpts: Same<ExecOpts, FixtureExecOpts> = true;
-const fakeIsAPort: ExecPort = fakeExec();
-void [sameResult, sameOpts, fakeIsAPort];
 
 const opts = (over: Partial<ExecOpts> = {}): ExecOpts => ({ timeoutMs: 30_000, maxBuffer: 1 << 20, env: mcChildEnv(), ...over });
 const exec = realExec(mcChildEnv());

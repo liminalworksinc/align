@@ -14,6 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { PENDING_TTL_MS } from "../../../src/supervision/engine/mc-thresholds.ts";
+import type { ExecOpts, ExecResult } from "../../../src/supervision/platform/exec.ts";
 
 type Db = DatabaseSync;
 type Row = Record<string, unknown>;
@@ -221,9 +222,9 @@ export function fakeVerifier(o: { deviceId?: string | null } = {}): FakeVerifier
   };
 }
 
-/** The result shape of the PR 4 ExecPort (platform/exec.ts). */
-export interface ExecResult { code: number | null; stdout: string; stderr: string; timedOut: boolean; overflow: boolean }
-export interface ExecOpts { timeoutMs: number; maxBuffer: number; env: NodeJS.ProcessEnv; cwd?: string }
+// The ExecPort shapes come from platform/exec.ts itself (a type-only import, erased when the tests run), so fakeExec
+// cannot drift from the real port. Re-exported for the tests that import them from here.
+export type { ExecOpts, ExecResult };
 export interface ExecCall { file: string; args: string[]; opts: ExecOpts; result: ExecResult }
 export type ExecScript = Record<string, Partial<ExecResult>> | ((call: { file: string; args: string[]; opts: ExecOpts }) => Partial<ExecResult> | undefined);
 export type FakeExec = ((file: string, args: string[], opts: ExecOpts) => Promise<ExecResult>) & { readonly calls: ExecCall[] };

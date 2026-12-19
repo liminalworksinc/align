@@ -11,7 +11,7 @@
 //      program a test starts carries the same destination check. In a child, fetch and WebSocket still reach local
 //      URLs (the CLI talks to local test servers); anything else throws.
 //   4. Puts <this folder>/shims first on process.env.PATH. The shims stand in for gh, gcloud, codex, claude, osascript,
-//      notify-send, powershell, schtasks, launchctl, systemctl, swift and codesign (the approval window build): each
+//      notify-send, powershell, schtasks, launchctl, systemctl, systemd-run, swift and codesign (the approval window build): each
 //      records that it ran and exits 97, so no test runs the real program. A test that wants its own fake puts its folder before the shims; mcChildEnv keeps that.
 //   5. Names a shim marker file for this process in ALIGN_MC_SHIM_MARKER (an `align-mc-shim-<pid>-<hex>.log` file in
 //      the OS temp folder). A shim appends "<name> <args>" to that file. When this process exits and the marker holds
@@ -45,7 +45,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 export const SUPPORT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const EGRESS_FILE = path.join(SUPPORT_DIR, "no-egress.mjs");
 export const SHIMS_DIR = path.join(SUPPORT_DIR, "shims");
-export const SHIM_NAMES = ["gh", "gcloud", "codex", "claude", "osascript", "notify-send", "powershell", "schtasks", "launchctl", "systemctl", "swift", "codesign"] as const;
+export const SHIM_NAMES = ["gh", "gcloud", "codex", "claude", "osascript", "notify-send", "powershell", "schtasks", "launchctl", "systemctl", "systemd-run", "swift", "codesign"] as const;
 export const SHIM_EXIT_CODE = 97;
 export const SHIM_MARKER_ENV = "ALIGN_MC_SHIM_MARKER";
 

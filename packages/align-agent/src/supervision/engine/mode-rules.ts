@@ -175,9 +175,9 @@ function branchProtected(branch: string, protectedBranches: readonly string[]): 
 }
 
 /** File writers whose last path is the one written: the paths before it are read (copied or linked from). */
-const COPY_WRITERS: ReadonlySet<string> = new Set(["cp", "install", "rsync", "ditto", "ln"]);
-/** Programs that change files given as arguments. */
-const FILE_WRITERS: ReadonlySet<string> = new Set(["cp", "mv", "rm", "rmdir", "touch", "mkdir", "ln", "install", "truncate", "dd", "patch", "rsync", "chmod", "chown", "chgrp", "unlink", "shred", "unzip", "ditto"]);
+export const COPY_WRITERS: ReadonlySet<string> = new Set(["cp", "install", "rsync", "ditto", "ln"]);
+/** Programs that change files given as arguments (the Proof Gate reads the same list: verify-gate.ts shellWritesTree). */
+export const FILE_WRITERS: ReadonlySet<string> = new Set(["cp", "mv", "rm", "rmdir", "touch", "mkdir", "ln", "install", "truncate", "dd", "patch", "rsync", "chmod", "chown", "chgrp", "unlink", "shred", "unzip", "ditto"]);
 /** Package managers and the subcommands that change the project's dependency files. */
 const PACKAGE_WRITES: Readonly<Record<string, RegExp>> = {
   npm: /^(install|i|add|ci|uninstall|remove|rm|un|r|update|up|upgrade|link|ln|unlink|dedupe|prune|init|pkg|version)$/,
@@ -311,6 +311,26 @@ function gitCaps(args: readonly string[], ctx: CapabilityContext, st: ShellState
   if (elsewhere) st.branchUnknown = true;
 }
 
+/**
+ * Whether a shell command segment runs `align lane land` (also through npx, a path to the align script, or a node runner
+ * of cli.ts). Landing fast-forwards the lane's base branch in the main checkout, so it needs what a merge there needs:
+ * git_local and git_main (a draft_only lock with protect_main, design_only and gated without a pass all hold it).
+ * Text only and best effort (Known limits 7); the CLI checks the locks again itself (modes.ts laneLandHold), the locks
+ * of every session that may be running it included, so a landing hidden in a package script is held there.
+ */
+export function laneLandCommand(text: string): boolean {
+  return typeof text === "string" && /(?:^|[^A-Za-z0-9_.-])(?:align|cli)(?:\.[cm]?[jt]s)?['"]?\s+lane\s+land(?![A-Za-z0-9_-])/.test(text);
+}
+
+/**
+ * Whether a shell command segment runs `align lane drop` (the same forms as laneLandCommand). Dropping runs `git worktree
+ * remove`, which needs git_local, so the hook check reads it as git_local (design_only and gated without a pass hold
+ * it). The CLI checks the locks again itself (modes.ts laneDropHold).
+ */
+export function laneDropCommand(text: string): boolean {
+  return typeof text === "string" && /(?:^|[^A-Za-z0-9_.-])(?:align|cli)(?:\.[cm]?[jt]s)?['"]?\s+lane\s+drop(?![A-Za-z0-9_-])/.test(text);
+}
+
 /** The capabilities of one shell command line read on its own: its programs, git subcommands and written files. */
 function shellTextCaps(text: string, ctx: CapabilityContext, st: ShellState, out: Set<Capability>, start: string | null = ctx.cwd ?? null): void {
   const root = ctx.repo_root ?? null;
@@ -361,6 +381,15 @@ function shellTextCaps(text: string, ctx: CapabilityContext, st: ShellState, out
         out.add("edit_code");
         continue;
       }
+    }
+    if (laneLandCommand(seg)) {
+      out.add("git_local");
+      out.add("git_main");
+      continue;
+    }
+    if (laneDropCommand(seg)) {
+      out.add("git_local");
+      continue;
     }
     out.add("run_local");
   }
@@ -714,7 +743,7 @@ export function strictLocalRow<R extends Pick<ModeRow, "scope" | "mode">>(rows: 
 
 /** The deny text for a hand-off from a session under strictLocalRow (D35, PLAN PR 3 task 15b). */
 export function strictHandoffText(mode: ModeName): string {
-  return `This session is limited to ${mode} by a lock that does not cover other sessions, so it cannot hand work to them.`;
+  return `This session is limited to ${MODE_WORDS[mode]} by a lock that does not cover other sessions, so it cannot hand work to them.`;
 }
 
 /**

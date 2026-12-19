@@ -1,5 +1,8 @@
 // Lane broker (engine/lanes.ts): lane names and folders, port blocks, the lease check on the hook path and its denial
-// text, lane lookup by path, owner claims, the delegate claim, dropping a lane, and the real git and port adapters.
+// text, lane lookup by path, owner claims, the delegate claim, creating, landing and dropping a lane, and the real git
+// and port adapters; the lease step of the mission guard (engine/mission-guard.ts) through handleHook, lane sessions
+// filed under the lane's mission (engine/missions.ts), and the strict-mode refusal of align lane create
+// (engine/modes.ts laneCreateRefusal).
 // Lanes rows are inserted straight into a temp v14 ledger; times are injected values. The git cases run real git in a
 // temp repository with GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_NOSYSTEM=1 (git is not one of the shimmed outside
 // programs). All repos, missions, sessions, people, folders and payloads in this file are SYNTHETIC.
@@ -10,14 +13,29 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { tmpDb, tmpDir } from "./helpers.ts";
-import { MC_T0, fakeExec, seedMission } from "./mc-support/fixtures.ts";
+import { MC_T0, fakeApprovalPort, fakeExec, fakeVerifier, fakeWorktreeRepo, seedEvent, seedMission, seedSession } from "./mc-support/fixtures.ts";
+import type { Manifest } from "../../src/supervision/adapters/manifest.ts";
 import type { Db } from "../../src/supervision/db/open.ts";
+import { recordConfirmation, relaxWhat, type RelaxRequest } from "../../src/supervision/engine/confirm.ts";
 import {
-  LANE_NAME, PORT_POOL, RESERVED_PORTS, allocatePorts, claimLaneForDelegate, claimLaneOwner, dropLane, gitRunnerOn, laneForPath,
-  laneId, leaseConflict, leaseDenial, leaseGlobProblem, listLanes, nodeGit, nodePorts, worktreeFor,
-  type GitRunner, type LaneDeps, type LaneRow, type PortProbe,
+  LANE_NAME, LEASE_GLOBS_MAX, LaneRefusal, PORT_POOL, RESERVED_PORTS, allocatePorts, claimLaneForDelegate, claimLaneOwner, createLane, dropLane, gitRunnerOn,
+  laneForPath, laneId, landLane, laneTip, leaseConflict, leaseDenial, leaseGlobProblem, listLanes, markVerified, nodeGit, nodePorts, releaseDelegateLane, worktreeFor,
+  type CreateLaneInput, type GitRunner, type LaneDeps, type LaneRow, type PortProbe,
 } from "../../src/supervision/engine/lanes.ts";
+import { GUARD_LAYER_LABELS, setGuardVerifier } from "../../src/supervision/engine/mission-guard.ts";
+import { getMission, missionForFolder } from "../../src/supervision/engine/missions.ts";
+import { LANE_CALLER_RECENT_MS, laneCreateCommand, laneCreateRefusal, laneCreateText, setMode, type ModeRow } from "../../src/supervision/engine/modes.ts";
+import { laneEvidence, setVerifyCmd, verifyCmdSha256 } from "../../src/supervision/engine/verify-gate.ts";
+import { isVerifyCommand } from "../../src/supervision/engine/commands.ts";
+import { handleHook, isDenyOutput, parseHookInput, type HookInput } from "../../src/supervision/hooks/handler.ts";
 import { realExec } from "../../src/supervision/platform/exec.ts";
+import { workstreamId } from "../../src/supervision/workstream.ts";
+import { openDb } from "../../src/supervision/db/open.ts";
+import { clearDispatchMemory, delegate, relinkRetiredLane, workPacket, type SpawnDeps, type SpawnLaunchOptions } from "../../src/supervision/engine/dispatch.ts";
+import type { WakeDeps } from "../../src/supervision/engine/wake.ts";
+import { laneCommand } from "../../src/supervision/lane-cli.ts";
+import { clearMissionModeCache } from "../../src/supervision/mission-mode.ts";
+import { enableMissionAsPerson } from "./mc-support/mission-on.ts";
 
 // Real git in this file reads no user or system configuration (nodeGit reads process.env at each call).
 process.env.GIT_CONFIG_GLOBAL = "/dev/null";
@@ -515,49 +533,72 @@ test("claimLaneOwner gives a lane reserved for a delegate to the session that st
   assert.equal(rowOf(db, "ln_dl-0123abcd")?.owner_harness, "codex");
 });
 
-test("claimLaneOwner: a session of another harness in a reserved lane becomes its owner and its harness replaces the reserved one", () => {
+test("claimLaneOwner: a session of another harness, or of an unknown one, never takes a lane reserved for a delegate's worker; once the reservation is released it can", () => {
   const { db } = tmpDb();
   seedLane(db, { name: "dl-0123abcd", owner_harness: "codex" });
+  const seeded = rowOf(db, "ln_dl-0123abcd");
+  // The person opens Claude Code in the lane before the Codex worker starts: the reservation holds.
   claimLaneOwner(db, "ses_other", "claude-code", `${REPO}.worktrees/dl-0123abcd/src`, MC_T0 + 3);
-  const row = rowOf(db, "ln_dl-0123abcd");
-  assert.equal(row?.owner_session_id, "ses_other");
-  assert.equal(row?.owner_harness, "claude-code");
-  assert.equal(row?.updated_at, MC_T0 + 3);
-  // A session whose harness is not known keeps the stored harness.
+  claimLaneOwner(db, "ses_unknown", "", `${REPO}.worktrees/dl-0123abcd`, MC_T0 + 4);
+  let row = rowOf(db, "ln_dl-0123abcd");
+  assert.equal(row?.owner_session_id, null);
+  assert.equal(row?.owner_harness, "codex");
+  assert.equal(row?.updated_at, seeded?.updated_at, "nothing written");
+  // The Codex worker's own session start claims it.
+  claimLaneOwner(db, "cx-worker", "codex", `${REPO}.worktrees/dl-0123abcd`, MC_T0 + 5);
+  row = rowOf(db, "ln_dl-0123abcd");
+  assert.equal(row?.owner_session_id, "cx-worker");
+  assert.equal(row?.owner_harness, "codex");
+  assert.equal(row?.updated_at, MC_T0 + 5);
+  // A reservation released (the worker ended before its session was seen) leaves the lane free for any session.
   seedLane(db, { name: "dl-4567cdef", owner_harness: "codex" });
-  claimLaneOwner(db, "ses_unknown", "", `${REPO}.worktrees/dl-4567cdef`, MC_T0 + 4);
-  assert.equal(rowOf(db, "ln_dl-4567cdef")?.owner_session_id, "ses_unknown");
-  assert.equal(rowOf(db, "ln_dl-4567cdef")?.owner_harness, "codex");
+  assert.equal(releaseDelegateLane(db, "ln_dl-4567cdef", "codex", MC_T0 + 6), true);
+  claimLaneOwner(db, "ses_other", "claude-code", `${REPO}.worktrees/dl-4567cdef`, MC_T0 + 7);
+  assert.equal(rowOf(db, "ln_dl-4567cdef")?.owner_session_id, "ses_other");
+  assert.equal(rowOf(db, "ln_dl-4567cdef")?.owner_harness, "claude-code");
+  // A lane nobody reserved: a session whose harness is not known takes it and the harness stays unknown.
   seedLane(db, { name: "plain-e" });
   claimLaneOwner(db, "ses_plain", "", `${REPO}.worktrees/plain-e`, MC_T0 + 5);
+  assert.equal(rowOf(db, "ln_plain-e")?.owner_session_id, "ses_plain");
   assert.equal(rowOf(db, "ln_plain-e")?.owner_harness, null);
 });
 
-test("claimLaneForDelegate takes one free active lane of the mission per call, then returns null", () => {
+test("claimLaneForDelegate takes one free active dl- lane of the mission per call, never a lane the person made, then returns null", () => {
   const { db } = tmpDb();
   const mission = String(seedMission(db).mission_id);
   const other = String(seedMission(db, { title: "ui-refresh" }).mission_id);
-  seedLane(db, { name: "free-a", mission_id: mission });
-  seedLane(db, { name: "owned-b", mission_id: mission, owner_session_id: "ses_b", owner_harness: "claude-code" });
-  seedLane(db, { name: "verified-c", mission_id: mission, status: "verified" });
-  seedLane(db, { name: "reserved-d", mission_id: mission, owner_harness: "codex" });
-  seedLane(db, { name: "landed-e", lane_id: "ln_landed-e.mf00001", mission_id: mission, status: "landed" });
-  seedLane(db, { name: "free-f", mission_id: mission });
-  seedLane(db, { name: "other-g", mission_id: other });
+  // The person's own lane, made first (align lane create): free in the ledger, but never handed to a delegate.
+  seedLane(db, { name: "feature-x", mission_id: mission, created_at: MC_T0 - 1 });
+  seedLane(db, { name: "dl-0000000a", mission_id: mission });
+  seedLane(db, { name: "dl-0000000b", mission_id: mission, owner_session_id: "ses_b", owner_harness: "claude-code" });
+  seedLane(db, { name: "dl-0000000c", mission_id: mission, status: "verified" });
+  seedLane(db, { name: "dl-0000000d", mission_id: mission, owner_harness: "codex" });
+  seedLane(db, { name: "dl-0000000e", lane_id: "ln_dl-0000000e.mf00001", mission_id: mission, status: "landed" });
+  seedLane(db, { name: "dl-0000000f", mission_id: mission });
+  seedLane(db, { name: "dl-00000001", mission_id: other });
 
   const first = claimLaneForDelegate(db, mission, "codex", MC_T0 + 100);
-  assert.equal(first?.lane_id, "ln_free-a");
+  assert.equal(first?.lane_id, "ln_dl-0000000a");
   assert.equal(first?.owner_harness, "codex");
   assert.equal(first?.owner_session_id, null);
   assert.equal(first?.updated_at, MC_T0 + 100);
-  assert.equal(rowOf(db, "ln_free-a")?.owner_harness, "codex");
-  assert.equal(claimLaneForDelegate(db, mission, "claude-code", MC_T0 + 101)?.lane_id, "ln_free-f");
+  assert.equal(rowOf(db, "ln_dl-0000000a")?.owner_harness, "codex");
+  assert.equal(claimLaneForDelegate(db, mission, "claude-code", MC_T0 + 101)?.lane_id, "ln_dl-0000000f");
   assert.equal(claimLaneForDelegate(db, mission, "codex", MC_T0 + 102), null);
-  assert.equal(rowOf(db, "ln_verified-c")?.owner_harness, null, "a verified lane is never handed out");
-  assert.equal(claimLaneForDelegate(db, other, "codex", MC_T0 + 103)?.lane_id, "ln_other-g");
+  assert.equal(rowOf(db, "ln_dl-0000000c")?.owner_harness, null, "a verified lane is never handed out");
+  assert.equal(rowOf(db, "ln_feature-x")?.owner_harness, null, "the person's lane is never handed out");
+  assert.equal(claimLaneForDelegate(db, other, "codex", MC_T0 + 103)?.lane_id, "ln_dl-00000001");
   assert.equal(claimLaneForDelegate(db, "ms_ffffffffffffffff", "codex", MC_T0), null);
   assert.equal(claimLaneForDelegate(db, "", "codex", MC_T0), null);
   assert.equal(claimLaneForDelegate(db, mission, "", MC_T0), null);
+  // By id: only that lane, only while it is a free dl- lane of the mission.
+  seedLane(db, { name: "dl-00000002", mission_id: mission, created_at: MC_T0 + 200 });
+  seedLane(db, { name: "dl-00000003", mission_id: mission, created_at: MC_T0 + 201 });
+  assert.equal(claimLaneForDelegate(db, mission, "codex", MC_T0 + 202, "ln_dl-00000003")?.lane_id, "ln_dl-00000003", "the named lane, not the older free one");
+  assert.equal(rowOf(db, "ln_dl-00000002")?.owner_harness, null);
+  assert.equal(claimLaneForDelegate(db, mission, "codex", MC_T0 + 203, "ln_dl-00000003"), null, "already reserved");
+  assert.equal(claimLaneForDelegate(db, mission, "codex", MC_T0 + 203, "ln_feature-x"), null, "not a delegate lane");
+  assert.equal(claimLaneForDelegate(db, other, "codex", MC_T0 + 203, "ln_dl-00000002"), null, "another mission's");
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1050,7 +1091,8 @@ test("dropLane on real git: the worktree goes, the branch stays, the row is aban
   assert.doesNotMatch(await git(["worktree", "list", "--porcelain"], repo), /relay-a/);
   assert.equal(rowOf(db, `ln_relay-a.${(MC_T0 + 1000).toString(36)}`)?.status, "abandoned");
   // The folder can be used again. The kept branch still holds lane/relay-a, so a new lane of that name cannot create it
-  // again (createLane, PR 4, decides what to do then); this repository shows both facts.
+  // again (createLane refuses with the commands to rename or delete it; see "createLane on real git: a branch kept by
+  // a drop"); this repository shows both facts.
   const again = await nodeGit.run(["worktree", "add", "-q", "-b", "lane/relay-a", worktreeFor(repo, "relay-a"), "main"], repo);
   assert.notEqual(again.code, 0);
   assert.match(again.stderr, /already exists/);
@@ -1207,6 +1249,9 @@ test("leaseGlobProblem refuses globs that are not repository-relative or that co
     ["C:/synthetic/**", /relative to the repository root/],
     ["~/synthetic/**", /relative to the repository root/],
     ["src/../../etc/**", /\.\. part/],
+    ["src/{relay", /\{ without its matching \}/],
+    ["ui}/**", /\{ without its matching \}/],
+    ["src/{a,{b,c}/**", /\{ without its matching \}/],
     ["src/{1..20000}/**", /expand to more than 64/],
     ["src/{a..z}{a..z}/**", /expand to more than 64/],
     ["{a,b,c,d,e}{f,g,h,i}{j,k,l,m}/**", /expand to more than 64/],
@@ -1255,4 +1300,1203 @@ test("a path outside a glob's literal folder is refused before the glob is compi
   const askOdd = (target: string) => leaseConflict(odd, { cwd: REPO, target, session_id: "ses_free" }, "linux")?.lane.lane_id ?? null;
   assert.equal(askOdd("src/relay/x.ts"), "ln_relay-a");
   assert.equal(askOdd("lib/ui/x.ts"), "ln_ui-b");
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// markVerified (PR 4, D37)
+
+test("markVerified marks the active lanes of a workstream verified only when the evidence answers verified", () => {
+  const { db } = tmpDb();
+  const minute = 60_000;
+  const a = seedLane(db, { name: "relay-a" });
+  const b = seedLane(db, { name: "ui-b", port_start: 24110, port_end: 24119 });
+  // A landed lane of another repository with the same name and branch has the same workstream id: never touched.
+  const landed = seedLane(db, { name: "relay-a", lane_id: "ln_relay-a.mf3k2x", repo_root: "/synthetic/other-repo", status: "landed", port_start: 24120, port_end: 24129 });
+  const ws = "relay-a@lane/relay-a";
+  const asked: string[] = [];
+  for (const answer of ["checked_by_agent_command", "unverified", "failing", "VERIFIED", ""]) {
+    asked.length = 0;
+    assert.deepEqual(markVerified(db, ws, MC_T0 + minute, (l) => (asked.push(l.lane_id), answer)), [], answer);
+    assert.deepEqual(asked, [a.lane_id], "only the active lane of that workstream is asked");
+    assert.equal(rowOf(db, a.lane_id)?.status, "active", answer);
+  }
+  const marked = markVerified(db, ws, MC_T0 + 5 * minute, () => "verified");
+  assert.deepEqual(marked.map((l) => [l.lane_id, l.status, l.updated_at]), [[a.lane_id, "verified", MC_T0 + 5 * minute]]);
+  assert.equal(rowOf(db, a.lane_id)?.status, "verified");
+  assert.equal(rowOf(db, b.lane_id)?.status, "active", "a lane of another workstream");
+  assert.equal(rowOf(db, landed.lane_id)?.status, "landed");
+  // A verified lane is not asked again, and a lane whose evidence is asked for another workstream is not marked.
+  asked.length = 0;
+  assert.deepEqual(markVerified(db, ws, MC_T0 + 6 * minute, (l) => (asked.push(l.lane_id), "verified")), []);
+  assert.deepEqual(asked, []);
+  assert.deepEqual(markVerified(db, "relay-refactor@main", MC_T0 + 6 * minute, () => "verified"), [], "the main worktree is no lane");
+  // updated_at never moves back for a clock behind the row.
+  const later = markVerified(db, "ui-b@lane/ui-b", b.updated_at - minute, () => "verified");
+  assert.deepEqual(later.map((l) => [l.lane_id, l.status, l.updated_at]), [[b.lane_id, "verified", b.updated_at]]);
+  assert.deepEqual(markVerified(db, "", MC_T0, () => "verified"), []);
+  assert.deepEqual(markVerified(db, ws, MC_T0, null as never), []);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Create and land on real git (PR 4 task 6)
+
+const MIN_MS = 60_000;
+const LAND_NOW = MC_T0 + 60 * MIN_MS;
+const CHECK = "./scripts/check.sh";
+
+/** LaneDeps on real git: nodeGit, a probe that finds every port free, this machine's platform, no ALIGN_LANE_PORTS. */
+function realDeps(now = LAND_NOW, runner: GitRunner = nodeGit): LaneDeps {
+  return { git: runner, ports: fakeProbe(), platform: process.platform, now: () => now, env: {} };
+}
+
+/** A mission row for the lanes of `repo` (a synthetic title of its own, so its id is its own). */
+function laneMission(db: Db, repo: string): string {
+  return String(seedMission(db, { title: `relay-refactor-${++order}`, repo_root: repo, git_branch: "main" }).mission_id);
+}
+
+/** Commit `file` holding `text` in the folder `wt` (a lane worktree or the main checkout); the new commit. */
+async function commitFile(wt: string, file: string, text: string, msg = "synthetic change"): Promise<string> {
+  fs.mkdirSync(path.dirname(path.join(wt, file)), { recursive: true });
+  fs.writeFileSync(path.join(wt, file), text);
+  await git(["add", file], wt);
+  await git(["commit", "-q", "-m", msg], wt);
+  return (await git(["rev-parse", "HEAD"], wt)).trim();
+}
+
+const branches = async (repo: string): Promise<string[]> => (await git(["branch", "--list", "--format=%(refname:short)"], repo)).split("\n").filter(Boolean).sort();
+const rev = async (repo: string, ref: string): Promise<string> => (await git(["rev-parse", ref], repo)).trim();
+/** A path as lanes.ts writes it into a command for POSIX shells (shellWord). */
+const sq = (p: string): string => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(p) ? p : `'${p.replace(/'/g, "'\\''")}'`);
+
+/** The refusal createLane throws for `o`. */
+async function refusal(db: Db, d: LaneDeps, o: CreateLaneInput): Promise<LaneRefusal> {
+  try {
+    await createLane(db, d, o);
+  } catch (err) {
+    assert.ok(err instanceof LaneRefusal, String(err));
+    return err;
+  }
+  return assert.fail("createLane did not refuse");
+}
+
+/** A code edit in the lane's workstream (the session that works there), a minute after the lane was made unless `ts` says when. */
+function laneEdit(db: Db, lane: LaneRow, ts = lane.created_at + MIN_MS): void {
+  seedEvent(db, {
+    session_id: "ses_synthetic_lane_w", workstream_id: workstreamId(lane.worktree_path, lane.git_branch), repo_root: lane.worktree_path, git_branch: lane.git_branch,
+    kind: "file_edit", target: path.join(lane.worktree_path, "src", "relay", "a.ts"), status: "ok", exit_code: null, cmd_prefix: null, is_test: 0, is_verify: 0, ts,
+  });
+}
+
+/** A run of `cmd` in the lane's workstream that took 30 s and ended at `ts` (ok unless `status`; default five minutes after the lane was made). */
+function laneCheck(db: Db, lane: LaneRow, cmd: string, status = "ok", ts = lane.created_at + 5 * MIN_MS): void {
+  seedEvent(db, {
+    session_id: "ses_synthetic_lane_w", workstream_id: workstreamId(lane.worktree_path, lane.git_branch), repo_root: lane.worktree_path, git_branch: lane.git_branch,
+    kind: "shell", target: cmd, status, exit_code: null, cmd_prefix: null, is_test: 1, is_verify: 1, ts, duration_ms: 30_000,
+  });
+}
+
+/** The person's signed choice of `cmd` as the mission's check command (fake approval port, fake verifier). */
+async function personCheck(db: Db, mission_id: string, cmd: string): Promise<void> {
+  const req: RelaxRequest = {
+    kind: "cli_override",
+    what: relaxWhat("cli_override", { command: "verify_cmd_set", target: mission_id, sha256: verifyCmdSha256(cmd) }),
+    statement: "Use this check command for the mission? (synthetic)",
+  };
+  const proof = await fakeApprovalPort({ now: () => MC_T0 }).confirm(req);
+  assert.ok(!("refused" in proof));
+  const hc = recordConfirmation(db, req, proof, "human_cli", null, fakeVerifier(), MC_T0);
+  assert.deepEqual(setVerifyCmd(db, mission_id, cmd, "human_cli", hc, MC_T0), { ok: true });
+}
+
+test("createLane on real git: two lanes get their own worktrees on lane/<name> from main, with ports and leases, made from any folder of the repository", posixOnly, async () => {
+  const { db } = tmpDb();
+  const repo = await gitRepo();
+  await commitFile(repo, "src/relay/a.ts", "export const a = 1;\n");
+  await commitFile(repo, "src/ui/b.ts", "export const b = 1;\n");
+  const mission_id = laneMission(db, repo);
+  const a = await createLane(db, realDeps(), { name: "relay-a", cwd: path.join(repo, "src"), mission_id, leases: ["./src/relay/**", "src/relay/**", " docs/relay.md "] });
+  assert.deepEqual({ ...a }, {
+    lane_id: "ln_relay-a", mission_id, repo_root: repo, worktree_path: worktreeFor(repo, "relay-a"), git_branch: "lane/relay-a", base_branch: "main",
+    port_start: 24100, port_end: 24109, leased_globs_json: JSON.stringify(["src/relay/**", "docs/relay.md"]), owner_session_id: null, owner_harness: null,
+    status: "active", created_at: LAND_NOW, updated_at: LAND_NOW,
+  });
+  assert.equal((await git(["rev-parse", "--abbrev-ref", "HEAD"], a.worktree_path)).trim(), "lane/relay-a");
+  assert.equal(await rev(a.worktree_path, "HEAD"), await rev(repo, "main"));
+  // From inside the first lane's worktree: the second lane is still made from the main checkout (D35).
+  const b = await createLane(db, realDeps(LAND_NOW + 1), { name: "ui-b", cwd: a.worktree_path, mission_id, leases: ["src/ui/**"] });
+  assert.deepEqual([b.repo_root, b.worktree_path, b.port_start, b.port_end], [repo, worktreeFor(repo, "ui-b"), 24110, 24119]);
+  assert.equal((await git(["rev-parse", "--abbrev-ref", "HEAD"], b.worktree_path)).trim(), "lane/ui-b");
+  assert.deepEqual(await branches(repo), ["lane/relay-a", "lane/ui-b", "main"]);
+  assert.deepEqual(listLanes(db).map((l) => l.lane_id), ["ln_relay-a", "ln_ui-b"]);
+  // Another local branch as the base.
+  await git(["branch", "synthetic/base", "main"], repo);
+  const c = await createLane(db, realDeps(LAND_NOW + 2), { name: "docs-c", cwd: repo, mission_id, base: "synthetic/base" });
+  assert.deepEqual([c.base_branch, c.leased_globs_json], ["synthetic/base", "[]"]);
+  assert.equal((await git(["rev-parse", "--abbrev-ref", "HEAD"], c.worktree_path)).trim(), "lane/docs-c");
+});
+
+test("createLane on real git refuses a bad name, a live name, a missing mission, bad or overlapping leases, a bad base, a used folder and a folder outside git, and makes nothing", posixOnly, async () => {
+  const { db } = tmpDb();
+  const repo = await gitRepo();
+  await commitFile(repo, "src/relay/a.ts", "export const a = 1;\n");
+  const mission_id = laneMission(db, repo);
+  await createLane(db, realDeps(), { name: "relay-a", cwd: repo, mission_id, leases: ["src/relay/**"] });
+  // A lane leasing a file nobody has committed yet.
+  await createLane(db, realDeps(LAND_NOW + 1), { name: "cfg-c", cwd: repo, mission_id, leases: ["config/app.json"] });
+  const before = await branches(repo);
+  fs.mkdirSync(worktreeFor(repo, "used-d"));
+  const cases: [CreateLaneInput, RegExp][] = [
+    [{ name: "Relay_B", cwd: repo, mission_id }, /^A lane name uses lowercase letters, digits and hyphens/],
+    [{ name: "relay-a", cwd: repo, mission_id }, /^Lane ln_relay-a already exists \(active\), so another lane cannot use the name relay-a\.$/],
+    [{ name: "relay-b", cwd: repo, mission_id: "ms_ffffffffffffffff" }, /^Mission ms_ffffffffffffffff was not found/],
+    [{ name: "relay-b", cwd: repo, mission_id, leases: ["/etc/**"] }, /The pattern was `\/etc\/\*\*`\.$/],
+    [{ name: "relay-b", cwd: repo, mission_id, leases: Array.from({ length: LEASE_GLOBS_MAX + 1 }, (_, i) => `docs/${i}.md`) }, /^A lane can lease at most 32 patterns \(33 were given\)\.$/],
+    // A tracked file both cover, a new file both name, and a wider glob over another lane's file that is not tracked yet.
+    [{ name: "relay-b", cwd: repo, mission_id, leases: ["docs/**", "src/**/*.ts"] }, /^The lease `src\/\*\*\/\*\.ts` overlaps lane ln_relay-a's leases: both cover `src\/relay\/a\.ts`\. Two lanes never lease the same file\.$/],
+    [{ name: "relay-b", cwd: repo, mission_id, leases: ["src/relay/new.ts"] }, /^The lease `src\/relay\/new\.ts` overlaps lane ln_relay-a's leases: both cover `src\/relay\/new\.ts`/],
+    [{ name: "relay-b", cwd: repo, mission_id, leases: ["config/*.json"] }, /^The lease `config\/\*\.json` overlaps lane ln_cfg-c's leases: both cover `config\/app\.json`/],
+    [{ name: "relay-b", cwd: repo, mission_id, base: "--orphan" }, /^`--orphan` is not a branch name Align can start a lane from\. The name goes into commands you may paste into a shell/],
+    [{ name: "relay-b", cwd: repo, mission_id, base: "no-such-branch" }, /^There is no local branch no-such-branch with a commit/],
+    [{ name: "used-d", cwd: repo, mission_id }, /used-d already exists, so the lane cannot be made there\.$/],
+    [{ name: "relay-b", cwd: tmpDir("align-mc-lanes-nogit-"), mission_id }, /is not inside a git repository, so there is nothing to make a lane of\.$/],
+  ];
+  for (const [o, re] of cases) {
+    const r = await refusal(db, realDeps(LAND_NOW + 2), o);
+    assert.match(r.message, re, `${o.name} ${JSON.stringify(o.leases ?? o.base ?? "")}`);
+  }
+  const overlap = await refusal(db, realDeps(LAND_NOW + 2), { name: "relay-b", cwd: repo, mission_id, leases: ["src/**"] });
+  assert.equal(overlap.next, "Lease files lane ln_relay-a does not, or land or drop that lane first.");
+  // A detached main checkout has no branch to start from unless one is named.
+  await git(["switch", "-q", "--detach", "main"], repo);
+  assert.match((await refusal(db, realDeps(LAND_NOW + 3), { name: "relay-b", cwd: repo, mission_id })).message, /is not on a branch \(its HEAD is detached\)/);
+  await git(["switch", "-q", "main"], repo);
+  assert.deepEqual(await branches(repo), before, "no branch was made");
+  assert.equal(fs.existsSync(worktreeFor(repo, "relay-b")), false, "no folder was made");
+  assert.deepEqual(listLanes(db).map((l) => l.lane_id).sort(), ["ln_cfg-c", "ln_relay-a"], "no row was made");
+  // A lease no live lane holds is fine.
+  const ok = await createLane(db, realDeps(LAND_NOW + 4), { name: "relay-b", cwd: repo, mission_id, leases: ["docs/**", "src/ui/**"] });
+  assert.equal(ok.status, "active");
+});
+
+test("createLane on real git: the lease sample uses the paths git listed before its output limit, and refuses when git cannot list them", posixOnly, async () => {
+  const { db } = tmpDb();
+  const repo = await gitRepo();
+  await commitFile(repo, "src/relay/a.ts", "export const a = 1;\n");
+  const mission_id = laneMission(db, repo);
+  await createLane(db, realDeps(), { name: "relay-a", cwd: repo, mission_id, leases: ["src/relay/**"] });
+  const listing = (answer: { code: number; stdout: string; stderr: string }): GitRunner => ({
+    async run(args, cwd) {
+      return args[0] === "ls-files" ? answer : nodeGit.run(args, cwd);
+    },
+  });
+  // Stopped at the output limit: the complete entries count, the cut-off last one does not.
+  const cut = listing({ code: 125, stdout: "README.md\0src/relay/a.ts\0src/ui/b", stderr: "git printed more than 64 MB and was stopped.\n" });
+  const r = await refusal(db, realDeps(LAND_NOW + 1, cut), { name: "ui-b", cwd: repo, mission_id, leases: ["src/**"] });
+  assert.match(r.message, /^The lease `src\/\*\*` overlaps lane ln_relay-a's leases: both cover `src\/relay\/a\.ts`/);
+  const partial = listing({ code: 125, stdout: "README.md\0src/ui/b", stderr: "git printed more than 64 MB and was stopped.\n" });
+  assert.equal((await createLane(db, realDeps(LAND_NOW + 2, partial), { name: "ui-b", cwd: repo, mission_id, leases: ["src/ui/**"] })).status, "active");
+  // git could not list the files at all: the leases cannot be compared, so nothing is made.
+  const broken = listing({ code: 128, stdout: "", stderr: "fatal: synthetic index error\n" });
+  const refused = await refusal(db, realDeps(LAND_NOW + 3, broken), { name: "docs-c", cwd: repo, mission_id, leases: ["docs/**"] });
+  assert.equal(refused.message, "Align could not list the repository's files to compare the new leases with lane ln_relay-a's: synthetic index error");
+  assert.equal(fs.existsSync(worktreeFor(repo, "docs-c")), false);
+  // Without leases, or with no other leasing lane, no list is read.
+  assert.equal((await createLane(db, realDeps(LAND_NOW + 4, broken), { name: "docs-c", cwd: repo, mission_id })).status, "active");
+});
+
+test("createLane on real git: a branch kept by a drop refuses the name with the git commands to rename or delete it, and Align deletes no branch", posixOnly, async () => {
+  const { db } = tmpDb();
+  const repo = await gitRepo();
+  const mission_id = laneMission(db, repo);
+  const a = await createLane(db, realDeps(), { name: "relay-a", cwd: repo, mission_id });
+  await commitFile(a.worktree_path, "src/relay/a.ts", "work kept on the branch\n");
+  const kept = await rev(repo, "lane/relay-a");
+  assert.deepEqual(await dropLane(db, realDeps(LAND_NOW + 1), a, { force: false }), { ok: true });
+  const r = await refusal(db, realDeps(LAND_NOW + 2), { name: "relay-a", cwd: repo, mission_id });
+  assert.equal(r.message, `A branch named lane/relay-a already exists in ${repo} (a dropped lane keeps its branch), so a new lane cannot be named relay-a. Align does not rename or delete branches on its own.`);
+  assert.equal(r.next, `Choose another lane name, or rename the old branch with git -C ${sq(repo)} branch -m lane/relay-a lane/relay-a-old, or delete it with git -C ${sq(repo)} branch -D lane/relay-a if its work is no longer needed, then run align lane create relay-a again.`);
+  assert.equal(await rev(repo, "lane/relay-a"), kept, "the kept branch is untouched");
+  assert.equal(fs.existsSync(a.worktree_path), false, "no folder was made");
+  assert.equal(rowOf(db, "ln_relay-a"), undefined);
+  // The step offered works, and the old work is still on the renamed branch.
+  await git(["branch", "-m", "lane/relay-a", "lane/relay-a-old"], repo);
+  const again = await createLane(db, realDeps(LAND_NOW + 3), { name: "relay-a", cwd: repo, mission_id });
+  assert.equal(again.lane_id, "ln_relay-a");
+  assert.equal(await rev(repo, "lane/relay-a-old"), kept);
+  assert.equal(await rev(repo, "lane/relay-a"), await rev(repo, "main"));
+
+  // A branch made between createLane's check and git's worktree add gets the same refusal from git's own answer.
+  const sneaky: GitRunner = {
+    async run(args, cwd) {
+      if (args[0] === "worktree" && args[1] === "add") await git(["branch", "lane/ui-b", "main"], repo);
+      return nodeGit.run(args, cwd);
+    },
+  };
+  const raced = await refusal(db, realDeps(LAND_NOW + 4, sneaky), { name: "ui-b", cwd: repo, mission_id });
+  assert.match(raced.message, /^A branch named lane\/ui-b already exists/);
+  assert.match(await git(["branch", "--list", "lane/ui-b"], repo), /lane\/ui-b/, "that branch is not Align's to delete");
+  assert.equal(fs.existsSync(worktreeFor(repo, "ui-b")), false);
+});
+
+test("createLane on real git: when the row cannot be recorded, the worktree and the branch it just made are removed again", posixOnly, async () => {
+  const { db } = tmpDb();
+  const repo = await gitRepo();
+  const mission_id = laneMission(db, repo);
+  // Another command records a lane of the same name while git makes the folder.
+  const racing: GitRunner = {
+    async run(args, cwd) {
+      const r = await nodeGit.run(args, cwd);
+      if (args[0] === "worktree" && args[1] === "add") seedLane(db, { name: "relay-a", repo_root: "/synthetic/elsewhere", worktree_path: "/synthetic/elsewhere.worktrees/relay-a", port_start: 24500, port_end: 24509 });
+      return r;
+    },
+  };
+  const r = await refusal(db, realDeps(LAND_NOW, racing), { name: "relay-a", cwd: repo, mission_id });
+  assert.equal(r.message, "Lane ln_relay-a was created by another command at the same time.");
+  assert.equal(fs.existsSync(worktreeFor(repo, "relay-a")), false, "the folder is gone");
+  assert.deepEqual(await branches(repo), ["main"], "the branch it made is gone");
+  assert.doesNotMatch(await git(["worktree", "list", "--porcelain"], repo), /relay-a/);
+  assert.equal(rowOf(db, "ln_relay-a")?.repo_root, "/synthetic/elsewhere", "the other command's row is untouched");
+});
+
+test("createLane on real git: ports or leases another lane took while git made the folder refuse the lane, and what git made is removed", posixOnly, async () => {
+  // Ports: another command gives lane ui-z the same block while git runs.
+  {
+    const { db } = tmpDb();
+    const repo = await gitRepo();
+    const mission_id = laneMission(db, repo);
+    const racing: GitRunner = {
+      async run(args, cwd) {
+        const r = await nodeGit.run(args, cwd);
+        if (args[0] === "worktree" && args[1] === "add") seedLane(db, { name: "ui-z", repo_root: "/synthetic/elsewhere", worktree_path: "/synthetic/elsewhere.worktrees/ui-z", port_start: 24100, port_end: 24109 });
+        return r;
+      },
+    };
+    const r = await refusal(db, realDeps(LAND_NOW, racing), { name: "relay-a", cwd: repo, mission_id });
+    assert.equal(r.message, "Ports 24100-24109 were given to lane ln_ui-z while this lane was being made.");
+    assert.equal(r.next, "Run align lane create again.");
+    assert.equal(rowOf(db, "ln_relay-a"), undefined);
+    assert.equal(fs.existsSync(worktreeFor(repo, "relay-a")), false, "the folder is gone");
+    assert.deepEqual(await branches(repo), ["main"], "the branch it made is gone");
+  }
+  // Leases: no lane leased anything in this repository when the lane was checked, and lane ui-y took leases meanwhile.
+  {
+    const { db } = tmpDb();
+    const repo = await gitRepo();
+    const mission_id = laneMission(db, repo);
+    const racing: GitRunner = {
+      async run(args, cwd) {
+        const r = await nodeGit.run(args, cwd);
+        if (args[0] === "worktree" && args[1] === "add") {
+          seedLane(db, { name: "ui-y", repo_root: repo, worktree_path: worktreeFor(repo, "ui-y"), port_start: 24500, port_end: 24509, globs: ["docs/**"] });
+        }
+        return r;
+      },
+    };
+    const r = await refusal(db, realDeps(LAND_NOW, racing), { name: "relay-a", cwd: repo, mission_id, leases: ["src/relay/**"] });
+    assert.equal(r.message, "Lane ln_ui-y took leases in this repository while this lane was being made.");
+    assert.equal(r.next, "Run align lane create again.");
+    assert.equal(rowOf(db, "ln_relay-a"), undefined);
+    assert.equal(fs.existsSync(worktreeFor(repo, "relay-a")), false);
+    assert.deepEqual(await branches(repo), ["main"]);
+    // With no leases asked for, a lane that took leases meanwhile does not matter.
+    const { db: db2 } = tmpDb();
+    const repo2 = await gitRepo();
+    const m2 = laneMission(db2, repo2);
+    const racing2: GitRunner = {
+      async run(args, cwd) {
+        const out = await nodeGit.run(args, cwd);
+        if (args[0] === "worktree" && args[1] === "add") seedLane(db2, { name: "ui-y", repo_root: repo2, worktree_path: worktreeFor(repo2, "ui-y"), port_start: 24500, port_end: 24509, globs: ["docs/**"] });
+        return out;
+      },
+    };
+    const made = await createLane(db2, realDeps(LAND_NOW, racing2), { name: "relay-a", cwd: repo2, mission_id: m2 });
+    assert.equal(made.lane_id, "ln_relay-a");
+  }
+});
+
+test("landLane on real git: a verified lane fast-forwards its base; its folder and branch go, the row is landed under a retired id, and the name is free", posixOnly, async () => {
+  const { db } = tmpDb();
+  const repo = await gitRepo();
+  const mission_id = laneMission(db, repo);
+  await personCheck(db, mission_id, CHECK);
+  const lane = await createLane(db, realDeps(), { name: "relay-a", cwd: repo, mission_id, leases: ["src/relay/**"] });
+  const head = await commitFile(lane.worktree_path, "src/relay/a.ts", "export const a = 2;\n");
+  laneEdit(db, lane);
+  laneCheck(db, lane, CHECK);
+  assert.deepEqual(await landLane(db, realDeps(), lane, { allowUnverified: false, verifier: fakeVerifier() }), { ok: true });
+  assert.equal(await rev(repo, "main"), head, "main is the lane's commit");
+  assert.equal(await rev(repo, "HEAD"), head, "and the main checkout is on it");
+  assert.equal(fs.readFileSync(path.join(repo, "src", "relay", "a.ts"), "utf8"), "export const a = 2;\n");
+  assert.equal(fs.existsSync(lane.worktree_path), false);
+  assert.deepEqual(await branches(repo), ["main"]);
+  assert.doesNotMatch(await git(["worktree", "list", "--porcelain"], repo), /relay-a/);
+  assert.equal(rowOf(db, "ln_relay-a"), undefined);
+  assert.equal(rowOf(db, `ln_relay-a.${LAND_NOW.toString(36)}`)?.status, "landed");
+  // Nothing is left to land under that id.
+  assert.deepEqual(await landLane(db, realDeps(), lane, { allowUnverified: true }), {
+    ok: false, reason: "Lane ln_relay-a was not found; it may have been landed or dropped already, so there is nothing to land.", next: "align lane list --all",
+  });
+  // The name, the folder and the ports are free again.
+  const again = await createLane(db, realDeps(LAND_NOW + 1), { name: "relay-a", cwd: repo, mission_id, leases: ["src/relay/**"] });
+  assert.deepEqual([again.worktree_path, again.port_start, again.base_branch], [worktreeFor(repo, "relay-a"), 24100, "main"]);
+  assert.equal(await rev(again.worktree_path, "HEAD"), head);
+});
+
+test("landLane on real git refuses a lane whose evidence is not verified, says why, and changes nothing; --unverified lands without it", posixOnly, async () => {
+  const { db } = tmpDb();
+  const repo = await gitRepo();
+  const mission_id = laneMission(db, repo);
+  const lane = await createLane(db, realDeps(), { name: "relay-a", cwd: repo, mission_id });
+  const head = await commitFile(lane.worktree_path, "src/relay/a.ts", "export const a = 2;\n");
+  const start = await rev(repo, "main");
+  const land = () => landLane(db, realDeps(), lane, { allowUnverified: false, verifier: fakeVerifier() });
+  const anyway = "land it anyway with align lane land relay-a --unverified (this asks for your approval key)";
+  assert.deepEqual(await land(), {
+    ok: false, reason: "Lane ln_relay-a's mission has no check command, so Align cannot tell whether its work passes.", next: `Give the mission a check command, or ${anyway}.`,
+  });
+  // An agent's command that passed in the lane.
+  assert.deepEqual(setVerifyCmd(db, mission_id, "npm test", "agent_mcp", null, MC_T0), { ok: true });
+  laneEdit(db, lane);
+  laneCheck(db, lane, "npm test");
+  assert.deepEqual(await land(), {
+    ok: false, reason: "`npm test` passed in lane ln_relay-a, but an agent chose that check command, so it does not count as verified.", next: `Set the mission's check command yourself, or ${anyway}.`,
+  });
+  // The person's command, not run since the edit.
+  await personCheck(db, mission_id, CHECK);
+  assert.deepEqual(await land(), {
+    ok: false, reason: "No run of `./scripts/check.sh` passed in lane ln_relay-a after its last edit, so the lane was not landed.",
+    next: `Run \`./scripts/check.sh\` in the lane, then run align lane land relay-a again, or ${anyway}.`,
+  });
+  laneCheck(db, lane, CHECK, "error", lane.created_at + 6 * MIN_MS);
+  assert.deepEqual(await land(), {
+    ok: false, reason: "The newest run of `./scripts/check.sh` in lane ln_relay-a failed, so the lane was not landed.",
+    next: "Fix it in the lane and run `./scripts/check.sh` there until it passes, then run align lane land relay-a again.",
+  });
+  // A verifier that proves nothing reads the person's command as an agent's.
+  laneCheck(db, lane, CHECK, "ok", lane.created_at + 7 * MIN_MS);
+  const noKey = await landLane(db, realDeps(), lane, { allowUnverified: false, verifier: { covers: () => false, deviceId: () => null } });
+  assert.ok(!noKey.ok);
+  assert.match(noKey.reason, /an agent chose that check command/);
+  // Nothing moved.
+  assert.equal(await rev(repo, "main"), start);
+  assert.ok(fs.existsSync(lane.worktree_path));
+  assert.equal(rowOf(db, "ln_relay-a")?.status, "active");
+  // With the passing run and the person's proof, it lands.
+  assert.deepEqual(await land(), { ok: true });
+  assert.equal(await rev(repo, "main"), head);
+  // --unverified (the CLI asks for the person's key first) lands a lane with no evidence at all.
+  const b = await createLane(db, realDeps(LAND_NOW + 1), { name: "ui-b", cwd: repo, mission_id });
+  const bHead = await commitFile(b.worktree_path, "src/ui/b.ts", "export const b = 1;\n");
+  assert.deepEqual(await landLane(db, realDeps(LAND_NOW + 2), b, { allowUnverified: true }), { ok: true });
+  assert.equal(await rev(repo, "main"), bHead);
+  assert.equal(rowOf(db, `ln_ui-b.${(LAND_NOW + 2).toString(36)}`)?.status, "landed");
+});
+
+test("landLane on real git: a check command from the repository file verifies a lane only when the base branch's .align/verify.json names it", posixOnly, async () => {
+  const { db } = tmpDb();
+  // The lane adds the file itself: the base branch has none, so the lane's own value proves nothing.
+  const repoA = await gitRepo();
+  const missionA = laneMission(db, repoA);
+  const a = await createLane(db, realDeps(), { name: "relay-a", cwd: repoA, mission_id: missionA });
+  await commitFile(a.worktree_path, ".align/verify.json", JSON.stringify({ verify: "npm test" }));
+  assert.deepEqual(setVerifyCmd(db, missionA, "npm test", "repo_file", null, MC_T0), { ok: true });
+  laneEdit(db, a);
+  laneCheck(db, a, "npm test");
+  const refused = await landLane(db, realDeps(), a, { allowUnverified: false, verifier: fakeVerifier() });
+  assert.deepEqual(refused, {
+    ok: false,
+    reason: "`npm test` passed in lane ln_relay-a, but the check command came from the repository file and does not match the one in .align/verify.json on main, so it does not count as verified.",
+    next: "Set the mission's check command yourself, or land it anyway with align lane land relay-a --unverified (this asks for your approval key).",
+  });
+  // The base branch holds the same command: verified.
+  const repoB = path.join(path.dirname(repoA), "relay-refactor-b");
+  fs.mkdirSync(repoB);
+  await git(["init", "-q", "-b", "main"], repoB);
+  await git(["config", "user.name", "Synthetic Tester"], repoB);
+  await git(["config", "user.email", "tester@example.test"], repoB);
+  await git(["config", "commit.gpgsign", "false"], repoB);
+  await commitFile(repoB, ".align/verify.json", `${JSON.stringify({ verify: " npm test " })}\n`);
+  const missionB = laneMission(db, repoB);
+  assert.deepEqual(setVerifyCmd(db, missionB, "npm test", "repo_file", null, MC_T0), { ok: true });
+  const b = await createLane(db, realDeps(), { name: "relay-b", cwd: repoB, mission_id: missionB });
+  const head = await commitFile(b.worktree_path, "src/relay/a.ts", "export const a = 2;\n");
+  laneEdit(db, b);
+  laneCheck(db, b, "npm test");
+  assert.deepEqual(await landLane(db, realDeps(), b, { allowUnverified: false, verifier: fakeVerifier() }), { ok: true });
+  assert.equal(await rev(repoB, "main"), head);
+});
+
+test("a base branch git allows but a shell reads specially is refused at create, and a stored one is quoted in every step Align tells the person to paste", posixOnly, async () => {
+  const { db } = tmpDb();
+  const repo = await gitRepo();
+  const mission_id = laneMission(db, repo);
+  // git accepts each of these names as a branch; Align refuses to start a lane from any of them.
+  for (const bad of ["main;touch${IFS}pwned|sh", "main;sh<pwn", "x$(id)", "main;{touch,pwned}", "main&&id", "rel`id`", "main'x", "main\u202ex"]) {
+    const made = await nodeGit.run(["branch", bad], repo);
+    if (made.code !== 0) continue; // a name this git build refuses itself
+    await assert.rejects(createLane(db, realDeps(), { name: "relay-b", cwd: repo, mission_id, base: bad }), (err: unknown) => {
+      assert.ok(err instanceof LaneRefusal, bad);
+      assert.match(err.message, /is not a branch name Align can start a lane from\. The name goes into commands you may paste into a shell, so it can hold no space and none of/, bad);
+      return true;
+    });
+    assert.equal(listLanes(db).length, 0, bad);
+  }
+  // Ordinary names still work, a slash, dots, a plus and non-ASCII letters among them.
+  await git(["branch", "release/1.2+hotfix"], repo);
+  const ok = await createLane(db, realDeps(), { name: "relay-c", cwd: repo, mission_id, base: "release/1.2+hotfix" });
+  assert.equal(ok.base_branch, "release/1.2+hotfix");
+  // A row stored before the rule (or by hand) with such a base: the switch and rebase steps quote it.
+  const lane = await createLane(db, realDeps(), { name: "relay-a", cwd: repo, mission_id });
+  await commitFile(lane.worktree_path, "src/relay/a.ts", "export const a = 2;\n");
+  const weird = "main;touch${IFS}pwned|sh";
+  assert.equal((await nodeGit.run(["rev-parse", "--verify", "--quiet", `refs/heads/${weird}`], repo)).code, 0, "the branch exists");
+  db.prepare("UPDATE lanes SET base_branch = ? WHERE lane_id = 'ln_relay-a'").run(weird);
+  const res = await landLane(db, realDeps(), lane, { allowUnverified: true });
+  assert.ok(!res.ok);
+  assert.equal(res.next, `Switch it with git -C ${sq(repo)} switch 'main;touch\${IFS}pwned|sh', then run align lane land relay-a again.`);
+  // Pasting that step runs no second command (the quoted name is one word for git).
+  const pasted = await realExec(process.env)("/bin/sh", ["-c", res.next.replace(/^Switch it with /, "").replace(/, then run .*$/, "")], { timeoutMs: 30_000, maxBuffer: 1 << 20, env: process.env, cwd: repo });
+  assert.equal(fs.existsSync(path.join(repo, "pwned")), false, `nothing was run: ${pasted.stderr}`);
+  await git(["switch", "-q", "main"], repo);
+  // The rebase step after the base moved on.
+  await git(["switch", "-q", weird], repo);
+  await commitFile(repo, "README.md", "synthetic repository, moved on\n");
+  const moved = await landLane(db, realDeps(), lane, { allowUnverified: true });
+  assert.ok(!moved.ok);
+  assert.equal(moved.next, `Rebase the lane yourself with git -C ${sq(lane.worktree_path)} rebase 'main;touch\${IFS}pwned|sh', check it again, then run align lane land relay-a again.`);
+  assert.equal(fs.existsSync(path.join(repo, "pwned")), false);
+});
+
+test("landLane with a tip lands exactly that commit, and refuses when the lane's branch moved after the person approved it", posixOnly, async () => {
+  const { db } = tmpDb();
+  const repo = await gitRepo();
+  const mission_id = laneMission(db, repo);
+  const lane = await createLane(db, realDeps(), { name: "relay-a", cwd: repo, mission_id });
+  const reviewed = await commitFile(lane.worktree_path, "src/relay/a.ts", "export const a = 2;\n");
+  const tip = await laneTip(realDeps(), lane);
+  assert.deepEqual(tip, { sha: reviewed, ahead: 1 });
+  // The lane's agent commits once more while the window is open.
+  const extra = await commitFile(lane.worktree_path, "src/relay/b.ts", "export const b = 1;\n");
+  const main0 = await rev(repo, "main");
+  assert.deepEqual(await landLane(db, realDeps(), lane, { allowUnverified: true, tip: tip!.sha }), {
+    ok: false, reason: `lane/relay-a moved to commit ${extra.slice(0, 12)} after you approved landing commit ${reviewed.slice(0, 12)}, so the lane was not landed.`,
+    next: "Look at what changed in the lane, then run align lane land relay-a again.",
+  });
+  assert.equal(await rev(repo, "main"), main0, "nothing landed");
+  assert.equal(rowOf(db, "ln_relay-a")?.status, "active");
+  // A tip that could not be read before the window: refused at the same step.
+  const unread = await landLane(db, realDeps(), lane, { allowUnverified: true, tip: null });
+  assert.ok(!unread.ok && /could not read which commit lane\/relay-a was on before your approval/.test(unread.reason));
+  assert.equal(await rev(repo, "main"), main0);
+  // The tip as it is now: exactly it lands.
+  const now = await laneTip(realDeps(), lane);
+  assert.deepEqual(now, { sha: extra, ahead: 2 });
+  assert.deepEqual(await landLane(db, realDeps(), lane, { allowUnverified: true, tip: now!.sha }), { ok: true });
+  assert.equal(await rev(repo, "main"), extra);
+  // No branch, no repository: no tip.
+  assert.equal(await laneTip(realDeps(), { repo_root: repo, git_branch: "lane/relay-a", base_branch: "main" }), null, "the branch was removed when it landed");
+  assert.equal(await laneTip(realDeps(), { repo_root: "/synthetic/nowhere", git_branch: "lane/relay-a", base_branch: "main" }), null);
+});
+
+test("landLane on real git refuses uncommitted changes, a main checkout off the base branch, and a base that moved on (with the rebase command); it never rebases", posixOnly, async () => {
+  const { db } = tmpDb();
+  const repo = await gitRepo();
+  const mission_id = laneMission(db, repo);
+  const lane = await createLane(db, realDeps(), { name: "relay-a", cwd: repo, mission_id });
+  const wt = lane.worktree_path;
+  await commitFile(wt, "src/relay/a.ts", "export const a = 2;\n");
+  const land = () => landLane(db, realDeps(), lane, { allowUnverified: true });
+  fs.writeFileSync(path.join(wt, "notes.txt"), "not committed\n");
+  assert.deepEqual(await land(), {
+    ok: false, reason: "Lane ln_relay-a has 1 file with changes that are not committed, so it was not landed.", next: `Commit them in ${wt} (or remove them), then run align lane land relay-a again.`,
+  });
+  fs.rmSync(path.join(wt, "notes.txt"));
+  // The lane folder switched off its branch.
+  await git(["switch", "-q", "--detach"], wt);
+  assert.deepEqual(await land(), {
+    ok: false, reason: `The lane folder ${wt} is on no branch (a detached HEAD), not on its branch lane/relay-a, so the lane was not landed.`,
+    next: `Switch it back with git -C ${sq(wt)} switch lane/relay-a, then run align lane land relay-a again.`,
+  });
+  await git(["switch", "-q", "lane/relay-a"], wt);
+  // The main checkout on another branch.
+  await git(["switch", "-q", "-c", "synthetic/other"], repo);
+  assert.deepEqual(await land(), {
+    ok: false, reason: `The main checkout ${repo} is on synthetic/other, not on main, the branch lane ln_relay-a started from, so it was not landed.`,
+    next: `Switch it with git -C ${sq(repo)} switch main, then run align lane land relay-a again.`,
+  });
+  await git(["switch", "-q", "main"], repo);
+  // main moved on: no fast-forward, and nothing is rebased.
+  const moved = await commitFile(repo, "README.md", "synthetic repository, moved on\n");
+  const laneHead = await rev(repo, "lane/relay-a");
+  assert.deepEqual(await land(), {
+    ok: false, reason: "main moved on since lane ln_relay-a started, so the lane cannot land as a fast-forward. Align never rebases on its own.",
+    next: `Rebase the lane yourself with git -C ${sq(wt)} rebase main, check it again, then run align lane land relay-a again.`,
+  });
+  assert.equal(await rev(repo, "main"), moved);
+  assert.equal(await rev(repo, "lane/relay-a"), laneHead, "the lane was not rebased");
+  assert.ok(fs.existsSync(wt));
+  assert.equal(rowOf(db, "ln_relay-a")?.status, "active");
+  // The step offered works.
+  await git(["rebase", "-q", "main"], wt);
+  const rebased = await rev(wt, "HEAD");
+  assert.deepEqual(await land(), { ok: true });
+  assert.equal(await rev(repo, "main"), rebased);
+  assert.match(fs.readFileSync(path.join(repo, "README.md"), "utf8"), /moved on/);
+  assert.equal(fs.readFileSync(path.join(repo, "src", "relay", "a.ts"), "utf8"), "export const a = 2;\n");
+});
+
+test("laneEvidence: a tree-changing git command in the lane after the passing check makes the lane unverified again; commits and reads do not", () => {
+  const { db } = tmpDb();
+  const repo = "/synthetic/relay-refactor";
+  const mission_id = laneMission(db, repo);
+  const lane: LaneRow = {
+    lane_id: "ln_relay-a", mission_id, repo_root: repo, worktree_path: `${repo}.worktrees/relay-a`, git_branch: "lane/relay-a", base_branch: "main",
+    port_start: 24100, port_end: 24109, leased_globs_json: "[]", owner_session_id: null, owner_harness: null, status: "active", created_at: LAND_NOW, updated_at: LAND_NOW,
+  };
+  return (async () => {
+    await personCheck(db, mission_id, CHECK);
+    laneEdit(db, lane);
+    laneCheck(db, lane, CHECK);
+    const evidence = () => laneEvidence(db, lane, fakeVerifier(), { now: LAND_NOW + 60 * MIN_MS });
+    assert.equal(evidence(), "verified");
+    let ts = lane.created_at + 10 * MIN_MS;
+    const gitRow = (command: string, status = "ok") => seedEvent(db, {
+      session_id: "ses_synthetic_lane_w", workstream_id: workstreamId(lane.worktree_path, lane.git_branch), repo_root: lane.worktree_path, git_branch: lane.git_branch,
+      kind: "git", target: command, status, exit_code: null, cmd_prefix: null, is_test: 0, is_verify: 0, ts: ++ts,
+    });
+    // Recording and reading the tree changes nothing.
+    for (const c of ["git commit -am wip", "git status", "git log --oneline", "git diff", "git add -A", "git push origin lane/relay-a"]) gitRow(c);
+    assert.equal(evidence(), "verified");
+    // Each of these changes the files after the check ran: unverified until the check passes again.
+    for (const c of ["git rebase main", "git merge main", "git pull --rebase", "git cherry-pick deadbeef", "git reset --hard HEAD~1", "git checkout --theirs src/relay.ts",
+      "git stash pop", "git am fix.patch", "git apply fix.patch", "git restore --source=main src/relay.ts", "git -C sub revert HEAD", "git merge other"]) {
+      const status = c === "git merge other" ? "error" : "ok";
+      gitRow(c, status);
+      assert.equal(evidence(), "unverified", c);
+      laneCheck(db, lane, CHECK, "ok", ++ts + 30_000);
+      ts += 30_000;
+      assert.equal(evidence(), "verified", `${c}, then the check again`);
+    }
+    // A denied one never ran.
+    gitRow("git rebase main", "denied");
+    assert.equal(evidence(), "verified");
+    // Shell commands that write files over the lane's (the ingest path records redirections, tee and sed -i as edits).
+    // Each row carries the is_verify value ingest writes for it: every test, build or lint run is marked, a fixer and
+    // a compound line with a build or test step included.
+    const shellRow = (command: string) => seedEvent(db, {
+      session_id: "ses_synthetic_lane_w", workstream_id: workstreamId(lane.worktree_path, lane.git_branch), repo_root: lane.worktree_path, git_branch: lane.git_branch,
+      kind: "shell", target: command, status: "ok", exit_code: 0, cmd_prefix: null, is_test: 0, is_verify: isVerifyCommand(command) ? 1 : 0, ts: ++ts,
+    });
+    // Reads, report-only formatter runs, writes outside the lane folder, writes to files that are not code (notes,
+    // docs, logs) and deletions in build output or caches change none of its code.
+    for (const c of ["ls src", "cat src/relay.ts", "npm run lint", "perl -ne 'print' src/relay.ts", "npx prettier --check src", "npx eslint src", "cargo fmt --check",
+      "black --check src", "rm /tmp/relay-synthetic.log", "cp src/relay.ts /tmp/relay-copy.ts", "tar -czf /tmp/relay.tgz src", "mkdir -p build",
+      "npm run format:check", "pnpm fmt-check", "ruff check .", "npx biome check .", "rm -rf dist", "rm -rf node_modules/.cache", "rm -f coverage/lcov.info",
+      "rm -rf dist/* && npm run build", "touch NOTES.md", "mv README.md docs/README.md", "rm -f *.log", `touch ${lane.worktree_path}/docs/relay-notes.md`,
+      "unzip -o /tmp/relay-docs.zip -d /tmp/relay-docs"]) shellRow(c);
+    assert.equal(evidence(), "verified");
+    for (const c of ["cp /synthetic/elsewhere/relay.ts src/relay.ts", "mv src/a.ts src/b.ts", "patch -p1 < fix.diff", "perl -pi -e 's/a/b/' src/relay.ts",
+      "cd src && rsync -a /synthetic/elsewhere/ ./", "sudo install -m 644 relay.ts src/", "ditto /synthetic/elsewhere src/relay",
+      // Deleting, touching, truncating, linking and unpacking files in the lane.
+      "rm src/legacy.ts", "rm -rf src/relay/old", "rmdir src/empty", "touch src/relay.ts", "truncate -s 0 src/relay.ts", "ln -sf other.ts src/relay.ts",
+      "unlink src/relay.ts", `rm ${lane.worktree_path}/src/relay.ts`, "tar -xzf vendor.tgz", "tar xf vendor.tar", "unzip -o gen.zip", "unzip -o /tmp/relay-gen.zip",
+      "find src -name '*.orig' -delete", "xargs rm < stale.txt",
+      // One path outside the lane does not excuse another inside it.
+      "rm /tmp/relay-synthetic.log src/legacy.ts", "touch /tmp/relay.stamp src/relay.ts", "mv src/legacy.ts /tmp/",
+      // Paths that cannot be judged, a code file in an output folder written (not deleted), the whole folder, .env.
+      "rm -rf $OUT", "rm -rf src/*", "rm -rf ../relay-refactor.worktrees/relay-a/src", "cp /synthetic/elsewhere/index.js dist/index.js", "rm -rf .",
+      "cp .env.example .env", "rm -rf src/build",
+      // Formatters, fixers and generators that rewrite files in place, test, build and lint runs among them.
+      "npx prettier --write src", "pnpm exec eslint --fix src", "npx eslint --fix src", "black src", "python -m isort src", "gofmt -w .", "cargo fmt", "ruff format src",
+      "ruff check --fix", "ruff check --fix .", "npx biome check --write .", "cargo clippy --fix", "clang-format -i src/relay.c", "npm run format", "pnpm lint:fix",
+      "yarn codegen", "go generate ./...",
+      // A compound line whose other step is a build or test run.
+      "rm -rf src/legacy && npm run build", "cp /tmp/other.ts src/relay.ts && npm test"]) {
+      shellRow(c);
+      assert.equal(evidence(), "unverified", c);
+      laneCheck(db, lane, CHECK, "ok", ++ts + 30_000);
+      ts += 30_000;
+      assert.equal(evidence(), "verified", `${c}, then the check again`);
+    }
+    // A line that copies a file into the lane before the check is not a run of the check, so the copy is a change.
+    laneCheck(db, lane, `cp .env.example .env && ${CHECK}`, "ok", ++ts + 30_000);
+    ts += 30_000;
+    assert.equal(evidence(), "unverified");
+    laneCheck(db, lane, CHECK, "ok", ++ts + 30_000);
+    ts += 30_000;
+    assert.equal(evidence(), "verified");
+    // More commands after the check than the scan reads: a change further back cannot be ruled out, so the lane is unverified.
+    for (let i = 0; i < 200; i++) gitRow("git status");
+    assert.equal(evidence(), "unverified", "fails closed past the scan limit");
+  })();
+});
+
+test("laneEvidence: only runs filed under the lane's own worktree count; a same-named folder on lane/<name> elsewhere, or a copy of the lane, never verifies it", () => {
+  const { db } = tmpDb();
+  const repo = "/synthetic/relay-refactor";
+  const mission_id = laneMission(db, repo);
+  const lane: LaneRow = {
+    lane_id: "ln_relay-a", mission_id, repo_root: repo, worktree_path: `${repo}.worktrees/relay-a`, git_branch: "lane/relay-a", base_branch: "main",
+    port_start: 24100, port_end: 24109, leased_globs_json: "[]", owner_session_id: null, owner_harness: null, status: "active", created_at: LAND_NOW, updated_at: LAND_NOW,
+  };
+  const ws = workstreamId(lane.worktree_path, lane.git_branch);
+  return (async () => {
+    await personCheck(db, mission_id, CHECK);
+    laneEdit(db, lane);
+    laneCheck(db, lane, CHECK, "error");
+    const evidence = () => laneEvidence(db, lane, fakeVerifier(), { now: LAND_NOW + 60 * MIN_MS });
+    assert.equal(evidence(), "failing");
+    // The same session moves to another folder named relay-a on a branch named lane/relay-a and runs the check there:
+    // the row has the lane's workstream id but another repository folder.
+    for (const elsewhere of ["/synthetic/elsewhere/relay-a", "/synthetic/scratch/relay-a"]) {
+      assert.equal(workstreamId(elsewhere, "lane/relay-a"), ws);
+      seedEvent(db, {
+        session_id: "ses_synthetic_lane_w", workstream_id: ws, repo_root: elsewhere, git_branch: "lane/relay-a",
+        kind: "shell", target: CHECK, status: "ok", exit_code: 0, cmd_prefix: null, is_test: 1, is_verify: 1, ts: lane.created_at + 10 * MIN_MS, duration_ms: 30_000,
+      });
+      assert.equal(evidence(), "failing", elsewhere);
+    }
+    // A passing run in the lane itself verifies it.
+    laneCheck(db, lane, CHECK, "ok", lane.created_at + 12 * MIN_MS);
+    assert.equal(evidence(), "verified");
+  })();
+});
+
+test("laneEvidence: a run filed under the lane folder's realpath twin (a hook cwd under /var for a lane stored under /private/var) still counts", () => {
+  const { db } = tmpDb();
+  const given = tmpDir("align-lane-twin-");
+  const wt = path.join(given, "relay-refactor.worktrees", "relay-a");
+  fs.mkdirSync(wt, { recursive: true });
+  const real = fs.realpathSync.native(wt);
+  const mission_id = laneMission(db, path.join(given, "relay-refactor"));
+  // The lane stores the realpath (createLane resolves it); the hook's cwd gave the other form.
+  const lane: LaneRow = {
+    lane_id: "ln_relay-a", mission_id, repo_root: path.join(given, "relay-refactor"), worktree_path: real, git_branch: "lane/relay-a", base_branch: "main",
+    port_start: 24100, port_end: 24109, leased_globs_json: "[]", owner_session_id: null, owner_harness: null, status: "active", created_at: LAND_NOW, updated_at: LAND_NOW,
+  };
+  return (async () => {
+    await personCheck(db, mission_id, CHECK);
+    seedEvent(db, {
+      session_id: "ses_synthetic_lane_w", workstream_id: workstreamId(real, "lane/relay-a"), repo_root: wt, git_branch: "lane/relay-a",
+      kind: "shell", target: CHECK, status: "ok", exit_code: 0, cmd_prefix: null, is_test: 1, is_verify: 1, ts: lane.created_at + 5 * MIN_MS, duration_ms: 30_000,
+    });
+    assert.equal(laneEvidence(db, lane, fakeVerifier(), { now: LAND_NOW + 60 * MIN_MS }), "verified");
+  })();
+});
+
+test("laneEvidence: a code edit to a lane file made from outside the lane's workstream after the passing check makes the lane unverified until the check passes again", () => {
+  const { db } = tmpDb();
+  const repo = "/synthetic/relay-refactor";
+  const mission_id = laneMission(db, repo);
+  const lane: LaneRow = {
+    lane_id: "ln_relay-a", mission_id, repo_root: repo, worktree_path: `${repo}.worktrees/relay-a`, git_branch: "lane/relay-a", base_branch: "main",
+    port_start: 24100, port_end: 24109, leased_globs_json: "[]", owner_session_id: null, owner_harness: null, status: "active", created_at: LAND_NOW, updated_at: LAND_NOW,
+  };
+  return (async () => {
+    await personCheck(db, mission_id, CHECK);
+    laneEdit(db, lane);
+    laneCheck(db, lane, CHECK);
+    const evidence = () => laneEvidence(db, lane, fakeVerifier(), { now: LAND_NOW + 60 * MIN_MS });
+    assert.equal(evidence(), "verified");
+    const outside = (target: string, ts: number, status = "ok") => seedEvent(db, {
+      session_id: "ses_synthetic_main", workstream_id: "relay-refactor@main", repo_root: repo, git_branch: "main",
+      kind: "file_edit", target, status, exit_code: null, cmd_prefix: null, is_test: 0, is_verify: 0, ts,
+    });
+    // Edits that do not touch the lane's code: a main-checkout file, a file in a folder whose name only starts like the
+    // lane's, a docs file in the lane, a denied edit, and an outside edit before the check started.
+    outside(`${repo}/src/relay.ts`, lane.created_at + 10 * MIN_MS);
+    outside(`${repo}.worktrees/relay-ab/src/relay.ts`, lane.created_at + 10 * MIN_MS);
+    outside(`${lane.worktree_path}/README.md`, lane.created_at + 10 * MIN_MS);
+    outside(`${lane.worktree_path}/src/relay.ts`, lane.created_at + 10 * MIN_MS, "denied");
+    outside(`${lane.worktree_path}/src/early.ts`, lane.created_at + 2 * MIN_MS);
+    assert.equal(evidence(), "verified");
+    // The main checkout's session edits a lane file by its absolute path after the check passed.
+    outside(`${lane.worktree_path}/src/relay.ts`, lane.created_at + 11 * MIN_MS);
+    assert.equal(evidence(), "unverified");
+    // The check passes again in the lane after that edit.
+    laneCheck(db, lane, CHECK, "ok", lane.created_at + 20 * MIN_MS);
+    assert.equal(evidence(), "verified");
+  })();
+});
+
+test("landLane on real git refuses a verified lane whose branch was rebased after the check passed (no row: a terminal Align does not watch), until the check passes again", posixOnly, async () => {
+  const { db } = tmpDb();
+  const repo = await gitRepo();
+  const mission_id = laneMission(db, repo);
+  await personCheck(db, mission_id, CHECK);
+  const lane = await createLane(db, realDeps(), { name: "relay-a", cwd: repo, mission_id });
+  await commitFile(lane.worktree_path, "src/relay/a.ts", "export const a = 2;\n");
+  // The check passed on this tree. Real git stamps its history with the real clock, so the run is placed in real time.
+  const passedAt = Date.now() - 10 * 60_000;
+  laneEdit(db, lane, passedAt - 5 * 60_000);
+  laneCheck(db, lane, CHECK, "ok", passedAt);
+  assert.equal(laneEvidence(db, lane, fakeVerifier(), { now: Date.now() }), "verified");
+  // main moved on; the lane is rebased onto it outside any agent (no exec_events row), bringing in work no check ran on.
+  const start = await rev(repo, "main");
+  await commitFile(repo, "src/relay/b.ts", "export const b = 1;\n", "synthetic main change");
+  await git(["rebase", "-q", "main"], lane.worktree_path);
+  const rebased = await rev(lane.worktree_path, "HEAD");
+  const land = () => landLane(db, realDeps(), lane, { allowUnverified: false, verifier: fakeVerifier() });
+  const refused = await land();
+  assert.ok(!refused.ok);
+  assert.match(refused.reason, /^The branch lane\/relay-a changed after `\.\/scripts\/check\.sh` last passed in lane ln_relay-a \(git: rebase.* refs\/heads\/lane\/relay-a.*\), so the check says nothing about the tree that would land, and the lane was not landed\.$/);
+  assert.equal(refused.next, "Run `./scripts/check.sh` in the lane again, then run align lane land relay-a again, or land it anyway with align lane land relay-a --unverified (this asks for your approval key).");
+  assert.notEqual(await rev(repo, "main"), rebased, "nothing landed");
+  assert.notEqual(await rev(repo, "main"), start, "main kept its own commit");
+  assert.equal(rowOf(db, "ln_relay-a")?.status, "active");
+  // The check passes again after the rebase: it lands. (That a plain commit or an amend after the check does not count
+  // is shown by the reflog table test below.)
+  laneCheck(db, lane, CHECK, "ok", Date.now() + 2_000 + 30_000);
+  assert.deepEqual(await landLane(db, realDeps(Date.now() + 60_000), lane, { allowUnverified: false, verifier: fakeVerifier() }), { ok: true });
+  assert.equal(await rev(repo, "main"), rebased);
+});
+
+test("landLane reads the lane branch's history: each rewrite kind after the check refuses, so do an unreadable history, an unnamed entry and one in the check's own second; commits and amends land", async () => {
+  // A fake git answers `git log -g` with the entries of each case; the main checkout is on main and every other step
+  // succeeds, so a case with no rewrite lands. The check started at PASS + 500 ms (laneCheck runs last 30 s), half way
+  // through a second: git keeps whole seconds, so an entry stamped with that second may be after it.
+  const repo = fs.realpathSync(tmpDir("align-mc-lanes-reflog-"));
+  const PASS = 1_800_000_000_000;
+  const sec = (ms: number) => Math.floor(ms / 1000);
+  const entry = (n: number, at: number, subject: string) => `refs/heads/lane/x@{${sec(at)}}\t${subject}`;
+  const before = entry(9, PASS - 60_000, "commit: before the check");
+  const cases: { name: string; log: { code: number; stdout?: string; stderr?: string }; refuse: RegExp | null }[] = [
+    ...["rebase (finish): refs/heads/lane/x onto 1234abcd", "rebase finished: refs/heads/lane/x onto 1234abcd", "rebase -i (finish): returning to refs/heads/lane/x",
+      "merge main: Fast-forward", "pull --rebase: checkout 1234abcd", "pull: Fast-forward", "reset: moving to HEAD~1", "cherry-pick: synthetic fix", "revert: Revert synthetic",
+      "am: synthetic patch", "commit (merge): Merge branch 'main'", "commit (cherry-pick): synthetic fix", "branch: Reset to main"].map((subject) => ({
+      name: subject, log: { code: 0, stdout: [entry(0, PASS + 120_000, subject), before].join("\n") }, refuse: new RegExp(`\\(git: ${subject.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").slice(0, 30)}`),
+    })),
+    { name: "git cannot read the history", log: { code: 128, stderr: "fatal: ambiguous argument 'refs/heads/lane/x'" }, refuse: /\(git could not read the branch's history: / },
+    { name: "an entry with no subject", log: { code: 0, stdout: [entry(0, PASS + 120_000, ""), before].join("\n") }, refuse: /\(an unnamed change\)/ },
+    { name: "a rewrite in the same whole second as the check's start", log: { code: 0, stdout: [entry(0, PASS, "reset: moving to HEAD~1"), before].join("\n") }, refuse: /\(git: reset: moving to HEAD~1\)/ },
+    { name: "a rewrite in the second before the check's start", log: { code: 0, stdout: [entry(0, PASS - 1_000, "reset: moving to HEAD~1")].join("\n") }, refuse: null },
+    { name: "commits and amends after the check", log: { code: 0, stdout: [entry(0, PASS + 300_000, "commit (amend): synthetic"), entry(1, PASS + 200_000, "commit: synthetic"), before].join("\n") }, refuse: null },
+  ];
+  let i = 0;
+  for (const c of cases) {
+    const { db } = tmpDb();
+    const mission_id = laneMission(db, repo);
+    await personCheck(db, mission_id, CHECK);
+    const name = `rl-${++i}`;
+    const lane = seedLane(db, { name, mission_id, repo_root: repo, created_at: PASS - 10 * 60_000, git_branch: "lane/x" });
+    laneEdit(db, lane, PASS - 5 * 60_000);
+    laneCheck(db, lane, CHECK, "ok", PASS + 30_500);
+    assert.equal(laneEvidence(db, lane, fakeVerifier(), { now: PASS + 60 * 60_000 }), "verified", c.name);
+    const git = fakeGit((call) => {
+      if (call.args.includes("log") && call.args.includes("-g")) return c.log;
+      if (call.args.join(" ") === "rev-parse --abbrev-ref HEAD") return { code: 0, stdout: "main\n" };
+      return { code: 0 };
+    });
+    const res = await landLane(db, deps({ git, now: () => PASS + 60 * 60_000 }), lane, { allowUnverified: false, verifier: fakeVerifier() });
+    assert.ok(git.calls.some((call) => call.args.includes("-g")), `${c.name}: the history was read`);
+    if (c.refuse === null) {
+      assert.deepEqual(res, { ok: true }, c.name);
+    } else {
+      assert.ok(!res.ok, c.name);
+      assert.match(res.reason, /^The branch lane\/x changed after `\.\/scripts\/check\.sh` last passed in lane /, c.name);
+      assert.match(res.reason, c.refuse, c.name);
+      assert.ok(!git.calls.some((call) => call.args.includes("merge")), `${c.name}: nothing merged`);
+    }
+  }
+});
+
+test("createLane and landLane on real git run no repository hook (core.hooksPath=/dev/null); plain git runs them for the same steps", posixOnly, async () => {
+  const repo = await gitRepo();
+  const marks = fs.realpathSync(tmpDir("align-mc-lanes-marks-"));
+  const hooks = path.join(fs.realpathSync(tmpDir("align-mc-lanes-hooks-")), "hooks");
+  fs.mkdirSync(hooks);
+  for (const name of ["post-checkout", "post-merge", "reference-transaction", "post-commit"]) {
+    fs.writeFileSync(path.join(hooks, name), `#!/bin/sh\necho ran >> '${path.join(marks, name)}'\nexit 0\n`);
+    fs.chmodSync(path.join(hooks, name), 0o755);
+  }
+  // What an agent working in the repository could write into its shared .git/config.
+  await git(["config", "core.hooksPath", hooks], repo);
+  const ran = (): string[] => fs.readdirSync(marks).sort();
+  // Control: the same steps through plain git start every hook.
+  const plainExec = realExec(process.env);
+  const plain = async (args: string[], cwd: string): Promise<void> => {
+    const r = await plainExec("git", args, { timeoutMs: 30_000, maxBuffer: 1024 * 1024, env: { ...process.env, LC_ALL: "C" }, cwd });
+    assert.equal(r.code, 0, `plain git ${args.join(" ")}: ${r.stderr}`);
+  };
+  const c1 = path.join(path.dirname(repo), "control-1");
+  const c2 = path.join(path.dirname(repo), "control-2");
+  await plain(["worktree", "add", "-q", "-b", "synthetic/control-1", c1, "main"], repo);
+  fs.writeFileSync(path.join(c1, "c.txt"), "control\n");
+  await plain(["add", "c.txt"], c1);
+  await plain(["commit", "-q", "-m", "synthetic control"], c1);
+  await plain(["worktree", "add", "-q", "-b", "synthetic/control-2", c2, "main"], repo);
+  await plain(["merge", "-q", "--ff-only", "synthetic/control-1"], c2);
+  assert.deepEqual(ran(), ["post-checkout", "post-commit", "post-merge", "reference-transaction"], "the control run starts every hook");
+  fs.rmSync(marks, { recursive: true, force: true });
+  fs.mkdirSync(marks);
+  // Through createLane, a commit through nodeGit, and landLane (worktree add, merge --ff-only, worktree remove, branch -d).
+  const { db } = tmpDb();
+  const mission_id = laneMission(db, repo);
+  const lane = await createLane(db, realDeps(), { name: "relay-a", cwd: repo, mission_id, leases: ["src/relay/**"] });
+  const head = await commitFile(lane.worktree_path, "src/relay/a.ts", "export const a = 2;\n");
+  assert.deepEqual(await landLane(db, realDeps(), lane, { allowUnverified: true }), { ok: true });
+  assert.equal(await rev(repo, "main"), head);
+  assert.deepEqual(ran(), [], "no hook ran");
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The lease step of the mission guard, through handleHook (B4.3 step 8)
+
+const LEASE_MANIFEST: Manifest = {
+  id: "synthetic-adapter", file: "/synthetic/adapters/synthetic.json", detect: [], steering_files: [],
+  hooks: { events: { Before: "pre_tool" }, field_map: { session_id: "run.id", tool_name: "call.name", tool_input: "call.args", call_id: "call.id", cwd: "dir" } },
+};
+const leaseManifests = new Map([[LEASE_MANIFEST.id, LEASE_MANIFEST]]);
+
+/** The reason in a deny output of `flavor` (hooks/handler.ts denyOutput). */
+function denyReason(flavor: string, out: { stdout: string }): string {
+  const parsed = JSON.parse(out.stdout) as Record<string, any>;
+  if (flavor === "claude" || flavor === "codex") return String(parsed.hookSpecificOutput.permissionDecisionReason);
+  if (flavor === "cursor") return String(parsed.agent_message);
+  return String(parsed.reason);
+}
+
+test("handleHook: an edit of another lane's leased file is refused in every flavor's own deny shape with the B7 text, recorded as denied, with no lock live; enforceMission false lets it run", () => {
+  const { db, home } = tmpDb();
+  seedLane(db, { name: "relay-a", globs: ["src/relay/**"], owner_session_id: "ses_synthetic_lane_owner", owner_harness: "codex" });
+  assert.equal(Number((db.prepare("SELECT COUNT(*) AS n FROM scope_modes").get() as { n: number }).n), 0, "no mode");
+  assert.equal(Number((db.prepare("SELECT COUNT(*) AS n FROM permanent_boundaries").get() as { n: number }).n), 0, "no boundary");
+  const file = `${REPO}/src/relay/a.ts`;
+  const B7 = "File `src/relay/a.ts` is leased by lane `ln_relay-a` (Codex). Work on your leased files or request handoff.";
+  const patch = "*** Begin Patch\n*** Update File: src/relay/a.ts\n@@\n-a\n+b\n*** End Patch\n";
+  const edits: [string, string, Record<string, unknown>][] = [
+    ["claude", "PreToolUse", { session_id: "ses_synthetic_l_claude", cwd: REPO, tool_name: "Edit", tool_input: { file_path: file, old_string: "a", new_string: "b" }, tool_use_id: "call_l_1" }],
+    ["claude", "PreToolUse", { session_id: "ses_synthetic_l_claude", cwd: REPO, tool_name: "Write", tool_input: { file_path: file, content: "b" }, tool_use_id: "call_l_2" }],
+    ["codex", "PreToolUse", { session_id: "ses_synthetic_l_codex", cwd: REPO, tool_name: "apply_patch", tool_input: { input: patch }, tool_use_id: "call_l_3" }],
+    ["gemini", "BeforeTool", { session_id: "ses_synthetic_l_gemini", cwd: REPO, tool_name: "write_file", tool_input: { file_path: file, content: "b" } }],
+    ["antigravity", "PreToolUse", { conversation_id: "ses_synthetic_l_ag", cwd: REPO, tool_name: "write_to_file", tool_input: { TargetFile: JSON.stringify(file), CodeContent: "\"b\"" } }],
+    ["opencode", "PreToolUse", { sessionID: "ses_synthetic_l_oc", directory: REPO, tool: "edit", args: { filePath: file, oldString: "a", newString: "b" }, callID: "call_l_4" }],
+    ["cursor", "preToolUse", { conversation_id: "ses_synthetic_l_cursor", cwd: REPO, tool_name: "edit_file", tool_input: { target_file: file, code_edit: "b" }, generation_id: "gen_l_1" }],
+    ["synthetic-adapter", "Before", { run: { id: "ses_synthetic_l_manifest" }, dir: REPO, call: { id: "call_l_5", name: "Edit", args: { file_path: file } } }],
+  ];
+  const flavors = new Set<string>();
+  let n = 0;
+  for (const [harness, event, body] of edits) {
+    const input = parseHookInput(harness, event, body, leaseManifests) as HookInput;
+    assert.ok(input, harness);
+    flavors.add(input.flavor);
+    const out = handleHook(db, home, input, MC_T0 + ++n, true, null, false, true, true);
+    const what = `${harness} ${String(input.tool_name)}`;
+    assert.equal(isDenyOutput(input.flavor, out), true, `${what}: ${out.stdout}`);
+    assert.equal(denyReason(input.flavor, out), B7, what);
+    const row = db.prepare("SELECT status, error_summary FROM exec_events WHERE session_id = ? ORDER BY event_id DESC LIMIT 1").get(input.session_id) as { status: string; error_summary: string | null };
+    assert.deepEqual({ ...row }, { status: "denied", error_summary: GUARD_LAYER_LABELS.lease }, what);
+    // The same call from a client that only reports (enforceMission false) runs.
+    const off = handleHook(db, home, { ...input, call_id: `${input.call_id ?? "c"}-off` }, MC_T0 + ++n, true, null, false, false, false);
+    assert.equal(isDenyOutput(input.flavor, off), false, `${what}: enforceMission false`);
+  }
+  assert.deepEqual([...flavors].sort(), ["antigravity", "claude", "codex", "cursor", "gemini-cli", "manifest", "opencode"]);
+
+  const call = (session_id: string, cwd: string, tool_name: string, tool_input: Record<string, unknown>) =>
+    handleHook(db, home, parseHookInput("claude", "PreToolUse", { session_id, cwd, tool_name, tool_input, tool_use_id: `call_l_${++n}` }, new Map())!, MC_T0 + n, true, null, false, true, true);
+  // A file a shell command writes is checked too; a read, a file outside the lease and a plain command run.
+  const shell = call("ses_synthetic_l_claude", REPO, "Bash", { command: "echo synthetic > src/relay/b.ts" });
+  assert.equal(denyReason("claude", shell), "File `src/relay/b.ts` is leased by lane `ln_relay-a` (Codex). Work on your leased files or request handoff.");
+  assert.equal(call("ses_synthetic_l_claude", REPO, "Read", { file_path: file }).exit_code, 0);
+  assert.equal(call("ses_synthetic_l_claude", REPO, "Edit", { file_path: `${REPO}/src/ui/b.ts`, old_string: "a", new_string: "b" }).exit_code, 0);
+  assert.equal(call("ses_synthetic_l_claude", REPO, "Bash", { command: "npm test" }).exit_code, 0);
+  // Inside the lane's own worktree its lease is free; the lane's owner editing the leased file from the main checkout
+  // gets the same B7 text (the work belongs in the lane).
+  assert.equal(call("ses_synthetic_l_in_lane", WT_A, "Edit", { file_path: `${WT_A}/src/relay/a.ts`, old_string: "a", new_string: "b" }).exit_code, 0);
+  assert.equal(denyReason("claude", call("ses_synthetic_lane_owner", REPO, "Edit", { file_path: file, old_string: "a", new_string: "b" })), B7);
+  // Another lane of the repository is refused the leased file in its own worktree.
+  seedLane(db, { name: "ui-b", port_start: 24110, port_end: 24119 });
+  assert.equal(denyReason("claude", call("ses_synthetic_l_in_b", WT_B, "Edit", { file_path: `${WT_B}/src/relay/a.ts`, old_string: "a", new_string: "b" })), B7);
+});
+
+test("checkMission: a lease refusal gives back the approval an earlier step took, and a fault in the lease step follows the failure rule", async () => {
+  const { db, home } = tmpDb();
+  const { checkMission, resetGuardLogForTests } = await import("../../src/supervision/engine/mission-guard.ts");
+  const { normalizeTool } = await import("../../src/supervision/engine/normalize.ts");
+  const { addBoundary } = await import("../../src/supervision/engine/boundaries.ts");
+  const { approveActionRow, getAction } = await import("../../src/supervision/engine/actions.ts");
+  setGuardVerifier(fakeVerifier());
+  seedLane(db, { name: "relay-a", globs: ["src/relay/**"], owner_harness: "claude-code" });
+  const session = { session_id: "ses_synthetic_lease_guard", mission_id: null, workstream_id: "relay-refactor@main", repo_root: null, git_branch: null };
+  const view = (tool_name: string, tool_input: Record<string, unknown>) => ({
+    harness: "claude-code", flavor: "claude", tool_name, tool_input, cwd: REPO, items: normalizeTool(tool_name, tool_input, REPO).items, session_id: session.session_id, call_id: null,
+  }) as never;
+  const B7 = "File `src/relay/a.ts` is leased by lane `ln_relay-a` (Claude Code). Work on your leased files or request handoff.";
+  // A send whose answer is written into the leased file: the boundary holds the send for the person first.
+  addBoundary(db, "require_approval_external_send", {}, "approve", "human_cli", MC_T0);
+  const both = view("Bash", { command: "curl -X POST https://hooks.example.test/relay -d synthetic > src/relay/a.ts" });
+  const held = checkMission(db, home, fakeVerifier(), both, session, MC_T0);
+  assert.equal(held.layer, "boundary");
+  const id = String(held.action_id);
+  const row = getAction(db, id) as { payload_sha256: string };
+  const req: RelaxRequest = { kind: "action_approve", what: relaxWhat("action_approve", { action_id: id, payload_sha256: row.payload_sha256 }), statement: "Approve the held call? (synthetic)" };
+  const proof = await fakeApprovalPort({ now: () => MC_T0 }).confirm(req);
+  assert.ok(!("refused" in proof));
+  const hc = recordConfirmation(db, req, proof, "human_cli", null, fakeVerifier(), MC_T0);
+  assert.ok(approveActionRow(db, id, row.payload_sha256, { confirmation_id: hc, actor: "human_cli", via: null }, MC_T0).ok);
+  const consumed = () => (db.prepare("SELECT approval_consumed_at AS at FROM external_actions WHERE action_id = ?").get(id) as { at: number | null }).at;
+  // The retry reaches the lease step with the approval taken: the lease refuses it, and the approval is unspent again.
+  assert.deepEqual(checkMission(db, home, fakeVerifier(), both, session, MC_T0 + 1_000), { decision: "deny", reason: B7, layer: "lease", action_id: null });
+  assert.equal(consumed(), null, "given back");
+
+  // A fault in the lease step on plain local work logs once and lets the call run.
+  const edit = view("Edit", { file_path: `${REPO}/src/relay/a.ts` });
+  assert.equal(checkMission(db, home, fakeVerifier(), edit, session, MC_T0 + 2_000).layer, "lease");
+  resetGuardLogForTests();
+  const lines: string[] = [];
+  const fault = { log: (l: string) => lines.push(l), probe: (st: string) => { if (st === "leases") throw new Error("synthetic fault"); } };
+  assert.equal(checkMission(db, home, fakeVerifier(), edit, session, MC_T0 + 3_000, fault).decision, "allow");
+  assert.deepEqual(lines, ["Align: the mission guard could not check a call and let it run (synthetic fault).\n"]);
+  // The same fault on the send denies it (the call was recognized as a send).
+  const sendFault = checkMission(db, home, fakeVerifier(), both, session, MC_T0 + 4_000, fault);
+  assert.equal(sendFault.decision, "deny");
+  assert.equal(sendFault.layer, "error");
+  assert.equal(consumed(), null, "still unspent");
+  setGuardVerifier(null);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Lane sessions on the lane's mission, and align lane create under a strict mode (PR 4 task 7a)
+
+test("a session in a lane worktree is filed under the lane's mission, so a mission-scoped design_only lock denies an Edit there", posixOnly, async () => {
+  const { db, home } = tmpDb();
+  const repo = await gitRepo();
+  const start = (session_id: string, cwd: string, t: number) =>
+    handleHook(db, home, parseHookInput("claude", "SessionStart", { session_id, cwd, source: "startup" }, new Map())!, t, true);
+  const missionOf = (session_id: string): string | null =>
+    (db.prepare("SELECT mission_id FROM sessions WHERE session_id = ?").get(session_id) as { mission_id: string | null } | undefined)?.mission_id ?? null;
+  start("ses_synthetic_main", repo, LAND_NOW);
+  const mission_id = missionOf("ses_synthetic_main");
+  assert.match(String(mission_id), /^ms_[0-9a-f]{16}$/);
+  const lane = await createLane(db, realDeps(), { name: "relay-a", cwd: repo, mission_id: String(mission_id) });
+  // Control: a plain worktree on another branch is a mission of its own.
+  const plainWt = path.join(path.dirname(repo), "relay-refactor-plain");
+  await git(["worktree", "add", "-q", "-b", "synthetic/plain", plainWt, "main"], repo);
+  start("ses_synthetic_in_lane", lane.worktree_path, LAND_NOW + 1);
+  start("ses_synthetic_plain", plainWt, LAND_NOW + 2);
+  assert.equal(missionOf("ses_synthetic_in_lane"), mission_id, "the lane's session works on the delegating mission");
+  assert.notEqual(missionOf("ses_synthetic_plain"), mission_id);
+  assert.equal(missionForFolder(db, lane.worktree_path, LAND_NOW)?.mission_id, mission_id, "align handoff <lane folder> finds the same mission");
+  assert.equal(missionForFolder(db, path.join(lane.worktree_path, "src"), LAND_NOW)?.mission_id, mission_id);
+  assert.equal(getMission(db, String(mission_id))?.mission_id, mission_id);
+  // The person's design_only on the mission holds in the lane.
+  setMode(db, { scope: "mission", target_id: String(mission_id), mode: "design_only", allow_docs: false, protect_main: true, expires_at: null, reason: "Synthetic design week.", set_by: "human_cli" }, LAND_NOW + 3, "linux");
+  const edit = (session_id: string, cwd: string, t: number) =>
+    handleHook(db, home, parseHookInput("claude", "PreToolUse", {
+      session_id, cwd, tool_name: "Edit", tool_input: { file_path: path.join(cwd, "src", "relay.ts"), old_string: "a", new_string: "b" }, tool_use_id: `call_synthetic_${t}`,
+    }, new Map())!, t, true, null, false, true, true);
+  const inLane = edit("ses_synthetic_in_lane", lane.worktree_path, LAND_NOW + 4);
+  assert.equal(inLane.exit_code, 2);
+  assert.match(String(JSON.parse(inLane.stdout).hookSpecificOutput.permissionDecisionReason), /design.only/i);
+  assert.equal(edit("ses_synthetic_plain", plainWt, LAND_NOW + 5).exit_code, 0, "a worktree that is no lane is on its own mission, which no lock names");
+  // Once the lane is dropped, its folder no longer maps to a lane.
+  assert.deepEqual(await dropLane(db, realDeps(LAND_NOW + 6), lane, { force: true }), { ok: true });
+  assert.equal(laneForPath(db, lane.worktree_path, process.platform), null);
+});
+
+test("laneCreateRefusal: a session under a session or workstream design_only or draft_only may not create a lane; when Align cannot name the caller it reads every session that may be it", () => {
+  const { db, home } = tmpDb();
+  const T = LAND_NOW;
+  const HOUR = 60 * MIN_MS;
+  const repo = fakeWorktreeRepo("relay-lanes-strict", "main");
+  const linked = repo.linked("feature-x");
+  const elsewhere = fakeWorktreeRepo("unrelated-notes", "main");
+  const mission_id = String(seedMission(db, { title: "relay-lanes-strict", repo_root: repo.main }).mission_id);
+  const ses = (session_id: string, cwd: string, branch = "main", last = T - 30_000) =>
+    seedSession(db, { session_id, mission_id, repo_root: cwd, git_branch: branch, workstream_id: `${path.basename(cwd)}@${branch}`, cwd, started_at: T - HOUR, last_active_at: last });
+  ses("ses_synthetic_strict", repo.main);
+  ses("ses_synthetic_free", repo.main);
+  ses("ses_synthetic_linked", linked, "feature-x");
+  ses("ses_synthetic_elsewhere", elsewhere.main);
+  const person = (scope: ModeRow["scope"], target_id: string, mode: "design_only" | "draft_only") =>
+    setMode(db, { scope, target_id, mode, allow_docs: false, protect_main: true, expires_at: null, reason: "Synthetic review week.", set_by: "human_cli" }, T - HOUR, "linux");
+  person("session", "ses_synthetic_strict", "design_only");
+  const V = fakeVerifier();
+  const named = laneCreateText("design_only", true);
+  assert.equal(named, "This session is limited to design only by a lock that does not cover other sessions, so it cannot hand work to them. A lane is a new folder for other sessions to work in, so no lane was created. End that lock first; only the person can.");
+  assert.equal(laneCreateText("draft_only", false), "Align could not tell which session is running align lane create, and one that may be is limited to draft only by a lock that does not cover other sessions, so no lane was created. End that lock first; only the person can.");
+  // A named session is checked alone.
+  assert.deepEqual(laneCreateRefusal(db, { session_id: "ses_synthetic_strict", cwd: repo.main }, T, V), { mode: "design_only", session_id: "ses_synthetic_strict", named: true, text: named });
+  assert.equal(laneCreateRefusal(db, { session_id: "ses_synthetic_free", cwd: repo.main }, T, V), null);
+  // No name (or one the ledger does not have): every recent session in, above or below the folder, or in any
+  // worktree of the same repository, is read (fail closed).
+  const unnamed = { mode: "design_only", session_id: "ses_synthetic_strict", named: false, text: laneCreateText("design_only", false) };
+  assert.deepEqual(laneCreateRefusal(db, { cwd: repo.main }, T, V), unnamed);
+  assert.deepEqual(laneCreateRefusal(db, { session_id: "ses_synthetic_unknown", cwd: repo.main }, T, V), unnamed);
+  assert.deepEqual(laneCreateRefusal(db, { cwd: path.join(repo.main, "src", "relay") }, T, V), unnamed, "a subfolder");
+  assert.deepEqual(laneCreateRefusal(db, { cwd: linked }, T, V), unnamed, "another worktree of the same repository");
+  assert.deepEqual(laneCreateRefusal(db, {}, T, V), unnamed, "no folder: every recent session");
+  assert.equal(laneCreateRefusal(db, { cwd: elsewhere.main }, T, V), null, "an unrelated folder");
+  assert.equal(laneCreateRefusal(db, { cwd: repo.main }, T + LANE_CALLER_RECENT_MS, V), null, "sessions quiet for longer are not taken for the caller");
+  // A workstream lock refuses too; a mission lock does not (it covers the lane's sessions, which are filed under it).
+  person("workstream", "relay-lanes-strict@main", "draft_only");
+  assert.equal(laneCreateRefusal(db, { session_id: "ses_synthetic_free", cwd: repo.main }, T, V)?.mode, "draft_only");
+  const other = tmpDb();
+  const m2 = String(seedMission(other.db, { title: "relay-lanes-mission", repo_root: repo.main }).mission_id);
+  seedSession(other.db, { session_id: "ses_synthetic_m", mission_id: m2, repo_root: repo.main, cwd: repo.main, started_at: T - HOUR, last_active_at: T - 30_000 });
+  setMode(other.db, { scope: "mission", target_id: m2, mode: "design_only", allow_docs: false, protect_main: true, expires_at: null, reason: null, set_by: "human_cli" }, T - HOUR, "linux");
+  assert.equal(laneCreateRefusal(other.db, { session_id: "ses_synthetic_m", cwd: repo.main }, T, V), null);
+  assert.equal(laneCreateRefusal(other.db, { cwd: repo.main }, T, V), null);
+
+  // At hook time the guard knows the session: the command is refused for the strict session and runs for the others.
+  const bash = (session_id: string, command: string, t: number) =>
+    handleHook(db, home, parseHookInput("claude", "PreToolUse", { session_id, cwd: linked, tool_name: "Bash", tool_input: { command }, tool_use_id: `call_synthetic_${t}` }, new Map())!, t, true, null, false, true, true);
+  const refused = bash("ses_synthetic_strict", "cd ../relay && align lane create relay-b --leases 'src/relay/**'", T + 1);
+  assert.equal(refused.exit_code, 2);
+  assert.equal(JSON.parse(refused.stdout).hookSpecificOutput.permissionDecisionReason, named);
+  assert.equal(bash("ses_synthetic_strict", "align lane list", T + 2).exit_code, 0);
+  assert.equal(bash("ses_synthetic_linked", "align lane create relay-b", T + 3).exit_code, 0);
+  for (const cmd of ["align lane create relay-b", "npx align lane create relay-b", "node /synthetic/align/cli.ts lane create x", "ALIGN_X=1 align lane create x", "echo ok; align lane  create\tx"]) {
+    assert.equal(laneCreateCommand(cmd), true, cmd);
+  }
+  for (const cmd of ["align lane list", "align lane created", "malign lane create x", "align lanes create x", "git worktree list"]) assert.equal(laneCreateCommand(cmd), false, cmd);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// PR 4 task 7: the lanes of the dispatch spawn rung, the work packet's lane lines, and the retired-lane relink
+
+/** A dispatches row on `lane_id` (state linked, rung spawn), inserted as is. */
+function laneDispatch(db: Db, dispatch_id: string, mission_id: string, lane_id: string): void {
+  db.prepare(`INSERT INTO dispatches (dispatch_id, mission_id, harness, task_sha256, task, rung, state, lane_id, created_at, updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`).run(dispatch_id, mission_id, "codex", "0".repeat(64), "Synthetic task.", "spawn", "linked", lane_id, MC_T0, MC_T0);
+}
+const laneOfDispatch = (db: Db, id: string): string | null => (db.prepare("SELECT lane_id FROM dispatches WHERE dispatch_id = ?").get(id) as { lane_id: string | null }).lane_id;
+
+test("delegate auto lane (spawn rung): no free lane makes dl-<8hex> from the mission's repository with no leases, reserved for the worker's harness; a lane the person made is never taken, and a freed dl- lane is taken first; the packet names the lane's folder and ports", posixOnly, async (t) => {
+  clearDispatchMemory();
+  clearMissionModeCache();
+  const root = fs.realpathSync(tmpDir("align-mc-lanes-spawn-"));
+  const sup = path.join(root, "sup");
+  fs.mkdirSync(sup, { recursive: true, mode: 0o700 });
+  const db = openDb(path.join(sup, "align.db"));
+  t.after(() => db.close());
+  const repo = await gitRepo();
+  const mission_id = laneMission(db, repo);
+  await enableMissionAsPerson(sup, Date.now, { allowSpawn: true });
+  const launches: { file: string; args: string[]; o: SpawnLaunchOptions }[] = [];
+  const spawn: SpawnDeps = {
+    platform: process.platform, env: {}, resolve: (bin) => ({ file: `/synthetic/bin/${bin}` }),
+    launch: async (file, args, o) => (launches.push({ file, args, o }), { ok: true, pid: 4242, note: "started" }),
+    lanes: realDeps(Date.now()),
+  };
+  const wake: WakeDeps = { env: {}, run: async () => ({ code: 1, stdout: "", stderr: "" }), start: async () => ({ ok: false, note: "synthetic" }), post: async () => ({ status: 500 }) };
+  const first = await delegate(db, { mission_id, harness: "codex", task: "Split the relay module (synthetic)." }, { wake, home: sup, spawn }, Date.now());
+  assert.equal(first.rung, "spawn", first.note);
+  const name = `dl-${first.dispatch_id.slice(3, 11)}`;
+  const made = rowOf(db, `ln_${name}`)!;
+  assert.ok(made, "the dispatch made its own lane");
+  assert.deepEqual([made.mission_id, made.repo_root, made.worktree_path, made.git_branch, made.leased_globs_json, made.owner_harness, made.owner_session_id],
+    [mission_id, repo, worktreeFor(repo, name), `lane/${name}`, "[]", "codex", null]);
+  assert.ok(fs.existsSync(made.worktree_path));
+  assert.equal((db.prepare("SELECT lane_id FROM dispatches WHERE dispatch_id = ?").get(first.dispatch_id) as { lane_id: string }).lane_id, made.lane_id);
+  assert.ok(launches[0].o.input.includes(`Lane: ${made.worktree_path}, ports ${made.port_start}-${made.port_end}`));
+  assert.ok(launches[0].o.input.includes(`You are in a lane worktree on branch lane/${name}; commit there; do not push.`));
+  assert.equal(launches[0].o.cwd, made.worktree_path);
+  // The worker's session starts in its lane (and owns it), then the worker ends (its launcher reports the exit), and a
+  // person makes a lane for the mission for their own work: the next task makes another dl- lane and leaves the
+  // person's lane alone (D38: never beside the person's work).
+  const at = Date.now() + 500;
+  seedSession(db, { session_id: "cx-dl-worker", harness: "codex", mission_id, cwd: made.worktree_path, repo_root: made.worktree_path, git_branch: made.git_branch, started_at: at, last_active_at: at });
+  claimLaneOwner(db, "cx-dl-worker", "codex", made.worktree_path, at);
+  launches[0].o.onExit?.(0);
+  assert.equal(rowOf(db, made.lane_id)?.owner_session_id, "cx-dl-worker", "the linked worker's lane stays its own");
+  db.prepare("UPDATE sessions SET status = 'ended' WHERE session_id = 'cx-dl-worker'").run();
+  const personal = await createLane(db, realDeps(Date.now()), { name: "relay-a", cwd: repo, mission_id });
+  const second = await delegate(db, { mission_id, harness: "claude-code", task: "Write the relay docs (synthetic)." }, { wake, home: sup, spawn }, Date.now());
+  assert.equal(second.rung, "spawn", second.note);
+  assert.equal(launches.length, 2);
+  const name2 = `dl-${second.dispatch_id.slice(3, 11)}`;
+  const made2 = rowOf(db, `ln_${name2}`)!;
+  assert.ok(made2, "a new dl- lane");
+  assert.equal(launches[1].o.cwd, made2.worktree_path);
+  assert.notEqual(launches[1].o.cwd, personal.worktree_path);
+  assert.equal(rowOf(db, "ln_relay-a")?.owner_harness, null, "the person's lane is not reserved for the worker");
+  assert.equal(rowOf(db, made2.lane_id)?.owner_harness, "claude-code");
+  assert.equal((db.prepare("SELECT COUNT(*) AS n FROM lanes WHERE lane_id LIKE 'ln_dl-%'").get() as { n: number }).n, 2);
+  assert.ok(launches[1].o.input.includes(`Lane: ${made2.worktree_path}, ports ${made2.port_start}-${made2.port_end}`));
+  // A worker that ended before its session was seen frees its dl- lane, and the next task takes that one.
+  launches[1].o.onExit?.(1);
+  const third = await delegate(db, { mission_id, harness: "codex", task: "Tidy the relay tests (synthetic)." }, { wake, home: sup, spawn }, Date.now());
+  assert.equal(third.rung, "spawn", third.note);
+  assert.equal(launches[2].o.cwd, made2.worktree_path, "the freed dl- lane is reused");
+  assert.equal(rowOf(db, "ln_relay-a")?.owner_harness, null);
+});
+
+test("workPacket with a lane: the Lane line (home shown as ~) and the branch line come first in the tail and are kept when the packet is cut", () => {
+  const { db } = tmpDb();
+  const mission_id = String(seedMission(db, { title: "relay-packet", repo_root: "/synthetic/home/code/relay" }).mission_id);
+  const lane = { worktree_path: "/synthetic/home/code/relay.worktrees/dl-0a1b2c3d", git_branch: "lane/dl-0a1b2c3d", port_start: 24110, port_end: 24119 };
+  const p = workPacket(db, { mission_id, harness: "codex", task: "Split the relay module (synthetic).", verify_cmd: "npm test" }, MC_T0, "/synthetic/home", lane);
+  assert.ok(p.includes("Lane: ~/code/relay.worktrees/dl-0a1b2c3d, ports 24110-24119\n\nYou are in a lane worktree on branch lane/dl-0a1b2c3d; commit there; do not push.\n\nDefinition of done: run npm test yourself"), p);
+  assert.ok(!p.includes("/synthetic/home/"), "the home folder is masked");
+  const long = workPacket(db, { mission_id, harness: "codex", task: "x".repeat(7_000) }, MC_T0, "/synthetic/home", lane);
+  assert.ok(long.length <= 7_600);
+  assert.ok(long.includes("Lane: ~/code/relay.worktrees/dl-0a1b2c3d, ports 24110-24119"));
+  assert.ok(long.endsWith("You are in a lane worktree on branch lane/dl-0a1b2c3d; commit there; do not push."));
+  // Without a lane the packet has no lane lines.
+  assert.ok(!workPacket(db, { mission_id, harness: "codex", task: "No lane (synthetic)." }, MC_T0, "/synthetic/home").includes("Lane:"));
+});
+
+test("retired-lane relink: dropLane runs onRetired in its retiring transaction, so a dispatch follows the retired id and a new lane of that name is never named by it; a hook that throws rolls the drop back", async () => {
+  const { db } = tmpDb();
+  const lane = laneOnDisk(db, { name: "relay-a" });
+  laneDispatch(db, "dp_00000000000000a1", lane.mission_id, "ln_relay-a");
+  laneDispatch(db, "dp_00000000000000a2", lane.mission_id, "ln_relay-a");
+  laneDispatch(db, "dp_00000000000000a3", lane.mission_id, "ln_other");
+  const seen: [string, string, number][] = [];
+  const r = await dropLane(db, deps({ git: fakeGit(), now: () => MC_T0 + 42 }), lane, {
+    force: false, onRetired: (d, oldId, newId, now) => (seen.push([oldId, newId, now]), assert.equal(d.isTransaction, true, "inside the transaction"), relinkRetiredLane(d, oldId, newId, now)),
+  });
+  assert.deepEqual(r, { ok: true });
+  const retired = `ln_relay-a.${(MC_T0 + 42).toString(36)}`;
+  assert.deepEqual(seen, [["ln_relay-a", retired, MC_T0 + 42]]);
+  assert.deepEqual([laneOfDispatch(db, "dp_00000000000000a1"), laneOfDispatch(db, "dp_00000000000000a2"), laneOfDispatch(db, "dp_00000000000000a3")], [retired, retired, "ln_other"]);
+  // A new lane of the same name: no old dispatch names it.
+  seedLane(db, { name: "relay-a", worktree_path: lane.worktree_path });
+  assert.equal((db.prepare("SELECT COUNT(*) AS n FROM dispatches WHERE lane_id = 'ln_relay-a'").get() as { n: number }).n, 0);
+  // A hook that throws: the retirement is rolled back with it.
+  const b = laneOnDisk(db, { name: "ui-b" });
+  laneDispatch(db, "dp_00000000000000b1", b.mission_id, "ln_ui-b");
+  await assert.rejects(dropLane(db, deps({ git: fakeGit() }), b, { force: false, onRetired: () => { throw new Error("synthetic hook failure"); } }), /synthetic hook failure/);
+  assert.equal(rowOf(db, "ln_ui-b")?.status, "active");
+  assert.equal(laneOfDispatch(db, "dp_00000000000000b1"), "ln_ui-b");
+  // relinkRetiredLane alone: nothing for an unknown id or the same id.
+  assert.equal(relinkRetiredLane(db, "ln_none", "ln_none.x", MC_T0), 0);
+  assert.equal(relinkRetiredLane(db, "ln_ui-b", "ln_ui-b", MC_T0), 0);
+});
+
+test("retired-lane relink on real git: landLane moves the lane's dispatches to its landed id; align lane drop (lane-cli) passes the relink too", posixOnly, async () => {
+  const { db } = tmpDb();
+  const repo = await gitRepo();
+  const mission_id = laneMission(db, repo);
+  await personCheck(db, mission_id, CHECK);
+  const lane = await createLane(db, realDeps(), { name: "relay-a", cwd: repo, mission_id, leases: ["src/relay/**"] });
+  await commitFile(lane.worktree_path, "src/relay/a.ts", "export const a = 3;\n");
+  laneEdit(db, lane);
+  laneCheck(db, lane, CHECK);
+  laneDispatch(db, "dp_00000000000000c1", mission_id, lane.lane_id);
+  assert.deepEqual(await landLane(db, realDeps(), lane, { allowUnverified: false, verifier: fakeVerifier(), onRetired: relinkRetiredLane }), { ok: true });
+  assert.equal(laneOfDispatch(db, "dp_00000000000000c1"), `ln_relay-a.${LAND_NOW.toString(36)}`);
+
+  // The CLI: align lane drop on a ledger in a supervision home.
+  const root = fs.realpathSync(tmpDir("align-mc-lanes-cli-drop-"));
+  const sup = path.join(root, "home", ".align-local");
+  fs.mkdirSync(sup, { recursive: true, mode: 0o700 });
+  const cdb = openDb(path.join(sup, "align.db"));
+  try {
+    const repo2 = path.join(root, "code", "relay-refactor");
+    fs.mkdirSync(repo2, { recursive: true });
+    const m2 = String(seedMission(cdb, { title: "relay-cli-drop", repo_root: repo2 }).mission_id);
+    const dropped = seedLane(cdb, { name: "ui-b", repo_root: repo2, worktree_path: worktreeFor(repo2, "ui-b"), mission_id: m2 });
+    laneDispatch(cdb, "dp_00000000000000c2", m2, dropped.lane_id);
+    const out = { out: "", err: "" };
+    const code = await laneCommand(["drop", "ui-b"], { HOME: path.join(root, "home"), ALIGN_HOME: sup }, {
+      out: (s: string) => void (out.out += s), err: (s: string) => void (out.err += s), now: () => LAND_NOW, clock: () => LAND_NOW, ports: fakeProbe(), platform: "linux",
+      personPresent: false, verifier: fakeVerifier(), git: fakeGit(), cwd: root,
+    });
+    assert.equal(code, 0, out.err);
+    assert.equal(laneOfDispatch(cdb, "dp_00000000000000c2"), `ln_ui-b.${LAND_NOW.toString(36)}`);
+  } finally {
+    cdb.close();
+  }
 });

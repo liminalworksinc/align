@@ -235,6 +235,66 @@ test("offline, a repo lock is matched by git common dir in every worktree; a ses
   assert.equal(await localMissionDenial(home2, "claude", bash("git push origin feature-x", elsewhere.main, "ses_synthetic_locked"), T + 2 * HOUR), null);
 });
 
+test("offline, a lock on a lane's workstream holds in the lane folder after a branch switch there (<repo>.worktrees/<name>)", posixOnly, async () => {
+  const { db, home } = tmpDb();
+  const repo = fakeWorktreeRepo("relay-lane-mirror", "main");
+  // A linked worktree laid out as Align makes lanes, on lane/relay-a.
+  const root = `${repo.main}.worktrees/relay-a`;
+  const wtGit = path.join(repo.gitDir, "worktrees", "relay-a");
+  fs.mkdirSync(wtGit, { recursive: true });
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(path.join(wtGit, "HEAD"), "ref: refs/heads/lane/relay-a\n");
+  fs.writeFileSync(path.join(wtGit, "commondir"), "../..\n");
+  fs.writeFileSync(path.join(wtGit, "gitdir"), `${path.join(root, ".git")}\n`);
+  fs.writeFileSync(path.join(root, ".git"), `gitdir: ${wtGit}\n`);
+  setMode(db, { scope: "workstream", target_id: "relay-a@lane/relay-a", mode: "draft_only", allow_docs: false, protect_main: true, expires_at: T + HOUR, reason: "Synthetic worker lock.", set_by: "auto_policy" }, T);
+  writeLockMirror(db, home, V, T);
+  const push = bash("git push origin HEAD:main", root, "ses_synthetic_unlinked");
+  assert.equal(await localMissionDenial(home, "claude", push, T), FALLBACK_TEXT, "on the lane branch");
+  // The worker switches to a new branch in the lane folder: the lock still holds there.
+  fs.writeFileSync(path.join(wtGit, "HEAD"), "ref: refs/heads/tmp-fix\n");
+  clearRepoCache();
+  clearCommonDirCache();
+  assert.equal(await localMissionDenial(home, "claude", push, T), FALLBACK_TEXT, "after git switch -c");
+  // The main checkout of the same repository is not that workstream.
+  assert.equal(await localMissionDenial(home, "claude", bash("git push origin HEAD:main", repo.main, "ses_synthetic_unlinked"), T), null);
+});
+
+test("offline, a lane folder whose name or .worktrees suffix differs in case: the lock on the lane holds on macOS and Windows file systems; on Linux the name must match", posixOnly, async () => {
+  const { db, home } = tmpDb();
+  const repo = fakeWorktreeRepo("relay-case-mirror", "main");
+  // The folder as the session's tools spelled it (a case-insensitive file system finds lane relay-a there).
+  const root = `${repo.main}.Worktrees/Relay-A`;
+  const wtGit = path.join(repo.gitDir, "worktrees", "Relay-A");
+  fs.mkdirSync(wtGit, { recursive: true });
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(path.join(wtGit, "HEAD"), "ref: refs/heads/tmp-fix\n");
+  fs.writeFileSync(path.join(wtGit, "commondir"), "../..\n");
+  fs.writeFileSync(path.join(wtGit, "gitdir"), `${path.join(root, ".git")}\n`);
+  fs.writeFileSync(path.join(root, ".git"), `gitdir: ${wtGit}\n`);
+  setMode(db, { scope: "workstream", target_id: "relay-a@lane/relay-a", mode: "draft_only", allow_docs: false, protect_main: true, expires_at: T + HOUR, reason: "Synthetic worker lock.", set_by: "auto_policy" }, T);
+  writeLockMirror(db, home, V, T);
+  const push = bash("git push origin HEAD:main", root, "ses_synthetic_unlinked");
+  assert.equal(await localMissionDenial(home, "claude", push, T, "darwin"), FALLBACK_TEXT, "macOS: lane relay-a, though the folder reads Relay-A");
+  assert.equal(await localMissionDenial(home, "claude", push, T, "linux"), null, "Linux: Relay-A is another folder");
+  // A suffix in another case with the lane's own name: the lane on every platform, as ingest.ts reads it. (Another
+  // repository, so a case-insensitive file system does not take this folder for the one above.)
+  const repo2 = fakeWorktreeRepo("relay-suffix-mirror", "main");
+  setMode(db, { scope: "workstream", target_id: "relay-b@lane/relay-b", mode: "draft_only", allow_docs: false, protect_main: true, expires_at: T + HOUR, reason: "Synthetic worker lock.", set_by: "auto_policy" }, T);
+  writeLockMirror(db, home, V, T);
+  const exact = `${repo2.main}.WORKTREES/relay-b`;
+  const exactGit = path.join(repo2.gitDir, "worktrees", "relay-b");
+  fs.mkdirSync(exactGit, { recursive: true });
+  fs.mkdirSync(exact, { recursive: true });
+  fs.writeFileSync(path.join(exactGit, "HEAD"), "ref: refs/heads/tmp-fix\n");
+  fs.writeFileSync(path.join(exactGit, "commondir"), "../..\n");
+  fs.writeFileSync(path.join(exactGit, "gitdir"), `${path.join(exact, ".git")}\n`);
+  fs.writeFileSync(path.join(exact, ".git"), `gitdir: ${exactGit}\n`);
+  clearRepoCache();
+  clearCommonDirCache();
+  assert.equal(await localMissionDenial(home, "claude", bash("git push origin HEAD:main", exact, "ses_synthetic_unlinked"), T, "linux"), FALLBACK_TEXT);
+});
+
 test("offline, a gated lock stops sends and, without a Mission Pass in the mirror, local edits; with one, edits run", posixOnly, async () => {
   const home = tmpDir("align-mc-mirror-");
   const cwd = tmpDir("align-mc-work-");
@@ -701,6 +761,26 @@ test("missionCallFromBody reads each client's body the way align-d does", () => 
     { session_id: "oc-synthetic", tool_name: "bash", tool_input: { command: "ls" }, cwd: "/synthetic/o" });
   assert.equal(missionCallFromBody("{not json"), null);
   assert.equal(missionCallFromBody({ session_id: "ses_synthetic_none" }), null);
+});
+
+test("lockMirrorContent lists each live lane of a locked mission as a place (common dir, lane branch); landed and dropped lanes are not", () => {
+  const { db } = tmpDb();
+  const repo = fakeWorktreeRepo("relay-lanes", "main");
+  db.prepare("INSERT INTO missions (mission_id, title, repo_root, git_branch, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'active', ?, ?)")
+    .run("ms_0000ffff0000ffff", "relay-lanes", repo.main, "main", T, T);
+  const laneIn = (name: string, status: string) => db.prepare(
+    `INSERT INTO lanes (lane_id, mission_id, repo_root, worktree_path, git_branch, base_branch, port_start, port_end, leased_globs_json, owner_session_id, owner_harness, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'main', 24100, 24109, '[]', NULL, NULL, ?, ?, ?)`,
+  ).run(`ln_${name}`, "ms_0000ffff0000ffff", repo.main, repo.linked(`lane/${name}`), `lane/${name}`, status, T, T);
+  laneIn("relay-a", "active");
+  laneIn("relay-b", "verified");
+  laneIn("relay-old", "landed");
+  laneIn("relay-gone", "abandoned");
+  setMode(db, { scope: "mission", target_id: "ms_0000ffff0000ffff", mode: "design_only", allow_docs: false, protect_main: true, expires_at: null, reason: null, set_by: "human_cli" }, T);
+  const m = lockMirrorContent(db, V, T);
+  assert.ok(m);
+  const key = gitCommonDirFor(repo.main, T);
+  assert.deepEqual(new Set(m.modes[0].places.map((p) => `${p.repo_key}@${p.git_branch}`)), new Set([`${key}@main`, `${key}@lane/relay-a`, `${key}@lane/relay-b`]));
 });
 
 test("lockMirrorContent lists a mission lock's places by git common dir and branch", () => {

@@ -8,7 +8,7 @@ import path from "node:path";
 import net from "node:net";
 import { loadManifests, type Manifest } from "./adapters/manifest.ts";
 import { listenAdapterBridge, readAdapterBridge } from "./adapters/mcp-bridge.ts";
-import { handleHook, parseHookInput, denyOutput, isDenyOutput, type HookSink } from "./hooks/handler.ts";
+import { handleHook, parseHookInput, denyOutput, isDenyOutput, releaseHeldStop, type HookSink } from "./hooks/handler.ts";
 import { releaseApprovals } from "./engine/actions.ts";
 import { SteeringDelivery } from "./hooks/steering-delivery.ts";
 import { removeBlockRecord, writeBlockRecord } from "./engine/block-record.ts";
@@ -16,12 +16,13 @@ import { HandoffDelivery } from "./hooks/handoff-delivery.ts";
 import type { SteeringOffer } from "./workspace-hook.ts";
 import { missionEnabled, setMissionModeCheck } from "./mission-mode.ts";
 import { packetHome, refreshPackets } from "./engine/handoff.ts";
-import { dispatchTick, type PushChecks } from "./engine/dispatch.ts";
+import { dispatchTick, reapSpawned, type PushChecks } from "./engine/dispatch.ts";
 import { backfillMissionSlice, BACKFILL_WINDOW_MS } from "./engine/missions.ts";
 import { CALL_PAUSE_TEXT, localPauseReason } from "./pause.ts";
 import { v3ProofVerifier, type ClosableProofVerifier, type ProofVerifier } from "./engine/confirm.ts";
 import { guardVerifier, setGuardVerifier } from "./engine/mission-guard.ts";
 import { writeLockMirror } from "./engine/lock-mirror.ts";
+import { syncProofGateFlag } from "./engine/verify-gate.ts";
 import { missionModeCheck, startLockWatch, type LockWatch } from "./engine/lock-watch.ts";
 import { latchFor, type MessageRow } from "./engine/mailbox.ts";
 import { latchDenyUncounted } from "../hooks/handlers.ts";
@@ -274,29 +275,49 @@ function routeTable(
       const enforceGate = !observeOnly || readsDenial;
       // The mission guard (B4.2, PR 3) follows the same rule as the v3 gate, whatever --guardrails says.
       const enforceMission = enforceGate;
+      // A client that sends this header reads the Proof Gate's answer at a stop from reply.mission (B4.2, PR 4).
+      const readsMission = req.headers["x-align-mission"] === "1";
       const now = Date.now();
       const sink: HookSink = { taken: [], evaluated: false };
-      const result = handleHook(ctx.db, ctx.layout.home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate, enforceMission, { sink });
+      const result = handleHook(ctx.db, ctx.layout.home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate, enforceMission, { sink, readsMission });
+      /** Runs `fn` when this answer never reaches the hook client: gone already (its close may have been seen before this
+       * handler ran), or closed before the whole reply was written. */
+      const ifUndelivered = (fn: () => void): void => {
+        if (req.socket.destroyed || res.destroyed) fn();
+        else res.once("close", () => void (res.writableFinished || fn()));
+      };
       if (sink.taken.length) {
         // The call was let through on the person's single-use approvals. When this answer never reaches the hook client
         // (it stopped waiting and closed its socket while align-d was busy), the call does not run there, so the
         // approvals are given back and the person does not approve the same send again.
         const taken = [...sink.taken];
-        const giveBack = () => {
+        ifUndelivered(() => {
           try {
             releaseApprovals(ctx.db, taken, now);
           } catch {
             /* best effort: the person approves the send again */
           }
-        };
-        // Gone already (its close may have been seen before this handler ran): give them back now.
-        if (req.socket.destroyed || res.destroyed) giveBack();
-        else res.once("close", () => void (res.writableFinished || giveBack()));
+        });
+      }
+      const heldStop = sink.held;
+      if (heldStop) {
+        // The Proof Gate held this stop. When the answer never reaches the hook client, the client lets the stop through
+        // and the model never sees the bounce: it is taken back and the session marked idle (releaseHeldStop).
+        ifUndelivered(() => {
+          try {
+            releaseHeldStop(ctx.db, heldStop);
+          } catch {
+            /* best effort: the next prompt resets the counter */
+          }
+        });
       }
       const adapterDenied = input.event === "pre_tool" && (enforceGuardrails || enforceGate || enforceMission) && isDenyOutput(input.flavor, result);
       // One offer slot per hook (B4.2): a pending handoff first, then a mailbox message. handleHook above already
-      // created the session and its mission, so a new session's first hook can carry its handoff.
-      const offering = req.headers["x-align-steering"] === "1" && ackable && !deniedReason && !result.stderr && !adapterDenied
+      // created the session and its mission, so a new session's first hook can carry its handoff. A stop the Proof Gate
+      // held takes the slot itself (reply.mission): no offer is made, so a stop_gate message is not reserved and stays
+      // queued for a later stop, and the client never gets both.
+      const gateHeld = typeof result.mission?.stop_continue === "string";
+      const offering = req.headers["x-align-steering"] === "1" && ackable && !deniedReason && !result.stderr && !adapterDenied && !gateHeld
         && (steering || ctx.missionOn(now));
       let offer: SteeringOffer | undefined;
       if (offering) {
@@ -422,6 +443,8 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   // copy of the locks starts from the ledger as it is now.
   setGuardVerifier(verifier);
   writeLockMirror(db, lay.home, verifier, Date.now());
+  // The stop hooks wait for the Proof Gate only while some mission has a check command (lock-refusal.ts PROOF_GATE_FLAG).
+  syncProofGateFlag(db, lay.home);
   const guardrails = !!opts.privateSocket && !!opts.guardrails;
   const steering = !!opts.privateSocket && !!opts.steering;
   const mcpToken = opts.privateSocket ? null : (opts.mcpToken ?? env.ALIGN_MCP_TOKEN?.trim() ?? null) || null;
@@ -704,7 +727,12 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       const now = Date.now();
       if (!stopped && ctx.missionOn(now)) refreshPackets(db, now, { max: 4, budgetMs: 30, home: packetHome(env), verifier: ctx.verifier });
     }, "handoff refresh");
-    // Dispatches: hand deferred tasks to a session that appeared, sync delivery states, check models, re-push.
+    // Workers started by an earlier align-d that are gone now (a crash, a reboot, a linux service restart) stop
+    // counting as running, once, before the first tick.
+    reapSpawned(db, lay.home, Date.now(), (line) => process.stderr.write(`${line}\n`));
+    // Dispatches: hand deferred tasks to a session that appeared, sync delivery states, link spawned workers, check
+    // models and per-dispatch budgets (a budget pause writes its latch under this home), re-push. Once a minute it also
+    // records workers that outlived an earlier align-d and have exited since (reap), so they stop holding a place.
     let dispatching = false;
     every(opts.missionMs ?? MISSION_LOOP_MS, () => {
       if (dispatching || stopped) return;
@@ -712,7 +740,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       const now = Date.now();
       const deliver = peerDeliveryOn(!!opts.privateSocket, steering, ctx.missionOn(now));
       // Re-pushes settle on their own (track): a slow relay or `codex queue` never holds up the next tick.
-      track(dispatchTick(db, { wake: ctx.wake, delivery, gate, deliver, home: packetHome(env), track }, now))
+      track(dispatchTick(db, { wake: ctx.wake, delivery, gate, deliver, home: packetHome(env), supervisionHome: lay.home, track, reap: true }, now))
         .catch((err) => process.stderr.write(`align-d: dispatch tick failed: ${(err as Error).message}\n`))
         .finally(() => (dispatching = false));
     }, "dispatch tick");

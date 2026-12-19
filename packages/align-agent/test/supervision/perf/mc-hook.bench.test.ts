@@ -5,7 +5,11 @@
 // the machine is. PR 3 and PR 4 extend this file (D24): build on seedHookBench rather than a second fixture. PR 3 adds
 // the mission guard (20 live modes and 10 boundaries on the same ledger), the missionStateLive shortcut with nothing
 // set, and reconcileLocks after an outside write with 200 live lock rows (a second small ledger: the lock watch keeps
-// one snapshot per connection). With CI set, the PR 3 limits are relaxed 3x.
+// one snapshot per connection). With CI set, the PR 3 limits are relaxed 3x. PR 4 adds 40 live lanes of 5 lease globs
+// each on the same ledger: the lease layer and the whole handleHook over 2,000 PreToolUse file edits, 500 Stop calls
+// with the Proof Gate holding (once with no run after the edit, once with 1,200 shell results per session after it, so
+// the gate reads candidate runs up to its cap of 5 pages), and the outbound ledger plus the pending-check hook over 2,000 shell results with
+// output (the same 3x relaxation with CI set; the earlier limits are unchanged).
 import "../mc-support/no-network.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -22,11 +26,13 @@ import { liveModes, passUntil, planModeRelax, setMode } from "../../../src/super
 import { applyRelaxAction, relaxRequestFor, type RelaxAction } from "../../../src/supervision/engine/relax.ts";
 import type { GuardInput } from "../../../src/supervision/engine/boundaries.ts";
 import { buildHandoff, markPacketDirty, materializeHandoff, readPacket, refreshPackets } from "../../../src/supervision/engine/handoff.ts";
-import { ingestEvent, type ExecEventInput } from "../../../src/supervision/engine/ingest.ts";
+import { afterIngestLedger, ingestEvent, type ExecEventInput } from "../../../src/supervision/engine/ingest.ts";
 import { clearMissionCaches, missionCounters } from "../../../src/supervision/engine/missions.ts";
-import { handleHook, parseHookInput, type HookInput } from "../../../src/supervision/hooks/handler.ts";
+import { handleHook, isDenyOutput, parseHookInput, type HookInput } from "../../../src/supervision/hooks/handler.ts";
 import { HandoffDelivery, handoffGate } from "../../../src/supervision/hooks/handoff-delivery.ts";
-import { clearCommonDirCache, clearRepoCache, gitCommonDirFor } from "../../../src/supervision/workstream.ts";
+import { clearCommonDirCache, clearRepoCache, gitCommonDirFor, workstreamId } from "../../../src/supervision/workstream.ts";
+import { leaseConflict, leaseGlobProblem } from "../../../src/supervision/engine/lanes.ts";
+import { afterVerifyIngest, resetGate } from "../../../src/supervision/engine/verify-gate.ts";
 import { fakeClock, fakeWorktreeRepo } from "../mc-support/fixtures.ts";
 import { softwareHelper } from "../v3-support/software-helper.ts";
 import { T0, tmpDb } from "../helpers.ts";
@@ -508,4 +514,232 @@ test("the mission guard under align-d's pinned verifier, with a signed Mission P
     watch.stop();
     base.close();
   }
+});
+
+// ---- PR 4: lanes, the Proof Gate at Stop, and the ledger plus verify hooks after ingest (PLAN PR 4 task 11) --------------
+
+/** The five lease globs of bench lane `i` (all relative to its repository root). */
+const laneGlobs = (i: number): string[] => [`src/lane${i}/**`, `docs/lane${i}/*.md`, `test/lane${i}/**/*.test.ts`, `lib/lane${i}-*.ts`, `config/lane${i}/*.json`];
+
+/**
+ * 40 live lanes of 5 globs on the bench ledger, 10 per repository (rows as lanes.ts writes them; folders that do not
+ * exist, which the lease check never reads), owned by no bench session. The locks earlier cases left live stay live;
+ * the lease case below times only sessions those locks let edit.
+ */
+function seedBenchLanes(b: HookBench, now: number): { lane: number; repo: string }[] {
+  const insert = stmt(b.db, `INSERT INTO lanes (lane_id, mission_id, repo_root, worktree_path, git_branch, base_branch, port_start, port_end, leased_globs_json,
+    owner_session_id, owner_harness, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'main', ?, ?, ?, NULL, ?, 'active', ?, ?)`);
+  const out: { lane: number; repo: string }[] = [];
+  tx(b.db, () => {
+    for (let i = 0; i < 40; i++) {
+      const repo = b.repos[i % b.repos.length];
+      const mission = b.sessions.find((x) => x.repo_root === repo)!.mission_id;
+      const globs = laneGlobs(i);
+      for (const g of globs) assert.equal(leaseGlobProblem(g), null, g);
+      insert.run(`ln_bench-${i}`, mission, repo, `${repo}.worktrees/bench-${i}`, `lane/bench-${i}`, 24100 + i * 10, 24109 + i * 10, JSON.stringify(globs), i % 2 ? "codex" : null, now - HOUR + i, now - HOUR + i);
+      out.push({ lane: i, repo });
+    }
+  });
+  b.db.exec("ANALYZE");
+  return out;
+}
+
+/** A Claude Code PreToolUse Edit of `rel` in the session's repository. */
+function editInput(s: BenchSession, rel: string, i: number): HookInput {
+  const file_path = path.join(s.repo_root, rel);
+  const input = parseHookInput("claude", "PreToolUse", {
+    session_id: s.session_id, cwd: s.cwd, tool_name: "Edit", tool_input: { file_path, old_string: "a", new_string: "b" }, tool_use_id: `synthetic-lease-${i}`,
+  }, new Map());
+  assert.ok(input);
+  return input!;
+}
+
+let lanesSeeded: { lane: number; repo: string }[] | null = null;
+const benchLanes = (b: HookBench): { lane: number; repo: string }[] => (lanesSeeded ??= seedBenchLanes(b, NOW + 7 * HOUR));
+
+test("40 live lanes of 5 globs: the lease layer adds p99 under 2 ms and the whole handleHook PreToolUse edit stays under 25 ms p99", () => {
+  const b = seeded();
+  const lanes = benchLanes(b);
+  assert.equal(Number((b.db.prepare("SELECT COUNT(*) AS n FROM lanes WHERE status = 'active'").get() as { n: number }).n), 40);
+  // Claude Code sessions whose own locks allow an edit (a design-only mission from an earlier case refuses it before
+  // the lease layer, the last layer of the guard): every timed edit then reaches the lease layer.
+  let probe = NOW + 7 * HOUR - MIN;
+  const editors = b.sessions.filter((x) => x.flavor === "claude"
+    && !isDenyOutput("claude", handleHook(b.db, b.home, editInput(x, path.join("src", "relay0.ts"), -1), (probe += 50), true, null, false, true, true)));
+  assert.ok(editors.length >= 4, `${editors.length} sessions may edit`);
+  // One edit in ten is a file another lane of the same repository leases (denied), spread over the sessions, lanes
+  // and files; the rest are not leased (allowed after every lane of that repository was checked).
+  const edit = (i: number): { s: BenchSession; rel: string } => {
+    if (i % 10 !== 9) return { s: editors[i % editors.length], rel: path.join("src", `relay${i % 7}.ts`) };
+    const k = Math.floor(i / 10);
+    const s = editors[k % editors.length];
+    const own = lanes.filter((l) => l.repo === s.repo_root);
+    return { s, rel: path.join("src", `lane${own[k % own.length].lane}`, `part${k}.ts`) };
+  };
+  let conflicts = 0;
+  const layer = timeCalls(2_000, 200, (i) => {
+    const { s, rel } = edit(i);
+    if (leaseConflict(b.db, { cwd: s.cwd, target: path.join(s.repo_root, rel), session_id: s.session_id }, process.platform)) conflicts++;
+  });
+  let t = NOW + 7 * HOUR;
+  let denied = 0;
+  const whole = timeCalls(2_000, 200, (i) => {
+    const { s, rel } = edit(i);
+    const out = handleHook(b.db, b.home, editInput(s, rel, i), (t += 50), true, null, false, true, true);
+    if (/is leased by lane `ln_bench-\d+`/.test(out.stdout)) denied++;
+  });
+  console.log(`[bench] leaseConflict, 40 lanes of 5 globs: ${fmt(layer)}; ${conflicts} of 2,200 edits leased by another lane`);
+  console.log(`[bench] handleHook PreToolUse Edit with 40 live lanes: ${fmt(whole)}; ${denied} of 2,200 denied by a lease`);
+  console.log(`[bench] load average: ${os.loadavg().map((x) => x.toFixed(1)).join(" ")} on ${os.availableParallelism()} CPUs`);
+  assert.equal(conflicts, 220, "the timed checks found the leased files, so they compared every lane of the repository");
+  assert.equal(denied, 220, "handleHook ran the lease layer on every edit and denied exactly the leased ones");
+  assert.ok(pct(layer, 99) < 2 * SLACK, `lease layer p99 ${pct(layer, 99).toFixed(3)} ms`);
+  assert.ok(pct(whole, 99) < 25 * SLACK, `handleHook PreToolUse edit p99 ${pct(whole, 99).toFixed(3)} ms`);
+});
+
+test("500 Stop calls with the Proof Gate holding (a code edit after the mission's last check): p99 under 5 ms", () => {
+  const b = seeded();
+  benchLanes(b);
+  const now = NOW + 8 * HOUR;
+  b.db.prepare("UPDATE missions SET verify_cmd = 'npm test', verify_cmd_set_by = 'agent_cli', verify_cmd_proof_id = NULL").run();
+  const stoppers = b.sessions.filter((x) => x.flavor === "claude");
+  let t = now;
+  let held = 0;
+  const stop = timeCalls(500, 50, (i) => {
+    const s = stoppers[i % stoppers.length];
+    const input = parseHookInput("claude", "Stop", { session_id: s.session_id, cwd: s.cwd, stop_hook_active: false }, new Map())!;
+    // Full mode (align-d over HTTP): the gate holds a stop with Claude Code's block answer.
+    const out = handleHook(b.db, b.home, input, t);
+    if (/"decision":"block"/.test(out.stdout)) held++;
+  }, (i) => {
+    // Outside the timing: a new stop sequence (as a prompt starts one) and a code edit after the last check run, then a
+    // WAL checkpoint, which any hook's commit pays about once per 1,000 written pages whatever it did (most of those
+    // pages are this setup's), so the timing measures the stop and its gate.
+    const s = stoppers[i % stoppers.length];
+    t += 50;
+    resetGate(b.db, s.session_id);
+    ingestEvent(b.db, { ts: t - 10, session_id: s.session_id, harness: s.harness, repo_root: s.repo_root, git_branch: s.git_branch, kind: "file_edit", target: path.join(s.repo_root, "src", `relay${i % 7}.ts`), status: "ok" }, t);
+    b.db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+  });
+  console.log(`[bench] handleHook Stop with the Proof Gate: ${fmt(stop)}; ${held} of 550 stops held by the gate`);
+  assert.equal(held, 550, "every stop ran the whole gate and was held");
+  assert.ok(pct(stop, 99) < 5 * SLACK, `Stop with the gate p99 ${pct(stop, 99).toFixed(3)} ms`);
+});
+
+test("500 Stop calls whose gate reads candidate runs page by page up to its page cap (1,200 shell results per session after the last edit): p99 under 5 ms", () => {
+  const b = seeded();
+  benchLanes(b);
+  const now = NOW + 8 * HOUR + 30 * 60_000;
+  b.db.prepare("UPDATE missions SET verify_cmd = 'npm test', verify_cmd_set_by = 'agent_cli', verify_cmd_proof_id = NULL").run();
+  // Ten Claude sessions (three, three, two and two per workstream), each with one code edit and then 1,200 shell
+  // results, none a passing run of `npm test`: 800 other commands (the SQL prefilter drops them) and 400 that hold every
+  // prefilter word but are not the check (`npm test -- --grep synthetic-<k>`), which the gate judges one by one (a text
+  // it already judged for the same command and folder is answered from its match memo, as at every bounce of a real
+  // stop; the SQL still reads every page). Runs of every session of the workstream count, so a workstream holds 800 or
+  // 1,200 such candidates: past the gate's cap of 5 pages of 200 (verify-gate.ts RUNS_PAGE, RUNS_MAX_PAGES) in two of
+  // them. Every stop bounces on missing evidence.
+  const stoppers = b.sessions.filter((x) => x.flavor === "claude").slice(0, 10);
+  const ins = b.db.prepare(`INSERT INTO exec_events (ts, session_id, harness, workstream_id, repo_root, git_branch, kind, target, status, exit_code, cmd_prefix, is_test, is_verify)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+  const other = ["npm run lint", "ls src", "git status", "cat src/relay.ts", "rg relay src", "node scripts/report.js"];
+  // After every row the earlier benches of this file add to the shared ledger (the Stop bench above edits up to about
+  // NOW + 8 h + 28 s), so each stopper's last code edit is the one made here.
+  const e0 = now - 25 * 60_000;
+  const wsOf = (s: BenchSession) => (b.db.prepare("SELECT workstream_id FROM sessions WHERE session_id = ?").get(s.session_id) as { workstream_id: string }).workstream_id;
+  b.db.exec("BEGIN");
+  for (const s of stoppers) {
+    const ws = wsOf(s);
+    ins.run(e0, s.session_id, s.harness, ws, s.repo_root, s.git_branch, "file_edit", path.join(s.repo_root, "src", "relay.ts"), "ok", null, null, 0, 0);
+    for (let k = 0; k < 1_200; k++) {
+      const like = k % 3 === 0;
+      const target = like ? `npm test -- --grep synthetic-${k}` : other[k % other.length];
+      ins.run(e0 + 1_000 + k * 1_000, s.session_id, s.harness, ws, s.repo_root, s.git_branch, target.startsWith("git ") ? "git" : "shell", target, "ok", 0, null, like ? 1 : 0, 0);
+    }
+  }
+  b.db.exec("COMMIT");
+  b.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  // The page count each workstream's gate reaches, from the candidates the prefilter keeps after the edit.
+  const pages = [...new Set(stoppers.map(wsOf))].map((ws) => {
+    const n = Number((b.db.prepare("SELECT COUNT(*) AS n FROM exec_events WHERE workstream_id = ? AND ts >= ? AND kind IN ('shell','git') AND instr(target, 'npm') > 0 AND instr(target, 'test') > 0")
+      .get(ws, e0) as { n: number }).n);
+    return { n, pages: Math.min(5, Math.floor(n / 200) + 1) };
+  });
+  assert.deepEqual(pages.map((x) => x.n).sort((x, y) => x - y), [800, 800, 1_200, 1_200]);
+  for (const s of stoppers) {
+    const last = (b.db.prepare("SELECT MAX(ts) AS ts FROM exec_events WHERE session_id = ? AND kind = 'file_edit'").get(s.session_id) as { ts: number }).ts;
+    assert.equal(last, e0, "the edit made here is the session's last, so every shell result above comes after it");
+  }
+  let t = now;
+  let held = 0;
+  const stop = timeCalls(500, 50, (i) => {
+    const s = stoppers[i % stoppers.length];
+    const input = parseHookInput("claude", "Stop", { session_id: s.session_id, cwd: s.cwd, stop_hook_active: false }, new Map())!;
+    const out = handleHook(b.db, b.home, input, t);
+    if (/"decision":"block"/.test(out.stdout)) held++;
+  }, (i) => {
+    // Outside the timing: a new stop sequence, so each stop is a first bounce that reads the whole evidence again. Then a
+    // WAL checkpoint, as in the Stop bench above: each stop's commit writes about 8 WAL pages, so without it about 4 of
+    // the 500 timed stops would also copy 1,000 pages back into the database file. Any hook's commit pays that once per
+    // 1,000 written pages whatever it did; the timing measures the stop and its paged gate read.
+    t += 50;
+    resetGate(b.db, stoppers[i % stoppers.length].session_id);
+    b.db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+  });
+  console.log(`[bench] handleHook Stop, gate over candidate pages (${pages.map((x) => `${x.n} candidates, ${x.pages} pages`).join("; ")}): ${fmt(stop)}; ${held} of 550 stops held by the gate`);
+  console.log(`[bench] load average: ${os.loadavg().map((x) => x.toFixed(1)).join(" ")} on ${os.availableParallelism()} CPUs`);
+  assert.equal(held, 550, "every stop read its candidate pages and found no passing run");
+  assert.ok(pct(stop, 99) < 5 * SLACK, `Stop with the gate at its page cap p99 ${pct(stop, 99).toFixed(3)} ms`);
+});
+
+test("2,000 shell results with output: the outbound ledger plus the pending-check hook add p99 under 1 ms", () => {
+  const b = seeded();
+  benchLanes(b);
+  const now = NOW + 9 * HOUR;
+  const commands = [
+    "npm test", "git push origin lane/bench-1", "gh pr create --title synthetic --body synthetic", "curl -X POST https://hooks.example.test/synthetic -d @payload.json",
+    "npm run build", "pytest -x",
+  ];
+  const output = "synthetic output line\n".repeat(40);
+  let t = now;
+  const ev = (i: number, tag: string): ExecEventInput => {
+    const s = b.sessions[i % b.sessions.length];
+    return { ts: t, session_id: s.session_id, harness: s.harness, repo_root: s.repo_root, git_branch: s.git_branch, cwd: s.cwd, kind: "shell", target: commands[i % commands.length], status: i % 5 ? "ok" : "error", output, call_id: `synthetic-${tag}-${i}` };
+  };
+  // The hooks run inside ingestEvent's transaction (under a savepoint), whose commit the ingest pays once whatever
+  // they do: each timed pair runs inside an open transaction too, committed outside the timing.
+  const commit = () => {
+    if (b.db.isTransaction) b.db.exec("COMMIT");
+  };
+  const pair = (tag: string) => (i: number): number => {
+    const e = ev(i, tag);
+    const s = b.sessions[i % b.sessions.length];
+    const n = afterIngestLedger(b.db, e, { ts: t, mission_id: s.mission_id, cwd: s.cwd });
+    afterVerifyIngest(b.db, { session_id: s.session_id, workstream_id: workstreamId(s.repo_root, s.git_branch), event_id: i + 1, kind: "shell", status: e.status, ts: t }, t);
+    return n;
+  };
+  const step = () => {
+    commit();
+    t += 50;
+    b.db.exec("BEGIN IMMEDIATE");
+  };
+  // No stop waiting on a check (the usual case): the ledger's work per outbound call and one indexed read.
+  b.db.prepare("UPDATE sessions SET proof_gate_state = NULL, proof_gate_at = NULL WHERE proof_gate_state = 'pending'").run();
+  let recorded = 0;
+  const plain = pair("ledger");
+  const hooks = timeCalls(2_000, 200, (i) => void (recorded += plain(i)), step);
+  commit();
+  // For the record (not a limit): the same results while a stop of each repository and harness waits on its check
+  // (each result in that workstream reads the waiting session's evidence again until the check settles it).
+  const waiting = b.sessions.filter((x, i) => b.sessions.findIndex((y) => y.repo_root === x.repo_root && y.flavor === x.flavor) === i);
+  for (const s of waiting) b.db.prepare("UPDATE sessions SET proof_gate_state = 'pending', proof_gate_at = ? WHERE session_id = ?").run(t, s.session_id);
+  const pend = pair("pending");
+  const withPending = timeCalls(400, 40, (i) => void pend(i), step);
+  commit();
+  // The whole ingest of the same kind of result, for the record (the hooks run inside it, under a savepoint).
+  const whole = timeCalls(2_000, 200, (i) => void ingestEvent(b.db, ev(10_000 + i, "ingest"), (t += 50)));
+  console.log(`[bench] afterIngestLedger + afterVerifyIngest, no stop waiting: ${fmt(hooks)}; ${recorded} outbound calls recorded`);
+  console.log(`[bench] the same while ${waiting.length} stops (one per repository and harness) wait on a check: ${fmt(withPending)}`);
+  console.log(`[bench] ingestEvent shell with output (hooks included): ${fmt(whole)}`);
+  assert.ok(recorded >= 1_000, `the ledger recorded the outbound calls (${recorded})`);
+  assert.ok(pct(hooks, 99) < 1 * SLACK, `ledger plus verify hooks p99 ${pct(hooks, 99).toFixed(3)} ms`);
 });

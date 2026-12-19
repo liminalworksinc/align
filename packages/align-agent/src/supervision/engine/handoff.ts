@@ -2,7 +2,8 @@
 // the repository's files, capped at 2,400 bytes of JSON and 2,200 characters of Markdown.
 //
 // Four sections, kept apart so a model can tell them apart:
-//   constraints      locks and switches the person set (scope mode, Mission Pass, a call, boundaries, lanes)
+//   constraints      locks and switches the person set (scope mode, Mission Pass, a call, boundaries, lanes), and
+//                    the mission's check command with who chose it (verifySourceLabel after the proof check)
 //   source_verified  what Align saw happen: HEAD, commits, the last check, edited files, sends and pushes
 //   unresolved       what is still open: failing spans, shared files, thrashing files, questions, dispatches
 //   agent_reported   what the agents themselves said (objective, latest replies): never verified
@@ -12,22 +13,26 @@
 // HANDOFF_DIRECTIVE.
 //
 // This module is the only writer of handoff_packets (D13). Builds are read-only, run no child process and touch no
-// network. Hooks never build a packet (D2): align-d's refresh loop does, and the hook only reads the stored one.
+// network. Hooks never build a packet (D2): align-d's refresh loop does, and the hook only reads the stored one. The
+// Proof Gate's pass path (PR 4) marks a stored packet's last passing check through markSourceVerified.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import type { Db } from "../db/open.ts";
 import { stmt, tx } from "../db/open.ts";
 import { foldLookAlikes } from "../confusables.ts";
-import { scrubText } from "../scrub.ts";
+import { SCRUB_PREFIX_CHARS, scrubText } from "../scrub.ts";
+import { redactSecrets, stripUnsafeText } from "./text-checks.ts";
 import { DAY, iso, type ResolvedWindow } from "../time.ts";
 import { neutralizeEnvelopeTags, untrusted } from "../untrusted.ts";
 import { branchSha, gitCommonDirFor, gitDirFor, headSha, resolveRepo, workstreamId } from "../workstream.ts";
+import { LIST_ACTIONS_MAX, listActions } from "./actions.ts";
 import { harnessLabel } from "./mailbox.ts";
 import type { ProofVerifier } from "./confirm.ts";
 import { getMission, MISSION_ID, repoMissionKey, touchMission, type MissionRow } from "./missions.ts";
 import { dbProofVerifier, missionConstraints, type ModeName } from "./modes.ts";
 import { latestOutcome, verificationFor, type Where } from "./status.ts";
+import { effectiveVerifySource, verifySourceLabel } from "./verify-gate.ts";
 
 export const PACKET_JSON_MAX_BYTES = 2400;
 export const PACKET_MD_MAX_CHARS = 2200;
@@ -50,8 +55,13 @@ export interface HandoffPacketV1 {
     on_a_call: boolean | null;
     /** permanent_boundaries kinds, max 6 */
     boundaries: string[];
-    /** max 3 */
+    /** live lanes (active or verified), max 3 */
     lanes: { name: string; leases: string[]; port: string | null }[];
+    /**
+     * The mission's check command and who chose it, after the person's proof is checked (checkSourceFor). Left out
+     * when the mission has no check command, so packets of missions without one keep their bytes.
+     */
+    check?: { command: string; source: CheckSource } | null;
   };
   source_verified: {
     /** short sha read from refs or packed-refs */
@@ -78,6 +88,13 @@ export interface HandoffPacketV1 {
     summaries: { harness: string; at: string; text: string }[];
   };
 }
+
+/**
+ * Who chose a mission's check command, as a packet says it: verifySourceLabel of the effective source, with "chosen by
+ * you" read as "chosen by the person", because an agent reads the packet.
+ */
+export type CheckSource = "chosen by the person" | "chosen by an agent" | "from the repository file";
+const CHECK_SOURCES: ReadonlySet<string> = new Set<CheckSource>(["chosen by the person", "chosen by an agent", "from the repository file"]);
 
 export interface BuiltPacket {
   packet: HandoffPacketV1;
@@ -241,13 +258,14 @@ export function unbracket(text: string): string {
 }
 
 /**
- * A packet string: scrubbed for secrets, home paths as ~, control characters and runs of space folded, em and en
+ * A packet string: scrubbed for secrets (redactSecrets: the scrub.ts patterns plus webhook URLs, bot tokens and
+ * provider keys, the set the ledger uses, since a packet moves between providers), home paths as ~, control characters and runs of space folded, em and en
  * dashes replaced, envelope tags neutralized the way untrusted() does it, Align's own headers defused, clipped to
  * `max` code points.
  */
 function plain(s: unknown, max: number, home: string): string {
   if (s == null) return "";
-  let t = homeless(scrubText(String(s)), home);
+  let t = homeless(redactSecrets(stripUnsafeText(String(s), false)), home);
   t = t.replace(CONTROL, " ").replace(/\s*\u2014\s*/g, " - ").replace(/\u2013/g, "-").replace(/\s+/g, " ").trim();
   t = defuseHeaders(neutralizeEnvelopeTags(t));
   return clip(t, max);
@@ -428,7 +446,7 @@ function constraintsFor(db: Db, m: { mission_id: string; repo_root: string | nul
   const boundaries = (c?.boundaries ?? []).slice(0, 6).map((k) => token(k)).filter(Boolean);
   const passUntil = c?.pass_until ?? null;
   const lanes = tolerant(() =>
-    (stmt(db, "SELECT lane_id, leased_globs_json, port_start, port_end FROM lanes WHERE mission_id = ? AND status = 'active' ORDER BY created_at DESC LIMIT 3").all(m.mission_id) as
+    (stmt(db, "SELECT lane_id, leased_globs_json, port_start, port_end FROM lanes WHERE mission_id = ? AND status IN ('active','verified') ORDER BY created_at DESC LIMIT 3").all(m.mission_id) as
       { lane_id: string; leased_globs_json: string | null; port_start: number | null; port_end: number | null }[])
       .map((r) => {
         let globs: unknown = [];
@@ -441,7 +459,29 @@ function constraintsFor(db: Db, m: { mission_id: string; repo_root: string | nul
         const port = r.port_start != null && r.port_end != null ? `${Number(r.port_start)}-${Number(r.port_end)}` : null;
         return { name: ident(String(r.lane_id).replace(/^ln_/, ""), 50, home), leases, port };
       }), [] as HandoffPacketV1["constraints"]["lanes"]);
-  return { scope_mode: scope, mission_pass_until: passUntil != null && passUntil > now ? iso(passUntil) : null, on_a_call: onCall, boundaries, lanes };
+  const check = checkSourceFor(db, m.mission_id, verifier, home);
+  return {
+    scope_mode: scope, mission_pass_until: passUntil != null && passUntil > now ? iso(passUntil) : null, on_a_call: onCall, boundaries, lanes,
+    ...(check ? { check } : {}),
+  };
+}
+
+/**
+ * The mission's check command (clipped, ~ paths) and who chose it, after the person's proof is checked
+ * (verify-gate.ts effectiveVerifySource: a person's command whose proof does not verify reads as chosen by an agent).
+ * Null when the mission has none, or on a ledger from before PR 4 (no verify_cmd_set_by column).
+ */
+export function checkSourceFor(db: Db, mission_id: string, verifier: ProofVerifier, home: string = packetHome()): { command: string; source: CheckSource } | null {
+  return tolerant(() => {
+    const row = stmt(db, "SELECT mission_id, verify_cmd, verify_cmd_set_by, verify_cmd_proof_id FROM missions WHERE mission_id = ?").get(mission_id) as
+      | { mission_id: string; verify_cmd: string | null; verify_cmd_set_by: string | null; verify_cmd_proof_id: string | null }
+      | undefined;
+    if (!row) return null;
+    const label = verifySourceLabel(effectiveVerifySource(db, row, verifier));
+    const command = plain(row.verify_cmd ?? "", 80, home);
+    if (!label || !command) return null;
+    return { command, source: label === "chosen by you" ? "chosen by the person" : label };
+  }, null);
 }
 
 interface MilestoneLike {
@@ -478,16 +518,15 @@ function lastCheckFor(db: Db, w: Where, win: ResolvedWindow, now: number, home: 
   const v = verificationFor(db, w, win, now);
   const lc = v.last_check;
   if (!lc) return { state: v.state, last_check: null };
-  const out = latestOutcome(db, w, win, lc);
-  let tail = out.tail;
-  if (!tail) {
-    // PR 4 stores a check's own tail on its event (exec_events.verify_tail); the last two lines are enough here.
-    tail = tolerant(() => {
-      const r = stmt(db, `SELECT verify_tail FROM exec_events WHERE ${w.sql} AND is_verify = 1 AND ts = ? AND verify_tail IS NOT NULL ORDER BY event_id DESC LIMIT 1`)
-        .get(...w.args, lc.at) as { verify_tail: string | null } | undefined;
-      return r?.verify_tail ? r.verify_tail.split(/\r?\n/).filter((l) => l.trim()).slice(-2).join(" | ") : null;
-    }, null);
-  }
+  // The check's own output first (PR 4 task 10): ingest stores the scrubbed tail of every check run on its event
+  // (exec_events.verify_tail); the last two lines are enough here. A run recorded before PR 4 has none, and its span's
+  // outcome_tail (the newest output of the span the check ran in) is read instead.
+  let tail: string | null = tolerant(() => {
+    const r = stmt(db, `SELECT verify_tail FROM exec_events WHERE ${w.sql} AND is_verify = 1 AND ts = ? AND verify_tail IS NOT NULL ORDER BY event_id DESC LIMIT 1`)
+      .get(...w.args, lc.at) as { verify_tail: string | null } | undefined;
+    return r?.verify_tail ? r.verify_tail.split(/\r?\n/).filter((l) => l.trim()).slice(-2).join(" | ") || null : null;
+  }, null);
+  if (!tail) tail = latestOutcome(db, w, win, lc).tail;
   return {
     state: v.state,
     last_check: {
@@ -512,10 +551,15 @@ function filesFor(db: Db, w: Where, win: ResolvedWindow, home: string): HandoffP
   }));
 }
 
+/**
+ * The mission's newest three ledger rows of the window (engine/actions.ts listActions, PR 4 task 10). listActions has
+ * no end time, so rows after the window are read and dropped here (up to LIST_ACTIONS_MAX of them).
+ */
 function receiptsFor(db: Db, mission_id: string, win: ResolvedWindow, home: string): HandoffPacketV1["source_verified"]["receipts"] {
   return tolerant(() =>
-    (stmt(db, "SELECT channel, recipient_or_target, status, ts FROM external_actions WHERE mission_id = ? AND ts >= ? ORDER BY ts DESC LIMIT 3").all(mission_id, win.from) as
-      { channel: string; recipient_or_target: string; status: string; ts: number }[])
+    listActions(db, { mission_id, since: win.from, limit: LIST_ACTIONS_MAX })
+      .filter((r) => r.ts < win.to)
+      .slice(0, 3)
       .map((r) => ({ channel: token(r.channel), to: ident(r.recipient_or_target, 60, home), status: token(r.status), at: iso(r.ts)! })), []);
 }
 
@@ -684,7 +728,9 @@ export function collectPacket(
  */
 export function packetJson(p: HandoffPacketV1): string {
   const raw = JSON.stringify(p);
-  const second = scrubText(raw);
+  // redactSecrets reads at most SCRUB_PREFIX_CHARS; a longer packet gets the scrub.ts pass (its strings were redacted
+  // when they were read, plain()).
+  const second = raw.length <= SCRUB_PREFIX_CHARS ? redactSecrets(raw) : scrubText(raw);
   if (second === raw) return raw;
   try {
     JSON.parse(second);
@@ -729,12 +775,16 @@ export function renderMarkdown(p: HandoffPacketV1, home: string = packetHome()):
     const leases = (l.leases ?? []).map((g) => ident(g, 60, home)).filter(Boolean);
     return `${ident(l.name, 50, home)}${leases.length ? ` (${leases.join(", ")})` : ""}${l.port ? `, ports ${token(l.port)}` : ""}`;
   });
+  // A check command is shown only with a source Align names (a hand-built packet may carry anything else).
+  const checkCmd = c.check && CHECK_SOURCES.has(String(c.check.source)) ? plain(c.check.command, 80, home) : "";
   lines.push(
     `Constraints: ${c.scope_mode ? `scope mode ${words(token(c.scope_mode))}` : "no scope mode"}; `
       + `${c.mission_pass_until ? `Mission Pass until ${timeOf(c.mission_pass_until, asOf)} UTC` : "no Mission Pass"}; `
       + `${c.on_a_call == null ? "call state unknown" : c.on_a_call ? "on a call" : "not on a call"}; `
       + `${c.boundaries?.length ? `boundaries: ${c.boundaries.map((b) => words(token(b))).join(", ")}` : "no boundaries"}; `
-      + `${lanes.length ? `${plural(lanes.length, "lane")}, named in the repo_and_logs block` : "no lanes"}.`,
+      + `${lanes.length ? `${plural(lanes.length, "lane")}, named in the repo_and_logs block` : "no lanes"}`
+      // Who chose the check command is Align's own label (one of CHECK_SOURCES); the command is in the repo_and_logs block.
+      + `${checkCmd ? `; check command ${c.check!.source}, in the repo_and_logs block` : ""}.`,
   );
 
   lines.push("Checked by Align from the repo and logs:");
@@ -766,6 +816,7 @@ export function renderMarkdown(p: HandoffPacketV1, home: string = packetHome()):
 
   const logs: string[] = [`Mission: ${title}${repo ? ` in ${repo}` : ""}${branch && !title.includes(branch) ? `, branch ${branch}` : ""}`];
   if (lanes.length) logs.push(`Lanes: ${lanes.join("; ")}`);
+  if (checkCmd) logs.push(`Check command: ${checkCmd}`);
   if (receipts.length) logs.push(`Sends and pushes to: ${receipts.map((r) => `${words(token(r.channel))} to ${ident(r.to, 60, home)}`).join("; ")}`);
   if (commits.length) logs.push(`Commits: ${commits.map((x) => `${token(x.sha, 12)} ${x.subject}`).join("; ")}`);
   if (files.length) logs.push(`Edited files, newest first: ${files.map((f) => `${identPath(f.path, 160, home)}${f.by?.length ? ` (${f.by.map((h) => token(h)).join(", ")})` : ""}`).join("; ")}`);
@@ -786,7 +837,7 @@ export function renderMarkdown(p: HandoffPacketV1, home: string = packetHome()):
   // after it for the value: the envelope would be left open with Align's directive inside it.
   // Dashes are replaced per line too, so the space folding around an em dash never joins a line to a closing tag.
   const second = (xs: string[]): string =>
-    xs.map((l) => scrubText(homeless(l, home)).replace(/[^\S\n]*\u2014[^\S\n]*/g, " - ").replace(/\u2013/g, "-")).join("\n");
+    xs.map((l) => redactSecrets(homeless(l, home)).replace(/[^\S\n]*\u2014[^\S\n]*/g, " - ").replace(/\u2013/g, "-")).join("\n");
   const body = [second(lines), untrusted("repo_and_logs", `\n${second(logs)}\n`), untrusted("agent_reported", `\n${second(agent)}\n`)].join("\n");
   return `${body}\n${HANDOFF_DIRECTIVE}`;
 }
@@ -850,6 +901,10 @@ const STEPS: readonly (readonly [string, (p: HandoffPacketV1) => void])[] = [
       lc.tail = null;
       lc.command = lc.command == null ? null : clip(lc.command, 40);
     }
+  }],
+  ["check command to 40", (p) => {
+    const c = p.constraints.check;
+    if (c) c.command = clip(c.command, 40);
   }],
   ["no objective", (p) => void (p.agent_reported.objective = null)],
   ["open items to 40", (p) => {
@@ -976,6 +1031,24 @@ export function packetOutOfDate(db: Db, p: StoredPacket): boolean {
 export function markPacketDirty(db: Db, mission_id: string, now: number): boolean {
   if (!MISSION_ID.test(mission_id)) return false;
   return Number(stmt(db, "UPDATE handoff_packets SET dirty = 1 WHERE packet_key = ? AND dirty = 0 AND updated_at <= ?").run(packetKey(mission_id), now).changes) > 0;
+}
+
+/**
+ * Contract C2.3 (PR 4): record that the mission's check command passed (the Proof Gate's pass path, verify-gate.ts).
+ * Sets the stored packet's verified_at to `at` (the passing run's time) and verify_event_id to its exec_events row, and
+ * marks the packet dirty so the refresh loop rebuilds its source_verified section from the ledger. Only moves forward:
+ * an older run, or the run already recorded, changes nothing. A mission with no stored packet has nothing to mark
+ * (hooks never build a packet, D2; the next build reads the check from exec_events). `command` is the check as the gate
+ * showed it; the table has no column for it, so it is not stored. Returns whether a row changed.
+ */
+export function markSourceVerified(db: Db, mission_id: string, v: { command: string; at: number; event_id: number }): boolean {
+  if (typeof mission_id !== "string" || !MISSION_ID.test(mission_id)) return false;
+  if (!v || !Number.isFinite(v.at) || !Number.isInteger(v.event_id)) return false;
+  return Number(
+    stmt(db, `UPDATE handoff_packets SET verified_at = ?, verify_event_id = ?, dirty = 1
+      WHERE packet_key = ? AND (verified_at IS NULL OR verified_at < ? OR (verified_at = ? AND (verify_event_id IS NULL OR verify_event_id < ?)))`)
+      .run(Math.floor(v.at), v.event_id, packetKey(mission_id), Math.floor(v.at), Math.floor(v.at), v.event_id).changes,
+  ) > 0;
 }
 
 /**

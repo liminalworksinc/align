@@ -129,7 +129,7 @@ function defaultIsFile(p: string): boolean {
  * per upper-case name, then drop undefined values), so the lookup here reads that same one. Reading another spelling
  * would pick a git.exe from folders the child never sees.
  */
-function win32PathOf(env: NodeJS.ProcessEnv): string {
+export function win32PathOf(env: NodeJS.ProcessEnv): string {
   const keys: string[] = [];
   for (const k in env) if (k.toUpperCase() === "PATH") keys.push(k);
   if (!keys.length) return "";
@@ -138,7 +138,7 @@ function win32PathOf(env: NodeJS.ProcessEnv): string {
 }
 
 /** An absolute win32 folder: a drive root (C:\ or C:/) or a UNC share (\\server\share). Never "", "." or a relative one. */
-const WIN32_ABS_DIR = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/;
+export const WIN32_ABS_DIR = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/;
 
 /**
  * The program win32 should start for `file`: a name with a folder in it as given; otherwise <name>.exe (or the name, when

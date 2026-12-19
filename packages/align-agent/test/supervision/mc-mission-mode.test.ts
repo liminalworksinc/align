@@ -16,7 +16,7 @@ import { openDb, openDbReadOnly } from "../../src/supervision/db/open.ts";
 import { pruneMissionControl } from "../../src/supervision/engine/compactor.ts";
 import { bindConfirmation, recordConfirmation, relaxWhat, REVOKED_PREFIX, v3ApprovalPort, v3ProofVerifier, windowsOverrideText, type RelaxRequest } from "../../src/supervision/engine/confirm.ts";
 import { missionModeCheck, startLockWatch } from "../../src/supervision/engine/lock-watch.ts";
-import { inspectUnified, installUnified, mcpProfileStatus } from "../../src/supervision/install/unified.ts";
+import { inspectUnified, installedServiceWake, installUnified, mcpProfileStatus } from "../../src/supervision/install/unified.ts";
 import { mcCommand } from "../../src/supervision/mc-cli.ts";
 import { McStop, PERSON_ONLY_HINT, personOnlyText, personPresentIn, requirePersonFor } from "../../src/supervision/mc-person.ts";
 import { missionCommand, type MissionWriter } from "../../src/supervision/mission-cli.ts";
@@ -25,6 +25,7 @@ import {
   readMissionMode, setMissionMode, setMissionModeCheck, spawnAllowed,
 } from "../../src/supervision/mission-mode.ts";
 import { writeAtomic } from "../../src/supervision/install/fsx.ts";
+import { SPAWN_NEEDS_PUSH_TEXT } from "../../src/supervision/engine/dispatch.ts";
 import { assertNoShimRun, mcChildEnv } from "./mc-support/no-network.ts";
 import { MC_T0, fakeApprovalPort, fakeVerifier, type FakeApprovalPort } from "./mc-support/fixtures.ts";
 import { softwareHelper } from "./v3-support/software-helper.ts";
@@ -72,7 +73,7 @@ interface Fixture {
 }
 
 /** A synthetic machine: every coding app Align registers MCP with, plus one stdio and one HTTP custom adapter. */
-async function installed(before?: (sup: string) => void): Promise<Fixture & { lines: string[] }> {
+async function installed(before?: (sup: string) => void, o: { wake?: boolean } = {}): Promise<Fixture & { lines: string[] }> {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "align-mc-mission-")));
   const home = path.join(root, "home");
   const sup = path.join(home, ".align-local");
@@ -116,7 +117,7 @@ async function installed(before?: (sup: string) => void): Promise<Fixture & { li
   fs.writeFileSync(path.join(dist, "supervision", "daemon.js"), "// synthetic runtime\n");
   before?.(sup);
   const lines = await installUnified(sup, env, dist, {
-    mcp: true, start: false, guardrails: false, steering: false, wake: false, workspaceHome: path.join(home, ".align"), ingress: { proxy: false, otlp: false },
+    mcp: true, start: false, guardrails: false, steering: false, wake: o.wake === true, workspaceHome: path.join(home, ".align"), ingress: { proxy: false, otlp: false },
   });
   return { root, env, sup, files, lines };
 }
@@ -669,7 +670,9 @@ test("usage: later subcommands, extra words and unknown options exit 2", async (
   const env = { ALIGN_HOME: path.join(os.tmpdir(), "align-mc-mission-never-created") };
   for (const argv of [
     [], ["archive"], ["show"], ["show", "--json"], ["list", "--bogus"], ["list", "extra"], ["list", "--all", "--all"], ["archive", "ms_0000000000000000", "--json"],
-    ["pass"], ["failover"], ["enable", "--allow-spawn"], ["status", "--json"], ["bogus"],
+    // --allow-spawn arrived in PR 4: it is accepted once, by enable only.
+    ["pass"], ["failover"], ["enable", "--allow-spawn", "--allow-spawn"], ["disable", "--allow-spawn"], ["status", "--allow-spawn"], ["enable", "--spawn"],
+    ["status", "--json"], ["bogus"],
   ]) {
     const r = io();
     assert.equal(await missionCommand(argv, env, { personPresent: true, io: r.io }), 2, argv.join(" "));
@@ -828,10 +831,39 @@ test("routed: node src/cli.ts mission status reads the supervision home and neve
   assertNoShimRun();
 });
 
-test("mcCommand: the registry names the ten commands and an unknown name exits 2 without loading any", async () => {
+test("mcCommand: the registry names the eleven commands and an unknown name exits 2 without loading any", async () => {
   const { MC_COMMANDS } = await import("../../src/supervision/mc-cli.ts");
-  assert.deepEqual([...MC_COMMANDS].sort(), ["approve-action", "audit", "boundary", "clean", "deny-action", "fleet", "focus", "handoff", "mission", "mode"]);
+  assert.deepEqual([...MC_COMMANDS].sort(), ["approve-action", "audit", "boundary", "clean", "deny-action", "fleet", "focus", "handoff", "lane", "mission", "mode"]);
+  // `sent` is routed by mcCommand (the ledger view, PR 4) but is not in the registry: src/cli.ts sends it there only
+  // with a ledger flag (sentLedgerFlags), and plain `align sent` stays the v3 receipt.
+  assert.equal(MC_COMMANDS.has("sent"), false);
   const r = io();
-  assert.equal(await mcCommand("sent", [], {}, r.io), 2);
-  assert.equal(r.o.err, 'align: unknown command "sent"\n');
+  assert.equal(await mcCommand("receipt", [], {}, r.io), 2);
+  assert.equal(r.o.err, 'align: unknown command "receipt"\n');
+});
+
+test("mission enable --allow-spawn and status read the installed align-d's command line: installed without active push, they say Align starts no worker and how to turn push on", async (t) => {
+  const off = await installed();
+  t.after(() => fs.rmSync(off.root, { recursive: true, force: true }));
+  assert.equal(installedServiceWake(off.sup), false);
+  const p = person();
+  const out: string[] = [];
+  const io = { out: (s: string) => void out.push(s), err: (s: string) => void out.push(s) };
+  assert.equal(await asTerminal(() => missionCommand(["enable", "--allow-spawn"], off.env, { ...p.deps, io })), 0, out.join(""));
+  assert.ok(out.join("").startsWith(`Mission mode is on, and Align may start worker sessions in new lanes.\n${SPAWN_NEEDS_PUSH_TEXT}\n`), out.join(""));
+  out.length = 0;
+  assert.equal(await missionCommand(["status"], off.env, { verifier: p.deps.verifier, io }), 0);
+  assert.ok(out.join("").includes(`\nStarting worker sessions: allowed. Align may start a worker in a new lane when no open session can take a task.\n${SPAWN_NEEDS_PUSH_TEXT}\n`), out.join(""));
+  // Installed with active push (--wake on align-d's command line): the line says only that spawning is allowed.
+  const on = await installed(undefined, { wake: true });
+  t.after(() => fs.rmSync(on.root, { recursive: true, force: true }));
+  assert.equal(installedServiceWake(on.sup), true);
+  const q = person();
+  out.length = 0;
+  assert.equal(await asTerminal(() => missionCommand(["enable", "--allow-spawn"], on.env, { ...q.deps, io })), 0, out.join(""));
+  assert.ok(out.join("").startsWith("Mission mode is on, and Align may start worker sessions in new lanes.\n"), out.join(""));
+  assert.ok(!out.join("").includes("active push"), out.join(""));
+  // No install record: not known.
+  assert.equal(installedServiceWake(path.join(off.root, "no-such-home")), null);
+  assertNoShimRun();
 });

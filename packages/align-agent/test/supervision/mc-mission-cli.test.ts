@@ -14,18 +14,22 @@ import { commandHelp } from "../../src/commands/common.ts";
 import { auditCommand } from "../../src/supervision/audit-cli.ts";
 import { openDb, type Db } from "../../src/supervision/db/open.ts";
 import { confirmationCovers, KEY_WITHOUT_PASSPHRASE_TEXT, relaxWhat, v3ApprovalPort, v3ProofVerifier } from "../../src/supervision/engine/confirm.ts";
+import { missionModeCheck } from "../../src/supervision/engine/lock-watch.ts";
 import { HANDOFF_HEADER, PACKET_JSON_MAX_BYTES, readPacket } from "../../src/supervision/engine/handoff.ts";
 import { steer } from "../../src/supervision/engine/mailbox.ts";
 import { clearMissionCaches, ensureMission, getMission } from "../../src/supervision/engine/missions.ts";
 import { mcCommand } from "../../src/supervision/mc-cli.ts";
 import { handoffCommand, missionCommand, UNKNOWN_MISSION, type MissionDeps } from "../../src/supervision/mission-cli.ts";
+import { SPAWN_NEEDS_PUSH_TEXT, SPAWN_PUSH_STEPS_TEXT } from "../../src/supervision/engine/dispatch.ts";
 import { McStop } from "../../src/supervision/mc-person.ts";
-import { clearMissionModeCache, MISSION_ENABLE_COMMAND, missionEnableSha256, missionEnableTarget, readMissionMode } from "../../src/supervision/mission-mode.ts";
+import {
+  clearMissionModeCache, MISSION_ENABLE_COMMAND, missionEnabled, missionEnableSha256, missionEnableTarget, missionModeFile, readMissionMode, setMissionModeCheck, spawnAllowed,
+} from "../../src/supervision/mission-mode.ts";
 import { clipboardHint, type ClipboardAdapter } from "../../src/supervision/platform/clipboard.ts";
 import { rebuildRollups } from "../../src/supervision/engine/rollup.ts";
 import { priceSpend } from "../../src/supervision/spend/record.ts";
 import { clearCommonDirCache, clearRepoCache } from "../../src/supervision/workstream.ts";
-import { fakeWorktreeRepo, MC_T0, seedEvent, seedSession } from "./mc-support/fixtures.ts";
+import { fakeApprovalPort, fakeVerifier, fakeWorktreeRepo, MC_T0, seedEvent, seedSession } from "./mc-support/fixtures.ts";
 import { terminalKeyHelper } from "./mc-support/approval-key.ts";
 import { assertNoShimRun, mcChildEnv } from "./mc-support/no-network.ts";
 
@@ -623,5 +627,102 @@ test("mission enable on Linux: no key and no --allow-software-key is refused wit
     clearMissionModeCache();
   }
   assert.equal(fs.existsSync(path.join(sup, "v3")), false, "the key lives in approvals/, never v3/");
+  assertNoShimRun();
+});
+
+/** The spawn note when Align cannot tell whether align-d runs with --wake: the same steps as SPAWN_NEEDS_PUSH_TEXT. */
+const NOT_KNOWN_PUSH = ` It does so only while Align's background service runs with --wake, and Align cannot tell whether it does. ${SPAWN_PUSH_STEPS_TEXT} With no service at all: run align supervise up --wake, or align supervise install --wake.`;
+
+test("mission enable --allow-spawn: one window for the spawning switch; allow_spawn and the proof are written; status says so; align-d reads a hand-set allow_spawn as off", async (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "align-mc-mission-spawn-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const sup = path.join(root, "sup");
+  const env: NodeJS.ProcessEnv = { HOME: path.join(root, "home"), ALIGN_HOME: sup };
+  const now = () => NOW;
+  const verifier = fakeVerifier();
+  const target = missionEnableTarget(sup);
+  // Each enable at its own time: align-d takes the newest decision as the switch's proof.
+  const enable = async (argv: string[], at = NOW) => {
+    const port = fakeApprovalPort({ now: () => at });
+    const r = io();
+    const code = await asTerminal(() => missionCommand(argv, env, { personPresent: true, approvalPort: port, verifier, now: () => at, clock: () => at, io: r.io }));
+    return { code, port, ...r.o };
+  };
+  // Not from an agent: refused before any window, nothing written.
+  const agent = io();
+  await assert.rejects(missionCommand(["enable", "--allow-spawn"], env, { personPresent: false, approvalPort: fakeApprovalPort({ now }), verifier, now, io: agent.io }), McStop);
+  assert.equal(readMissionMode(sup), null);
+  // As the person: one window, for the spawning switch of this home.
+  const on = await enable(["enable", "--allow-spawn"]);
+  assert.equal(on.code, 0, on.err);
+  assert.ok(on.out.startsWith(`Mission mode is on, and Align may start worker sessions in new lanes.${NOT_KNOWN_PUSH}\n`), on.out);
+  assert.equal(on.port.requests.length, 1);
+  assert.equal(on.port.requests[0].what, relaxWhat("cli_override", { command: MISSION_ENABLE_COMMAND, target, sha256: missionEnableSha256(true) }));
+  assert.match(on.port.requests[0].statement, /start worker sessions/);
+  const mode = readMissionMode(sup)!;
+  assert.deepEqual([mode.enabled, mode.allow_spawn], [true, true]);
+  assert.match(mode.proof_id ?? "", /^hc_[0-9a-f]{16}$/);
+  // Status: spawning allowed, with the other condition said: align-d must run with active push on. No install here,
+  // so whether it does is not known.
+  const status = io();
+  assert.equal(await missionCommand(["status"], env, { verifier, now, io: status.io }), 0);
+  assert.ok(status.o.out.includes(`\nStarting worker sessions: allowed. Align may start a worker in a new lane when no open session can take a task.${NOT_KNOWN_PUSH}\n`), status.o.out);
+  // An install record whose service file is gone reads as not known too (installedServiceWake null), and there
+  // align supervise install --wake alone is refused ("already installed"): the note names uninstall before it.
+  fs.mkdirSync(sup, { recursive: true });
+  fs.writeFileSync(path.join(sup, "supervise-install.json"), JSON.stringify({
+    schema: 1, home: sup, node: process.execPath, cli: path.join(sup, "unified-runtime", "cli.js"), claude: false, codex: false,
+    service: { file: path.join(root, "gone", "synthetic.plist") },
+  }), { mode: 0o600 });
+  const recorded = io();
+  assert.equal(await missionCommand(["status"], env, { verifier, now, io: recorded.io }), 0);
+  assert.ok(recorded.o.out.includes(NOT_KNOWN_PUSH), recorded.o.out);
+  const uninstallAt = recorded.o.out.indexOf("run align supervise uninstall");
+  assert.ok(uninstallAt > 0 && uninstallAt < recorded.o.out.indexOf("align supervise install --wake"), recorded.o.out);
+  fs.rmSync(path.join(sup, "supervise-install.json"));
+  // An align-d installed with active push: nothing more to say. One installed without it: Align starts none, and how to turn it on.
+  const pushOn = io();
+  assert.equal(await missionCommand(["status"], env, { verifier, now, io: pushOn.io, serviceWake: () => true }), 0);
+  assert.match(pushOn.o.out, /\nStarting worker sessions: allowed\. Align may start a worker in a new lane when no open session can take a task\.\n/);
+  const pushOff = io();
+  assert.equal(await missionCommand(["status"], env, { verifier, now, io: pushOff.io, serviceWake: () => false }), 0);
+  assert.match(pushOff.o.out, new RegExp(`\\nStarting worker sessions: allowed\\. Align may start a worker in a new lane when no open session can take a task\\.\\n${SPAWN_NEEDS_PUSH_TEXT.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\n`));
+  // align-d's check verifies the switch against the allow_spawn it holds.
+  const db = openDb(path.join(sup, "align.db"));
+  const lines: string[] = [];
+  try {
+    const check = missionModeCheck(db, sup, verifier, (l) => void lines.push(l));
+    assert.equal(check(mode, NOW), true);
+    setMissionModeCheck(sup, check);
+    clearMissionModeCache();
+    assert.equal(spawnAllowed(sup, NOW), true);
+    // Asked again without the flag: a new window for a switch without spawning, and allow_spawn false.
+    const plain = await enable(["enable"], NOW + MIN);
+    assert.equal(plain.code, 0, plain.err);
+    assert.equal(plain.port.requests.length, 1, "a switch with spawning is not taken for one without");
+    assert.equal(plain.port.requests[0].what, relaxWhat("cli_override", { command: MISSION_ENABLE_COMMAND, target, sha256: missionEnableSha256(false) }));
+    const off = readMissionMode(sup)!;
+    assert.deepEqual([off.enabled, off.allow_spawn], [true, false]);
+    assert.equal(check(off, NOW + MIN), true);
+    assert.equal(check(mode, NOW + MIN), false, "the earlier switch with spawning was superseded");
+    clearMissionModeCache();
+    assert.deepEqual([missionEnabled(sup, NOW + MIN), spawnAllowed(sup, NOW + MIN)], [true, false]);
+    const notNow = io();
+    assert.equal(await missionCommand(["status"], env, { verifier, now, io: notNow.io }), 0);
+    assert.match(notNow.o.out, /\nStarting worker sessions: not allowed\. align mission enable --allow-spawn allows it\.\n/);
+    // allow_spawn set by hand: the proof covers a switch without spawning, so align-d reads the whole switch as off.
+    const forged = { ...off, allow_spawn: true, changed_at: off.changed_at + 1 };
+    fs.writeFileSync(missionModeFile(sup), JSON.stringify(forged), { mode: 0o600 });
+    clearMissionModeCache();
+    assert.equal(readMissionMode(sup)?.allow_spawn, true, "the file says spawning is on");
+    assert.equal(check(forged, NOW + 2 * MIN), false);
+    assert.deepEqual([missionEnabled(sup, NOW + 2 * MIN), spawnAllowed(sup, NOW + 2 * MIN)], [false, false]);
+    assert.equal(lines.length, 2, "one line per switch state that does not verify (the superseded one, then the forged one)");
+    for (const l of lines) assert.match(l, /^Align: mission mode is switched on, but the switch has no approval that verifies, so Align treats it as off\./);
+  } finally {
+    setMissionModeCheck(sup, null);
+    db.close();
+    clearMissionModeCache();
+  }
   assertNoShimRun();
 });

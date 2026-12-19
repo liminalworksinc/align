@@ -33,7 +33,9 @@ const USAGE = `usage: align supervise <command>
                              manage local rules from the terminal
   steer <json>               queue a local steering message for a session or workstream
   wake <message-id>          attempt delivery of one queued message through its harness
-  control <json>             pause, resume or cancel a session's queued steering
+  control <json> [--allow-software-key]
+                             pause, resume or cancel a session's queued steering; resuming a session paused at its
+                             task budget needs a person and their approval key
   retention status           raw-event retention windows, rows per class, and where raw history is complete from
   compact                    checkpoint the write-ahead log and rewrite the database to return free space
   mcp-stdio [--harness <id>] [--profile mission]
@@ -112,6 +114,53 @@ async function confirmWhileLocked(
   } finally {
     db.close();
     verifier.close();
+  }
+}
+
+/** The approval window's question for letting a session the budget breaker paused go on (D27, D34). */
+const BUDGET_RESUME_STATEMENT =
+  "Let a worker session Align started go on after it reached its task budget? It was paused when its spending reached the budget, and it may spend more.";
+
+/**
+ * `align supervise control` with action resume, for a session the budget breaker paused (pause_origin "breaker",
+ * dispatch.ts checkBudgets): letting it go on starts paid work again, so it needs the person and their signed
+ * confirmation (D34: requirePersonFor, then cli_override budget_resume, bound to "budget_resume:<session id>"), and only
+ * then does control() lift the pause (opts.endBudget). Returns the result line, or null when the session is not held
+ * by the breaker, so the ordinary align_control path runs (and refuses anything it must). Throws McStop when the
+ * person check or the confirmation refuses, and a usage error for arguments align_control would refuse.
+ */
+async function budgetResume(home: string, env: NodeJS.ProcessEnv, args: Record<string, unknown>, deps: SuperviseDeps, allowSoftwareKey: boolean): Promise<string | null> {
+  if (args.action !== "resume" || typeof args.session_id !== "string" || !args.session_id) return null;
+  const file = layout(home).db;
+  if (!fs.existsSync(file)) return null;
+  const { openDb, stmt } = await import("./db/open.ts");
+  const db = openDb(file);
+  try {
+    const row = stmt(db, "SELECT s.status, s.pause_origin, l.reason, l.updated_at FROM sessions s LEFT JOIN latches l ON l.session_id = s.session_id WHERE s.session_id = ?")
+      .get(args.session_id) as { status: string; pause_origin: string | null; reason: string | null; updated_at: number | null } | undefined;
+    if (!row || row.status !== "paused" || row.pause_origin !== "breaker") return null;
+    const extra = Object.keys(args).filter((k) => !["session_id", "action", "reason"].includes(k));
+    if (extra.length || typeof args.reason !== "string" || !args.reason.trim() || args.reason.length > 1000) {
+      throw new Error("Usage: align supervise control '{\"session_id\":\"<id>\",\"action\":\"resume\",\"reason\":\"<why>\"}'");
+    }
+    const { bindConfirmation, confirmCli, relaxWhat, v3ApprovalPort, v3ProofVerifier } = await import("./engine/confirm.ts");
+    const { control } = await import("./engine/mailbox.ts");
+    const { McStop } = await import("./mc-person.ts");
+    const now = Date.now();
+    const verifier = v3ProofVerifier(home);
+    try {
+      const session_id = args.session_id;
+      // The pause as it is now: an approval for an earlier pause of the same session does not lift a later one.
+      const what = relaxWhat("cli_override", { command: "budget_resume", target: session_id, sha256: sha256(JSON.stringify({ session_id, reason: row.reason, paused_at: row.updated_at })) });
+      const port = deps.approvalPort ?? v3ApprovalPort(env, { allowSoftwareKey });
+      const id = await confirmCli(env, port, db, verifier, { kind: "cli_override", what, statement: BUDGET_RESUME_STATEMENT }, now);
+      if (!bindConfirmation(db, id, `budget_resume:${session_id}`, now)) throw new McStop("That approval was already used, so nothing changed.", 1, "Run the command again.");
+      return JSON.stringify(control(db, home, { session_id, action: "resume", reason: args.reason }, now, true, { endBudget: true }));
+    } finally {
+      verifier.close();
+    }
+  } finally {
+    db.close();
   }
 }
 
@@ -194,7 +243,7 @@ async function superviseCommand(argv: string[], parentEnv: NodeJS.ProcessEnv, de
   const workspaceHome = path.resolve(resolvePaths(parentEnv).alignHome);
   const ingress = { proxy: rest.includes("--proxy"), otlp: rest.includes("--otlp") };
   // --allow-software-key only matters when a lock is live and the person must confirm (Linux key set up, D34).
-  const allowSoftwareKey = (cmd === "install" || cmd === "uninstall" || cmd === "rollback-legacy") && rest.includes("--allow-software-key");
+  const allowSoftwareKey = (cmd === "install" || cmd === "uninstall" || cmd === "rollback-legacy" || cmd === "control") && rest.includes("--allow-software-key");
   if (allowSoftwareKey) rest.splice(0, rest.length, ...rest.filter((flag) => flag !== "--allow-software-key"));
   switch (cmd) {
     case "install": {
@@ -305,6 +354,14 @@ async function superviseCommand(argv: string[], parentEnv: NodeJS.ProcessEnv, de
       }
       const args: unknown = JSON.parse(rest[guardrail ? 1 : 0] ?? "{}");
       if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("Arguments must be a JSON object.");
+      // A session the budget breaker paused is resumed only by the person, with their key (D27, D34).
+      if (cmd === "control") {
+        const done = await budgetResume(lay.home, env, args as Record<string, unknown>, deps, allowSoftwareKey);
+        if (done !== null) {
+          process.stdout.write(done + "\n");
+          return 0;
+        }
+      }
       const [{ openDb }, { callTool }] = await Promise.all([import("./db/open.ts"), import("./mcp/server.ts")]);
       // A pause records who paused (sessions.paused_by): a person at their own terminal, or an agent's shell. The
       // terminal check alone is not proof of a person; it only labels the pause, and a resume of a call pause is

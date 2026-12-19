@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import type { Db } from "../db/open.ts";
 import { DAY, HOUR, MIN } from "../time.ts";
+import { expireActions } from "./actions.ts";
 import { isPollingCommand } from "./commands.ts";
 import { DEFERRED_DISPATCH_TTL_MS, SCOPE_MODE_RETENTION_MS, THRASH_NUDGE } from "./mc-thresholds.ts";
 
@@ -462,8 +463,9 @@ export function pruneStale(db: Db, now = Date.now()): { open_calls: number; wate
 export const RESOURCES_SNAPSHOTS_KEPT = 96;
 
 /**
- * Housekeeping for the Mission Control tables, one DELETE per rule; returns what each rule removed. Kept apart from
- * pruneStale so that function's return shape stays as callers read it.
+ * Housekeeping for the Mission Control tables, one DELETE per rule; returns what each rule removed (and, for
+ * external_actions_expired, how many ledger rows it marked expired). Kept apart from pruneStale so that function's
+ * return shape stays as callers read it.
  * - audit_snapshots: 'resources' keeps the newest 96; 'day:*' rows go after 400 days; any other window after 30 days;
  * - scope_modes: rows that ended (inactive, ended, or past their own end time) more than 90 days ago;
  * - notifications: sent, suppressed or failed, created more than 30 days ago;
@@ -477,10 +479,18 @@ export const RESOURCES_SNAPSHOTS_KEPT = 96;
  * - dispatches (PR 2): finished ones whose last change is more than 30 days old: delivered, linked, spawn_failed, and
  *   spawn_deferred (past DEFERRED_DISPATCH_TTL_MS by then); also queued ones whose mailbox message is no longer
  *   pending (it expired or was cancelled: a message lives at most 7 days, so such a dispatch can never be delivered).
- *   spawning and spawned rows (PR 4) are left for PR 4's rules.
+ *   PR 4: spawning and spawned rows unchanged for 30 days are finished too. Their worker stopped counting as running
+ *   after SPAWN_LIVE_MAX_MS (24 hours, engine/dispatch.ts), the exit of one that ran was recorded (spawn_pid cleared,
+ *   an unlinked one moved to spawn_failed) by the process that started it, and one left 'spawning' never started.
+ * - external_actions (PR 4): actions.ts expireActions, the only writer of that table (D13): rows older than 180 days
+ *   are deleted (`external_actions`), and holds past PENDING_TTL_MS and unused approvals past APPROVED_TTL_MS become
+ *   'expired' (`external_actions_expired`, rows changed, not removed). It runs before the human_confirmations rule, so
+ *   a proof named only by a ledger row deleted here can go in the same sweep. blocked, denied and settled rows are
+ *   never changed, only deleted at 180 days.
  */
 export function pruneMissionControl(db: Db, now = Date.now()): {
   audit_snapshots: number; scope_modes: number; notifications: number; watches: number; human_confirmations: number; dispatches: number;
+  external_actions: number; external_actions_expired: number;
 } {
   const changes = (sql: string, ...args: (number | string)[]): number => Number(stmt(db, sql).run(...args).changes);
   // 'day:' <= key < 'day;' is the index-friendly form of LIKE 'day:%' (';' sorts right after ':').
@@ -507,6 +517,7 @@ export function pruneMissionControl(db: Db, now = Date.now()): {
        AND MAX(created_at, COALESCE(triggered_at, 0), COALESCE(last_checked_at, 0), CASE WHEN status = 'expired' THEN expires_at ELSE 0 END) < ?`,
     now - 30 * DAY,
   );
+  const actions = expireActions(db, now);
   const human_confirmations = changes(
     `DELETE FROM human_confirmations WHERE MAX(created_at, COALESCE(bound_at, 0)) < ? AND confirmation_id NOT IN (
        SELECT mission_pass_proof_id FROM missions WHERE mission_pass_proof_id IS NOT NULL
@@ -523,11 +534,14 @@ export function pruneMissionControl(db: Db, now = Date.now()): {
   const dispatchCut = now - 30 * DAY;
   const dispatches = changes(
     `DELETE FROM dispatches WHERE MAX(created_at, updated_at) < ? AND (
-       state IN ('delivered','linked','spawn_failed')
+       state IN ('delivered','linked','spawn_failed','spawning','spawned')
        OR (state = 'spawn_deferred' AND created_at < ?)
        OR (state = 'queued' AND (message_id IS NULL OR NOT EXISTS (
          SELECT 1 FROM mailbox_messages m WHERE m.message_id = dispatches.message_id AND m.status = 'pending'))))`,
     dispatchCut, now - DEFERRED_DISPATCH_TTL_MS,
   );
-  return { audit_snapshots, scope_modes, notifications, watches, human_confirmations, dispatches };
+  return {
+    audit_snapshots, scope_modes, notifications, watches, human_confirmations, dispatches,
+    external_actions: actions.pruned, external_actions_expired: actions.expired,
+  };
 }

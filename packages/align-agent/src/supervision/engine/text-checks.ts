@@ -80,9 +80,39 @@ function withoutFormat(text: string): string {
   return text.replace(ANSI_SEQUENCE, "").replace(CONTROLS, "").replace(/\p{Cf}+/gu, "");
 }
 
+/**
+ * Credentials the v3 egress scanners do not know, found here so every Mission Control check and scrub (and so the
+ * ledger's stored recipients, summaries and receipts) treats them as secrets: a Discord webhook URL, whose path holds
+ * the token that posts to the channel, and a Telegram bot token (`<bot id>:<secret>`, also as `bot<id>:<secret>` in an
+ * api.telegram.org URL path). Each pattern starts at a literal or a digit run and has no nested quantifier.
+ */
+const EXTRA_SECRET_RULES: readonly { kind: string; re: RegExp }[] = [
+  { kind: "discord_webhook", re: /(?:https?:\/\/)?(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api(?:\/v\d{1,2})?\/webhooks\/\d{5,30}\/[A-Za-z0-9_-]{20,}/gi },
+  { kind: "telegram_bot_token", re: /(?<![A-Za-z0-9_-])(?:bot)?\d{6,12}:[A-Za-z0-9_-]{30,}/g },
+];
+
+/** The spans of EXTRA_SECRET_RULES in a text. */
+function extraSecretSpans(text: string): { s: number; e: number; kind: string }[] {
+  const out: { s: number; e: number; kind: string }[] = [];
+  for (const rule of EXTRA_SECRET_RULES) {
+    rule.re.lastIndex = 0;
+    for (let m = rule.re.exec(text); m; m = rule.re.exec(text)) {
+      out.push({ s: m.index, e: m.index + m[0].length, kind: rule.kind });
+      if (m[0].length === 0) rule.re.lastIndex++;
+    }
+  }
+  return out;
+}
+
+/** Every secret span of a text: the v3 scanners' and EXTRA_SECRET_RULES'. */
+function secretSpans(text: string): { s: number; e: number; kind: string }[] {
+  const v3 = scanAll(text).filter((s): s is { s: number; e: number; kind: RedactionKind } => s.kind !== null && s.e > s.s);
+  return [...v3, ...extraSecretSpans(text)];
+}
+
 function scanOnce(text: string, truncated: boolean): SecretScan {
   try {
-    const spans = scanAll(text).filter((s): s is { s: number; e: number; kind: RedactionKind } => s.kind !== null && s.e > s.s);
+    const spans = secretSpans(text);
     const hardSpans = groups(spans.filter((s) => !NON_SECRET_KINDS.has(s.kind) && !SOFT_SECRET_KINDS.has(s.kind)));
     const personal = groups(spans.filter((s) => NON_SECRET_KINDS.has(s.kind)));
     const softSpans = groups(spans.filter((s) => SOFT_SECRET_KINDS.has(s.kind))).filter(
@@ -106,7 +136,7 @@ const KEPT_KINDS: ReadonlySet<string> = new Set<string>(["assignment"] satisfies
 /**
  * Text with every secret this module recognizes replaced by [REDACTED]: the scrub.ts patterns (keys, tokens, URL
  * passwords, `NAME=value` assignments) and then every credential kind scanSecrets counts as hard (Hugging Face and
- * SendGrid keys, Slack webhook URLs, ...) except KEPT_KINDS. Email addresses and random-looking strings stay, since
+ * SendGrid keys, Slack and Discord webhook URLs, Telegram bot tokens, ...) except KEPT_KINDS. Email addresses and random-looking strings stay, since
  * recipients and ids are made of them. At most the first SCRUB_PREFIX_CHARS (16 KB) characters are kept; callers clip far below that. Run
  * stripUnsafeText first, so a token split by an invisible character is seen whole. Never throws: when the scanner
  * fails, the whole text is replaced.
@@ -115,7 +145,7 @@ export function redactSecrets(text: string): string {
   if (typeof text !== "string" || !text) return "";
   try {
     const s = scrubPrefix(text);
-    const spans = scanAll(s).filter((x): x is { s: number; e: number; kind: RedactionKind } => x.kind !== null && x.e > x.s && !NON_SECRET_KINDS.has(x.kind) && !SOFT_SECRET_KINDS.has(x.kind) && !KEPT_KINDS.has(x.kind));
+    const spans = secretSpans(s).filter((x) => !NON_SECRET_KINDS.has(x.kind) && !SOFT_SECRET_KINDS.has(x.kind) && !KEPT_KINDS.has(x.kind));
     if (!spans.length) return s;
     let out = "";
     let at = 0;

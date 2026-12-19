@@ -374,13 +374,21 @@ function decide(k: Cores, mirror: LockMirrorV1, home: string, harness: string, c
   const key = k.workstream.gitCommonDirFor(cwd, now);
   const branch = repo.git_branch;
   const ws = repo.workstream_id;
+  // A lane folder (<repo>.worktrees/<name>) stays in its lane's workstream whatever branch it is on (ingest.ts
+  // sessionWorkstream), so a lock on <name>@lane/<name> holds there after a branch switch too.
+  const laneWs = laneWorkstreamOf(repo.repo_root);
+  // align-d finds the lane by its folder compared without case on macOS and Windows (lanes.ts laneWorkstreamFor,
+  // compareForm) and takes the id from the lane row, so a folder opened as Relay-A is lane relay-a there: compare the
+  // same way here. The plain workstream id is compared exactly, as align-d does (both come from resolveRepo).
+  const foldLane = platform === "darwin" || platform === "win32";
+  const isLaneWs = (id: string): boolean => laneWs !== null && (id === laneWs || (foldLane && id.toLowerCase() === laneWs.toLowerCase()));
   const at = (ps: readonly MirrorPlace[]) => key !== null && ps.some((p) => p.repo_key === key && (p.git_branch === null || p.git_branch === branch));
   const sid = c.session_id;
   const covers = (r: MirrorMode): boolean => {
     if (sid && r.session_ids.includes(sid)) return true;
     if (r.scope === "session") return sid !== null && r.target_id === sid;
     if (r.scope === "repo") return key !== null && r.target_id === key;
-    if (r.scope === "workstream") return r.target_id === ws;
+    if (r.scope === "workstream") return r.target_id === ws || isLaneWs(r.target_id);
     if (r.scope === "mission") return at(r.places);
     return false;
   };
@@ -454,4 +462,15 @@ function decide(k: Cores, mirror: LockMirrorV1, home: string, harness: string, c
     if (v.decision !== "allow") return FALLBACK_TEXT;
   }
   return null;
+}
+
+/**
+ * The lane workstream of a folder laid out as a lane (<repo>.worktrees/<name>): <name>@lane/<name>, else null. The
+ * .worktrees suffix is matched without case, as ingest.ts sessionWorkstream does.
+ */
+function laneWorkstreamOf(root: string | null): string | null {
+  if (typeof root !== "string" || !root) return null;
+  const name = path.basename(root);
+  if (!name || !path.basename(path.dirname(root)).toLowerCase().endsWith(".worktrees")) return null;
+  return `${name}@lane/${name}`;
 }

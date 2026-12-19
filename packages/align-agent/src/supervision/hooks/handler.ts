@@ -1,5 +1,5 @@
 import path from "node:path";
-import { stmt } from "../db/open.ts";
+import { stmt, tx } from "../db/open.ts";
 // POST /hook/:harness/:event. Turns a native hook payload into exec events and returns what the hook script prints and
 // its exit code. Logging and advisory work fails open; pause latches, supervisor interrupts and block guardrails fail
 // closed (the call is denied).
@@ -8,13 +8,16 @@ import { checkGuardrails } from "../engine/guardrails.ts";
 import { gateArmed } from "../v3/armed.ts";
 import { gateCall } from "../v3/gate-local.ts";
 import { unwrapDoubleEncodedArgs } from "../../adapters/shared/hook-wire.ts";
-import { ingestEvent, markIdle, recordPrompt, touchSession, type EventStatus } from "../engine/ingest.ts";
+import { endOpenCalls, ingestEvent, markIdle, recordPrompt, touchSession, type EventStatus } from "../engine/ingest.ts";
 import { confirmRelayDelivery, drain, formatMessages, guardrailContext, latchFor, openEscalation, peerLabels, quotedMessageIds, resolveOpenEscalations, type Mode, type MessageRow } from "../engine/mailbox.ts";
 import { hashFile, isCodeModeScript, normalizeTool, type ToolItem } from "../engine/normalize.ts";
 import { checkMission, GUARD_LAYER_LABELS, guardVerifier, releaseGuardApprovals, type GuardResult } from "../engine/mission-guard.ts";
 import { CALL_PAUSE_TEXT } from "../pause.ts";
 import { outputText } from "../engine/outcomes.ts";
 import { safeWakeUrl } from "../endpoint.ts";
+import { claimLaneOwner } from "../engine/lanes.ts";
+import { gateMark, proofGate, resetGate, shellResponseBackgrounded, undoGateHold, type GateMark } from "../engine/verify-gate.ts";
+import { MISSION_STOP_MAX_CHARS } from "../workspace-hook.ts";
 import { captureRepoRules, updateSessionSteering, type SourceInput } from "../engine/steering.ts";
 import { recordSpend } from "../spend/record.ts";
 import { providerForModel } from "../spend/provider.ts";
@@ -73,6 +76,12 @@ export interface HookOutput {
   stdout: string;
   stderr: string;
   exit_code: number;
+  /**
+   * PR 4 (B4.1, B4.5): set only in observe mode, for a client that reads it (HookOptions.readsMission), when the Proof
+   * Gate held a stop. stop_continue is the gate's text, at most MISSION_STOP_MAX_CHARS; the client turns it into the
+   * same output it uses for a stop_gate offer. stdout then stays the plain stop answer.
+   */
+  mission?: { stop_continue?: string };
 }
 
 const HARNESS: Record<string, { harness: string; flavor: HookInput["flavor"] }> = {
@@ -202,8 +211,8 @@ export function parseHookInput(harnessParam: string, eventParam: string, body: R
 const ok = (stdout = ""): HookOutput => ({ stdout, stderr: "", exit_code: 0 });
 const json = (v: unknown): HookOutput => ok(JSON.stringify(v));
 
-function cap(text: string, flavor: HookInput["flavor"]): string {
-  const n = CONTEXT_CAP[flavor];
+function cap(text: string, flavor: HookInput["flavor"], max: number = CONTEXT_CAP[flavor]): string {
+  const n = Math.min(CONTEXT_CAP[flavor], max);
   return text.length <= n ? text : text.slice(0, n - 40) + "\n[Align: message truncated]";
 }
 
@@ -392,15 +401,35 @@ export function toolItems(input: Pick<HookInput, "tool_name" | "tool_input">, cw
  * (GuardResult.taken); align-d gives them back when the answer cannot be delivered to the hook client
  * (releaseApprovals). `evaluated`: whether align-d decided this call itself, so its reply may carry the
  * x-align-evaluated header (B4.2) that tells the hook client to skip its offline lock check: false for a call
- * handleHook did not read (no session id) and for a PreToolUse the mission guard did not check.
+ * handleHook did not read (no session id) and for a PreToolUse the mission guard did not check. `held`: a stop the
+ * Proof Gate held (a bounce), with its gate columns before and after; align-d undoes it when the answer cannot be
+ * delivered (releaseHeldStop), since the client then lets the stop through.
  */
-export interface HookSink { taken: string[]; evaluated: boolean }
+export interface HookSink { taken: string[]; evaluated: boolean; held?: HeldStop | null }
+
+/** A stop the Proof Gate held: the session, the stop's time, and its gate columns before and after the hold. */
+export interface HeldStop { session_id: string; at: number; before: GateMark; after: GateMark }
 
 /**
- * handleHook's trailing options (B4.1 as amended by PR 3): what align-d passes besides the positional flags. PR 4 adds
- * `readsMission` here (default !observeOnly).
+ * The answer to a held stop never reached the hook client (it stopped waiting and let the stop through), so the turn
+ * ended unseen by the model: the bounce is taken back (verify-gate.ts undoGateHold, only while nothing changed the gate
+ * since) and the session is marked idle at the stop's time, as an unheld stop is. Returns whether it undid the hold.
  */
-export interface HookOptions { sink?: HookSink }
+export function releaseHeldStop(db: Db, held: HeldStop): boolean {
+  return tx(db, () => {
+    if (!undoGateHold(db, held.session_id, held.before, held.after)) return false;
+    markIdle(db, held.session_id, held.at);
+    return true;
+  });
+}
+
+/**
+ * handleHook's trailing options (B4.1 as amended by PR 3): what align-d passes besides the positional flags.
+ * `readsMission` (PR 4, default !observeOnly): the client reads reply.mission (request header x-align-mission: 1), so in
+ * observe mode the Proof Gate runs at a stop and a hold comes back as mission.stop_continue. Without it, observe mode
+ * never runs the gate (the client could not show its answer, and its counter would be spent for nothing).
+ */
+export interface HookOptions { sink?: HookSink; readsMission?: boolean }
 
 function preTool(db: Db, home: string | null, input: HookInput, now: number, observeOnly: boolean, deniedReason: string | null, enforceGuardrails: boolean, enforceGate: boolean,
   enforceMission: boolean, sink?: HookSink): HookOutput {
@@ -518,6 +547,10 @@ function postTool(db: Db, input: HookInput, now: number, observeOnly: boolean): 
   const session = ensureSession(db, input, now);
   const tool = normalizeTool(input.tool_name, input.tool_input, session.cwd);
   const code = exitCodeOf(input.tool_response);
+  // The raw arguments, as the started row and the transcript reader pass them (tailer.ts): the ledger classifies an MCP
+  // send from them (recipient, subject, payload hash), so the result settles the row the hold and approval used. A
+  // Codex code-mode script's arguments are its source text, not a call's, so they are left out as the tailer does.
+  const args = isCodeModeScript(input.tool_name, input.tool_input) ? null : input.tool_input;
   tool.items.forEach((it, i) => {
     const t = it.target;
     const call_id = callIdFor(input, i, tool.items.length);
@@ -529,12 +562,15 @@ function postTool(db: Db, input: HookInput, now: number, observeOnly: boolean): 
     // A file a shell command writes counts by its content, whatever the command's exit status (it may write, then fail).
     if (it.via === "shell") status = before && after && before !== after ? "ok" : "unconfirmed";
     else if (input.event === "post_tool_failure" || failedFlag(input.tool_response) || (code != null && code !== 0)) status = "error";
+    // The command went on in the background (run_in_background, moved there by the person or by a time limit): it has
+    // not finished, so it proved nothing yet. Its arguments may show no background flag, so the Proof Gate reads this.
+    else if ((it.kind === "shell" || it.kind === "git") && shellResponseBackgrounded(input.tool_response)) status = "unconfirmed";
     else if (it.kind === "file_edit" && input.flavor !== "claude") status = before && after && before === after ? "unconfirmed" : "ok"; // Codex has no success flag: confirm by content
     else if ((it.kind === "shell" || it.kind === "git") && code == null && input.flavor === "codex") status = "unconfirmed";
     else status = "ok";
     ingestEvent(db, {
       ts: now, session_id: input.session_id, subagent_id: input.agent_id, harness: input.harness, cwd: input.cwd, model: input.model, call_id, kind: it.kind, tool_name: input.tool_name,
-      target: t, status, exit_code: it.via === "shell" ? null : code, error: status === "error" ? input.error ?? (typeof input.tool_response === "string" ? input.tool_response : null) ?? `exit ${code}` : null,
+      args, target: t, status, exit_code: it.via === "shell" ? null : code, error: status === "error" ? input.error ?? (typeof input.tool_response === "string" ? input.tool_response : null) ?? `exit ${code}` : null,
       file_hash_before: before, file_hash_after: after, output: it.kind === "shell" || it.kind === "git" || it.kind === "mcp" ? outputText(input.tool_response) : null,
     }, now);
   });
@@ -596,9 +632,33 @@ function sessionlessDenial(db: Db, input: HookInput): string | null {
     + "This action was not run. That does not mean a rule was broken. The person at this computer can see the rules with `align supervise guardrail list`.";
 }
 
+let gateFaultLogged = false;
+
+/**
+ * The Proof Gate's text when it holds this stop (proofGate gave a bounce), else null. A paused session is never held:
+ * it is waiting for the person, so asking it to keep working would only spend its bounces on denied tool calls
+ * (deniedReason is set when the observe client found the pause file; latches hold align-d's own pause). A fault in the
+ * gate lets the stop through and is logged once per process, so the stop's other work (markIdle, a stop_gate message)
+ * still happens.
+ */
+function gateHold(db: Db, input: HookInput, now: number, deniedReason: string | null): string | null {
+  try {
+    if (deniedReason || latchFor(db, input.session_id).paused) return null;
+    const v = proofGate(db, input, now);
+    return v.kind === "bounce" ? v.text : null;
+  } catch (err) {
+    if (!gateFaultLogged) {
+      gateFaultLogged = true;
+      process.stderr.write(`align-d: proof gate check failed, the stop was let through: ${(err as Error)?.message ?? String(err)}\n`);
+    }
+    return null;
+  }
+}
+
 export function handleHook(db: Db, home: string | null, input: HookInput, now = Date.now(), observeOnly = false, deniedReason: string | null = null, enforceGuardrails = false,
   enforceGate = !observeOnly || enforceGuardrails, enforceMission = enforceGate, opts: HookOptions = {}): HookOutput {
   const sink = opts.sink;
+  const readsMission = opts.readsMission ?? !observeOnly;
   // Not read without a session id, so not checked either: the hook client's offline lock check decides a PreToolUse.
   if (!input.session_id && input.event === "pre_tool" && enforceGuardrails) {
     const reason = sessionlessDenial(db, input);
@@ -611,7 +671,9 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
     case "ignore":
       return ok();
     case "session_start": {
-      ensureSession(db, input, now);
+      const session = ensureSession(db, input, now);
+      // A worker that starts inside a lane worktree nobody has claimed becomes the lane's owner (PR 4, lanes.ts).
+      claimLaneOwner(db, input.session_id, input.harness, input.cwd ?? session.cwd ?? null, now);
       // A compacted session starts again with source "compact": count it. Nothing reads the count yet (the handoff
       // trigger uses input.source directly, and the audit does not read it); it is kept for a later reader.
       if (input.source === "compact") stmt(db, "UPDATE sessions SET compaction_count = compaction_count + 1 WHERE session_id = ?").run(input.session_id);
@@ -625,6 +687,8 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       ensureSession(db, input, now);
       captureRulesIfNew(db, input, now);
       recordPrompt(db, input.session_id, input.prompt, now);
+      // A prompt starts a new stop sequence: the Proof Gate's bounce counter starts again (B4.5).
+      resetGate(db, input.session_id);
       if (observeOnly) {
         resolveOpenEscalations(db, input.session_id, "dismissed", now);
         return contextOutput(input, "");
@@ -672,8 +736,27 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
     case "stop":
     case "idle": {
       ensureSession(db, input, now);
-      // The turn ended: the session now waits at its prompt, which makes it a target for active wake-up.
-      if (!input.agent_id) markIdle(db, input.session_id, now);
+      // The Proof Gate (B4.5): a session that changed code stops only after its mission's check passed. It runs even
+      // when continuation_active is set (its own counter, sessions.proof_gate_retries, stops it after 3 bounces), and
+      // its hold wins over a stop_gate message, which stays queued for a later stop.
+      const gated = !input.agent_id && (!observeOnly || readsMission);
+      const before = gated && sink ? gateMark(db, input.session_id) : null;
+      const held = gated ? gateHold(db, input, now, deniedReason) : null;
+      if (held !== null && sink && before) {
+        const after = gateMark(db, input.session_id);
+        if (after) sink.held = { session_id: input.session_id, at: now, before, after };
+      }
+      // The turn ended: the session now waits at its prompt, which makes it a target for active wake-up. A stop the gate
+      // holds does not: the session goes on working (the bounce continues its turn), so it is not marked idle, or a
+      // wake or re-push would deliver a queued task into the continuation. Its open calls end either way.
+      if (!input.agent_id) {
+        if (held === null) markIdle(db, input.session_id, now);
+        else endOpenCalls(db, input.session_id);
+      }
+      if (held !== null) {
+        if (!observeOnly) return stopContinue(input, held);
+        return { ...contextOutput(input, ""), mission: { stop_continue: cap(held, input.flavor, MISSION_STOP_MAX_CHARS) } };
+      }
       // A stop hook that keeps the loop alive must not do it twice in a row, or the agent never stops.
       if (observeOnly || input.continuation_active) return contextOutput(input, "");
       const modes: Mode[] = input.event === "idle" ? ["stop_gate", "next_turn"] : ["stop_gate"];

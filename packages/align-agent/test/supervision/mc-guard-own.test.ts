@@ -52,6 +52,13 @@ test("missionOwnCommand: the relaxing align commands, service control and superv
     ["align supervise uninstall", "align supervise uninstall"],
     ["align supervise rollback-legacy", "align supervise rollback-legacy"],
     ["align supervise install --start", "align supervise install"],
+    // PR 4: landing a lane without a passing check, and dropping one with changes.
+    ["align lane land relay-a --unverified", "align lane land --unverified"],
+    ["align lane land --unverified", "align lane land --unverified"],
+    ["align lane land -unverified relay-a", "align lane land --unverified"],
+    ["align lane drop relay-a --force", "align lane drop --force"],
+    ["align lane drop --force=yes relay-a", "align lane drop --force"],
+    ["bash -lc \"align lane drop relay-a --force\"", "align lane drop --force"],
     // Wrappers, shells and interpreters around it.
     ["bash -lc \"align mode off\"", "align mode off"],
     ["script -q /dev/null align fleet resume-all", "align fleet resume-all"],
@@ -93,6 +100,8 @@ test("missionOwnCommand: the relaxing align commands, service control and superv
     "echo align mode off", "git commit -m \"align mode off docs\"", "grep -r align-d README.md", "launchctl print gui/501/align-supervise",
     "launchctl kickstart gui/501/align-supervise", "systemctl --user status align-supervise", "schtasks /Query /TN align-supervise",
     "kill -9 4243", "pkill -f vite", "npm test", "",
+    "align lane land relay-a", "align lane land --all", "align lane drop relay-a", "align lane create relay-a --leases 'src/**'", "align lane list --all",
+    "align lane create relay-a --verify \"npm test --force\"", "align lane create relay-a --base unverified",
     "Get-ScheduledTask -TaskName align-supervise", "Stop-ScheduledTask -TaskName nightly-backup", "taskkill /PID 4243 /F", "Stop-Process -Id 4243",
   ];
   for (const cmd of free) assert.equal(missionOwnCommand(cmd), null, cmd);
@@ -351,6 +360,7 @@ const recorded = (db: ReturnType<typeof tmpDb>["db"], session: string) =>
 const GUARDED_COMMANDS = (home: string): string[] => [
   "align mode off", "align mode unrestricted --scope repo", "align boundary remove pb_0123456789abcdef", "align approve-action ea_0123456789ab",
   "align mission pass ms_0000aaaa0000aaaa 2h", "align mission enable", "align fleet call off", "align fleet resume-all",
+  "align lane land relay-a --unverified", "align lane drop relay-a --force",
   "align remote slack setup --channel C0SYNTH --allow U0SYNTH", "align supervise uninstall", "align supervise rollback-legacy",
   "pkill -f align-d", "killall align-d", "launchctl bootout gui/501/align-supervise", "systemctl --user stop align-supervise",
   "schtasks /End /TN align-supervise", `kill ${process.pid}`, `kill -9 ${process.pid}`,

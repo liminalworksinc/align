@@ -1,4 +1,5 @@
-// How the Mission Control CLI reads the arguments of `align mode` and `align boundary` (locks-cli.ts parse), and which
+// How the Mission Control CLI reads the arguments of `align mode` and `align boundary` (locks-cli.ts parse) and of
+// `align lane` (lane-cli.ts), and which
 // `align` commands loosen a lock (D34). The mission guard's own-command matcher (engine/guard-text.ts) and the v3 gate
 // (v3/gate.ts) both read a command line with this module, so a word that is an option's value (`--reason off`,
 // `--terms remove`) is never read as the mode or the subcommand: the CLI consumes it as that option's value, and the
@@ -18,6 +19,15 @@ export const MODE_OPTIONS: { readonly one: readonly string[]; readonly flags: re
 export const BOUNDARY_ADD_OPTIONS: { readonly one: readonly string[]; readonly many: readonly string[] } = Object.freeze({
   one: Object.freeze(["enforcement", "ttl", "soft-secrets"]),
   many: Object.freeze(["terms", "channels", "repos", "missions", "surfaces", "protected-branches", "rm-allow"]),
+});
+
+/**
+ * The options `align lane` takes, by bare name (lane-cli.ts parses its arguments with this table): the single-value ones
+ * and the flags. `unverified` (land) and `force` (drop) loosen a lane check, so the matchers look for them.
+ */
+export const LANE_OPTIONS: { readonly one: readonly string[]; readonly flags: readonly string[] } = Object.freeze({
+  one: Object.freeze(["leases", "base", "mission", "ports", "verify"]),
+  flags: Object.freeze(["all", "json", "unverified", "force", "allow-software-key"]),
 });
 
 /**
@@ -43,7 +53,7 @@ export function positionalWords(args: readonly string[], valued: readonly string
 
 /** The Mission Control commands that loosen a lock, as the words after `align`. */
 export const LOCK_OWN = ["approve-action", "mission pass", "mission enable", "mode off", "mode unrestricted", "boundary remove",
-  "fleet call off", "fleet resume-all", "remote slack setup"] as const;
+  "fleet call off", "fleet resume-all", "remote slack setup", "lane land --unverified", "lane drop --force"] as const;
 export type LockOwn = (typeof LOCK_OWN)[number];
 
 /**
@@ -51,7 +61,10 @@ export type LockOwn = (typeof LOCK_OWN)[number];
  * command word is the first word that is not an option. `mode` is read as locks-cli.ts modeCommand reads it: the first
  * positional after the option values are consumed (`align mode --scope repo off` is `mode off`; `align mode draft-only
  * --reason off` sets draft-only). `boundary` is read as boundaryCommand reads it: the subcommand is the word right after
- * `boundary`, so `align boundary add deny_outbound_terms --terms remove` adds a boundary. Pure.
+ * `boundary`, so `align boundary add deny_outbound_terms --terms remove` adds a boundary. `lane` is read as lane-cli.ts
+ * reads it: the subcommand is the first positional once LANE_OPTIONS values are consumed, and `--unverified` (land) or
+ * `--force` (drop) anywhere after it, with one or two dashes and with or without an inline value (the CLI refuses a
+ * value on a flag, so reading one as the flag only errs toward denying). Pure.
  */
 export function lockOwnCommand(args: readonly string[]): LockOwn | null {
   const at = args.findIndex((a) => !a.startsWith("-") || a === "-");
@@ -78,6 +91,13 @@ export function lockOwnCommand(args: readonly string[]): LockOwn | null {
       return null;
     case "remote":
       return a1 === "slack" && pos.slice(2).includes("setup") ? "remote slack setup" : null;
+    case "lane": {
+      const word = positionalWords(sub, LANE_OPTIONS.one)[0];
+      const flag = (name: string) => sub.some((a) => a.startsWith("-") && a !== "-" && a.split("=")[0].replace(/^--?/, "") === name);
+      if (word === "land" && flag("unverified")) return "lane land --unverified";
+      if (word === "drop" && flag("force")) return "lane drop --force";
+      return null;
+    }
     default:
       return null;
   }

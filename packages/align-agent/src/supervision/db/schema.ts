@@ -625,6 +625,9 @@ CREATE INDEX IF NOT EXISTS dispatches_open ON dispatches(state, created_at) WHER
 CREATE INDEX IF NOT EXISTS dispatches_deferred ON dispatches(created_at, dispatch_id) WHERE state = 'spawn_deferred';
 CREATE INDEX IF NOT EXISTS dispatches_model_check ON dispatches(created_at)
   WHERE observed_model IS NULL AND (requested_model IS NOT NULL OR requested_tier IS NOT NULL);
+-- The budget check (engine/dispatch.ts BUDGET_CHECK_SQL) pages through only the dispatches whose budget is still open.
+CREATE INDEX IF NOT EXISTS dispatches_budget ON dispatches(created_at, dispatch_id)
+  WHERE budget_micros IS NOT NULL AND budget_tripped_at IS NULL AND target_session_id IS NOT NULL AND state IN ('delivered','spawned','linked');
 
 CREATE TABLE IF NOT EXISTS remote_tokens (
   token_hash TEXT PRIMARY KEY,                       -- sha256 hex of the token; the token itself is never stored

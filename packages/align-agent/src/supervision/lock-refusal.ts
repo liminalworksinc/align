@@ -68,6 +68,25 @@ export function offlineRefusal(text: string | null, late: boolean | undefined, p
   return serviceRunsOn(platform) ? text : WINDOWS_OFFLINE_TEXT;
 }
 
+/**
+ * The file in the supervision home whose presence says some mission has a check command, so the Proof Gate may hold
+ * a stop here (engine/verify-gate.ts writes it in setVerifyCmd and syncProofGateFlag). The hook clients read it before
+ * they wait MISSION_STOP_TIMEOUT_MS for align-d's answer at a stop; with no flag a stop keeps the short wait.
+ */
+export const PROOF_GATE_FLAG = "proof-gate-armed";
+
+/**
+ * Whether the Proof Gate may hold a stop on this machine: PROOF_GATE_FLAG is in `home` (one lstat). A missing flag only
+ * shortens the client's wait at a stop; align-d still answers with the gate when it answers in time.
+ */
+export function proofGateArmed(home: string): boolean {
+  try {
+    return fs.lstatSync(path.join(home, PROOF_GATE_FLAG), { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
 /** How many leading bytes of the mirror lockMirrorPresent reads: enough for `{"live_until":<ms>,`. */
 const LIVE_UNTIL_PREFIX_BYTES = 40;
 

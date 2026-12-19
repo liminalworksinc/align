@@ -2,11 +2,14 @@
 // file holds the PR 3 part, the hold path: a send or push that a boundary holds for the person's approval becomes a
 // `pending_approval` row and one high notification; a person's signed approval turns it `approved`; the agent's next
 // identical call takes the approval once; a person or an agent can deny it. A call a boundary refuses outright is
-// recorded as `blocked` with a label only (recordBlocked).
+// recorded as `blocked` with a label only (recordBlocked). The PR 4 part, at the end of the file, is the ledger of
+// calls that ran: recordActionResult (a tool result becomes a sent, drafted, failed or unconfirmed row, with the
+// receipt receiptFrom finds), recordExternalAction (rows the Align CLI records itself), listActions and expireActions.
 //
 // States (B11): hold -> pending_approval (PENDING_TTL_MS, 24 h) -> approved (APPROVED_TTL_MS, 30 min, one retry) ->
-// sent | failed | unconfirmed once the retry runs (PR 4 records that); pending_approval -> denied or expired;
-// unconsumed approved -> expired (PR 4 expireActions makes those transitions and prunes).
+// sent | failed | unconfirmed once the retry runs (recordActionResult); pending_approval -> denied or expired;
+// unconsumed approved -> expired; consumed approved with no result after RETRY_MATCH_MS -> unconfirmed (expireActions
+// makes those transitions and deletes rows after 180 days).
 //
 // Times: a hold waits from its own `ts` for PENDING_TTL_MS, and an approval is usable from `approved_at` for
 // APPROVED_TTL_MS. Neither reads `approval_expires_at`: PR 5 writes the expiry of the phone card's token there
@@ -609,5 +612,547 @@ export function recordBlocked(
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'blocked', ?, ?)`,
     ).run(id, at, at, missionId, b.session_id, b.harness, callId, channel, operation, recipient, label, call.payload_sha256);
     return toRow(stmt(db, "SELECT * FROM external_actions WHERE action_id = ?").get(id) as Raw);
+  });
+}
+
+// ---- PR 4: the ledger of calls that ran ----------------------------------------------------------------------------
+//
+// recordActionResult turns an outbound call's tool result into a ledger row (PLAN PR 4 task 3 has ingest call it for
+// terminal shell, git and MCP rows); recordExternalAction records a send the Align CLI made itself; listActions reads
+// the ledger; expireActions ends holds and approvals that ran out and deletes rows older than 180 days; receiptFrom
+// finds the proof that a call went out (a URL or a channel-tagged id) in its output.
+
+/** Rows older than this are deleted by expireActions (B11, B12). */
+export const ACTIONS_RETENTION_MS = 180 * 24 * 3_600_000;
+/** A tool result matches an approved row whose approval its retry consumed at most this long before (B11). */
+export const RETRY_MATCH_MS = 10 * 60_000;
+/** listActions returns at most this many rows, whatever limit it is given. */
+export const LIST_ACTIONS_MAX = 500;
+/** session_id and harness of the rows the Align CLI records itself (recordExternalAction, PR 6 --post-pr). */
+export const CLI_ACTOR = "align-cli";
+/** receiptFrom reads at most this much of a call's output, from its end. */
+export const RECEIPT_SCAN_CHARS = 16 * 1024;
+/** The fallback receipt (the first https URL) is looked for only in this much of the end of the output. */
+export const RECEIPT_FALLBACK_CHARS = 4 * 1024;
+/** Longest stored receipt; a longer one is not stored at all (a cut URL is not a receipt). */
+const RECEIPT_MAX = 300;
+
+const STATUSES: ReadonlySet<string> = new Set<ActionStatus>(["drafted", "pending_approval", "approved", "sent", "unconfirmed", "blocked", "failed", "denied", "expired"]);
+/** Statuses of a row whose call ran and has a recorded result. */
+const RAN: ReadonlySet<string> = new Set<ActionStatus>(["sent", "drafted", "failed", "unconfirmed"]);
+/** Results that say for certain how a call ended; a later unconfirmed reading of the same call never replaces one. */
+const SETTLED: ReadonlySet<string> = new Set<ActionStatus>(["sent", "drafted", "failed"]);
+
+// ---- Receipts --------------------------------------------------------------------------------------------------------
+
+/** Characters that end a URL inside output text (space, quotes, brackets, a backslash of an escaped JSON string). */
+const URL_IN_TEXT = /https:\/\/[^\s"'<>`\\()[\]{}|^]+/gi;
+const TRAILING_PUNCT = /[.,;:!?]+$/;
+
+/**
+ * An https URL as a receipt: a host name, no user name or password, no query string or fragment (a signed link keeps
+ * its secret there), at most RECEIPT_MAX characters. Anything else, a file: or http: URL included, is null.
+ */
+function httpsReceipt(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string" || !raw) return null;
+  let u: URL;
+  try {
+    u = new URL(raw.replace(TRAILING_PUNCT, ""));
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:" || !u.hostname) return null;
+  u.username = "";
+  u.password = "";
+  u.search = "";
+  u.hash = "";
+  const s = u.toString();
+  return s.length <= RECEIPT_MAX ? s : null;
+}
+
+/** Every match of a global pattern in text (fresh state each call). */
+function matchesOf(text: string, re: RegExp): RegExpExecArray[] {
+  const g = new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`);
+  return [...text.matchAll(g)];
+}
+
+/** The last match of a pattern, or null. */
+function lastMatch(text: string, re: RegExp): RegExpExecArray | null {
+  const all = matchesOf(text, re);
+  return all.length ? all[all.length - 1] : null;
+}
+
+const GH_OWNER = "[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})";
+const GH_REPO = "[A-Za-z0-9_.-]{1,100}";
+const PR_URL = new RegExp(`https://github\\.com/(${GH_OWNER})/(${GH_REPO})/pull/(\\d{1,9})(?!\\d)`, "gi");
+const PR_MERGED = new RegExp(`Merged pull request (?:(${GH_OWNER})/(${GH_REPO}))?#(\\d{1,9})(?!\\d)`, "g");
+
+function prUrlOf(owner: string, repo: string, n: string): string | null {
+  if (repo === "." || repo === "..") return null;
+  return httpsReceipt(`https://github.com/${owner}/${repo}/pull/${Number(n)}`);
+}
+
+/** `gh pr create` and anything else that prints a pull request URL: the last one. */
+function prUrlReceipt(text: string): string | null {
+  const m = lastMatch(text, PR_URL);
+  return m ? prUrlOf(m[1], m[2], m[3]) : null;
+}
+
+/** `gh pr merge`: "Merged pull request <owner>/<repo>#<n>" as the PR URL, or "#<n>" alone as github:#<n>. */
+function prMergeReceipt(text: string): string | null {
+  const m = lastMatch(text, PR_MERGED);
+  if (!m) return null;
+  return m[1] && m[2] ? prUrlOf(m[1], m[2], m[3]) : `github:#${Number(m[3])}`;
+}
+
+/**
+ * A git remote as a receipt may show it: an https, http, ssh or git URL with its user name, password, query and
+ * fragment removed, or an scp-style host:path with its user removed. A file: URL or a local path is null.
+ */
+function remoteForReceipt(raw: string): string | null {
+  if (!raw || raw.length > 400 || /\s/.test(raw)) return null;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(raw)) {
+    let u: URL;
+    try {
+      u = new URL(raw);
+    } catch {
+      return null;
+    }
+    if (!["https:", "http:", "ssh:", "git:"].includes(u.protocol) || !u.hostname) return null;
+    u.username = "";
+    u.password = "";
+    u.search = "";
+    u.hash = "";
+    return u.toString();
+  }
+  // scp-like [user@]host:path. A one-letter host is a Windows drive (C:\repo), and a path never starts the text.
+  const scp = /^(?:[^@/\\:]+@)?([A-Za-z0-9][A-Za-z0-9.-]+):(?!\/\/)([A-Za-z0-9_.~/-][^\s]*)$/.exec(raw);
+  return scp ? `${scp[1]}:${scp[2]}` : null;
+}
+
+/** A pushed ref name as git prints it: plain ref characters only. */
+const REF_NAME = /^[A-Za-z0-9._/+-]{1,200}$/;
+/**
+ * One ref line of `git push` output: a flag (space, + forced, * new), then old..new (or old...new) or [new branch],
+ * [new tag] or [new reference], then `<src> -> <dst>`. Rejected and deleted refs and refs already up to date never match.
+ */
+const PUSH_REF = /^\s*[ +*]?\s*(?:([0-9a-f]{7,64})\.\.\.?([0-9a-f]{7,64})|\[new (?:branch|tag|reference)\])\s+(\S+)\s+->\s+(\S+)/;
+
+/**
+ * `git push`: a "To <remote>" line and an updated ref line under it, as git:<remote> <dst>[@<new sha, 7 hex>]. With
+ * the call's branch, the ref pushed to that branch wins (one command can push twice); else the first updated ref. The
+ * remote's credentials are removed; a local remote gives no receipt.
+ */
+function gitPushReceipt(text: string, hint: ReceiptHint = {}): string | null {
+  const lines = text.split("\n");
+  const branch = typeof hint.branch === "string" && hint.branch ? hint.branch : null;
+  let first: string | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const to = /^To (\S+)\s*$/.exec(lines[i]);
+    if (!to) continue;
+    const remote = remoteForReceipt(to[1]);
+    if (!remote) continue;
+    for (let j = i + 1; j < lines.length && !/^To \S/.test(lines[j]); j++) {
+      const ref = PUSH_REF.exec(lines[j]);
+      if (!ref || !REF_NAME.test(ref[4])) continue;
+      const receipt = `git:${remote} ${ref[4]}${ref[2] ? `@${ref[2].slice(0, 7)}` : ""}`;
+      if (branch === null) return receipt;
+      if (ref[4] === branch || ref[4] === `refs/heads/${branch}` || ref[4] === `refs/tags/${branch}`) return receipt;
+      first ??= receipt;
+    }
+  }
+  return first;
+}
+
+/** An optional backslash before a quote: the JSON may itself sit inside an escaped JSON string. */
+const Q = '\\\\?"';
+const GMAIL_ID = new RegExp(`${Q}id${Q}\\s*:\\s*${Q}([A-Za-z0-9_-]{6,64})${Q}`, "g");
+const GMAIL_THREAD = new RegExp(`${Q}threadId${Q}\\s*:\\s*${Q}([A-Za-z0-9_-]{6,64})${Q}`, "g");
+
+/** A Gmail-style message ("id" next to a "threadId"): gmail:<the id nearest the threadId>. */
+function gmailReceipt(text: string): string | null {
+  const thread = lastMatch(text, GMAIL_THREAD);
+  if (!thread) return null;
+  let best: { id: string; d: number } | null = null;
+  for (const m of matchesOf(text, GMAIL_ID)) {
+    const d = Math.abs(m.index - thread.index);
+    if (!best || d < best.d) best = { id: m[1], d };
+  }
+  return best ? `gmail:${best.id}` : null;
+}
+
+/** A Google Drive or Docs link (a created file's webViewLink): the last one. */
+function driveReceipt(text: string): string | null {
+  const urls = matchesOf(text, URL_IN_TEXT).map((m) => m[0]).filter((u) => /^https:\/\/(?:drive|docs)\.google\.com\//i.test(u));
+  return urls.length ? httpsReceipt(urls[urls.length - 1]) : null;
+}
+
+const SLACK_PERMALINK = /https:\/\/[A-Za-z0-9-]{1,63}\.slack\.com\/archives\/[A-Z0-9]{6,20}\/p\d{10,20}/g;
+const SLACK_CHANNEL = new RegExp(`${Q}channel${Q}\\s*:\\s*${Q}([A-Z0-9]{6,20})${Q}`, "g");
+const SLACK_TS = new RegExp(`${Q}ts${Q}\\s*:\\s*${Q}(\\d{9,11}\\.\\d{1,8})${Q}`, "g");
+
+/** Slack: a message permalink, else a "ts" with its "channel" as slack:<channel>/<ts>. */
+function slackReceipt(text: string): string | null {
+  const link = lastMatch(text, SLACK_PERMALINK);
+  if (link) return httpsReceipt(link[0]);
+  const ts = lastMatch(text, SLACK_TS);
+  const channel = lastMatch(text, SLACK_CHANNEL);
+  return ts && channel ? `slack:${channel[1]}/${ts[1]}` : null;
+}
+
+const NPM_PUBLISHED = /^\+ ((?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]{0,213})@(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]{1,64})?)\s*$/gm;
+
+/** `npm publish`: the "+ <package>@<version>" line, as npm:<package>@<version>. */
+function npmReceipt(text: string): string | null {
+  const m = lastMatch(text, NPM_PUBLISHED);
+  return m ? `npm:${m[1]}@${m[2]}` : null;
+}
+
+/** `gcloud ... create`: the resource link in "Created [https://...]". */
+function gcloudReceipt(text: string): string | null {
+  const m = lastMatch(text, /Created \[(https:\/\/[^\]\s]+)\]/g);
+  return m ? httpsReceipt(m[1]) : null;
+}
+
+/** The first https URL in the text (the fallback, used on the last RECEIPT_FALLBACK_CHARS only). */
+function firstUrlReceipt(text: string): string | null {
+  for (const m of matchesOf(text, URL_IN_TEXT)) {
+    const r = httpsReceipt(m[0]);
+    if (r) return r;
+  }
+  return null;
+}
+
+/** What receiptFrom may know about the call besides its channel: the branch a push names. */
+export interface ReceiptHint { readonly branch?: string | null }
+type Extractor = (text: string, hint: ReceiptHint) => string | null;
+/**
+ * The receipt shapes each channel's calls print, tried in order before the fallback. Other channels' shapes are not
+ * tried: an email that quotes a pull request URL is not a pull request.
+ */
+const CHANNEL_RECEIPTS: Readonly<Partial<Record<OutboundChannel, readonly Extractor[]>>> = {
+  github_pr: [prUrlReceipt, prMergeReceipt],
+  github_push: [gitPushReceipt],
+  email: [gmailReceipt],
+  gdrive: [driveReceipt],
+  slack: [slackReceipt],
+  chat: [slackReceipt],
+  package_registry: [npmReceipt],
+  cloud_vm: [gcloudReceipt],
+  deploy: [gcloudReceipt],
+};
+
+/**
+ * Channels whose own shape is the only proof: a push that updated no ref (rejected, up to date, a dry run) sent nothing,
+ * and the remote URL its "To" line prints is not a receipt.
+ */
+const NO_FALLBACK: ReadonlySet<OutboundChannel> = new Set<OutboundChannel>(["github_push"]);
+
+/** A channel-tagged id: its tag, then text with no space except the one between a git remote and its ref. */
+const TAGGED = /^(?:gmail:[A-Za-z0-9_-]+|slack:[A-Z0-9]+\/\d+\.\d+|npm:\S+@\S+|github:#\d+|git:\S+ \S+)$/;
+
+/**
+ * A receipt as stored: an https URL (httpsReceipt) or a channel-tagged id, unchanged by the scrub every stored string
+ * gets (a receipt the scrub would change carries something secret-shaped, so it is not stored), at most RECEIPT_MAX
+ * characters, and never a file: URL or a local path. Null otherwise.
+ */
+export function safeReceipt(receipt: string | null | undefined): string | null {
+  if (typeof receipt !== "string" || !receipt || receipt.length > RECEIPT_MAX) return null;
+  if (/file:/i.test(receipt)) return null;
+  const ok = /^https:\/\//i.test(receipt) ? httpsReceipt(receipt) === receipt : TAGGED.test(receipt);
+  return ok && clean(receipt, RECEIPT_MAX) === receipt ? receipt : null;
+}
+
+/**
+ * The receipt in a call's output, or null: reads the last RECEIPT_SCAN_CHARS characters with terminal escapes and
+ * control characters removed, tries the shapes of the call's channel (CHANNEL_RECEIPTS: a GitHub pull request URL;
+ * `gh pr merge`'s "Merged pull request <o>/<r>#<n>"; `git push`'s "To <remote>" and ref line, credentials removed; a
+ * Gmail-style "id" with "threadId"; a Drive or Docs link; a Slack permalink or "ts" with "channel"; `npm publish`'s
+ * "+ <pkg>@<ver>"; gcloud's "Created [https://...]"), then (except for a git push, NO_FALLBACK) the first https URL
+ * in the last RECEIPT_FALLBACK_CHARS.
+ * `hint` (an addition to the B11 signature) carries the call's branch, so each push of `git push a x && git push b y`
+ * gets its own ref line.
+ * The result is an https URL or a channel-tagged id (gmail:, slack:, npm:, github:#, git:) that safeReceipt accepts;
+ * file: URLs and local paths are never returned.
+ */
+export function receiptFrom(channel: OutboundChannel, output: string | null, hint: ReceiptHint = {}): string | null {
+  if (typeof output !== "string" || !output) return null;
+  const text = stripUnsafeText(output.slice(-RECEIPT_SCAN_CHARS), true);
+  for (const extract of CHANNEL_RECEIPTS[channel] ?? []) {
+    const r = safeReceipt(extract(text, hint ?? {}));
+    if (r) return r;
+  }
+  return NO_FALLBACK.has(channel) ? null : safeReceipt(firstUrlReceipt(text.slice(-RECEIPT_FALLBACK_CHARS)));
+}
+
+/** The pull request number in a GitHub pull request URL receipt, or null. */
+function prNumberOf(receipt: string | null): number | null {
+  const m = receipt ? /^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/(\d{1,9})$/.exec(receipt) : null;
+  return m ? Number(m[1]) : null;
+}
+
+// ---- Results ---------------------------------------------------------------------------------------------------------
+
+/** The stored, scrubbed form of a call's description (the same cleaning and caps as a hold). */
+function storedCall(call: OutboundCall): { channel: OutboundChannel; operation: string; recipient: string; subject: string | null; preview: string | null } {
+  const channel: OutboundChannel = CHANNELS.has(call.channel) ? call.channel : "other";
+  const operation = clean(call.operation, OPERATION_MAX) || "send";
+  const recipient = clean(call.recipient_or_target, RECIPIENT_MAX) || "unknown recipient";
+  const subject = clean(call.subject_or_summary, SUBJECT_MAX) || null;
+  const texts = Array.isArray(call.texts) ? call.texts.filter((t): t is string => typeof t === "string" && t.trim() !== "") : [];
+  const firstText = texts.find((t) => subject === null || clean(t, SUBJECT_MAX) !== subject) ?? texts[0];
+  const preview = firstText === undefined ? null : clean(firstText, PREVIEW_MAX) || null;
+  return { channel, operation, recipient, subject, preview };
+}
+
+/** B11 status of a result: ok is drafted (a draft) or sent; error is failed; unconfirmed is sent only with a receipt. */
+function resultStatus(status: "ok" | "error" | "unconfirmed", hasReceipt: boolean, draft: boolean): ActionStatus {
+  if (status === "error") return "failed";
+  if (status === "unconfirmed" && !hasReceipt) return "unconfirmed";
+  return draft ? "drafted" : "sent";
+}
+
+/**
+ * The row an earlier reading of this same call wrote: same session and call id, a call that ran (a result is recorded,
+ * or it is the approved row its retry consumed), and the same payload hash, else the same channel, operation and
+ * target (the hook and the transcript can read a call's arguments differently). Holds, blocked and denied calls never
+ * ran, so they never match. A row an earlier call of the same event already took (`taken`: one shell command can make
+ * several sends under one call id, `a && b`) is another call and never matches, so each send keeps its own row.
+ */
+function rowForCall(db: Db, session_id: string, call_id: string, call: OutboundCall, shown: ReturnType<typeof storedCall>, taken: ReadonlySet<string>): ActionRow | null {
+  const base = baseCallId(call_id);
+  const rows = (stmt(
+    db,
+    `SELECT * FROM external_actions WHERE session_id = ? AND (call_id = ? OR call_id = ? OR (call_id >= ? AND call_id < ?))
+     ORDER BY ts DESC, action_id LIMIT 16`,
+  ).all(session_id, call_id, base, `${base}#`, `${base}$`) as Raw[])
+    .map(toRow)
+    .filter((r) => !taken.has(r.action_id) && (RAN.has(r.status) || (r.status === "approved" && r.approval_consumed_at !== null)));
+  const exact = rows.filter((r) => r.call_id === call_id);
+  // A row of the same tool call under its other id form (the hook's raw id against a per-item "<id>#<i>") is the
+  // same send only when the payload hash agrees: two sends of one command never share a hash.
+  const related = rows.filter((r) => r.call_id !== call_id && r.call_id !== null && baseCallId(r.call_id) === base);
+  return exact.find((r) => r.payload_sha256 === call.payload_sha256)
+    ?? exact.find((r) => r.channel === shown.channel && r.operation === shown.operation && r.recipient_or_target === shown.recipient)
+    ?? related.find((r) => r.payload_sha256 === call.payload_sha256)
+    ?? null;
+}
+
+/**
+ * The tool call id an item id names: "<id>#<i>" (handler.ts callIdFor and tailer.ts give each item of a tool call with
+ * several items, `git push ... | tee push.log`, its own id) is "<id>", the id PreToolUse saw and an approval was
+ * consumed under (takeApproval). Any other id is returned as it is.
+ */
+function baseCallId(call_id: string): string {
+  const m = /^(.*)#\d+$/.exec(call_id);
+  return m && m[1] !== "" ? m[1] : call_id;
+}
+
+/**
+ * The approved row whose approval this result's call consumed: same session and payload hash, still `approved` (no
+ * result recorded yet), consumed within RETRY_MATCH_MS before the result. A row whose consuming call had a different
+ * tool call id than this result is another call and is skipped. Ids are compared as tool call ids (baseCallId): the
+ * approval is consumed under the id PreToolUse saw, and the result of a command with several items arrives as
+ * "<id>#<i>".
+ */
+function retryRowFor(db: Db, session_id: string, payload_sha256: string, call_id: string | null, at: number, taken: ReadonlySet<string>): ActionRow | null {
+  const rows = (stmt(
+    db,
+    `SELECT * FROM external_actions WHERE session_id = ? AND payload_sha256 = ? AND status = 'approved'
+       AND approval_consumed_at IS NOT NULL AND approval_consumed_at > ?
+     ORDER BY approval_consumed_at DESC, action_id LIMIT ${CANDIDATES_MAX}`,
+  ).all(session_id, payload_sha256, at - RETRY_MATCH_MS) as Raw[]).map(toRow);
+  const base = call_id === null ? null : baseCallId(call_id);
+  return rows.find((r) => !taken.has(r.action_id) && (r.call_id === null || base === null || baseCallId(r.call_id) === base)) ?? null;
+}
+
+/** Record the pull request number a receipt names on the session that opened or merged it (B3). */
+function notePrNumber(db: Db, session_id: string, receipt: string | null): void {
+  const n = prNumberOf(receipt);
+  if (n !== null) stmt(db, "UPDATE sessions SET pr_number = ? WHERE session_id = ? AND (pr_number IS NULL OR pr_number <> ?)").run(n, session_id, n);
+}
+
+/**
+ * Record the result of an outbound call that ran (B11, PLAN PR 4 task 2). Status: `ok` is `drafted` for a draft and
+ * `sent` otherwise; `error` is `failed`; `unconfirmed` is `sent` (or `drafted`) only when the output holds a receipt,
+ * else `unconfirmed`. The receipt comes from receiptFrom (none for an error). The row is found, in order: the row an
+ * earlier reading of the same call wrote (same session and call id, rowForCall), so the hook and then the transcript
+ * reader give one row; the approved row this call's retry consumed in the last RETRY_MATCH_MS (retryRowFor), which
+ * becomes the sent or failed row; else a new row, scrubbed and clipped like a hold (recipient 300, subject 200,
+ * preview 300 characters). A hold (`pending_approval`), a `blocked` or `denied` row and an unused approval are never
+ * matched: those calls never ran. A later `unconfirmed` reading never replaces a settled `sent`, `drafted` or `failed`,
+ * and a receipt once found is kept. A pull request URL receipt of a github_pr call sets sessions.pr_number for that
+ * session. Returns the row, or null for input that is not an outbound call result (no call or payload hash, no session
+ * or harness, an unknown status or time); never throws for such input, since it runs inside ingest. `taken` holds the
+ * rows earlier calls of the same event matched or wrote (the caller passes one set per event): those are never matched
+ * again, and this call's row is added to it.
+ */
+export function recordActionResult(
+  db: Db,
+  r: { session_id: string; harness: string; mission_id: string | null; call_id: string | null; call: OutboundCall; status: "ok" | "error" | "unconfirmed"; output: string | null; ts: number },
+  taken: Set<string> = new Set(),
+): ActionRow | null {
+  if (!r || typeof r !== "object") return null;
+  const call = r.call;
+  if (!call || typeof call !== "object" || typeof call.payload_sha256 !== "string" || !SHA256.test(call.payload_sha256)) return null;
+  if (call.class !== "send" && call.class !== "draft" && call.class !== "public_push") return null;
+  if (typeof r.session_id !== "string" || !r.session_id || typeof r.harness !== "string" || !r.harness) return null;
+  if (r.status !== "ok" && r.status !== "error" && r.status !== "unconfirmed") return null;
+  if (typeof r.ts !== "number" || !Number.isFinite(r.ts)) return null;
+  const at = Math.floor(r.ts);
+  const shown = storedCall(call);
+  const draft = call.class === "draft";
+  const found = r.status === "error" ? null : receiptFrom(shown.channel, typeof r.output === "string" ? r.output : null, { branch: call.branch });
+  const missionId = typeof r.mission_id === "string" && r.mission_id ? r.mission_id : null;
+  const callId = typeof r.call_id === "string" && r.call_id ? r.call_id : null;
+
+  return tx(db, () => {
+    const prior = (callId ? rowForCall(db, r.session_id, callId, call, shown, taken) : null) ?? retryRowFor(db, r.session_id, call.payload_sha256, callId, at, taken);
+    let id: string;
+    let receipt: string | null;
+    if (prior) {
+      id = prior.action_id;
+      receipt = found ?? prior.receipt_url;
+      let status = resultStatus(r.status, receipt !== null, draft);
+      if (r.status === "unconfirmed" && SETTLED.has(prior.status)) status = prior.status;
+      stmt(
+        db,
+        `UPDATE external_actions SET status = ?, receipt_url = ?, call_id = COALESCE(?, call_id), mission_id = COALESCE(mission_id, ?),
+           updated_at = MAX(updated_at, ?)
+         WHERE action_id = ?`,
+      ).run(status, receipt, callId, missionId, at, id);
+    } else {
+      receipt = found;
+      id = newActionId();
+      while (stmt(db, "SELECT 1 FROM external_actions WHERE action_id = ?").get(id)) id = newActionId();
+      stmt(
+        db,
+        `INSERT INTO external_actions (action_id, ts, updated_at, mission_id, session_id, harness, call_id, channel, operation,
+           recipient_or_target, subject_or_summary, preview, checks_json, status, blocked_reason, receipt_url, payload_sha256)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)`,
+      ).run(id, at, at, missionId, r.session_id, r.harness, callId, shown.channel, shown.operation, shown.recipient, shown.subject, shown.preview,
+        resultStatus(r.status, receipt !== null, draft), receipt, call.payload_sha256);
+    }
+    if (shown.channel === "github_pr") notePrNumber(db, r.session_id, receipt);
+    taken.add(id);
+    return getAction(db, id);
+  });
+}
+
+/**
+ * Record a send the Align CLI made itself (PR 6 `--post-pr`): session_id and harness are CLI_ACTOR ("align-cli").
+ * Strings are scrubbed and clipped like every other row; an https receipt loses its user, query and fragment, and a
+ * receipt that safeReceipt refuses (a file: URL, a local path, anything secret-shaped) is not stored; a failed send
+ * keeps no receipt. Throws a TypeError on an unknown channel or status, a payload hash that is not 64 lower-case hex,
+ * or a missing time, and writes nothing then.
+ */
+export function recordExternalAction(
+  db: Db,
+  row: { channel: OutboundChannel; operation: string; recipient_or_target: string; subject_or_summary: string | null; status: "sent" | "failed"; receipt_url: string | null; payload_sha256: string; mission_id: string | null },
+  now: number,
+): ActionRow {
+  if (!row || !CHANNELS.has(row.channel)) throw new TypeError("A recorded action needs a known channel.");
+  if (row.status !== "sent" && row.status !== "failed") throw new TypeError("A recorded action is sent or failed.");
+  if (typeof row.payload_sha256 !== "string" || !SHA256.test(row.payload_sha256)) throw new TypeError("A recorded action needs the sha256 of what it sent.");
+  const at = assertTime(now, "A recorded action");
+  const operation = clean(row.operation, OPERATION_MAX) || "send";
+  const recipient = clean(row.recipient_or_target, RECIPIENT_MAX) || "unknown recipient";
+  const subject = clean(row.subject_or_summary, SUBJECT_MAX) || null;
+  // An https receipt is stored in its plain form (no user, query or fragment), like every receipt receiptFrom finds.
+  const given = typeof row.receipt_url === "string" && /^https:\/\//i.test(row.receipt_url) ? httpsReceipt(row.receipt_url) : row.receipt_url;
+  const receipt = row.status === "sent" ? safeReceipt(given) : null;
+  const missionId = typeof row.mission_id === "string" && row.mission_id ? row.mission_id : null;
+  return tx(db, () => {
+    let id = newActionId();
+    while (stmt(db, "SELECT 1 FROM external_actions WHERE action_id = ?").get(id)) id = newActionId();
+    stmt(
+      db,
+      `INSERT INTO external_actions (action_id, ts, updated_at, mission_id, session_id, harness, call_id, channel, operation,
+         recipient_or_target, subject_or_summary, preview, checks_json, status, blocked_reason, receipt_url, payload_sha256)
+       VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?)`,
+    ).run(id, at, at, missionId, CLI_ACTOR, CLI_ACTOR, row.channel, operation, recipient, subject, row.status, receipt, row.payload_sha256);
+    return getAction(db, id) as ActionRow;
+  });
+}
+
+// ---- Reading and housekeeping ----------------------------------------------------------------------------------------
+
+export type ActionFilter = { mission_id?: string; session_id?: string; repo_root?: string; since: number; status?: ActionStatus[]; channel?: OutboundChannel; limit: number };
+
+/**
+ * The SQL text and parameters listActions runs for a filter, or null when the filter can match nothing (an empty or
+ * unknown status list, an unknown channel). Throws TypeError without a since time or a limit. Exported so the query
+ * plan test explains the real text.
+ */
+export function listActionsQuery(f: ActionFilter): { sql: string; args: (string | number)[] } | null {
+  if (!f || typeof f.since !== "number" || !Number.isFinite(f.since)) throw new TypeError("Listing actions needs a since time.");
+  if (typeof f.limit !== "number" || !Number.isFinite(f.limit)) throw new TypeError("Listing actions needs a limit.");
+  const limit = Math.min(LIST_ACTIONS_MAX, Math.max(1, Math.floor(f.limit)));
+  const where = ["ts >= ?"];
+  const args: (string | number)[] = [Math.floor(f.since)];
+  if (f.mission_id !== undefined) {
+    where.push("mission_id = ?");
+    args.push(String(f.mission_id));
+  }
+  if (f.session_id !== undefined) {
+    where.push("session_id = ?");
+    args.push(String(f.session_id));
+  }
+  if (f.repo_root !== undefined) {
+    where.push("session_id IN (SELECT session_id FROM sessions WHERE repo_root = ?)");
+    args.push(String(f.repo_root));
+  }
+  if (f.status !== undefined) {
+    const statuses = [...new Set((Array.isArray(f.status) ? f.status : []).filter((s) => typeof s === "string" && STATUSES.has(s)))];
+    if (!statuses.length) return null;
+    where.push(`status IN (${statuses.map(() => "?").join(", ")})`);
+    args.push(...statuses);
+  }
+  if (f.channel !== undefined) {
+    if (!CHANNELS.has(f.channel)) return null;
+    where.push("channel = ?");
+    args.push(f.channel);
+  }
+  return { sql: `SELECT * FROM external_actions WHERE ${where.join(" AND ")} ORDER BY ts DESC, action_id DESC LIMIT ?`, args: [...args, limit] };
+}
+
+/**
+ * Ledger rows newest first (ts, then action id), at or after `since`, filtered by mission, session, repository (the
+ * rows of sessions whose repo_root is this folder; an addition to B11 for the align_sent_log fallback scope), statuses
+ * and channel. limit is clamped to 1..LIST_ACTIONS_MAX. An empty status list, or only unknown statuses or an unknown
+ * channel, matches nothing. Reads through the ext_actions_* indexes (mission, status, session and ts). Throws a
+ * TypeError when `since` or `limit` is not a number.
+ */
+export function listActions(db: Db, f: ActionFilter): ActionRow[] {
+  const q = listActionsQuery(f);
+  if (q === null) return [];
+  return (stmt(db, q.sql).all(...q.args) as Raw[]).map(toRow);
+}
+
+/**
+ * Ledger housekeeping (B11, B12), run by compactor.ts pruneMissionControl on align-d's sweep: rows older than
+ * ACTIONS_RETENTION_MS (180 days, by ts) are deleted; a hold (`pending_approval`) whose PENDING_TTL_MS ran out from
+ * its own ts, and an approval nobody used (`approved`, not consumed) whose APPROVED_TTL_MS ran out from approved_at,
+ * become `expired`. An approval a retry consumed whose result never came (no tool result was read for that call within
+ * RETRY_MATCH_MS of the retry: the harness died, or its result was lost) becomes `unconfirmed`: the call may have run,
+ * so it is no longer shown as waiting for the person, and a result read later for its call id still settles it
+ * (rowForCall matches an unconfirmed row). approval_expires_at is never read (it holds the phone token's expiry,
+ * setApprovalToken). No other status changes: `blocked`, `denied` and results stay as they are. Returns how many rows
+ * expired (consumed approvals moved to unconfirmed included) and were deleted.
+ */
+export function expireActions(db: Db, now: number): { expired: number; pruned: number } {
+  const at = assertTime(now, "Expiring actions");
+  return tx(db, () => {
+    const pruned = Number(stmt(db, "DELETE FROM external_actions WHERE ts < ?").run(at - ACTIONS_RETENTION_MS).changes);
+    const holds = Number(stmt(db, "UPDATE external_actions SET status = 'expired', updated_at = ? WHERE status = 'pending_approval' AND ts <= ?").run(at, at - PENDING_TTL_MS).changes);
+    const approvals = Number(
+      stmt(db, "UPDATE external_actions SET status = 'expired', updated_at = ? WHERE status = 'approved' AND approval_consumed_at IS NULL AND approved_at <= ?")
+        .run(at, at - APPROVED_TTL_MS).changes,
+    );
+    const orphaned = Number(
+      stmt(db, "UPDATE external_actions SET status = 'unconfirmed', updated_at = MAX(updated_at, ?) WHERE status = 'approved' AND approval_consumed_at IS NOT NULL AND approval_consumed_at <= ?")
+        .run(at, at - RETRY_MATCH_MS).changes,
+    );
+    return { expired: holds + approvals + orphaned, pruned };
   });
 }

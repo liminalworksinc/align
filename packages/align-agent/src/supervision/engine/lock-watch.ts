@@ -331,6 +331,12 @@ class WatchState {
   readonly fleetAll = new Map<string, CallPausedSession>();
   /** When each of them was paused (its latch row's time when the watch took it in). */
   readonly fleetAllAt = new Map<string, number>();
+  /**
+   * Sessions of the pause-all snapshot that align-d's own dispatch tick paused for a task budget (noteBudgetPause). Held
+   * in this process only: the ledger's pause_origin and dispatches rows are plain columns another program can write, so
+   * they never prove that a breaker pause is real.
+   */
+  readonly budgetPaused = new Set<string>();
   ident: { dev: number; ino: number } | null = null;
   replacedNoted: string | null = null;
   pin: PinState | null = null;
@@ -410,6 +416,17 @@ function sessionPause(db: Db, home: string, id: string): { exists: boolean; held
   const origin = (s.pause_origin && PAUSE_ORIGINS.has(s.pause_origin) ? s.pause_origin : "on_a_call") as PauseOrigin;
   const by = s.paused_by && ACTORS.has(s.paused_by) ? (s.paused_by as Actor) : null;
   return { exists: true, held: paused && file, pause: paused ? { session_id: id, origin, by, reason: latch?.reason ?? null, row: { ...s } } : null };
+}
+
+/**
+ * Called by align-d's dispatch tick (dispatch.ts checkBudgets) right after it paused a spawned worker for its task budget
+ * (D27) on this connection: when the lock watch holds that session for pause-all, the breaker's pause is real, so the
+ * session may leave the pause-all snapshot (comparePauseAll). Only this in-process record counts, never ledger rows.
+ * Nothing is recorded for a session the snapshot does not hold, or when no watch runs on this connection.
+ */
+export function noteBudgetPause(db: Db, session_id: string): void {
+  const w = WATCHES.get(db);
+  if (w && !w.stopped && w.fleetAll.has(session_id)) w.budgetPaused.add(session_id);
 }
 
 function fileThere(file: string): boolean {
@@ -676,7 +693,12 @@ function compare(w: WatchState, home: string, verifier: ProofVerifier, now: numb
  * its latch row or file removed, its sessions row deleted) is paused again through fleet.ts restoreFleetAllPause
  * (a deleted row is written back from the snapshot's copy first), unless a person's verified resume-all for the
  * snapshot's set was spent: or for that set without the sessions whose rows are gone, which the person's resume-all
- * could not list. Sessions newly paused by pause-all join the snapshot.
+ * could not list. Sessions newly paused by pause-all join the snapshot. A session the budget breaker paused while
+ * pause-all held it (paused, origin "breaker", and recorded by align-d's own dispatch tick in this process:
+ * noteBudgetPause) is held more strictly than pause-all (only the person's confirmed resume lifts it, and resume-all
+ * leaves it), so it leaves the snapshot and is not put back. An origin rewritten to "breaker" with SQL, a forged tripped
+ * dispatch row beside it or not, is no such record: the session's pause-all origin is put back, so a later resume with
+ * SQL is still restored and the person's resume-all names it.
  */
 function comparePauseAll(w: WatchState, home: string, verifier: ProofVerifier, now: number, out: ReconcileResult): void {
   const db = w.db;
@@ -686,12 +708,17 @@ function comparePauseAll(w: WatchState, home: string, verifier: ProofVerifier, n
   const forget = (id: string): void => {
     w.fleetAll.delete(id);
     w.fleetAllAt.delete(id);
+    w.budgetPaused.delete(id);
   };
   for (const [id, last] of w.fleetAll) {
     const p = sessionPause(db, home, id);
     if (!p.exists) {
       gone.push(id);
       repause.push(last.session_id);
+      continue;
+    }
+    if (!held.has(id) && p.held && p.pause?.origin === "breaker" && w.budgetPaused.has(id)) {
+      forget(id);
       continue;
     }
     if (held.has(id) && p.held && p.pause) {
@@ -716,7 +743,10 @@ function comparePauseAll(w: WatchState, home: string, verifier: ProofVerifier, n
       for (const id of repause) forget(id);
       out.left.push("pause_all");
     } else {
-      const r = restoreFleetAllPause(db, home, sessions, repause, now, ended);
+      // A "breaker" origin with no record of align-d's own budget pause was written by another program: pause-all's
+      // origin is put back (fleet.ts restoreFleetAllPause), so the session stays in this pause-all and resume-all's set.
+      const notBreaker = new Set(repause.filter((id) => !w.budgetPaused.has(id)));
+      const r = restoreFleetAllPause(db, home, sessions, repause, now, ended, notBreaker);
       if (r.ended) {
         for (const id of repause) forget(id);
         out.left.push("pause_all");

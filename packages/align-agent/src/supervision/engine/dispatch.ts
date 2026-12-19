@@ -7,10 +7,16 @@
 //     idle, active push on              -> wake rung: the message, then pushWithin (engine/wake.ts)
 //     idle, active push off             -> mailbox rung, queued_target_idle: taken at its next hook
 //     paused                            -> mailbox rung: taken after it resumes
-//     no live session                   -> deferred: PR 2 launches nothing (D38). dispatchTick delivers the task
-//                                          through the mailbox when a session of that mission and harness appears
-//                                          within DEFERRED_DISPATCH_TTL_MS; after that the row is left alone. One
-//                                          low notification per deferred dispatch tells the person (PR 3 task 15a).
+//     no live session, spawn allowed    -> spawn rung (PR 4, D38): only with the person's opt-in (mission-mode.json
+//                                          allow_spawn with a proof that verifies), active push on, and a Claude Code
+//                                          or Codex task. The worker starts in a lane worktree (a free lane of the
+//                                          mission, else a new dl-<8 hex> lane), never the repository root, under a
+//                                          workstream draft_only lock. Caps: SPAWN_MAX_PER_DAY, SPAWN_MAX_LIVE_PER_MISSION.
+//                                          Any failure falls back to deferred with the reason.
+//     no live session                   -> deferred: nothing is launched. dispatchTick delivers the task through
+//                                          the mailbox when a session of that mission and harness appears within
+//                                          DEFERRED_DISPATCH_TTL_MS; after that the row is left alone. One low
+//                                          notification per deferred dispatch tells the person (PR 3 task 15a).
 //
 // A dispatch is `queued` while its mailbox message waits and `delivered` once a hook, a relay or a push handed it
 // over (dispatchTick keeps the two in step). Text one agent session sends another goes through peerMessage only
@@ -18,9 +24,17 @@
 // shown under its own header by engine/mailbox.ts formatMessages. align-d never runs a dispatch's verify_cmd: it is
 // text in the work packet for the worker to run itself (D2), and missions.verify_cmd is never written here (B3, D37).
 //
-// This module is the only writer of the dispatches table (D13). It starts no process and imports no child_process:
-// pushes go through the injected WakeDeps. No await runs inside tx() (D24).
+// dispatchTick also links spawned sessions to their dispatch (Claude Code by the --session-id Align chose, Codex by the
+// lane owner claim at its session start) and checks per-dispatch budgets (D27): a session Align started is paused by
+// the breaker at its budget, a session that only received the task gets a notice.
+//
+// This module is the only writer of the dispatches table (D13). It imports no child_process: pushes go through the
+// injected WakeDeps and spawns through SpawnDeps (platform/spawn.ts realSpawnDeps, loaded only when a spawn runs).
+// No await runs inside tx() (D24).
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { Db } from "../db/open.ts";
 import { stmt, tx } from "../db/open.ts";
 import { scrubText } from "../scrub.ts";
@@ -29,17 +43,25 @@ import { modelTier, type Tier } from "../spend/tiers.ts";
 import {
   AFTER_OPTION, AFTER_WIN_OPTION, defuseHeaders, HANDOFF_HEADER, homeless, markPacketsChanged, materializeHandoff, packetHome, packetOutOfDate, readPacket, unbracket,
 } from "./handoff.ts";
-import { harnessLabel, MAX_BODY_CHARS, MAX_ROUNDS, MODES, ROUND_WINDOW_MS, roundsFor, SteerError, steer, type MessageRow, type Mode } from "./mailbox.ts";
-import { DEFERRED_DISPATCH_TTL_MS, PEER_MSG_PER_WINDOW, PEER_MSG_WINDOW_MS, PEER_STEER_MAX_CHARS } from "./mc-thresholds.ts";
+import { control, harnessLabel, latchFile, MAX_BODY_CHARS, MAX_ROUNDS, MODES, PEER_HEADER, ROUND_WINDOW_MS, roundsFor, SteerError, steer, type MessageRow, type Mode } from "./mailbox.ts";
+import { verifyPausePath } from "../pause.ts";
+import {
+  DEFERRED_DISPATCH_TTL_MS, PEER_MSG_PER_WINDOW, PEER_MSG_WINDOW_MS, PEER_STEER_MAX_CHARS, SPAWN_MAX_LIVE_PER_MISSION, SPAWN_MAX_PER_DAY,
+} from "./mc-thresholds.ts";
 import {
   canonicalFolder, folderPaths, getMission, hostFolderSys, LIVE_STATUSES, MISSION_ID, MISSION_LIVE_WINDOW_MS, missionForSession, missionSessions, normalizeHarness,
   type FolderSys, type MissionRow, type MissionSessionRow,
 } from "./missions.ts";
 import { answerWithin, pushMessage, type DeliveryState, type Receipt, type WakeDeps, type WakeGate } from "./wake.ts";
-import { gitCommonDirFor, gitDirFor, nogitFolder } from "../workstream.ts";
+import { gitCommonDirFor, gitDirFor, nogitFolder, workstreamId } from "../workstream.ts";
 import type { ProofVerifier } from "./confirm.ts";
-import { dbProofVerifier, homeProofVerifier, strictHandoffText, strictLocalMode, type ModeName } from "./modes.ts";
+import { dbProofVerifier, homeProofVerifier, MODE_WORDS, setMode, strictHandoffText, strictLocalMode, type ModeName } from "./modes.ts";
 import { enqueueNotification } from "./notify.ts";
+import { claimLaneForDelegate, createLane, DELEGATE_LANE_PREFIX, LaneRefusal, releaseDelegateLane, type LaneDeps, type LaneRow } from "./lanes.ts";
+import { writeLockMirror } from "./lock-mirror.ts";
+import { missionModeCheck, noteBudgetPause } from "./lock-watch.ts";
+import { readMissionMode, spawnAllowed } from "../mission-mode.ts";
+import { untrusted } from "../untrusted.ts";
 
 export type { Tier };
 export type Rung = "mailbox" | "wake" | "spawn" | "deferred";
@@ -102,8 +124,8 @@ export interface DispatchReceipt {
   mission_id: string;
   harness: string;
   rung: Rung;
-  /** A mailbox delivery state (engine/wake.ts DeliveryState), or "spawn_deferred". */
-  delivery_state: DeliveryState | "spawn_deferred";
+  /** A mailbox delivery state (engine/wake.ts DeliveryState), "spawned" (the spawn rung started a worker), or "spawn_deferred". */
+  delivery_state: DeliveryState | "spawned" | "spawn_deferred";
   target_session_id: string | null;
   message_id: string | null;
   /** Plain English, one sentence. */
@@ -391,8 +413,12 @@ export interface PeerMessageInput {
   rate_exempt?: boolean;
 }
 
+/** Dispatches a sender is charged for that no mailbox message stands for: deferred ones, and those a spawn took. */
+const UNDELIVERED_SQL = "(state = 'spawn_deferred' OR (rung = 'spawn' AND message_id IS NULL))";
+
 /**
- * Peer messages the sender has sent within PEER_MSG_WINDOW_MS, plus its deferred dispatches still waiting. A task
+ * Peer messages the sender has sent within PEER_MSG_WINDOW_MS, plus its deferred dispatches still waiting and the
+ * dispatches the spawn rung took (rung 'spawn': a worker started for it, so no mailbox message ever counts it). A task
  * dispatchTick hands over later is charged once, when the sender made it: while it waits it counts as a deferred
  * dispatch, and the message stored at delivery counts only when its dispatch was made within the window too. Both
  * halves count by the sending session when Align knows it, so another session of the same harness in the same folder
@@ -411,8 +437,8 @@ export function peerMessagesSent(db: Db, from_session_id: string | null, ident: 
          AND m.from_harness IS ? AND m.from_cwd IS ? ${notEarlier}`,
     ).get(since, ident.harness, ident.cwd, since)) as { n: number };
   const deferred = (from_session_id
-    ? stmt(db, "SELECT COUNT(*) AS n FROM dispatches WHERE state = 'spawn_deferred' AND created_at > ? AND from_session_id = ?").get(since, from_session_id)
-    : stmt(db, "SELECT COUNT(*) AS n FROM dispatches WHERE state = 'spawn_deferred' AND created_at > ? AND from_session_id IS NULL AND from_harness IS ? AND from_cwd IS ?")
+    ? stmt(db, `SELECT COUNT(*) AS n FROM dispatches WHERE ${UNDELIVERED_SQL} AND created_at > ? AND from_session_id = ?`).get(since, from_session_id)
+    : stmt(db, `SELECT COUNT(*) AS n FROM dispatches WHERE ${UNDELIVERED_SQL} AND created_at > ? AND from_session_id IS NULL AND from_harness IS ? AND from_cwd IS ?`)
       .get(since, ident.harness, ident.cwd)) as { n: number };
   return Number(msgs.n) + Number(deferred.n);
 }
@@ -624,7 +650,7 @@ function senderCandidates(db: Db, caller: Caller | undefined, now: number, sys: 
 
 /** The strict_mode text when Align could not tell which session is calling and one that may be is under such a lock. */
 export function strictUnnamedSenderText(mode: ModeName): string {
-  return `Align could not tell which session is calling, and one that may be is limited to ${mode} by a lock that does not cover other sessions, so no work was handed on. Ask the person to hand it on, or to end that lock.`;
+  return `Align could not tell which session is calling, and one that may be is limited to ${MODE_WORDS[mode]} by a lock that does not cover other sessions, so no work was handed on. Ask the person to hand it on, or to end that lock.`;
 }
 
 /**
@@ -951,13 +977,14 @@ function wakeNote(r: Receipt, label: string): string {
  * SteerError only for input the caller must fix (unknown mission or harness, a field out of range), for the peer
  * rate limit (`steer_rate_limited`), and for a caller under a session- or workstream-scoped mode stricter than gated
  * (`strict_mode`, refuseStrictSender); a delivery problem is reported in the receipt, never thrown. `deps.home` is the
- * supervision home (PR 4 reads its spawn switch; its approval key verifies the caller's mode rows unless
- * `deps.verifier` is given); PR 2 starts nothing.
+ * supervision home: its mission-mode switch decides the spawn rung (spawnOpen), and its approval key verifies the
+ * caller's mode rows and the switch's proof unless `deps.verifier` is given. `deps.spawn` starts the worker: left out,
+ * the real one (platform/spawn.ts) is loaded when a spawn runs; null never spawns.
  */
 export async function delegate(
   db: Db,
   input: DispatchInput,
-  deps: { wake: WakeDeps | null; home: string; verifier?: ProofVerifier } & PushChecks,
+  deps: { wake: WakeDeps | null; home: string; verifier?: ProofVerifier; spawn?: SpawnDeps | null } & PushChecks,
   now: number,
 ): Promise<DispatchReceipt> {
   const userHome = packetHome();
@@ -971,7 +998,18 @@ export async function delegate(
   const dispatch_id = newDispatchId();
   const base = { dispatch_id, mission_id: c.mission.mission_id, harness: c.harness };
 
+  if (!target && spawnOpen(db, c.harness, deps, now)) {
+    const spawn = deps.spawn !== undefined ? deps.spawn : await defaultSpawnDeps(deps.wake?.env);
+    if (spawn) {
+      return spawnRung(db, c, {
+        dispatch_id, sender, ident, label, userHome, home: deps.home, spawn,
+        verifier: deps.verifier ?? homeProofVerifier(deps.home),
+      }, now);
+    }
+  }
   if (!target) {
+    // The person allowed spawning, but this align-d runs without active push, so the spawn rung is closed: say so.
+    const noPush = !deps.wake && spawnOptedIn(db, c.harness, deps, now) ? ` ${SPAWN_NEEDS_PUSH_TEXT}` : "";
     tx(db, () => {
       assertPeerBudget(db, sender, ident, 1, now);
       insertDispatch(db, { dispatch_id, c, from_harness: ident.harness, from_cwd: ident.cwd, from_session_id: sender, rung: "deferred", state: "spawn_deferred", message_id: null, target_session_id: null }, now);
@@ -979,12 +1017,12 @@ export async function delegate(
       enqueueNotification(db, {
         dedupe_key: `dispatch_deferred:${dispatch_id}`, source_type: "attention", severity: "low", mission_id: c.mission.mission_id,
         title: `A task for ${label} is waiting for a session`,
-        body: `No ${label} session is live on ${c.mission.title}. The task is delivered when one starts there.`,
+        body: `No ${label} session is live on ${c.mission.title}. The task is delivered when one starts there.${noPush}`,
       }, now);
     });
     return {
       ...base, rung: "deferred", delivery_state: "spawn_deferred", target_session_id: null, message_id: null,
-      note: `No live ${label} session on this mission. The task is delivered when one starts.`,
+      note: `No live ${label} session on this mission. The task is delivered when one starts.${noPush}`,
     };
   }
 
@@ -1060,10 +1098,12 @@ function handoffMarkdown(db: Db, mission_id: string, now: number, home: string):
 /**
  * The text a worker receives for a task, plain and with no em dashes: the task, `Mission: <title>`, the mission's
  * handoff Markdown, `Definition of done: run <verify_cmd> yourself and report the exit code.` when a command was
- * given, and `Budget: $<n>` when a budget was given. At most WORK_PACKET_MAX_CHARS: when it would be longer the
- * handoff is replaced by a pointer to align_handoff, then the task is clipped. align-d never runs verify_cmd.
+ * given, and `Budget: $<n>` when a budget was given. For a worker the spawn rung starts in a lane (`lane`), two lines
+ * come first in that tail: `Lane: <path>, ports <a>-<b>` and `You are in a lane worktree on branch lane/<name>; commit
+ * there; do not push.` At most WORK_PACKET_MAX_CHARS: when it would be longer the handoff is replaced by a pointer to
+ * align_handoff, then the task is clipped (the tail is always kept). align-d never runs verify_cmd.
  */
-export function workPacket(db: Db, input: DispatchInput, now: number, home: string = packetHome()): string {
+export function workPacket(db: Db, input: DispatchInput, now: number, home: string = packetHome(), lane: PacketLane | null = null): string {
   const m = MISSION_ID.test(String(input.mission_id ?? "")) ? getMission(db, input.mission_id) : null;
   const task = noDashes(peerText(String(input.task ?? ""), home));
   // The title is a folder and branch name (missions.ts) or a prompt slug: names an agent can choose, so it is scrubbed
@@ -1072,6 +1112,12 @@ export function workPacket(db: Db, input: DispatchInput, now: number, home: stri
   const title = m ? noDashes(oneLine(unbracket(peerScrub(m.title, home)))).slice(0, 120) : "";
   const missionLine = `Mission: ${m ? title || "untitled" : "unknown"}`;
   const tail: string[] = [];
+  if (lane) {
+    const where = noDashes(oneLine(peerScrub(String(lane.worktree_path), home))).slice(0, 400);
+    const branch = noDashes(oneLine(String(lane.git_branch))).slice(0, 80);
+    tail.push(`Lane: ${where}, ports ${Math.floor(lane.port_start)}-${Math.floor(lane.port_end)}`);
+    tail.push(`You are in a lane worktree on branch ${branch}; commit there; do not push.`);
+  }
   const verify = typeof input.verify_cmd === "string" ? noDashes(oneLine(peerText(input.verify_cmd, home))).slice(0, VERIFY_CMD_MAX_CHARS) : "";
   if (verify) tail.push(`Definition of done: run ${verify} yourself and report the exit code.`);
   const budget = budgetText(input.budget_usd);
@@ -1085,6 +1131,771 @@ export function workPacket(db: Db, input: DispatchInput, now: number, home: stri
   if (out.length <= WORK_PACKET_MAX_CHARS) return out;
   const room = WORK_PACKET_MAX_CHARS - (out.length - task.length);
   return assemble(clip(task, Math.max(20, room)), pointer).slice(0, WORK_PACKET_MAX_CHARS);
+}
+
+/** The lane a spawned worker runs in, as the work packet names it. */
+export type PacketLane = Pick<LaneRow, "worktree_path" | "git_branch" | "port_start" | "port_end">;
+
+// ---- spawn rung (PR 4 task 7, D38) -----------------------------------------------------------------------------------
+
+/**
+ * Said when the person allowed spawning (align mission enable --allow-spawn) but align-d runs without active push, the
+ * other condition of the spawn rung (spawnOpen): status, enable and a deferred delegate say the same. It names the
+ * steps that work for both kinds of align-d: an installed service cannot be installed again over itself (installUnified
+ * refuses while its install record exists), so it is removed first (uninstall needs it stopped and keeps the ledger),
+ * and one started by hand is started again with --wake. No internal names: the person reads it.
+ */
+/**
+ * The steps that turn active push on, for both kinds of align-d (SPAWN_NEEDS_PUSH_TEXT's second half). mission-cli.ts
+ * gives them too when it cannot tell how align-d runs, so the two texts cannot drift apart.
+ */
+export const SPAWN_PUSH_STEPS_TEXT = "To turn it on for an installed service: stop the Align background service, run align supervise uninstall, then run align supervise install --wake with the other options you installed it with. For a service you started yourself: stop it and run align supervise up --wake.";
+export const SPAWN_NEEDS_PUSH_TEXT = `Align starts worker sessions only while its background service runs with --wake (it wakes idle sessions), and it runs without it now, so Align starts none. ${SPAWN_PUSH_STEPS_TEXT}`;
+
+/** Harnesses the spawn rung starts headless: Claude Code (`claude -p`) and Codex (`codex exec`). */
+export type SpawnHarness = "claude-code" | "codex";
+export const SPAWN_HARNESSES: ReadonlySet<string> = new Set<SpawnHarness>(["claude-code", "codex"]);
+/**
+ * How long the draft_only lock on a spawned worker's lane lasts: 24 hours, the cap for an auto_policy row. While the
+ * worker runs, align-d's reap renews it (renewWorkerLock) once less than SPAWN_LOCK_RENEW_MS of it is left.
+ */
+export const SPAWN_LOCK_MS = 24 * 60 * 60_000;
+/** A running worker's lock is renewed once less than this is left: half a lock, so align-d may be down half a day. */
+export const SPAWN_LOCK_RENEW_MS = 12 * 60 * 60_000;
+/**
+ * A dispatch still 'spawning' with no pid this long after spawnRung reserved it was left behind by a process that
+ * stopped while starting the worker (align-d shut down during `git worktree add` or the launch): no start takes this
+ * long (each git call stops at 30 s, the launch at 3 s), so the reap records it as ended (spawnExited).
+ */
+export const SPAWN_ORPHAN_MS = 15 * 60_000;
+/**
+ * A worker counts against SPAWN_MAX_LIVE_PER_MISSION until its process exits (seen by the process that started it, or
+ * by align-d's once-a-minute reap when an earlier align-d started it), and at most this long: a pid the reap still
+ * finds alive (reused by another program) stops counting after 24 hours.
+ */
+export const SPAWN_LIVE_MAX_MS = 24 * 60 * 60_000;
+const SPAWN_DAY_MS = 24 * 60 * 60_000;
+/** Most of a worker's output read back when it exits (it is read only to find refused edits). */
+const SPAWN_OUTPUT_READ_MAX = 1024 * 1024;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** Claude Code tools that edit files: a permission denial of one means the worker could not edit files. */
+const EDIT_TOOLS: ReadonlySet<string> = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+/** The plain report for a worker whose own harness settings refused its file edits (Known limit 9). */
+export const WORKER_NO_EDIT_TEXT = "worker could not edit files";
+
+export interface SpawnLaunchOptions {
+  /** The lane worktree the worker runs in. */
+  cwd: string;
+  /** The work packet, written to the child's stdin, which is then closed. Task text never goes in argv. */
+  input: string;
+  env: NodeJS.ProcessEnv;
+  /** File for the child's stdout and stderr (created 0600), or null to discard them. */
+  output: string | null;
+  /** Called once when the child exits, if this process is still running then. */
+  onExit?: (code: number | null) => void;
+}
+
+/**
+ * The spawn seam (D5, B1). platform/spawn.ts realSpawnDeps is the real one; tests inject fakes. `resolve` finds the
+ * harness CLI (on win32 only a .exe; a .cmd or .bat is refused with WIN32_SCRIPT_REFUSAL); `launch` starts it
+ * detached, argv only, no shell, and resolves once it started or failed; `lanes` runs git and probes ports for a new
+ * dl- lane.
+ */
+export interface SpawnDeps {
+  platform: NodeJS.Platform;
+  /** The worker's environment before spawnEnv removes CLAUDECODE and CLAUDE_CODE_ENTRYPOINT. */
+  env: NodeJS.ProcessEnv;
+  resolve(bin: "claude" | "codex"): { file: string } | { refused: string };
+  launch(file: string, args: string[], o: SpawnLaunchOptions): Promise<{ ok: boolean; pid: number | null; note: string }>;
+  lanes: LaneDeps;
+  /** The Claude Code session id to start with (default crypto.randomUUID). */
+  newSessionId?: () => string;
+}
+
+/**
+ * Argv for a spawn (pure). Only fixed flags, a UUID and the lane folder; never task text (it goes on stdin) and no
+ * permission flag: the person's own harness settings decide what the worker may do (Known limit 9).
+ *   claude-code: claude -p --session-id <uuid> --output-format json
+ *   codex:       codex exec --json -C <lane path> -
+ */
+export function spawnArgs(harness: SpawnHarness, o: { session_id: string | null; cwd: string }): { bin: "claude" | "codex"; args: string[] } {
+  if (harness === "claude-code") {
+    if (typeof o.session_id !== "string" || !UUID_RE.test(o.session_id)) throw new Error("A Claude Code worker needs a session id (a UUID).");
+    return { bin: "claude", args: ["-p", "--session-id", o.session_id, "--output-format", "json"] };
+  }
+  if (harness === "codex") {
+    if (typeof o.cwd !== "string" || !path.isAbsolute(o.cwd) || o.cwd.startsWith("-")) throw new Error("A Codex worker needs an absolute lane folder.");
+    return { bin: "codex", args: ["exec", "--json", "-C", o.cwd, "-"] };
+  }
+  throw new Error(`Align does not start ${String(harness)} sessions.`);
+}
+
+/**
+ * The worker's environment: `env` without CLAUDECODE and CLAUDE_CODE_ENTRYPOINT (any letter case; a worker must not
+ * look like a child of the calling Claude Code session), plus ALIGN_DISPATCH_ID.
+ */
+export function spawnEnv(env: NodeJS.ProcessEnv, dispatch_id: string): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(env ?? {})) {
+    const up = k.toUpperCase();
+    if (up === "CLAUDECODE" || up === "CLAUDE_CODE_ENTRYPOINT" || up === "ALIGN_DISPATCH_ID" || v === undefined) continue;
+    out[k] = v;
+  }
+  out.ALIGN_DISPATCH_ID = dispatch_id;
+  return out;
+}
+
+/**
+ * What a spawned worker reads on stdin: the work packet as agent peer text (D36), under the same header and
+ * untrusted() envelope engine/mailbox.ts formatMessages gives a task delivered through the mailbox.
+ */
+export function spawnInput(packet: string, dispatch_id: string, from_harness: string | null): string {
+  const who = from_harness ? `agent session ${harnessLabel(from_harness)}` : "agent session";
+  return `[${PEER_HEADER}, normal priority, id ${dispatch_id}]\n${untrusted(who, packet)}`;
+}
+
+/**
+ * Whether the spawn rung may run for this delegate: active push on, a supervision home, a Claude Code or Codex task,
+ * and the person's opt-in. The opt-in is mission-mode.json with allow_spawn (spawnAllowed) whose proof verifies here
+ * (missionModeCheck against `deps.verifier`, else the home's approval key): outside align-d no check is registered
+ * with the switch, so a forged file alone never starts anything.
+ */
+function spawnOpen(db: Db, harness: string, deps: { wake: WakeDeps | null; home: string; verifier?: ProofVerifier; spawn?: SpawnDeps | null }, now: number): boolean {
+  return !!deps.wake && spawnOptedIn(db, harness, deps, now);
+}
+
+/** spawnOpen without the active push condition: the person allowed spawning for this harness's task (mission-mode.json). */
+function spawnOptedIn(db: Db, harness: string, deps: { home: string; verifier?: ProofVerifier; spawn?: SpawnDeps | null }, now: number): boolean {
+  if (!deps.home || deps.spawn === null || !SPAWN_HARNESSES.has(harness)) return false;
+  try {
+    if (!spawnAllowed(deps.home, now)) return false;
+    const mode = readMissionMode(deps.home);
+    if (!mode || !mode.enabled || !mode.allow_spawn) return false;
+    return missionModeCheck(db, deps.home, deps.verifier ?? homeProofVerifier(deps.home), () => {})(mode, now);
+  } catch {
+    return false;
+  }
+}
+
+/** The real spawn seam, loaded only when a spawn runs, so this module never imports child_process itself. */
+async function defaultSpawnDeps(env: NodeJS.ProcessEnv | undefined): Promise<SpawnDeps | null> {
+  try {
+    return (await import("../platform/spawn.ts")).realSpawnDeps(env ?? process.env);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Why a new spawn would pass a cap, or null: SPAWN_MAX_PER_DAY workers started or tried in the last 24 hours (every mission),
+ * or SPAWN_MAX_LIVE_PER_MISSION of this mission's workers still starting or running (SPAWN_LIVE_MAX_MS).
+ */
+export function spawnCapReason(db: Db, mission_id: string, now: number): string | null {
+  // A start that failed after its lane was taken (spawn_cwd set, the dispatch then deferred) counts as well.
+  const day = stmt(db, "SELECT COUNT(*) AS n FROM dispatches WHERE (rung = 'spawn' OR spawn_cwd IS NOT NULL) AND created_at > ?").get(now - SPAWN_DAY_MS) as { n: number };
+  if (Number(day.n) >= SPAWN_MAX_PER_DAY) return `Align already started ${SPAWN_MAX_PER_DAY} sessions in the last 24 hours, its daily limit`;
+  const live = stmt(db,
+    `SELECT COUNT(*) AS n FROM dispatches WHERE mission_id = ? AND created_at > ? AND rung = 'spawn'
+       AND (state = 'spawning' OR (state IN ('spawned','linked') AND spawn_pid IS NOT NULL))`,
+  ).get(mission_id, now - SPAWN_LIVE_MAX_MS) as { n: number };
+  if (Number(live.n) >= SPAWN_MAX_LIVE_PER_MISSION) {
+    return `${SPAWN_MAX_LIVE_PER_MISSION} sessions Align started for this mission are still running, the most it runs at once`;
+  }
+  return null;
+}
+
+interface SpawnContext {
+  dispatch_id: string;
+  sender: string | null;
+  ident: { harness: string | null; cwd: string | null };
+  label: string;
+  /** The user home, for ~ paths in the packet. */
+  userHome: string;
+  /** The supervision home: the lock mirror and worker output files. */
+  home: string;
+  verifier: ProofVerifier;
+  spawn: SpawnDeps;
+}
+
+const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/**
+ * The spawn rung. Reserves the dispatch (rung 'spawn', state 'spawning') with the peer budget and the caps checked in
+ * one transaction (a cap hit is deferred with its reason, like PR 2's deferred rung); finds the harness CLI; takes a
+ * free dl- lane of the mission that Align made for an earlier delegate (claimLaneForDelegate; never a lane the person
+ * made) or creates `dl-<first 8 hex of the dispatch id>` with no leases;
+ * sets a workstream draft_only lock on the lane (auto_policy, SPAWN_LOCK_MS) and rewrites the lock mirror; then
+ * starts the worker in the lane with the work packet on stdin. Success: state 'spawned' with spawn_pid, lane_id,
+ * spawn_cwd and, for Claude Code, target_session_id (the --session-id). Any failure: state 'spawn_deferred' with the
+ * reason in the receipt and in a low notification; dispatchTick then delivers the task to a session that starts.
+ */
+async function spawnRung(db: Db, c: CleanDispatch, x: SpawnContext, now: number): Promise<DispatchReceipt> {
+  const { dispatch_id, label } = x;
+  const harness = c.harness as SpawnHarness;
+  const mission_id = c.mission.mission_id;
+  const base = { dispatch_id, mission_id, harness: c.harness, message_id: null };
+  const cap = tx(db, () => {
+    assertPeerBudget(db, x.sender, x.ident, 1, now);
+    const why = spawnCapReason(db, mission_id, now);
+    insertDispatch(db, {
+      dispatch_id, c, from_harness: x.ident.harness, from_cwd: x.ident.cwd, from_session_id: x.sender,
+      rung: why ? "deferred" : "spawn", state: why ? "spawn_deferred" : "spawning", message_id: null, target_session_id: null,
+    }, now);
+    if (why) deferredNotice(db, c, dispatch_id, label, `${why}.`, now);
+    return why;
+  });
+  if (cap) {
+    return { ...base, rung: "deferred", delivery_state: "spawn_deferred", target_session_id: null, note: `${cap}. The task is delivered when a ${label} session starts on this mission.` };
+  }
+  let lane: LaneRow | null = null;
+  const fail = (reason: string, exact = false): DispatchReceipt => {
+    const said = exact ? reason : `Align could not start a ${label} session (${oneSentence(reason)}).`;
+    tx(db, () => {
+      // spawn_cwd stays set once a lane was taken: the attempt counts toward SPAWN_MAX_PER_DAY (spawnCapReason).
+      stmt(db, "UPDATE dispatches SET rung = 'deferred', state = 'spawn_deferred', target_session_id = NULL, lane_id = ?, spawn_cwd = ?, updated_at = ? WHERE dispatch_id = ?")
+        .run(lane?.lane_id ?? null, lane?.worktree_path ?? null, now, dispatch_id);
+      // No worker runs (launchDetached stops a child that starts after its time limit), so the lane is free again for
+      // the next delegate rather than reserved for good. Its draft_only row stays until its end time: an auto_policy
+      // lock is never lifted without the person (D33).
+      if (lane) releaseDelegateLane(db, lane.lane_id, c.harness, now);
+      deferredNotice(db, c, dispatch_id, label, said, now);
+    });
+    return { ...base, rung: "deferred", delivery_state: "spawn_deferred", target_session_id: null, note: exact ? said : `${said} The task is delivered when one starts on this mission.` };
+  };
+  let found: { file: string } | { refused: string };
+  try {
+    found = x.spawn.resolve(harness === "claude-code" ? "claude" : "codex");
+  } catch (err) {
+    return fail(errText(err));
+  }
+  if ("refused" in found) return fail(found.refused, true);
+  if (!("file" in found) || typeof found.file !== "string" || !found.file) return fail(`the ${label} program was not found`);
+  // Never the repository root, and never a lane the person made (D38): a free dl- lane Align made for an earlier
+  // delegate, else a new one, reserved by its own id (an older lane that became free meanwhile is not taken instead).
+  lane = claimLaneForDelegate(db, mission_id, c.harness, now);
+  if (!lane) {
+    if (!c.mission.repo_root) return fail("the mission has no repository folder to make a lane in");
+    try {
+      const made = await createLane(db, x.spawn.lanes, { name: `${DELEGATE_LANE_PREFIX}${dispatch_id.slice(3, 11)}`, cwd: c.mission.repo_root, mission_id });
+      lane = claimLaneForDelegate(db, mission_id, c.harness, now, made.lane_id);
+      if (!lane) return fail("the lane Align made was taken before the worker could start");
+    } catch (err) {
+      return fail(err instanceof LaneRefusal ? err.message : `the lane could not be made: ${errText(err)}`);
+    }
+  }
+  const laneName = lane.git_branch.startsWith("lane/") ? lane.git_branch.slice(5) : lane.lane_id.replace(/^ln_/, "");
+  const session_id = harness === "claude-code" ? (x.spawn.newSessionId ?? crypto.randomUUID)() : null;
+  let argv: { bin: string; args: string[] };
+  try {
+    argv = spawnArgs(harness, { session_id, cwd: lane.worktree_path });
+  } catch (err) {
+    return fail(errText(err));
+  }
+  try {
+    setWorkerLock(db, { lane, laneName, label, session_id, expires_at: now + SPAWN_LOCK_MS }, now, x.spawn.platform);
+    writeLockMirror(db, x.home, x.verifier, now);
+  } catch (err) {
+    return fail(`the lane's draft-only lock could not be set: ${errText(err)}`);
+  }
+  const packet = workPacket(db, dispatchText(c), now, x.userHome, lane);
+  const output = path.join(x.home, "spawn", `${dispatch_id}.out`);
+  sweepSpawnOutput(path.dirname(output), now);
+  // The lane, folder and Claude Code session id are on the row before the worker starts, so a session that starts at
+  // once is linked by the next tick.
+  stmt(db, "UPDATE dispatches SET lane_id = ?, spawn_cwd = ?, target_session_id = ?, updated_at = ? WHERE dispatch_id = ?")
+    .run(lane.lane_id, lane.worktree_path, session_id, now, dispatch_id);
+  let started: { ok: boolean; pid: number | null; note: string };
+  try {
+    started = await x.spawn.launch(found.file, argv.args, {
+      cwd: lane.worktree_path, input: spawnInput(packet, dispatch_id, x.ident.harness), env: spawnEnv(x.spawn.env, dispatch_id), output,
+      onExit: (code) => spawnExited(db, dispatch_id, code, output, x.spawn.lanes.now()),
+    });
+  } catch (err) {
+    started = { ok: false, pid: null, note: errText(err) };
+  }
+  if (!started.ok) return fail(started.note || "the program did not start");
+  stmt(db, "UPDATE dispatches SET state = CASE WHEN state = 'spawning' THEN 'spawned' ELSE state END, spawn_pid = ?, updated_at = ? WHERE dispatch_id = ?")
+    .run(Number.isSafeInteger(started.pid) ? started.pid : null, now, dispatch_id);
+  markPacketsChanged(db, [mission_id]);
+  const where = `lane ${laneName}`;
+  const note = session_id
+    ? `Started a ${label} session in ${where} as session ${session_id}; it may edit files only as far as its own settings allow.`
+    : `Started a ${label} session in ${where}; Align links it to this task when it starts there, and it may edit files only as far as its own settings allow.`;
+  return { ...base, rung: "spawn", delivery_state: "spawned", target_session_id: session_id, note };
+}
+
+/**
+ * The D38 lock on a spawned worker: draft_only with protect_main, set_by auto_policy, until `expires_at`. It is set on
+ * the lane's workstream (sessions in the lane stay in it whatever branch they switch to, ingest.ts sessionWorkstream)
+ * and, once the worker's session id is known (Claude Code's --session-id before launch, a Codex session when
+ * linkSpawned links it), on that session too, so the lock follows the worker into any folder or branch.
+ */
+function setWorkerLock(
+  db: Db, w: { lane: Pick<LaneRow, "worktree_path" | "git_branch"> | null; laneName: string; label: string; session_id: string | null; expires_at: number },
+  now: number, platform: NodeJS.Platform,
+): void {
+  const base = {
+    mode: "draft_only" as const, allow_docs: false, protect_main: true, expires_at: w.expires_at,
+    reason: `Align started a ${w.label} worker in lane ${w.laneName}`, set_by: "auto_policy" as const,
+  };
+  if (w.lane) setMode(db, { ...base, scope: "workstream", target_id: workstreamId(w.lane.worktree_path, w.lane.git_branch) }, now, platform);
+  if (w.session_id) setMode(db, { ...base, scope: "session", target_id: w.session_id }, now, platform);
+}
+
+/** One low notice for a task left waiting (the PR 2 notice), with the reason when the spawn rung could not start one. */
+function deferredNotice(db: Db, c: CleanDispatch, dispatch_id: string, label: string, reason: string | null, now: number): void {
+  enqueueNotification(db, {
+    dedupe_key: `dispatch_deferred:${dispatch_id}`, source_type: "attention", severity: "low", mission_id: c.mission.mission_id,
+    title: `A task for ${label} is waiting for a session`,
+    body: `${reason ? `${reason} ` : ""}No ${label} session is live on ${c.mission.title}. The task is delivered when one starts there.`,
+  }, now);
+}
+
+/**
+ * The process that started a worker saw it exit: link it first (its session may have started just before), then
+ * clear spawn_pid (it no longer counts as running), mark a worker that never linked 'spawn_failed', and read its
+ * output once for refused edits (Claude Code's `permission_denials` naming an edit tool), which queue a medium notice
+ * "<mission>: worker could not edit files". The output file is removed. Never throws.
+ */
+export function spawnExited(
+  db: Db, dispatch_id: string, code: number | null, output: string | null, now: number, log: (line: string) => void = stderrLog,
+  why: "exited" | "never_started" = "exited",
+): void {
+  let text = "";
+  try {
+    if (output) text = readHead(output, SPAWN_OUTPUT_READ_MAX);
+  } catch {
+    /* no output */
+  }
+  try {
+    if (!db.isOpen) return;
+    linkSpawned(db, now, log, dispatch_id);
+    tx(db, () => {
+      const row = stmt(db,
+        `UPDATE dispatches SET spawn_pid = NULL, state = CASE WHEN state IN ('spawning','spawned') THEN 'spawn_failed' ELSE state END, updated_at = MAX(updated_at, ?)
+           WHERE dispatch_id = ? RETURNING mission_id, harness, state, lane_id`,
+      ).get(now, dispatch_id) as { mission_id: string; harness: string; state: string; lane_id: string | null } | undefined;
+      if (!row) return;
+      markPacketsChanged(db, [row.mission_id]);
+      if (row.state === "spawn_failed") {
+        const never = why === "never_started";
+        log(never
+          ? `align-d: ${new Date(now).toISOString()} dispatch ${dispatch_id}: the worker never started (Align stopped while starting it)`
+          : `align-d: ${new Date(now).toISOString()} dispatch ${dispatch_id}: the worker ended (code ${code ?? "none"}) before Align saw its session`);
+        // The lane is free for the next delegate (no session ever owned it), and the person hears the task may not be done.
+        if (row.lane_id) releaseDelegateLane(db, row.lane_id, row.harness, now);
+        const m = getMission(db, row.mission_id);
+        const name = row.lane_id ? `lane ${row.lane_id.replace(/^ln_/, "")}` : "its lane";
+        enqueueNotification(db, {
+          dedupe_key: `dispatch_spawn_failed:${dispatch_id}`, source_type: "attention", severity: "medium", mission_id: row.mission_id,
+          title: `${m?.title ?? "A mission"}: a worker Align started ended early`,
+          body: (never
+            ? `Align stopped while it was starting a ${harnessLabel(row.harness)} session in ${name}, so the task is probably not done. `
+            : `The ${harnessLabel(row.harness)} session Align started in ${name} ended (code ${code ?? "none"}) before Align saw it start, so the task is probably not done. `)
+            + "Check the lane, then start a session there yourself or delegate the task again.",
+        }, now);
+      }
+      if (row.harness === "claude-code" && editDenied(text)) {
+        const m = getMission(db, row.mission_id);
+        const name = row.lane_id ? row.lane_id.replace(/^ln_/, "") : "its lane";
+        enqueueNotification(db, {
+          dedupe_key: `dispatch_no_edit:${dispatch_id}`, source_type: "attention", severity: "medium", mission_id: row.mission_id,
+          title: `${m?.title ?? "A mission"}: ${WORKER_NO_EDIT_TEXT}`,
+          body: `The ${harnessLabel(row.harness)} session Align started in lane ${name} was refused file edits by its own settings, so the task is probably not done. `
+            + "Start a session there yourself, or allow edits in that harness's settings.",
+        }, now);
+      }
+    });
+  } catch (err) {
+    log(`align-d: dispatch ${dispatch_id}: recording the worker's exit failed: ${oneSentence(errText(err))}`);
+  } finally {
+    if (output) {
+      try {
+        fs.rmSync(output, { force: true });
+      } catch {
+        /* left for the next spawn's sweep */
+      }
+    }
+  }
+}
+
+/** Whether a worker Align started is still running (reapSpawned's test seam): its pid and when its dispatch was made. */
+export type WorkerAlive = (pid: number, created_at: number) => boolean;
+
+/** How far the clock may be off between a dispatch's created_at and the boot time read from the system uptime. */
+const BOOT_MARGIN_MS = 5 * 60_000;
+
+/**
+ * Whether the worker Align started with this pid is still running. A dispatch made before this computer last started
+ * cannot have a running worker (its pid now belongs to whatever got it after the boot). Otherwise signal 0: success
+ * means a process with the pid exists. EPERM means it exists but belongs to another user: Align starts workers as
+ * this same user, so that process is not the worker (the pid was reused), and it counts as gone.
+ */
+function pidAlive(pid: number, created_at?: number): boolean {
+  if (typeof created_at === "number" && Number.isFinite(created_at)) {
+    let bootAt = Number.NaN;
+    try {
+      bootAt = Date.now() - os.uptime() * 1000;
+    } catch {
+      bootAt = Number.NaN;
+    }
+    if (Number.isFinite(bootAt) && created_at < bootAt - BOOT_MARGIN_MS) return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The newest draft_only lock with protected branches that Align set (auto_policy) at one target, live, ended or past
+ * its end time (scope_modes_lookup through `active IN (0, 1)`).
+ */
+const WORKER_LOCK_NEWEST_SQL = `SELECT active, ended_at, expires_at, created_at FROM scope_modes WHERE active IN (0, 1) AND scope = ? AND target_id = ?
+  AND mode = 'draft_only' AND protect_main = 1 AND set_by = 'auto_policy' ORDER BY created_at DESC, rowid DESC LIMIT 1`;
+
+/**
+ * Whether the worker did anything at or after `since`: its session was active (sessions.last_active_at), or it wrote
+ * to its output file (<home>/spawn/<dispatch id>.out). A pid the reap finds alive proves only that some process holds
+ * it; a worker that has done nothing for a whole lock's span has most likely ended and the pid gone to another program.
+ */
+function workerActiveSince(db: Db, d: { dispatch_id: string; target_session_id: string | null }, home: string | null, since: number): boolean {
+  if (typeof d.target_session_id === "string" && d.target_session_id) {
+    const s = stmt(db, "SELECT last_active_at FROM sessions WHERE session_id = ?").get(d.target_session_id) as { last_active_at: number } | undefined;
+    if (s && Number(s.last_active_at) >= since) return true;
+  }
+  if (!home) return false;
+  try {
+    const st = fs.statSync(path.join(home, "spawn", `${d.dispatch_id}.out`), { throwIfNoEntry: false });
+    return !!st && st.mtimeMs >= since;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * D38 for a worker that runs longer than its lock: while reapSpawned finds it running, its lane's workstream row and
+ * its session row (once the session id is known) are set again for SPAWN_LOCK_MS from now when less than
+ * SPAWN_LOCK_RENEW_MS of the newest such lock is left, or it has already ended at its own end time (the computer slept,
+ * or no align-d ran, through the whole renewal window: the worker must not go on unlocked). One the person ended (a
+ * relax sets active = 0 and ended_at) stays ended, and an older row that only ran out is never brought back past it.
+ * Each renewal must be earned: the worker did something since the newest lock was set (workerActiveSince), so a pid
+ * that another program got after the worker ended renews the lock at most once more. A new row, never a longer end on
+ * the old one: setMode only adds rows (D33). True when a row was added, so the caller rewrites the lock mirror.
+ */
+function renewWorkerLock(
+  db: Db, d: { dispatch_id: string; harness: string; lane_id: string | null; target_session_id: string | null }, home: string | null, now: number,
+): boolean {
+  const lane = d.lane_id
+    ? (stmt(db, "SELECT worktree_path, git_branch, lane_id FROM lanes WHERE lane_id = ?").get(d.lane_id) as Pick<LaneRow, "worktree_path" | "git_branch" | "lane_id"> | undefined)
+    : undefined;
+  const due = (scope: "workstream" | "session", target: string): boolean => {
+    const row = stmt(db, WORKER_LOCK_NEWEST_SQL).get(scope, target) as { active: number; ended_at: number | null; expires_at: number | null; created_at: number } | undefined;
+    if (!row || Number(row.active) !== 1 || row.ended_at !== null) return false;
+    const end = row.expires_at === null ? Number.MAX_SAFE_INTEGER : Number(row.expires_at);
+    return end - now < SPAWN_LOCK_RENEW_MS && workerActiveSince(db, d, home, Number(row.created_at));
+  };
+  const wsDue = !!lane && due("workstream", workstreamId(lane.worktree_path, lane.git_branch));
+  const session = typeof d.target_session_id === "string" && d.target_session_id ? d.target_session_id : null;
+  const sesDue = session !== null && due("session", session);
+  if (!wsDue && !sesDue) return false;
+  const laneName = lane ? (lane.git_branch.startsWith("lane/") ? lane.git_branch.slice(5) : lane.lane_id.replace(/^ln_/, "")) : (d.lane_id ?? "its lane").replace(/^ln_/, "");
+  setWorkerLock(db, { lane: wsDue && lane ? lane : null, laneName, label: harnessLabel(d.harness), session_id: sesDue ? session : null, expires_at: now + SPAWN_LOCK_MS }, now, process.platform);
+  return true;
+}
+
+/**
+ * At align-d's start and once a minute after (reapDue): workers the ledger still counts as running (spawn_pid set,
+ * within SPAWN_LIVE_MAX_MS, or BUDGET_SPAWN_MAX_MS for the budget check, whichever is longer) whose
+ * process is gone ended while no align-d watched them (a crash, a reboot, or on linux a service restart without
+ * systemd-run, platform/spawn.ts). Each is recorded the way spawnExited records an exit it saw: the pid cleared, so it
+ * no longer holds a SPAWN_MAX_LIVE_PER_MISSION place, and a worker that never linked becomes spawn_failed with its
+ * medium notice and its lane freed. A worker made before the last boot, or whose pid now belongs to another user, is
+ * gone (pidAlive). A worker still running keeps its D38 lock (renewWorkerLock, then the lock mirror is rewritten). A
+ * dispatch left 'spawning' with no pid for SPAWN_ORPHAN_MS (its process stopped while starting the worker) is
+ * recorded the same way, so it stops holding a live place. Returns how many were recorded. `alive` is a test seam.
+ * Never throws.
+ */
+export function reapSpawned(db: Db, home: string | null, now: number, log: (line: string) => void = stderrLog, alive: WorkerAlive = pidAlive): number {
+  type Row = { dispatch_id: string; spawn_pid: number; created_at: number; harness: string; lane_id: string | null; target_session_id: string | null };
+  let rows: Row[];
+  let orphans: { dispatch_id: string }[];
+  const since = now - Math.max(SPAWN_LIVE_MAX_MS, BUDGET_SPAWN_MAX_MS);
+  try {
+    rows = stmt(db,
+      `SELECT dispatch_id, spawn_pid, created_at, harness, lane_id, target_session_id FROM dispatches
+         WHERE spawn_pid IS NOT NULL AND state IN ('spawning','spawned','linked') AND created_at > ? ORDER BY created_at LIMIT 500`,
+    ).all(since) as Row[];
+    orphans = stmt(db,
+      `SELECT dispatch_id FROM dispatches WHERE state = 'spawning' AND spawn_pid IS NULL AND rung = 'spawn' AND created_at > ? AND updated_at < ?
+         ORDER BY created_at LIMIT 500`,
+    ).all(since, now - SPAWN_ORPHAN_MS) as { dispatch_id: string }[];
+  } catch {
+    return 0;
+  }
+  let n = 0;
+  let renewed = false;
+  for (const r of rows) {
+    const pid = Number(r.spawn_pid);
+    if (Number.isSafeInteger(pid) && pid > 0 && alive(pid, Number(r.created_at))) {
+      try {
+        if (renewWorkerLock(db, r, home, now)) renewed = true;
+      } catch (err) {
+        log(`align-d: ${new Date(now).toISOString()} dispatch ${r.dispatch_id}: the running worker's lock was not renewed: ${oneSentence(errText(err))}`);
+      }
+      continue;
+    }
+    log(`align-d: ${new Date(now).toISOString()} dispatch ${r.dispatch_id}: its worker (pid ${r.spawn_pid}) is no longer running`);
+    spawnExited(db, r.dispatch_id, null, home ? path.join(home, "spawn", `${r.dispatch_id}.out`) : null, now, log);
+    n++;
+  }
+  for (const o of orphans) {
+    log(`align-d: ${new Date(now).toISOString()} dispatch ${o.dispatch_id}: Align stopped while starting its worker, so it is recorded as ended`);
+    spawnExited(db, o.dispatch_id, null, home ? path.join(home, "spawn", `${o.dispatch_id}.out`) : null, now, log, "never_started");
+    n++;
+  }
+  if (renewed && home) {
+    try {
+      writeLockMirror(db, home, homeProofVerifier(home), now);
+    } catch (err) {
+      log(`align-d: ${new Date(now).toISOString()} the lock mirror was not rewritten after a worker's lock was renewed: ${oneSentence(errText(err))}`);
+    }
+  }
+  return n;
+}
+
+/** How often the dispatch loop looks for workers that ended unseen (reapDue). */
+export const SPAWN_REAP_EVERY_MS = 60_000;
+/** When each ledger's dispatch loop last looked (reapDue). */
+let reapedAt = new WeakMap<Db, number>();
+
+/**
+ * reapSpawned from the dispatch loop, at most once per SPAWN_REAP_EVERY_MS per ledger. A worker outlives an align-d
+ * restart on darwin (and on linux under systemd-run), and only the align-d that started it hears its exit: a worker
+ * still running when a new align-d started, which exits later, would otherwise keep spawn_pid set and hold a
+ * SPAWN_MAX_LIVE_PER_MISSION place until SPAWN_LIVE_MAX_MS. Never throws.
+ */
+function reapDue(db: Db, home: string | null, now: number, log: (line: string) => void, alive: WorkerAlive): void {
+  const last = reapedAt.get(db);
+  if (last !== undefined && now - last < SPAWN_REAP_EVERY_MS && now >= last) return;
+  reapedAt.set(db, now);
+  reapSpawned(db, home, now, log, alive);
+}
+
+/** Worker output files older than SPAWN_OUTPUT_KEEP_MS (their exit was seen by no running process) are removed. */
+const SPAWN_OUTPUT_KEEP_MS = 7 * 24 * 60 * 60_000;
+
+function sweepSpawnOutput(dir: string, now: number): void {
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (!/^dp_[0-9a-f]{16}\.out$/.test(name)) continue;
+      const f = path.join(dir, name);
+      const st = fs.lstatSync(f, { throwIfNoEntry: false });
+      if (st?.isFile() && now - st.mtimeMs > SPAWN_OUTPUT_KEEP_MS) fs.rmSync(f, { force: true });
+    }
+  } catch {
+    /* no folder yet */
+  }
+}
+
+/** True when a Claude Code `--output-format json` result lists a permission denial of a tool that edits files. */
+export function editDenied(text: string): boolean {
+  const start = text.indexOf("{");
+  if (start < 0) return false;
+  let doc: unknown;
+  try {
+    doc = JSON.parse(text.slice(start));
+  } catch {
+    return false;
+  }
+  const denials = (doc as { permission_denials?: unknown })?.permission_denials;
+  return Array.isArray(denials) && denials.some((d) => EDIT_TOOLS.has(String((d as { tool_name?: unknown })?.tool_name ?? "")));
+}
+
+function readHead(file: string, max: number): string {
+  const fd = fs.openSync(file, "r");
+  try {
+    const buf = Buffer.alloc(max);
+    const n = fs.readSync(fd, buf, 0, max, 0);
+    return buf.subarray(0, n).toString("utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Link spawned dispatches to their session (state 'linked'): Claude Code by the --session-id Align chose (a sessions
+ * row with that id exists); Codex by the lane owner claim (lanes.ts claimLaneOwner at the session's start in the
+ * lane: a Codex session that started after the dispatch owns its lane, and becomes target_session_id, and gets the
+ * session-scoped D38 lock until the dispatch's lock ends). Each link is logged with how it was made. Reads through the
+ * dispatches_open index. Returns how many were linked.
+ */
+function linkSpawned(db: Db, now: number, log: (line: string) => void, dispatch_id?: string): number {
+  const one = dispatch_id ? " AND dispatch_id = ?" : "";
+  const args = (...a: (string | number)[]): (string | number)[] => (dispatch_id ? [...a, dispatch_id] : a);
+  const byId = stmt(db,
+    `UPDATE dispatches SET state = 'linked', updated_at = ? WHERE state IN ('spawning','spawned') AND harness = 'claude-code' AND target_session_id IS NOT NULL${one}
+       AND EXISTS (SELECT 1 FROM sessions s WHERE s.session_id = dispatches.target_session_id) RETURNING dispatch_id, mission_id, target_session_id`,
+  ).all(...args(now)) as { dispatch_id: string; mission_id: string; target_session_id: string }[];
+  const byLane = stmt(db,
+    `UPDATE dispatches SET state = 'linked', target_session_id = (SELECT l.owner_session_id FROM lanes l WHERE l.lane_id = dispatches.lane_id), updated_at = ?
+       WHERE state IN ('spawning','spawned') AND harness = 'codex' AND lane_id IS NOT NULL${one}
+         AND EXISTS (SELECT 1 FROM lanes l JOIN sessions s ON s.session_id = l.owner_session_id
+           WHERE l.lane_id = dispatches.lane_id AND s.harness = 'codex' AND s.started_at >= dispatches.created_at)
+     RETURNING dispatch_id, mission_id, target_session_id`,
+  ).all(...args(now)) as { dispatch_id: string; mission_id: string; target_session_id: string }[];
+  // A Codex worker's session id is known only now: its D38 lock follows that session from here on (setWorkerLock).
+  for (const r of byLane) {
+    try {
+      const d = stmt(db, "SELECT created_at, lane_id, harness FROM dispatches WHERE dispatch_id = ?").get(r.dispatch_id) as { created_at: number; lane_id: string | null; harness: string } | undefined;
+      const until = d ? Number(d.created_at) + SPAWN_LOCK_MS : 0;
+      if (d && until > now && r.target_session_id) {
+        setWorkerLock(db, { lane: null, laneName: d.lane_id ? d.lane_id.replace(/^ln_/, "") : "its lane", label: harnessLabel(d.harness), session_id: r.target_session_id, expires_at: until }, now, process.platform);
+      }
+    } catch (err) {
+      log(`align-d: ${new Date(now).toISOString()} dispatch ${r.dispatch_id}: the worker's session lock was not set: ${oneSentence(errText(err))}`);
+    }
+  }
+  for (const r of byId) log(`align-d: ${new Date(now).toISOString()} dispatch ${r.dispatch_id} linked to session ${r.target_session_id} by its --session-id`);
+  for (const r of byLane) log(`align-d: ${new Date(now).toISOString()} dispatch ${r.dispatch_id} linked to session ${r.target_session_id} by its lane owner claim`);
+  markPacketsChanged(db, [...byId, ...byLane].map((r) => r.mission_id));
+  return byId.length + byLane.length;
+}
+
+/**
+ * The writer of dispatches.lane_id for a lane that leaves the live set: landLane and dropLane (engine/lanes.ts) call
+ * it through their onRetired hook inside the transaction that renames ln_<name> to its retired id, so a dispatch
+ * never names a lane id a new lane of the same name takes. Returns how many rows moved.
+ */
+export function relinkRetiredLane(db: Db, old_lane_id: string, retired_lane_id: string, now: number): number {
+  if (!old_lane_id || !retired_lane_id || old_lane_id === retired_lane_id) return 0;
+  return Number(stmt(db, "UPDATE dispatches SET lane_id = ?, updated_at = MAX(updated_at, ?) WHERE lane_id = ?").run(retired_lane_id, now, old_lane_id).changes);
+}
+
+// ---- per-dispatch budget (D27) -------------------------------------------------------------------------------------
+
+/**
+ * Dispatches whose budget the tick checks: a budget, not tripped yet, a linked or target session, handed over
+ * (delivered) or started by the spawn rung (spawned, linked). A task handed to a session (mailbox, wake) is checked for
+ * DEFERRED_DISPATCH_TTL_MS after it was made; a worker the spawn rung started is checked for as long as its process
+ * runs (spawn_pid set: cleared when its exit is seen, by the process that started it or by reapSpawned), up to
+ * BUDGET_SPAWN_MAX_MS. Exported for the query plan test.
+ */
+export const BUDGET_PAGE = 50;
+/** Pages of BUDGET_PAGE read in one tick at most (2,000 dispatches with a budget). */
+export const BUDGET_MAX_PAGES = 40;
+/** The longest a running worker's budget is checked: a week after its dispatch was made. */
+export const BUDGET_SPAWN_MAX_MS = 7 * 24 * 60 * 60_000;
+/**
+ * One page of the dispatches whose budget is checked, in age order after the (created_at, dispatch_id) cursor. It reads
+ * through the dispatches_budget partial index (db/schema.ts), whose WHERE is this one's. Parameters: the oldest a
+ * running worker's dispatch may be (now - BUDGET_SPAWN_MAX_MS), the oldest any other may be (now -
+ * DEFERRED_DISPATCH_TTL_MS), then the cursor (created_at, created_at, dispatch_id). Exported for the query plan test.
+ */
+export const BUDGET_CHECK_SQL =
+  `SELECT d.dispatch_id, d.mission_id, d.rung, d.harness, d.target_session_id, d.budget_micros, d.created_at FROM dispatches d
+     WHERE d.budget_micros IS NOT NULL AND d.budget_tripped_at IS NULL AND d.target_session_id IS NOT NULL
+       AND d.state IN ('delivered','spawned','linked') AND d.created_at > ?
+       AND (d.created_at > ? OR (d.rung = 'spawn' AND d.spawn_pid IS NOT NULL))
+       AND (d.created_at > ? OR (d.created_at = ? AND d.dispatch_id > ?))
+     ORDER BY d.created_at, d.dispatch_id LIMIT ${BUDGET_PAGE}`;
+/** A session's cost since a time (spend_session_ts index). Exported for the query plan test. */
+export const BUDGET_SPEND_SQL = "SELECT COALESCE(SUM(cost_micros), 0) AS m FROM spend_events WHERE session_id = ? AND ts >= ?";
+
+function usd(micros: number): string {
+  const v = micros / 1e6;
+  return budgetText(v) ?? "$0";
+}
+
+/**
+ * D27: for each dispatch with a budget not yet reached, handed over in the last DEFERRED_DISPATCH_TTL_MS or started by
+ * the spawn rung and still running (every page of BUDGET_CHECK_SQL, up to BUDGET_MAX_PAGES), the cost of its session
+ * since the dispatch was made (spend_events through
+ * spend_session_ts). At or over the budget (and above zero), once per dispatch (budget_tripped_at): a session the
+ * spawn rung started is paused by the breaker (control, origin 'breaker', by 'auto_policy') with a high
+ * circuit_breaker notice "<mission title>: a task Align started reached its $<n> budget and was paused."; a session
+ * that only received the task (mailbox or wake) gets a medium notice and keeps running. Returns the trips.
+ *
+ * The breaker's latch file is written for the hook clients' offline check (local_supervision, as every fleet pause):
+ * without it a hook that align-d answers in observe mode, or that finds align-d down, outside a managed install would
+ * let the paused worker go on. A latch folder that is not private (verifyPausePath) does not stop the trip: the pause
+ * is still recorded in the ledger and the file written without that mark, and the reason is logged. Only the person's
+ * confirmed resume lifts the pause (control, opts.endBudget); a session pause-all held becomes the breaker's, which
+ * resume-all leaves (the lock watch learns of it from noteBudgetPause, never from the ledger rows alone).
+ */
+function checkBudgets(db: Db, home: string | null, now: number, log: (line: string) => void): number {
+  type Row = { dispatch_id: string; mission_id: string; rung: string; harness: string; target_session_id: string; budget_micros: number; created_at: number };
+  // Every page, in age order: dispatches whose budget is not reached yet never hide a newer one (keyset cursor).
+  const rows: Row[] = [];
+  const page = stmt(db, BUDGET_CHECK_SQL);
+  let cursor: { at: number; id: string } = { at: Number.MIN_SAFE_INTEGER, id: "" };
+  for (let n = 0; n < BUDGET_MAX_PAGES; n++) {
+    const got = page.all(now - BUDGET_SPAWN_MAX_MS, now - DEFERRED_DISPATCH_TTL_MS, cursor.at, cursor.at, cursor.id) as Row[];
+    rows.push(...got);
+    if (got.length < BUDGET_PAGE) break;
+    const last = got[got.length - 1];
+    cursor = { at: last.created_at, id: last.dispatch_id };
+  }
+  let trips = 0;
+  for (const d of rows) {
+    try {
+      const spent = Number((stmt(db, BUDGET_SPEND_SQL).get(d.target_session_id, d.created_at) as { m: number }).m);
+      const budget = Number(d.budget_micros);
+      if (!(spent > 0 && spent >= budget)) continue;
+      let local = home !== null;
+      if (home !== null && d.rung === "spawn") {
+        try {
+          verifyPausePath(latchFile(home, d.target_session_id));
+        } catch (err) {
+          local = false;
+          log(`align-d: ${new Date(now).toISOString()} dispatch ${d.dispatch_id}: the pause file is written without the offline mark: ${oneSentence(errText(err))}`);
+        }
+      }
+      let paused = false;
+      const tripped = tx(db, () => {
+        if (!Number(stmt(db, "UPDATE dispatches SET budget_tripped_at = ?, updated_at = ? WHERE dispatch_id = ? AND budget_tripped_at IS NULL").run(now, now, d.dispatch_id).changes)) return false;
+        const title = getMission(db, d.mission_id)?.title ?? "A mission";
+        const label = harnessLabel(d.harness);
+        const spawned = d.rung === "spawn";
+        const known = !!stmt(db, "SELECT 1 FROM sessions WHERE session_id = ?").get(d.target_session_id);
+        if (spawned && known) {
+          control(db, home, { session_id: d.target_session_id, action: "pause", reason: `Reached its ${usd(budget)} task budget (dispatch ${d.dispatch_id}).` }, now, local, { origin: "breaker", by: "auto_policy" });
+          paused = true;
+        }
+        // The "was paused" notice (and its resume command) only when the pause above was written: with no session row
+        // there is nothing to pause or resume, so the person is told the worker may still be running.
+        enqueueNotification(db, spawned && known
+          ? {
+            dedupe_key: `dispatch_budget:${d.dispatch_id}`, source_type: "circuit_breaker", severity: "high", mission_id: d.mission_id,
+            title: `${title}: a task Align started reached its ${usd(budget)} budget and was paused.`,
+            body: `The ${label} session Align started for dispatch ${d.dispatch_id} has spent ${usd(spent)} since the task began. If it should go on, run align supervise control '${JSON.stringify({ session_id: d.target_session_id, action: "resume", reason: "budget raised" })}' in your own terminal and approve it with your key; an agent cannot resume it.`,
+          }
+          : spawned
+          ? {
+            dedupe_key: `dispatch_budget:${d.dispatch_id}`, source_type: "circuit_breaker", severity: "high", mission_id: d.mission_id,
+            title: `${title}: a task Align started reached its ${usd(budget)} budget; Align could not pause its session.`,
+            body: `The ${label} session Align started for dispatch ${d.dispatch_id} has spent ${usd(spent)} since the task began, but Align has no record of session ${d.target_session_id}, so it wrote no pause. If that session is still running, stop it in its own terminal.`,
+          }
+          : {
+            dedupe_key: `dispatch_budget:${d.dispatch_id}`, source_type: "circuit_breaker", severity: "medium", mission_id: d.mission_id,
+            title: `${title}: a delegated task reached its ${usd(budget)} budget`,
+            body: `The ${label} session that took dispatch ${d.dispatch_id} has spent ${usd(spent)} since the task was handed over. Align did not pause it: Align did not start that session, and its spend may include other work.`,
+          }, now);
+        return true;
+      });
+      if (tripped) {
+        // Committed: the lock watch on this connection learns the breaker's pause is real (pause-all leaves it).
+        if (paused) noteBudgetPause(db, d.target_session_id);
+        trips++;
+        log(`align-d: ${new Date(now).toISOString()} dispatch ${d.dispatch_id} reached its budget (${usd(spent)} of ${usd(budget)})`);
+      }
+    } catch (err) {
+      log(`align-d: ${new Date(now).toISOString()} budget check of dispatch ${d.dispatch_id} failed: ${oneSentence(errText(err))}`);
+    }
+  }
+  return trips;
 }
 
 // ---- background tick --------------------------------------------------------------------------------------------------
@@ -1105,6 +1916,8 @@ export interface DispatchTickDeps {
   log?: (line: string) => void;
   /** Home folder for ~ paths in work packets (default packetHome()). */
   home?: string;
+  /** The supervision home: where a budget pause writes the session's latch file (control). Null writes none. */
+  supervisionHome?: string | null;
   /**
    * When given, re-pushes run in the background: dispatchTick starts them, hands their settling to `track` (align-d's
    * in-flight set, which close() waits for) and returns without waiting, so a slow push (a Claude relay of up to about
@@ -1113,6 +1926,12 @@ export interface DispatchTickDeps {
    * it (tests, one-shot callers) the tick waits for its pushes.
    */
   track?: (settled: Promise<void>) => unknown;
+  /**
+   * Look for workers that ended while no running process watched them (reapSpawned) at most once per
+   * SPAWN_REAP_EVERY_MS: true with the real process check (align-d), or the check itself (a test seam). Off by default,
+   * so a one-shot caller never reads process state.
+   */
+  reap?: boolean | WorkerAlive;
 }
 
 export interface DispatchTickResult {
@@ -1124,6 +1943,10 @@ export interface DispatchTickResult {
   mismatches: number;
   /** waiting tasks pushed to a target that turned idle */
   repushed: number;
+  /** spawned dispatches linked to their session */
+  linked: number;
+  /** dispatches that reached their budget (D27) */
+  budget_trips: number;
 }
 
 const stderrLog = (line: string): void => void process.stderr.write(`${line}\n`);
@@ -1407,22 +2230,28 @@ async function repush(db: Db, deps: DispatchTickDeps, now: number, log: (line: s
  * (2) deferred dispatches go to a session of their mission and harness that appeared within
  * DEFERRED_DISPATCH_TTL_MS, once, through the mailbox rung (an older one is left alone: expiry is by age, there is no
  * expired state), (3) the model check, (4) re-pushes when active push is on (in the background with `deps.track`).
- * Steps 2 and 4 hand peer text to a session, so they run only while `deps.deliver` is not false. Never throws for one
- * bad row.
+ * Steps 2 and 4 hand peer text to a session, so they run only while `deps.deliver` is not false. (5) spawned
+ * dispatches are linked to their session (linkSpawned) and (6) per-dispatch budgets are checked (checkBudgets, D27).
+ * Before them, with `deps.reap`, workers that ended unseen are recorded (reapDue, at most once a minute). Never throws
+ * for one bad row.
  */
 export async function dispatchTick(db: Db, deps: DispatchTickDeps, now: number): Promise<DispatchTickResult> {
   const log = deps.log ?? stderrLog;
   const home = deps.home ?? packetHome();
   const on = deps.deliver !== false;
+  if (deps.reap) reapDue(db, deps.supervisionHome ?? null, now, log, deps.reap === true ? pidAlive : deps.reap);
   const synced = syncDelivered(db, now);
   const delivered = on ? deliverDeferred(db, now, home, log) : 0;
+  const linked = linkSpawned(db, now, log);
   const mismatches = checkModels(db, now, log);
+  const budget_trips = checkBudgets(db, deps.supervisionHome ?? null, now, log);
   const repushed = on ? await repush(db, deps, now, log) : 0;
-  return { synced, delivered, mismatches, repushed };
+  return { synced, delivered, mismatches, repushed, linked, budget_trips };
 }
 
 /** Test seam: forget which messages were re-pushed and which pushes are running. */
 export function clearDispatchMemory(): void {
   repushLog = new WeakMap();
   inFlight = new WeakMap();
+  reapedAt = new WeakMap();
 }

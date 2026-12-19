@@ -1,9 +1,10 @@
 // Benchmark (D24, PLAN PR 3 task 18, spec 1.2.2): the whole PreToolUse round trip a hook client makes with Mission
 // Control locks live: observeHook posts the call over align-d's private socket, align-d records it and runs the mission
 // guard, and the client reads the answer. align-d runs in this process on a private socket under /tmp/align-mc-* (the
-// macOS socket path limit), with 20 live modes and 10 boundaries; lanes (PR 4) are not wired here. Every repository,
-// session, command and term is SYNTHETIC. Run it alone (npm run test:supervision:perf): wall-clock percentiles measured
-// beside other test files also measure how busy the machine is. With CI set, the limits are relaxed 3x.
+// macOS socket path limit), with 20 live modes and 10 boundaries. PR 4 adds a second case with 40 live lanes of 5 lease
+// globs each, where file edits go through the lease layer over the same socket. Every repository, session, command,
+// lane and term is SYNTHETIC. Run it alone (npm run test:supervision:perf): wall-clock percentiles measured beside
+// other test files also measure how busy the machine is. With CI set, the limits are relaxed 3x.
 import "../mc-support/no-network.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -109,6 +110,75 @@ test(`${N.toLocaleString("en-US")} PreToolUse requests through observeHook over 
       session_id: "synthetic-socket-commit", cwd: repos[0], tool_name: "Bash", tool_input: { command: "git commit -m \"synthetic change\"" }, tool_use_id: "synthetic-socket-commit-1",
     }), null, true, true, false, home);
     assert.match(commit?.denial ?? "", /^Align: this repository is set to draft only, so committing to a protected branch is not allowed\./, JSON.stringify(commit));
+    assert.ok(pct(times, 50) < 5 * SLACK, `p50 ${pct(times, 50).toFixed(3)} ms`);
+    assert.ok(pct(times, 99) < 25 * SLACK, `p99 ${pct(times, 99).toFixed(3)} ms`);
+  } finally {
+    await d.close();
+  }
+});
+
+const LEASE_N = 5_000;
+
+test(`${LEASE_N.toLocaleString("en-US")} PreToolUse requests over align-d's private socket with 40 live lanes of 5 lease globs (PR 4): p50 under 5 ms, p99 under 25 ms; leased files are refused`, posixOnly, async (t) => {
+  const base = fs.realpathSync(fs.mkdtempSync("/tmp/align-mc-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const repos = Array.from({ length: 4 }, (_, i) => fakeWorktreeRepo(`synthetic-lease-${i}`, "main", base).main);
+  const d = await startDaemon({ home: path.join(base, "sup"), workers: false, privateSocket: true, wake: null });
+  try {
+    const db = d.ctx.db;
+    const home = d.ctx.layout.home;
+    const now = Date.now();
+    // Draft only on each repository (an edit is allowed by it, then checked against the leases) and 40 live lanes of
+    // 5 globs, 10 per repository, rows as engine/lanes.ts writes them; no lane folder exists or is read.
+    for (const repo of repos) setMode(db, { scope: "repo", target_id: repo, mode: "draft_only", allow_docs: false, protect_main: true, expires_at: null, reason: null, set_by: "human_cli" }, now);
+    const insert = db.prepare(`INSERT INTO lanes (lane_id, mission_id, repo_root, worktree_path, git_branch, base_branch, port_start, port_end, leased_globs_json,
+      owner_session_id, owner_harness, status, created_at, updated_at) VALUES (?, 'ms_00000000000000ff', ?, ?, ?, 'main', ?, ?, ?, NULL, NULL, 'active', ?, ?)`);
+    for (let i = 0; i < 40; i++) {
+      const repo = repos[i % repos.length];
+      const globs = [`src/lane${i}/**`, `docs/lane${i}/*.md`, `test/lane${i}/**/*.test.ts`, `lib/lane${i}-*.ts`, `config/lane${i}/*.json`];
+      insert.run(`ln_bench-${i}`, repo, `${repo}.worktrees/bench-${i}`, `lane/bench-${i}`, 24100 + i * 10, 24109 + i * 10, JSON.stringify(globs), now, now);
+    }
+    writeLockMirror(db, home, nullProofVerifier(), now);
+    assert.equal(Number((db.prepare("SELECT COUNT(*) AS n FROM lanes WHERE status = 'active'").get() as { n: number }).n), 40);
+    const socket = d.socketPath!;
+    // Four in five calls edit a file: one edit in ten is a file another lane of that repository leases.
+    const body = (i: number): string => {
+      const s = i % SESSIONS;
+      const cwd = repos[s % repos.length];
+      if (i % 5 === 4) {
+        return JSON.stringify({ session_id: `synthetic-lease-${s}`, cwd, tool_name: "Bash", tool_input: { command: "npm test" }, tool_use_id: `synthetic-lease-call-${i}` });
+      }
+      const rel = i % 10 === 3 ? `src/lane${(s % repos.length) + repos.length * (Math.floor(i / 10) % 10)}/part${i % 3}.ts` : `src/relay${i % 7}.ts`;
+      return JSON.stringify({ session_id: `synthetic-lease-${s}`, cwd, tool_name: "Edit", tool_input: { file_path: path.join(cwd, rel), old_string: "a", new_string: "b" }, tool_use_id: `synthetic-lease-call-${i}` });
+    };
+    let evaluated = 0;
+    let leased = 0;
+    let other = 0;
+    const call = async (i: number): Promise<void> => {
+      const reply = await observeHook(socket, "claude", "PreToolUse", body(i), null, true, true, false, home);
+      if (reply?.evaluated) evaluated++;
+      if (reply?.denial) {
+        if (/is leased by lane `ln_bench-\d+`/.test(reply.denial)) leased++;
+        else other++;
+      }
+    };
+    for (let i = 0; i < WARMUP; i++) await call(i);
+    evaluated = 0;
+    leased = 0;
+    other = 0;
+    (globalThis as { gc?: () => void }).gc?.();
+    const times: number[] = [];
+    for (let i = 0; i < LEASE_N; i++) {
+      const a = performance.now();
+      await call(WARMUP + i);
+      times.push(performance.now() - a);
+    }
+    times.sort((x, y) => x - y);
+    console.log(`[bench] observeHook PreToolUse over the private socket, 40 lanes of 5 globs live: p50 ${pct(times, 50).toFixed(3)} ms, p99 ${pct(times, 99).toFixed(3)} ms, max ${times[times.length - 1].toFixed(3)} ms over ${LEASE_N} requests; ${leased} refused by a lease`);
+    console.log(`[bench] load average: ${os.loadavg().map((x) => x.toFixed(1)).join(" ")} on ${os.availableParallelism()} CPUs`);
+    assert.equal(evaluated, LEASE_N, "align-d checked every call");
+    assert.equal(leased, LEASE_N / 10, "every edit of a leased file was refused by its lease, over the socket");
+    assert.equal(other, 0, "nothing else was refused");
     assert.ok(pct(times, 50) < 5 * SLACK, `p50 ${pct(times, 50).toFixed(3)} ms`);
     assert.ok(pct(times, 99) < 25 * SLACK, `p99 ${pct(times, 99).toFixed(3)} ms`);
   } finally {

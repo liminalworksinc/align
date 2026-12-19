@@ -118,6 +118,22 @@ test("capabilitiesOf: edits, shell writes, git and outbound calls map to the tab
   assert.deepEqual(capsOf("Bash", { command: "git commit -m x" }, { ...CTX, git_branch: null }), ["git_local", "git_main"], "no known branch counts as protected");
   assert.deepEqual(capsOf("Bash", { command: "git branch -D old" }), ["git_local"]);
   assert.deepEqual(capsOf("Bash", { command: "npm test" }), ["run_local"]);
+  // align lane land merges a lane onto the base branch in the main checkout: a commit to a protected branch, so a lock
+  // that holds git_main (draft only with protected branches) holds it, whatever branch the caller's folder is on.
+  for (const cmd of ["align lane land relay-a", "align lane land --all", "node dist/cli.js lane land relay-a", "npx align lane land relay-a"]) {
+    assert.deepEqual(capsOf("Bash", { command: cmd }, { ...CTX, git_branch: "lane/relay-a" }), ["git_local", "git_main"], cmd);
+  }
+  assert.ok(capsOf("Bash", { command: "cd /synthetic/relay-refactor && align lane land" }, { ...CTX, git_branch: "lane/relay-a" }).includes("git_main"));
+  for (const cmd of ["align lane list", "align lane create relay-b", "align lane drop relay-a", "echo align lane landing", "aligner lane land x"]) {
+    assert.ok(!capsOf("Bash", { command: cmd }, { ...CTX, git_branch: "lane/relay-a" }).includes("git_main"), cmd);
+  }
+  // align lane drop runs `git worktree remove`: git_local, as that command itself (design only denies it).
+  for (const cmd of ["align lane drop relay-a", "align lane drop relay-a --force", "npx align lane drop relay-a", "cd /synthetic/other && align lane drop other"]) {
+    assert.ok(capsOf("Bash", { command: cmd }, { ...CTX, git_branch: "lane/relay-a" }).includes("git_local"), cmd);
+  }
+  for (const cmd of ["align lane list", "echo align lane dropping", "aligner lane drop x"]) {
+    assert.ok(!capsOf("Bash", { command: cmd }, { ...CTX, git_branch: "lane/relay-a" }).includes("git_local"), cmd);
+  }
   assert.deepEqual(capsOf("Bash", { command: "npm install left-pad" }), ["edit_code"]);
   assert.deepEqual(capsOf("Bash", { command: "rm notes/old.md" }), ["edit_docs"]);
   assert.deepEqual(capsOf("Bash", { command: "bash -c 'touch src/new.ts'" }), ["edit_code", "run_local"], "nested command text is read too");
