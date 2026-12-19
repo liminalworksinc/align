@@ -6,7 +6,7 @@ kind: area
 
 # Local agent
 
-The local agent is the package `@liminal/align-agent` (version `0.4.0`, Node 24 or later, no runtime
+The local agent is the package `@liminal/align-agent` (version `0.5.0`, Node 24 or later, no runtime
 dependencies; see "Unsupported Node is refused with one message"). Its workspace functions have three jobs:
 
 1. **Meter locally.** It reads local transcripts and rollouts across supported coding harnesses (Claude Code, Codex,
@@ -237,7 +237,7 @@ workspace token ever reaches the agent.
 
 The `align` CLI SHALL print its help for `align`, `align help`, `--help` or `-h`, and for `align <command> --help`
 (or `-h`, before any `--`) that command's lines of it (plus the `<session>` note when they name one), exit 0, never
-`no session matches "--help"` (cycle 11, section 5), print `0.4.0` for
+`no session matches "--help"` (cycle 11, section 5), print `0.5.0` for
 `align version` or `--version`, report errors on stderr as `align: <message>`, and exit 2 for the usage errors it
 detects itself (such as an unknown command, not being signed in for a command that needs it, a missing, unmatched or ambiguous `<session>`, a missing `--goal`, an unknown
 workspace, a non-bindable goal, `align bind` on a session that was never shared, sharing a session that is already
@@ -862,7 +862,7 @@ whose share ends at a sign-out SHALL expire here ("The developer answers request
 
 ### Requirement: Status, latch and doctor diagnostics
 
-The `align status` command SHALL print, offline, `Align 0.4.0  home <ALIGN_HOME>` followed by exactly one `Identity:`
+The `align status` command SHALL print, offline, `Align 0.5.0  home <ALIGN_HOME>` followed by exactly one `Identity:`
 line (signed in or out, never both; a two-logins note is a `Pairing:` line of its own after it, E2E-AGENT cycle 10
 C10-1) (the name
 and email as the last `GET /api/v2/me` gave them, not as at pairing, and the device as `device <name> (<id>)`; when signed out, why in words, from the refusal's

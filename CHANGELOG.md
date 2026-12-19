@@ -4,8 +4,10 @@
 
 - `fly.toml` turns the Teammate Inbox relay back on (`ALIGN_V3_RELAY = "1"`) at schema 40. It was off from 2026-12-15. Handoff invites by email need the sender's approval, and only owners invite people from outside unless an owner allows members.
 
-## Unreleased
+## 2026-12-18: align CLI 0.5.0
 
+- The version is `0.5.0`. It is not published until release `agent-v0.5.0` exists; until then the Apps tab, `scripts/install.sh` and the Homebrew formula keep naming 0.4.0.
+- The supervise brief shows what is waiting on you. Every two minutes the Align background service asks `claude agents` which Claude Code sessions are blocked, and `align supervise brief` and `align_brief` list each one with what it says it needs. A session held by a usage or rate limit is listed as that, not as a question. Before, a background job that ended its turn asking for a decision was counted as idle, so the brief reported nobody waiting. It only reads, and nothing leaves your computer; `ALIGN_BLOCKED_PROBE=0` turns it off. Restart the Align background service after upgrading: remove it with `align supervise uninstall`, then run `align supervise install --start` (the ledger is kept).
 - Added `align audit --since <YYYY-MM-DD>`: compares equal periods before and after the day you changed something and says whether you repeated an instruction in a smaller or larger share of sessions, or that it is too close to call. It gives no result when old logs are missing or either period has fewer than 5 sessions, and never says the change caused a difference. It reads only logs on your machine, sends nothing and writes nothing.
 
 ## 2026-12-17: align CLI 0.4.0 is the published release

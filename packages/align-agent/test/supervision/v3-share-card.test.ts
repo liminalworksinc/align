@@ -580,7 +580,7 @@ test("top-level CLI wires `align ask`, lists `ask` and `--share-card` in help, a
     const ver = run("--version");
     assert.equal(ver.status, 0, ver.stderr);
     assert.equal(ver.stdout.trim(), VERSION);
-    assert.equal(VERSION, "0.4.0");
+    assert.equal(VERSION, "0.5.0");
 
     const help = run("--help");
     assert.equal(help.status, 0, help.stderr);
