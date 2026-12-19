@@ -10,10 +10,16 @@
 // The rules are decided here from the tool call alone, so a hook process can apply them by itself: in every hook mode,
 // and when the daemon is not running. They read command lines and paths as text. A command that computes a path at
 // run time is outside what they can see, so they stop an agent that is over-eager, not a program that is hostile.
-// This module depends on nothing else in v3, because every hook process loads it.
+// This module depends on nothing else in v3, because every hook process loads it. Its imports outside node builtins
+// are engine/own-args.ts (how the CLI reads `align mode` and `align boundary` arguments) and engine/shell-unwrap.ts,
+// which import nothing themselves. shell-unwrap finds the commands hidden inside pseudo-terminal, keystroke and
+// interpreter wrappers (`script -q /dev/null align ...`, `unbuffer codex`), so rules 1 and 3 read those
+// too.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { lockOwnCommand } from "../engine/own-args.ts";
+import { nestedCommands } from "../engine/shell-unwrap.ts";
 
 /** Added to the MCP server's instructions while v3 is on, so "have a review model review, fix or build" maps to the tools. */
 export const V3_INSTRUCTIONS = " To have the configured review model review, fix or build something in the repository you are working in, call align_review " +
@@ -139,6 +145,19 @@ function* programs(command: string, depth = 0): Generator<{ program: string; arg
     }
     yield { program, args: tokens.slice(i + 1) };
   }
+  // The commands a wrapper runs for the agent: `script -q /dev/null env -u CLAUDECODE align fleet resume-all`,
+  // `unbuffer codex`, `tmux send-keys ... 'align mode off' Enter`, `python3 -c "import pty; pty.spawn([...])"`.
+  // nestedCommands already follows wrappers inside wrappers (to depth 3), so each text is read once, without looking
+  // through it again.
+  if (depth === 0) {
+    let texts: string[] = [];
+    try {
+      texts = nestedCommands(command);
+    } catch {
+      texts = [];
+    }
+    for (const text of texts) yield* programs(text, 1);
+  }
 }
 
 /** The external executor one shell command line would start, or null. */
@@ -152,12 +171,25 @@ export function executorLaunched(command: string): string | null {
 }
 
 /**
+ * The Mission Control command these `align` arguments make that loosens a lock, as "align <words>", or null. Read as
+ * the CLI reads them (engine/own-args.ts lockOwnCommand): `align mode --scope repo off` is `align mode off`, and an
+ * option's value is never the mode or the subcommand, so `align mode draft-only --reason off` only tightens.
+ */
+function missionOwn(args: readonly string[]): string | null {
+  const found = lockOwnCommand(args);
+  return found === null ? null : `align ${found}`;
+}
+
+/**
  * The Align command in a command line that is the person's own to run, or null: one that turns Align on, ends a
  * pause, changes the limit, answers a request or changes what a person may send, and the two that print what a tool
  * call may not have: the exact bytes of a transfer, which may be content the app asking was never approved to
  * receive, and what other people wrote about their requests, which a session shared with another workspace would
  * pass on. A session reads requests with the align_inbox tool, which knows where the session is shared.
- * Applies to both top-level commands (`align on`, `align sent --show`, `align inbox --json`) and legacy `align v3 ...`.
+ * Applies to both top-level commands (`align on`, `align sent --show`, `align inbox --json`) and legacy `align v3 ...`,
+ * and to the Mission Control commands that loosen a lock (`align approve-action`, `align mission pass`, `align mode
+ * off`, `align fleet resume-all` and the rest of own-args.ts LOCK_OWN). The command is read as typed and inside every wrapper
+ * nestedCommands sees through.
  */
 export function ownCommand(command: string): string | null {
   for (const found of programs(command)) {
@@ -170,6 +202,8 @@ export function ownCommand(command: string): string | null {
     const rest = legacy ? args.slice(2) : args.slice(1);
     const prefix = legacy ? "align v3" : "align";
     if (sub !== undefined && OWN_COMMANDS.has(sub)) return `${prefix} ${sub}`;
+    const mission = legacy ? null : missionOwn(args);
+    if (mission) return mission;
     // `drafts <person> off`, plain `off` and a plain `sent`/`receipt` take nothing new, so they pass.
     if (sub === "off" && rest.includes("--forget-keys")) return `${prefix} off --forget-keys`;
     if (sub === "drafts" && rest.includes("on")) return `${prefix} drafts`;

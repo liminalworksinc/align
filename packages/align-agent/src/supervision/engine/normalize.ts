@@ -4,6 +4,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { unwrapDoubleEncodedArgs } from "../../adapters/shared/hook-wire.ts";
 import type { EventKind } from "./ingest.ts";
 import { gitSubcommands, segments, shellWriteTargets, tokens } from "./commands.ts";
 
@@ -243,6 +244,73 @@ export function normalizeTool(toolName: string | null | undefined, rawInput: unk
     return one("search", q == null ? filePath : String(q));
   }
   return one("control", name || null);
+}
+
+// ---- MCP calls (PR 3; PR 4 reuses it) -------------------------------------------------------------------------------
+
+/** One MCP tool call, read from any harness's form of it. */
+export interface McpCall {
+  /** The server name as written, with an "_<8 hex>" account suffix split off; null when the name does not say it. */
+  readonly server: string | null;
+  /** The "_<8 hex>" account suffix of the server name (lower case), e.g. one of two connected Gmail accounts. */
+  readonly account: string | null;
+  /** The tool name as written. */
+  readonly tool: string;
+  /** The call's arguments: the tool input itself, or Antigravity's Arguments decoded from its double-encoded form. */
+  readonly args: unknown;
+}
+
+const ACCOUNT_SUFFIX = /^(.+?)_([0-9a-f]{8})$/i;
+
+function splitAccount(server: string | null): { server: string | null; account: string | null } {
+  if (!server) return { server: null, account: null };
+  const m = ACCOUNT_SUFFIX.exec(server);
+  return m ? { server: m[1], account: m[2].toLowerCase() } : { server, account: null };
+}
+
+const nameOf = (v: unknown): string | null => (typeof v === "string" && v.trim() ? v.trim() : null);
+
+/** Missing arguments read as {} in every form, so a call without arguments hashes the same from each harness. */
+const argsOf = (v: unknown): unknown => (v === undefined || v === null ? {} : v);
+
+/**
+ * The MCP call a tool call makes, or null when it is not one. Reads Claude Code and Codex `mcp__<server>__<tool>`
+ * (server and tool split at the first `__`), `mcp.<server>.<tool>` (at the first `.`), `mcp_<server>__<tool>` or
+ * `mcp_<server>.<tool>` (at the first `__` or `.`; a bare `mcp_<name>` names no server), and Antigravity's
+ * `call_mcp_tool` whose ServerName, ToolName and Arguments come JSON-encoded a second time (unwrapDoubleEncodedArgs,
+ * hook-wire.ts). An "_<8 hex>" account suffix on the server (`claude_ai_Gmail_0000aaaa`) is split off into account.
+ * The plain forms keep the tool input as the arguments, unchanged; Antigravity's are decoded, so the same call from
+ * either gives the same arguments. normalizeTool's targets are not affected. Never throws.
+ */
+export function mcpCall(toolName: string | null | undefined, rawInput: unknown): McpCall | null {
+  try {
+    const name = nameOf(toolName);
+    if (!name) return null;
+    if (name.toLowerCase() === "call_mcp_tool") {
+      const outer = unwrapDoubleEncodedArgs(rawInput);
+      if (!outer || typeof outer !== "object") return null;
+      const o = outer as Record<string, unknown>;
+      const tool = nameOf(o.ToolName ?? o.toolName ?? o.tool_name ?? o.tool);
+      if (!tool) return null;
+      const server = nameOf(o.ServerName ?? o.serverName ?? o.server_name ?? o.server);
+      const raw = o.Arguments ?? o.arguments ?? o.Args ?? o.args ?? o.input;
+      const args = typeof raw === "string" || (raw !== null && typeof raw === "object" && !Array.isArray(raw)) ? unwrapDoubleEncodedArgs(raw) : raw;
+      return { ...splitAccount(server), tool, args: argsOf(args) };
+    }
+    // The longest prefix decides the form: `mcp__x` is never read as `mcp_` with a name starting `_`.
+    const form = /^mcp__/i.test(name) ? "__" : /^mcp\./i.test(name) ? "." : /^mcp_/i.test(name) ? "_" : null;
+    if (!form) return null;
+    const rest = name.slice(3 + form.length);
+    if (!/[A-Za-z0-9]/.test(rest)) return null;
+    const at = form === "__" ? /__/.exec(rest) : form === "." ? /\./.exec(rest) : /__|\./.exec(rest);
+    if (!at) return form === "_" ? { server: null, account: null, tool: rest, args: argsOf(rawInput) } : null;
+    const server = nameOf(rest.slice(0, at.index));
+    const tool = nameOf(rest.slice(at.index + at[0].length));
+    if (!server || !tool) return null;
+    return { ...splitAccount(server), tool, args: argsOf(rawInput) };
+  } catch {
+    return null;
+  }
 }
 
 const MAX_HASH_BYTES = 8 * 1024 * 1024;
