@@ -16,9 +16,9 @@ export interface Filter {
 }
 
 /** Sessions whose folder or repository is `dir` or below it, or whose repository contains `dir`. */
-const CWD_SESSIONS = `SELECT session_id FROM sessions WHERE cwd = ? OR substr(cwd, 1, length(?) + 1) = ? || '/' OR repo_root = ?
+export const CWD_SESSIONS = `SELECT session_id FROM sessions WHERE cwd = ? OR substr(cwd, 1, length(?) + 1) = ? || '/' OR repo_root = ?
   OR substr(repo_root, 1, length(?) + 1) = ? || '/' OR (repo_root IS NOT NULL AND substr(?, 1, length(repo_root) + 1) = repo_root || '/')`;
-const cwdArgs = (d: string) => [d, d, d, d, d, d, d];
+export const cwdArgs = (d: string) => [d, d, d, d, d, d, d];
 
 export function normalizeDir(dir: string): string {
   const d = dir === "~" ? os.homedir() : dir.startsWith("~/") ? path.join(os.homedir(), dir.slice(2)) : dir;

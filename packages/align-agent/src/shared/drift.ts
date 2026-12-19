@@ -510,7 +510,7 @@ export function crossingDigest(limitId: string, sentence: string): string {
 const TAIL_BYTES = 256 * 1024;
 
 /** The last `TAIL_BYTES` of a transcript, split into complete lines (the first, possibly cut, is dropped). */
-function tailLines(file: string): string[] {
+export function tailLines(file: string): string[] {
   let fd: number | null = null;
   try {
     const st = fs.statSync(file);

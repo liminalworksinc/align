@@ -12,9 +12,9 @@ import { cleanPrompt, ingestEvent, recordPrompt, touchSession } from "../../src/
 import { interestingCodexLine, initCodexState, parseCodexLine } from "../../src/supervision/spend/codex.ts";
 import { initAntigravityState, parseAntigravityLine } from "../../src/supervision/spend/antigravity.ts";
 import { priceRow } from "../../src/supervision/spend/prices.ts";
-import { probeQuietSessions, pushMessage, whenBusy, type WakeDeps } from "../../src/supervision/engine/wake.ts";
-import { detectorConfig, promoteToAsset, stalledSessions } from "../../src/supervision/engine/detectors.ts";
-import { steer } from "../../src/supervision/engine/mailbox.ts";
+import { closingReply, extractAsk, findClaudeTranscript, jobNeeds, probeBlockedSessions, probeQuietSessions, pushMessage, whenBusy, type WakeDeps } from "../../src/supervision/engine/wake.ts";
+import { BLOCKED_FRESH_MS, blockedSessions, detectorConfig, promoteToAsset, stalledSessions } from "../../src/supervision/engine/detectors.ts";
+import { openEscalation, steer } from "../../src/supervision/engine/mailbox.ts";
 import { brief, fitBudget, LIMITS } from "../../src/supervision/engine/brief.ts";
 import { resolveCwd } from "../../src/supervision/engine/filter.ts";
 import { createProject } from "../../src/supervision/engine/projects.ts";
@@ -187,6 +187,158 @@ test("a live session busy by claude agents but silent for 15 minutes, with no op
   const w2 = wakeWith([]);
   assert.equal(await probeQuietSessions(db2, w2.deps, now), 0);
   assert.equal(w2.runs.length, 0);
+});
+
+// ---- Blocked background jobs count as waiting on a person ------------------------------------------------------------
+
+test("extractAsk: the last needs-input line wins, else a closing question, else nothing is stated", () => {
+  assert.deepEqual(extractAsk("Did the work.\n\nneeds input: which workspace should this pair to?"), { ask: "which workspace should this pair to?", kind: "needs_input" });
+  assert.deepEqual(extractAsk("**needs input:** approve the plan\n\nMore text after."), { ask: "approve the plan", kind: "needs_input" });
+  assert.deepEqual(extractAsk("needs input: first\nlater\n> Needs input: second"), { ask: "second", kind: "needs_input" });
+  assert.deepEqual(extractAsk("needs input:\n\nsend the draft to the reviewer?"), { ask: "send the draft to the reviewer?", kind: "needs_input" });
+  assert.deepEqual(extractAsk("All done.\n\nWant me to install the hooks?\n"), { ask: "Want me to install the hooks?", kind: "question" });
+  assert.deepEqual(extractAsk("Is this right? Yes. result: shipped."), { ask: null, kind: "unstated" });
+  assert.deepEqual(extractAsk(null), { ask: null, kind: "unstated" });
+  const long = extractAsk("needs input: " + "x".repeat(900));
+  assert.equal(long.ask!.length, 400);
+  assert.ok(long.ask!.endsWith("..."));
+  assert.ok(!extractAsk("needs input: use sk-ant-api03-" + "A".repeat(90) + " as the key?").ask!.includes("A".repeat(40)));
+  // Code is not prose: a reply that ends with a fenced block asks nothing, and a needs-input line inside one is code.
+  assert.deepEqual(extractAsk("Here is the query.\n\n```sql\nSELECT * FROM t WHERE id = ?\n```"), { ask: null, kind: "unstated" });
+  assert.deepEqual(extractAsk("Ran it.\n\n~~~\nneeds input: synthetic log line\n~~~\n\nAll green."), { ask: null, kind: "unstated" });
+  assert.deepEqual(extractAsk("```\ncode?\n```\n\nShip it today?"), { ask: "Ship it today?", kind: "question" });
+  // Linear time on a hostile line: this took seconds when the marks were trimmed with a regular expression.
+  const t0 = performance.now();
+  assert.deepEqual(extractAsk("a" + " ".repeat(200_000) + "x?"), { ask: null, kind: "unstated" });
+  assert.deepEqual(extractAsk(("pad \n").repeat(50_000) + "still there?"), { ask: "still there?", kind: "question" });
+  assert.ok(performance.now() - t0 < 500, `extractAsk took ${Math.round(performance.now() - t0)} ms`);
+});
+
+test("closingReply: only the reply a turn ended with counts; a turn stopped on a tool call has none", () => {
+  const dir = tmpHome();
+  const write = (name: string, rows: unknown[]) => {
+    const f = path.join(dir, name);
+    fs.writeFileSync(f, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    return f;
+  };
+  const say = (text: string, extra: Record<string, unknown> = {}) => ({ type: "assistant", message: { content: [{ type: "text", text }] }, ...extra });
+  const call = { type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name: "Bash", input: {} }] } };
+  const result = { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] } };
+  // Ended on text, with bookkeeping rows after it.
+  assert.deepEqual(closingReply(write("a.jsonl", [say("Why does this fail?"), call, result, say("Done. Merge it?"), { type: "system", subtype: "turn_duration" }, { type: "cost-state" }])), { text: "Done. Merge it?", limit: false });
+  // Stopped on a tool call (a permission prompt): the earlier rhetorical question is not the ask.
+  assert.equal(closingReply(write("b.jsonl", [say("Why does this fail?"), call])), null);
+  assert.equal(closingReply(write("c.jsonl", [say("Why does this fail?"), call, result])), null);
+  // A subagent's text never stands in for the session's own.
+  assert.equal(closingReply(write("d.jsonl", [call, say("Should the parent retry?", { isSidechain: true })])), null);
+  assert.deepEqual(closingReply(write("e.jsonl", [say("You've hit your weekly limit", { isApiErrorMessage: true })])), { text: "You've hit your weekly limit", limit: true });
+  assert.equal(closingReply(path.join(dir, "missing.jsonl")), null);
+  assert.equal(closingReply(write("f.txt", [say("Not a transcript?")])), null);
+});
+
+test("blocked Claude Code sessions reach the brief as waiting on a person, with each one's own ask", async () => {
+  const { db, home } = tmpDb();
+  const now = Date.now();
+  const claudeDir = path.join(home, "claude");
+  const proj = path.join(claudeDir, "projects", "-synthetic-repo");
+  fs.mkdirSync(proj, { recursive: true });
+  const transcript = (id: string, text: string) =>
+    fs.writeFileSync(path.join(proj, `${id}.jsonl`), [{ type: "user", message: { content: "start" } }, { type: "assistant", message: { content: [{ type: "text", text }] } }].map((r) => JSON.stringify(r)).join("\n") + "\n");
+  // In the ledger, last active three days ago: far outside a 2h brief window.
+  put(db, { at: now - 3 * 24 * 60 * MIN, session_id: "sess-asking-1", harness: "claude-code" });
+  transcript("sess-asking-1", "x".repeat(2000) + "\n\nneeds input: which of the two budgets should go to the partner?");
+  // Never seen by the ledger (its transcript predates the tailer).
+  transcript("sess-untracked-2", "Draft is ready.\n\nShould I send it to the reviewer?");
+  // Blocked without saying why (a usage limit reads the same).
+  put(db, { at: now - 60 * MIN, session_id: "sess-limit-3", harness: "claude-code" });
+  transcript("sess-limit-3", "Working through the list. result: half done.");
+  put(db, { at: now - MIN, session_id: "sess-busy-4", harness: "claude-code" });
+  assert.equal(findClaudeTranscript(claudeDir, "../../etc/passwd"), null);
+  // Claude Code's own job records (jobs/<first 8>/state.json): the transcript of the first is gone, the second is
+  // held by a usage limit, the third names another session and is ignored.
+  const job = (id: string, state: Record<string, unknown>) => {
+    fs.mkdirSync(path.join(claudeDir, "jobs", id.slice(0, 8)), { recursive: true });
+    fs.writeFileSync(path.join(claudeDir, "jobs", id.slice(0, 8), "state.json"), JSON.stringify(state));
+  };
+  job("jobgone5-0000", { sessionId: "jobgone5-0000", state: "blocked", needs: "choose: allow or deny the computer-use action" });
+  job("joblimit6-000", { sessionId: "joblimit6-000", state: "blocked", needs: "rate limited \u2014 wait and retry \u00b7 You've hit your weekly limit" });
+  job("sess-limit-3", { sessionId: "another-session", state: "blocked", needs: "not this session's ask" });
+  assert.deepEqual(jobNeeds(claudeDir, "jobgone5-0000"), { ask: "choose: allow or deny the computer-use action", kind: "needs_input" });
+  assert.equal(jobNeeds(claudeDir, "joblimit6-000")!.kind, "limit");
+  assert.equal(jobNeeds(claudeDir, "sess-limit-3"), null);
+  assert.equal(jobNeeds(claudeDir, "sess-asking-1"), null);
+
+  const before = brief(db, { window: "2h", group_by: "workstream" }, now) as any;
+  assert.equal(before.summary.sessions.waiting_for_input, 0);
+  assert.ok(!before.attention.some((a: any) => a.type === "waiting_for_input"));
+
+  const w = wakeWith([
+    { sessionId: "sess-asking-1", kind: "background", state: "blocked", name: "budget job", cwd: "/synthetic/repo" },
+    { sessionId: "sess-untracked-2", kind: "background", state: "blocked", status: "idle", name: "reviewer draft" },
+    { sessionId: "sess-limit-3", kind: "background", state: "blocked" },
+    { sessionId: "sess-busy-4", kind: "background", state: "working", status: "busy" },
+    { kind: "background", state: "blocked" },
+    { sessionId: "jobgone5-0000", kind: "background", state: "blocked", name: "permission job", cwd: "/synthetic/elsewhere" },
+    { sessionId: "joblimit6-000", kind: "background", state: "blocked", name: "limited job" },
+  ]);
+  assert.equal(await probeBlockedSessions(db, w.deps, now, claudeDir), 5);
+
+  const b = brief(db, { window: "2h", group_by: "workstream" }, now) as any;
+  const ss = b.summary.sessions;
+  assert.deepEqual([ss.waiting_for_input, ss.blocked, ss.blocked_limited, ss.blocked_unstated], [3, 5, 1, 1]);
+  const items = b.attention.filter((a: any) => a.type === "waiting_for_input");
+  assert.deepEqual(items.map((a: any) => [a.session_id, a.severity, a.detail.kind]).sort(), [
+    ["jobgone5-0000", "high", "blocked_needs_input"],
+    ["joblimit6-000", "low", "blocked_limit"],
+    ["sess-asking-1", "high", "blocked_needs_input"],
+    ["sess-limit-3", "low", "blocked_unstated"],
+    ["sess-untracked-2", "high", "blocked_question"],
+  ]);
+  assert.equal(b.attention_more, undefined);
+  assert.equal(LIMITS.waiting_for_input, 8);
+  const all = blockedSessions(db, now, undefined, detectorConfig());
+  // Asks first, then the usage limit (with its notice as the reason, never as a question), then the unstated one.
+  const rank = (k: unknown) => (k === "blocked_unstated" ? 2 : k === "blocked_limit" ? 1 : 0);
+  assert.deepEqual(all.map((a) => rank(a.detail.kind)), [0, 0, 0, 1, 2]);
+  const limited = all.find((a) => a.detail.kind === "blocked_limit")!;
+  assert.equal(limited.detail.question, null);
+  assert.match(String(limited.detail.reason), /rate limited/);
+  const asking = items.find((a: any) => a.session_id === "sess-asking-1");
+  assert.equal(asking.detail.question, '<untrusted-text source="blocked:sess-asking-1">which of the two budgets should go to the partner?</untrusted-text>');
+  assert.equal(asking.detail.name, '<untrusted-text source="session_name">budget job</untrusted-text>');
+  assert.equal(all.find((a) => a.session_id === "sess-limit-3")!.detail.question, null);
+  // Asks come first, so when the brief runs out of room the ones cut are the limit and the unstated session.
+  assert.deepEqual(items.slice(-2).map((a: any) => a.session_id), ["joblimit6-000", "sess-limit-3"]);
+  // A brief filtered to one session shows only that session's ask.
+  const one = blockedSessions(db, now, { session_id: "sess-limit-3" }, detectorConfig());
+  assert.deepEqual(one.map((a) => a.session_id), ["sess-limit-3"]);
+  // Scoped briefs keep sessions the ledger never saw: harness is the table's own column, and a folder or repository
+  // filter matches the folder `claude agents` reported.
+  const scoped = (f: Record<string, string>) => blockedSessions(db, now, f, detectorConfig()).map((a) => a.session_id).sort();
+  assert.equal(scoped({ harness: "claude-code" }).length, 5);
+  assert.deepEqual(scoped({ harness: "codex" }), []);
+  assert.deepEqual(scoped({ cwd: "/synthetic/elsewhere" }), ["jobgone5-0000"]);
+  // Under /synthetic: the two ledger sessions (their repository is /synthetic/repo) and the untracked job by its folder.
+  assert.deepEqual(scoped({ cwd: "/synthetic" }), ["jobgone5-0000", "sess-asking-1", "sess-limit-3"]);
+  assert.deepEqual(scoped({ repo_root: "/synthetic/elsewhere" }), ["jobgone5-0000"]);
+  assert.equal((brief(db, { window: "2h", group_by: "workstream", filter: { cwd: "/synthetic/elsewhere/sub" } }, now) as any).summary.sessions.waiting_for_input, 0);
+  assert.equal((brief(db, { window: "2h", group_by: "workstream", filter: { harness: "claude-code" } }, now) as any).summary.sessions.blocked, 5);
+
+  // A session with its own open escalation is reported once, by the escalation.
+  openEscalation(db, { session_id: "sess-asking-1", harness: "claude-code", workstream_id: "repo@main", kind: "clarification", question: "synthetic question" }, now);
+  const dedup = (brief(db, { window: "2h", group_by: "workstream" }, now) as any).attention.filter((a: any) => a.session_id === "sess-asking-1" && a.type === "waiting_for_input");
+  assert.deepEqual(dedup.map((a: any) => a.detail.kind), ["clarification"]);
+
+  // `claude agents` unreadable: nothing is changed, and rows no probe has confirmed for 10 minutes are not reported.
+  const down: WakeDeps = { ...w.deps, run: async () => ({ code: 1, stdout: "", stderr: "synthetic failure" }) };
+  assert.equal(await probeBlockedSessions(db, down, now + MIN, claudeDir), -1);
+  assert.equal((db.prepare("SELECT COUNT(*) AS n FROM agent_blocked").get() as any).n, 5);
+  assert.equal(blockedSessions(db, now + BLOCKED_FRESH_MS + MIN, undefined, detectorConfig()).length, 0);
+
+  // Answered: the job is no longer blocked, so the next probe drops it. first_seen_at survives for the rest.
+  const w2 = wakeWith([{ sessionId: "sess-limit-3", kind: "background", state: "blocked" }, { sessionId: "sess-untracked-2", kind: "background", state: "working" }]);
+  assert.equal(await probeBlockedSessions(db, w2.deps, now + 2 * MIN, claudeDir), 1);
+  assert.deepEqual(db.prepare("SELECT session_id, first_seen_at, seen_at FROM agent_blocked").all().map((r: any) => [r.session_id, r.first_seen_at, r.seen_at]), [["sess-limit-3", now, now + 2 * MIN]]);
 });
 
 // ---- P1-2, P3-1, P3-2: compact wide briefs, attention hygiene, folder scoping --------------------------------------
