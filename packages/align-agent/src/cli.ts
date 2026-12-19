@@ -105,6 +105,18 @@ export async function main(argv: string[]): Promise<void> {
     if (code) process.exitCode = code;
     return;
   }
+  // Mission Control commands (align audit, clean, mission, focus) keep their state in the supervision directory and,
+  // like the v3 commands below, never create ALIGN_HOME. The registry module is tiny; each command loads on use.
+  const { MC_COMMANDS } = await import("./supervision/mc-cli.ts");
+  // Plain audit retains the session report. Spending and mission filters select the local ledger.
+  const spendAudit = cmd === "audit" && rest.some((arg) => /^(?:--spend|--cold|--pr-receipt|--rubric|--(?:window|mission)(?:=.*)?)$/.test(arg));
+  if ((cmd !== "audit" && MC_COMMANDS.has(cmd)) || spendAudit) {
+    const { supervisionEnv } = await import("./supervision/cli.ts");
+    const { mcCommand } = await import("./supervision/mc-cli.ts");
+    const code = await mcCommand(cmd, spendAudit ? rest.filter((arg) => arg !== "--spend") : rest, supervisionEnv(process.env));
+    if (code) process.exitCode = code;
+    return;
+  }
   // Top-level Align controls (and backwards-compatible `align v3 ...` alias) keep their state in the supervision
   // directory, the one the local background service serves.
   if (cmd === "v3" || TOP_LEVEL_V3_COMMANDS.has(cmd)) {

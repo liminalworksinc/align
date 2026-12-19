@@ -7,7 +7,7 @@ import type { Db } from "../db/open.ts";
 import { SteerError } from "../engine/mailbox.ts";
 import { VERSION } from "../version.ts";
 import { pendingFooter, TOOL_MAP, type ToolCtx } from "./tools.ts";
-import { LISTED, SUPERVISOR_TOOL_NAMES, WORKER_TOOL_NAMES } from "./listed.ts";
+import { LISTED, MISSION_LISTED, MISSION_TOOL_NAMES, SUPERVISOR_TOOL_NAMES, WORKER_TOOL_NAMES } from "./listed.ts";
 import { v3EnabledAt } from "../v3/config.ts";
 import { v3Instructions } from "../v3/gate.ts";
 import type { WakeDeps } from "../engine/wake.ts";
@@ -41,11 +41,17 @@ function allowedOrigin(origin: string | undefined): boolean {
   }
 }
 
-export type Role = "supervisor" | "worker";
+// "mission" is the mission profile (/mcp?profile=mission): the supervisor tools plus MISSION_TOOL_NAMES, v3 tools and
+// instructions like the supervisor endpoint. "worker" wins over the profile.
+export type Role = "supervisor" | "worker" | "mission";
+
+/** The tools an observation-mode endpoint (the installed daemon's) serves: nothing that changes a session. */
+export const OBSERVE_TOOL_NAMES = ["align_brief", "align_exec_log", "align_steering", "align_spend", "align_collisions", "align_project"];
 
 export function toolsFor(role: Role, observeOnly = false): string[] {
   if (role === "worker") return observeOnly ? [] : WORKER_TOOL_NAMES;
-  if (observeOnly) return ["align_brief", "align_exec_log", "align_steering", "align_spend", "align_collisions", "align_project"];
+  if (role === "mission") return [...(observeOnly ? OBSERVE_TOOL_NAMES : SUPERVISOR_TOOL_NAMES), ...MISSION_TOOL_NAMES];
+  if (observeOnly) return [...OBSERVE_TOOL_NAMES];
   return SUPERVISOR_TOOL_NAMES;
 }
 
@@ -59,9 +65,22 @@ export function hasLoadedV3(): boolean {
   return v3Loaded;
 }
 async function v3Catalog(role: Role, home: string | null): Promise<V3Catalog | null> {
-  if (role !== "supervisor" || !v3EnabledAt(home)) return null;
+  if (role === "worker" || !v3EnabledAt(home)) return null;
   v3Loaded = true;
   return import("../v3/tools.ts");
+}
+
+// The mission profile's own tools load on the first mission-role tool call, so the default and worker endpoints import
+// nothing new (hasLoadedMissionTools() stays false for them). Listing needs only listed.ts.
+type MissionCatalog = typeof import("./mission-tools.ts");
+let missionLoaded = false;
+export function hasLoadedMissionTools(): boolean {
+  return missionLoaded;
+}
+async function missionCatalog(role: Role): Promise<MissionCatalog | null> {
+  if (role !== "mission") return null;
+  missionLoaded = true;
+  return import("./mission-tools.ts");
 }
 
 const ctxHarness = new WeakMap<ToolCtx, string>();
@@ -79,7 +98,9 @@ export function sessionHarness(header: string | string[] | undefined): string | 
 
 export async function callTool(ctx: ToolCtx, name: string, args: unknown, role: Role = "supervisor"): Promise<{ content: { type: "text"; text: string }[]; structuredContent?: unknown; isError?: boolean }> {
   const v3 = await v3Catalog(role, ctx.home);
-  const tool = TOOL_MAP.get(name) ?? v3?.V3_TOOL_MAP.get(name);
+  // Role mission looks in its own catalog first (a mission variant of a tool wins), then the shared tools, then v3.
+  const mission = await missionCatalog(role);
+  const tool = mission?.MISSION_TOOL_MAP.get(name) ?? TOOL_MAP.get(name) ?? v3?.V3_TOOL_MAP.get(name);
   if (!tool || !(toolsFor(role).includes(name) || v3?.V3_TOOL_MAP.has(name))) return { content: [{ type: "text", text: `unknown tool "${name}"${tool ? ` on the ${role} endpoint` : ""}` }], isError: true };
   const a = args ?? {};
   const errs = validate(tool.inputSchema, a, "arguments");
@@ -89,7 +110,7 @@ export async function callTool(ctx: ToolCtx, name: string, args: unknown, role: 
     // Pending supervisor messages ride along only on the worker surface (supervisors never pay for them).
     const footer = role === "worker" && name !== "align_checkin" ? pendingFooter(ctx) : null;
     const withFooter = footer ? { ...result, _pending_steer: footer } : result;
-    // A request another person sent rides along on this session's next result, once (v3, supervisor endpoint only).
+    // A request another person sent rides along on this session's next result, once (v3; supervisor and mission endpoints).
     const out = v3 ? v3.attachArrivals(ctx, withFooter) : withFooter;
     return { content: [{ type: "text", text: JSON.stringify(out) }], structuredContent: out };
   } catch (err) {
@@ -128,7 +149,7 @@ export async function handleRpc(db: Db, home: string | null, mcpSession: string 
       return { response: { jsonrpc: "2.0", id: req.id, result: {} } };
     case "tools/list": {
       const v3 = await v3Catalog(role, home);
-      const tools = toolsFor(role, observeOnly).map((n) => ({ name: n, ...LISTED[n] }));
+      const tools = toolsFor(role, observeOnly).map((n) => ({ name: n, ...(role === "mission" ? (MISSION_LISTED[n] ?? LISTED[n]) : LISTED[n]) }));
       if (v3) for (const n of v3.v3ToolNames(home)) tools.push({ name: n, ...v3.v3Listed(n, sessionCwd !== null) });
       return { response: { jsonrpc: "2.0", id: req.id, result: { tools } } };
     }
@@ -164,8 +185,9 @@ export function sessionFolder(header: string | string[] | undefined): string | n
 }
 
 export async function handleMcp(db: Db, home: string | null, req: http.IncomingMessage, res: http.ServerResponse, url?: URL, wake: WakeDeps | null = null, observeOnly = false): Promise<void> {
-  // POST /mcp serves supervisor tools; POST /mcp?role=worker serves the worker-only check-in tools.
-  const role: Role = url?.searchParams.get("role") === "worker" ? "worker" : "supervisor";
+  // POST /mcp serves supervisor tools; POST /mcp?role=worker serves the worker-only check-in tools; POST
+  // /mcp?profile=mission adds the mission tools. role=worker wins; any other profile value is the default endpoint.
+  const role: Role = url?.searchParams.get("role") === "worker" ? "worker" : url?.searchParams.get("profile") === "mission" ? "mission" : "supervisor";
   if (!allowedOrigin(req.headers.origin as string | undefined)) {
     res.writeHead(403, { "content-type": "application/json" }).end(JSON.stringify({ error: "origin not allowed" }));
     return;

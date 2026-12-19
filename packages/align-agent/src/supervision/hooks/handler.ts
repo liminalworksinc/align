@@ -7,6 +7,7 @@ import type { Db } from "../db/open.ts";
 import { checkGuardrails } from "../engine/guardrails.ts";
 import { gateArmed } from "../v3/armed.ts";
 import { gateCall } from "../v3/gate-local.ts";
+import { unwrapDoubleEncodedArgs } from "../../adapters/shared/hook-wire.ts";
 import { ingestEvent, markIdle, recordPrompt, touchSession, type EventStatus } from "../engine/ingest.ts";
 import { confirmRelayDelivery, drain, formatMessages, guardrailContext, latchFor, openEscalation, quotedMessageIds, resolveOpenEscalations, type Mode, type MessageRow } from "../engine/mailbox.ts";
 import { hashFile, isCodeModeScript, normalizeTool } from "../engine/normalize.ts";
@@ -127,6 +128,15 @@ function field(o: Record<string, unknown>, ...names: string[]): unknown {
 }
 const str = (v: unknown): string | null => (typeof v === "string" && v ? v : typeof v === "number" ? String(v) : null);
 
+/**
+ * Antigravity sends tool args with values JSON-encoded a second time ({ CommandLine: "\"git status\"" }), sometimes the
+ * whole args object as a JSON string: decode both. Only objects and strings are decoded; anything else passes through.
+ */
+function antigravityArgs(v: unknown): unknown {
+  if (typeof v === "string" || (v !== null && typeof v === "object" && !Array.isArray(v))) return unwrapDoubleEncodedArgs(v);
+  return v;
+}
+
 export function parseHookInput(harnessParam: string, eventParam: string, body: Record<string, unknown>, manifests: Map<string, Manifest>): HookInput | null {
   const known = HARNESS[harnessParam];
   const manifest = known ? null : manifests.get(harnessParam);
@@ -151,6 +161,10 @@ export function parseHookInput(harnessParam: string, eventParam: string, body: R
   const resolvedCwd = str(get("cwd", "workspace_root", "directory", "workspace")) ?? firstWorkspacePath;
   const isCursorShell = known?.flavor === "cursor" && eventParam.toLowerCase().replace(/[^a-z]/g, "") === "beforeshellexecution";
   const shellCmd = isCursorShell ? str(field(body, "command", "cmd")) : null;
+  const toolInput = get("tool_input", "args", "input", "tool_args", "arguments")
+    ?? (nestedCall ? field(nestedCall, "args", "tool_input", "input", "tool_args", "arguments") : undefined)
+    ?? (isCursorShell && shellCmd !== null ? (resolvedCwd ? { command: shellCmd, cwd: resolvedCwd } : { command: shellCmd }) : undefined)
+    ?? null;
   return {
     harness: known?.harness ?? manifest!.id,
     flavor: known?.flavor ?? "manifest",
@@ -162,10 +176,7 @@ export function parseHookInput(harnessParam: string, eventParam: string, body: R
     tool_name: str(get("tool_name", "tool"))
       ?? (nestedCall ? str(field(nestedCall, "name", "tool_name", "tool")) : null)
       ?? (isCursorShell ? "Shell" : null),
-    tool_input: get("tool_input", "args", "input", "tool_args", "arguments")
-      ?? (nestedCall ? field(nestedCall, "args", "tool_input", "input", "tool_args", "arguments") : undefined)
-      ?? (isCursorShell && shellCmd !== null ? (resolvedCwd ? { command: shellCmd, cwd: resolvedCwd } : { command: shellCmd }) : undefined)
-      ?? null,
+    tool_input: known?.flavor === "antigravity" ? antigravityArgs(toolInput) : toolInput,
     tool_response: get("tool_response", "tool_output", "output", "result") ?? null,
     call_id: str(get("tool_use_id", "call_id", "callID", "tool_call_id", "toolCallId", "generation_id", "id"))
       ?? (nestedCall ? str(field(nestedCall, "id", "tool_call_id", "call_id")) : null),

@@ -182,7 +182,8 @@ const SHELL_TOOLS = new Set(["Bash", "Shell", "run_command", "run_shell_command"
 
 function shellCommandString(tool: string | undefined, input: Record<string, unknown> | undefined): string | null {
   if (!tool || !SHELL_TOOLS.has(tool) || !input) return null;
-  const cmd = input.command ?? input.CommandLine ?? input.cmd;
+  // The same keys the engine reads (engine/normalize.ts CMD_KEYS): Antigravity also sends commandLine and command_line.
+  const cmd = input.command ?? input.CommandLine ?? input.commandLine ?? input.command_line ?? input.cmd;
   return typeof cmd === "string" && cmd ? cmd : null;
 }
 

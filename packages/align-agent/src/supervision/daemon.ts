@@ -20,12 +20,17 @@ import { handleProxy } from "./proxy.ts";
 import { listenIngress, type IngressOptions } from "./ingress.ts";
 import { readBody, sendJson } from "./http-io.ts";
 import { Tailer } from "./workers/tailer.ts";
+import { defaultRoots } from "./workers/transcripts.ts";
 import { loadPriceOverrides, type OverrideState } from "./spend/overrides.ts";
+import { loadTierOverrides, plainConfigText } from "./spend/tiers.ts";
 import { classifierConfig, classifyPass } from "./engine/projects.ts";
 import { findOnPath, probeQuietSessions, pushMessage, realWakeDeps, type WakeDeps, type WakeTarget } from "./engine/wake.ts";
 import { watchOnce } from "./workers/watcher.ts";
 import { openDb, journalMode, type Db } from "./db/open.ts";
 import { sweep } from "./engine/compactor.ts";
+import { RESOURCES_INTERVAL_MS } from "./engine/mc-thresholds.ts";
+import { resourcesSnapshot, writeResourcesSnapshot } from "./engine/resources.ts";
+import { platformAdapter, type PlatformDeps } from "./platform/os.ts";
 import { foldBackfillSlice, KEEP_FREE_PAGES, vacuumSlice } from "./engine/maintenance.ts";
 import { loadPolicy, newRetentionState, retentionSlice, type RetentionPolicy, type RetentionState } from "./engine/retention.ts";
 import { ensureHome, layout, lockFile, type Layout } from "./paths.ts";
@@ -85,6 +90,10 @@ export interface DaemonOptions {
   /** Optional shared token required on TCP loopback /mcp requests when not using privateSocket. */
   mcpToken?: string;
   env?: NodeJS.ProcessEnv;
+  /** How often the resources guard writes a snapshot (temp burn, disk, caches when low; default RESOURCES_INTERVAL_MS). Workers only. */
+  resourcesMs?: number;
+  /** OS facts for the resources guard (platform, statfs, temp folders). Default: this machine. Tests pass fakes. */
+  platform?: PlatformDeps;
 }
 
 export interface Daemon {
@@ -213,14 +222,8 @@ function routeTable(observeOnly: boolean, guardrails: boolean, steering: boolean
   return r;
 }
 
-export function defaultRoots(env: NodeJS.ProcessEnv = process.env) {
-  const home = env.HOME || os.homedir();
-  return {
-    claudeDir: env.CLAUDE_CONFIG_DIR || path.join(home, ".claude"),
-    codexHome: env.CODEX_HOME || path.join(home, ".codex"),
-    geminiDir: path.join(home, ".gemini"),
-  };
-}
+// Moved to workers/transcripts.ts, so the audit reads the same folders as the tailer; re-exported for existing importers.
+export { defaultRoots };
 
 async function listenPrivate(server: http.Server, socketPath: string): Promise<void> {
   try {
@@ -274,7 +277,19 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   const wakeEnv = { ...env, ALIGN_HOME: workspaceHome, ALIGN_SUPERVISION_HOME: lay.home };
   const wakeEnabled = opts.privateSocket ? opts.enableWake === true : opts.wake !== undefined || env.ALIGN_WAKE === "1";
   const wake = !wakeEnabled ? null : opts.wake === undefined ? realWakeDeps(opts.privateSocket ? wakeEnv : env) : opts.wake;
-  const ctx: DaemonContext = { db, layout: lay, startedAt: Date.now(), manifests: loaded.manifests, manifestErrors: loaded.errors, tailer: null, prices: loadPriceOverrides(db, lay.prices), wake, maintenance: { fold_started: null, retention: null, vacuum: null } };
+  // Prices and model tiers both come from <home>/prices.json. Tiers decide what the resources job counts as frontier
+  // spend from a temp folder, so they are loaded here and again whenever the prices job sees the file change.
+  const loadPrices = (prev?: OverrideState): OverrideState => {
+    const next = loadPriceOverrides(db, lay.prices, prev);
+    if (next !== prev) {
+      const tiers = loadTierOverrides(lay.prices);
+      // Agents can write prices.json: each line is control-free and short (plainConfigText), so the log cannot be flooded
+      // or carry terminal escape sequences.
+      for (const e of tiers.errors) process.stderr.write(`align-d: ${lay.prices}: ${plainConfigText(e)} (ignored)\n`);
+    }
+    return next;
+  };
+  const ctx: DaemonContext = { db, layout: lay, startedAt: Date.now(), manifests: loaded.manifests, manifestErrors: loaded.errors, tailer: null, prices: loadPrices(), wake, maintenance: { fold_started: null, retention: null, vacuum: null } };
   const guardrails = !!opts.privateSocket && !!opts.guardrails;
   const steering = !!opts.privateSocket && !!opts.steering;
   const mcpToken = opts.privateSocket ? null : (opts.mcpToken ?? env.ALIGN_MCP_TOKEN?.trim() ?? null) || null;
@@ -472,7 +487,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         .finally(() => (probing = false));
     }, "busy probe");
   }
-  every(opts.pricesMs ?? 30_000, () => (ctx.prices = loadPriceOverrides(db, lay.prices, ctx.prices)), "prices");
+  every(opts.pricesMs ?? 30_000, () => (ctx.prices = loadPrices(ctx.prices)), "prices");
   const workers = opts.workers ?? env.ALIGN_WORKERS !== "0";
   if (workers) {
     const roots = { ...defaultRoots(env), ...(opts.roots ?? {}) };
@@ -518,6 +533,22 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         .catch((err) => process.stderr.write(`align-d: classifier pass failed: ${(err as Error).message}\n`))
         .finally(() => (classifying = false));
     }, "classifier");
+    // Resources guard (spec 5.6): frontier spend from temp folders, free disk, and the cache scan when the disk is low.
+    // Never inside a hook: a timer job with its own re-entry guard. A failure logs one line and the next run tries again.
+    // No notification here (PR 5 reads the snapshots). close() aborts a scan in progress.
+    const pa = platformAdapter({ env, homedir: () => env.HOME || os.homedir(), ...(opts.platform ?? {}) });
+    const resourcesStop = new AbortController();
+    closers.push(() => resourcesStop.abort());
+    let resourcing = false;
+    every(opts.resourcesMs ?? RESOURCES_INTERVAL_MS, () => {
+      if (resourcing || stopped) return;
+      resourcing = true;
+      track(resourcesSnapshot(db, Date.now(), pa, { signal: resourcesStop.signal }).then((snap) => {
+        if (!stopped) writeResourcesSnapshot(db, snap);
+      }))
+        .catch((err) => process.stderr.write(`align-d: resources check failed: ${(err as Error).message}\n`))
+        .finally(() => (resourcing = false));
+    }, "resources");
     every(60_000, () => {
       const r = loadManifests(lay.adapters, env.HOME || os.homedir());
       ctx.manifests.clear();

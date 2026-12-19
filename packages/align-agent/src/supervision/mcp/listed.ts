@@ -68,3 +68,14 @@ export const LISTED: Record<string, { description: string; inputSchema: Schema }
 
 export const WORKER_TOOL_NAMES = ["align_checkin", "align_ask"];
 export const SUPERVISOR_TOOL_NAMES = ["align_brief", "align_exec_log", "align_steering", "align_spend", "align_collisions", "align_steer", "align_guardrail", "align_control", "align_project"];
+
+// The mission profile (/mcp?profile=mission, mcp-stdio --profile mission) lists these after the supervisor tools. They
+// are kept apart from LISTED so the default listing stays byte-identical. Each entry plus its comma must stay within
+// 500 bytes, and the whole mission listing within 7,600 (test/supervision/mc-mission-profile.test.ts).
+export const MISSION_LISTED: Record<string, { description: string; inputSchema: Schema }> = {
+  align_audit: {
+    description: "Where agent spend went (window default 7d): focus share per project vs targets, leaks with savings at list prices (temp-folder automation on frontier models, polling, file thrash, context bloat), shipped and verified work, models, disk. Read-only.",
+    inputSchema: { type: "object", properties: { window: W, sections: { type: "array", items: { enum: ["focus", "leaks", "shipped", "models", "resources"] } } } },
+  },
+};
+export const MISSION_TOOL_NAMES = ["align_audit"];
