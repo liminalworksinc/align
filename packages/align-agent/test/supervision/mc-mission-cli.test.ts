@@ -13,16 +13,20 @@ import { fileURLToPath } from "node:url";
 import { commandHelp } from "../../src/commands/common.ts";
 import { auditCommand } from "../../src/supervision/audit-cli.ts";
 import { openDb, type Db } from "../../src/supervision/db/open.ts";
+import { confirmationCovers, KEY_WITHOUT_PASSPHRASE_TEXT, relaxWhat, v3ApprovalPort, v3ProofVerifier } from "../../src/supervision/engine/confirm.ts";
 import { HANDOFF_HEADER, PACKET_JSON_MAX_BYTES, readPacket } from "../../src/supervision/engine/handoff.ts";
 import { steer } from "../../src/supervision/engine/mailbox.ts";
 import { clearMissionCaches, ensureMission, getMission } from "../../src/supervision/engine/missions.ts";
 import { mcCommand } from "../../src/supervision/mc-cli.ts";
 import { handoffCommand, missionCommand, UNKNOWN_MISSION, type MissionDeps } from "../../src/supervision/mission-cli.ts";
+import { McStop } from "../../src/supervision/mc-person.ts";
+import { clearMissionModeCache, MISSION_ENABLE_COMMAND, missionEnableSha256, missionEnableTarget, readMissionMode } from "../../src/supervision/mission-mode.ts";
 import { clipboardHint, type ClipboardAdapter } from "../../src/supervision/platform/clipboard.ts";
 import { rebuildRollups } from "../../src/supervision/engine/rollup.ts";
 import { priceSpend } from "../../src/supervision/spend/record.ts";
 import { clearCommonDirCache, clearRepoCache } from "../../src/supervision/workstream.ts";
 import { fakeWorktreeRepo, MC_T0, seedEvent, seedSession } from "./mc-support/fixtures.ts";
+import { terminalKeyHelper } from "./mc-support/approval-key.ts";
 import { assertNoShimRun, mcChildEnv } from "./mc-support/no-network.ts";
 
 const PKG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -522,5 +526,102 @@ test("routed: mcCommand handoff reaches handoffCommand, and node src/cli.ts hand
   assert.equal(help.code, 0, help.stderr);
   assert.equal(help.stdout, `${commandHelp("handoff")}\n`);
   assert.equal(fs.existsSync(path.join(w.home, ".align")), false, "the workspace home is never created");
+  assertNoShimRun();
+});
+
+test("mission status repeats the no-passphrase line while the approval key has none, and creates nothing", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "align-mc-mission-key-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const statusOf = async (sup: string) => {
+    const s = io();
+    assert.equal(await missionCommand(["status"], { HOME: path.join(root, "home"), ALIGN_HOME: sup }, { io: s.io }), 0);
+    return s.o.out;
+  };
+  // No key: no line, and status does not create the approvals folder (or the supervision home).
+  const none = path.join(root, "none");
+  assert.doesNotMatch(await statusOf(none), /passphrase/);
+  assert.equal(fs.existsSync(none), false);
+  // A Linux software key set up without a passphrase (the real terminal key helper, a scripted terminal).
+  const clock = { now: () => NOW };
+  const plainHome = path.join(root, "plain");
+  const setUp = async (sup: string, passphrase: string | null) => {
+    const port = v3ApprovalPort({ HOME: path.join(root, "home"), ALIGN_HOME: sup }, {
+      helper: terminalKeyHelper(sup, { passphrase, now: clock.now }), now: clock.now, platform: "linux", allowSoftwareKey: true, io: { err: () => {} },
+    });
+    const answer = await port.confirm({ kind: "mission_pass", what: relaxWhat("mission_pass", { mission_id: "ms_0000aaaa0000aaaa", until: NOW + DAY }), statement: "Let agents work on sample-app without asking for 24 hours?" });
+    assert.ok(!("refused" in answer), JSON.stringify(answer));
+  };
+  await setUp(plainHome, null);
+  const before = fs.readdirSync(plainHome).sort();
+  const out = await statusOf(plainHome);
+  assert.ok(out.endsWith(`${KEY_WITHOUT_PASSPHRASE_TEXT}\n`), out);
+  assert.equal(out.split(KEY_WITHOUT_PASSPHRASE_TEXT).length, 2, "once");
+  assert.deepEqual(fs.readdirSync(plainHome).sort(), before, "status writes nothing");
+  assert.equal(fs.existsSync(path.join(plainHome, "v3")), false);
+  // A key with a passphrase: no line.
+  const lockedHome = path.join(root, "locked");
+  await setUp(lockedHome, "synthetic-passphrase-2");
+  assert.doesNotMatch(await statusOf(lockedHome), /passphrase/);
+});
+
+/** Run `fn` as if stdout and stdin were the person's terminal (confirmCli asks requirePersonFor with no override). */
+async function asTerminal<T>(fn: () => Promise<T>): Promise<T> {
+  const before = { out: process.stdout.isTTY, in: process.stdin.isTTY };
+  process.stdout.isTTY = true;
+  process.stdin.isTTY = true;
+  try {
+    return await fn();
+  } finally {
+    process.stdout.isTTY = before.out;
+    process.stdin.isTTY = before.in;
+  }
+}
+
+test("mission enable on Linux: no key and no --allow-software-key is refused with the set-up hint; with it the key is set up and the switch names a proof that verifies", async (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "align-mc-mission-enable-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const sup = path.join(root, "sup");
+  const env: NodeJS.ProcessEnv = { HOME: path.join(root, "home"), ALIGN_HOME: sup };
+  const now = () => NOW;
+  // The real terminal key helper with a scripted terminal. The test builds the port (to inject the helper) with the
+  // allowSoftwareKey setting the flag gives the default port in mission-cli.ts.
+  const helper = terminalKeyHelper(sup, { passphrase: "synthetic-passphrase-4", now });
+  const portFor = (allowSoftwareKey: boolean) => v3ApprovalPort(env, { helper, now, platform: "linux", allowSoftwareKey, io: { err: () => {} } });
+  const refused = io();
+  await assert.rejects(asTerminal(() => missionCommand(["enable"], env, { personPresent: true, approvalPort: portFor(false), now, io: refused.io })), (err: unknown) => {
+    assert.ok(err instanceof McStop);
+    assert.equal(err.message, "align mission enable needs your approval key. Run it yourself in a terminal; you will be asked to confirm with Touch ID or your approval key.");
+    assert.equal(err.hint, "No approval key is set up on this computer. Run the command again with --allow-software-key (or set ALIGN_ALLOW_SOFTWARE_KEY=1) to set one up.");
+    return true;
+  });
+  assert.equal(readMissionMode(sup), null);
+  // The flag is accepted once, by enable only.
+  for (const argv of [["enable", "--allow-software-key", "--allow-software-key"], ["disable", "--allow-software-key"], ["status", "--allow-software-key"]]) {
+    const u = io();
+    assert.equal(await missionCommand(argv, env, { personPresent: true, io: u.io }), 2, argv.join(" "));
+  }
+  const ok = io();
+  assert.equal(await asTerminal(() => missionCommand(["enable", "--allow-software-key"], env, { personPresent: true, approvalPort: portFor(true), now, io: ok.io })), 0, ok.o.err);
+  assert.match(ok.o.out, /^Mission mode is on\./);
+  const mode = readMissionMode(sup)!;
+  assert.match(mode.proof_id ?? "", /^hc_[0-9a-f]{16}$/);
+  // The proof verifies against the key in <supervision home>/approvals, for exactly this enable.
+  const db = openDb(path.join(sup, "align.db"));
+  const v = v3ProofVerifier(sup, { now });
+  try {
+    const target = missionEnableTarget(sup);
+    const covers = (sha: string) => confirmationCovers(db, v, mode.proof_id, "cli_override", (w) => {
+      const o = w as { command?: unknown; target?: unknown; sha256?: unknown };
+      return o.command === MISSION_ENABLE_COMMAND && o.target === target && o.sha256 === sha;
+    });
+    assert.equal(covers(missionEnableSha256(false)), true);
+    assert.equal(covers(missionEnableSha256(true)), false, "it does not cover turning on spawning");
+    assert.equal((db.prepare("SELECT bound_to FROM human_confirmations WHERE confirmation_id = ?").get(mode.proof_id) as { bound_to: string }).bound_to, `mission_enable:${target}`);
+  } finally {
+    v.close();
+    db.close();
+    clearMissionModeCache();
+  }
+  assert.equal(fs.existsSync(path.join(sup, "v3")), false, "the key lives in approvals/, never v3/");
   assertNoShimRun();
 });

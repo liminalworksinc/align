@@ -14,6 +14,7 @@ import { checkGuardrails, recordHits, type CheckResult } from "./guardrails.ts";
 import { bumpEvent, detectCollision } from "./rollup.ts";
 import { foldStartedFor } from "./maintenance.ts";
 import { reopenArchived, resolveMission } from "./missions.ts";
+import { bloatTokens, breakerSafely, checkContextBloat, updateBreakers } from "./breakers.ts";
 
 export type EventKind = "file_edit" | "file_read" | "shell" | "mcp" | "git" | "search" | "subagent_spawn" | "model_step" | "steer_delivered" | "control";
 export type EventStatus = "started" | "ok" | "error" | "denied" | "unconfirmed";
@@ -147,6 +148,17 @@ export function cleanTarget(target: string | null | undefined): string | null {
   return truncateBytes(scrubPrefix(String(target), 8192), TARGET_MAX_BYTES);
 }
 
+/**
+ * Successful edits (status ok or unconfirmed) of one file by one session with a time in [since, ts]: the count
+ * detectSpin judges, shared with the thrash breaker (engine/breakers.ts), which counts from the last passing test.
+ */
+export function recentEditCount(db: Db, session_id: string, target: string, since: number, ts: number): number {
+  return (
+    stmt(db, "SELECT COUNT(*) AS n FROM exec_events WHERE session_id = ? AND target = ? AND ts >= ? AND ts <= ? AND kind = 'file_edit' AND status IN ('ok','unconfirmed')")
+      .get(session_id, target, since, ts) as { n: number }
+  ).n;
+}
+
 function detectSpin(db: Db, session_id: string, kind: string, status: string, target: string | null, ts: number): string | null {
   if ((kind === "shell" || kind === "git") && status === "error") {
     const rows = stmt(db, "SELECT status, cmd_prefix FROM exec_events WHERE session_id = ? AND kind IN ('shell','git') AND status IN ('ok','error') ORDER BY event_id DESC LIMIT 20")
@@ -162,10 +174,7 @@ function detectSpin(db: Db, session_id: string, kind: string, status: string, ta
   }
   if (kind === "file_edit" && (status === "ok" || status === "unconfirmed") && target && isCodeFile(target)) {
     const since = ts - SPIN_EDIT_WINDOW_MS;
-    const edits = (
-      stmt(db, "SELECT COUNT(*) AS n FROM exec_events WHERE session_id = ? AND target = ? AND ts >= ? AND ts <= ? AND kind = 'file_edit' AND status IN ('ok','unconfirmed')")
-        .get(session_id, target, since, ts) as { n: number }
-    ).n;
+    const edits = recentEditCount(db, session_id, target, since, ts);
     if (edits < SPIN_EDITS) return null;
     const passed = stmt(db, "SELECT 1 FROM exec_events WHERE session_id = ? AND is_test = 1 AND ts >= ? AND ts <= ? AND status = 'ok' LIMIT 1").get(session_id, since, ts);
     return passed ? null : `${edits} edits to ${target} within 15m with no passing test`;
@@ -244,6 +253,10 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
 
     const spin = detectSpin(db, ev.session_id, ev.kind, status, target, ts);
     if (spin) markWaste(db, ev.session_id, spin);
+    // Circuit breakers (B4.4): live edits and shell commands only. A breaker fault never undoes the event.
+    if ((ev.kind === "file_edit" || ev.kind === "shell") && isRecent(ts, now)) {
+      breakerSafely(db, () => updateBreakers(db, { session_id: ev.session_id, kind: ev.kind, status, target, full, completion, ts, repo_root: session.repo_root }, now));
+    }
 
     return { event_id, span_id, session_id: ev.session_id, workstream_id: session.workstream_id, repo_root: session.repo_root, guardrail, spin };
   });
@@ -334,10 +347,22 @@ export function recordAssistantSummary(db: Db, session_id: string, text: string,
   return true;
 }
 
-/** The latest main-thread prompt fill; a fresher observation always wins, so a /compact shows up as a drop. */
-export function recordContextTokens(db: Db, session_id: string, tokens: number, ts: number): void {
+/**
+ * The latest main-thread prompt fill; a fresher observation always wins, so a /compact shows up as a drop. A fill that
+ * crosses the bloat threshold (engine/breakers.ts checkContextBloat) marks the mission's handoff stale and nudges the
+ * session once.
+ */
+export function recordContextTokens(db: Db, session_id: string, tokens: number, ts: number, now = Date.now()): void {
   if (!Number.isSafeInteger(tokens) || tokens <= 0) return;
-  stmt(db, "UPDATE sessions SET context_tokens = ?, context_tokens_at = ? WHERE session_id = ? AND (context_tokens_at IS NULL OR context_tokens_at <= ?)").run(tokens, ts, session_id, ts);
+  const update = stmt(db, "UPDATE sessions SET context_tokens = ?, context_tokens_at = ? WHERE session_id = ? AND (context_tokens_at IS NULL OR context_tokens_at <= ?)");
+  // Below the threshold a fill cannot cross it upward: no read of the old value.
+  if (tokens < bloatTokens()) {
+    update.run(tokens, ts, session_id, ts);
+    return;
+  }
+  const before = stmt(db, "SELECT context_tokens FROM sessions WHERE session_id = ?").get(session_id) as { context_tokens: number | null } | undefined;
+  if (!before || Number(update.run(tokens, ts, session_id, ts).changes) === 0) return;
+  breakerSafely(db, () => checkContextBloat(db, session_id, { tokens: before.context_tokens ?? null, bytes: null }, { tokens, bytes: null }, ts, now));
 }
 
 /** A finished turn: the session waits at its prompt (an idle target for active wake-up). Paused and waiting stay. */

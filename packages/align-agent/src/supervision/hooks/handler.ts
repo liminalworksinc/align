@@ -10,7 +10,9 @@ import { gateCall } from "../v3/gate-local.ts";
 import { unwrapDoubleEncodedArgs } from "../../adapters/shared/hook-wire.ts";
 import { ingestEvent, markIdle, recordPrompt, touchSession, type EventStatus } from "../engine/ingest.ts";
 import { confirmRelayDelivery, drain, formatMessages, guardrailContext, latchFor, openEscalation, peerLabels, quotedMessageIds, resolveOpenEscalations, type Mode, type MessageRow } from "../engine/mailbox.ts";
-import { hashFile, isCodeModeScript, normalizeTool } from "../engine/normalize.ts";
+import { hashFile, isCodeModeScript, normalizeTool, type ToolItem } from "../engine/normalize.ts";
+import { checkMission, GUARD_LAYER_LABELS, guardVerifier, releaseGuardApprovals, type GuardResult } from "../engine/mission-guard.ts";
+import { CALL_PAUSE_TEXT } from "../pause.ts";
 import { outputText } from "../engine/outcomes.ts";
 import { safeWakeUrl } from "../endpoint.ts";
 import { captureRepoRules, updateSessionSteering, type SourceInput } from "../engine/steering.ts";
@@ -223,6 +225,40 @@ export function denyOutput(flavor: HookInput["flavor"], reason: string): HookOut
   }
 }
 
+/**
+ * Whether a hook output denies the tool call, in the harness's own words: Claude Code and Codex exit 2 with
+ * hookSpecificOutput.permissionDecision "deny"; Cursor answers permission "deny"; every other flavor decision "deny".
+ */
+export function isDenyOutput(flavor: HookInput["flavor"], out: HookOutput | null | undefined): boolean {
+  if (!out || typeof out.stdout !== "string" || !out.stdout) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(out.stdout);
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object") return false;
+  const o = parsed as Record<string, unknown>;
+  switch (flavor) {
+    case "claude":
+    case "codex": {
+      const h = o.hookSpecificOutput as Record<string, unknown> | undefined;
+      return out.exit_code === 2 && !!h && typeof h === "object" && h.permissionDecision === "deny";
+    }
+    case "cursor":
+      return o.permission === "deny";
+    default:
+      return o.decision === "deny";
+  }
+}
+
+/** The latch text for a paused session: CALL_PAUSE_TEXT when On a Call paused it, else the supervisor's pause text. */
+function latchText(db: Db, session_id: string, reason: string | null, tail: string): string {
+  const s = stmt(db, "SELECT pause_origin FROM sessions WHERE session_id = ?").get(session_id) as { pause_origin: string | null } | undefined;
+  if (s?.pause_origin === "on_a_call") return CALL_PAUSE_TEXT;
+  return `Align: this session is paused by the supervisor${reason ? ` (${reason})` : ""}.${tail}`;
+}
+
 function contextOutput(input: HookInput, text: string): HookOutput {
   if (!text) {
     if (input.flavor === "cursor") return json({});
@@ -341,7 +377,33 @@ export function recordSteeringInterrupt(db: Db, input: HookInput, now: number): 
   recordToolAttempt(db, input, tool, now, "denied", "supervisor interrupt");
 }
 
-function preTool(db: Db, home: string | null, input: HookInput, now: number, observeOnly: boolean, deniedReason: string | null, enforceGuardrails: boolean, enforceGate: boolean): HookOutput {
+/**
+ * Every item a tool call names, as the guardrails and the mission guard check them: normalizeTool's items plus, for a
+ * Codex code-mode script, each command and file the script names (recorded once, checked in full). `base` is
+ * normalizeTool's items when the caller has them already.
+ */
+export function toolItems(input: Pick<HookInput, "tool_name" | "tool_input">, cwd: string | null, base?: readonly ToolItem[]): ToolItem[] {
+  const items = base ?? normalizeTool(input.tool_name, input.tool_input, cwd).items;
+  return [...items, ...(isCodeModeScript(input.tool_name, input.tool_input) ? normalizeTool(input.tool_name, input.tool_input, cwd, { expandCodeMode: true }).items : [])];
+}
+
+/**
+ * Filled by handleHook for align-d. `taken`: for a PreToolUse call the mission guard let through, the approvals it took
+ * (GuardResult.taken); align-d gives them back when the answer cannot be delivered to the hook client
+ * (releaseApprovals). `evaluated`: whether align-d decided this call itself, so its reply may carry the
+ * x-align-evaluated header (B4.2) that tells the hook client to skip its offline lock check: false for a call
+ * handleHook did not read (no session id) and for a PreToolUse the mission guard did not check.
+ */
+export interface HookSink { taken: string[]; evaluated: boolean }
+
+/**
+ * handleHook's trailing options (B4.1 as amended by PR 3): what align-d passes besides the positional flags. PR 4 adds
+ * `readsMission` here (default !observeOnly).
+ */
+export interface HookOptions { sink?: HookSink }
+
+function preTool(db: Db, home: string | null, input: HookInput, now: number, observeOnly: boolean, deniedReason: string | null, enforceGuardrails: boolean, enforceGate: boolean,
+  enforceMission: boolean, sink?: HookSink): HookOutput {
   const session = ensureSession(db, input, now);
   captureRulesIfNew(db, input, now);
   const tool = normalizeTool(input.tool_name, input.tool_input, session.cwd);
@@ -354,7 +416,7 @@ function preTool(db: Db, home: string | null, input: HookInput, now: number, obs
   if (!observeOnly) {
     const latch = latchFor(db, input.session_id);
     if (latch.paused) {
-      const reason = `Align: this session is paused by the supervisor${latch.reason ? ` (${latch.reason})` : ""}. Do not retry; wait for the supervisor to resume it.`;
+      const reason = latchText(db, input.session_id, latch.reason, " Do not retry; wait for the supervisor to resume it.");
       record("denied", "paused");
       return denyOutput(input.flavor, reason);
     }
@@ -371,6 +433,51 @@ function preTool(db: Db, home: string | null, input: HookInput, now: number, obs
       }
     }
   }
+  // A Codex code-mode script is recorded once (its nested calls fire their own hooks), but every command and file it
+  // names is checked, so a blocked git push inside the script stops the whole script.
+  const checkItems = toolItems(input, session.cwd, tool.items);
+  // The mission guard (B4.3 step 2): On a Call, tamper, own commands, boundaries, scope modes and Mission Pass. It
+  // runs for every client that reads a denial (enforceMission), whatever the daemon's mode. An allow may have spent the
+  // person's single-use approvals (GuardResult.taken): a later refusal below gives them back, since the call never ran.
+  let allowed: GuardResult | null = null;
+  const refuseAfterGuard = () => {
+    releaseGuardApprovals(db, allowed, now);
+    allowed = null;
+  };
+  if (enforceMission && home) {
+    // The guard decides this call (its own failure rule included), so the reply may say it was checked.
+    if (sink) sink.evaluated = true;
+    const guard = checkMission(db, home, guardVerifier(), {
+      harness: input.harness, flavor: input.flavor, tool_name: input.tool_name, tool_input: input.tool_input, cwd: input.cwd ?? session.cwd ?? null,
+      items: checkItems, session_id: input.session_id, call_id: input.call_id,
+    }, {
+      session_id: input.session_id, mission_id: session.mission_id ?? null, workstream_id: session.workstream_id, repo_root: session.repo_root ?? null, git_branch: session.git_branch ?? null,
+    }, now);
+    if (guard.decision === "deny") {
+      record("denied", GUARD_LAYER_LABELS[guard.layer ?? "error"]);
+      return denyOutput(input.flavor, guard.reason ?? "Align: this call is not allowed by a lock.");
+    }
+    allowed = guard;
+  }
+  // Everything below runs after the guard may have spent the person's approvals. If any of it throws (a database write
+  // that fails: SQLITE_BUSY past the timeout, a full disk), align-d answers without x-align-evaluated and the client's
+  // offline check decides, which refuses a send or push under any lock: the call does not run on this answer, so the
+  // approvals are given back here and the person does not have to approve the same send again. They reach the sink
+  // only once nothing below can fail.
+  try {
+    return afterGuard(db, home, input, now, observeOnly, enforceGuardrails, enforceGate, session, tool, checkItems, record, refuseAfterGuard, () => allowed, sink);
+  } catch (err) {
+    refuseAfterGuard();
+    throw err;
+  }
+}
+
+/** preTool after the mission guard allowed the call: the v3 gate, guardrails, the started row, escalations, advisories. */
+function afterGuard(
+  db: Db, home: string | null, input: HookInput, now: number, observeOnly: boolean, enforceGuardrails: boolean, enforceGate: boolean,
+  session: ReturnType<typeof ensureSession>, tool: ReturnType<typeof normalizeTool>, checkItems: ToolItem[], record: (status: EventStatus, error?: string) => ReturnType<typeof recordToolAttempt>,
+  refuseAfterGuard: () => void, allowed: () => GuardResult | null, sink: HookSink | undefined,
+): HookOutput {
   // The v3 gate: an agent started in a shell is pointed at the Align tools, the directory holding Align's keys is
   // closed, and the commands that widen what Align may do are left to the person. The hook client has applied it
   // already and reported a denial above. This is the same check for a client that asks the daemon to decide. With
@@ -378,17 +485,16 @@ function preTool(db: Db, home: string | null, input: HookInput, now: number, obs
   if (enforceGate && home && gateArmed(home)) {
     const gate = gateCall(home, { tool_name: input.tool_name, tool_input: input.tool_input, cwd: input.cwd ?? session.cwd ?? null });
     if (gate) {
+      refuseAfterGuard();
       record("denied", "v3 gate");
       return denyOutput(input.flavor, gate);
     }
   }
   if (!observeOnly || enforceGuardrails) {
-    // A Codex code-mode script is recorded once (its nested calls fire their own hooks), but every command and file it
-    // names is checked, so a blocked git push inside the script stops the whole script.
-    const checkItems = [...tool.items, ...(isCodeModeScript(input.tool_name, input.tool_input) ? normalizeTool(input.tool_name, input.tool_input, session.cwd, { expandCodeMode: true }).items : [])];
     for (const it of checkItems) {
       const check = checkGuardrails(db, { session_id: input.session_id, workstream_id: session.workstream_id, repo_root: session.repo_root, harness: input.harness, model: input.model ?? session.model, kind: it.kind, tool_name: input.tool_name, target: it.target });
       if (check.decision === "deny") {
+        refuseAfterGuard();
         record("denied", check.reason ?? "guardrail");
         return denyOutput(input.flavor, `Align guardrail: ${check.reason}. This tool call was not run.`);
       }
@@ -401,10 +507,11 @@ function preTool(db: Db, home: string | null, input: HookInput, now: number, obs
     openEscalation(db, { id: input.call_id ? `esc_${input.call_id}` : undefined, session_id: input.session_id, harness: input.harness, workstream_id: session.workstream_id, kind, question: tool.escalation.question, options: tool.escalation.options, context_span_id: rows[0]?.span_id }, now);
   }
   // Context injected into a subagent's call stays inside the subagent, so advisories wait for the main agent.
-  if (!observeOnly && (input.flavor === "claude" || input.flavor === "codex") && !input.agent_id) {
-    return contextOutput(input, formatMessages(deliver(db, input, ["mid_turn_advisory"], now), peerLabels(db)));
-  }
-  return input.flavor === "antigravity" || input.flavor === "opencode" || input.flavor === "manifest" ? json({}) : ok();
+  const out = !observeOnly && (input.flavor === "claude" || input.flavor === "codex") && !input.agent_id
+    ? contextOutput(input, formatMessages(deliver(db, input, ["mid_turn_advisory"], now), peerLabels(db)))
+    : input.flavor === "antigravity" || input.flavor === "opencode" || input.flavor === "manifest" ? json({}) : ok();
+  if (sink) sink.taken.push(...(allowed()?.taken ?? []));
+  return out;
 }
 
 function postTool(db: Db, input: HookInput, now: number, observeOnly: boolean): HookOutput {
@@ -490,12 +597,16 @@ function sessionlessDenial(db: Db, input: HookInput): string | null {
 }
 
 export function handleHook(db: Db, home: string | null, input: HookInput, now = Date.now(), observeOnly = false, deniedReason: string | null = null, enforceGuardrails = false,
-  enforceGate = !observeOnly || enforceGuardrails): HookOutput {
+  enforceGate = !observeOnly || enforceGuardrails, enforceMission = enforceGate, opts: HookOptions = {}): HookOutput {
+  const sink = opts.sink;
+  // Not read without a session id, so not checked either: the hook client's offline lock check decides a PreToolUse.
   if (!input.session_id && input.event === "pre_tool" && enforceGuardrails) {
     const reason = sessionlessDenial(db, input);
     if (reason) return denyOutput(input.flavor, reason);
   }
   if (!input.session_id) return input.flavor === "claude" || input.flavor === "codex" ? ok() : json({});
+  // Only a PreToolUse is checked; preTool says so once the mission guard has run.
+  if (sink && input.event !== "pre_tool") sink.evaluated = true;
   switch (input.event) {
     case "ignore":
       return ok();
@@ -520,7 +631,7 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       }
       const latch = latchFor(db, input.session_id);
       if (latch.paused) {
-        const reason = `Align: this session is paused by the supervisor${latch.reason ? ` (${latch.reason})` : ""}.`;
+        const reason = latchText(db, input.session_id, latch.reason, "");
         return input.flavor === "claude" || input.flavor === "codex" ? json({ decision: "block", reason }) : json({ decision: "deny", reason });
       }
       resolveOpenEscalations(db, input.session_id, "dismissed", now);
@@ -535,7 +646,7 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       return contextOutput(input, formatMessages(deliver(db, input, ["next_turn", "mid_turn_advisory"], now), peerLabels(db)));
     }
     case "pre_tool":
-      return preTool(db, home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate);
+      return preTool(db, home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate, enforceMission, sink);
     case "post_tool":
     case "post_tool_failure":
       return postTool(db, input, now, observeOnly);
@@ -555,7 +666,7 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       if (observeOnly) return json({});
       const latch = latchFor(db, input.session_id);
       const msgs = formatMessages(deliver(db, input, ["mid_turn_interrupt", "mid_turn_advisory", "next_turn"], now), peerLabels(db));
-      const text = [latch.paused ? `Align: this session is paused by the supervisor${latch.reason ? ` (${latch.reason})` : ""}. Stop and wait.` : "", msgs].filter(Boolean).join("\n\n");
+      const text = [latch.paused ? latchText(db, input.session_id, latch.reason, " Stop and wait.") : "", msgs].filter(Boolean).join("\n\n");
       return json(text ? { append_system: [cap(text, input.flavor)] } : {});
     }
     case "stop":

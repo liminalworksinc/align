@@ -3,7 +3,9 @@
 // Supports Claude Code, OpenAI Codex, Antigravity, Cursor, Gemini CLI, and OpenCode via the
 // hook-safe hot adapter registry (adapters/hot.ts).
 // Contract: offline, zero-credential, internal 300 ms deadline, fail-closed on PreToolUse/BeforeTool
-// when a stop latch, goal hold, local pause, or v3 gate blocks the call (or cannot be ruled out).
+// when a stop latch, goal hold, local pause, or v3 gate blocks the call (or cannot be ruled out). While align-d
+// mirrors a live lock (mission-locks.json), a tool call gets LOCKED_DEADLINE_MS instead, and a call the hook could
+// not check in time is refused, never let through.
 import fs from "node:fs";
 import path from "node:path";
 import { resolveHotAdapter } from "./adapters/hot.ts";
@@ -28,12 +30,19 @@ import {
 } from "./hooks/handlers.ts";
 import { MIN_NODE, unsupportedNode } from "./node-version.ts";
 import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, blockRuleWaitMs, inputFolders, uncheckedOnOldNode } from "./supervision/block-rules.ts";
+import { defaultSupervisionHome, FALLBACK_TEXT, LOCKED_OBSERVATION_TIMEOUT_MS, lockMirrorPresent, offlineRefusal } from "./supervision/lock-refusal.ts";
 import { localPauseReason } from "./supervision/pause.ts";
 import { gateArmed, recordedSupervisionHome } from "./supervision/v3/armed.ts";
-import { gateCall } from "./supervision/v3/gate-local.ts";
 import type { HookDenial, SteeringOffer } from "./supervision/workspace-hook.ts";
 
 const DEADLINE_MS = Number(process.env.ALIGN_HOOK_DEADLINE_MS || 300);
+/** Time the offline lock check gets: loading its engine modules and reading the call. */
+const OFFLINE_CHECK_MS = 700;
+/**
+ * The deadline of a tool call while a lock is mirrored: align-d's locked wait (LOCKED_OBSERVATION_TIMEOUT_MS), then the
+ * offline check. Counted again from just before the hook asks align-d. Every harness gives a hook at least 5 s.
+ */
+const LOCKED_DEADLINE_MS = LOCKED_OBSERVATION_TIMEOUT_MS + OFFLINE_CHECK_MS;
 const MAX_INPUT = 8 * 1024 * 1024;
 
 const harnessArg = process.argv[2];
@@ -44,8 +53,8 @@ const adapter = resolveHotAdapter(harnessArg);
 const harness = adapter ? adapter.id : null;
 const home = alignHomeForHook(process.argv[1] || "", process.env);
 // The supervision directory: the variable, else the one `align on` noted in this Align home (a coding app opened
-// from the Dock does not carry the variable), else the default.
-const supervisionHome = process.env.ALIGN_SUPERVISION_HOME || recordedSupervisionHome(home) || path.join(process.env.HOME || "/", ".align-local");
+// from the Dock does not carry the variable), else the default the CLI uses (HOME, else USERPROFILE on Windows).
+const supervisionHome = process.env.ALIGN_SUPERVISION_HOME || recordedSupervisionHome(home) || defaultSupervisionHome(process.env);
 
 let settled = false;
 /** The session this tool call is for, once its input has been read. */
@@ -61,6 +70,8 @@ let callFolders: string[] = [];
 /** The local service has checked this tool call against the guardrails. */
 let guardrailsChecked = false;
 const startedAt = performance.now();
+/** The offline lock check, once offlineLockDenial loaded it (failure() then reads the mirror the way it does). */
+let lockCheck: typeof import("./supervision/mission-lock.ts") | undefined;
 
 function supervisionSocket(): string | undefined {
   const socketPath = path.join(supervisionHome, "supervise.sock");
@@ -224,6 +235,46 @@ function uncheckedBlockRule(): boolean {
   return isPreTool && !guardrailsChecked && blockRuleMayApply(supervisionHome, sessionId, callFolders);
 }
 
+/**
+ * The offline lock check (B4.6 PR 3 row): for a tool call align-d did not evaluate, the locks mirrored in the
+ * supervision home (supervision/mission-lock.ts). Loaded only on that path, and only when the mirror holds a lock
+ * (lockMirrorPresent: align-d removes it when nothing is live, and its end time says when it no longer holds one).
+ * `late`: align-d took the call but did not answer in time, so the refusal says that rather than that it is not
+ * running. Null when nothing stops the call.
+ */
+async function offlineLockDenial(late = false): Promise<string | null> {
+  if (canonicalEvent?.kind !== "pre_tool") return null;
+  // No mirror, or one whose locks have all ended (live_until): nothing to load.
+  if (!lockMirrorPresent(supervisionHome)) return null;
+  // The check loads its engine modules now; a slow load must not run into the deadline (failure() would refuse).
+  extendDeadline(OFFLINE_CHECK_MS);
+  try {
+    lockCheck = await import("./supervision/mission-lock.ts");
+    return offlineRefusal(await lockCheck.localMissionDenial(supervisionHome, observerHarnessName(), {
+      session_id: canonicalEvent.sessionId, tool_name: canonicalEvent.tool?.name ?? null, tool_input: canonicalEvent.tool?.input ?? null, cwd: canonicalEvent.cwd,
+    }), late);
+  } catch {
+    // The check itself would not load (a missing or locked file after a partial upgrade) while a lock is mirrored: a
+    // call it could not check under a live lock is not let through, as at the deadline (deadlineLockRefusal).
+    return offlineRefusal(FALLBACK_TEXT, late);
+  }
+}
+
+/**
+ * The refusal for a tool call the hook could not finish checking before its deadline while a lock is mirrored, or null
+ * when no lock is (B4.6 PR 3 row: a call the hook did not check under a live lock is never let through). LATE_TEXT
+ * while align-d's socket is there (it is running, so starting it is not the fix), else the offline refusal.
+ * Synchronous: the mirror as the offline check reads it once that is loaded, else whether the mirror file is there.
+ */
+function deadlineLockRefusal(): string | null {
+  try {
+    const live = lockCheck ? lockCheck.mirrorHoldsLock(supervisionHome) : lockMirrorPresent(supervisionHome);
+    return live ? offlineRefusal(FALLBACK_TEXT, supervisionSocket() !== undefined) : null;
+  } catch {
+    return null;
+  }
+}
+
 async function finishWithSupervision(out: HookOutput, input: HookInput & { stop_hook_active?: boolean }): Promise<void> {
   if (!harness || supervisionInput === undefined || deniedByWorkspace(out)) return emit(out);
   const paused = localPauseReason(supervisionHome, sessionId);
@@ -231,7 +282,11 @@ async function finishWithSupervision(out: HookOutput, input: HookInput & { stop_
   const preTool = canonicalEvent?.kind === "pre_tool";
   const mustCheck = uncheckedBlockRule();
   const socketPath = supervisionSocket();
-  if (!socketPath) return emit(mustCheck ? localDeny(out, UNCHECKED_BLOCK_RULE) : out);
+  if (!socketPath) {
+    if (mustCheck) return emit(localDeny(out, UNCHECKED_BLOCK_RULE));
+    const locked = await offlineLockDenial();
+    return emit(locked ? localDeny(out, locked) : out);
+  }
   if (preTool) pendingWorkspaceInput = input;
   try {
     const requestSteering =
@@ -239,6 +294,8 @@ async function finishWithSupervision(out: HookOutput, input: HookInput & { stop_
       !input.stop_hook_active &&
       !latchDenyUncounted(home, harness, { ...input, tool_name: undefined }, { record: false });
     const { observeHook, acknowledgeSteering } = await import("./supervision/workspace-hook.ts");
+    // While a lock is mirrored align-d gets its locked wait and the offline check runs after it, inside the deadline.
+    if (preTool && lockMirrorPresent(supervisionHome)) extendDeadline(LOCKED_DEADLINE_MS);
     const reply = await observeHook(
       socketPath,
       observerHarnessName(),
@@ -248,6 +305,7 @@ async function finishWithSupervision(out: HookOutput, input: HookInput & { stop_
       postInstalled,
       preTool,
       requestSteering,
+      supervisionHome,
       mustCheck ? blockRuleWaitMs(DEADLINE_MS, performance.now() - startedAt) : undefined,
     );
     guardrailsChecked = reply?.checked === true;
@@ -258,6 +316,11 @@ async function finishWithSupervision(out: HookOutput, input: HookInput & { stop_
     if (pausedWhileWaiting) return emit(pausedOutput(out, pausedWhileWaiting), false);
     if (preTool && reply?.denial) return emit(localDeny(out, reply.denial), false);
     if (mustCheck && !guardrailsChecked) return emit(localDeny(out, UNCHECKED_BLOCK_RULE), false);
+    // align-d did not answer, or answered without checking the call: the mirrored locks decide offline.
+    if (preTool && !reply?.evaluated) {
+      const locked = await offlineLockDenial(reply?.late === true);
+      if (locked) return emit(localDeny(out, locked), false);
+    }
     if (
       requestSteering &&
       reply?.offer &&
@@ -268,7 +331,11 @@ async function finishWithSupervision(out: HookOutput, input: HookInput & { stop_
       if (steered) return emit(steered, false, () => acknowledgeSteering(socketPath, offer.token));
     }
   } catch {
-    /* Local supervisor failure retains the workspace output, unless a block rule was left unchecked. */
+    /* Local supervisor failure retains the workspace output, unless a mirrored lock stops the call. */
+    if (preTool) {
+      const locked = await offlineLockDenial();
+      if (locked) return emit(localDeny(out, locked), false);
+    }
   }
   return emit(uncheckedBlockRule() ? localDeny(out, UNCHECKED_BLOCK_RULE) : out, false);
 }
@@ -309,12 +376,25 @@ function failure(): void {
     if (!canonicalEvent && adapter) return emitWire(adapter.formatFallbackDeny(event, UNCHECKED_BLOCK_RULE), false);
     return emit(localDeny(decided ?? null, UNCHECKED_BLOCK_RULE), false);
   }
-  emit(paused ? pausedOutput(decided ?? null, paused) : decided ?? null, false);
+  if (paused) return emit(pausedOutput(decided ?? null, paused), false);
+  // The deadline passed (or the hook failed) before the call was checked while a lock is mirrored: refused.
+  const locked = isPreTool && !settled ? deadlineLockRefusal() : null;
+  emit(locked ? localDeny(decided ?? null, locked) : decided ?? null, false);
 }
 
 process.on("uncaughtException", () => failure());
 process.on("unhandledRejection", () => failure());
-setTimeout(() => failure(), DEADLINE_MS);
+let deadlineAt = Date.now() + DEADLINE_MS;
+let deadline = setTimeout(() => failure(), DEADLINE_MS);
+
+/** Gives the hook at least `ms` more from now before failure() runs; never shortens the deadline it has. */
+function extendDeadline(ms: number): void {
+  const at = Date.now() + ms;
+  if (at <= deadlineAt) return;
+  clearTimeout(deadline);
+  deadlineAt = at;
+  deadline = setTimeout(() => failure(), ms);
+}
 
 async function readStdin(): Promise<string> {
   if (process.stdin.isTTY) return "";
@@ -346,14 +426,23 @@ async function main(): Promise<void> {
   sessionId = canonical.sessionId;
   callFolders = [...inputFolders(rawObj), ...(canonical.cwd ? [canonical.cwd] : [])];
   const input = canonicalToHookInput(canonical);
+  // A tool call while a lock is mirrored may wait for align-d's locked answer and then the offline check.
+  if (canonical.kind === "pre_tool" && lockMirrorPresent(supervisionHome)) extendDeadline(LOCKED_DEADLINE_MS);
 
   if (canonical.kind === "pre_tool" && gateArmed(supervisionHome)) {
-    // Before everything else, and on any Node: the gate needs nothing but this normalized tool call.
-    const gate = gateCall(supervisionHome, {
-      tool_name: canonical.tool?.name ?? null,
-      tool_input: canonical.tool?.input ?? null,
-      cwd: canonical.cwd,
-    });
+    // Before everything else, and on any Node: the gate needs nothing but this normalized tool call. Its modules (the
+    // shell reader among them) load only once v3 has a directory in this Align home, as supervision/hook.ts does.
+    let gate: string | null = null;
+    try {
+      const { gateCall } = await import("./supervision/v3/gate-local.ts");
+      gate = gateCall(supervisionHome, {
+        tool_name: canonical.tool?.name ?? null,
+        tool_input: canonical.tool?.input ?? null,
+        cwd: canonical.cwd,
+      });
+    } catch {
+      gate = null; // a gate whose modules cannot be loaded stops nothing (before, that failure kept the whole hook from loading)
+    }
     if (gate) {
       supervisionInput = raw || "{}";
       decided = denyOutput(gate);
@@ -367,6 +456,12 @@ async function main(): Promise<void> {
     if (deniedByWorkspace(out)) return emit(out);
     const paused = localPauseReason(supervisionHome, sessionId);
     if (paused) return emit(pausedOutput(out, paused));
+    // The person's Mission Control locks hold on any Node, as the gate does: nothing reaches align-d from here, so the
+    // locks it mirrors decide (mission-lock.ts needs only node builtins).
+    if (canonical.kind === "pre_tool" && !deniedByWorkspace(out)) {
+      const locked = await offlineLockDenial();
+      if (locked) return emit(localDeny(out, locked));
+    }
     return emit(uncheckedBlockRule() ? localDeny(out, uncheckedOnOldNode(old, OLD_NODE_FIX)) : out);
   }
 
@@ -441,15 +536,15 @@ function startedShare(input: HookInput): boolean {
 
 /**
  * On an unsupported Node the hooks do nothing (no context, no spool, no sync), with one message when a session starts.
- * What already fails closed still does: a stop latch or goal hold of the session denies its tools, and an `::align`
- * command is still kept from the model.
+ * What already fails closed still does: a stop latch or goal hold of the session denies its tools, an `::align`
+ * command is still kept from the model, and main() applies the v3 gate and the locks align-d mirrors (offlineLockDenial).
  */
 const OLD_NODE_FIX = `Install Node ${MIN_NODE} or later and run \`align install\` with it.`;
 
 function oldNode(why: string, canonical: CanonicalHookEvent, input: HookInput): HookOutput {
   const fix = OLD_NODE_FIX;
   if (canonical.kind === "session_start" && harness) {
-    return { systemMessage: `Align: ${why}, so Align is off in this session (a stop or goal hold still blocks tools). ${fix}` };
+    return { systemMessage: `Align: ${why}, so Align is off in this session (a stop, a goal hold or a lock the person set still blocks tools). ${fix}` };
   }
   if ((canonical.kind === "prompt" || canonical.kind === "pre_invocation") && harness && typeof input.prompt === "string" && /^\s*::align\b/i.test(input.prompt)) {
     return { decision: "block", reason: `Align: ${why}. ${fix}` };

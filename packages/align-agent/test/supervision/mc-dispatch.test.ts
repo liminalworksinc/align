@@ -188,6 +188,27 @@ test("no live target: rung deferred, state spawn_deferred, nothing launched; dis
   assert.doesNotMatch(src, /(?:require|import)\(\s*["'](?:node:)?child_process["']/);
 });
 
+test("one low notification per deferred dispatch (PR 3 task 15a): its own dedupe key, none for a delivered task", async () => {
+  const { db } = tmpDb();
+  const m = mission(db);
+  session(db, m, "cc-notify", "claude-code", "active");
+  const w = mockWake();
+  const first = await delegate(db, { mission_id: m.id, harness: "codex", task: "Port the relay tests (synthetic)." }, { wake: w.deps, home: HOME_ARG }, T);
+  const second = await delegate(db, { mission_id: m.id, harness: "codex", task: "Write the relay docs (synthetic)." }, { wake: w.deps, home: HOME_ARG }, T + 1);
+  assert.equal(first.delivery_state, "spawn_deferred");
+  assert.equal(second.delivery_state, "spawn_deferred");
+  // A task for a live session is not deferred and queues no notice.
+  const live = await delegate(db, { mission_id: m.id, harness: "claude-code", task: "Review the relay change (synthetic)." }, { wake: null, home: HOME_ARG }, T + 2);
+  assert.notEqual(live.delivery_state, "spawn_deferred");
+  const notes = rows(db, "SELECT dedupe_key, source_type, severity, title, body, mission_id, channel, status FROM notifications ORDER BY created_at").map((r) => ({ ...r }));
+  assert.deepEqual(notes, [first, second].map((r) => ({
+    dedupe_key: `dispatch_deferred:${r.dispatch_id}`, source_type: "attention", severity: "low", title: "A task for Codex is waiting for a session",
+    body: `No Codex session is live on ${m.title}. The task is delivered when one starts there.`, mission_id: m.id, channel: "terminal", status: "queued",
+  })));
+  // Nothing else was started or queued for the deferred tasks.
+  assert.equal(w.runs.length + w.starts.length, 0);
+});
+
 test("a Codex session that starts on the mission within 24 h receives the deferred task once; after 24 h nothing", async () => {
   const { db } = tmpDb();
   const m = mission(db);

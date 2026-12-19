@@ -24,7 +24,9 @@ import { DAY, iso, type ResolvedWindow } from "../time.ts";
 import { neutralizeEnvelopeTags, untrusted } from "../untrusted.ts";
 import { branchSha, gitCommonDirFor, gitDirFor, headSha, resolveRepo, workstreamId } from "../workstream.ts";
 import { harnessLabel } from "./mailbox.ts";
+import type { ProofVerifier } from "./confirm.ts";
 import { getMission, MISSION_ID, repoMissionKey, touchMission, type MissionRow } from "./missions.ts";
+import { dbProofVerifier, missionConstraints, type ModeName } from "./modes.ts";
 import { latestOutcome, verificationFor, type Where } from "./status.ts";
 
 export const PACKET_JSON_MAX_BYTES = 2400;
@@ -400,21 +402,31 @@ function missionHead(m: MissionRow, repo: MissionRepo, now: number): string | nu
 
 const MISSION_SESSIONS = "SELECT session_id FROM sessions WHERE mission_id = ?";
 
-function constraintsFor(db: Db, m: { mission_id: string }, repoKey: string, passUntil: number | null, now: number, home: string): HandoffPacketV1["constraints"] {
-  const scope = tolerant(() => {
-    const r = stmt(db,
-      `SELECT mode FROM scope_modes WHERE active = 1 AND (expires_at IS NULL OR expires_at > ?)
-         AND ((scope = 'mission' AND target_id = ?) OR (scope = 'repo' AND target_id = ?)) ORDER BY created_at DESC LIMIT 1`,
-    ).get(now, m.mission_id, repoKey) as { mode: string } | undefined;
-    return r ? token(r.mode) || null : null;
-  }, null);
-  const onCall = tolerant(() => {
-    const r = stmt(db, "SELECT on_a_call FROM fleet_state WHERE id = 1").get() as { on_a_call: number } | undefined;
-    return r ? Number(r.on_a_call) === 1 : null;
-  }, null);
-  const boundaries = tolerant(() =>
-    (stmt(db, "SELECT DISTINCT kind FROM permanent_boundaries WHERE active = 1 AND (expires_at IS NULL OR expires_at > ?) ORDER BY kind LIMIT 6").all(now) as { kind: string }[])
-      .map((r) => token(r.kind)).filter(Boolean), [] as string[]);
+/** Stricter first: the order the packet names the modes that apply to a mission in. */
+const MODE_RANK: readonly ModeName[] = ["design_only", "draft_only", "gated"];
+
+/**
+ * The mission's constraints as engine/modes.ts missionConstraints reads them (verify on read: a Mission Pass or an
+ * unrestricted row whose proof does not verify is not shown, and a lock turned off without one still is): the modes
+ * of the mission and its repository (`scope_mode`, every mode that applies joined with "_and_", strictest first;
+ * `unrestricted` only when nothing else applies), the live pass, whether a call is on, and the live boundary kinds
+ * that can apply to it (never their terms). Session and workstream modes are left out: they hold for one session or
+ * folder, not for a session that picks the mission up.
+ */
+function constraintsFor(db: Db, m: { mission_id: string; repo_root: string | null }, repoKey: string, now: number, home: string, verifier: ProofVerifier): HandoffPacketV1["constraints"] {
+  const c = tolerant(
+    () => missionConstraints(db, verifier, { session_id: null, mission_id: m.mission_id, workstream_id: null, repo_root: m.repo_root, repo_key: repoKey || null }, now),
+    null,
+  );
+  let scope: string | null = null;
+  if (c?.modes.length) {
+    const held = new Set(c.modes.map((x) => x.mode));
+    const strict = MODE_RANK.filter((x) => held.has(x));
+    scope = token((strict.length ? strict : held.has("unrestricted") ? ["unrestricted"] : []).join("_and_")) || null;
+  }
+  const onCall = c ? c.on_a_call : null;
+  const boundaries = (c?.boundaries ?? []).slice(0, 6).map((k) => token(k)).filter(Boolean);
+  const passUntil = c?.pass_until ?? null;
   const lanes = tolerant(() =>
     (stmt(db, "SELECT lane_id, leased_globs_json, port_start, port_end FROM lanes WHERE mission_id = ? AND status = 'active' ORDER BY created_at DESC LIMIT 3").all(m.mission_id) as
       { lane_id: string; leased_globs_json: string | null; port_start: number | null; port_end: number | null }[])
@@ -615,12 +627,21 @@ function agentReportedFor(db: Db, mission_id: string, win: ResolvedWindow, home:
   return { objective, summaries };
 }
 
-/** The packet as read, before fitting. Null for an unknown mission. Read-only; no child process. */
-export function collectPacket(db: Db, mission_id: string, now: number, home: string = packetHome()): { packet: HandoffPacketV1; meta: Omit<BuiltPacket, "packet" | "json" | "md" | "sha256" | "bytes"> } | null {
+/**
+ * The packet as read, before fitting. Null for an unknown mission. Read-only; no child process. `verifier` checks the
+ * person's proofs behind a Mission Pass and an unrestricted mode (default: the approval key of the supervision home
+ * this ledger is in; align-d passes its pinned verifier).
+ */
+export function collectPacket(
+  db: Db,
+  mission_id: string,
+  now: number,
+  home: string = packetHome(),
+  verifier: ProofVerifier = dbProofVerifier(db),
+): { packet: HandoffPacketV1; meta: Omit<BuiltPacket, "packet" | "json" | "md" | "sha256" | "bytes"> } | null {
   if (!MISSION_ID.test(mission_id)) return null;
   const m = getMission(db, mission_id);
   if (!m) return null;
-  const passUntil = tolerant(() => (stmt(db, "SELECT mission_pass_until FROM missions WHERE mission_id = ?").get(mission_id) as { mission_pass_until: number | null } | undefined)?.mission_pass_until ?? null, null);
   const newest = stmt(db, "SELECT workstream_id, last_active_at FROM sessions WHERE mission_id = ? ORDER BY last_active_at DESC LIMIT 1").get(mission_id) as
     | { workstream_id: string; last_active_at: number }
     | undefined;
@@ -640,7 +661,7 @@ export function collectPacket(db: Db, mission_id: string, now: number, home: str
       status: token(m.status) || "active",
     },
     as_of: iso(now)!,
-    constraints: constraintsFor(db, m, repo.common ?? "", passUntil, now, home),
+    constraints: constraintsFor(db, m, repo.common ?? "", now, home, verifier),
     source_verified: {
       head: head ? head.slice(0, 7) : null,
       commits: commitsFor(db, w, win, home),
@@ -888,8 +909,8 @@ export function hasSubstance(p: HandoffPacketV1 | null | undefined): boolean {
  * Build the packet for a mission: read, fit, serialize. Read-only, no child process, one 24 h window ending at `now`.
  * Null for an unknown mission, or (never seen in practice) a packet the trim steps could not bring under the caps.
  */
-export function buildHandoff(db: Db, mission_id: string, now: number, home: string = packetHome()): BuiltPacket | null {
-  const got = collectPacket(db, mission_id, now, home);
+export function buildHandoff(db: Db, mission_id: string, now: number, home: string = packetHome(), verifier: ProofVerifier = dbProofVerifier(db)): BuiltPacket | null {
+  const got = collectPacket(db, mission_id, now, home, verifier);
   if (!got) return null;
   const packet = fitPacket(got.packet, home);
   const json = packetJson(packet);
@@ -923,8 +944,8 @@ export function readPacket(db: Db, mission_id: string): StoredPacket | null {
  * mission. updated_at is the build time, or the newest session activity when that is later (a clock that ran ahead),
  * so the refresh loop does not rebuild the same packet on every tick.
  */
-export function materializeHandoff(db: Db, mission_id: string, now: number, home: string = packetHome()): StoredPacket | null {
-  const b = buildHandoff(db, mission_id, now, home);
+export function materializeHandoff(db: Db, mission_id: string, now: number, home: string = packetHome(), verifier: ProofVerifier = dbProofVerifier(db)): StoredPacket | null {
+  const b = buildHandoff(db, mission_id, now, home, verifier);
   if (!b) return null;
   storePacket(db, mission_id, b, now);
   return readPacket(db, mission_id);
@@ -984,6 +1005,8 @@ export interface RefreshOptions {
   clock?: () => number;
   /** The home folder paths are shown under as ~ (default packetHome()). */
   home?: string;
+  /** Checks the person's proofs in the constraints section (default dbProofVerifier: the ledger's own home). */
+  verifier?: ProofVerifier;
 }
 
 /**
@@ -998,6 +1021,7 @@ export function refreshPackets(db: Db, now: number, opts: RefreshOptions = {}): 
   const since = opts.since ?? now - HANDOFF_WINDOW_MS;
   const clock = opts.clock ?? (() => performance.now());
   const home = opts.home ?? packetHome();
+  const verifier = opts.verifier ?? dbProofVerifier(db);
   const rows = stmt(db,
     `SELECT s.mission_id AS mission_id, MAX(s.last_active_at) AS last, h.updated_at AS built, h.dirty AS dirty
      FROM sessions s LEFT JOIN handoff_packets h ON h.packet_key = 'ms:' || s.mission_id
@@ -1032,7 +1056,7 @@ export function refreshPackets(db: Db, now: number, opts: RefreshOptions = {}): 
   for (const id of todo) {
     if (rebuilt >= max || (tried > 0 && clock() - t0 >= budgetMs)) break;
     tried++;
-    const b = buildHandoff(db, id, now, home);
+    const b = buildHandoff(db, id, now, home, verifier);
     if (!b) {
       // The mission row is gone: stop retrying its packet every tick.
       stmt(db, "UPDATE handoff_packets SET dirty = 0 WHERE packet_key = ?").run(packetKey(id));

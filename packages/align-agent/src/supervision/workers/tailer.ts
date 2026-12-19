@@ -15,6 +15,8 @@ import type { ParsedEvent, UsageEvent } from "../spend/events.ts";
 import { recordSpend, retractSpend } from "../spend/record.ts";
 import { DAY, MIN } from "../time.ts";
 import { captureRepoRules, updateSessionSteering } from "../engine/steering.ts";
+import { breakerSafely, checkContextBloat } from "../engine/breakers.ts";
+import { BLOAT_TRANSCRIPT_BYTES } from "../engine/mc-thresholds.ts";
 import { initParserState, parseLineFor, transcriptPatterns, type ParserId, type ParserState, type TranscriptRoots } from "./transcripts.ts";
 
 export type TailerRoots = TranscriptRoots;
@@ -431,9 +433,17 @@ export class Tailer {
     if (!session_id) return;
     const last = this.bytesWritten.get(file);
     if (last && (last.size === size || now - last.at < TRANSCRIPT_BYTES_EVERY_MS)) return;
+    // A size at or past the bloat threshold reads the stored size first, so the crossing is seen once (breakers.ts).
+    const before = size >= BLOAT_TRANSCRIPT_BYTES
+      ? (stmt(this.db, "SELECT transcript_bytes FROM sessions WHERE session_id = ?").get(session_id) as { transcript_bytes: number | null } | undefined)
+      : undefined;
     const changed = Number(stmt(this.db, "UPDATE sessions SET transcript_bytes = ? WHERE session_id = ?").run(size, session_id).changes) > 0;
     // With no session row yet, size -1 makes the next try (at most a minute later) write the real size.
     this.bytesWritten.set(file, { at: now, size: changed ? size : -1 });
+    if (changed && before) {
+      const ts = this.mtimes.get(file) ?? now;
+      breakerSafely(this.db, () => checkContextBloat(this.db, session_id, { tokens: null, bytes: before.transcript_bytes ?? null }, { tokens: null, bytes: size }, ts, now));
+    }
   }
 
   private findNewline(file: string, from: number, size: number): number {
@@ -553,7 +563,7 @@ export class Tailer {
     // Context fill of the main thread: the whole prompt this request sent (fresh input, cache reads and writes).
     if (c && (ev.query_source === "main" || ev.query_source === "unknown") && ev.model !== "antigravity-checkpoint") {
       const ctx = ev.total_input ?? c.input + c.cache_read + c.cache_write_5m + c.cache_write_1h + c.cache_write_unsplit;
-      recordContextTokens(this.db, ev.native_session_id, ctx, ts);
+      recordContextTokens(this.db, ev.native_session_id, ctx, ts, now);
     }
     this.stats.requests++;
   }

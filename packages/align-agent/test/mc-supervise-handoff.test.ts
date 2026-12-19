@@ -14,8 +14,9 @@ import { startDaemon } from "../src/supervision/daemon.ts";
 import { HANDOFF_DIRECTIVE, HANDOFF_HEADER, PACKET_JSON_MAX_BYTES, readPacket, refreshPackets } from "../src/supervision/engine/handoff.ts";
 import { HANDOFF_OFFER_TTL_MS } from "../src/supervision/hooks/handoff-delivery.ts";
 import { parseHookInput } from "../src/supervision/hooks/handler.ts";
-import { clearMissionModeCache, setMissionMode } from "../src/supervision/mission-mode.ts";
+import { clearMissionModeCache } from "../src/supervision/mission-mode.ts";
 import { fakeWorktreeRepo } from "./supervision/mc-support/fixtures.ts";
+import { enableMissionAsPerson } from "./supervision/mc-support/mission-on.ts";
 
 const posixOnly = { skip: process.platform === "win32" ? "private Unix sockets under /tmp are POSIX only (no Windows runner)" : false };
 
@@ -42,7 +43,8 @@ test("dist/hook.js: a Codex SessionStart after Claude's edits and check prints t
     ALIGN_HOOK_DEADLINE_MS: "20000" });
   const d = await startDaemon({ home: local, env, workers: false, privateSocket: true });
   t.after(() => d.close());
-  setMissionMode(d.ctx.layout.home, true, Date.now());
+  // A person's signed enable (align-d reads a switch without a proof that verifies as off, PR 3).
+  await enableMissionAsPerson(d.ctx.layout.home);
 
   const repo = fakeWorktreeRepo("relay-cli", "main", path.join(base, "code"));
   // The client gives align-d 75 ms per request and carries on without it after that. Its acknowledgement of the

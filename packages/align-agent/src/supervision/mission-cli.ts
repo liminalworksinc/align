@@ -1,5 +1,5 @@
-// `align mission enable | disable | status` (PR 1), `align mission list | show | archive` and `align handoff` (PR 2);
-// pass and failover come in later PRs.
+// `align mission enable | disable | status` (PR 1), `align mission list | show | archive` and `align handoff` (PR 2),
+// and `align mission pass` (PR 3, served by locks-cli.ts missionPassCommand); failover comes in a later PR.
 //
 // Mission mode is the switch file <supervision home>/mission-mode.json (mission-mode.ts) plus Align's own MCP
 // registrations: enable rewrites every MCP registration that align supervise install made so it starts
@@ -8,9 +8,12 @@
 // hooks, the OpenCode plugin, the runtime and the service definition are never touched, and the background service
 // is never installed, started, stopped or restarted. Running coding sessions load the change when they restart.
 //
-// enable loosens what agents can do (they get the mission tools), so only a person may run it (requirePersonFor; a
-// signed confirmation is added in PR 3). disable only tightens, so anyone may run it. Every file a switch writes, the
-// switch file included, is saved first; if any write fails, every saved file is put back and the command exits 1.
+// enable loosens what agents can do (they get the mission tools), so only a person may run it (requirePersonFor), and
+// from PR 3 on with a signed confirmation from the approval key (confirmCli, kind cli_override, D34): its `what` names
+// mission_enable, the supervision home (missionEnableTarget) and what the switch turns on (missionEnableSha256); the
+// confirmation is bound to "mission_enable:<target>" and its "hc_" id is written into the switch file, where align-d
+// verifies it on read (D17, D33). disable only tightens, so anyone may run it. Every file a switch writes, the switch
+// file included, is saved first; if any write fails, every saved file is put back and the command exits 1.
 //
 // list and show read the ledger read-only and never upgrade it; a ledger from before missions (no missions table or
 // sessions.mission_id column) simply has none (hasTable and PRAGMA table_info first, c.5). archive (a hide action: no
@@ -28,6 +31,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { commandHelp } from "../commands/common.ts";
 import { hasTable, openDb, openDbReadOnly, stmt, type Db } from "./db/open.ts";
+import {
+  approvalKeyWithoutPassphrase, bindConfirmation, confirmationCovers, confirmCli, confirmPreflight, newestBoundConfirmation, revokeBoundConfirmations, revokeConfirmation, KEY_WITHOUT_PASSPHRASE_TEXT, relaxWhat, v3ApprovalPort, v3ProofVerifier,
+  type ApprovalPort, type ProofVerifier,
+} from "./engine/confirm.ts";
 import { buildHandoff, homeless, materializeHandoff, packetHome, readPacket, type HandoffPacketV1 } from "./engine/handoff.ts";
 import { harnessLabel } from "./engine/mailbox.ts";
 import { DEFERRED_DISPATCH_TTL_MS } from "./engine/mc-thresholds.ts";
@@ -38,7 +45,9 @@ import { writeAtomic } from "./install/fsx.ts";
 import { mcpProfileStatus, planMcpProfile, type McpProfile, type McpProfilePlan, type RegistrationProfile } from "./install/unified.ts";
 import type { McIo } from "./mc-cli.ts";
 import { requirePersonFor } from "./mc-person.ts";
-import { missionModeFile, readMissionMode, setMissionMode } from "./mission-mode.ts";
+import {
+  MISSION_CONFIRM_TEXT, MISSION_ENABLE_COMMAND, missionEnableSha256, missionEnableTarget, missionModeFile, readMissionMode, setMissionMode, type MissionModeV1,
+} from "./mission-mode.ts";
 import { layout } from "./paths.ts";
 import type { ClipboardAdapter } from "./platform/clipboard.ts";
 import { displayModel } from "./spend/tiers.ts";
@@ -65,12 +74,26 @@ export interface MissionDeps {
   home?: string;
   /** Whether stdout is a terminal (default process.stdout.isTTY): JSON for a pipe ends without a newline. */
   isTTY?: boolean;
+  /** align mission enable: the approval window (default v3ApprovalPort over <supervision home>/approvals, D32). */
+  approvalPort?: ApprovalPort;
+  /**
+   * align mission enable: the verifier the confirmation is recorded with; align mission status: the one the switch's
+   * proof is checked with (default v3ProofVerifier of the home, read only).
+   */
+  verifier?: ProofVerifier;
+  /** Wall clock for the time spent in the approval window (default Date.now). */
+  clock?: () => number;
+  /** align mission pass: the platform (default process.platform; tests pass win32). */
+  platform?: NodeJS.Platform;
 }
 
 export const MISSION_USAGE = `usage: align mission enable | disable | status | list | show <mission id> | archive <mission id>
+       | pass <mission id> <1h..24h|off>
 
-  enable                  turn mission mode on: Align's MCP registrations offer your coding apps the mission tools
-                          (a person only)
+  enable [--allow-software-key]
+                          turn mission mode on: Align's MCP registrations offer your coding apps the mission tools
+                          (a person only, confirmed with their approval key; on Linux with no key yet,
+                          --allow-software-key sets one up)
   disable                 turn mission mode off and switch the registrations back to the default tools
   status                  whether mission mode is on, and which MCP registrations carry the mission tools
   list [--all] [--json]   missions with activity in the last 7 days, newest first; --all adds older and archived ones
@@ -79,13 +102,16 @@ export const MISSION_USAGE = `usage: align mission enable | disable | status | l
                           mismatches
   archive <mission id>    hide a mission from align mission list until new work starts on it; its sessions keep their
                           records
+  pass <mission id> <1h..24h|off> [--allow-software-key]
+                          a Mission Pass: under a gated lock, agents on that mission do local reversible work without
+                          asking until it ends (a person only, confirmed with their approval key); off ends it now
 
 A mission id is ms_ and 16 more characters; align mission list shows them. Coding sessions that are already open load
 an enable or disable when they restart.
 `;
 
 /** Subcommands later PRs add; in this build they are usage errors. */
-const LATER = new Set(["pass", "failover"]);
+const LATER = new Set(["failover"]);
 
 /** What align mission show, align mission archive and align handoff print for an id the ledger does not hold. */
 export const UNKNOWN_MISSION = "No mission with that id. Run align mission list.";
@@ -165,18 +191,34 @@ function registrationLines(plan: McpProfilePlan): string[] {
   ];
 }
 
-function status(home: string, env: NodeJS.ProcessEnv, io: McIo): number {
+function status(home: string, env: NodeJS.ProcessEnv, deps: MissionDeps, io: McIo): number {
   const file = missionModeFile(home);
   const mode = readMissionMode(home);
   const lines: string[] = [];
-  if (mode) lines.push(`Mission mode: ${mode.enabled ? "on" : "off"}, since ${when(mode.changed_at)}.`);
+  // align-d treats an enabled switch as on only while its proof verifies (D17, D34, lock-watch.ts missionModeCheck):
+  // read the same way here, read only, so status never says on while Align treats the switch as off.
+  let proven = false;
+  if (mode?.enabled) {
+    const ownVerifier = deps.verifier ? null : v3ProofVerifier(home, deps.now ? { now: deps.now } : {});
+    try {
+      proven = enabledWithProof(home, mode, deps.verifier ?? ownVerifier!);
+    } finally {
+      ownVerifier?.close();
+    }
+  }
+  if (mode?.enabled && !proven) {
+    lines.push(`Mission mode: on in the switch file since ${when(mode.changed_at)}, but its approval does not verify, so Align treats it as off. ${MISSION_CONFIRM_TEXT}`);
+  } else if (mode) lines.push(`Mission mode: ${mode.enabled ? "on" : "off"}, since ${when(mode.changed_at)}.`);
   else if (fs.lstatSync(file, { throwIfNoEntry: false })) lines.push(`Mission mode: off. The switch file ${plain(file)} is not valid, so Align treats mission mode as off.`);
   else lines.push("Mission mode: off (it has not been turned on).");
+  // B10 rule 1: repeated while Mission Control's approval key (<home>/approvals, D32) is stored without a passphrase.
+  // A read only check: it never creates the approvals folder or a store.
+  const keyLine = approvalKeyWithoutPassphrase(home) ? [KEY_WITHOUT_PASSPHRASE_TEXT] : [];
   let plan: McpProfilePlan;
   try {
     plan = mcpProfileStatus(home, env);
   } catch (err) {
-    lines.push(`Could not read the Align install record: ${plain((err as Error).message)}`);
+    lines.push(`Could not read the Align install record: ${plain((err as Error).message)}`, ...keyLine);
     io.out(`${lines.join("\n")}\n`);
     return 1;
   }
@@ -186,11 +228,32 @@ function status(home: string, env: NodeJS.ProcessEnv, io: McIo): number {
   if (off.length) lines.push(`${names(off)} ${off.length === 1 ? "does" : "do"} not match mission mode. Run align mission ${want === "mission" ? "enable" : "disable"} again to switch ${off.length === 1 ? "it" : "them"}.`);
   const broken = plan.registrations.filter((r) => r.profile === "changed" || r.profile === "unreadable");
   if (broken.length) lines.push("align supervise doctor shows what changed.");
+  lines.push(...keyLine);
   io.out(`${lines.join("\n")}\n`);
   return 0;
 }
 
-function switchMode(enable: boolean, home: string, env: NodeJS.ProcessEnv, deps: MissionDeps, io: McIo): number {
+/**
+ * After a disable: revoke every enable proof spent on this home (D17, D34), so a switch file written back on with an
+ * old proof id reads as off in align-d and here. Best effort: when the ledger cannot be written the switch is still off
+ * and the person is told to run the disable again.
+ */
+function revokeEnableProofs(home: string, io: McIo): void {
+  const file = layout(home).db;
+  if (!fs.existsSync(file)) return;
+  let db: Db | null = null;
+  try {
+    db = openDb(file);
+    revokeBoundConfirmations(db, "cli_override", `${MISSION_ENABLE_COMMAND}:${missionEnableTarget(home)}`);
+  } catch (err) {
+    io.err(`align: Mission mode is off, but Align could not retire its approval in the ledger (${plain((err as Error).message)}). Run align mission disable again.\n`);
+  } finally {
+    db?.close();
+  }
+}
+
+/** Write the switch (with the enable's confirmation id, or null for a disable) and switch every registration. */
+function switchMode(enable: boolean, home: string, env: NodeJS.ProcessEnv, deps: MissionDeps, io: McIo, proof: string | null): number {
   const target: McpProfile = enable ? "mission" : null;
   const write = deps.write ?? defaultWrite;
   const now = (deps.now ?? Date.now)();
@@ -206,13 +269,15 @@ function switchMode(enable: boolean, home: string, env: NodeJS.ProcessEnv, deps:
   } catch (err) {
     return refuse(`${sentence((err as Error).message)} align supervise doctor shows every registration.`);
   }
-  // Nothing to change: the switch already says so (a missing or invalid file is off) and no registration differs.
+  // Nothing to change: the switch is already off (a missing or invalid file is off) and no registration differs. An
+  // enable always writes the switch, so the new confirmation id is recorded in it.
   const stored = readMissionMode(home);
-  if (!plan.writes.length && (enable ? stored?.enabled === true : stored?.enabled !== true)) {
-    io.out(`Mission mode is already ${enable ? "on" : "off"}.\n${plan.registrations.length ? `Every MCP registration already offers ${enable ? "the mission tools" : "the default tools"}.\n` : ""}`);
+  if (!enable && !plan.writes.length && stored?.enabled !== true) {
+    revokeEnableProofs(home, io);
+    io.out(`Mission mode is already off.\n${plan.registrations.length ? "Every MCP registration already offers the default tools.\n" : ""}`);
     return 0;
   }
-  const writeSwitch = () => setMissionMode(home, enable, now, write);
+  const writeSwitch = () => setMissionMode(home, enable, now, write, enable ? proof : null);
   const writeRegistrations = plan.writes.map((w) => () => {
     const cur = current(w.file);
     if (!cur || !cur.bytes.equals(w.before)) throw new Error(`${w.file} changed while Align was switching it.`);
@@ -227,6 +292,7 @@ function switchMode(enable: boolean, home: string, env: NodeJS.ProcessEnv, deps:
       : " Every file Align changed is back as it was.";
     return refuse(`A write failed: ${sentence((err as Error).message)}${back}`);
   }
+  if (!enable) revokeEnableProofs(home, io);
   const want: RegistrationProfile = enable ? "mission" : "default";
   const switched = plan.registrations.filter((r) => r.profile !== want && r.profile !== "missing");
   const missing = plan.registrations.filter((r) => r.profile === "missing");
@@ -242,7 +308,8 @@ function switchMode(enable: boolean, home: string, env: NodeJS.ProcessEnv, deps:
 
 /**
  * Run `align mission <argv>`. Returns 0 on success, 1 when a switch failed (every file put back) or the install record
- * cannot be read, 2 on a usage error. Throws McStop (exit 1) when `enable` is run without a person.
+ * cannot be read, 2 on a usage error. Throws McStop (exit 1) when `enable` is run without a person or its approval is
+ * refused (needsKeyText, with the refusal's hint).
  */
 export async function missionCommand(argv: readonly string[], env: NodeJS.ProcessEnv, deps: MissionDeps = {}): Promise<number> {
   const io = deps.io ?? defaultIo;
@@ -255,8 +322,22 @@ export async function missionCommand(argv: readonly string[], env: NodeJS.Proces
     io.err(`align: ${message}\n\n${MISSION_USAGE}`);
     return 2;
   };
-  if (!sub) return usage("Name a mission command: enable, disable, status, list, show or archive.");
+  if (!sub) return usage("Name a mission command: enable, disable, status, list, show, archive or pass.");
   if (LATER.has(sub)) return usage(`align mission ${sub} is not available in this build.`);
+  if (sub === "pass") {
+    if (!args.length) return usage("align mission pass takes a mission id and a time from 1h to 24h, or off.");
+    const { missionPassCommand } = await import("./locks-cli.ts");
+    return await missionPassCommand(args, env, {
+      out: (t) => io.out(t), err: (t) => io.err(t),
+      ...(deps.now ? { now: deps.now } : {}),
+      ...(deps.personPresent !== undefined ? { personPresent: deps.personPresent } : {}),
+      ...(deps.approvalPort ? { approval: deps.approvalPort } : {}),
+      ...(deps.verifier ? { verifier: deps.verifier } : {}),
+      ...(deps.clock ? { clock: deps.clock } : {}),
+      ...(deps.cwd ? { cwd: deps.cwd() } : {}),
+      ...(deps.platform ? { platform: deps.platform } : {}),
+    });
+  }
   if (sub === "list" || sub === "show" || sub === "archive") {
     const home = layout(env.ALIGN_HOME ? path.resolve(env.ALIGN_HOME) : undefined).home;
     const now = (deps.now ?? Date.now)();
@@ -281,11 +362,114 @@ export async function missionCommand(argv: readonly string[], env: NodeJS.Proces
     return archiveCommand(home, ids[0], now, io);
   }
   if (sub !== "enable" && sub !== "disable" && sub !== "status") return usage(`Unknown mission command: ${plain(sub).slice(0, 40)}.`);
+  // enable takes --allow-software-key once, as the other commands that ask for the approval key do (Linux, no key yet).
+  const softwareKey = sub === "enable" && args[0] === "--allow-software-key";
+  if (softwareKey) args.shift();
   if (args.length) return usage(`align mission ${sub} takes no ${args[0].startsWith("-") ? "options" : "arguments"} in this build (got ${plain(args[0]).slice(0, 40)}).`);
   const home = layout(env.ALIGN_HOME ? path.resolve(env.ALIGN_HOME) : undefined).home;
-  if (sub === "status") return status(home, env, io);
-  if (sub === "enable") requirePersonFor("align mission enable", env, deps.personPresent);
-  return switchMode(sub === "enable", home, env, deps, io);
+  if (sub === "status") return status(home, env, deps, io);
+  if (sub === "enable") {
+    requirePersonFor("align mission enable", env, deps.personPresent);
+    return await enableMode(home, env, deps, io, softwareKey);
+  }
+  return switchMode(false, home, env, deps, io, null);
+}
+
+/** The window's question for align mission enable. */
+const ENABLE_STATEMENT = "Turn on mission mode? Your coding apps get the mission tools, so agents can steer each other's sessions and hand them tasks.";
+
+/** The cli_override `what` an enable confirmation signs (D34). */
+function enableWhat(home: string, allow_spawn: boolean): string {
+  return relaxWhat("cli_override", { command: MISSION_ENABLE_COMMAND, target: missionEnableTarget(home), sha256: missionEnableSha256(allow_spawn) });
+}
+
+/** Whether the switch is on with a proof this ledger holds for exactly this enable, as `verifier` judges it now. */
+function enabledWithProof(home: string, mode: MissionModeV1 | null, verifier: ProofVerifier): boolean {
+  if (!mode?.enabled || !mode.proof_id) return false;
+  const file = layout(home).db;
+  if (!fs.existsSync(file)) return false;
+  let db: Db | null = null;
+  const target = missionEnableTarget(home);
+  const sha = missionEnableSha256(mode.allow_spawn);
+  try {
+    db = openDbReadOnly(file);
+    // The newest enable still spent on this home (a disable revokes it, a later enable supersedes it).
+    if (!db || newestBoundConfirmation(db, "cli_override", `${MISSION_ENABLE_COMMAND}:${target}`) !== mode.proof_id) return false;
+    return confirmationCovers(db, verifier, mode.proof_id, "cli_override", (w) => {
+      const o = w as { command?: unknown; target?: unknown; sha256?: unknown };
+      return o.command === MISSION_ENABLE_COMMAND && o.target === target && o.sha256 === sha;
+    });
+  } catch {
+    return false;
+  } finally {
+    db?.close();
+  }
+}
+
+/**
+ * align mission enable (D34): plan the switch (refusing before any window when a registration cannot be switched),
+ * then ask for the person's signed confirmation, record and bind it in the ledger, and write the switch with its id.
+ * A switch that is already on with a proof that verifies, and registrations that already match, need no window.
+ */
+async function enableMode(home: string, env: NodeJS.ProcessEnv, deps: MissionDeps, io: McIo, allowSoftwareKey: boolean): Promise<number> {
+  const now = (deps.now ?? Date.now)();
+  let plan: McpProfilePlan;
+  try {
+    plan = planMcpProfile(home, env, "mission");
+  } catch (err) {
+    io.err(`align: Mission mode was not changed. ${plain(`${sentence((err as Error).message)} align supervise doctor shows every registration.`)}\n`);
+    return 1;
+  }
+  const ownVerifier = deps.verifier ? null : v3ProofVerifier(home, deps.now ? { now: deps.now } : {});
+  const verifier = deps.verifier ?? ownVerifier!;
+  try {
+    if (!plan.writes.length && enabledWithProof(home, readMissionMode(home), verifier)) {
+      io.out(`Mission mode is already on.\n${plan.registrations.length ? "Every MCP registration already offers the mission tools.\n" : ""}`);
+      return 0;
+    }
+    const port = deps.approvalPort ?? v3ApprovalPort(env, { allowSoftwareKey, ...(deps.now ? { now: deps.now } : {}) });
+    const request = { kind: "cli_override", what: enableWhat(home, false), statement: ENABLE_STATEMENT } as const;
+    // Refused (not a person, or Windows) before anything is written.
+    confirmPreflight(env, port, request);
+    // The ledger records the confirmation; the supervision home is created private when it does not exist yet.
+    fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+    const db = openDb(layout(home).db);
+    let proof: string;
+    try {
+      const target = missionEnableTarget(home);
+      proof = await confirmCli(env, port, db, verifier, request, now, deps.clock ?? Date.now);
+      if (!bindConfirmation(db, proof, `${MISSION_ENABLE_COMMAND}:${target}`, now)) {
+        io.err("align: Mission mode was not changed. That approval was already used. Run align mission enable again.\n");
+        return 1;
+      }
+    } finally {
+      db.close();
+    }
+    const code = switchMode(true, home, env, deps, io, proof);
+    // The switch was put back as it was, so the approval just spent must not stay the newest enable: align-d reads the
+    // switch as on only while its proof is the newest one (missionModeCheck), and a switch that was on still names the
+    // proof before this one.
+    if (code !== 0) retireUnusedEnable(home, proof, io);
+    return code;
+  } finally {
+    ownVerifier?.close();
+  }
+}
+
+/**
+ * Revoke an enable proof whose switch write failed (enableMode). Best effort: when the ledger cannot be written, the
+ * person is told to run the enable again, which spends a newer proof.
+ */
+function retireUnusedEnable(home: string, proof: string, io: McIo): void {
+  let db: Db | null = null;
+  try {
+    db = openDb(layout(home).db);
+    revokeConfirmation(db, proof, `${MISSION_ENABLE_COMMAND}:${missionEnableTarget(home)}`);
+  } catch (err) {
+    io.err(`align: Align could not retire the approval it did not use (${plain((err as Error).message)}). Run align mission enable again.\n`);
+  } finally {
+    db?.close();
+  }
 }
 
 // ---- missions: list, show, archive -------------------------------------------------------------------------------

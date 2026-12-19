@@ -18,6 +18,7 @@ import { MISSION_TOOL_NAMES, SUPERVISOR_TOOL_NAMES } from "../../src/supervision
 import { handleRpc, OBSERVE_TOOL_NAMES, type Role } from "../../src/supervision/mcp/server.ts";
 import type { WakeDeps } from "../../src/supervision/engine/wake.ts";
 import { clearMissionModeCache, setMissionMode } from "../../src/supervision/mission-mode.ts";
+import { enableMissionAsPerson } from "./mc-support/mission-on.ts";
 import { pauseFile } from "../../src/supervision/pause.ts";
 import { clearCommonDirCache, clearRepoCache } from "../../src/supervision/workstream.ts";
 import { fakeWorktreeRepo } from "./mc-support/fixtures.ts";
@@ -425,7 +426,7 @@ test("observation mode: align_steer and align_delegate are unlisted and refused 
     refused(await callTool("align_control", { session_id: "claude-o", action: "pause", reason: "synthetic" }), "align_control");
   };
 
-  assert.deepEqual(await names(), [...OBSERVE_TOOL_NAMES, "align_audit", "align_handoff"]);
+  assert.deepEqual(await names(), [...OBSERVE_TOOL_NAMES, "align_audit", "align_handoff", "align_mode"]);
   refused(await callTool("align_steer", steerArgs), "align_steer, mission mode off");
   refused(await callTool("align_delegate", delegateArgs), "align_delegate, mission mode off");
   await stillRefused();
@@ -433,9 +434,13 @@ test("observation mode: align_steer and align_delegate are unlisted and refused 
   const handoff = await callTool("align_handoff", { format: "md" }, { "x-align-cwd": encodeURIComponent(repo.main) });
   assert.equal(handoff.isError, undefined, handoff.content[0].text);
   assert.equal(handoff.structuredContent.mission_id, mission_id);
+  // align_mode can only read or tighten, so observation mode serves it too (PR 3 task 16).
+  const modes = await callTool("align_mode", { action: "status", scope: "mission", target_id: mission_id });
+  assert.equal(modes.isError, undefined, modes.content[0].text);
+  assert.deepEqual(modes.structuredContent.rows, []);
 
-  setMissionMode(d.ctx.layout.home, true, Date.now());
-  assert.deepEqual(await names(), [...OBSERVE_TOOL_NAMES, "align_steer", "align_audit", "align_handoff", "align_delegate"]);
+  await enableMissionAsPerson(d.ctx.layout.home);
+  assert.deepEqual(await names(), [...OBSERVE_TOOL_NAMES, "align_steer", "align_audit", "align_handoff", "align_delegate", "align_mode"]);
   const steered = await callTool("align_steer", steerArgs);
   assert.equal(steered.isError, undefined, steered.content[0].text);
   assert.deepEqual(steered.structuredContent.messages.map((m: { to_session_id: string }) => m.to_session_id), ["claude-o"]);
@@ -497,7 +502,7 @@ test("align-d's mission tools push through the /wake route's checks: a locally p
   const latch = pauseFile(d.ctx.layout.home, "codex-gate");
   fs.mkdirSync(path.dirname(latch), { recursive: true, mode: 0o700 });
   fs.writeFileSync(latch, JSON.stringify({ session_id: "codex-gate", local_supervision: true, reason: "synthetic hold" }), { mode: 0o600 });
-  setMissionMode(d.ctx.layout.home, true, Date.now());
+  await enableMissionAsPerson(d.ctx.layout.home);
   // The caller is the Claude Code session on the same mission (its stdio program's harness and folder), so the mission
   // check lets the push through and the /wake route's own checks are what stop it.
   const fromClaude = { "x-align-harness": "claude-code", "x-align-cwd": repo.main };
