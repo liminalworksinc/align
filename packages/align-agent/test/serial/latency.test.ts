@@ -26,7 +26,7 @@ const QUIET_BARE_P95_MS = process.platform === "linux" ? 50 : 60;
 const QUIET_BARE_MEDIAN_MS = process.platform === "linux" ? 36 : 54;
 /** Two synced writes like the ones a hook makes take at most this long on a quiet disk. */
 const QUIET_DISK_MS = 10;
-/** Past either of these the machine is too busy for the run to say anything about the hook's slowest runs. */
+/** Past either of these the machine is too busy to judge the hook's slowest runs. */
 const TOO_BUSY_BARE_P95_MS = 160;
 const TOO_BUSY_DISK_P95_MS = 100;
 /** What a typical hook run adds to the bare Node run beside it: 26 to 48 ms on quiet CI machines. */
@@ -61,7 +61,8 @@ function diskMs(home: string): number {
  *  - The typical run: on a fast machine a hook can get much slower and stay under 150 ms, so the median extra time over
  *    the bare Node run beside it is limited too, and that limit grows with the medians of bare Node
  *    and the writes in the same way.
- *  Past a bare p95 of 160 ms or a disk p95 of 100 ms the case is skipped with its numbers, never passed. */
+ *  Past a bare p95 of 160 ms the case is skipped with its numbers, never passed. Past a disk p95 of 100 ms only the
+ *  slowest runs can't be judged: the typical run is still checked, and the case is then skipped with its numbers. */
 function assertWithinLimit(tcase: { diagnostic(message: string): void; skip(message?: string): void }, { hook, bare, disk }: Samples): void {
   const h = p95(hook), b = p95(bare), d = p95(disk);
   const limit = LIMIT_MS * Math.max(1, b / QUIET_BARE_P95_MS) + Math.max(0, d - QUIET_DISK_MS);
@@ -71,9 +72,10 @@ function assertWithinLimit(tcase: { diagnostic(message: string): void; skip(mess
   const typical = `hook median extra ${extra.toFixed(1)} ms over bare Node (median ${median(bare).toFixed(1)} ms), disk median ${median(disk).toFixed(1)} ms, limit ${extraLimit.toFixed(1)} ms`;
   tcase.diagnostic(slowest);
   tcase.diagnostic(typical);
-  if (b > TOO_BUSY_BARE_P95_MS || d > TOO_BUSY_DISK_P95_MS) return tcase.skip(`machine too busy to measure hook latency: ${slowest}`);
-  assert.ok(h < limit, slowest);
+  if (b > TOO_BUSY_BARE_P95_MS) return tcase.skip(`machine too busy to measure hook latency: ${slowest}`);
   assert.ok(extra < extraLimit, typical);
+  if (d > TOO_BUSY_DISK_P95_MS) return tcase.skip(`disk too busy to measure the slowest hook runs, typical run checked: ${slowest}`);
+  assert.ok(h < limit, slowest);
 }
 
 function setup() {
@@ -122,7 +124,7 @@ describe("claude hooks", () => {
   });
   test("a hook that uses 60 ms more CPU time fails the same measurement", (tcase) => {
     const slowed = measure("sess-latency-slowed", 100, slowedBy(60));
-    if (p95(slowed.bare) > TOO_BUSY_BARE_P95_MS || p95(slowed.disk) > TOO_BUSY_DISK_P95_MS) return assertWithinLimit(tcase, slowed);
+    if (p95(slowed.bare) > TOO_BUSY_BARE_P95_MS) return assertWithinLimit(tcase, slowed);
     assert.throws(() => assertWithinLimit(tcase, slowed), /limit/);
   });
 });
