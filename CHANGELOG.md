@@ -8,6 +8,7 @@
 
 - Added `align audit --since <YYYY-MM-DD>`: compares equal periods before and after the day you changed something and says whether you repeated an instruction in a smaller or larger share of sessions, or that it is too close to call. It gives no result when old logs are missing or either period has fewer than 5 sessions, and never says the change caused a difference. It reads only logs on your machine, sends nothing and writes nothing.
 - Home now offers a read-only decision brief. Review due outcomes, your next three priorities and held launches with links to the original records. The inbox flags conflicting records and incomplete reads.
+- Added a read-only goal registry snapshot, `GET /api/v2/workspaces/:ws/goal-registry`, off unless `ALIGN_GOAL_REGISTRY=1`. It lists the goals the caller may read, each with a digest of exactly what that caller sees, so another tool can keep a copy and tell when it is out of date. See `docs/v2/GOAL-REGISTRY.md`.
 
 ## 2026-12-17: align CLI 0.4.0 is the published release
 
