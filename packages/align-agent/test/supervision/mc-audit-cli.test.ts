@@ -176,6 +176,8 @@ test("align audit reads model tiers from the supervision home's prices.json and 
   seedLedger(h.sup);
   const db = openDb(path.join(h.sup, "align.db"));
   spend(db, "s-cli-a", "gemini-4-neon", Date.now() - HOUR, 10_000, 500);
+  // An hour ago can be yesterday (UTC), whose spend the audit reads from the day rollups.
+  rebuildRollups(db);
   db.close();
   fs.writeFileSync(path.join(h.sup, "prices.json"), JSON.stringify({ "$tiers": { "gemini-4-neon": "frontier", "gemini-4-bad": "huge" } }));
   const r = await run(h.env, "audit", "--spend", "--json");
