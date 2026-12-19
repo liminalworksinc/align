@@ -63,6 +63,7 @@ built image.
 | `ALIGN_HOSTS` | `fly.toml` | the app's host name, e.g. `align-pg-draft.fly.dev` |
 | `ALIGN_PUBLIC_ORIGIN` | `fly.toml` | `https://<the ALIGN_HOSTS name>` |
 | `ALIGN_FIRST_OWNER_EMAIL` | `fly.toml` | optional: the one address an email code may make an account for while the server has none |
+| `ALIGN_GOAL_REGISTRY` | `fly.toml` | optional: `"1"` serves the read-only goal registry snapshot ([GOAL-REGISTRY.md](v2/GOAL-REGISTRY.md)); off otherwise |
 | `ALIGN_SESSION_MAX_DAYS` | `fly.toml` | optional: the absolute session cap in days, 1 to 365 (default 30) |
 | `ALIGN_EMAIL_FROM` | `fly.toml` | e.g. `Align <signin@example.com>` |
 | `ALIGN_EMAIL_API_URL` | `fly.toml` | a Resend-compatible email API, https (e.g. `https://api.resend.com/emails`) |

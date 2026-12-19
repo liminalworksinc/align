@@ -2,7 +2,7 @@
 
 [Align README](../../README.md) · [README translations](../../docs/i18n/) · [Getting started](../../docs/user/getting-started.md) · [Operations](../../docs/OPERATIONS.md) · [Wire contract](../../docs/v2/WIRE.md) · [Harness facts](HARNESS_FACTS.md)
 
-The local CLI and coding-app integration for Align (`0.4.0`): the `align` CLI, offline hooks across Claude Code, Codex, Antigravity, Cursor, Gemini CLI, and OpenCode, local transcript metering, multi-provider BYOK reviews (Anthropic, OpenAI, or local OpenAI-compatible endpoints), zero-Docker (`patch_worktree`) and sealed-container undoable sandbox edits with macOS Touch ID or Linux/SSH Ed25519 TTY approval, Teammate inbox coordination (`/app/inbox` and `/app/h/<token>`), and the optional Align background service.
+The local CLI and coding-app integration for Align (`0.5.0`): the `align` CLI, offline hooks across Claude Code, Codex, Antigravity, Cursor, Gemini CLI, and OpenCode, local transcript metering, multi-provider BYOK reviews (Anthropic, OpenAI, or local OpenAI-compatible endpoints), zero-Docker (`patch_worktree`) and sealed-container undoable sandbox edits with macOS Touch ID or Linux/SSH Ed25519 TTY approval, Teammate inbox coordination (`/app/inbox` and `/app/h/<token>`), and the optional Align background service.
 
 - **Zero runtime dependencies** (Node.js 24+: `node:sqlite`, `node:crypto`, `fetch`).
 - **No daemon required for workspace sync:** hooks read only local files and, at most every 10 to 30 seconds, start a short `align sync` in the background that makes one pass and exits. The optional Align background service (`align supervise`) runs in the foreground or as an opt-in background user service.
@@ -184,6 +184,7 @@ The same `align` build can keep a local execution ledger and show session briefs
 - Stores its ledger in `~/.align-local` by default (override via `ALIGN_SUPERVISION_HOME`, including when launching your coding app). The CLI and optional stdio MCP command `align supervise mcp-stdio` connect over the user's private Unix socket.
 - Registers local MCP as `align-supervise` in detected Claude Code, Codex, and Antigravity installs alongside any hosted `align` MCP (pass `--no-mcp` to skip). Also registers passive hooks for detected Antigravity and OpenCode installs.
 - Workspace hooks decide stop and hold first, then forward passive observations when the background service is running. Supervision reads supported local transcripts and captures prompts, tool arguments, and results into the local ledger (briefs, execution history, spend, steering provenance, and retention); workspace sync keeps its own sharing rules.
+- **What is waiting on you:** every two minutes the background service asks `claude agents` which Claude Code sessions are blocked, and the brief lists each as waiting on you with what it says it needs (Claude Code's own job record, else the closing ask of its last reply). A session held by a usage or rate limit is listed as that, not as a question. It only reads, and nothing leaves this computer; `ALIGN_BLOCKED_PROBE=0` turns it off.
 
 ### Guardrails, steering, pause, and wake
 

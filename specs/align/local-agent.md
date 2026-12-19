@@ -6,7 +6,7 @@ kind: area
 
 # Local agent
 
-The local agent is the package `@liminal/align-agent` (version `0.4.0`, Node 24 or later, no runtime
+The local agent is the package `@liminal/align-agent` (version `0.5.0`, Node 24 or later, no runtime
 dependencies; see "Unsupported Node is refused with one message"). Its workspace functions have three jobs:
 
 1. **Meter locally.** It reads local transcripts and rollouts across supported coding harnesses (Claude Code, Codex,
@@ -237,7 +237,7 @@ workspace token ever reaches the agent.
 
 The `align` CLI SHALL print its help for `align`, `align help`, `--help` or `-h`, and for `align <command> --help`
 (or `-h`, before any `--`) that command's lines of it (plus the `<session>` note when they name one), exit 0, never
-`no session matches "--help"` (cycle 11, section 5), print `0.4.0` for
+`no session matches "--help"` (cycle 11, section 5), print `0.5.0` for
 `align version` or `--version`, report errors on stderr as `align: <message>`, and exit 2 for the usage errors it
 detects itself (such as an unknown command, not being signed in for a command that needs it, a missing, unmatched or ambiguous `<session>`, a missing `--goal`, an unknown
 workspace, a non-bindable goal, `align bind` on a session that was never shared, sharing a session that is already
@@ -862,7 +862,7 @@ whose share ends at a sign-out SHALL expire here ("The developer answers request
 
 ### Requirement: Status, latch and doctor diagnostics
 
-The `align status` command SHALL print, offline, `Align 0.4.0  home <ALIGN_HOME>` followed by exactly one `Identity:`
+The `align status` command SHALL print, offline, `Align 0.5.0  home <ALIGN_HOME>` followed by exactly one `Identity:`
 line (signed in or out, never both; a two-logins note is a `Pairing:` line of its own after it, E2E-AGENT cycle 10
 C10-1) (the name
 and email as the last `GET /api/v2/me` gave them, not as at pairing, and the device as `device <name> (<id>)`; when signed out, why in words, from the refusal's
@@ -1461,8 +1461,9 @@ Unknown harness arguments and unknown events SHALL produce no output.
 
 #### Scenario: Latency with networking blocked
 
-- **WHEN** 30 hook runs alternate `SessionStart`, `UserPromptSubmit` and `PreToolUse` for a shared session with all network access blocked (test `hooks` "p95 latency under 150 ms with networking blocked")
-- **THEN** every run exits 0 and the 95th-percentile duration is under 150 ms, where a bare Node process timed between the hook runs has a 95th percentile of at most 60 ms; above that the machine is busy and the limit grows by the factor bare Node slowed by (150 ms times its 95th percentile over 60 ms), and past a bare 95th percentile of 160 ms the run is reported as skipped with its numbers, never as passed
+- **WHEN** 120 hook runs alternate `SessionStart`, `UserPromptSubmit` and `PreToolUse` for a shared session with all network access blocked (test `hooks` "p95 latency under 150 ms with networking blocked")
+- **THEN** every run exits 0 and the 95th-percentile duration is under 150 ms, where between the hook runs a bare Node process has a 95th percentile of at most 60 ms (50 ms on Linux) and two synced writes one of at most 10 ms; above that the machine is busy and the limit grows by the factor bare Node slowed by (150 ms times its 95th percentile over that number) and by the writes' time above 10 ms, and past 160 ms for bare Node or 100 ms for the writes the run is reported as skipped with its numbers, never as passed (past 100 ms for the writes alone, the median below is still checked first)
+- **AND** the median extra time of a hook run over the bare Node run beside it is under 70 ms, growing by the factor bare Node's median slowed by above 54 ms (36 ms on Linux) and by the writes' median above 10 ms, so a hook that uses 60 ms more CPU time fails
 
 ### Requirement: An unchecked block rule stops the action
 

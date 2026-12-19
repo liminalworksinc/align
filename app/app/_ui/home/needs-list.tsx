@@ -3,13 +3,16 @@ import Link from "next/link";
 import type { BudgetRequestView } from "@/lib/v2/budgets";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { EvidenceLabel, EvidenceSummary, hasEvidence, NeedAction, NeedList, NeedRow, Segmented, type Delivery, type NextItem } from "../ds";
+import { EvidenceLabel, NeedAction, NeedList, NeedRow, Segmented, type Delivery, type NextItem } from "../ds";
 import { OutcomeForm } from "../expectations";
 import type { DueExpectation } from "@/lib/v2/expectations";
 import { api, useApi } from "../kit";
+import { ConflictNotice, DecisionInbox } from "./decision-inbox";
+import { hasReadableSource, readableData, reconcileNeeds } from "./decision-brief.mts";
+import { NeedEvidence, needHref } from "./need-context";
 import { readValue } from "./value-cache";
 import type { Alignment, ChangeRequest, Goal } from "../types";
-import { buildNeeds, inPhase, type Unknown, KIND_WORDS, latestLaunches, ORDER_LINE, ORDER_WHY, rankNote, REQ_GOALS_MAX, SENT_GOALS_MAX, type AppLite, type AskLite, type EvidenceCounts, type Need, type NeedPhase, type NeedsInput, type RequestLite } from "./needs";
+import { buildNeeds, inPhase, type Unknown, KIND_WORDS, latestLaunches, ORDER_LINE, ORDER_WHY, rankNote, REQ_GOALS_MAX, SENT_GOALS_MAX, type AppLite, type AskLite, type Need, type NeedPhase, type NeedsInput, type RequestLite } from "./needs";
 
 // LIM-2472 Home, section 1: the "Needs you" list (direction LIM-2472 9b5b870f). Four cookie reads, the model in needs.ts,
 // and the foundation's NeedList / NeedRow / NeedAction. Filters: Needs you (default), Waiting on others, Done; search over
@@ -52,28 +55,6 @@ export function waited(iso: string | undefined): string {
   return `${Math.floor(h / 24)}d`;
 }
 
-/** Evidence counts as labelled chips, one per class present. */
-export function EvidenceChips({ e }: { e: EvidenceCounts }) {
-  return (
-    <>
-      {e.receipt > 0 && <EvidenceLabel kind="receipt" detail={e.receipt > 1 ? String(e.receipt) : undefined} size="s" />}
-      {e.agent_reported > 0 && <EvidenceLabel kind="reported" detail={String(e.agent_reported)} size="s" />}
-      {e.not_observed > 0 && <EvidenceLabel kind="unobserved" size="s" />}
-      {e.self_reported > 0 && <EvidenceLabel kind="self" detail={String(e.self_reported)} size="s" />}
-    </>
-  );
-}
-
-/** Where a row opens: a change request's review (`?review=<goal>.<id>`, on the page that mounts this list), else the tab
- *  that holds that kind. */
-export function needHref(ws: string, n: Need, base = ""): string {
-  if (n.href) return n.href;
-  if (n.review) return `${base}${n.review}`;
-  if (n.kind === "agent_declined" && n.goal) return `/app/w/${ws}/goals/${n.goal.id}#agents-on-goal`;
-  const tab = n.kind === "team_ask" ? "asks" : n.kind === "alignment" ? "alignments" : n.kind === "app_behind" ? "apps" : "";
-  return `/app/w/${ws}${tab ? `/${tab}` : ""}`;
-}
-
 /** REQ: the requests to agents on up to REQ_GOALS_MAX active goals this person reads, their own goals first, read in
  *  parallel. `unchecked` counts the active goals past the cap (deliberate); `failed` counts goals whose read failed,
  *  which makes "requests to agents" unknown like any unread source. `groups` is null when the goals couldn't be read. */
@@ -83,7 +64,7 @@ function useRequestsToAgents(W: string, me: string, goals: Goal[] | null, failed
     () => (goals ? goals.filter((g) => g.status === "active").sort((a, b) => Number(b.owner.id === me) - Number(a.owner.id === me) || a.id.localeCompare(b.id)) : null),
     [goals, me],
   );
-  const key = list ? list.map((g) => g.id).join(",") : null;
+  const key = list ? JSON.stringify([W, me, list.map((g) => g.id)]) : null;
   useEffect(() => {
     if (!list || key === null) return;
     let live = true;
@@ -111,7 +92,7 @@ type ValueLite = Delivery;
  *  sent apps" unknown like any unread source. */
 function useSends(ws: string, crs: ChangeRequest[] | null, failed: boolean) {
   const launches = useMemo(() => (crs ? latestLaunches(crs) : null), [crs]);
-  const key = launches ? launches.map((c) => `${c.id}:${c.version}`).join(",") : null;
+  const key = launches ? JSON.stringify([ws, launches.map((c) => [c.id, c.version, c.goal.version])]) : null;
   const [state, setState] = useState<{ key: string; sends: NonNullable<NeedsInput["sends"]>; values: Map<string, ValueLite>; unchecked: number; failed: number } | null>(null);
   useEffect(() => {
     if (!launches || key === null) return;
@@ -184,7 +165,6 @@ export function NeedsList({
   me,
   selected,
   reviewBase = "",
-  heading = true,
   onCount,
   reloadToken = 0,
   onItems,
@@ -195,7 +175,6 @@ export function NeedsList({
   me: string;
   selected?: string | null;
   reviewBase?: string;
-  heading?: boolean;
   /** The number of Needs-you rows (never notices, other phases or the search's filter); null while any read is in
    *  flight and when nothing is readable, so a page never prints "Nothing needs you" for a non-member. `partial` is
    *  true when a source couldn't be read: then `n` is only a lower bound, and 0 must not read as "nothing". */
@@ -218,16 +197,22 @@ export function NeedsList({
   const goals = useApi<{ goals: Goal[] }>(`${W}/goals`);
   // The approver rule's other read: this workspace's role and the teams this person leads.
   const wsList = useApi<{ workspaces: { id: string; role: "owner" | "member" | "viewer"; teams: { id: string; role: "lead" | "member" }[] }[] }>("/api/v2/workspaces");
-  const reqs = useRequestsToAgents(W, me, goals.data?.goals ?? null, !!goals.error);
-  const crList = useMemo(() => (cr.data ? [...cr.data.waiting_on_me, ...cr.data.mine, ...cr.data.others] : null), [cr.data]);
+  const [brief, setBrief] = useState(false);
+  const changes = readableData(cr);
+  const goalData = readableData(goals);
+  const askData = readableData(asks);
+  const alignmentData = readableData(al);
+  const summary = readableData(home);
+  const reqs = useRequestsToAgents(W, me, goalData?.goals ?? null, !!goals.error);
+  const crList = useMemo(() => (changes ? [...changes.waiting_on_me, ...changes.mine, ...changes.others] : null), [changes]);
   const sent = useSends(ws, crList, !!cr.error);
   const [phase, setPhase] = useState<NeedPhase>("needs_you");
   const narrow = useNarrow();
   // Read everything again in place when the page says so; until the change requests come back, Next waits.
   const [awaiting, setAwaiting] = useState<{ token: number; data: unknown; err: string | null } | null>(null);
-  const reloaders = useRef([cr.reload, asks.reload, al.reload, home.reload, goals.reload]);
+  const reloaders = useRef([cr.reload, asks.reload, al.reload, home.reload, goals.reload, wsList.reload]);
   useEffect(() => {
-    reloaders.current = [cr.reload, asks.reload, al.reload, home.reload, goals.reload];
+    reloaders.current = [cr.reload, asks.reload, al.reload, home.reload, goals.reload, wsList.reload];
   });
   const crRef = useRef({ data: cr.data as unknown, err: cr.error });
   useEffect(() => {
@@ -244,36 +229,39 @@ export function NeedsList({
 
   const declined = useDeclinedSeen(ws, me);
   const router = useRouter();
-  const activeGoals = useMemo(() => (goals.data ? new Set(goals.data.goals.filter((g) => g.status === "active").map((g) => g.id)) : null), [goals.data]);
+  const activeGoals = useMemo(() => (goalData ? new Set(goalData.goals.filter((g) => g.status === "active").map((g) => g.id)) : null), [goalData]);
   const loading = [cr, asks, al, home, goals, wsList].some((r) => r.loading && !r.data && !r.error) || reqs.loading || sent.loading || declined.seen === null;
-  const wsRow = wsList.data?.workspaces.find((w) => w.id === ws) ?? null;
+  const wsRow = readableData(wsList)?.workspaces.find((w) => w.id === ws) ?? null;
   const approver = useMemo(
     () => ({
       role: wsRow?.role ?? null,
       leads: wsRow ? wsRow.teams.filter((t) => t.role === "lead").map((t) => t.id) : null,
-      goals: goals.data?.goals ?? null,
+      goals: goalData?.goals ?? null,
     }),
-    [wsRow, goals.data],
+    [wsRow, goalData],
   );
-  const { rows, unknown: unreadSources, notices, order, orderFallback } = useMemo(
-    () =>
-      buildNeeds({
+  const { rows: ranked, unknown: unreadSources, notices, order, orderFallback, readable } = useMemo(
+    () => {
+      const input: NeedsInput = {
         ws,
         me,
         crs: crList,
-        asks: asks.data?.asks ?? null,
-        alignments: al.data ? [...al.data.waiting_on_me, ...al.data.mine, ...al.data.others] : null,
-        apps: home.data?.apps?.items ?? null,
-        outcomes: home.error ? null : home.data?.outcomes?.waiting_on_me ?? null,
-        budgets: home.data?.budget_requests ? [...new Map([...home.data.budget_requests.waiting_on_me, ...home.data.budget_requests.mine].map((r) => [r.id, r])).values()] : null,
+        asks: askData?.asks ?? null,
+        alignments: alignmentData ? [...alignmentData.waiting_on_me, ...alignmentData.mine, ...alignmentData.others] : null,
+        apps: summary?.apps?.items ?? null,
+        outcomes: summary?.outcomes?.waiting_on_me ?? null,
+        budgets: summary?.budget_requests ? [...summary.budget_requests.waiting_on_me, ...summary.budget_requests.mine] : null,
         requests: reqs.groups,
         sends: sent.sends,
         approver,
         declinedSeen: declined.seen ?? undefined,
         activeGoals,
-      }),
-    [ws, me, crList, asks.data, al.data, home.data, home.error, reqs.groups, sent.sends, approver, declined.seen, activeGoals],
+      };
+      return { ...buildNeeds(input), readable: hasReadableSource(input, reqs.failed) };
+    },
+    [ws, me, crList, askData, alignmentData, summary, reqs.groups, reqs.failed, sent.sends, approver, declined.seen, activeGoals],
   );
+  const { rows, conflicts } = useMemo(() => reconcileNeeds(ranked), [ranked]);
   // Opening a returned declined request's review marks it seen, so it leaves Needs you (into Done) on the next read.
   const markSeen = declined.mark;
   useEffect(() => {
@@ -281,7 +269,7 @@ export function NeedsList({
     if (row?.cr) markSeen(row.cr.id);
   }, [selected, rows, markSeen]);
   // A failed per-goal read is an unread source like any other (amber line, lower-bound counts, partial); only the
-  // deliberate cap stays in the rank note, with one short visible line.
+  // deliberate cap has a separate scope note. Neither allows an exact count.
   const unknown: Unknown[] = [...unreadSources, ...(sent.failed ? (["deliveries to apps"] as const) : []), ...(reqs.failed ? (["requests to agents"] as const) : [])].filter((x, i, a) => a.indexOf(x) === i);
   const capped = reqs.unchecked + sent.unchecked;
   // A row decided here stays in place, greyed, until the filter changes (founder ruling): captured when the page marks it
@@ -304,21 +292,21 @@ export function NeedsList({
   const shown = useMemo(() => {
     const needle = q.trim().toLowerCase();
     const list: (Need & { stuck?: boolean })[] = inPhase(currentRows, phase).filter((n) => !needle || [n.goal?.title, n.cause, n.quote, n.who, KIND_WORDS[n.kind]].join(" ").toLowerCase().includes(needle));
-    if (phase === "needs_you" && !needle)
+    if (phase === "needs_you" && !needle && !cr.error && !home.error && !conflicts)
       for (const [k, { row, index }] of [...stuck].sort((a, b) => a[1].index - b[1].index)) if (!list.some((r) => r.key === k)) list.splice(Math.min(index, list.length), 0, { ...row, stuck: true });
     return list;
-  }, [currentRows, phase, q, stuck]);
+  }, [currentRows, phase, q, stuck, cr.error, home.error, conflicts]);
 
   // Every read refused or failed (a signed-in non-member gets 404 on all of them): say so, never "Nothing needs you".
-  const unreadable = !loading && cr.error !== null && asks.error !== null && al.error !== null && home.error !== null;
+  const unreadable = !loading && !readable;
   const needCount = loading || unreadable ? null : counts.needs_you;
-  const partial = !loading && unknown.length > 0;
+  const partial = !loading && (conflicts > 0 || unknown.length > 0 || capped > 0 || !!summary?.budget_requests?.next_cursor);
   // Called only when the number changes; the latest callback is kept in a ref so a new function identity doesn't re-fire.
   const items = useMemo<NextItem[] | null | undefined>(() => {
     if (loading || !reread || reqs.loading || sent.loading) return undefined;
-    if (unknown.length || cr.error) return null;
-    return needsNow.map((n) => ({ key: n.key, kind: n.word, title: n.goal?.title ?? n.cause, waited: n.since ? waited(n.since.at) : undefined, href: needHref(ws, n, reviewBase), review: !!n.review, actionable: !!n.action }));
-  }, [loading, reread, reqs.loading, sent.loading, unknown.length, cr.error, needsNow, ws, reviewBase]);
+    if (partial || cr.error) return null;
+    return needsNow.map((n) => ({ key: n.key, kind: n.word, title: n.goal?.title ?? n.cause, waited: n.since ? waited(n.since.at) : undefined, href: needHref(ws, n, reviewBase), review: !!n.review, actionable: !!n.action && n.tone !== "held" }));
+  }, [loading, reread, reqs.loading, sent.loading, partial, cr.error, needsNow, ws, reviewBase]);
   const itemsCb = useRef(onItems);
   useEffect(() => {
     itemsCb.current = onItems;
@@ -335,7 +323,7 @@ export function NeedsList({
   }, [needCount, partial]);
   if (unreadable)
     return (
-      <section aria-label="Needs you" data-needs="unreadable" className="flex min-w-0 flex-col gap-2">
+      <section id="decision-inbox-title" tabIndex={-1} aria-label="Needs you" data-needs="unreadable" className="flex min-w-0 flex-col gap-2">
         <p role="status" className="rounded-(--radius-m) border border-(--line) bg-(--bg-panel) px-3 py-2.5 text-[14px] text-(--text-2)">
           Align couldn&apos;t read this workspace for you, so what needs you here is unknown. If you aren&apos;t a member, ask a workspace owner for an invite.
         </p>
@@ -343,13 +331,12 @@ export function NeedsList({
     );
 
   return (
-    <section aria-labelledby={heading ? "needs-h" : undefined} aria-label={heading ? undefined : "Needs you"} data-needs="list" className="@container/needs flex min-w-0 flex-col gap-1.5">
-      {heading && (
-        <h2 id="needs-h" className="text-[18px] font-semibold text-(--text-1)">
-          Needs you
-        </h2>
-      )}
-      <div className="flex min-w-0 flex-wrap items-end gap-2">
+    <section aria-labelledby="decision-inbox-title" data-needs="list" className="@container/needs flex min-w-0 flex-col gap-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 id="decision-inbox-title" tabIndex={-1} className="text-lg font-semibold text-(--text-1)">Decision inbox</h2>
+        <NeedAction onClick={() => setBrief(!brief)}>{brief ? "Show full inbox" : "Show brief"}</NeedAction>
+      </div>
+      <div hidden={brief} className="flex min-w-0 flex-wrap items-end gap-2">
         <Segmented
           label="Show"
           hideLabel
@@ -363,7 +350,7 @@ export function NeedsList({
             setStuck(new Map());
           }}
         />
-        {!loading && counts[phase] > SEARCH_FROM && (
+        {!loading && (counts[phase] > SEARCH_FROM || q.length > 0) && (
           <label className="flex min-w-[200px] flex-1 sm:max-w-[320px]">
             <span className="sr-only">Search what needs you</span>
             <input
@@ -376,7 +363,7 @@ export function NeedsList({
           </label>
         )}
       </div>
-      {home.data?.budget_requests?.next_cursor && <Link href={`/app/w/${ws}/requests`} className="min-h-[44px] text-(--accent-text) underline">More budget requests are available on Requests.</Link>}
+      {summary?.budget_requests?.next_cursor && <Link href={`/app/w/${ws}/requests`} className="min-h-[44px] text-(--accent-text) underline">More budget requests are available on Requests.</Link>}
       {capped > 0 && !loading && (
         // What WAS checked, then what wasn't: a statement of scope, not an alarm.
         <p data-needs-capped className="mt-1 mb-1.5 px-1 text-[12px] text-(--text-3)">
@@ -384,6 +371,7 @@ export function NeedsList({
           {sent.unchecked ? `Checked the ${SENT_GOALS_MAX} most recent launches for what Align sent apps; ${sent.unchecked} more not checked.` : ""}
         </p>
       )}
+      {!loading && conflicts > 0 && <ConflictNotice count={conflicts} />}
       {unknown.length > 0 && !loading && (
         <p role="status" data-needs-partial className="rounded-(--radius-s) border border-(--st-retry)/50 bg-(--st-retry-soft) px-3 py-2 text-[13px] text-(--text-1)">
           Align couldn&apos;t read {listWords(unknown.map((u) => `the ${u}`))} just now, so this list may be missing items and its counts are at least what you see. Reload to try again.
@@ -393,6 +381,17 @@ export function NeedsList({
         <p className="text-[14px] text-(--text-2)" data-needs-loading>
           {sent.loading && !reqs.loading ? "Checking what Align sent…" : "Reading what needs you…"}
         </p>
+      ) : brief ? (
+        <DecisionInbox
+          ws={ws}
+          rows={currentRows}
+          handled={reread ? undefined : decided}
+          partial={partial}
+          orderFallback={orderFallback}
+          values={sent.values}
+          reviewBase={reviewBase}
+          selected={selected}
+        />
       ) : (
         <NeedList
           rankNote={
@@ -412,7 +411,7 @@ export function NeedsList({
           }
           // No empty line when a read failed (the amber line says what is unknown) or in Needs you (the page's heading
           // says the count once).
-          empty={unknown.length ? null : q ? `Nothing here mentions "${q}".` : phase === "needs_you" ? null : phase === "waiting_on_others" ? "Nothing you're part of is waiting on someone else." : "Nothing decided yet."}
+          empty={partial ? null : q ? `Nothing here mentions "${q}".` : phase === "needs_you" ? null : phase === "waiting_on_others" ? "Nothing you're part of is waiting on someone else." : "Nothing decided yet."}
         >
           {shown.map((n) =>
             n.stuck ? (
@@ -438,19 +437,7 @@ export function NeedsList({
                 : n.since ? waited(n.since.at) : "time not recorded"}
               waitedLabel={n.outcome ? "" : undefined}
               wrapText={!!n.outcome}
-              evidence={
-                n.outcome ? <EvidenceLabel kind="self" size="s" /> : n.kind === "decide" && n.phase === "needs_you" && n.cr && !hasEvidence(n.cr) ? (
-                  <span className="text-[12px] text-(--text-3)">No evidence attached</span>
-                ) : n.kind === "launch" && n.phase !== "done" && n.cr?.approved_without_evidence ? (
-                  // The approval was recorded with no links (the server's own flag); the launcher should know.
-                  <span className="text-[12px] text-(--text-3)">Approved without evidence</span>
-                ) : n.cr ? (
-                  // The shared summary, from the same value read the review uses; none for a request not launched.
-                  <EvidenceSummary ws={ws} cr={n.cr} variant="inline" max={2} value={n.cr.launch === "launched" ? sent.values.get(n.cr.id) : null} />
-                ) : (
-                  <EvidenceChips e={n.evidence} />
-                )
-              }
+              evidence={<NeedEvidence ws={ws} need={n} values={sent.values} />}
               action={
                 n.outcome ? (
                   <OutcomeForm ws={ws} goal={n.outcome.goal.id} request={n.outcome.change_request_id} onAnswered={() => {
