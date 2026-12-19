@@ -137,7 +137,9 @@ terminal. The CLI SHALL refuse it when it runs without a terminal or inside an a
 is recognized), with or without `--yes`. A typed yes SHALL count only where Align can tell that a person is typing.
 Elsewhere, including in Codex, it SHALL accept nothing and name the terminal command. A typed no SHALL turn recording off
 anywhere, but where Align can't tell that a person is typing it SHALL NOT turn an unanswered notice into a lasting no: the
-question stays open, and nothing is recorded meanwhile. Nobody else can accept for them, a workspace owner included.
+question stays open, nothing is recorded meanwhile, and the reply SHALL say that Align may ask again and name the terminal
+command that says no for good. The reply to a no SHALL mention records already sent only if recording was ever on for that
+workspace on that machine. Nobody else can accept for them, a workspace owner included.
 
 Confirming a share or a folder rule SHALL NOT answer the notice, in the terminal or in chat, for anyone (founder decision
 of 2026-12-17). Once a person's share goes through, the CLI SHALL ask about commits as a separate question, once for each

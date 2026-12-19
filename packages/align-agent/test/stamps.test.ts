@@ -490,6 +490,22 @@ describe("the notice about commits", () => {
     assert.equal(answers(t).workspaces.ws_acme.yes, false, "the next answer is not held up");
   });
 
+  test("the reply to a no mentions records already sent only if recording was ever on here", async () => {
+    const { t } = await world();
+    const repo = repoIn(t, "never-on");
+    oldRule(t, repo);
+    const { s } = await ruled(t, repo);
+    assert.match(typed(t, s, "::align commits no"), /What you share otherwise is unchanged\."/);
+    // The terminal command follows the same rule.
+    const off = await runCli(t, ["data-sharing", "commits", "off", "--workspace", "ws_acme"]);
+    assert.equal(off.stdout.trim(), "Nothing about commits is recorded for what this computer shares with Acme.");
+    accept(t, s);
+    for (let i = 0; i < 2; i++) assert.match(typed(t, s, "::align commits no"), /unchanged\. Records already sent stay until 13 months/, "also when it was already off");
+    assert.match((await runCli(t, ["data-sharing", "commits", "off", "--workspace", "ws_acme"])).stdout, /Records already sent stay/);
+    accept(t, s); // on again: a later no still knows
+    assert.match(typed(t, s, "::align commits no"), /Records already sent stay/);
+  });
+
   test("an agent confirming a share in a terminal of its own is never asked, and leaves no answer", async () => {
     const { t } = await world();
     const dir = repoIn(t, "agent-tty");
@@ -668,7 +684,9 @@ describe("the notice about commits", () => {
       assert.doesNotMatch(shown, /::align commits yes/);
       for (let i = 0; i < 2; i++) assert.match(say("::align commits yes"), /nothing changed.*in your own terminal/);
       // A no records nothing either: the question stays open for a person, rather than a lasting no.
-      assert.match(say("::align commits no"), /Nothing about commits is recorded/);
+      const no = say("::align commits no");
+      assert.match(no, /Nothing about commits is recorded for what this computer shares with Acme, and what you share otherwise is unchanged\. Align can't tell here that a person is typing, so it may ask again\. To say no for good, run `align data-sharing commits off --workspace ws_acme` in your own terminal\./);
+      assert.doesNotMatch(no, /Records already sent/);
       assert.equal(fs.existsSync(path.join(t.home, "commits-notice.json")), false);
     }
   });

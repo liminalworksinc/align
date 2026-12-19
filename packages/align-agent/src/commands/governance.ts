@@ -12,7 +12,7 @@ import { loadMe, resolveWorkspace } from "../goals.ts";
 import { endedByLogin, endedState, getShare, releaseOf } from "../hot.ts";
 import { answerable, answerRequest, listRequests, stateWords } from "../requests.ts";
 import { ENDED_UNREAD, endSharesIfSignedOut, enqueue } from "../share.ts";
-import { answerCommits, COMMITS_KEPT, COMMITS_LIMITS, COMMITS_OFF, COMMITS_ON, COMMITS_PREVIEW, commitsAccepted, commitsUnanswered } from "../shared/commits-notice.ts";
+import { answerCommits, COMMITS_LIMITS, COMMITS_OFF, COMMITS_ON, COMMITS_PREVIEW, commitsAccepted, commitsKept, commitsUnanswered } from "../shared/commits-notice.ts";
 import { endedWhyWords, latchWayOut, shareAgainWords } from "../shared/ended.ts";
 import { clean, requestShortId } from "../shared/envelope.ts";
 import { layout } from "../shared/layout.ts";
@@ -120,7 +120,7 @@ export async function cmdDataSharing(ctx: Ctx, args: string[]): Promise<void> {
     // Turning it off always works; a question no person has answered stays open, since nothing is recorded meanwhile.
     if (ref === "off" && !personPresent() && commitsUnanswered(ctx.home, ws.id)) return out(`${COMMITS_OFF} ${ws.name}. A person has not answered the notice yet.`);
     answerCommits(ctx.home, ws.id, ref === "on");
-    return out(ref === "on" ? `${COMMITS_ON} ${ws.name}.` : `${COMMITS_OFF} ${ws.name}. ${COMMITS_KEPT}`);
+    return out(ref === "on" ? `${COMMITS_ON} ${ws.name}.` : `${COMMITS_OFF} ${ws.name}.${commitsKept(ctx.home, ws.id)}`);
   }
   if (option === "results" && (ref === "on" || ref === "off") && !choice) {
     if (ref === "on") needPerson("Derived results");

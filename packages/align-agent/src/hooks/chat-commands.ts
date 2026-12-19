@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { RESULTS_PREVIEW, signalsPreview } from "../shared/analysis.ts";
 import { gitInfo, manualShareOrigin } from "../shared/anchors.ts";
-import { answerCommits, COMMITS_KEPT, COMMITS_LIMITS, COMMITS_OFF, COMMITS_ON, COMMITS_PREVIEW, commitsAccepted, commitsJustShown, commitsLine, commitsQuestion, commitsUnanswered, noteCommitsShown, runByProgram } from "../shared/commits-notice.ts";
+import { answerCommits, COMMITS_LIMITS, COMMITS_OFF, COMMITS_ON, COMMITS_PREVIEW, commitsAccepted, commitsJustShown, commitsKept, commitsLine, commitsQuestion, commitsUnanswered, noteCommitsShown, runByProgram } from "../shared/commits-notice.ts";
 import { endedWhyWords, latchWayOut, shareAgainWords, STOP_HOLDS_NO_SHARE } from "../shared/ended.ts";
 import {
   clean,
@@ -75,8 +75,8 @@ const shellWord = (v: string): string => (/^[A-Za-z0-9_.\/:@%+=-]+$/.test(v) ? v
 const signalsNeedTerminal = (args: string[]): string =>
   `Align: nothing changed. Work signals can only be turned on by a person, and Align can't tell here that a person is typing. Run \`align share ${args.map(shellWord).join(" ")} --signals\` in your own terminal, or share without --signals.`;
 
-/** The terminal command that accepts for one workspace, by its id. */
-const inTerminal = (id: string): string => `\`align data-sharing commits on --workspace ${shellWord(id)}\``;
+/** The terminal command that answers for one workspace, by its id. */
+const inTerminal = (id: string, answer: "on" | "off" = "on"): string => `\`align data-sharing commits ${answer} --workspace ${shellWord(id)}\``;
 
 /** The notice about commits as `::align commits` shows it, with the answers that count here. */
 function commitsNotice(home: string, ws: { id: string; name: string }, harness: Harness): string {
@@ -486,8 +486,10 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
       if (choice === "no") {
         // Turning it off always works. A question nobody has answered becomes a lasting no only where a person is
         // known to be typing; elsewhere (a program, Codex) it stays open, and nothing is recorded meanwhile.
-        if (here || !commitsUnanswered(home, ws.id)) answerCommits(home, ws.id, false);
-        return `Align: ${COMMITS_OFF} ${name}. What you share otherwise is unchanged. ${COMMITS_KEPT}`;
+        if (!here && commitsUnanswered(home, ws.id))
+          return `Align: ${COMMITS_OFF} ${name}, and what you share otherwise is unchanged. Align can't tell here that a person is typing, so it may ask again. To say no for good, run ${inTerminal(ws.id, "off")} in your own terminal.`;
+        answerCommits(home, ws.id, false);
+        return `Align: ${COMMITS_OFF} ${name}. What you share otherwise is unchanged.${commitsKept(home, ws.id)}`;
       }
       if (choice && choice !== "yes") return "Align: usage is `::align commits`, `::align commits yes` or `::align commits no`.";
       return [choice === "yes" ? "Align: read this first. Nothing has changed yet." : "", commitsNotice(home, ws, harness)].filter(Boolean).join("\n");

@@ -12,7 +12,8 @@ export const COMMITS_NOTICE = 1;
 export const COMMITS_PREVIEW =
   "For each commit the session makes: its ID (SHA), a fingerprint of the change (git patch id, which Align stores only in a keyed form), the goal version the agent had in context, the model and the time. A commit ID can show who wrote the commit to anyone with access to the code. People who can read the goal can look up a commit and see which goal version it was made under; the model and coding tool show only to people who can see the goal's activity.";
 
-interface Answer { notice: number; yes: boolean; at: string; user: string }
+/** `was_on`: someone accepted here before, so records may have been sent. It outlives a later no. */
+interface Answer { notice: number; yes: boolean; at: string; user: string; was_on?: true }
 interface Shown { notice: number; at: string; user: string }
 interface AnswersFile { v: 1; workspaces: Record<string, Answer>; shown?: Record<string, Shown> }
 
@@ -71,6 +72,12 @@ export const commitsDeclined = (home: string, ws: string): boolean => answer(hom
 /** Someone is signed in here and has not answered this notice. With no one signed in there is nobody to ask. */
 export const commitsUnanswered = (home: string, ws: string): boolean => user(home) !== null && !answer(home, ws);
 
+/** Whether recording was ever on for this workspace on this computer, whoever turned it on. */
+export function commitsEverOn(home: string, ws: string): boolean {
+  const a = readJson<AnswersFile>(file(home))?.workspaces?.[ws];
+  return !!a && (a.yes || a.was_on === true);
+}
+
 /** Keep the person's answer. The caller has made sure a person gave it. False when no one is signed in here. */
 export function answerCommits(home: string, ws: string, yes: boolean): boolean {
   const who = user(home);
@@ -79,9 +86,10 @@ export function answerCommits(home: string, ws: string, yes: boolean): boolean {
     if (answer(home, ws)?.yes === yes) return; // an earlier yes keeps its time
     const all = readJson<AnswersFile>(file(home));
     const { [ws]: _read, ...shown } = all?.shown ?? {};
+    const wasOn = commitsEverOn(home, ws);
     writeJsonAtomic(file(home), {
       v: 1,
-      workspaces: { ...all?.workspaces, [ws]: { notice: COMMITS_NOTICE, yes, at: new Date().toISOString(), user: who } },
+      workspaces: { ...all?.workspaces, [ws]: { notice: COMMITS_NOTICE, yes, at: new Date().toISOString(), user: who, ...(wasOn ? { was_on: true as const } : {}) } },
       ...(Object.keys(shown).length ? { shown } : {}),
     } satisfies AnswersFile);
   });
@@ -128,4 +136,6 @@ export const COMMITS_ASK = "Align: commits can now be recorded with the goal ver
 export const COMMITS_LIMITS = "Only commits made after you accept count. This never includes a commit message, path, branch or code.";
 export const COMMITS_ON = "Commits made from now on are recorded for what this computer shares with";
 export const COMMITS_OFF = "Nothing about commits is recorded for what this computer shares with";
-export const COMMITS_KEPT = "Records already sent stay until 13 months after their session ends, or until you delete its shared history with `align delete-history <session>`.";
+const COMMITS_KEPT = "Records already sent stay until 13 months after their session ends, or until you delete its shared history with `align delete-history <session>`.";
+/** " Records already sent…", or nothing when recording was never on here, since then there are none. */
+export const commitsKept = (home: string, ws: string): string => (commitsEverOn(home, ws) ? ` ${COMMITS_KEPT}` : "");
