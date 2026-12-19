@@ -3,7 +3,7 @@ import { stmt } from "../db/open.ts";
 import type { Db } from "../db/open.ts";
 import { iso, MIN, type ResolvedWindow } from "../time.ts";
 import { untrusted } from "../untrusted.ts";
-import { filterSql, type Filter } from "./filter.ts";
+import { CWD_SESSIONS, cwdArgs, filterSql, normalizeDir, type Filter } from "./filter.ts";
 import { snapshotDrift } from "./steering.ts";
 
 export type Severity = "high" | "medium" | "low";
@@ -67,6 +67,68 @@ export function waitingForInput(db: Db, f: Filter | undefined, cfg: DetectorConf
       options: r.options_json ? (JSON.parse(r.options_json) as unknown[]).slice(0, 6) : [],
     },
   }));
+}
+
+/** agent_blocked rows the last probes confirmed (see probeBlockedSessions); older rows are not reported. */
+export const BLOCKED_FRESH_MS = 10 * MIN;
+
+/**
+ * Claude Code sessions that `claude agents` reports as blocked and that have no open escalation of their own. One that
+ * states what it needs of the person is high. One held by a usage or rate limit, or that states nothing, is low and
+ * says so, so neither poses as a decision.
+ */
+/**
+ * A filter over agent_blocked (alias b). The table carries session_id, harness and workstream_id itself; a folder or
+ * repository filter also matches the folder `claude agents` reported for the session (b.cwd), because a blocked
+ * session the ledger never saw has no sessions row to resolve through.
+ */
+export function blockedFilterSql(f: Filter | undefined): { sql: string; args: string[] } {
+  const { cwd, repo_root, ...rest } = f ?? {};
+  const base = filterSql(rest, "b");
+  const under = "b.cwd = ? OR substr(b.cwd, 1, length(?) + 1) = ? || '/'";
+  let sql = base.sql;
+  const args = [...base.args];
+  if (typeof repo_root === "string" && repo_root) {
+    sql += ` AND (b.session_id IN (SELECT session_id FROM sessions WHERE repo_root = ?) OR ${under})`;
+    args.push(repo_root, repo_root, repo_root, repo_root);
+  }
+  if (typeof cwd === "string" && cwd) {
+    const dir = normalizeDir(cwd);
+    sql += ` AND (b.session_id IN (${CWD_SESSIONS}) OR ${under})`;
+    args.push(...cwdArgs(dir), dir, dir, dir);
+  }
+  return { sql, args };
+}
+
+export function blockedSessions(db: Db, now: number, f: Filter | undefined, cfg: DetectorConfig): Attention[] {
+  const w = blockedFilterSql(f);
+  const rows = stmt(db,
+      `SELECT b.* FROM agent_blocked b WHERE b.seen_at >= ?
+         AND NOT EXISTS (SELECT 1 FROM escalations e WHERE e.session_id = b.session_id AND e.status = 'open')${w.sql}
+       ORDER BY (b.ask_kind NOT IN ('needs_input','question')), (b.ask_kind = 'unstated'), b.first_seen_at DESC LIMIT ?`,
+    )
+    .all(now - BLOCKED_FRESH_MS, ...w.args, cfg.per_detector_limit) as any[];
+  return rows.map((r) => {
+    const asks = r.ask && (r.ask_kind === "needs_input" || r.ask_kind === "question");
+    return {
+      type: "waiting_for_input" as const,
+      severity: asks ? ("high" as const) : ("low" as const),
+      ts: iso(r.first_seen_at),
+      session_id: r.session_id,
+      ...(r.workstream_id ? { workstream_id: r.workstream_id } : {}),
+      detail: {
+        kind: `blocked_${asks ? r.ask_kind : r.ask_kind === "limit" ? "limit" : "unstated"}`,
+        harness: r.harness,
+        source: "claude agents",
+        ...(r.name ? { name: untrusted("session_name", String(r.name)) } : {}),
+        question: asks ? untrusted(`blocked:${r.session_id}`, String(r.ask)) : null,
+        ...(asks ? {} : r.ask_kind === "limit" && r.ask
+          ? { reason: untrusted(`blocked:${r.session_id}`, String(r.ask)), hint: "held by a usage or rate limit, not by a decision" }
+          : { hint: "blocked, reason not stated; open the session to see" }),
+        options: [],
+      },
+    };
+  });
 }
 
 export function guardrailViolations(db: Db, win: ResolvedWindow, f: Filter | undefined, cfg: DetectorConfig): Attention[] {
@@ -325,6 +387,7 @@ export function promoteToAsset(db: Db, now: number, cfg: DetectorConfig, f?: Fil
 export function allAttention(db: Db, win: ResolvedWindow, f: Filter | undefined, now: number, cfg = detectorConfig()): Attention[] {
   const items = [
     ...waitingForInput(db, f, cfg),
+    ...blockedSessions(db, now, f, cfg),
     ...guardrailViolations(db, win, f, cfg),
     ...spinLoops(db, win, f, cfg),
     ...fileCollisions(db, win, f, cfg),

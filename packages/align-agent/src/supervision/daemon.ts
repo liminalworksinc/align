@@ -22,7 +22,7 @@ import { readBody, sendJson } from "./http-io.ts";
 import { Tailer } from "./workers/tailer.ts";
 import { loadPriceOverrides, type OverrideState } from "./spend/overrides.ts";
 import { classifierConfig, classifyPass } from "./engine/projects.ts";
-import { findOnPath, probeQuietSessions, pushMessage, realWakeDeps, type WakeDeps, type WakeTarget } from "./engine/wake.ts";
+import { findOnPath, probeBlockedSessions, probeQuietSessions, pushMessage, realWakeDeps, type WakeDeps, type WakeTarget } from "./engine/wake.ts";
 import { watchOnce } from "./workers/watcher.ts";
 import { openDb, journalMode, type Db } from "./db/open.ts";
 import { sweep } from "./engine/compactor.ts";
@@ -82,6 +82,11 @@ export interface DaemonOptions {
   pricesMs?: number;
   /** Where harness transcripts live (defaults from CLAUDE_CONFIG_DIR, CODEX_HOME, HOME). */
   roots?: { claudeDir?: string; codexHome?: string; geminiDir?: string };
+  /** Blocked-session probe (`claude agents` every blockedProbeMs, first after blockedProbeDelayMs). Default: on unless ALIGN_BLOCKED_PROBE=0. */
+  blockedProbe?: boolean;
+  blockedProbeMs?: number;
+  blockedProbeDelayMs?: number;
+  blockedProbeDeps?: WakeDeps;
   /** Optional shared token required on TCP loopback /mcp requests when not using privateSocket. */
   mcpToken?: string;
   env?: NodeJS.ProcessEnv;
@@ -471,6 +476,25 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         .catch((err) => process.stderr.write(`align-d: busy probe failed: ${(err as Error).message}\n`))
         .finally(() => (probing = false));
     }, "busy probe");
+  }
+  // Blocked Claude Code sessions: a background job that ends its turn asking for a decision opens no escalation, so
+  // ask `claude agents` which sessions are blocked and keep agent_blocked current for the brief. On by default (it
+  // only reads; no message is sent and nothing leaves this computer); ALIGN_BLOCKED_PROBE=0 turns it off.
+  if (opts.blockedProbe ?? env.ALIGN_BLOCKED_PROBE !== "0") {
+    const deps = opts.blockedProbeDeps ?? ctx.wake ?? realWakeDeps(env);
+    const claudeDir = { ...defaultRoots(env), ...(opts.roots ?? {}) }.claudeDir;
+    let probing = false;
+    const probe = () => {
+      if (probing || stopped) return;
+      probing = true;
+      track(probeBlockedSessions(db, deps, Date.now(), claudeDir))
+        .catch((err) => process.stderr.write(`align-d: blocked probe failed: ${(err as Error).message}\n`))
+        .finally(() => (probing = false));
+    };
+    const first = setTimeout(probe, opts.blockedProbeDelayMs ?? 10_000);
+    first.unref();
+    closers.push(() => clearTimeout(first));
+    every(opts.blockedProbeMs ?? 120_000, probe, "blocked probe");
   }
   every(opts.pricesMs ?? 30_000, () => (ctx.prices = loadPriceOverrides(db, lay.prices, ctx.prices)), "prices");
   const workers = opts.workers ?? env.ALIGN_WORKERS !== "0";

@@ -5,7 +5,7 @@ import { stmt } from "../db/open.ts";
 import type { Db } from "../db/open.ts";
 import { iso, resolveWindow, type ResolvedWindow, type WindowSpec } from "../time.ts";
 import { untrusted } from "../untrusted.ts";
-import { allAttention, detectorConfig, type Attention } from "./detectors.ts";
+import { allAttention, BLOCKED_FRESH_MS, blockedFilterSql, detectorConfig, type Attention } from "./detectors.ts";
 import { filterSql, GROUP_COL, resolveCwd, type Filter, type GroupBy } from "./filter.ts";
 import { splitWindow } from "./rollup.ts";
 import { unclassified } from "./projects.ts";
@@ -61,7 +61,7 @@ export interface BriefInput {
 /** ~3K tokens at ~4 chars per token. */
 export const BRIEF_MAX_CHARS = 12_000;
 
-export const LIMITS = { attention: 12, attention_per_type: 4, spend_spike: 2, promote_to_asset: 2, groups: 12, top_files: 5, recent_spans: 3, models: 4, steering_changes: 8, deliveries: 8, guardrails: 4, snapshots: 3 };
+export const LIMITS = { attention: 12, attention_per_type: 4, waiting_for_input: 8, spend_spike: 2, promote_to_asset: 2, groups: 12, top_files: 5, recent_spans: 3, models: 4, steering_changes: 8, deliveries: 8, guardrails: 4, snapshots: 3 };
 
 const usd = (micros: number | null | undefined): number => Math.round((micros ?? 0) / 100) / 10_000;
 
@@ -78,13 +78,22 @@ interface SpendAgg {
 /** Antigravity checkpoint rows get their own bucket in the spend summary. */
 const BASIS = "CASE WHEN model = 'antigravity-checkpoint' THEN 'checkpoint' ELSE pricing_basis END";
 
-function summarySection(db: Db, win: ResolvedWindow, f: Filter | undefined) {
+function summarySection(db: Db, win: ResolvedWindow, f: Filter | undefined, now: number) {
   const w = filterSql(f);
   const sess = stmt(db,
       `SELECT COUNT(*) AS total, SUM(status IN ('active','waiting_for_input','paused')) AS live, SUM(status = 'waiting_for_input') AS waiting, SUM(status = 'paused') AS paused
        FROM sessions WHERE last_active_at >= ? AND started_at < ?${w.sql}`,
     )
     .get(win.from, win.to, ...w.args) as any;
+  // Blocked Claude Code sessions (agent_blocked) wait on a person whatever the window: a job blocked for a week has
+  // logged nothing in the last 2 hours. Counted apart from the window's sessions: waiting_for_input takes those that ask
+  // something of the person; blocked_limited (a usage or rate limit) and blocked_unstated are reported beside it.
+  const wb = blockedFilterSql(f);
+  const blocked = stmt(db,
+      `SELECT COUNT(*) AS n, SUM(b.ask_kind IN ('needs_input','question')) AS asking, SUM(b.ask_kind = 'limit') AS limited FROM agent_blocked b WHERE b.seen_at >= ?
+         AND NOT EXISTS (SELECT 1 FROM escalations e WHERE e.session_id = b.session_id AND e.status = 'open')${wb.sql}`,
+    )
+    .get(now - BLOCKED_FRESH_MS, ...wb.args) as { n: number; asking: number | null; limited: number | null };
   const byHarness = stmt(db, `SELECT harness, COUNT(*) AS n FROM sessions WHERE last_active_at >= ? AND started_at < ?${w.sql} GROUP BY harness ORDER BY n DESC LIMIT 8`)
     .all(win.from, win.to, ...w.args) as any[];
   const events = windowRows(
@@ -135,7 +144,7 @@ function summarySection(db: Db, win: ResolvedWindow, f: Filter | undefined) {
     }
   }
   return {
-    sessions: { total: sess.total ?? 0, live: sess.live ?? 0, waiting_for_input: sess.waiting ?? 0, paused: sess.paused ?? 0, by_harness: Object.fromEntries(byHarness.map((r) => [r.harness, r.n])) },
+    sessions: { total: sess.total ?? 0, live: sess.live ?? 0, waiting_for_input: (sess.waiting ?? 0) + (blocked.asking ?? 0), blocked: blocked.n ?? 0, blocked_limited: blocked.limited ?? 0, blocked_unstated: (blocked.n ?? 0) - (blocked.asking ?? 0) - (blocked.limited ?? 0), paused: sess.paused ?? 0, by_harness: Object.fromEntries(byHarness.map((r) => [r.harness, r.n])) },
     exec_events: events,
     exec_spans: spans.n ?? 0,
     spend,
@@ -602,20 +611,22 @@ export function brief(db: Db, input: BriefInput = {}, now = Date.now()): Record<
       ? { raw_complete_since: iso(rawFrom), note: "session-filtered counts before raw_complete_since are incomplete (raw events expired; daily rollups are not per session)" }
       : { raw_complete_since: iso(rawFrom), note: "execution counts before raw_complete_since come from daily rollups, rounded out to whole UTC days; spend is exact" };
   }
-  if (include.has("summary")) out.summary = summarySection(db, win, f);
+  if (include.has("summary")) out.summary = summarySection(db, win, f, now);
   if (include.has("since_last_brief")) {
     const delta = sinceLastBrief(db, input.viewer ?? "default", now, f);
     if (delta) out.since_last_brief = delta;
   }
   if (include.has("attention")) {
     const items: Attention[] = allAttention(db, win, f, now, detectorConfig());
-    // At most 4 of any one type, so a burst of spin loops cannot hide a waiting worker or a collision.
+    // At most 4 of any one type (8 for what waits on the person), so a burst of spin loops cannot hide a waiting
+    // worker or a collision. Waiting items come first and fill at most 8 of the 12 places.
     const perType = new Map<string, number>();
     const picked: Attention[] = [];
     const more: Record<string, number> = {};
     for (const a of items) {
       const n = perType.get(a.type) ?? 0;
-      const cap = a.type === "spend_spike" ? LIMITS.spend_spike : a.type === "promote_to_asset" ? LIMITS.promote_to_asset : LIMITS.attention_per_type;
+      // What waits on the person leads the brief and gets more room: someone running many background jobs has many asks.
+      const cap = a.type === "waiting_for_input" ? LIMITS.waiting_for_input : a.type === "spend_spike" ? LIMITS.spend_spike : a.type === "promote_to_asset" ? LIMITS.promote_to_asset : LIMITS.attention_per_type;
       if (n < cap && picked.length < LIMITS.attention) {
         picked.push(a);
         perType.set(a.type, n + 1);
