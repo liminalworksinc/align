@@ -189,6 +189,23 @@ CREATE TABLE IF NOT EXISTS escalations (
 CREATE INDEX IF NOT EXISTS escalations_status ON escalations(status, created_at);
 CREATE INDEX IF NOT EXISTS escalations_session ON escalations(session_id);
 
+-- Claude Code sessions that 'claude agents' reports as blocked, replaced on every probe by align-d. A blocked
+-- background job asks in plain text at the end of its turn, which opens no escalation; this is how the brief sees it.
+-- ask is what the session says it needs (scrubbed, bounded): Claude Code's own job record first, else the closing
+-- ask of its last reply; for a usage or rate limit it is the limit notice. NULL when neither states one.
+CREATE TABLE IF NOT EXISTS agent_blocked (
+  session_id TEXT PRIMARY KEY,
+  harness TEXT NOT NULL DEFAULT 'claude-code',
+  workstream_id TEXT NOT NULL DEFAULT '',
+  name TEXT,
+  cwd TEXT,
+  transcript_path TEXT,
+  ask TEXT,
+  ask_kind TEXT NOT NULL DEFAULT 'unstated' CHECK (ask_kind IN ('needs_input','question','limit','unstated')),
+  first_seen_at INTEGER NOT NULL,
+  seen_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS guardrails (
   guardrail_id TEXT PRIMARY KEY,
   scope TEXT NOT NULL CHECK (scope IN ('session','workstream','repo')),

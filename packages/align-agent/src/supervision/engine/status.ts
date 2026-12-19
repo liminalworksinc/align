@@ -8,6 +8,7 @@ import { iso, MIN, type ResolvedWindow } from "../time.ts";
 import { untrusted } from "../untrusted.ts";
 import { commandWords, sshHost, verifySegment } from "./commands.ts";
 import { codeFileSql } from "./codefiles.ts";
+import { BLOCKED_FRESH_MS } from "./detectors.ts";
 
 export type VerificationState = "verified" | "failing" | "stuck_loop" | "unverified" | "idle";
 
@@ -113,11 +114,17 @@ export interface NarrativeFacts {
 }
 
 /** Facts for the narrative, all from exec_spans, escalations and guardrail_hits of the group's sessions. */
-export function narrativeFacts(db: Db, where: Where, win: ResolvedWindow, files_edited: number, live_sessions: number): NarrativeFacts {
+export function narrativeFacts(db: Db, where: Where, win: ResolvedWindow, files_edited: number, live_sessions: number, now = win.to): NarrativeFacts {
   const s = stmt(db, `SELECT COUNT(*) AS n, SUM(commands_run) AS c, SUM(commands_failed) AS f, MAX(ended_at) AS last FROM exec_spans WHERE ${where.sql} AND ended_at >= ? AND started_at < ?`)
     .get(...where.args, win.from, win.to) as { n: number; c: number | null; f: number | null; last: number | null };
   const inGroup = `session_id IN (SELECT session_id FROM sessions WHERE ${where.sql})`;
-  const q = (stmt(db, `SELECT COUNT(*) AS n FROM escalations WHERE status = 'open' AND ${inGroup}`).get(...where.args) as { n: number }).n;
+  const asked = (stmt(db, `SELECT COUNT(*) AS n FROM escalations WHERE status = 'open' AND ${inGroup}`).get(...where.args) as { n: number }).n;
+  // Blocked Claude Code sessions that say what they need count as questions too (see blockedSessions).
+  const blocked = (stmt(db,
+      `SELECT COUNT(*) AS n FROM agent_blocked WHERE ask_kind IN ('needs_input','question') AND seen_at >= ? AND ${inGroup}
+         AND session_id NOT IN (SELECT session_id FROM escalations WHERE status = 'open')`,
+    ).get(now - BLOCKED_FRESH_MS, ...where.args) as { n: number }).n;
+  const q = asked + blocked;
   const g = stmt(db, `SELECT COUNT(*) AS n, SUM(decision = 'blocked') AS b FROM guardrail_hits WHERE ts >= ? AND ts < ? AND ${inGroup}`)
     .get(win.from, win.to, ...where.args) as { n: number; b: number | null };
   return {
@@ -236,7 +243,7 @@ export function tildePaths(text: string, home = os.homedir()): string {
 export function statusFields(db: Db, where: Where, win: ResolvedWindow, now: number, files_edited: number, live_sessions: number) {
   const v = verificationFor(db, where, win, now);
   const intent = intentFor(db, where, win);
-  const facts = narrativeFacts(db, where, win, files_edited, live_sessions);
+  const facts = narrativeFacts(db, where, win, files_edited, live_sessions, now);
   const out = latestOutcome(db, where, win, v.last_check);
   let line = narrative(v, facts, now);
   // Fold the newest outcome into the narrative: the check's own words, or the commit that landed.

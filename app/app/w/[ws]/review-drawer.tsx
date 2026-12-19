@@ -6,6 +6,7 @@ import { useSearchParams } from "next/navigation";
 import { useGoalTitles } from "../../_ui/goal-titles";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { Drawer, ReviewActions, ReviewBody, type ReviewChoice } from "../../_ui/ds";
+import { parseReview } from "../../_ui/home/decision-brief.mts";
 import { crStatus } from "../../_ui/home/cr-status";
 import { api, ApiError, Loading, Note } from "../../_ui/kit";
 import type { ChangeRequest } from "../../_ui/types";
@@ -55,7 +56,7 @@ export interface ReviewTarget {
  *  link from a row all open it, on any page that mounts the drawer. */
 export function useReview(): [ReviewTarget | null, (r: ReviewTarget | null) => void] {
   const sp = useSearchParams();
-  const [goal, id] = (sp.get("review") ?? "").split(".");
+  const target = parseReview(sp.get("review"));
   const choice = (sp.get("choice") as ReviewChoice | null) ?? undefined;
   const set = useCallback((next: ReviewTarget | null) => {
     const u = new URL(window.location.href);
@@ -66,7 +67,7 @@ export function useReview(): [ReviewTarget | null, (r: ReviewTarget | null) => v
     } else u.searchParams.delete("review");
     window.history[next ? "pushState" : "replaceState"](null, "", u);
   }, []);
-  return [goal && id ? { goal, id, choice } : null, set];
+  return [target ? { ...target, choice } : null, set];
 }
 
 /** Read by id and kept mounted until the person closes it: a decision or a refusal re-reads the request in place, so
