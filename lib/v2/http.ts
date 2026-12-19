@@ -30,7 +30,7 @@ const STATIC_ROUTE_SEGMENTS = new Set([
   "api", "v2", "v3", "oauth", "mcp", "workspaces", "goals", "sessions", "invites", "handoff-invites",
   "requests", "rules", "poll", "health", "me", "devices", "teams", "pods", "budgets", "spend", "relay",
   "directory", "account", "approval-key", "confirm", "accept", "upload", "claim", "stream", "activity",
-  "excerpts", "analysis", "findings", "directives", "receipts", "epochs", "steering", "asks", "alignments",
+  "excerpts", "analysis", "findings", "directives", "receipts", "epochs", "steering", "stamps", "asks", "alignments",
   "changes", "change-requests", "evidence", "readings", "expectations", "outcomes", "reallocations",
   "data-sharing", "access-requests", "self", "work-signals", "model-check", "command-reading", "approve",
   "apps", "members", "audit", "home", "passkeys", "sign-out-everywhere", "restore", "deleted", "token",

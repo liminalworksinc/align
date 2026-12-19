@@ -1856,7 +1856,7 @@ delete their devices, pairing requests, Better Auth sessions, linked accounts, p
 their dismissal of the add-a-passkey prompt, codes, access requests, unused creation codes bound to their email, the
 durable rate-limit counters keyed by their email and the user row, clear their email and id from used creation codes
 and their actor hash from product events (`metrics`), and keep the rows other people rely on (goals, change requests
-with the evidence links they added, alignments, sessions and their spend, asks they recorded or decided, the mentions
+with the evidence links they added, alignments, sessions with their spend and stamps, asks they recorded or decided, the mentions
 they added and their value reports) without their name or email.
 
 #### Scenario: Delete my account
@@ -1892,7 +1892,8 @@ deletes value reports on approved change requests 13 months after their last cha
 sent, with their per-session states and the directives that carried them (`requests_deleted`), and deletes the
 markers deleted sessions leave ("Shared session ownership") 13 months after the deletion
 (`deleted_session_markers_deleted`); a goal hold has no
-expiry and ends only when it is released.
+expiry and ends only when it is released. Stamps (which goal version a commit was made under) SHALL be deleted in the
+same transaction as their session: by this job 13 months after it ended, or when its person deletes its shared history.
 
 #### Scenario: Deleted workspaces
 
@@ -2231,6 +2232,8 @@ excerpts.
 - app/api/v2/workspaces/[ws]/sessions/[key]/route.ts
 - app/api/v2/workspaces/[ws]/sessions/[key]/epochs/route.ts
 - app/api/v2/workspaces/[ws]/sessions/[key]/usage/route.ts
+- app/api/v2/workspaces/[ws]/sessions/[key]/stamps/route.ts
+- app/api/v2/workspaces/[ws]/stamps/route.ts
 - app/api/v2/workspaces/[ws]/sessions/[key]/stop-sharing/route.ts
 - app/api/v2/workspaces/[ws]/spend/route.ts
 - app/api/v2/workspaces/[ws]/allocation/route.ts

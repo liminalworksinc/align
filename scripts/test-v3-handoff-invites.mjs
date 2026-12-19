@@ -118,7 +118,7 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     await stop();
 
     await start(false, { relay: false });
-    assert.equal(read("PRAGMA user_version")[0].user_version, 40);
+    assert.equal(read("PRAGMA user_version")[0].user_version, 41);
     const r404Api = await request("GET", `/api/v2/v3/relay/handoff-invites/${"A".repeat(43)}`);
     assert.equal(r404Api.status, 404);
     const r404Page = await request("GET", `/app/h/${"A".repeat(43)}`);
@@ -128,7 +128,7 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
 
   await t.test("create -> metadata GET -> atomic accept -> upload & claim, with zero bytes at rest", async () => {
     await start(false, { relay: true });
-    assert.equal(read("PRAGMA user_version")[0].user_version, 40);
+    assert.equal(read("PRAGMA user_version")[0].user_version, 41);
 
     const codePayload = "diff --git a/src/auth.ts b/src/auth.ts\n+export const rateLimit = 60;\n";
     const digest = sha(codePayload);
@@ -525,7 +525,7 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     assert.deepEqual([at39.status, at39.json?.error], [403, "handoff_invites_disabled"]);
     assert.equal(expect(await request("GET", `/api/v2/v3/relay/handoff-invites/${bobInvite.token}`), 200).state, "revoked");
     expect(await invite(deviceAlice, aliceKey, { ...fromBob, recipient_email: dave.email }), 201);
-    execSql("PRAGMA user_version = 40");
+    execSql("PRAGMA user_version = 41");
 
     // Non-owner cannot toggle members_may_send_handoff_invites (403); owner updates via PATCH /api/v2/workspaces/:ws.
     const memberToggle = await request("PATCH", `/api/v2/workspaces/${ws}`, { members_may_send_handoff_invites: false }, bob);

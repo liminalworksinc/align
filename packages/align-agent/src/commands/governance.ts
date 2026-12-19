@@ -12,6 +12,7 @@ import { loadMe, resolveWorkspace } from "../goals.ts";
 import { endedByLogin, endedState, getShare, releaseOf } from "../hot.ts";
 import { answerable, answerRequest, listRequests, stateWords } from "../requests.ts";
 import { ENDED_UNREAD, endSharesIfSignedOut, enqueue } from "../share.ts";
+import { answerCommits, COMMITS_LIMITS, COMMITS_OFF, COMMITS_ON, COMMITS_PREVIEW, commitsAccepted, commitsKept, commitsUnanswered } from "../shared/commits-notice.ts";
 import { endedWhyWords, latchWayOut, shareAgainWords } from "../shared/ended.ts";
 import { clean, requestShortId } from "../shared/envelope.ts";
 import { layout } from "../shared/layout.ts";
@@ -19,6 +20,7 @@ import type { RequestState, WireRequest } from "../shared/types.ts";
 import { ingestSpool } from "../sync.ts";
 import {
   commandHelp,
+  confirm,
   feedHolds,
   needLogin,
   needPerson,
@@ -36,7 +38,7 @@ export async function cmdDataSharing(ctx: Ctx, args: string[]): Promise<void> {
   let workspace = ctx.config.default_workspace;
   const workspaceFlag = args.indexOf("--workspace");
   if (workspaceFlag >= 0) {
-    if (!["decision-model", "model"].includes(args[0]) || workspaceFlag !== args.length - 2) throw new UsageError(commandHelp("data-sharing"));
+    if (!["commits", "decision-model", "model"].includes(args[0]) || workspaceFlag !== args.length - 2) throw new UsageError(commandHelp("data-sharing"));
     workspace = args[workspaceFlag + 1];
     args = args.slice(0, workspaceFlag);
   }
@@ -44,6 +46,7 @@ export async function cmdDataSharing(ctx: Ctx, args: string[]): Promise<void> {
   if (!args.length) {
     const server = loadCredentials(ctx.home)?.server_url ?? ctx.config.server_url;
     out(`0  Metadata. Sharing a session sends usage counts, model, estimates, binding details and hashes to Align at ${server}. Use align stop-sharing <session> to stop.`);
+    out(`   Commits. Off until you accept it for a workspace${ws ? `; ${commitsAccepted(ctx.home, ws.id) === null ? "off" : "on"} for ${ws.name}` : ""}. ${COMMITS_PREVIEW} Use align data-sharing commits on|off.`);
     out("1  Work signals. Off unless chosen for a session or folder. Repo-relative paths, commit subjects, task or claim labels and branch names go to Align and people who can read the goal. Use align data-sharing signals <session> off for a session, or replace a folder rule without --signals for future sessions. Turn off work signals separately for each existing session.");
     out(`2  Derived results (proposed). ${analysisSharingAllowed(ctx, 2) ? "On" : "Off"} on this machine. Only a local Align server (local mode) can receive finding ids, binding and limit ids, goal versions, turn start times, evidence labels and keyed digests. Only the sharing device can read them and they expire after 30 days. Findings stay on this machine with hosted Align. Use align data-sharing results off to turn it off.`);
     out(`3  Session question (proposed). ${suggestionConsent(ctx, "session") ? "On" : "Off"}. A fork can send eligible goal ids and titles and use tokens only when the original provider and account are known and can be kept for the fork. Turn off with align data-sharing session-question off.`);
@@ -95,6 +98,29 @@ export async function cmdDataSharing(ctx: Ctx, args: string[]): Promise<void> {
       }
       return out(`Work signals ${choice} for this session on this machine. The workspace can block them.`);
     }
+  }
+  if (option === "commits" && !choice && (!ref || ref === "on" || ref === "off")) {
+    if (!ws) throw new UsageError("Choose a workspace with --workspace <name>.");
+    if (ref === "on") needPerson("Recording commits");
+    if (ref) await needLogin(ctx);
+    if (ref !== "off") {
+      out(COMMITS_PREVIEW);
+      out(COMMITS_LIMITS);
+    }
+    if (!ref) {
+      const now = commitsAccepted(ctx.home, ws.id) !== null ? "On" : commitsUnanswered(ctx.home, ws.id) ? "Not answered, so nothing is recorded" : "Off";
+      return out(`${now} for what this computer shares with ${ws.name}. Use align data-sharing commits on|off.`);
+    }
+    if (ref === "on" && !(await confirm(`Record this for what this computer shares with ${ws.name}?`, false))) {
+      // A no to a question not answered before is kept, so it is not asked again. One already answered stays as it was.
+      if (!commitsUnanswered(ctx.home, ws.id)) return out("Not changed.");
+      answerCommits(ctx.home, ws.id, false);
+      return out(`${COMMITS_OFF} ${ws.name}. You won't be asked again; the same command turns it on later.`);
+    }
+    // Turning it off always works; a question no person has answered stays open, since nothing is recorded meanwhile.
+    if (ref === "off" && !personPresent() && commitsUnanswered(ctx.home, ws.id)) return out(`${COMMITS_OFF} ${ws.name}. A person has not answered the notice yet.`);
+    answerCommits(ctx.home, ws.id, ref === "on");
+    return out(ref === "on" ? `${COMMITS_ON} ${ws.name}.` : `${COMMITS_OFF} ${ws.name}.${commitsKept(ctx.home, ws.id)}`);
   }
   if (option === "results" && (ref === "on" || ref === "off") && !choice) {
     if (ref === "on") needPerson("Derived results");

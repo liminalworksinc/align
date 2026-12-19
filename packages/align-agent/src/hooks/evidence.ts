@@ -16,8 +16,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { commitCounts } from "../shared/commits-notice.ts";
+import { readJson } from "../shared/fsx.ts";
 import { layout } from "../shared/layout.ts";
-import type { Harness } from "../shared/types.ts";
+import type { Harness, HotState } from "../shared/types.ts";
 import { privateChecker } from "./private.ts";
 import { rawActs, type Act } from "./siblings.ts";
 
@@ -514,10 +516,23 @@ function committed(dir: string, subject: string, at: string, mark?: number): boo
   return matchingCommits(dir, subject, at, mark).length > 0;
 }
 
+/** Every commit `a`'s call could have made, when its reflog mark still says which lines came after it. */
+export function commitCandidates(a: Act): string[] {
+  if (a.t !== "commit" || a.rl === undefined || !a.d || !a.s || (reflogMark(a.d) ?? -1) < a.rl) return [];
+  return matchingCommits(a.d, a.s, a.at, a.rl);
+}
+
+/** The verdict that `a`'s call made its commit. It names the commit when only one can be it and the person accepted the
+ *  notice about commits before the call: until then the session's activity keeps no commit id, not even here. */
+export function commitVerdict(home: string, lid: string, a: Act, at: string): Act {
+  const ws = readJson<HotState>(layout.hot(home, lid))?.share?.workspace_id;
+  const k = ws && commitCounts(home, ws, a.at) ? attributedCommit(a) : null;
+  return { t: "ran", at, u: a.u, p: COMMIT, ...(k ? { k } : {}) };
+}
+
 /** Limit checks need one attributable commit and its paths, not just a subject that appeared in the reflog. */
 export function attributedCommit(a: Act): string | null {
-  if (a.t !== "commit" || a.rl === undefined || !a.d || !a.s || (reflogMark(a.d) ?? -1) < a.rl) return null;
-  const matches = matchingCommits(a.d, a.s, a.at, a.rl);
+  const matches = commitCandidates(a);
   return matches.length === 1 && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(matches[0]) ? matches[0] : null;
 }
 
@@ -562,7 +577,7 @@ export function settle(home: string, lid: string, when: SettleBy, record: (acts:
     const over = when.by === "final" || (when.by === "hook" && age >= GRACE_MS && (a.ai ?? null) === when.agent);
     if (a.c && !(over || (when.by === "pass" && age >= NO_VERDICT_MS))) continue;
     const made = edit ? shows(a.p as string, a.v as Expect) && !(explains ??= explainer(home, lid))(a) : committed(a.d as string, a.s as string, a.at, a.rl);
-    if (made) out.push({ t: "ran", at, u: a.u, p: edit ? a.p : COMMIT });
+    if (made) out.push(edit ? { t: "ran", at, u: a.u, p: a.p } : commitVerdict(home, lid, a, at));
     else if (over) out.push({ t: "failed", at, u: a.u, p: edit ? a.p : COMMIT });
   }
   if (out.length) record(out);

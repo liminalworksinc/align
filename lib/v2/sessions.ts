@@ -532,7 +532,7 @@ function usageRowIn(v: unknown, i: number): UsageRow {
  *  left the workspace or were removed, and may be back; `device_signed_out`), else `ended_reason: null`: a device
  *  that never saw the ending can then say what its user can do (`::align share` once they are back), not that the
  *  session was stopped for good (E2E-AGENT cycle 6 C6-3). */
-const sharingStopped = (s: SessionRow) => new V2Error(409, "sharing_stopped", "Sharing was stopped for this session", { ended_reason: s.ended_reason ?? null });
+export const sharingStopped = (s: SessionRow) => new V2Error(409, "sharing_stopped", "Sharing was stopped for this session", { ended_reason: s.ended_reason ?? null });
 
 /** Idempotent usage batch: INSERT OR IGNORE on (ws, session_key, request_key). The same key with different values is
  *  a conflict and never overwrites; a row whose epoch is unknown or another session's is a conflict too. */
