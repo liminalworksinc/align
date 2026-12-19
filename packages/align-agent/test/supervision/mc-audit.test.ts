@@ -1,6 +1,6 @@
 // align audit, hot path: leak rules, focus shares and targets, Antigravity honesty, window totals, shipped and
-// verified, polling and repeated edits, a v13 ledger read-only, the text rules, the MCP size cut, actions and a timing
-// guard. All repos, folders, sessions, models, spend rows and exec events in this file are SYNTHETIC; disk figures come
+// verified, polling and repeated edits, a v13 ledger read-only, the text rules, the MCP size cut and actions. The
+// timing guard runs on its own, in test/serial/mc-audit-hot.test.ts. All repos, folders, sessions, models, spend rows and exec events in this file are SYNTHETIC; disk figures come
 // from a fake statfs, never the host disk.
 import "./mc-support/no-network.ts";
 import test from "node:test";
@@ -790,36 +790,4 @@ test("align_audit through its MCP handler gives the event loop a turn after ever
   // 7 days of raw exec events are read an hour at a time, twice (polling, then edits), plus the spend slices.
   const minimum = spendSliceCount + 2 * 7 * 24;
   assert.ok(turns >= minimum, `${turns} event loop turns while the audit ran; at least ${minimum} expected`);
-});
-
-test("hot audit of 100,000 spend rows over 90 days and 2,000 sessions finishes in under 3,000 ms", async (t) => {
-  const { db, home } = tmpDb();
-  t.after(() => fs.rmSync(path.dirname(home), { recursive: true, force: true }));
-  db.exec("BEGIN");
-  const ses = db.prepare(`INSERT INTO sessions (session_id, harness, capture_tier, repo_root, git_branch, workstream_id, cwd, status, started_at, last_active_at)
-                          VALUES (?, 'claude-code', 'native', ?, 'main', ?, ?, 'idle', ?, ?)`);
-  for (let s = 0; s < 2000; s++) {
-    const temp = s % 10 === 0;
-    const repo = temp ? null : `/syn/code/repo-${s % 40}`;
-    ses.run(`s-perf-${s}`, repo, temp ? "job@nogit" : `repo-${s % 40}@main`, temp ? `/syn/tmp/job-${s}/w` : repo, NOW - 90 * DAY, NOW);
-  }
-  const ins = db.prepare(`INSERT INTO spend_events (request_key, ts, session_id, harness, provider, model, query_source, input_tokens, output_tokens, cost_micros, pricing_basis, unpriced_reason)
-                          VALUES (?, ?, ?, 'claude-code', 'anthropic', ?, 'main', ?, ?, ?, ?, ?)`);
-  const models = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "synthetic-unknown-model"];
-  for (let i = 0; i < 100_000; i++) {
-    const model = models[i % 4];
-    const unpriced = model === "synthetic-unknown-model";
-    ins.run(`synthetic:perf-${i}`, NOW - Math.floor((i / 100_000) * 90 * DAY) - 1, `s-perf-${i % 2000}`, model, 1000 + (i % 500), 100, unpriced ? null : 1000 + (i % 977), unpriced ? "unpriced" : "estimated", unpriced ? "unknown_model" : null);
-  }
-  db.exec("COMMIT");
-  rebuildRollups(db);
-  db.close();
-  const t0 = performance.now();
-  const r = await audit(home, { window: "90d", sliceYield: true });
-  const ms = performance.now() - t0;
-  console.log(`hot audit over 100,000 synthetic spend rows: ${ms.toFixed(0)} ms (report elapsed_ms ${r.coverage.elapsed_ms})`);
-  assert.ok(ms < 3000, `${ms} ms`);
-  assert.equal(r.totals.sessions, 2000);
-  assert.equal(r.totals.unpriced_requests, 25_000);
-  assert.ok(Math.abs(r.focus.reduce((n, f) => n + f.share_pct, 0) - 100) <= 0.5);
 });
