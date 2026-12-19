@@ -32,7 +32,7 @@ export type ApprovalMethod = "touch_id" | "tty_ed25519" | "remote_token";
 export type RelaxKind = "mission_pass" | "mode_relax" | "boundary_remove" | "action_approve" | "fleet_resume" | "cli_override";
 export type CliOverrideCommand = "mission_enable" | "lane_land_unverified" | "lane_land_locked" | "lane_drop_force" | "clean_caches" | "clean_archive"
   | "update_post_pr" | "audit_post_pr" | "remote_setup" | "failover_auto_on" | "verify_cmd_set" | "supervise_uninstall"
-  | "supervise_rollback_legacy" | "supervise_install_change" | "budget_resume";
+  | "supervise_rollback_legacy" | "supervise_install_change" | "budget_resume" | "watch_auto_heal" | "watch_cancel";
 export interface RelaxRequest { readonly kind: RelaxKind; readonly what: string; readonly statement: string }
 export interface ConfirmedRelax { readonly method: ApprovalMethod; readonly payload: string; readonly signature: string; readonly decided_at: number }
 export type ConfirmRefusal = "not_person" | "not_enrolled" | "unsupported_platform" | "cancelled" | "expired" | "invalid" | "helper_outdated";
@@ -282,6 +282,33 @@ export function newestBoundConfirmation(db: Db, kind: RelaxKind, bound_to: strin
   return r?.confirmation_id ?? null;
 }
 
+/**
+ * newestBoundConfirmation over every row whose bound_to starts with `prefix` (such as "remote_setup:", whatever the
+ * channel): the newest decision of that command, or null. A reader that requires its proof to be this one refuses
+ * an earlier setup written back into a file after the person replaced it with another.
+ */
+export function newestBoundConfirmationWithPrefix(db: Db, kind: RelaxKind, prefix: string): string | null {
+  if (typeof prefix !== "string" || !prefix || prefix.startsWith(REVOKED_PREFIX)) return null;
+  const r = stmt(db,
+    `SELECT confirmation_id FROM human_confirmations WHERE kind = ? AND substr(bound_to, 1, ?) = ? ORDER BY ${NEWEST_DECISION_ORDER} LIMIT 1`,
+  ).get(kind, prefix.length, prefix) as { confirmation_id: string } | undefined;
+  return r?.confirmation_id ?? null;
+}
+
+/**
+ * Revoke every confirmation of `kind` whose bound_to starts with `prefix`, except `keep` (revokeConfirmation for
+ * each, so this process remembers them as revoked). Returns how many. For a command whose newest decision replaces
+ * every earlier one (a new Slack setup), and for turning such a thing off.
+ */
+export function revokeBoundConfirmationsWithPrefix(db: Db, kind: RelaxKind, prefix: string, keep: string | null = null): number {
+  if (typeof prefix !== "string" || !prefix || prefix.startsWith(REVOKED_PREFIX)) return 0;
+  const rows = stmt(db, "SELECT confirmation_id, bound_to FROM human_confirmations WHERE kind = ? AND substr(bound_to, 1, ?) = ?").all(kind, prefix.length, prefix) as
+    { confirmation_id: string; bound_to: string }[];
+  let n = 0;
+  for (const r of rows) if (r.confirmation_id !== keep && revokeConfirmation(db, r.confirmation_id, r.bound_to)) n++;
+  return n;
+}
+
 /** Revoke every confirmation of `kind` spent on `bound_to` (revokeConfirmation for each). Returns how many. */
 export function revokeBoundConfirmations(db: Db, kind: RelaxKind, bound_to: string): number {
   if (typeof bound_to !== "string" || !bound_to || bound_to.startsWith(REVOKED_PREFIX)) return 0;
@@ -384,7 +411,10 @@ export function anyVerifier(...v: (ProofVerifier | null)[]): ProofVerifier {
 
 /**
  * The Windows refusal (B7, D21): no approval key exists there yet. B7's sentence about approving from the phone (align
- * remote) is left out until that command exists (PR 5); every lock that can be set on Windows has an end time
+ * remote) stays left out: the command exists from PR 5 on, but the phone remote runs inside align-d, which does not
+ * run on Windows yet, and `align remote slack setup` needs the approval key, so it is refused there too
+ * (windowsOverrideText). The text must not promise a phone approval until both exist on Windows. Every lock that can
+ * be set on Windows has an end time
  * (align mode and boundary add need --ttl there, agent locks end on their own, and a call or pause-all is refused).
  * So the sentence names the end time every lock has, never a --ttl the person may not have given (an agent's lock).
  */
@@ -450,6 +480,10 @@ const OVERRIDE_LABELS: Readonly<Partial<Record<CliOverrideCommand, string>>> = {
   lane_drop_force: "align lane drop --force",
   verify_cmd_set: "align lane create --verify",
   budget_resume: "align supervise control",
+  remote_setup: "align remote slack setup",
+  failover_auto_on: "align mission failover --auto on",
+  watch_auto_heal: "align watch add --auto-heal",
+  watch_cancel: "align watch cancel",
 };
 
 /** The command a request is for, as the person typed it, for the person-only and needs-your-key sentences. */
