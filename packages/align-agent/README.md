@@ -181,6 +181,7 @@ The same `align` build can keep a local execution ledger and show session briefs
 - Stores its ledger in `~/.align-local` by default (override via `ALIGN_SUPERVISION_HOME`, including when launching your coding app). The CLI and optional stdio MCP command `align supervise mcp-stdio` connect over the user's private Unix socket.
 - Registers local MCP as `align-supervise` in detected Claude Code, Codex, and Antigravity installs alongside any hosted `align` MCP (pass `--no-mcp` to skip). Also registers passive hooks for detected Antigravity and OpenCode installs.
 - Workspace hooks decide stop and hold first, then forward passive observations when the background service is running. Supervision reads supported local transcripts and captures prompts, tool arguments, and results into the local ledger (briefs, execution history, spend, steering provenance, and retention); workspace sync keeps its own sharing rules.
+- **What is waiting on you:** every two minutes the background service asks `claude agents` which Claude Code sessions are blocked, and the brief lists each as waiting on you with what it says it needs (Claude Code's own job record, else the closing ask of its last reply). A session held by a usage or rate limit is listed as that, not as a question. It only reads, and nothing leaves this computer; `ALIGN_BLOCKED_PROBE=0` turns it off.
 
 ### Guardrails, steering, pause, and wake
 
