@@ -1,6 +1,6 @@
 # Goal sessions wire contract (local agent ⇄ hosted server)
 
-Status: v2.4, schema 40 (multi-harness support across 6 coding harnesses, multi-algorithm approval keys, zero-bytes-at-rest `/app/h/<token>` handoff invites, which only owners may send to people outside the workspace unless an owner allows members). Previous milestones: v2.3, 2026-10-31 (allocation: target shares, steering, reallocations; main #29 on v2); v2.2, 2026-10-22 (goal tree fields; in-flight activity); v2.1: directive SSE stream removed; cursor polling only. Source of truth for both halves.
+Status: v2.4, schema 41 (stamps; schema 40: only owners may send handoff invites to people outside the workspace unless an owner allows members; schema 39: multi-harness support across 6 coding harnesses, multi-algorithm approval keys, zero-bytes-at-rest `/app/h/<token>` handoff invites). Previous milestones: v2.3, 2026-10-31 (allocation: target shares, steering, reallocations; main #29 on v2); v2.2, 2026-10-22 (goal tree fields; in-flight activity); v2.1: directive SSE stream removed; cursor polling only. Source of truth for both halves.
 Always on (no flag): `/` (public landing preview) and every `/app*` and `/api/v2/*` path are served in Mode L and when hosted (Teammate Inbox relay routes `/api/v2/v3/*` and `/app/h/<token>` require `ALIGN_V3_RELAY=1`, on by default in Mode L and opt-in when hosted).
 
 ## Conventions
@@ -124,6 +124,23 @@ Omitted origin and legacy rows have null origin. The three suggestion origins us
 epoch, `mine[].last_epoch` gives `{origin}` from the most recent closed epoch if one exists, or null otherwise.
 For workspace owners, `all[]` includes `origin` of the current or most recent closed epoch and `origin_scope` ("current",
 "last", or null when no epoch exists), without the binding's goal or directive.
+
+`POST /api/v2/workspaces/:ws/sessions/:session_key/stamps` (Bearer): idempotent batch, ≤100 stamps, ≤64 KB (schema 41)
+→ req `{ "stamps": [ { "commit": <full SHA>, "patch_id": <git patch id>|null, "epoch_id", "goal_id", "goal_version": int|null, "model": string|null, "at" } ] }`
+→ 200 `{ "accepted": n, "duplicates": n, "refused": [commit] }`. One stamp per session and commit; a repeat changes nothing.
+Any other field in a stamp → 400, and nothing in the batch is stored. `refused` names the commits whose epoch is not this
+session's, whose goal is not that epoch's, whose `at` is before the epoch, at a time the session was not shared or more than 5 minutes in the future, or past 5,000 for one session.
+A commit belongs to the period its turn started in, so `at` may be after that period ended if another period of the session was open then.
+A `goal_version` below the epoch's `goal_version_at_start`, or above both it and the latest version this session has a
+receipt for, is stored as null. The CLI sends stamps only for commits made after the person accepted the notice about them
+on that machine for that workspace; the server can't check that, and treats every stamp alike. `patch_id` is stored only as an HMAC under a key for the workspace.
+A stopped session → `409 sharing_stopped`. A database below schema 41 → `409 stamps_unavailable`; the CLI keeps the stamps
+and asks again after an hour. Another device's session → 404.
+
+`GET /api/v2/workspaces/:ws/stamps?commit=<full SHA>` or `?patch_id=<git patch id>` (cookie or Bearer; exactly one)
+→ 200 `{ "stamps": [ { "goal": { "id", "title" }, "goal_version": int|null, "version_current_at": iso|null, "model"|null, "harness"|null, "evidence_class": "agent_reported" } ] }`,
+newest first: every stamp on a goal the caller can read. `model` and `harness` are null for a reader who can't see the
+goal's activity detail. It names no person, session or commit time. Nothing readable → the same 404 as an unknown commit.
 
 `POST /api/v2/workspaces/:ws/sessions/:session_key/usage` (Bearer): idempotent batch, ≤500 rows, ≤256 KB
 → req `{ "rows": [ UsageRow ] }`

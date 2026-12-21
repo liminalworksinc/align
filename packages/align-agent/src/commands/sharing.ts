@@ -24,6 +24,7 @@ import {
 } from "../share.ts";
 import { RESULTS_PREVIEW, signalsPreview } from "../shared/analysis.ts";
 import { gitInfo, manualShareOrigin } from "../shared/anchors.ts";
+import { answerCommits, COMMITS_LIMITS, COMMITS_OFF, COMMITS_ON, commitsLine, commitsQuestion, commitsUnanswered } from "../shared/commits-notice.ts";
 import { STOP_HOLDS_NO_SHARE } from "../shared/ended.ts";
 import { clean, keptHoldsNote, otherWorkspaceWords, outOfReachWords, stoppedForGoodWords } from "../shared/envelope.ts";
 import { readJson, removeFile, writeJsonAtomic } from "../shared/fsx.ts";
@@ -38,6 +39,7 @@ import {
   out,
   pad,
   parseSessionArgs,
+  personPresent,
   prepare,
   resolveSession,
   shortTime,
@@ -47,6 +49,19 @@ import {
 } from "./common.ts";
 
 const HARNESS_NAME: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex" };
+
+/** Whether a person confirming this share is then asked about commits: never with --yes, and never an agent. */
+const asksCommits = (yes: boolean): boolean => !yes && personPresent();
+
+/** The notice about commits, asked on its own after a person's share went through, once per workspace on this
+ *  computer. Confirming the share never answers it, and no answer leaves it open: nothing is recorded. */
+async function askCommits(ctx: Ctx, ws: { id: string; name: string }, yes: boolean): Promise<void> {
+  if (!asksCommits(yes) || !commitsUnanswered(ctx.home, ws.id)) return;
+  out(COMMITS_LIMITS);
+  const accepted = await confirm(commitsQuestion(ws.name), false);
+  if (!answerCommits(ctx.home, ws.id, accepted)) return;
+  out(accepted ? `${COMMITS_ON} ${ws.name}. \`align data-sharing commits off\` turns it off.` : `${COMMITS_OFF} ${ws.name}. \`align data-sharing commits on\` changes that.`);
+}
 
 async function shareDir(ctx: Ctx, folder: string, wsRef: string | undefined, goalRef: string, yes: boolean, signals = false, pastDays: number | null = null): Promise<void> {
   let ws = resolveWorkspace(ctx.home, wsRef);
@@ -65,6 +80,7 @@ async function shareDir(ctx: Ctx, folder: string, wsRef: string | undefined, goa
   out(`\`::align unshare\` keeps a single session private. Sessions that are already running are not changed${pastDays === null ? "" : ", apart from the past sessions listed below"}.`);
   out("Sent per session: harness, a keyed repo hash, start time, binding epochs, per-request token counts with model, basis and");
   out(`estimated list cost. Never sent: prompts, responses, tool input or output${signals ? "" : ", paths, branch names"}.`);
+  out(commitsLine(ctx.home, ws.id, ws.name, asksCommits(yes)));
   out(signalsPreview(signals));
   out(RESULTS_PREVIEW);
   const prev = matchRule(readRules(ctx.home), dir);
@@ -85,6 +101,7 @@ async function shareDir(ctx: Ctx, folder: string, wsRef: string | undefined, goa
   }
   setRule(ctx.home, { dir, workspace_id: ws.id, workspace_name: ws.name, goal_id: goal ? goal.id : null, goal_title: goal ? goal.title : null, signals });
   out(`New sessions in ${dir} will be shared with ${ws.name}${goal ? ` for "${goal.title}"` : ""}${signals ? ", with work signals" : ""}.`);
+  await askCommits(ctx, ws, yes);
   if (!past?.take.length) return;
   const epochs: string[] = [];
   for (const s of past.take) {
@@ -173,7 +190,7 @@ export async function cmdShare(ctx: Ctx, argv: string[]): Promise<void> {
   const suggested = offered?.goals.some((g) => g.id === goal?.id) ? offered.suggestion.origin : null;
   const origin = suggested ?? manualShareOrigin(ctx.home, session.local_id, ws.id, goal?.id);
   const plan = planShare(ctx, session.local_id, ws, goal, values.alias ?? null, effectiveFrom, origin);
-  out(renderPreview(plan));
+  out(renderPreview(plan, commitsLine(ctx.home, ws.id, ws.name, asksCommits(!!values.yes))));
   out(signalsPreview(!!values.signals));
   out(RESULTS_PREVIEW);
   if (effectiveFrom !== from) out("This session was shared before, so this share counts from now.");
@@ -219,6 +236,7 @@ export async function cmdShare(ctx: Ctx, argv: string[]): Promise<void> {
     return;
   }
   out(`Session ${session.local_id.slice(0, 8)} is ${after?.state === "pending" ? "queued to share (offline; the next sync retries)" : after?.state}.`);
+  await askCommits(ctx, ws, !!values.yes);
 }
 
 export async function cmdRules(ctx: Ctx): Promise<void> {

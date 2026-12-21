@@ -121,7 +121,8 @@ function freshEpochId(ctx: Ctx, wanted: string | null | undefined): string {
   return randomId("ep_");
 }
 
-export function renderPreview(p: SharePlan): string {
+/** `commits`: what this share says about commits (`commitsLine`). */
+export function renderPreview(p: SharePlan, commits: string): string {
   const g = p.goal ? `${p.goal.title} (${p.goal.id}, v${p.goal.version})` : "none (usage counts as unallocated)";
   return [
     "Share preview. Nothing has been uploaded yet.",
@@ -134,6 +135,7 @@ export function renderPreview(p: SharePlan): string {
     `  Repository key (a hash), alias: ${p.put_body.repo_alias ?? "none"}`,
     `  Goal binding recorded from ${p.starts_at}.`,
     `  Usage includes the model, token counts and estimated cost for ${p.rows_now} completed requests, plus new requests as they finish.`,
+    `  ${commits}`,
     "Never sent: prompts, responses, tool input or output, absolute repo path, file contents, transcript text.",
     p.unfinalized_now ? `${p.unfinalized_now} unfinished request rows stay local until they finish.` : "",
   ]
@@ -265,6 +267,7 @@ export function forgetShare(ctx: Ctx, lid: string): void {
   tx(ctx.db, () => {
     ctx.db.prepare("UPDATE requests SET uploaded=0, epoch_id=NULL WHERE local_id=?").run(lid);
     ctx.db.prepare("DELETE FROM epochs WHERE local_id=?").run(lid);
+    ctx.db.prepare("DELETE FROM stamps WHERE local_id=?").run(lid);
     ctx.db.prepare("DELETE FROM shares WHERE local_id=?").run(lid);
     ctx.db.prepare("DELETE FROM notices WHERE local_id=?").run(lid);
     ctx.db.prepare("DELETE FROM outbox WHERE local_id=? AND kind='delete_session'").run(lid);

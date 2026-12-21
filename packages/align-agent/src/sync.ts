@@ -36,6 +36,7 @@ import { endEpochs, ensureSession, epochFor, getSession, recordRootTurn } from "
 import { addNotice, addShareNotice, catchUpOtherBuilds, getShare, renderHot, snapshot, stopOutlivesShare } from "./hot.ts";
 import { clean, otherWorkspaceWords, outOfReachWords, requestShortId } from "./shared/envelope.ts";
 import { refreshSessionBudgets } from "./budgets.ts";
+import { collectStamps, uploadStamps } from "./stamps.ts";
 import { applyShare, bind, endedUnread, endShareRemoved, endShareSignedOutByServer, endShareStoppedByPerson, endSharesIfSignedOut, enqueue, forgetShare, markStopped, notePriorShare, planShare, SHARE_UNREAD_WORDS, sharedBefore, stopSharing, stoppedByPerson } from "./share.ts";
 import { hasWorkspace, loadFeed, loadMe, refreshFeed, refreshMe, resolveGoal, resolveWorkspace } from "./goals.ts";
 import { cancelledBinding, pauseNotice, pollDirectives } from "./directives.ts";
@@ -958,6 +959,16 @@ export async function syncOnce(ctx: Ctx, opts: { tailBudgetMs: number; refreshFe
     } catch {
       /* best effort */
     }
+    // Which goal version each commit was made under (LIM-2510). Receipts go first: the server checks versions by them.
+    try {
+      collectStamps(ctx);
+    } catch (e) {
+      ctx.log(`stamps: this pass recorded none: ${(e as Error).name}`);
+    }
+    res.sent += (await flushOutbox(ctx)).sent;
+    guard();
+    await uploadStamps(ctx).catch((e) => ctx.log(`stamps: not sent this pass: ${(e as Error).name}`));
+    guard();
     res.activity = await uploadActivity(ctx).catch(() => 0);
     guard();
     for (const ws of refresh) await fetchPod(ctx, ws).catch(() => 0);

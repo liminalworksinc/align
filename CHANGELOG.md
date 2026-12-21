@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Added stamps: for each commit a shared session makes, the `align` agent records which goal version it had in context. `align stamp <commit>` answers from this computer, and `align stamp pr` prints one line about the branch to paste into a pull request. A workspace member can look a commit up on the server if they can read the goal (schema 41).
+- Stamps are off until you accept a new notice, for each workspace on each computer. Confirming a share never accepts it. Once a share of yours goes through, Align asks about commits separately, in the terminal or in chat, once for each workspace on each computer. Saying no, or not answering, leaves the share as it is, and `--yes` never answers it. You can also type `::align commits` in a session to read the notice and then `::align commits yes`, or run `align data-sharing commits on` in your terminal. The command refuses an agent, and so does the typed form when a program runs the coding agent (`claude -p`). In Codex, accept in your terminal: Align cannot tell there whether a person is typing. This includes sessions and folders you already share: before you accept, no record of which session made a commit is kept, not even on your computer, and earlier commits are never added. (As before, the CLI keeps the current commit of each shared repository on your computer, to notice changed files. It never sends that.) If you say no, you are not asked again and everything else stays shared as before.
+- Once you accept, sharing a session also sends, for each commit it makes, the commit's ID (SHA), a fingerprint of the change (git patch id, stored only in a keyed form), the goal version the agent had in context, the model and the time. A commit ID can show who wrote the commit to anyone with access to the code. Commit messages, paths, branches and titles are never part of it.
+
 ## 2026-12-18: The teammate relay is on again on the sandbox
 
 - `fly.toml` turns the Teammate Inbox relay back on (`ALIGN_V3_RELAY = "1"`) at schema 40. It was off from 2026-12-15. Handoff invites by email need the sender's approval, and only owners invite people from outside unless an owner allows members.

@@ -16,13 +16,16 @@ const SOURCE = 36;
 const MID_37 = 37;
 const MID_38 = 38;
 const MID_39 = 39;
-const TARGET = 40;
+const MID_40 = 40;
+const TARGET = 41;
 const RELAY_TABLES = ["v3_relay_requests", "v3_relay_sessions", "v3_standing_rules", "v3_transfer_grants"];
 const LIVE_TABLES = ["v3_approval_key_requests", "v3_approval_keys", "v3_delivery_grants", "v3_handoffs", "v3_person_rules",
   "v3_relay_accounts", "v3_relay_decisions", "v3_relay_seq"];
 const M39_TABLES = ["v3_handoff_invites"];
 // Tables intentionally rebuilt/altered by migrations 39 and 40 (all other v2_* tables remain byte-for-byte identical).
 const M39_ALTERED_LEGACY = new Set(["v2_sessions", "v2_workspaces"]);
+// Migration 41 only adds this table, so it is left out when comparing everything older.
+const SINCE_39 = new Set([...M39_ALTERED_LEGACY, "v2_stamps"]);
 
 const hook = registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -122,7 +125,7 @@ async function restore(from, dir, version) {
   return file;
 }
 
-test("populated v36 upgrades 36 -> 37 -> 38 -> 39: additive, repeatable, and recoverable from a backup taken before each step", async () => {
+test("populated v36 upgrades 36 -> 37 -> 38 -> 39 -> 40: additive, repeatable, and recoverable from a backup taken before each step", async () => {
   assert.equal(SCHEMA_VERSION, TARGET);
   assert.deepEqual(HARNESSES, CANONICAL_HARNESSES);
   assert.equal(normalizeHarness("claude"), "claude-code");
@@ -184,9 +187,10 @@ test("populated v36 upgrades 36 -> 37 -> 38 -> 39: additive, repeatable, and rec
         assert.deepEqual(legacySchema(db), schemaAll);
         assert.deepEqual(snapshot(db), beforeAll);
       } else {
-        assert.deepEqual(legacySchema(db, M39_ALTERED_LEGACY), schemaUnchanged);
-        assert.deepEqual(snapshot(db, M39_ALTERED_LEGACY), beforeUnchanged);
-        assert.equal(db.prepare("SELECT members_may_send_handoff_invites FROM v2_workspaces WHERE id='ws_upgrade'").get().members_may_send_handoff_invites, version < TARGET ? 1 : 0);
+        assert.deepEqual(legacySchema(db, SINCE_39), schemaUnchanged);
+        assert.deepEqual(snapshot(db, SINCE_39), beforeUnchanged);
+        assert.equal(query(db, "SELECT name FROM sqlite_schema WHERE name='v2_stamps'").length, version >= TARGET ? 1 : 0);
+        assert.equal(db.prepare("SELECT members_may_send_handoff_invites FROM v2_workspaces WHERE id='ws_upgrade'").get().members_may_send_handoff_invites, version < MID_40 ? 1 : 0);
       }
       const expected = version >= MID_39
         ? [...RELAY_TABLES, ...LIVE_TABLES, ...M39_TABLES].sort()
@@ -214,7 +218,7 @@ test("populated v36 upgrades 36 -> 37 -> 38 -> 39: additive, repeatable, and rec
     closeAppDb();
     verifyUpgrade(MID_37); // startup with schema 37 is a no-op and preserves all rows after reopen
     closeAppDb();
-    // Local mode with explicit ALIGN_V3_RELAY=0 also keeps relay off while stepping 37 -> 38 -> 39 -> 40.
+    // Local mode with explicit ALIGN_V3_RELAY=0 also keeps relay off while stepping 37 -> 38 -> 39 -> 40 -> 41.
     process.env.HOSTED = "";
     process.env.ALIGN_V3_RELAY = "0";
     const at38 = verifyUpgrade(MID_38);
@@ -222,14 +226,18 @@ test("populated v36 upgrades 36 -> 37 -> 38 -> 39: additive, repeatable, and rec
     closeAppDb();
     verifyUpgrade(MID_38); // startup with schema 38 is a no-op
     closeAppDb();
-    // 38 -> 39 -> 40.
+    // 38 -> 39 -> 40 -> 41.
     verifyUpgrade(MID_39);
     closeAppDb();
     verifyUpgrade(MID_39); // startup with schema 39 is a no-op
     closeAppDb();
+    verifyUpgrade(MID_40);
+    closeAppDb();
+    verifyUpgrade(MID_40); // startup with schema 40 is a no-op
+    closeAppDb();
     verifyUpgrade(TARGET);
     closeAppDb();
-    verifyUpgrade(TARGET); // startup with schema 40 is a no-op
+    verifyUpgrade(TARGET); // startup with schema 41 is a no-op
     closeAppDb();
     // A lower ceiling refuses the newer file and leaves it as it is.
     process.env.ALIGN_SCHEMA_MAX = String(MID_38);
@@ -284,8 +292,8 @@ test("populated v36 upgrades 36 -> 37 -> 38 -> 39: additive, repeatable, and rec
     migrate();
     const localDefaultDb = openDb().domain;
     verifyDb(localDefaultDb, TARGET);
-    assert.deepEqual(legacySchema(localDefaultDb, M39_ALTERED_LEGACY), schemaUnchanged);
-    assert.deepEqual(snapshot(localDefaultDb, M39_ALTERED_LEGACY), beforeUnchanged);
+    assert.deepEqual(legacySchema(localDefaultDb, SINCE_39), schemaUnchanged);
+    assert.deepEqual(snapshot(localDefaultDb, SINCE_39), beforeUnchanged);
     assert.deepEqual(relayTables(localDefaultDb), [...RELAY_TABLES, ...LIVE_TABLES, ...M39_TABLES].sort());
   } finally {
     closeAppDb();
@@ -469,7 +477,7 @@ test("migration 40 makes inviting outsiders an owner's choice in every workspace
     const rest = () => query(db, "SELECT * FROM v2_workspaces ORDER BY id").map((r) => ({ ...r, members_may_send_handoff_invites: null }));
     assert.deepEqual(setting(), [{ id: "ws_off", on_: 0 }, { id: "ws_upgrade", on_: 1 }]);
     const before = rest();
-    db.exec(MIGRATIONS[TARGET - 1]);
+    db.exec(MIGRATIONS[MID_40 - 1]);
     assert.deepEqual(setting(), [{ id: "ws_off", on_: 0 }, { id: "ws_upgrade", on_: 0 }]);
     assert.deepEqual(rest(), before);
     db.exec("INSERT INTO v2_workspaces(id,name,created_by,created_at) VALUES ('ws_new','New','owner','2001-01-01')");

@@ -89,7 +89,7 @@ describe("re-invite: a workspace given back to this device at an invite (owner d
 
     // Shared again in the session: the same device, no new pairing; Side Co's share untouched.
     prompt(t, A.sid, "::align share", A.cwd);
-    assert.equal(prompt(t, A.sid, "::align share confirm", A.cwd).reason, 'Align: sharing requested toward "Ship the v2 onboarding flow". The next sync asks the Align server for it (within a few seconds); once it is shared, your next prompt carries the goal.');
+    assert.equal(prompt(t, A.sid, "::align share confirm", A.cwd).reason.split("\n\n")[0], 'Align: sharing requested toward "Ship the v2 onboarding flow". The next sync asks the Align server for it (within a few seconds); once it is shared, your next prompt carries the goal.');
     assert.equal((await runCli(t, ["sync"])).code, 0);
     const list = await sessionsJson(t);
     assert.equal(list.find((s) => s.native_id === A.sid)?.shared, "shared (Acme)");
