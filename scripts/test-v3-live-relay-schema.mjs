@@ -117,7 +117,7 @@ const deliver = (id) => exec("UPDATE v3_handoffs SET state='deliverable', payloa
 const state = (id) => row("SELECT state, payload FROM v3_handoffs WHERE id=?", id);
 
 test("relay and schema ceiling defaults are mode-aware, explicit flags win, and typos fail closed", () => {
-  assert.equal(SCHEMA_VERSION, 41);
+  assert.equal(SCHEMA_VERSION, 42);
   assert.equal(STABLE_SCHEMA_VERSION, 36);
   assert.equal(policy.LIVE_RELAY_SCHEMA, 39);
   assert.equal(row("PRAGMA user_version").user_version, SCHEMA_VERSION);

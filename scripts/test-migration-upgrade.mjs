@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Disposable schema 36 -> 37 -> 38 -> 39 -> 40, with a WAL-aware backup before each step and a cold restore from each.
+// Disposable schema 36 -> 37 -> 38 -> 39 -> 40 -> 41 -> 42, with a WAL-aware backup before each step and a cold restore from each.
 // No server, account, or hosted volume. Each step is the production migrate() under an explicit ALIGN_SCHEMA_MAX.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -17,15 +17,18 @@ const MID_37 = 37;
 const MID_38 = 38;
 const MID_39 = 39;
 const MID_40 = 40;
-const TARGET = 41;
+const MID_41 = 41;
+const TARGET = 42;
 const RELAY_TABLES = ["v3_relay_requests", "v3_relay_sessions", "v3_standing_rules", "v3_transfer_grants"];
 const LIVE_TABLES = ["v3_approval_key_requests", "v3_approval_keys", "v3_delivery_grants", "v3_handoffs", "v3_person_rules",
   "v3_relay_accounts", "v3_relay_decisions", "v3_relay_seq"];
 const M39_TABLES = ["v3_handoff_invites"];
 // Tables intentionally rebuilt/altered by migrations 39 and 40 (all other v2_* tables remain byte-for-byte identical).
 const M39_ALTERED_LEGACY = new Set(["v2_sessions", "v2_workspaces"]);
-// Migration 41 only adds this table, so it is left out when comparing everything older.
-const SINCE_39 = new Set([...M39_ALTERED_LEGACY, "v2_stamps"]);
+// Migration 41 only adds this table, and migration 42 only adds this trigger on v2_events, so they are left out when
+// comparing everything older.
+const M42_TRIGGER = "v2_events_attribution_guard";
+const SINCE_39 = new Set([...M39_ALTERED_LEGACY, "v2_stamps", M42_TRIGGER]);
 
 const hook = registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -38,7 +41,8 @@ const hook = registerHooks({
   },
 });
 const { dbFile, defaultSchemaMax, migrate, openDb } = await import("../lib/v2/db.ts");
-const { CANONICAL_HARNESSES, HARNESSES, SCHEMA_VERSION, STABLE_SCHEMA_VERSION, normalizeHarness } = await import("../lib/v2/core.mts");
+const { CANONICAL_HARNESSES, HARNESSES, SCHEMA_VERSION, STABLE_SCHEMA_VERSION, eventActor, normalizeHarness, purgeWorkspace } = await import("../lib/v2/core.mts");
+const { pseudonymise } = await import("../lib/v2/retention-core.mts");
 const { isV3LiveRelayOn } = await import("../lib/v2/v3-relay-policy.mts");
 hook.deregister();
 
@@ -56,7 +60,7 @@ function verifyDb(db, version) {
 }
 function legacySchema(db, exclude = new Set()) {
   return query(db, "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE tbl_name NOT GLOB 'v3_*' ORDER BY name")
-    .filter(row => !exclude.has(row.tbl_name));
+    .filter(row => !exclude.has(row.tbl_name) && !exclude.has(row.name));
 }
 function schemaOf(db, tables) {
   return query(db, `SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE tbl_name IN (${tables.map(t => `'${t}'`).join(",")}) ORDER BY name`);
@@ -125,7 +129,7 @@ async function restore(from, dir, version) {
   return file;
 }
 
-test("populated v36 upgrades 36 -> 37 -> 38 -> 39 -> 40: additive, repeatable, and recoverable from a backup taken before each step", async () => {
+test("populated v36 upgrades 36 -> 37 -> 38 -> 39 -> 40 -> 41 -> 42: additive, repeatable, and recoverable from a backup taken before each step", async () => {
   assert.equal(SCHEMA_VERSION, TARGET);
   assert.deepEqual(HARNESSES, CANONICAL_HARNESSES);
   assert.equal(normalizeHarness("claude"), "claude-code");
@@ -189,7 +193,8 @@ test("populated v36 upgrades 36 -> 37 -> 38 -> 39 -> 40: additive, repeatable, a
       } else {
         assert.deepEqual(legacySchema(db, SINCE_39), schemaUnchanged);
         assert.deepEqual(snapshot(db, SINCE_39), beforeUnchanged);
-        assert.equal(query(db, "SELECT name FROM sqlite_schema WHERE name='v2_stamps'").length, version >= TARGET ? 1 : 0);
+        assert.equal(query(db, "SELECT name FROM sqlite_schema WHERE name='v2_stamps'").length, version >= MID_41 ? 1 : 0);
+        assert.equal(query(db, `SELECT name FROM sqlite_schema WHERE type='trigger' AND name='${M42_TRIGGER}'`).length, version >= TARGET ? 1 : 0);
         assert.equal(db.prepare("SELECT members_may_send_handoff_invites FROM v2_workspaces WHERE id='ws_upgrade'").get().members_may_send_handoff_invites, version < MID_40 ? 1 : 0);
       }
       const expected = version >= MID_39
@@ -212,13 +217,13 @@ test("populated v36 upgrades 36 -> 37 -> 38 -> 39 -> 40: additive, repeatable, a
     // Hosted default startup stays on the stable schema (36) with relay off.
     verifyUpgrade(undefined, SOURCE);
     closeAppDb();
-    // Stepping 36 -> 37 -> 38 -> 39 -> 40 under explicit ALIGN_SCHEMA_MAX keeps relay off when ALIGN_V3_RELAY is unset (hosted) or "0" (local).
+    // Stepping 36 -> 37 -> 38 -> 39 -> 40 -> 41 -> 42 under explicit ALIGN_SCHEMA_MAX keeps relay off when ALIGN_V3_RELAY is unset (hosted) or "0" (local).
     const at37 = verifyUpgrade(MID_37);
     await backup(at37, backup37);
     closeAppDb();
     verifyUpgrade(MID_37); // startup with schema 37 is a no-op and preserves all rows after reopen
     closeAppDb();
-    // Local mode with explicit ALIGN_V3_RELAY=0 also keeps relay off while stepping 37 -> 38 -> 39 -> 40 -> 41.
+    // Local mode with explicit ALIGN_V3_RELAY=0 also keeps relay off while stepping 37 -> 38 -> 39 -> 40 -> 41 -> 42.
     process.env.HOSTED = "";
     process.env.ALIGN_V3_RELAY = "0";
     const at38 = verifyUpgrade(MID_38);
@@ -226,7 +231,7 @@ test("populated v36 upgrades 36 -> 37 -> 38 -> 39 -> 40: additive, repeatable, a
     closeAppDb();
     verifyUpgrade(MID_38); // startup with schema 38 is a no-op
     closeAppDb();
-    // 38 -> 39 -> 40 -> 41.
+    // 38 -> 39 -> 40 -> 41 -> 42.
     verifyUpgrade(MID_39);
     closeAppDb();
     verifyUpgrade(MID_39); // startup with schema 39 is a no-op
@@ -235,9 +240,13 @@ test("populated v36 upgrades 36 -> 37 -> 38 -> 39 -> 40: additive, repeatable, a
     closeAppDb();
     verifyUpgrade(MID_40); // startup with schema 40 is a no-op
     closeAppDb();
+    verifyUpgrade(MID_41);
+    closeAppDb();
+    verifyUpgrade(MID_41); // startup with schema 41 is a no-op
+    closeAppDb();
     verifyUpgrade(TARGET);
     closeAppDb();
-    verifyUpgrade(TARGET); // startup with schema 41 is a no-op
+    verifyUpgrade(TARGET); // startup with schema 42 is a no-op
     closeAppDb();
     // A lower ceiling refuses the newer file and leaves it as it is.
     process.env.ALIGN_SCHEMA_MAX = String(MID_38);
@@ -246,7 +255,7 @@ test("populated v36 upgrades 36 -> 37 -> 38 -> 39 -> 40: additive, repeatable, a
     const untouched = new DatabaseSync(original, { readOnly: true });
     try { verifyDb(untouched, TARGET); } finally { untouched.close(); }
 
-    // Restore the backup taken before 39: schema 38 again, runs at 38, and can step 38 -> 40 again.
+    // Restore the backup taken before 39: schema 38 again, runs at 38, and can step 38 -> 42 again.
     const restored38 = await restore(backup38, join(dir, "restored38"), MID_38);
     const cold38 = new DatabaseSync(restored38, { readOnly: true });
     try {
@@ -260,7 +269,7 @@ test("populated v36 upgrades 36 -> 37 -> 38 -> 39 -> 40: additive, repeatable, a
     verifyUpgrade(TARGET);
     closeAppDb();
 
-    // Restore the backup taken before 38: schema 37 again, runs at 37, and can step 37 -> 38 -> 40 again.
+    // Restore the backup taken before 38: schema 37 again, runs at 37, and can step 37 -> 38 -> 42 again.
     const restored37 = await restore(backup37, join(dir, "restored37"), MID_37);
     const cold37 = new DatabaseSync(restored37, { readOnly: true });
     try {
@@ -276,7 +285,7 @@ test("populated v36 upgrades 36 -> 37 -> 38 -> 39 -> 40: additive, repeatable, a
     verifyUpgrade(TARGET);
     closeAppDb();
 
-    // Restore the backup taken before 37: schema 36 again; local mode default (ALIGN_SCHEMA_MAX and ALIGN_V3_RELAY unset) upgrades 36 -> 40 directly.
+    // Restore the backup taken before 37: schema 36 again; local mode default (ALIGN_SCHEMA_MAX and ALIGN_V3_RELAY unset) upgrades 36 -> 42 directly.
     const restored36 = await restore(backup36, join(dir, "restored36"), SOURCE);
     const cold36 = new DatabaseSync(restored36, { readOnly: true });
     try {
@@ -483,6 +492,66 @@ test("migration 40 makes inviting outsiders an owner's choice in every workspace
     db.exec("INSERT INTO v2_workspaces(id,name,created_by,created_at) VALUES ('ws_new','New','owner','2001-01-01')");
     assert.equal(setting().find((w) => w.id === "ws_new").on_, 0);
     assert.throws(() => db.exec("UPDATE v2_workspaces SET members_may_send_handoff_invites = 2"), /CHECK/);
+    assert.deepEqual(query(db, "PRAGMA foreign_key_check"), []);
+  } finally { db.close(); }
+});
+
+test("migration 42: an event keeps its workspace and actor, except when the server forgets a person or purges a workspace", () => {
+  const db = new DatabaseSync(":memory:");
+  const sql = {
+    run: (q, ...p) => Number(db.prepare(q).run(...p).changes),
+    get: (q, ...p) => db.prepare(q).get(...p),
+    all: (q, ...p) => db.prepare(q).all(...p),
+  };
+  const refused = /v2_events attribution is immutable/;
+  const SECRET = "attribution-guard-test-data";
+  try {
+    seed36(db);
+    for (const step of MIGRATIONS.slice(SOURCE, MID_41)) db.exec(step);
+    db.exec("INSERT INTO v2_workspaces(id,name,created_by,created_at) VALUES ('ws_other','Other','owner','2001-01-01')");
+    const add = (ws, actor) => Number(db.prepare("INSERT INTO v2_events(name,ws_id,actor,at) VALUES ('fixture_event',?,?,'2001-01-01')").run(ws, actor).lastInsertRowid);
+    // Before migration 42 nothing stops a rewrite.
+    const early = add("ws_upgrade", "actor_a");
+    db.prepare("UPDATE v2_events SET actor = 'actor_b' WHERE id = ?").run(early);
+    db.exec(MIGRATIONS[TARGET - 1]);
+
+    const one = add("ws_upgrade", "actor_a");
+    const event = (id) => ({ ...db.prepare("SELECT ws_id, actor, name FROM v2_events WHERE id = ?").get(id) });
+    // A new actor, or moving an event to another real workspace, a missing one, or no workspace, is refused.
+    assert.throws(() => db.prepare("UPDATE v2_events SET actor = 'actor_b' WHERE id = ?").run(one), refused);
+    assert.throws(() => db.prepare("UPDATE v2_events SET ws_id = 'ws_other' WHERE id = ?").run(one), refused);
+    assert.throws(() => db.prepare("UPDATE v2_events SET ws_id = 'ws_missing' WHERE id = ?").run(one), refused);
+    assert.throws(() => db.prepare("UPDATE v2_events SET ws_id = NULL WHERE id = ?").run(one), refused);
+    // A wsx_ id must be 24 lowercase base32 characters and name no workspace.
+    for (const bad of ["wsx_" + "a".repeat(23), "wsx_" + "a".repeat(25), "wsx_" + "A".repeat(24), "wsx_" + "1".repeat(24), "wsy_" + "a".repeat(24)]) {
+      assert.throws(() => db.prepare("UPDATE v2_events SET ws_id = ? WHERE id = ?").run(bad, one), refused, bad);
+    }
+    db.exec(`INSERT INTO v2_workspaces(id,name,created_by,created_at) VALUES ('wsx_${"b".repeat(24)}','Taken','owner','2001-01-01')`);
+    assert.throws(() => db.prepare("UPDATE v2_events SET ws_id = ? WHERE id = ?").run("wsx_" + "b".repeat(24), one), refused);
+    // A refused statement changes nothing, even in rows the guard allows.
+    const two = add("ws_upgrade", "actor_c");
+    assert.throws(() => db.exec("UPDATE v2_events SET actor = 'actor_z' WHERE ws_id = 'ws_upgrade'"), refused);
+    assert.deepEqual([event(one).actor, event(two).actor], ["actor_a", "actor_c"]);
+    // An update that leaves attribution as it is passes; the other columns stay under migration 10's append-only guard.
+    assert.equal(sql.run("UPDATE v2_events SET actor = actor, ws_id = ws_id WHERE id = ?", one), 1);
+    assert.throws(() => db.prepare("UPDATE v2_events SET name = 'renamed' WHERE id = ?").run(one), /v2_events is append-only/);
+
+    // Forgetting a person (lib/v2/retention-core.mts) clears the actor of their events in that workspace.
+    const personal = add("ws_upgrade", eventActor(SECRET, "peer"));
+    db.exec("INSERT INTO v2_former_members (ws_id, user_id, n, removed_at) VALUES ('ws_upgrade', 'peer', 1, '2001-01-02')");
+    db.exec("DELETE FROM v2_members WHERE ws_id = 'ws_upgrade' AND user_id = 'peer'");
+    pseudonymise(sql, "ws_upgrade", "peer", "2001-01-03", SECRET);
+    assert.equal(event(personal).actor, null);
+    // Once cleared, an actor can't be put back.
+    assert.throws(() => db.prepare("UPDATE v2_events SET actor = 'actor_a' WHERE id = ?").run(personal), refused);
+
+    // Purging a workspace (lib/v2/core.mts) keeps its events under one fresh wsx_ id, which then can't move again.
+    assert.equal(purgeWorkspace(sql, "ws_upgrade"), true);
+    const moved = [...new Set([one, two, personal].map((id) => event(id).ws_id))];
+    assert.equal(moved.length, 1);
+    assert.match(moved[0], /^wsx_[a-z2-7]{24}$/);
+    assert.equal(event(one).actor, "actor_a");
+    assert.throws(() => db.prepare("UPDATE v2_events SET ws_id = ? WHERE id = ?").run("wsx_" + "c".repeat(24), one), refused);
     assert.deepEqual(query(db, "PRAGMA foreign_key_check"), []);
   } finally { db.close(); }
 });

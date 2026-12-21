@@ -221,6 +221,6 @@ test("a database below the stamps schema says so, and a lookup there answers as 
     await assert.rejects(send([stamp("a", { epoch_id: "ep_low" })], "i".repeat(43)), (e) => e.status === 409 && e.code === "stamps_unavailable");
     missing("owner", { commit: sha("a") });
   } finally {
-    db.exec("PRAGMA user_version = 41");
+    db.exec("PRAGMA user_version = 42");
   }
 });
