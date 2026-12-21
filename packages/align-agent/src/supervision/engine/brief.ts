@@ -376,7 +376,7 @@ function pendingDeliveries(db: Db, f: Filter | undefined) {
     where.push(`(to_session_id IN (SELECT session_id FROM sessions WHERE 1 = 1${w.sql}) OR to_workstream_id IN (SELECT workstream_id FROM sessions WHERE 1 = 1${w.sql}))`);
     args.push(...w.args, ...w.args);
   }
-  const rows = stmt(db, `SELECT message_id, to_session_id, to_workstream_id, mode, priority, round_num, created_at, expires_at, body FROM mailbox_messages WHERE ${where.join(" AND ")} ORDER BY created_at DESC LIMIT ${LIMITS.deliveries}`)
+  const rows = stmt(db, `SELECT message_id, to_session_id, to_workstream_id, mode, priority, round_num, created_at, expires_at, body, origin FROM mailbox_messages WHERE ${where.join(" AND ")} ORDER BY created_at DESC LIMIT ${LIMITS.deliveries}`)
     .all(...args) as any[];
   return rows.map((r) => ({
     message_id: r.message_id,
@@ -387,7 +387,10 @@ function pendingDeliveries(db: Db, f: Filter | undefined) {
     round: r.round_num,
     created_at: iso(r.created_at),
     expires_at: iso(r.expires_at),
-    body_preview: String(r.body).slice(0, 120),
+    // A message one agent session wrote for another (D36) is agent text: it reaches the model only inside an envelope.
+    ...(r.origin === "agent_peer"
+      ? { from_agent_session: true, body_preview: untrusted("agent session", String(r.body).slice(0, 120)) }
+      : { body_preview: String(r.body).slice(0, 120) }),
   }));
 }
 

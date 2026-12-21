@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { scrubPrefix } from "../scrub.ts";
-import { gitDirFor, resolveRepo } from "../workstream.ts";
+import { gitCommonDirFor, gitDirFor, resolveRepo } from "../workstream.ts";
 import { gitSubcommands, segments, stripHeredocs, tokens } from "./commands.ts";
 
 export const OUTCOME_MAX = 240;
@@ -92,12 +92,9 @@ export function headCommit(dir: string | null, at: number): Milestone | null {
     const { repo_root } = resolveRepo(dir, at);
     const gitDir = repo_root ? gitDirFor(repo_root) : null;
     if (!gitDir) return null;
-    let common = gitDir;
-    try {
-      common = path.resolve(gitDir, fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim());
-    } catch {
-      /* not a linked worktree */
-    }
+    // A missing common dir means no object or packed ref could be read either, so the answer was null before too.
+    const common = gitCommonDirFor(repo_root);
+    if (!common) return null;
     const head = fs.readFileSync(path.join(gitDir, "HEAD"), "utf8").trim();
     const ref = /^ref:\s*(\S+)$/.exec(head)?.[1] ?? null;
     let sha = ref ? null : /^[0-9a-f]{40}$/.test(head) ? head : null;

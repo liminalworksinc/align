@@ -12,6 +12,7 @@ import {
   inlineRunner, mergeScanResults, scanFile, settleScanRows, splitBySize, workerRunner, type ScanFile, type ScanResult, type ScanRunner,
 } from "../../src/supervision/engine/audit-scan.ts";
 import { AUDIT_DELTA_BUDGET_MS, runAudit } from "../../src/supervision/engine/audit.ts";
+import { rebuildRollups } from "../../src/supervision/engine/rollup.ts";
 import { platformAdapter } from "../../src/supervision/platform/os.ts";
 import { Tailer } from "../../src/supervision/workers/tailer.ts";
 import { transcriptPatterns, zstdAvailable, type ParserState } from "../../src/supervision/workers/transcripts.ts";
@@ -70,6 +71,8 @@ test("a partly read file resumes from tail_files.offset with state_json: only th
 
   db.prepare(`INSERT INTO spend_events (request_key, ts, session_id, harness, provider, model, query_source, cost_micros, pricing_basis)
               VALUES ('claude-code:req_3', ?, ?, 'claude-code', 'anthropic', 'claude-sonnet-5-5', 'main', 1, 'estimated')`).run(NOW - 20 * 60_000, sid);
+  // 20 minutes ago can be yesterday (UTC), whose spend the audit reads from the day rollups.
+  rebuildRollups(db);
   const again = settleScanRows(db, scan, WIN, NOW);
   assert.deepEqual(again.map((r) => r.request_key), ["claude-code:req_4"]);
 

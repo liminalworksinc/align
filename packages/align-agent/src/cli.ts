@@ -40,7 +40,7 @@ const TOP_LEVEL_V3_COMMANDS = new Set([
 
 const ASK_HELP_LINES = [
   "  align ask <email> [--change | --message] [--workspace <name|id>] [--files <path>...] <summary>",
-  "                               create a zero-bytes-at-rest shareable handoff link (/app/h/<token>)",
+  "                               create a zero-bytes-at-rest shareable link for a person (/app/h/<token>)",
 ].join("\n");
 
 const SHARE_CARD_HELP_LINES = [
@@ -105,8 +105,9 @@ export async function main(argv: string[]): Promise<void> {
     if (code) process.exitCode = code;
     return;
   }
-  // Mission Control commands (align audit, clean, mission, focus) keep their state in the supervision directory and,
-  // like the v3 commands below, never create ALIGN_HOME. The registry module is tiny; each command loads on use.
+  // Mission Control commands (align audit, clean, mission, handoff, focus) keep their state in the supervision
+  // directory and, like the v3 commands below, never create ALIGN_HOME. The registry module is tiny; each command
+  // loads on use.
   const { MC_COMMANDS } = await import("./supervision/mc-cli.ts");
   // Plain audit retains the session report. Spending and mission filters select the local ledger.
   const spendAudit = cmd === "audit" && rest.some((arg) => /^(?:--spend|--cold|--pr-receipt|--rubric|--(?:window|mission)(?:=.*)?)$/.test(arg));

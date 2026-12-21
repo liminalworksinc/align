@@ -604,6 +604,7 @@ CREATE TABLE IF NOT EXISTS dispatches (
   requested_model TEXT,
   from_harness TEXT,
   from_cwd TEXT,
+  from_session_id TEXT,                              -- the caller's own session when Align could tell (PR 2)
   rung TEXT NOT NULL CHECK (rung IN ('mailbox','wake','spawn','deferred')),
   state TEXT NOT NULL CHECK (state IN ('queued','delivered','spawning','spawned','spawn_failed','spawn_deferred','linked')),
   message_id TEXT,
@@ -619,6 +620,11 @@ CREATE TABLE IF NOT EXISTS dispatches (
 );
 CREATE INDEX IF NOT EXISTS dispatches_mission ON dispatches(mission_id, created_at);
 CREATE INDEX IF NOT EXISTS dispatches_open ON dispatches(state, created_at) WHERE state IN ('queued','spawning','spawned');
+-- The dispatch tick reads these every 2 s (engine/dispatch.ts deliverDeferred, checkModels): only the rows still
+-- waiting, never the whole table of past dispatches.
+CREATE INDEX IF NOT EXISTS dispatches_deferred ON dispatches(created_at, dispatch_id) WHERE state = 'spawn_deferred';
+CREATE INDEX IF NOT EXISTS dispatches_model_check ON dispatches(created_at)
+  WHERE observed_model IS NULL AND (requested_model IS NOT NULL OR requested_tier IS NOT NULL);
 
 CREATE TABLE IF NOT EXISTS remote_tokens (
   token_hash TEXT PRIMARY KEY,                       -- sha256 hex of the token; the token itself is never stored
@@ -697,6 +703,12 @@ export const ADDED_COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "sessions", column: "proof_gate_retries", ddl: "ALTER TABLE sessions ADD COLUMN proof_gate_retries INTEGER NOT NULL DEFAULT 0" },
   { table: "sessions", column: "proof_gate_state", ddl: "ALTER TABLE sessions ADD COLUMN proof_gate_state TEXT" },
   { table: "sessions", column: "proof_gate_at", ddl: "ALTER TABLE sessions ADD COLUMN proof_gate_at INTEGER" },
+  // v14, added by PR 2 (D12, additive): a v14 ledger made before it gets the column too.
+  { table: "dispatches", column: "from_session_id", ddl: "ALTER TABLE dispatches ADD COLUMN from_session_id TEXT" },
+  // v14, added by PR 2 (D12, additive): the harness and folder of an agent peer message's sender, so senders Align could
+  // not tell by session are rate limited apart by these (engine/dispatch.ts peerMessagesSent), like their dispatches.
+  { table: "mailbox_messages", column: "from_harness", ddl: "ALTER TABLE mailbox_messages ADD COLUMN from_harness TEXT" },
+  { table: "mailbox_messages", column: "from_cwd", ddl: "ALTER TABLE mailbox_messages ADD COLUMN from_cwd TEXT" },
 ];
 
 /** Indexes over added columns; created after the migration so older databases get them too. */

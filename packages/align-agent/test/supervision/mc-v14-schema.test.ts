@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { hasTable, openDb, openDbReadOnly, type Db } from "../../src/supervision/db/open.ts";
 import { SCHEMA_VERSION } from "../../src/supervision/db/schema.ts";
 import { pruneMissionControl, pruneStale, sweep } from "../../src/supervision/engine/compactor.ts";
+import { DEFERRED_PAGE_SQL, MODEL_CHECK_SQL, registerCallerFolder } from "../../src/supervision/engine/dispatch.ts";
 import { MC_T0 as T0, missionIdFor, seedEvent, seedMission, seedPendingSend, seedSession } from "./mc-support/fixtures.ts";
 import { tmpDir } from "./helpers.ts";
 
@@ -20,7 +21,7 @@ const NEW_COLUMNS: [string, string][] = [
   ["sessions", "mission_id"], ["sessions", "compaction_count"], ["sessions", "pr_number"], ["sessions", "ticket_id"],
   ["sessions", "transcript_bytes"], ["sessions", "pause_origin"], ["sessions", "paused_by"], ["mailbox_messages", "origin"],
   ["sessions", "handoff_sha"], ["sessions", "handoff_at"], ["sessions", "proof_gate_retries"], ["sessions", "proof_gate_state"],
-  ["sessions", "proof_gate_at"],
+  ["sessions", "proof_gate_at"], ["mailbox_messages", "from_harness"], ["mailbox_messages", "from_cwd"],
 ];
 const POST_MIGRATION_INDEXES = ["sessions_by_mission", "spans_thrash", "ev_control_err", "mailbox_peer_rate"];
 
@@ -78,7 +79,7 @@ test("a fresh database has every v14 table, column and index, the fleet_state se
   const db = openDb(file);
   assert.equal(SCHEMA_VERSION, 14);
   assert.equal(NEW_TABLES.length, 14);
-  assert.equal(NEW_COLUMNS.length, 17);
+  assert.equal(NEW_COLUMNS.length, 19);
   for (const t of NEW_TABLES) assert.ok(hasTable(db, t), t);
   for (const [t, c] of NEW_COLUMNS) assert.ok(columns(db, t).includes(c), `${t}.${c}`);
   for (const i of POST_MIGRATION_INDEXES) assert.ok(indexes(db).includes(i), i);
@@ -94,6 +95,48 @@ test("a fresh database has every v14 table, column and index, the fleet_state se
   const again = openDb(file);
   assert.equal((again.prepare("SELECT COUNT(*) AS n FROM fleet_state").get() as { n: number }).n, 1);
   again.close();
+});
+
+test("the dispatch tick's deferred and model-check reads search partial indexes, never scan every past dispatch", () => {
+  const file = tmpFile();
+  const db = openDb(file);
+  registerCallerFolder(db);
+  const plan = (sql: string, params: number): string[] =>
+    (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...Array<number>(params).fill(0)) as { detail: string }[]).map((r) => r.detail);
+  const deferred = plan(DEFERRED_PAGE_SQL, 5);
+  assert.ok(deferred.some((d) => /^SEARCH d USING INDEX dispatches_deferred\b/.test(d)), deferred.join("\n"));
+  assert.ok(!deferred.some((d) => /^SCAN d\b|TEMP B-TREE/.test(d)), deferred.join("\n"));
+  const models = plan(MODEL_CHECK_SQL, 1);
+  assert.ok(models.some((d) => /^SEARCH d USING INDEX dispatches_model_check\b/.test(d)), models.join("\n"));
+  assert.ok(!models.some((d) => /^SCAN d\b|TEMP B-TREE/.test(d)), models.join("\n"));
+  // The deferred-task rate limit (dispatch.ts) reads through the same index.
+  const rate = plan("SELECT COUNT(*) AS n FROM dispatches WHERE state = 'spawn_deferred' AND created_at > ? AND from_session_id = ?", 2);
+  assert.ok(rate.some((d) => d.includes("dispatches_deferred")), rate.join("\n"));
+  db.close();
+  // A v14 database made before these indexes gets them on its next open.
+  const raw = new DatabaseSync(file);
+  raw.exec("DROP INDEX dispatches_deferred; DROP INDEX dispatches_model_check;");
+  raw.close();
+  const again = openDb(file);
+  for (const i of ["dispatches_deferred", "dispatches_model_check"]) assert.ok(indexes(again).includes(i), i);
+  again.close();
+});
+
+test("a v14 ledger made before dispatches.from_session_id gains the column on open, rows kept (additive, D12)", () => {
+  const file = tmpFile();
+  const first = openDb(file);
+  insert(first, "dispatches", valid.dispatch({ dispatch_id: "dp_00000000000000a1", from_harness: "codex", from_cwd: "/synthetic/relay-refactor" }));
+  first.close();
+  const raw = new DatabaseSync(file);
+  raw.exec("ALTER TABLE dispatches DROP COLUMN from_session_id");
+  assert.ok(!columns(raw, "dispatches").includes("from_session_id"));
+  raw.close();
+  const db = openDb(file);
+  assert.ok(columns(db, "dispatches").includes("from_session_id"));
+  assert.equal(version(db), "14", "still version 14");
+  const row = db.prepare("SELECT dispatch_id, from_harness, from_session_id FROM dispatches").get() as object;
+  assert.deepEqual({ ...row }, { dispatch_id: "dp_00000000000000a1", from_harness: "codex", from_session_id: null });
+  db.close();
 });
 
 test("a v13 database upgrades in place: rows kept, v14 objects added, and a third open changes nothing", () => {
@@ -422,7 +465,7 @@ test("pruneMissionControl: old person proofs go unless a proof column still name
 test("pruneStale keeps its return shape, and the 30-second sweep runs pruneMissionControl beside it", () => {
   const db = openDb(tmpFile());
   assert.deepEqual(Object.keys(pruneStale(db, T0)), ["open_calls", "watermarks", "mcp_clients"]);
-  assert.deepEqual(Object.keys(pruneMissionControl(db, T0)), ["audit_snapshots", "scope_modes", "notifications", "watches", "human_confirmations"]);
+  assert.deepEqual(Object.keys(pruneMissionControl(db, T0)), ["audit_snapshots", "scope_modes", "notifications", "watches", "human_confirmations", "dispatches"]);
   insert(db, "notifications", valid.notification({ notif_id: "nt_sweep", status: "sent", created_at: T0 - 31 * DAY }));
   insert(db, "audit_snapshots", valid.snapshot({ snapshot_id: "au_sweep", window_key: "24h", created_at: T0 - 31 * DAY }));
   assert.deepEqual(Object.keys(sweep(db, T0)), ["closed", "stalled", "idled", "expired"]);
