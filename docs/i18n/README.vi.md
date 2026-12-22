@@ -128,7 +128,7 @@ flowchart LR
 <a id="quick-start"></a>
 ## Bắt đầu nhanh
 
-Yêu cầu **Node.js 24 trở lên**. Cài đặt `align` CLI bằng một dòng lệnh, sau đó khởi chạy Align cục bộ trong 30 giây mà không cần tài khoản bên ngoài:
+Yêu cầu **Node.js 24 trở lên**. Cài đặt `align` CLI bằng một dòng lệnh, sau đó khởi chạy Align cục bộ mà không cần tài khoản bên ngoài:
 
 ```sh
 # Cài đặt nhanh align CLI bằng một dòng lệnh (macOS / Linux, Node.js 24+)
@@ -166,7 +166,7 @@ Các lệnh cấp cao nhất cho điều phối cục bộ, quyền riêng tư, 
 | `align status` | Tóm tắt chỉ đọc thống nhất trên các workspace đã ghép nối, hook đang hoạt động, lượt review, Teammate Inbox và dịch vụ cục bộ (hỗ trợ `--json`) |
 | `align doctor` | Kiểm tra kho trạng thái cục bộ, đầu dò hook của harness, trạng thái khóa phê duyệt và kết nối trực tuyến tùy chọn (`--fix`, `--online`) |
 | `align on` | Cấu hình phê duyệt đa hệ điều hành (macOS Touch ID hoặc Linux/SSH Ed25519 TTY), nhà cung cấp BYOK (Anthropic / OpenAI / cục bộ), sandbox không cần Docker hoặc container cô lập và Teammate Inbox |
-| `align ask <email> <cwd> <prompt>` | Gửi yêu cầu review đã ẩn thông tin nhạy cảm hoặc yêu cầu `--change` tới đồng đội, hoặc tạo liên kết mời chuyển giao không lưu mã nguồn `/app/h/<token>` |
+| `align ask <email> <summary>` | Gửi yêu cầu review đã ẩn thông tin nhạy cảm hoặc yêu cầu `--change` tới đồng đội, hoặc tạo liên kết mời chuyển giao không lưu mã nguồn `/app/h/<token>` |
 | `align sent` | Liệt kê mọi payload đã gửi khỏi máy của bạn (`align sent --show <sha256>` in chính xác từng byte; `align sent --share-card` in biên nhận an toàn Markdown PR không chứa mã nguồn) |
 | `align undo` | Đảo ngược chỉnh sửa sandbox gần nhất đã áp dụng trong kho lưu trữ hiện tại |
 | `align inbox` | Xem các review mã và yêu cầu chỉnh sửa gửi đến và gửi đi của đồng đội (đồng bộ với `/app/inbox`) |

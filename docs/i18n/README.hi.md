@@ -128,7 +128,7 @@ flowchart LR
 <a id="quick-start"></a>
 ## त्वरित शुरुआत
 
-इसके लिए **Node.js 24 या नया संस्करण** आवश्यक है। एक लाइन में `align` CLI इंस्टॉल करें, फिर बिना किसी बाहरी खाते के 30 सेकंड में Align को लोकली शुरू करें:
+इसके लिए **Node.js 24 या नया संस्करण** आवश्यक है। एक लाइन में `align` CLI इंस्टॉल करें, फिर बिना किसी बाहरी खाते के Align को लोकली शुरू करें:
 
 ```sh
 # एक-लाइन CLI इंस्टॉल (macOS / Linux, Node.js 24+)
@@ -166,7 +166,7 @@ align on                                     # Anthropic, OpenAI या लो�
 | `align status` | पेयर किए गए workspaces, सक्रिय hooks, समीक्षाओं, Teammate Inbox और लोकल सेवा का एकीकृत रीड-ओनली सारांश (`--json` समर्थित) |
 | `align doctor` | लोकल स्टेट स्टोर्स, हार्नेस hook प्रोब्स, स्वीकृति कुंजी की स्थिति और वैकल्पिक ऑनलाइन कनेक्टिविटी की जांच करें (`--fix`, `--online`) |
 | `align on` | Cross-OS स्वीकृति (macOS Touch ID या Linux/SSH Ed25519 TTY), BYOK प्रोवाइडर (Anthropic / OpenAI / लोकल), zero-Docker या sealed-container sandbox और Teammate Inbox कॉन्फ़िगर करें |
-| `align ask <email> <cwd> <prompt>` | किसी teammate को redacted समीक्षा या `--change` अनुरोध भेजें या zero-bytes-at-rest `/app/h/<token>` हैंडऑफ़ आमंत्रण लिंक बनाएं |
+| `align ask <email> <summary>` | किसी teammate को redacted समीक्षा या `--change` अनुरोध भेजें या zero-bytes-at-rest `/app/h/<token>` हैंडऑफ़ आमंत्रण लिंक बनाएं |
 | `align sent` | आपके कंप्यूटर से बाहर भेजे गए हर पेलोड की सूची देखें (`align sent --show <sha256>` सटीक बाइट्स दिखाता है; `align sent --share-card` बिना कोड वाली Markdown PR सुरक्षा रसीद प्रिंट करता है) |
 | `align undo` | वर्तमान रिपॉजिटरी में लागू सबसे हालिया sandbox edit को वापस लें |
 | `align inbox` | आने और जाने वाली teammate कोड समीक्षाएं और edit अनुरोध देखें (`/app/inbox` के समान) |

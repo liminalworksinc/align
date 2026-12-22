@@ -128,7 +128,7 @@ flowchart LR
 <a id="quick-start"></a>
 ## 快速上手
 
-系統需求為 **Node.js 24 或更新版本**。一行指令安裝 `align` CLI，無須任何外部帳號，30 秒內即可在本機啟動 Align：
+系統需求為 **Node.js 24 或更新版本**。一行指令安裝 `align` CLI，無須任何外部帳號，即可在本機啟動 Align：
 
 ```sh
 # 一行指令快速安裝 align CLI（macOS / Linux，需要 Node.js 24+）
@@ -166,7 +166,7 @@ align on                                     # 支援 Anthropic、OpenAI 或本�
 | `align status` | 跨已配對工作區、啟用中 Hooks、審查、Teammate Inbox 與本機服務的統一唯讀摘要（支援 `--json`） |
 | `align doctor` | 驗證本機狀態儲存庫、工具 Hook 探測、核准金鑰狀態與選用的線上連線能力（`--fix`、`--online`） |
 | `align on` | 設定跨系統核准（macOS Touch ID 或 Linux/SSH Ed25519 TTY）、BYOK 供應商（Anthropic / OpenAI / 本機端點）、零 Docker 或封閉容器沙盒與 Teammate Inbox |
-| `align ask <email> <cwd> <prompt>` | 向團隊成員傳送去識別化審查或 `--change` 修改請求，或產生靜態零位元組留存的 `/app/h/<token>` 交接邀請連結 |
+| `align ask <email> <summary>` | 向團隊成員傳送去識別化審查或 `--change` 修改請求，或產生靜態零位元組留存的 `/app/h/<token>` 交接邀請連結 |
 | `align sent` | 列出所有送出本機的資料內容（`align sent --show <sha256>` 可逐位元組檢視原始內容；`align sent --share-card` 可印出無原始碼的 Markdown PR 安全收據） |
 | `align undo` | 復原目前儲存庫中最近一次套用的沙盒編輯 |
 | `align inbox` | 檢視收到與發出的團隊成員程式碼審查及編輯請求（對應 `/app/inbox`） |

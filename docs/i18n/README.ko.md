@@ -128,7 +128,7 @@ flowchart LR
 <a id="quick-start"></a>
 ## 빠른 시작
 
-**Node.js 24 이상**이 필요합니다. 한 줄로 `align` CLI를 설치하고, 외부 계정 없이 30초 만에 로컬에서 Align을 실행해 보세요.
+**Node.js 24 이상**이 필요합니다. 한 줄로 `align` CLI를 설치하고, 외부 계정 없이 로컬에서 Align을 실행해 보세요.
 
 ```sh
 # 한 줄로 align CLI 빠른 설치 (macOS / Linux, Node.js 24+)
@@ -166,7 +166,7 @@ align on                                     # Anthropic, OpenAI 또는 로컬 O
 | `align status` | 페어링된 워크스페이스, 활성 훅, 리뷰, Teammate Inbox, 로컬 서비스를 아우르는 통합 읽기 전용 요약(`--json` 지원) |
 | `align doctor` | 로컬 상태 저장소, 하네스 훅 프로브, 승인 키 상태 및 선택적 온라인 연결성 검증(`--fix`, `--online`) |
 | `align on` | 크로스 OS 승인(macOS Touch ID 또는 Linux/SSH Ed25519 TTY), BYOK 프로바이더(Anthropic / OpenAI / 로컬), 제로 Docker 또는 밀폐 컨테이너 샌드박스, Teammate Inbox 구성 |
-| `align ask <email> <cwd> <prompt>` | 팀원에게 민감 정보가 마스킹된 리뷰나 `--change` 요청을 전송하거나 저장 시 0바이트 `/app/h/<token>` 핸드오프 초대 링크 발급 |
+| `align ask <email> <summary>` | 팀원에게 민감 정보가 마스킹된 리뷰나 `--change` 요청을 전송하거나 저장 시 0바이트 `/app/h/<token>` 핸드오프 초대 링크 발급 |
 | `align sent` | 내 컴퓨터 외부로 전송된 모든 페이로드 목록 조회(`align sent --show <sha256>`으로 정확한 바이트 확인, `align sent --share-card`로 소스 코드 없는 Markdown PR 안전 영수증 출력) |
 | `align undo` | 현재 저장소에 적용된 가장 최근의 샌드박스 편집 되돌리기 |
 | `align inbox` | 수신 및 발신 팀원 코드 리뷰와 편집 요청 조회(`/app/inbox`와 동일) |
