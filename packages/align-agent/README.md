@@ -69,10 +69,10 @@ Turn on local coordination on macOS or Linux with `align on` to run multi-provid
 align on                  # set up macOS Touch ID or Linux/SSH Ed25519 TTY approval (/app/approval-key), BYOK provider, zero-Docker or container sandbox, and Teammate inbox
 align status              # check identity, sync, hooks, limits, and saved permissions
 align doctor              # check local stores, harness hook probes, and approval key status
-align ask <email> <cwd> <prompt>  # send a redacted review or --change request or mint a /app/h/<token> handoff invite
+align ask <email> <summary>  # create a /app/h/<token> handoff link: a redacted review, or --change or --message
 align sent                # list everything sent off your computer (alias: align receipt)
 align sent --show <sha>   # inspect the exact bytes of one transfer
-align sent --share-card <id>  # print a zero-code Markdown PR safety receipt
+align sent --share-card [sha256]  # print a zero-code Markdown PR safety receipt
 align undo --cwd <dir>    # reverse the most recent sandbox edit applied in a repository
 align permissions         # list saved permissions (`align permissions remove` or `align revoke` to end one)
 align limit 25            # set the daily spending limit in USD
@@ -96,10 +96,10 @@ Every transfer and action is confirmed locally via macOS Touch ID (Secure Enclav
 | `align on [--provider <openai\|anthropic\|openai-compatible>] [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]` | Turn on macOS Touch ID or Linux/SSH Ed25519 TTY approval, BYOK provider, zero-Docker or sealed-container sandbox, and Teammate inbox |
 | `align off [--forget-keys]` | End every saved permission and stop running sandboxes |
 | `align pause` / `align resume` | Immediately pause or resume new requests and sandboxes |
-| `align ask <email> <cwd> <prompt> [--change]` | Send a redacted review or edit request to a teammate or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link. The person at the computer approves each one in the Align window first |
+| `align ask <email> [--change \| --message] [--workspace <name\|id>] [--files <path>...] <summary>` | Send a redacted review, edit request, or message to a teammate through a zero-bytes-at-rest `/app/h/<token>` handoff invite link. The person at the computer approves each one in the Align window first |
 | `align sent [--since <hours>h\|<days>d] [--conversation <id>] [--json]` | List everything sent off your computer (alias: `align receipt`) |
 | `align sent --show <sha256>` | Print the exact bytes of one transfer |
-| `align sent --share-card <id>` | Print a zero-code Markdown PR safety receipt for a transfer |
+| `align sent --share-card [sha256]` | Print a zero-code Markdown PR safety receipt for a transfer |
 | `align undo [--cwd <dir>]` | Reverse the most recent sandbox edit applied in a repository |
 | `align permissions` | List saved permissions (`align permissions remove` or `align revoke` to end one) |
 | `align limit <dollars>` | Set the daily spending limit in USD |

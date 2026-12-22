@@ -128,7 +128,7 @@ flowchart LR
 <a id="quick-start"></a>
 ## Hızlı Başlangıç
 
-**Node.js 24 veya üzeri** gerektirir. `align` CLI'yi tek satırda kurun, ardından hiçbir harici hesap olmadan Align'ı 30 saniyede yerel olarak başlatın:
+**Node.js 24 veya üzeri** gerektirir. `align` CLI'yi tek satırda kurun, ardından hiçbir harici hesap olmadan Align'ı yerel olarak başlatın:
 
 ```sh
 # Tek satırda hızlı CLI kurulumu (macOS / Linux, Node.js 24+)
@@ -166,7 +166,7 @@ Yerel koordinasyon, gizlilik, bütçeler ve ekip arkadaşı iş akışları içi
 | `align status` | Eşleştirilmiş çalışma alanları, etkin hook'lar, incelemeler, Teammate Inbox ve yerel servis genelinde birleşik salt okunur özet (`--json` destekli) |
 | `align doctor` | Yerel durum depolarını, harness hook yoklamalarını, onay anahtarı durumunu ve isteğe bağlı çevrimiçi bağlantıyı doğrular (`--fix`, `--online`) |
 | `align on` | Çapraz OS onayını (macOS Touch ID veya Linux/SSH Ed25519 TTY), BYOK sağlayıcısını (Anthropic / OpenAI / yerel), Docker'sız veya mühürlü konteyner sandbox'ı ve Teammate Inbox'ı yapılandırır |
-| `align ask <email> <cwd> <prompt>` | Bir ekip arkadaşına maskelenmiş inceleme veya `--change` isteği gönderir ya da durgun veride sıfır baytlı `/app/h/<token>` devir davet bağlantısı üretir |
+| `align ask <email> <summary>` | Bir ekip arkadaşına maskelenmiş inceleme veya `--change` isteği gönderir ya da durgun veride sıfır baytlı `/app/h/<token>` devir davet bağlantısı üretir |
 | `align sent` | Bilgisayarınızdan dışarı gönderilen her yükü listeler (`align sent --show <sha256>` tam baytları yazdırır; `align sent --share-card` kod içermeyen PR güvenlik makbuzu Markdown kartı üretir) |
 | `align undo` | Mevcut depoda uygulanan en son sandbox düzenlemesini geri alır |
 | `align inbox` | Gelen ve giden ekip arkadaşı kod incelemelerini ve düzenleme isteklerini görüntüler (`/app/inbox` ile aynıdır) |

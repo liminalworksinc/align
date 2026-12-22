@@ -128,7 +128,7 @@ flowchart LR
 <a id="quick-start"></a>
 ## クイックスタート
 
-**Node.js 24 以降**が必要です。1 行で `align` CLI をインストールし、外部アカウント不要で 30 秒以内にローカルで Align を起動できます。
+**Node.js 24 以降**が必要です。1 行で `align` CLI をインストールし、外部アカウント不要で、ローカルで Align を起動できます。
 
 ```sh
 # 1 行で align CLI をインストール（macOS / Linux、Node.js 24+）
@@ -166,7 +166,7 @@ align on                                     # Anthropic、OpenAI、またはロ
 | `align status` | ペアリング済みワークスペース、有効なフック、レビュー、Teammate Inbox、ローカルサービスの統合読み取り専用サマリー（`--json` 対応） |
 | `align doctor` | ローカル状態ストア、ハーネスフックのプローブ、承認鍵の状態、オプションのオンライン接続性を検証（`--fix`、`--online`） |
 | `align on` | クロス OS 承認（macOS Touch ID または Linux/SSH Ed25519 TTY）、BYOK プロバイダー（Anthropic / OpenAI / ローカル）、ゼロ Docker または密閉コンテナサンドボックス、Teammate Inbox を設定 |
-| `align ask <email> <cwd> <prompt>` | チームメンバーへ墨消し済みのレビューまたは `--change` 編集リクエストを送信、あるいは静止時ゼロバイトの `/app/h/<token>` ハンドオフ招待リンクを発行 |
+| `align ask <email> <summary>` | チームメンバーへ墨消し済みのレビューまたは `--change` 編集リクエストを送信、あるいは静止時ゼロバイトの `/app/h/<token>` ハンドオフ招待リンクを発行 |
 | `align sent` | マシン外へ送信された全ペイロードを一覧表示（`align sent --show <sha256>` で正確なバイト列を確認、`align sent --share-card` でソースコードを含まない Markdown PR 安全レシートを出力） |
 | `align undo` | 現在のリポジトリに適用された直近のサンドボックス編集を取り消し |
 | `align inbox` | チームメンバーとの送受信レビュー・編集リクエストを表示（`/app/inbox` と同期） |

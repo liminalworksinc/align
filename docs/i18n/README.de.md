@@ -128,7 +128,7 @@ flowchart LR
 <a id="quick-start"></a>
 ## Schnellstart
 
-Erfordert **Node.js 24 oder neuer**. Installiere die `align`-CLI mit einer Zeile und starte Align lokal in 30 Sekunden ohne externe Konten:
+Erfordert **Node.js 24 oder neuer**. Installiere die `align`-CLI mit einer Zeile und starte Align lokal ohne externe Konten:
 
 ```sh
 # CLI-Schnellinstallation in einer Zeile (macOS / Linux, Node.js 24+)
@@ -166,7 +166,7 @@ Die wichtigsten Befehle für lokale Koordination, Datenschutz, Budgets und Team-
 | `align status` | Einheitliche Read-only-Übersicht über gekoppelte Workspaces, aktive Hooks, Reviews, Teammate Inbox und lokalen Dienst (`--json` unterstützt) |
 | `align doctor` | Prüft lokale Zustandsspeicher, Hook-Probes der Harnesses, Status des Freigabeschlüssels und optionale Online-Konnektivität (`--fix`, `--online`) |
 | `align on` | Konfiguriert Cross-OS-Freigabe (macOS Touch ID oder Linux/SSH Ed25519 TTY), BYOK-Provider (Anthropic / OpenAI / lokal), Zero-Docker- oder abgeschottete Container-Sandbox und Teammate Inbox |
-| `align ask <email> <cwd> <prompt>` | Sendet eine geschwärzte Review- oder `--change`-Anfrage an einen Kollegen oder erzeugt einen `/app/h/<token>`-Übergabelink ohne ruhende Daten |
+| `align ask <email> <summary>` | Sendet eine geschwärzte Review- oder `--change`-Anfrage an einen Kollegen oder erzeugt einen `/app/h/<token>`-Übergabelink ohne ruhende Daten |
 | `align sent` | Listet jede Payload auf, die deinen Rechner verlassen hat (`align sent --show <sha256>` zeigt die exakten Bytes; `align sent --share-card` erstellt eine codefreie Markdown-PR-Sicherheitsquittung) |
 | `align undo` | Macht die zuletzt im aktuellen Repository angewendete Sandbox-Änderung rückgängig |
 | `align inbox` | Zeigt ein- und ausgehende Code-Reviews und Änderungsanfragen von Kollegen (entspricht `/app/inbox`) |

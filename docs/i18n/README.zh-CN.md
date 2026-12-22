@@ -128,7 +128,7 @@ flowchart LR
 <a id="quick-start"></a>
 ## 快速开始
 
-需要 **Node.js 24 或更高版本**。一行命令安装 `align` CLI，无需任何外部账号，30 秒内在本地启动 Align：
+需要 **Node.js 24 或更高版本**。一行命令安装 `align` CLI，无需任何外部账号，在本地启动 Align：
 
 ```sh
 # 一行命令快速安装 align CLI（macOS / Linux，需要 Node.js 24+）
@@ -166,7 +166,7 @@ align on                                     # 支持 Anthropic、OpenAI 或本�
 | `align status` | 汇总已配对工作区、活跃 Hooks、审查记录、Teammate Inbox 与本地服务的统一只读状态（支持 `--json`） |
 | `align doctor` | 检查本地状态存储、客户端 Hook 探针、审批密钥状态及可选的在线连通性（`--fix`、`--online`） |
 | `align on` | 配置跨系统审批（macOS Touch ID 或 Linux/SSH Ed25519 TTY）、BYOK 模型提供商（Anthropic / OpenAI / 本地端点）、零 Docker 或封闭容器沙盒以及 Teammate Inbox |
-| `align ask <email> <cwd> <prompt>` | 向队友发送脱敏代码审查或 `--change` 修改请求，或生成静态零字节留存的 `/app/h/<token>` 交接邀请链接 |
+| `align ask <email> <summary>` | 向队友发送脱敏代码审查或 `--change` 修改请求，或生成静态零字节留存的 `/app/h/<token>` 交接邀请链接 |
 | `align sent` | 列出所有曾离开本机的负载记录（`align sent --show <sha256>` 可逐字节查看原始内容；`align sent --share-card` 可输出不含源码的 Markdown PR 安全回执卡片） |
 | `align undo` | 撤销当前代码仓库中最近一次应用的沙盒编辑 |
 | `align inbox` | 查看收到与发出的队友代码审查及编辑请求（与 `/app/inbox` 同步） |

@@ -128,7 +128,7 @@ flowchart LR
 <a id="quick-start"></a>
 ## Mulai Cepat
 
-Memerlukan **Node.js 24 atau lebih baru**. Pasang `align` CLI dalam satu baris, lalu jalankan Align secara lokal dalam 30 detik tanpa akun eksternal:
+Memerlukan **Node.js 24 atau lebih baru**. Pasang `align` CLI dalam satu baris, lalu jalankan Align secara lokal tanpa akun eksternal:
 
 ```sh
 # Pemasangan cepat align CLI satu baris (macOS / Linux, Node.js 24+)
@@ -166,7 +166,7 @@ Perintah tingkat atas untuk koordinasi lokal, privasi, anggaran, dan alur kerja 
 | `align status` | Ringkasan hanya-baca terpadu mencakup workspace terpasang, hook aktif, tinjauan, Teammate Inbox, dan layanan lokal (mendukung `--json`) |
 | `align doctor` | Memverifikasi penyimpanan status lokal, pemeriksaan hook harness, status kunci persetujuan, dan konektivitas daring opsional (`--fix`, `--online`) |
 | `align on` | Mengonfigurasi persetujuan lintas OS (macOS Touch ID atau Linux/SSH Ed25519 TTY), penyedia BYOK (Anthropic / OpenAI / lokal), sandbox tanpa Docker atau kontainer tertutup, dan Teammate Inbox |
-| `align ask <email> <cwd> <prompt>` | Mengirim permintaan tinjauan teredaksi atau `--change` ke rekan tim, atau membuat tautan undangan serah terima zero-bytes-at-rest `/app/h/<token>` |
+| `align ask <email> <summary>` | Mengirim permintaan tinjauan teredaksi atau `--change` ke rekan tim, atau membuat tautan undangan serah terima zero-bytes-at-rest `/app/h/<token>` |
 | `align sent` | Menampilkan setiap payload yang dikirim keluar dari komputer Anda (`align sent --show <sha256>` mencetak byte persisnya; `align sent --share-card` mencetak tanda terima keamanan PR Markdown tanpa kode) |
 | `align undo` | Membatalkan suntingan sandbox terakhir yang diterapkan di repositori saat ini |
 | `align inbox` | Melihat tinjauan kode dan permintaan suntingan rekan tim yang masuk dan keluar (sama seperti `/app/inbox`) |
