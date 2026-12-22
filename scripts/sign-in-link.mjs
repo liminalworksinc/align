@@ -31,4 +31,4 @@ if (!res.ok) {
   console.error(`The server at ${base} refused (${res.status}${body.message ? `: ${body.message}` : ""}).`);
   process.exit(1);
 }
-console.log(`A sign-in link for ${email} was printed in the terminal running Align and saved in <data>/v2/sign-in.txt (data/v2/sign-in.txt by default). It works for 5 minutes.`);
+console.log(`A fresh sign-in link for ${email} was printed in the terminal running Align and saved in data/v2/sign-in.txt (under ALIGN_DATA_DIR, if you set it). This command does not show it, because it signs in whoever has it. It works for 5 minutes.`);

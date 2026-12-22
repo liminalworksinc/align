@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Align local quickstart launcher (Node.js 24+, zero external dependencies).
+// Align local quickstart launcher (Node.js 24+, no packages needed to start it).
 // Ensures root dependencies and packages/align-agent/dist/cli.js are ready,
 // starts Align in local mode, waits for /api/v2/health, extracts the one-time
 // sign-in URL from <data>/v2/sign-in.txt, and opens the prefilled sign-in page.
@@ -9,6 +9,9 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+// No usage reports to the framework's maker, from the builds or the server this starts (docs/trust/subprocessors.md).
+process.env.NEXT_TELEMETRY_DISABLED ??= "1";
 
 const MIN_NODE_MAJOR = 24;
 const DEFAULT_PORT = 3100;
@@ -272,7 +275,9 @@ function printSummary({ base, port, signInUrl, opened, alreadyRunning }) {
   console.log("");
   console.log(`  Web app:      ${base}`);
   console.log(`  Sign-in URL:  ${signInUrl}`);
-  console.log(`  Pair CLI:     align login --server http://127.0.0.1:${port} && align install && align on`);
+  console.log(`  Pair CLI:     align login --server http://127.0.0.1:${port} && align install`);
+  console.log(`  Then share a folder's new sessions toward a goal, or your agent gets nothing from Align:`);
+  console.log(`                align goals && align share --dir --goal "<goal title>"`);
   console.log("");
   if (opened) {
     console.log("Opened the prefilled sign-in link in your browser. Click Sign in to enter Align.");

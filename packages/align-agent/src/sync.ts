@@ -533,7 +533,9 @@ async function perform(ctx: Ctx, item: OutboxRow): Promise<void> {
           `epoch_err_${p.body.epoch_id}`,
           r.json?.error === "alignment_required"
             ? "Align: that goal needs an approved alignment before this session can count toward it. Usage for this period stays private."
-            : r.json?.error === "clock_skew"
+            : r.json?.error === "read_only"
+              ? "Align: you are a viewer in this workspace, so this session's usage stays private from this turn on. Once you are a member again, type `::align bind <goal>` here to count it again."
+              : r.json?.error === "clock_skew"
               ? `Align: the server refused this binding because this computer's clock is off (${String(r.json?.message || "clock_skew").replace(/\.$/, "")}). Set the system clock to update automatically. Usage for this period stays private.`
               : `Align: the server refused this binding (${r.json?.error || r.status}). Usage for this period stays private.`,
         );

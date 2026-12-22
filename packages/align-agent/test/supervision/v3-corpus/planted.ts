@@ -57,7 +57,7 @@ export function mixed(rng: Rng, length: number, alphabet = ALNUM): string {
   return chars.join("");
 }
 
-const j = (...parts: string[]): string => parts.join("");
+export const j = (...parts: string[]): string => parts.join("");
 const b64 = (text: string): string => Buffer.from(text, "utf8").toString("base64");
 const b64url = (text: string): string => Buffer.from(text, "utf8").toString("base64url");
 
@@ -485,12 +485,36 @@ function configShapeCases(rng: Rng): PlantedCase[] {
   return cases;
 }
 
+/** Tokens only a prefix marks, password hashes, command arguments, password files, `pass` keys and split literals. */
+function unnamedShapeCases(rng: Rng): PlantedCase[] {
+  const cases: PlantedCase[] = [];
+  const add = (id: string, group: string, kind: string, fragment: string, ...secrets: string[]): void => {
+    cases.push({ id, group, kinds: [kind], fragment, secrets });
+  };
+  const vendor: [string, string][] = [
+    ["digitalocean", j("dop", "_v1_", pick(rng, HEX, 64))], ["supabase", j("sbp", "_", pick(rng, HEX, 40))], ["pulumi", j("pul", "-", pick(rng, HEX, 40))],
+    ["sonarqube", j("squ", "_", pick(rng, HEX, 40))], ["google-client-secret", j("GOC", "SPX-", mixed(rng, 28, BASE64URL))],
+  ];
+  for (const [id, value] of vendor) add(`vendor-${id}`, "provider", "vendor_token", value, value);
+  const apr1 = j("$ap", "r1$", mixed(rng, 8), "$", mixed(rng, 22));
+  add("hash-apr1", "assignment", "password_hash", `admin:${apr1}`, apr1);
+  const p = mixed(rng, 14);
+  add("curl-user", "assignment", "assignment", `curl -u admin:${p} https://api.example.test/v1`, p);
+  add("mysql-glued", "assignment", "assignment", `mysql -h db.example.test -u root -p${p} app`, p);
+  add("pgpass-line", "assignment", "assignment", `db.example.test:5432:app:admin:${p}`, p);
+  add("bare-pass", "assignment", "assignment", `auth: { user: "mailer", pass: "${p}" }`, p);
+  const split = j("sk", "_live_", mixed(rng, 24));
+  add("split-literals", "provider", "stripe_key", `"${split.slice(0, 16)}" + "${split.slice(16)}"`, split.slice(0, 16), split.slice(16));
+  return cases;
+}
+
 /** The whole corpus, in a fixed order. The same seed always gives the same cases. */
 export function plantedCorpus(seed = 0x5eed_c0de): PlantedCase[] {
   const rng = seeded(seed);
   return [
     ...providerCases(rng), ...privateKeyCases(rng), ...jwtCases(rng), ...assignmentCases(rng), ...urlCases(rng),
     ...connectionCases(rng), ...authorizationCases(rng), ...emailCases(rng), ...entropyCases(rng), ...configShapeCases(rng),
+    ...unnamedShapeCases(rng),
   ];
 }
 

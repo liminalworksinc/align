@@ -5,6 +5,10 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    # next and its lint rules are one release, so they move in one pull request.
+    groups:
+      next:
+        patterns: ["next", "eslint-config-next"]
 
   - package-ecosystem: "npm"
     directory: "/packages/align-agent"
@@ -23,3 +27,7 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    # The image runs the Node major that CI and the release test (24). Move all of them together, by hand.
+    ignore:
+      - dependency-name: "node"
+        update-types: ["version-update:semver-major"]

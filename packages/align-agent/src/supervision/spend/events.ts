@@ -20,6 +20,8 @@ export interface UsageEvent {
   counts: Counts | null;
   /** Provider's full input count when it differs from fresh input (OpenAI includes cached tokens). */
   total_input?: number;
+  /** The provider served it in fast mode, which has its own price. */
+  fast?: boolean;
   finalized: boolean;
   root_turn: string | null;
   source: UsageSource;

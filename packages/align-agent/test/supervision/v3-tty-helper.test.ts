@@ -15,7 +15,7 @@ import type { PasskeyCeremonyPort, WebAuthnAssertion } from "../../src/supervisi
 import {
   currentEnrollment, enroll, enrollmentAssurance, findRule, listRules, requestRule, ruleAssurance, ruleStillValid,
 } from "../../src/supervision/v3/rules.ts";
-import { enrollScope, enrollStatement, ruleScope, scopeChallengeId } from "../../src/supervision/v3/statement.ts";
+import { enrollScope, enrollStatement, isSafeStatement, ruleScope, scopeChallengeId } from "../../src/supervision/v3/statement.ts";
 import { openV3Store } from "../../src/supervision/v3/store.ts";
 import {
   ed25519DeviceId, encodeEd25519PublicKey, encryptSoftwareKey, generateChallengeCode, headlessHandoffMessage,
@@ -346,6 +346,28 @@ test("ttySoftwareHelper refuses agent-controlled shells and non-TTY streams via 
 });
 
 // ---- 4. Non-conflation & rules.ts persistence with createApprovalHelper ----------------------------------------
+
+test("a software key is enrolled under a statement that is true of a software key", async () => {
+  const { home, keyPath } = makeTempHome();
+  const db = openV3Store(home);
+  const tty = fakeTty(["always K7M-4QP", "pass-1"]);
+  const helper = createApprovalHelper({
+    mode: "software-key",
+    tty: { keyPath, now: () => T0, env: CLEAN_ENV, openTty: () => tty.session, generateCode: () => "K7M-4QP" },
+  });
+  const enrolled = await enroll(db, makeConfig(home, { now: T0 }), helper);
+  assert.equal(typeof enrolled, "object");
+  const shown = tty.written.join("");
+  assert.match(shown, /The key is a file on this computer, encrypted with a passphrase you choose next\. A program running as you can copy the file\./);
+  assert.match(shown, /Align asks for the passphrase each time the key is used\./);
+  assert.match(shown, /every rule approved with it ends\./);
+  for (const claim of [/Secure Enclave/, /cannot be copied/, /this Mac/]) assert.doesNotMatch(shown, claim);
+  db.close();
+
+  for (const assurance of ["touch-id", "software-key", "passkey"] as const) assert.equal(isSafeStatement(enrollStatement(assurance)), true, assurance);
+  assert.equal(enrollStatement("touch-id"), enrollStatement(), "a helper that names no kind of key gets the Mac's words");
+  assert.doesNotMatch(enrollStatement("passkey"), /Secure Enclave|Touch ID/);
+});
 
 test("createApprovalHelper + rules.ts persist ed25519 software-key assurance and fail closed on tampering or touch-id forgery", async () => {
   const { home, keyPath } = makeTempHome();

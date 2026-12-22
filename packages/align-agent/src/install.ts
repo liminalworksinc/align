@@ -13,7 +13,6 @@ import {
   resolveHarnessPaths,
 } from "./adapters/registry.ts";
 import {
-  backupsOf,
   ConfigEditor,
   sha256File,
   stripMatcherGroupHooks,
@@ -33,6 +32,17 @@ export const HOOK_EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "S
  */
 export function hookEvents(harness: "claude" | "codex"): readonly string[] {
   return harness === "claude" ? ADAPTERS["claude-code"].hookEvents : ADAPTERS.codex.hookEvents;
+}
+
+/** The Claude Code hooks as `align status` and `align doctor` say it: the `present` events of Align's plugin, and whether
+ *  an `older` Align wrote it (its PreToolUse does not say that it has PostToolUse). What is missing decides the words. */
+export function claudeHookState(present: readonly string[], older: boolean): string {
+  const all = hookEvents("claude");
+  if (!present.length) return "not installed";
+  const edits = "edits in its sessions are confirmed from the files' content, not by Claude Code; run `align install`";
+  if (present.length === all.length) return older ? `installed by an older Align (${edits})` : "installed";
+  const onlyPrompts = !older && all.every((e) => present.includes(e) || e === "Notification");
+  return `partial (${present.length}/${all.length}; ${onlyPrompts ? "permission prompts are not reported; run `align install`" : edits})`;
 }
 
 const TOOL_EVENTS = new Set(["PreToolUse", "PostToolUse", "PostToolUseFailure"]);
@@ -128,6 +138,22 @@ function selectTargetHarnesses(o: InstallOptions, hPaths: ReturnType<typeof reso
   return found.length ? found : ["claude-code", "codex"];
 }
 
+/** What uninstall needs to know after a reinstall: how the file was before Align's first install, and everything any of
+ *  the installs added. A file that was gone at this install starts over as one Align made. */
+function mergeEdit(prior: FileEditRecord | undefined, edit: FileEditRecord): FileEditRecord {
+  if (!prior || !edit.existed) return edit;
+  const union = (a: string[][] = [], b: string[][] = []) => [...new Map([...a, ...b].map((k) => [JSON.stringify(k), k])).values()];
+  const keys = union(prior.keys, edit.keys);
+  const parents = union(prior.created_parents, edit.created_parents);
+  return {
+    ...edit,
+    existed: prior.existed,
+    backup: prior.backup,
+    ...(keys.length ? { keys } : {}),
+    ...(parents.length ? { created_parents: parents } : {}),
+  };
+}
+
 export function install(paths: Paths, o: InstallOptions): { lines: string[]; record: InstallRecord } {
   const env = o.env ?? process.env;
   const home = paths.alignHome;
@@ -174,29 +200,42 @@ export function install(paths: Paths, o: InstallOptions): { lines: string[]; rec
   const warnings: string[] = [];
   const actions: string[] = [];
 
-  for (const id of targets) {
-    const adapter = ADAPTERS[id];
-    const res = adapter.install({
-      paths: hPaths,
-      env,
-      alignHome: home,
-      nodePath: o.nodePath,
-      hookJs,
-      mcpStdioJs,
-      remoteMcpUrl: o.remoteMcpUrl ?? null,
-      version: o.version,
-      installMcp: o.noMcp ? false : Boolean(o.remoteMcpUrl),
-      dryRun: o.dryRun,
-      editor,
-      prevRecord: prev as Record<string, unknown> | null,
-    });
+  const writeRecord = () => {
+    record.files = [...editsByPath.values()];
+    if (!o.dryRun) writeJsonAtomic(layout.install(home), record);
+  };
+  const installOne = (id: BuiltinHarnessId) => ADAPTERS[id].install({
+    paths: hPaths,
+    env,
+    alignHome: home,
+    nodePath: o.nodePath,
+    hookJs,
+    mcpStdioJs,
+    remoteMcpUrl: o.remoteMcpUrl ?? null,
+    version: o.version,
+    installMcp: o.noMcp ? false : Boolean(o.remoteMcpUrl),
+    dryRun: o.dryRun,
+    editor,
+    prevRecord: prev as Record<string, unknown> | null,
+  });
+
+  for (const [i, id] of targets.entries()) {
+    let res: ReturnType<typeof installOne>;
+    try {
+      res = installOne(id);
+    } catch (e) {
+      // What went in before this one failed is on record, so `align uninstall` takes it out again.
+      if (i) {
+        record.harnesses = [...new Set([...prevHarnesses, ...targets.slice(0, i + 1)])];
+        writeRecord();
+      }
+      throw e;
+    }
     lines.push(...res.lines);
     warnings.push(...res.warnings);
     actions.push(...res.actionsNeeded);
     for (const edit of res.edits) {
-      const prior = editsByPath.get(edit.path);
-      // Preserve earliest existed/backup provenance across reinstalls so uninstall knows whether Align created the file.
-      editsByPath.set(edit.path, prior ? { ...edit, existed: prior.existed, backup: prior.backup ?? edit.backup } : edit);
+      editsByPath.set(edit.path, mergeEdit(editsByPath.get(edit.path), edit));
     }
     if (id === "claude-code" && res.legacyRecord) {
       record.claude = res.legacyRecord as InstallRecord["claude"];
@@ -214,8 +253,7 @@ export function install(paths: Paths, o: InstallOptions): { lines: string[]; rec
     for (const a of actions) say(`  - ${a}`);
   }
 
-  record.files = [...editsByPath.values()];
-  if (!o.dryRun) writeJsonAtomic(layout.install(home), record);
+  writeRecord();
   return { lines, record };
 }
 
@@ -228,15 +266,9 @@ export function uninstall(paths: Paths, opts: { purge: boolean; env?: NodeJS.Pro
   const editor = new ConfigEditor(home);
   const allEdits = rec?.files ?? [];
 
-  // Run uninstall for every installed adapter (plus Claude Code and Codex always for v1 compatibility).
-  const toUninstall = new Set<BuiltinHarnessId>(["claude-code", "codex"]);
-  for (const h of rec?.harnesses ?? []) toUninstall.add(h);
-  for (const e of allEdits) toUninstall.add(e.harness);
-
-  for (const id of toUninstall) {
-    const adapter = ADAPTERS[id];
-    if (!adapter) continue;
-    const harnessEdits = allEdits.filter((e) => e.harness === id);
+  // Every app, recorded or not: an install that stopped halfway may have left hooks without a record.
+  for (const adapter of ALL_ADAPTERS) {
+    const harnessEdits = allEdits.filter((e) => e.harness === adapter.id);
     const removed = adapter.uninstall({
       paths: hPaths,
       alignHome: home,
@@ -256,22 +288,32 @@ export function uninstall(paths: Paths, opts: { purge: boolean; env?: NodeJS.Pro
     hPaths.geminiSettingsFile,
     ...allEdits.map((e) => e.path),
   ]);
-  const removedBackups: string[] = [...editor.cleanedBackups];
-  for (const f of trackedFiles) {
-    for (const b of backupsOf(f)) {
-      fs.rmSync(b, { force: true });
-      if (!removedBackups.includes(b)) removedBackups.push(b);
-    }
+  const stuck = editor.notReverted;
+  for (const { file, why } of stuck) {
+    lines.push(`Could not remove Align from ${file}: ${why}. Nothing in it was changed and its backups are kept. Fix the file and run \`align uninstall${opts.purge ? " --purge" : ""}\` again, or delete the entries that name ${editor.marker} yourself.`);
   }
+  for (const f of trackedFiles) {
+    if (stuck.some((s) => s.file === f)) continue;
+    editor.cleanBackups(f, allEdits.find((e) => e.path === f)?.keys);
+  }
+  const removedBackups = editor.cleanedBackups;
   if (removedBackups.length) {
     lines.push(`Removed ${removedBackups.length} backup file(s) Align made when installing (${removedBackups.map((b) => path.basename(b)).join(", ")}).`);
+  }
+
+  for (const { backup, file } of editor.keptBackups) {
+    lines.push(`Kept ${backup}: it holds settings that ${fs.existsSync(file) ? `are no longer in ${file}` : `were in ${file}, which is gone`}. Delete it if you don't need them.`);
   }
 
   for (const name of ["context-cost", "budgets-cache", "budget-attribution", "budget-shown"]) {
     fs.rmSync(path.join(home, name), { recursive: true, force: true });
   }
 
-  if (opts.purge) {
+  if (stuck.length) {
+    // The hooks left behind still run from bin/, and the next uninstall needs the record.
+    if (opts.purge) for (const name of fs.readdirSync(home)) if (name !== "bin" && name !== path.basename(layout.install(home))) fs.rmSync(path.join(home, name), { recursive: true, force: true });
+    lines.push(`Kept ${path.join(home, "bin")} and ${layout.install(home)}${opts.purge ? "; the rest was deleted (local ledger, keys and tokens)" : ""}, because Align's hooks are still in place.`);
+  } else if (opts.purge) {
     fs.rmSync(home, { recursive: true, force: true });
     lines.push(`Deleted ${home} (local ledger, keys and tokens).`);
   } else {

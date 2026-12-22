@@ -134,7 +134,7 @@ limit)." (Mode L's counters live in memory, so a restart clears them.)
 
 #### Scenario: Too many codes from one client
 
-- **WHEN** one hosted client (its `Fly-Client-IP`, IPv6 keyed by its /64) requests an 11th code within an hour, for any addresses
+- **WHEN** one hosted client (the address in the trusted proxy header, IPv6 keyed by its /64) requests an 11th code within an hour, for any addresses
 - **THEN** the server responds 429 and sends nothing
 
 #### Scenario: A small team on one machine
@@ -297,7 +297,8 @@ The server SHALL store the access and refresh tokens a sign-in provider (Google,
 only encrypted (Better Auth's `account.encryptOAuthTokens`: XChaCha20-Poly1305 under `BETTER_AUTH_SECRET`), never as
 issued; an ID token and browser session tokens are stored as issued. Align does not use provider tokens after sign-in,
 and SHALL keep Better Auth's routes that would return, refresh or describe them or unlink a provider
-(`/api/v2/auth/get-access-token`, `/refresh-token`, `/account-info`, `/unlink-account`) off.
+(`/api/v2/auth/get-access-token`, `/refresh-token`, `/account-info`, `/unlink-account`) closed ("Only the Better Auth
+routes Align uses").
 
 #### Scenario: Provider sign-in
 
@@ -308,6 +309,33 @@ and SHALL keep Better Auth's routes that would return, refresh or describe them 
 
 - **WHEN** a signed-in person calls `/api/v2/auth/get-access-token`, `/refresh-token`, `/account-info` or `/unlink-account`
 - **THEN** each answers 404 and nothing changes: no provider token leaves the server, and the provider stays linked
+
+### Requirement: Only the Better Auth routes Align uses
+
+The server SHALL serve, under `/api/v2/auth`, only the Better Auth routes listed in `OPEN_AUTH_PATHS` (`lib/v2/auth.ts`):
+provider sign-in, its callback and its error page, linking a provider, the list of linked accounts, the session, signing
+out, sending and using an email code, the four passkey ceremonies, and the test identity provider's two (which Better
+Auth refuses unless that provider is on). Every other route SHALL answer 404 to everyone, hosted or in Mode L, including
+one that a later Better Auth version or plugin adds. `scripts/test-access.mjs` SHALL compare the installed routes with
+the open and the closed list and fail when one is in neither.
+
+#### Scenario: Changing a profile around Align
+
+- **WHEN** a signed-in person POSTs `/api/v2/auth/update-user {name}`
+- **THEN** the server responds 404 and the name stays as it was; `PATCH /api/v2/me` is the way to change it
+
+### Requirement: Display names have one shape
+
+A person's display name SHALL be stored as one line of at most 80 characters with control and invisible characters
+cleaned, whatever way it came. `PATCH /api/v2/me` SHALL refuse a name that is not; a name from a sign-in provider SHALL
+be cleaned and cut to it, and an empty one replaced by the part of the email address before the `@`. At startup the
+server SHALL put names stored earlier in that shape, and it SHALL clean the owner's name in a directive written earlier
+when it sends that directive.
+
+#### Scenario: A long name with line breaks from a provider
+
+- **WHEN** a person signs up through a provider whose account name has line breaks and 300 characters
+- **THEN** their Align name is the first 80 characters on one line
 
 ### Requirement: Test identity provider
 
@@ -425,15 +453,23 @@ offered a passkey when they have none and have not dismissed the offer, and SHAL
 
 The server SHALL, on `POST /api/v2/account/sign-out-everywhere {devices?, apps?}` from a person with a recent sign-in,
 delete every Better Auth session of that person (the calling one included) and clear the caller's session cookie;
-with `devices: true` also revoke every paired device of theirs (reason `signed_out_everywhere`); with `apps: true`
-also delete every OAuth grant of theirs in every workspace; all in one transaction, answering
-`{sessions, devices, apps}` with how many ended. Better Auth's own `/revoke-session`, `/revoke-sessions` and
-`/revoke-other-sessions` SHALL be off.
+with `devices: true` also revoke every paired device of theirs (reason `signed_out_everywhere`) and deny every pairing
+they approved that its device has not collected yet; with `apps: true` also delete every OAuth grant of theirs in every
+workspace and end every authorization code of theirs not exchanged yet; all in one transaction, answering
+`{sessions, devices, apps}` with how many sessions, devices and grants ended. Better Auth's own `/revoke-session`,
+`/revoke-sessions` and `/revoke-other-sessions` SHALL be closed. A removal from a workspace SHALL likewise take that
+workspace out of the person's approved, uncollected pairings and end their authorization codes for it, so that neither
+gives access again if they rejoin.
 
 #### Scenario: Everything
 
 - **WHEN** a person signed in on three browsers, with a paired device and a connected AI app, signs out everywhere with `{devices:true, apps:true}`
 - **THEN** the response is 200 with `devices:1` and `apps` counting the live grants ended, each browser's next request is 401, the device's token is 401, the app's access token is 401 and its refresh `invalid_grant`, and the audit records `account.signed_out_everywhere` (no workspace) plus `device.revoked` and, in each workspace, `oauth.app_revoked`, each with the person as actor
+
+#### Scenario: A pairing and an app connection under way
+
+- **WHEN** a person approves a device pairing and an AI app, then signs out everywhere with `{devices:true, apps:true}` before the device polls and the app exchanges its code
+- **THEN** the device's next poll is `access_denied` and the app's exchange is `invalid_grant`; no device and no grant is made
 
 #### Scenario: Sessions only
 
@@ -469,7 +505,7 @@ only JSON object bodies up to each route's size cap, and reject reserved keys an
 #### Scenario: Unexpected failure
 
 - **WHEN** a route throws an unexpected error
-- **THEN** the response is 500 `{error:"server_error", message:"Server error"}`, and when hosted the log names only the error's name
+- **THEN** the response is 500 `{error:"server_error", message:"Server error"}`, and when hosted the log holds one line with the request id, method, route shape, the error's name and code, the built file and line it came from and the build's commit, never its message or anything a person sent (test `scripts/test-health.mjs`)
 
 ### Requirement: Local edge in Mode L
 
@@ -514,7 +550,7 @@ approval keys, and zero-bytes-at-rest `/app/h/<token>` handoff invites; schema 4
 ### Requirement: Hosted edge and route allowlist
 
 The server SHALL, when `HOSTED=1`, answer at the request edge 503 when misconfigured, 421 for a `Host` not in `ALIGN_HOSTS`, 403 without `X-Forwarded-Proto: https` or
-without `Fly-Client-IP`, and 404 `{"error":"Not found"}` for every path outside `/`, `/app*` (including `/app/h/<token>` when `ALIGN_V3_RELAY=1`), `/api/v2/*`, `/api/mcp`,
+without the trusted proxy header that carries the client's address (`ALIGN_TRUSTED_IP_HEADER`, default `Fly-Client-IP`), and 404 `{"error":"Not found"}` for every path outside `/`, `/app*` (including `/app/h/<token>` when `ALIGN_V3_RELAY=1`), `/api/v2/*`, `/api/mcp`,
 `/oauth/*`, `/.well-known/*`, `/api/oauth/*`, exactly `/privacy` and `/trust` (the public trust pages), and the
 static assets.
 
@@ -530,13 +566,13 @@ static assets.
 
 #### Scenario: Edge checks
 
-- **WHEN** a hosted request has `Host: other.example`, or lacks `X-Forwarded-Proto: https`, or lacks `Fly-Client-IP`
+- **WHEN** a hosted request has `Host: other.example`, or lacks `X-Forwarded-Proto: https`, or lacks the trusted proxy header
 - **THEN** the server responds 421 `Misdirected request: this server answers to its own host name only`, 403 `{"error":"Use https"}`, or 403 `{"error":"Use the public address"}` respectively
 
 #### Scenario: Health check
 
 - **WHEN** the platform's health check (`fly.toml`: every 30 s, with the allowlisted `Host`, `X-Forwarded-Proto: https` and a fixed `Fly-Client-IP`) calls `GET /api/v2/health`, without sign-in, 150 times in a row
-- **THEN** every call answers 200 `{"ok":true}` once the server is up and its database answers; no sign-in rate limit counts it (`/api/v2/auth/get-session`, the earlier path, is counted by Better Auth, whose counter resets only after 60 s with no request, so the check was refused every 101st call, every 50 minutes); a misconfigured server answers 503 there as on every path
+- **THEN** every call answers 200 `{"ok":true}`, with `schemaVersion` and the build's `commit` (or `UNKNOWN`), once the server is up, its database answers and the database can be written; when a write fails it answers 503 `database_not_writable` until one works again, and however many callers there are it writes at most once a minute while writes work; with `?for=routing`, which decides whether Fly sends requests here, it leaves the write test out, so a full disk does not take readable pages down (test `scripts/test-health.mjs`); no sign-in rate limit counts it (`/api/v2/auth/get-session`, the earlier path, is counted by Better Auth, whose counter resets only after 60 s with no request, so the check was refused every 101st call, every 50 minutes); a misconfigured server answers 503 there as on every path
 
 #### Scenario: No closing date
 
@@ -942,7 +978,16 @@ credential the caller's identity on `GET /api/v2/me`.
 
 The server SHALL let workspace owners create invites on `POST /api/v2/workspaces/{ws}/invites {email, role}`, list them
 on `GET`, and withdraw an unaccepted one on `DELETE .../invites/{id}`, each invite being a single-use link valid for 7
-days that only the invited email address can accept.
+days that only the invited email address can accept. An invite SHALL work only while the person who made it is an owner
+of the workspace, checked when it is previewed and again in the transaction that accepts it: once they are removed,
+leave, are made a member or delete their account, it SHALL answer as an unknown one, open no new account by email code
+and hold no place under the member cap. It works again if they become an owner again before it expires. The list SHALL
+give each invite's maker (`created_by: {id, name}`) and whether it can still be accepted (`usable`).
+
+#### Scenario: The owner who made it is removed
+
+- **WHEN** an owner makes an invite with role owner and is then removed, and the invited person opens or accepts it
+- **THEN** both are 404 `not_found`, they do not join, and the People page shows the invite as "no longer works" with its maker's name
 
 #### Scenario: Creating an invite
 
@@ -1474,6 +1519,11 @@ is off` and `server_time`.
 - **WHEN** a member calls `GET .../sessions`
 - **THEN** `mine` lists their own sessions in full (state, `ended_reason`, current spending period with its origin and goal, governing goal, stop status, conflicts and token totals, and `device`: the machine that shared it as `{id, name, signed_out, has_workspace}`, whether it signed out of Align and whether it has this workspace now, or null when no device is left, so the Sessions tab can say how to share an ended session again). If there is no current spending period, `last_epoch` is `{origin}` from the most recent spending period if there is one, and is null otherwise. `all` is null except for workspace owners, for whom it lists every non-stopped session's key, alias, owner, harness, `started_at`, state, `origin` of the current or most recent closed spending period and `origin_scope` ("current", "last", or null when no spending period exists), and stop status, never the binding's goal or directive, the session's title or usage (`scripts/test-v2.mjs` "W3: the owner's list of everyone's sessions carries each session's started_at ...")
 
+#### Scenario: A long session list
+
+- **WHEN** a person calls `GET .../sessions?limit=2` with three sessions of their own shared (`scripts/test-server-load.mjs`, "the session list can be cut to the newest, and says how many there are")
+- **THEN** `mine` is the newest two by `started_at` and `mine_total` is 3; for a workspace owner `all` is cut the same way with `all_total`, which is null when `all` is null. Without `limit` both lists are complete, and a `limit` that is not a whole number from 1 is 400. The Sessions tab asks for the newest 200 and, when there are more, says "Showing the newest 200 of <n> sessions." with a Show more button
+
 ### Requirement: Session owners can read earlier bindings
 
 The signed-in session owner SHALL receive `earlier_bindings` on their own session list items, newest first
@@ -1552,6 +1602,14 @@ conflict, counted on the session and never stored, so a re-share never brings in
 ended while a later spending period of the session was open is the tail of a turn that started in its spending period, and is stored. A
 row whose `ts` is before the start of the spending period it names was not made in that spending period (from the gap, naming the spending period of
 the re-share, say, or from before the session was first shared): it SHALL be a conflict too, counted and never stored.
+So SHALL a row whose `ts` is more than 5 minutes ahead of the server's clock, while the other rows of its batch are stored.
+A row SHALL hold at most 1,000,000,000 of each kind of token and an estimate of at most one million US dollars, far more than
+one request can use; a batch with a row over either is 400 `bad_request` naming the row. Totals SHALL stay readable even
+where rows stored before this limit add up to more than a JavaScript number holds exactly: they are then approximate.
+A person who became a viewer SHALL open no new spending period (403 `read_only`), and their devices' rows dated at or
+after that role change SHALL be conflicts, never stored; rows from before it, made while they were a member, are stored.
+The moment is their latest `member.role_changed` in the audit trail; once that row is past its 12 months, none of a
+viewer's rows are stored. Repeating a spending period that is already stored returns it unchanged.
 Usage or a spending period for a stopped session SHALL be refused 409 `sharing_stopped` with `ended_reason`: `member_removed` when
 its sharing ended because its person was removed from the workspace or left it (they may be a member again, and their
 device that never saw the ending can then share it again), `device_signed_out` when its device signed out, and `null`
@@ -1565,7 +1623,7 @@ when its person stopped sharing it, so the device words the refusal as what its 
 #### Scenario: Usage batch
 
 - **WHEN** a device POSTs rows for its session
-- **THEN** the response is `{accepted, duplicates, conflicts, refused}`, where a repeated `request_key` with identical values is a duplicate, and one with other values or a row for a spending period this session does not have is a conflict that is counted on the session and never stored; `refused` lists the `request_key` of each conflict that was not stored (an unknown spending period, made while the session was not shared, or dated before its spending period started), so the device counts it as not shared, never a key stored earlier with other values
+- **THEN** the response is `{accepted, duplicates, conflicts, refused}`, where a repeated `request_key` with identical values is a duplicate, and one with other values or a row for a spending period this session does not have is a conflict that is counted on the session and never stored; `refused` lists the `request_key` of each conflict that was not stored (an unknown spending period, made while the session was not shared, or dated before its spending period started or after its person became a viewer), so the device counts it as not shared, never a key stored earlier with other values
 
 #### Scenario: Usage from while a session was not shared
 
@@ -1576,6 +1634,21 @@ when its person stopped sharing it, so the device words the refusal as what its 
 
 - **WHEN** after such a re-share the device uploads a row naming the new spending period from the gap (1 second after the old spending period ended, before the new one started), one naming the old spending period from before it started, and one naming the new spending period from after it started (`scripts/test-v2.mjs` "Z7: a usage row dated before the start of the epoch it names ...")
 - **THEN** the response is `{accepted: 1, conflicts: 2}` with `refused` naming the first two rows' keys, the session's conflicts grow by two, and only the last row is stored
+
+#### Scenario: Usage dated in the future
+
+- **WHEN** a device uploads one row dated 10 minutes ahead of the server's clock, one dated 4 minutes ahead and one dated now (`scripts/test-server-load.mjs`, "a usage row dated ahead counts when it came")
+- **THEN** the response is `{accepted: 3, conflicts: 0}`, the first row is stored with the time the server received it and the others with their own, and sending the first row again is a duplicate
+
+#### Scenario: A row no request could produce
+
+- **WHEN** a device uploads a row with 9,007,199,254,740,991 input tokens (`scripts/test-server-load.mjs`, "a token count no request could use is refused")
+- **THEN** the server responds 400 `bad_request` (`rows[0]: input is too large (at most 1000000000)`) and stores nothing
+
+#### Scenario: A member made a viewer keeps sharing from their device
+
+- **WHEN** an owner makes a member a viewer, and the member's device then uploads one row from before the change and one from after it, and opens a new spending period (`scripts/test-server-load.mjs`, "a member made a viewer adds nothing from then on")
+- **THEN** the first row is stored, the second is in `refused`, and the spending period is refused 403 `read_only`
 
 #### Scenario: Oversized batch
 
@@ -1958,8 +2031,9 @@ expiry and ends only when it is released.
 
 The server SHALL limit v2 requests and email-code sends with in-memory sliding windows (at most 10,000 keys, oldest
 evicted first) and, where a limit must survive a restart (hosted email-code sends per address, access requests, new
-shared sessions per device), with windows counted in the database; it SHALL key clients by `Fly-Client-IP` when hosted
-(IPv6 by its /64) and as one local client in Mode L, and answer a v2 limit with 429 `rate_limited`; Better Auth's own
+shared sessions per device), with windows counted in the database; it SHALL key clients by the trusted proxy
+header when hosted (`ALIGN_TRUSTED_IP_HEADER`, default `Fly-Client-IP`; IPv6 by its /64), never by another header the
+client could set, and as one local client in Mode L, and answer a v2 limit with 429 `rate_limited`; Better Auth's own
 per-path limits apply only when hosted, since Mode L turns off its IP tracking, and are then counted in the database
 (`ba_rate_limit`).
 
@@ -2152,6 +2226,7 @@ excerpts.
 - lib/http.ts
 - lib/secret.ts
 - lib/ratelimit.ts
+- lib/oauth/codes.ts
 - lib/oauth/grants.ts
 - lib/v2/config.ts
 - lib/v2/auth.ts
@@ -2184,6 +2259,9 @@ excerpts.
 - docs/RETENTION.md
 - fly.toml
 - lib/v2/devices.ts
+- lib/v2/display-name.ts
+- lib/v2/invite-policy.ts
+- scripts/test-access.mjs
 - lib/v2/sessions.ts
 - lib/v2/activity.ts
 - lib/v2/spend.ts

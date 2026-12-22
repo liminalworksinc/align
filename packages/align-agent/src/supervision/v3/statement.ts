@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import { canonicalJson } from "./canonical.ts";
 import { destinationAudience, providerDisplayName } from "./provider.ts";
-import type { ExecutionTier, RepoRuleBinding } from "./types.ts";
+import type { ApprovalAssurance, ExecutionTier, RepoRuleBinding } from "./types.ts";
 
 // Characters the approval window refuses in a statement, because they can make the text on screen differ from the
 // text that is signed: control characters other than a line feed, the Unicode line and paragraph separators, and the
@@ -173,8 +173,27 @@ export function standingLimitStatement(input: { currentUsd: string; newUsd: stri
   ].join("\n");
 }
 
-/** The window that creates this Mac's approval key. The key that is created signs this statement. */
-export function enrollStatement(): string {
+/**
+ * What is shown before an approval key is created. The key that is created signs this statement, so it says what is
+ * true of that kind of key: only a Touch ID key is held by the Secure Enclave.
+ */
+export function enrollStatement(assurance: ApprovalAssurance = "touch-id"): string {
+  if (assurance === "software-key") {
+    return [
+      "Create the approval key for Align on this computer.",
+      "The key is a file on this computer, encrypted with a passphrase you choose next. A program running as you can copy the file.",
+      "Align asks for the passphrase each time the key is used. Anyone who has the file and the passphrase can approve as you.",
+      "A key that was here before stops working, and every rule approved with it ends.",
+    ].join("\n");
+  }
+  if (assurance === "passkey") {
+    return [
+      "Use a passkey as the approval key for Align on this computer.",
+      "The passkey stays with the device or password manager that holds it.",
+      "Align asks for the passkey each time the key is used.",
+      "A key that was here before stops working, and every rule approved with it ends.",
+    ].join("\n");
+  }
   return [
     "Create the approval key for Align on this Mac.",
     "The key stays in this Mac's Secure Enclave and cannot be copied.",

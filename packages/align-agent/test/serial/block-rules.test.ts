@@ -25,6 +25,8 @@ const socket = path.join(local, "supervise.sock");
 const repo = path.join(root, "work", "repo");
 const other = path.join(root, "work", "other");
 const plain = path.join(root, "plain", "project");
+/** A linked worktree of `repo`, in a folder beside it. */
+const linked = path.join(root, "work", "linked");
 const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, ALIGN_HOME: path.join(root, ".align"), ALIGN_SUPERVISION_HOME: local, ALIGN_NO_AUTOSTART: "1" };
 let db: Db;
 let server: http.Server | null = null;
@@ -63,7 +65,7 @@ const snake = (cwd: string, session: string) => ({ session_id: session, cwd, too
 const CLIENTS: Record<string, Run> = {
   "Claude Code": hook(["dist/hook.js", "claude", "PreToolUse", "--post-tool-use"], snake),
   Codex: hook(["dist/hook.js", "codex", "PreToolUse"], snake),
-  Cursor: hook(["dist/hook.js", "cursor", "beforeShellExecution"], (cwd, session) => ({ conversation_id: session, cwd, command: "git push" })),
+  Cursor: hook(["dist/hook.js", "cursor", "beforeShellExecution"], (cwd, session) => ({ conversation_id: session, cwd, ...command })),
   "Gemini CLI": hook(["dist/hook.js", "gemini-cli", "BeforeTool"], (cwd, session) => ({ session_id: session, cwd, tool_name: "run_shell_command", tool_input: command })),
   Antigravity: hook(["dist/hook.js", "antigravity", "PreToolUse"], (cwd, session) => ({ conversationId: session, workspacePaths: [cwd], toolCall: { name: "run_command", args: command } })),
   "Antigravity, observed": hook(["dist/supervision/hook.js", "antigravity", "PreToolUse", "--observe", local], (cwd, session) => ({ conversationId: session, workspacePaths: [cwd], toolCall: { name: "run_command", args: command } })),
@@ -118,6 +120,11 @@ async function answered(run: () => Promise<Answer>): Promise<Answer | null> {
 before(() => {
   for (const dir of [path.join(repo, ".git"), path.join(other, ".git"), path.join(repo, "src"), path.join(plain, "deep")]) fs.mkdirSync(dir, { recursive: true });
   for (const dir of [repo, other]) fs.writeFileSync(path.join(dir, ".git", "HEAD"), "ref: refs/heads/main\n");
+  const gitDir = path.join(repo, ".git", "worktrees", "linked");
+  for (const dir of [gitDir, linked]) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(gitDir, "HEAD"), "ref: refs/heads/side\n");
+  fs.writeFileSync(path.join(gitDir, "commondir"), "../..\n");
+  fs.writeFileSync(path.join(linked, ".git"), `gitdir: ${gitDir}\n`);
   fs.mkdirSync(path.join(local, "adapters"), { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(local, "adapters", "fixture.json"), JSON.stringify({ id: "fixture", hooks: { events: { Before: "pre_tool" }, field_map: {} } }));
   db = openDb(path.join(local, "align.db"));
@@ -167,6 +174,21 @@ for (const [name, run] of Object.entries(CLIENTS)) {
       rules({ scope: "repo", target_id: repo });
       assert.match((await run(path.join(repo, "src"))).denied ?? "", UNCHECKED);
       assert.equal((await run(other)).denied, null);
+    });
+
+    test("and its linked worktrees, and a command that acts on it from elsewhere", async () => {
+      rules({ scope: "repo", target_id: repo });
+      assert.match((await run(linked)).denied ?? "", UNCHECKED, "a worktree");
+      try {
+        for (const there of [`cd ${repo} && git push`, `git -C ${linked} push`, `cat ${repo}/a`]) {
+          command.command = there;
+          assert.match((await run(other)).denied ?? "", UNCHECKED, there);
+        }
+        command.command = `cd ${plain} && git push`;
+        assert.equal((await run(other)).denied, null, command.command);
+      } finally {
+        command.command = "git push";
+      }
     });
   });
 }
@@ -245,6 +267,30 @@ test("the whole hook stays inside its deadline when the service never answers", 
   if (median(bare) > 160) return t.skip("machine too busy to time the hook");
   // The deadline runs inside the process, so starting Node comes on top of it.
   assert.ok(median(timed) < 300 + 2 * median(bare), `${median(timed)} ms`);
+});
+
+test("a long record and a long command leave the hook inside its deadline", async (t) => {
+  rules({ scope: "repo", target_id: repo });
+  const record = JSON.parse(fs.readFileSync(blockRecordFile(local), "utf8"));
+  record.sessions = Array.from({ length: 20_000 }, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`);
+  record.repos = [...Array.from({ length: 50 }, (_, i) => path.join(root, "work", `gone-${i}`)), repo];
+  fs.writeFileSync(blockRecordFile(local), JSON.stringify(record));
+  await serve(() => undefined);
+  const input = (text: string) => JSON.stringify({ ...snake(other, "not-listed"), tool_input: { command: text } });
+  const long = "echo some words here; ".repeat(3000);
+  const bare: number[] = [], covered: number[] = [], free: number[] = [];
+  for (let i = 0; i < 5; i++) {
+    bare.push((await child(["-e", "0"], "")).ms);
+    const hit = await child(["dist/hook.js", "claude", "PreToolUse"], input(`${long} cd ${repo} && git push`));
+    assert.match(refusal(hit.out) ?? "", UNCHECKED);
+    covered.push(hit.ms);
+    const miss = await child(["dist/hook.js", "claude", "PreToolUse"], input(`${long} git push`));
+    assert.equal(refusal(miss.out), null);
+    free.push(miss.ms);
+  }
+  t.diagnostic(`20,000 sessions, 51 repositories, a 66 KB command: covered ${median(covered).toFixed(0)} ms, not covered ${median(free).toFixed(0)} ms, bare Node ${median(bare).toFixed(0)} ms`);
+  if (median(bare) > 160) return t.skip("machine too busy to time the hook");
+  assert.ok(median(covered) < 300 + 2 * median(bare), `${median(covered)} ms`);
 });
 
 test("a hook that fails before its input is read does not run a call a rule could cover", async () => {

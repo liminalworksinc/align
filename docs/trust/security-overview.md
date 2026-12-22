@@ -11,7 +11,7 @@ stay on the machine where the session ran. The excerpts and model checks describ
 
 - One server on one Fly.io machine, behind Fly's HTTPS edge, with one SQLite database on a Fly volume that Fly
   encrypts at rest.
-- The server stores session text only when someone confirms a selected excerpt, and (when Teammate Inbox `ALIGN_V3_RELAY=1` is enabled) holds user-initiated redacted review or change payloads (`v3_handoffs`, up to 256 KiB) transiently in SQLite for up to 72 hours while `deliverable` before clearing them on claim, denial, withdrawal, or expiry (plus up to 7 days in Fly volume snapshots when hosted).
+- The server stores session text only when someone confirms a selected excerpt, and (when Teammate Inbox `ALIGN_V3_RELAY=1` is enabled) holds user-initiated redacted review or change payloads (`v3_handoffs`, up to 256 KiB) transiently in SQLite for up to 72 hours while `deliverable` before clearing them on claim, denial, withdrawal, or expiry (plus up to 7 days in Fly volume snapshots when hosted). The summary of a request is visible to the other person and the Align server before it is accepted, and stays with the request's record for up to 30 days after its deadline.
 - People sign in as themselves: an emailed one-time code, Google, GitHub, or a passkey. There are no passwords.
 - Sessions last 7 days from last use and never more than 30 days from sign-in. Sensitive actions need a sign-in from
   the last 15 minutes. "Sign out everywhere" ends every session at once.
@@ -146,8 +146,8 @@ Email codes alone are a single factor (NIST AAL1). People who want a phishing-re
 
 ## Logging and the audit log
 
-- When hosted, the server logs no request body, path, address, email or code. A server error logs only the error's
-  name. Email failures log only the HTTP status. The retention job logs counts only. <!-- lib/v2/http.ts; lib/v2/core.mts postEmail; lib/v2/retention.ts -->
+- When hosted, the server logs no request body, path, address, email or code. A server error logs the
+  error's name and code, the route's shape and the built file and line, never the error's message. Email failures log only the HTTP status. The retention job logs counts only. <!-- lib/v2/error-log.ts; lib/v2/core.mts postEmail; lib/v2/retention.ts -->
 - Fly.io keeps the machine's log output on its platform for a limited time; Align keeps no copy.
 - Each workspace has an audit log of who did what to which object, and when: membership and roles, invites, teams,
   goal versions, change requests and alignments and their decisions, devices, connected apps, passkeys, stopped
@@ -159,9 +159,10 @@ Email codes alone are a single factor (NIST AAL1). People who want a phishing-re
 
 - Fly.io takes a daily snapshot of the volume, kept 7 days. <!-- fly.toml scheduled_snapshots, snapshot_retention = 7 -->
 - Align makes no other backup, off-site or otherwise. Restoring from a snapshot would lose the changes since it was
-  taken, up to a day.
+  taken, up to a day. The restore steps are written down and have not been rehearsed yet. <!-- docs/HOSTING.md -->
 - One machine in one region: if it fails, Align is down until it is restored. There is no standby.
-- Fly checks the server's health every 30 seconds. <!-- fly.toml http_service.checks -->
+- Fly checks the server's health every 30 seconds, including that its database can be written. Nobody is alerted yet.
+  <!-- fly.toml http_service.checks, checks.database; app/api/v2/health -->
 
 ## Deletion and retention
 
@@ -195,7 +196,8 @@ receipt recording. Neither the hosted nor local Align server makes any model req
 - Integration tests start real servers and cover sign-in, authorization, the hosted edge, connected apps and the
   retention job (`scripts/test-v2.mjs`, `scripts/test-oauth.mjs`, `scripts/test-agent-live.mjs`, `scripts/test-budgets.mjs`,
   and `scripts/test-v3-live-relay*.mjs`), and the hosted image has its own test (`scripts/test-image.sh`). GitHub Actions
-  (`app-tests.yml`) runs the full suite on every pull request and push to `main`.
+  (`app-tests.yml`) runs them on every pull request and push to `main`, and a release is refused unless that run passed
+  on its exact commit. <!-- .github/workflows/agent-release.yml require-green-main -->
 
 ## Reporting a vulnerability
 

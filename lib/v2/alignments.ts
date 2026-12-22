@@ -7,7 +7,7 @@ import { canBind, canReadGoal, type PolicyPrincipal } from "./policy";
 import { writeDirective } from "./directives";
 import { holdNewlyBound } from "./requests";
 import { openEpoch, sessionRow, type SessionRow } from "./sessions";
-import { memberName, nameTo, need } from "./workspaces";
+import { memberName, memberPrincipal, nameTo, need } from "./workspaces";
 import { assertRevisionReached, oneOf, optStr, revisionRead, strList, type Body } from "./validate";
 
 // Alignment = effect-scoped approval (plan rev 2, option D). Two choices in the UI:
@@ -220,25 +220,30 @@ function maybeApprove(a: AlignmentRow, at: string, actor: string): boolean {
   return true;
 }
 
-export async function createAlignment(pp: PolicyPrincipal, b: Body) {
-  need(pp, "alignment.create");
-  const target = visibleGoal(pp, typeof b.target_goal_id === "string" ? b.target_goal_id : "");
-  if (target.status !== "active") throw conflict("goal_not_active", "That goal is achieved or dropped, so nothing can align with it.");
-  const sourceId = optStr(b, "source_goal_id", 64);
-  const source = sourceId ? visibleGoal(pp, sourceId) : undefined;
-  if (source && source.id === target.id) throw badRequest("A goal can't align with itself");
-  if (source && !canBind(pp, goalObj(source), false)) throw forbidden("source_not_yours", "The source goal must be yours or your team's.");
-  if (source && source.status !== "active") throw conflict("goal_not_active", "Your goal is achieved or dropped, so it can't contribute to another goal.");
-  if (source && contributionCycle(pp.wsId, source.id, target.id)) throw conflict("cycle", CONTRIBUTION_CYCLE);
-  const choice = oneOf(b, "choice", ["contribution", "work_toward"] as const);
-  const keys = strList(b, "session_keys", { max: 50, itemMax: 43 });
-  const sessions = sessionsIn(pp, keys, pp.userId);
-  if (choice === "work_toward" && !sessions.length) throw badRequest("Pick at least one of your shared sessions to work toward this goal");
-  if (choice === "contribution" && !sessions.length && !source) throw badRequest("Pick a goal of yours or at least one session that contributes");
-  if (choice === "work_toward") refuseGoverned(pp.wsId, keys, null, target.id);
-  const note = optStr(b, "note", 1000);
-  const at = nowIso();
-  const id = await tx(() => insertAlignment(pp, target, source, choice, sessions, note, at));
+/** Ask to align. Everything the request rests on (the person's role, the goals and their status, the sessions) is read
+ *  inside the transaction that writes it: a request may be approved the moment it is made, and must not bind sessions to
+ *  a goal that was achieved or dropped while it waited for its turn to write. */
+export async function createAlignment(asker: PolicyPrincipal, b: Body) {
+  const id = await tx(() => {
+    const pp = memberPrincipal(asker.wsId, asker.userId);
+    need(pp, "alignment.create");
+    const target = visibleGoal(pp, typeof b.target_goal_id === "string" ? b.target_goal_id : "");
+    if (target.status !== "active") throw conflict("goal_not_active", "That goal is achieved or dropped, so nothing can align with it.");
+    const sourceId = optStr(b, "source_goal_id", 64);
+    const source = sourceId ? visibleGoal(pp, sourceId) : undefined;
+    if (source && source.id === target.id) throw badRequest("A goal can't align with itself");
+    if (source && !canBind(pp, goalObj(source), false)) throw forbidden("source_not_yours", "The source goal must be yours or your team's.");
+    if (source && source.status !== "active") throw conflict("goal_not_active", "Your goal is achieved or dropped, so it can't contribute to another goal.");
+    if (source && contributionCycle(pp.wsId, source.id, target.id)) throw conflict("cycle", CONTRIBUTION_CYCLE);
+    const choice = oneOf(b, "choice", ["contribution", "work_toward"] as const);
+    const keys = strList(b, "session_keys", { max: 50, itemMax: 43 });
+    const sessions = sessionsIn(pp, keys, pp.userId);
+    if (choice === "work_toward" && !sessions.length) throw badRequest("Pick at least one of your shared sessions to work toward this goal");
+    if (choice === "contribution" && !sessions.length && !source) throw badRequest("Pick a goal of yours or at least one session that contributes");
+    if (choice === "work_toward") refuseGoverned(pp.wsId, keys, null, target.id);
+    return insertAlignment(pp, target, source, choice, sessions, optStr(b, "note", 1000), nowIso());
+  });
+  const pp = memberPrincipal(asker.wsId, asker.userId);
   return alignmentView(pp, alignmentRow(pp.wsId, id)!);
 }
 

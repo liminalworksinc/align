@@ -3,8 +3,9 @@ import { V2Error, badRequest, notFound } from "./errors";
 import { event } from "./events";
 import { newId, nowIso } from "./ids";
 import { goalCore, goalObj, bindableFor, goalRow, type GoalCore, type GoalRow } from "./goals";
-import { canReadGoal } from "./policy";
+import { canReadGoal, type PolicyPrincipal } from "./policy";
 import type { DevicePrincipal } from "./devices";
+import { displayName } from "./display-name";
 import { principalIn } from "./workspaces";
 import { expireStoppedSessionTargets, holdWire, requestReceipt, requestWire, type HoldJson, type RequestJson } from "./requests";
 
@@ -89,7 +90,7 @@ export function goalVersionDirective(ws: string, g: GoalRow): string | null {
  *  visibility "pod" and no level, and those stored before limits existed carry no `limits` (read as none). The MCP
  *  server reads them the same way (lib/mcp/register.ts). A snapshot's limits are those of the saved version it
  *  carries: limit text reaches agents only that way. Snapshots stored before targets existed carry no `target_share`
- *  (read as null, no target). */
+ *  (read as null, no target). The owner's name is the one they had then, in today's shape (lib/v2/display-name.ts). */
 export function goalSnapshot(json: string): GoalCore {
   const { pod, visibility, ...rest } = JSON.parse(json) as Omit<GoalCore, "visibility" | "limits" | "target_share"> & {
     pod?: { id: string; name: string } | null;
@@ -99,6 +100,7 @@ export function goalSnapshot(json: string): GoalCore {
   };
   return {
     ...rest,
+    owner: { ...rest.owner, name: displayName(rest.owner.name) },
     team: rest.team ?? pod ?? null,
     level: rest.level ?? "team",
     visibility: (visibility === "pod" ? "team" : visibility) as GoalCore["visibility"],
@@ -107,13 +109,24 @@ export function goalSnapshot(json: string): GoalCore {
   };
 }
 
+/** The ids among `ids` of goals this person can read. */
+const readableIds = (pp: PolicyPrincipal, ids: string[]) =>
+  ids.filter((id) => {
+    const g = goalRow(pp.wsId, id);
+    return !!g && canReadGoal(pp, goalObj(g));
+  });
+
 function serialize(dev: DevicePrincipal, d: DirectiveRow, keys: string[]) {
   let goal: (GoalCore & { bindable: boolean }) | null = null;
   const pp = principalIn(dev, d.ws_id);
   if (d.goal_json) {
     // The goal as ratified when the directive was written; withheld if this user can no longer see it.
     const live = d.goal_id ? goalRow(d.ws_id, d.goal_id) : undefined;
-    if (live && canReadGoal(pp, goalObj(live))) goal = { ...goalSnapshot(d.goal_json), bindable: bindableFor(pp, live) };
+    // The snapshot names every goal it depends on; a reader gets only the ones they can read, as in the goals feed.
+    if (live && canReadGoal(pp, goalObj(live))) {
+      const snap = goalSnapshot(d.goal_json);
+      goal = { ...snap, depends_on: readableIds(pp, snap.depends_on ?? []), bindable: bindableFor(pp, live) };
+    }
   }
   return {
     id: d.id,

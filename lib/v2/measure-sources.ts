@@ -1,9 +1,10 @@
 import { all, audit, get, run, tx } from "./db";
 import { badRequest, notFound } from "./errors";
 import { newId, nowIso, secretToken, sha256hex } from "./ids";
+import { isOwnerNow } from "./invite-policy";
 import { authorize, type GoalObject, type PolicyPrincipal } from "./policy";
 import { ID_RE, oneLine, type Body } from "./validate";
-import { memberPrincipal, need } from "./workspaces";
+import { memberName, memberPrincipal, need } from "./workspaces";
 
 export type CiSource = { kind: "ci"; repository: string; branch: string; check: string; stale_after_days?: number };
 export type CommandSource = { kind: "command"; device_id: string; executable: string; args: string[]; stale_after_days?: number };
@@ -66,11 +67,13 @@ export function commandReader(ws: string, deviceId: string, goal: GoalObject) {
 type Credential = { id: string; ws_id: string; label: string; created_at: string; created_by: string };
 const PREFIX = "alnci_";
 
+/** The credentials nobody revoked, with who made each and whether it still works (`active`: its maker is still an owner,
+ *  requireReadingCredential in lib/v2/readings.ts). */
 export function readingCredentials(pp: PolicyPrincipal) {
   need(pp, "workspace.manage");
-  return all<Omit<Credential, "created_by" | "ws_id">>(
-    "SELECT id, label, created_at FROM v2_reading_credentials WHERE ws_id = ? AND revoked_at IS NULL ORDER BY created_at DESC, id", pp.wsId,
-  );
+  return all<Omit<Credential, "ws_id">>(
+    "SELECT id, label, created_at, created_by FROM v2_reading_credentials WHERE ws_id = ? AND revoked_at IS NULL ORDER BY created_at DESC, id", pp.wsId,
+  ).map(({ created_by, ...c }) => ({ ...c, created_by: { id: created_by, name: memberName(created_by) }, active: isOwnerNow(pp.wsId, created_by) }));
 }
 
 export async function issueReadingCredential(pp: PolicyPrincipal, b: Body) {

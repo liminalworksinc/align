@@ -11,7 +11,7 @@ import { gitInfo } from "../shared/anchors.ts";
 import { asksSection } from "../shared/asks.ts";
 import { readJson, writeFileAtomic } from "../shared/fsx.ts";
 import { layout } from "../shared/layout.ts";
-import { happened, PENDING_MS, verdictFor, verdictsOf, type Expect, type Lazy, type Verdicts } from "./evidence.ts";
+import { activityLids, happened, PENDING_MS, verdictFor, verdictsOf, type Expect, type Lazy, type Verdicts } from "./evidence.ts";
 import { commandWords, parseShell } from "./shell.ts";
 import { clean, NAME_NOT_SHARED, personName, quoted, remotePath, SELF_ELSEWHERE, shortId, type SiblingSummary } from "../shared/envelope.ts";
 import type { FeedFile, Goal, GoalSnapshot, Harness, HotState, InjectedState } from "../shared/types.ts";
@@ -401,18 +401,24 @@ export function relatedGoals(home: string, ws: string, goalId: string): Map<stri
   return out;
 }
 
-/** Session keys shared from this machine (their activity is read locally, not from the team feed). */
+/** Session keys shared from this machine that worked in the last 6 hours (their activity is read locally, not from the
+ *  team feed, which holds nothing older that counts). */
 export function localKeys(home: string): Set<string> {
   const out = new Set<string>();
-  try {
-    for (const n of fs.readdirSync(layout.hotDir(home))) {
-      const h = readJson<HotState>(path.join(layout.hotDir(home), n));
-      if (h?.share?.session_key) out.add(h.share.session_key);
-    }
-  } catch {
-    /* none */
+  for (const lid of recentLids(home)) {
+    const key = readJson<HotState>(layout.hot(home, lid))?.share?.session_key;
+    if (key) out.add(key);
   }
   return out;
+}
+
+/**
+ * The sessions whose work the card, the hold and the notes can still be about, by the age of their activity files: a
+ * machine keeps the hot file of every session ever shared, and reading thousands of them on each edit took seconds. A
+ * little over the longest window, so a session is never dropped before its last act is.
+ */
+function recentLids(home: string): string[] {
+  return activityLids(home, CARD_WINDOW_MS + 5 * 60_000);
 }
 
 /**
@@ -522,35 +528,17 @@ export function activityHot(home: string, lid: string, hot: HotState | null): Ho
   return startingHot(home, lid, hot);
 }
 
-/** Other shared sessions on this machine bound to the same goal (`everyLocal`: this one too), with their acts toward it:
- *  those a sync pass made, and those a folder rule shared at their start that no pass has made yet (A2-local-7). */
+/** Other shared sessions on this machine bound to the same goal (`everyLocal`: this one too) that worked in the last 6
+ *  hours, with their acts toward it: those a sync pass made, and those a folder rule shared at their start that no pass
+ *  has made yet (A2-local-7). */
 export function siblings(home: string, lid: string, goalId: string, everyLocal = false): Sibling[] {
-  let names: string[] = [];
-  try {
-    names = fs.readdirSync(layout.hotDir(home)).filter((n) => n.endsWith(".json"));
-  } catch {
-    names = [];
-  }
   const out: Sibling[] = [];
-  const known = new Set<string>();
-  for (const n of names) {
-    const hot = readJson<HotState>(path.join(layout.hotDir(home), n));
-    if (hot?.share) known.add(hot.local_id);
-    if (!hot || (hot.local_id === lid && !everyLocal) || !working(hot)) continue;
-    if (liveGoalId(hot, readJson<InjectedState>(layout.injected(home, hot.local_id))) !== goalId) continue;
-    out.push({ lid: hot.local_id, hot, acts: readActs(home, hot.local_id).filter((a) => towardGoal(a, goalId)) });
-  }
-  let starting: string[] = [];
-  try {
-    starting = fs.readdirSync(layout.activityDir(home)).filter((n) => n.endsWith(".starting"));
-  } catch {
-    /* none */
-  }
-  for (const n of starting) {
-    const other = n.slice(0, -".starting".length);
-    if (known.has(other) || (other === lid && !everyLocal)) continue;
-    const hot = startingHot(home, other, null);
-    if (!hot || hot.goal?.id !== goalId) continue;
+  for (const other of recentLids(home)) {
+    if (other === lid && !everyLocal) continue;
+    const own = readJson<HotState>(layout.hot(home, other));
+    const hot = own?.share ? own : startingHot(home, other, own);
+    if (!hot || !working(hot)) continue;
+    if ((own?.share ? liveGoalId(hot, readJson<InjectedState>(layout.injected(home, other))) : hot.goal?.id) !== goalId) continue;
     out.push({ lid: other, hot, acts: readActs(home, other).filter((a) => towardGoal(a, goalId)) });
   }
   return out;
@@ -782,13 +770,16 @@ export function crossOverlap(
  * the in-flight part is cut first (A1-cross-7). `openAsks` false (`align team` where an agent may be reading) leaves
  * the open asks out, so they never reach a model (A2-cross-8).
  */
+/** What the supported coding apps leave in the shells they run commands in. */
+export const AGENT_MARKS = ["CLAUDECODE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID", "CURSOR_AGENT", "GEMINI_CLI", "OPENCODE", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "AI_AGENT"];
+
 /**
  * Whether an agent may be reading a command's output: it is not written to a terminal (agents' shells pipe it), or it
- * runs inside Claude Code's (`CLAUDECODE`) or Codex's (`CODEX_SANDBOX`, `CODEX_SANDBOX_NETWORK_DISABLED`,
- * `CODEX_THREAD_ID`) shell.
+ * carries a mark that a supported coding app leaves in the shells it runs commands in. A mark is a sign, not a lock: a
+ * program can take it out of its own environment.
  */
 export function agentMayRead(tty: boolean, env: NodeJS.ProcessEnv = process.env): boolean {
-  return !tty || !!(env.CLAUDECODE || env.CODEX_SANDBOX || env.CODEX_SANDBOX_NETWORK_DISABLED || env.CODEX_THREAD_ID);
+  return !tty || AGENT_MARKS.some((name) => !!env[name]);
 }
 
 export function podReport(home: string, lid: string | null, ws: string, goalId: string, cwd: string | null, max = 1500, now = Date.now(), everyLocal = false, openAsks = true): string {

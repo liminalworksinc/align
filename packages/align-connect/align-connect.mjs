@@ -12,7 +12,7 @@
 
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -56,8 +56,10 @@ function load() {
 }
 function save(data) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  writeFileSync(file, JSON.stringify(data, null, 2), { mode: 0o600 });
-  chmodSync(file, 0o600);
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
+  chmodSync(tmp, 0o600);
+  renameSync(tmp, file);
 }
 let store = load();
 
@@ -66,7 +68,7 @@ const FETCH_TIMEOUT_MS = 30_000;
 async function json(url, init) {
   const r = await fetch(url, { ...init, signal: init?.signal ?? AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   const body = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(`${init?.method ?? "GET"} ${url}: ${r.status} ${body.error_description ?? body.error ?? ""}`.trim());
+  if (!r.ok) throw Object.assign(new Error(`${init?.method ?? "GET"} ${url}: ${r.status} ${body.error_description ?? body.error ?? ""}`.trim()), { status: r.status, code: body.error });
   return body;
 }
 
@@ -139,10 +141,22 @@ async function signIn() {
 
 const tokenFields = (t) => ({ access_token: t.access_token, refresh_token: t.refresh_token, expires_at: Date.now() + (t.expires_in ?? 3600) * 1000 });
 
+/** The token endpoint's own word that the stored sign-in is over (RFC 6749 section 5.2). */
+const signInEnded = (e) => (e.status === 400 || e.status === 401) && (e.code === "invalid_grant" || e.code === "invalid_client");
+
+/** True: `store` has a fresh access token. False: there is no sign-in, or the server ended it. Throws, and keeps the
+ *  sign-in for the next try, when the server could not be asked or answered anything else (offline, a timeout, 429,
+ *  5xx): the app gets "Align is not reachable", not a browser window. */
 let refreshing = null;
 async function refresh() {
-  if (!store.refresh_token) return false;
   if (refreshing) return refreshing;
+  if (!store.refresh_token) return false;
+  // Another app on this computer may have refreshed the same sign-in: a refresh token works once.
+  const saved = load();
+  if (saved.refresh_token && saved.refresh_token !== store.refresh_token) {
+    store = saved;
+    if (store.expires_at > Date.now() + 30_000) return true;
+  }
   const usedRefreshToken = store.refresh_token;
   refreshing = (async () => {
     try {
@@ -155,7 +169,14 @@ async function refresh() {
       save(store);
       return true;
     } catch (e) {
-      log(`refresh failed (${e.message}); signing in again`);
+      if (!signInEnded(e)) throw new Error(`could not refresh the sign-in (${e.message}); it is kept for the next try`);
+      // Another app may have spent this refresh token while this one asked: its new sign-in is the good one.
+      const other = load();
+      if (other.refresh_token && other.refresh_token !== usedRefreshToken) {
+        store = other;
+        if (store.expires_at > Date.now() + 30_000) return true;
+      }
+      log(`the sign-in has ended (${e.message}); signing in again`);
       store = {};
       save(store);
       return false;

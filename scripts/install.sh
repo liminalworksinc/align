@@ -4,6 +4,10 @@
 # Intended usage:
 #   curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
 #
+# It installs the released version pinned below, never the tip of main: the web app and CLI source at the release tag,
+# checked against the pinned commit id before any of it is checked out or run, or (--cli-only) the released tarball,
+# checked against its pinned SHA-256. Developers who want unreleased code ask for it with --branch main.
+#
 # Audit before running, or preview with:
 #   curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash -s -- --dry-run
 
@@ -14,11 +18,15 @@ DEFAULT_INSTALL_DIR="${ALIGN_INSTALL_DIR:-$HOME/.align-app}"
 DEFAULT_CLI_DIR="${ALIGN_CLI_DIR:-$HOME/.local/lib/align-agent}"
 DEFAULT_BIN_DIR="${ALIGN_BIN_DIR:-$HOME/.local/bin}"
 DEFAULT_REPO_URL="${ALIGN_REPO_URL:-https://github.com/liminalworksinc/align.git}"
-DEFAULT_BRANCH="${ALIGN_BRANCH:-main}"
+DEFAULT_BRANCH="${ALIGN_BRANCH:-}"
+# The pinned release. Bump all four values together (packages/align-agent/README.md, "Publishing a release");
+# scripts/test-install.sh checks them against AGENT_RELEASE in lib/paste-lines.ts and against the tag itself.
 PINNED_RELEASE_VERSION="0.5.0"
-PINNED_TARBALL_URL="https://github.com/liminalworksinc/align/releases/download/agent-v${PINNED_RELEASE_VERSION}/liminal-align-agent-${PINNED_RELEASE_VERSION}.tgz"
+PINNED_RELEASE_TAG="agent-v${PINNED_RELEASE_VERSION}"
+PINNED_RELEASE_COMMIT="907fac39f8a98c71de5d703b15fc891d7d1b5aaa"
+PINNED_TARBALL_URL="https://github.com/liminalworksinc/align/releases/download/${PINNED_RELEASE_TAG}/liminal-align-agent-${PINNED_RELEASE_VERSION}.tgz"
 PINNED_TARBALL_SHA256="c973437eb91307278305120b79dc6243477467d8bacb3ffd542c39ee7aea44e8"
-PINNED_HELPER_URL="https://github.com/liminalworksinc/align/releases/download/agent-v${PINNED_RELEASE_VERSION}/align-confirm-helper-${PINNED_RELEASE_VERSION}-darwin-universal.tar.gz"
+PINNED_HELPER_URL="https://github.com/liminalworksinc/align/releases/download/${PINNED_RELEASE_TAG}/align-confirm-helper-${PINNED_RELEASE_VERSION}-darwin-universal.tar.gz"
 PINNED_HELPER_SHA256="de3446eaf925138f5ad4cf2263bc6fc14cd9c3fd58ccd6cd7578709b9a337fcb"
 
 INSTALL_DIR="$DEFAULT_INSTALL_DIR"
@@ -27,6 +35,7 @@ BIN_DIR="$DEFAULT_BIN_DIR"
 REPO_URL="$DEFAULT_REPO_URL"
 BRANCH="$DEFAULT_BRANCH"
 CLI_ONLY=0
+APP_ONLY=0
 TARBALL_URL="${ALIGN_TARBALL_URL:-}"
 TARBALL_SHA256="${ALIGN_TARBALL_SHA256:-}"
 HELPER_URL="${ALIGN_HELPER_URL:-}"
@@ -35,12 +44,18 @@ SKIP_HELPER=0
 DRY_RUN=0
 NODE_BIN=""
 CLI_TMP_WORK=""
+NEW_CLONE=""
 
 cleanup_cli_tmp() {
   if [ -n "${CLI_TMP_WORK:-}" ] && [ -d "$CLI_TMP_WORK" ]; then
     rm -rf "$CLI_TMP_WORK"
   fi
   CLI_TMP_WORK=""
+  # A clone this run started and did not finish: remove it, so the next run is not stopped by a half-made folder.
+  if [ -n "${NEW_CLONE:-}" ] && [ -d "$NEW_CLONE" ]; then
+    rm -rf "$NEW_CLONE"
+  fi
+  NEW_CLONE=""
 }
 trap cleanup_cli_tmp EXIT
 trap 'cleanup_cli_tmp; exit 130' INT
@@ -71,13 +86,14 @@ die()  { printf '%s[error]%s %s\n' "$C_RED" "$C_RESET" "$1" >&2; exit 1; }
 
 usage() {
   cat <<EOF
-Align Installer - installs the Align repository and builds the local \`align\` CLI.
+Align Installer - installs the released Align web app (${PINNED_RELEASE_TAG}) and builds its local \`align\` CLI.
 
 Usage:
   install.sh [options]
 
 Options:
   --cli-only        Fast path: install the prebuilt verified CLI tarball only (no git clone or web app; default dir: ${DEFAULT_CLI_DIR})
+  --app-only        Get the web app only, without building or installing an \`align\` command (for a Homebrew CLI)
   --tarball-url <u|p>
                     Tarball URL or local path for --cli-only (requires --tarball-sha256)
   --tarball-sha256 <hex>
@@ -89,7 +105,8 @@ Options:
   --dir <path>      Install directory (default: ${DEFAULT_INSTALL_DIR})
   --bin-dir <path>  Directory for the \`align\` executable wrapper (default: ${DEFAULT_BIN_DIR})
   --repo <url>      Git repository URL or local path (default: ${DEFAULT_REPO_URL})
-  --branch <ref>    Git branch to install or update (default: ${DEFAULT_BRANCH})
+  --branch <name>   For developers: follow the tip of a git branch, such as main, instead of the pinned release
+                    (unreleased code, with no pinned commit to check it against)
   --skip-helper     Skip installing or building the optional macOS Touch ID confirm helper
   --dry-run         Print planned steps without modifying disk
   -h, --help        Show this help message and exit
@@ -212,6 +229,10 @@ parse_args() {
         CLI_ONLY=1
         shift
         ;;
+      --app-only)
+        APP_ONLY=1
+        shift
+        ;;
       --tarball-url)
         [ "$#" -ge 2 ] || die "Missing value for --tarball-url"
         TARBALL_URL="$2"
@@ -278,12 +299,13 @@ parse_args() {
         shift
         ;;
       --branch)
-        [ "$#" -ge 2 ] || die "Missing value for --branch"
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die "Missing value for --branch"
         BRANCH="$2"
         shift 2
         ;;
       --branch=*)
         BRANCH="${1#--branch=}"
+        [ -n "$BRANCH" ] || die "Missing value for --branch"
         shift
         ;;
       --skip-helper)
@@ -303,6 +325,10 @@ parse_args() {
         ;;
     esac
   done
+
+  if [ "$CLI_ONLY" -eq 1 ] && [ "$APP_ONLY" -eq 1 ]; then
+    die "Pass either --cli-only or --app-only, not both."
+  fi
 
   if [ "$CLI_ONLY" -eq 1 ]; then
     local using_pinned_tarball=0
@@ -342,7 +368,6 @@ parse_args() {
   [ -n "$INSTALL_DIR" ] || die "--dir must not be empty"
   [ -n "$BIN_DIR" ] || die "--bin-dir must not be empty"
   [ -n "$REPO_URL" ] || die "--repo must not be empty"
-  [ -n "$BRANCH" ] || die "--branch must not be empty"
 
   INSTALL_DIR="$(resolve_abs_path "$INSTALL_DIR")"
   BIN_DIR="$(resolve_abs_path "$BIN_DIR")"
@@ -490,43 +515,131 @@ install_cli_only() {
   ok "Installed verified Align CLI into ${INSTALL_DIR}"
 }
 
-sync_repo() {
-  step "Fetching Align source (${BRANCH})"
-  info "Repository: ${REPO_URL}"
-  info "Directory:  ${INSTALL_DIR}"
+# Is there a commit in the checkout that did not come from Align's repository? Counts what HEAD (and the local branch
+# about to be reset, if any) holds that no origin branch and no tag does.
+has_local_commits() {
+  local refs=(HEAD)
+  if [ -n "$BRANCH" ] && git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/heads/${BRANCH}"; then
+    refs+=("refs/heads/${BRANCH}")
+  fi
+  git -C "$INSTALL_DIR" rev-parse --verify --quiet HEAD >/dev/null || return 1
+  [ -n "$(git -C "$INSTALL_DIR" rev-list --max-count=1 "${refs[@]}" --not --remotes=origin --tags)" ]
+}
 
-  if [ -e "$INSTALL_DIR/.git" ]; then
-    local dirty
-    dirty="$(git -C "$INSTALL_DIR" status --porcelain)"
-    if [ -n "$dirty" ]; then
-      if [ "$DRY_RUN" -eq 1 ]; then
-        warn "[dry-run] ${INSTALL_DIR} has uncommitted changes; a real install would stop here to avoid overwriting local edits."
-        return 0
-      fi
-      die "${INSTALL_DIR} has uncommitted changes. Refusing to overwrite local edits. Commit or stash your changes, or install elsewhere with --dir <path>."
+# The database schema a commit's code migrates to, or nothing when it has none.
+schema_of() {
+  git -C "$INSTALL_DIR" show "$1:lib/v2/core.mts" 2>/dev/null |
+    sed -nE 's/^export const SCHEMA_VERSION = ([0-9]+);.*/\1/p' | head -n 1
+}
+
+# Stops unless the commit just fetched for the release tag is the pinned one. Nothing has been checked out yet.
+verify_release_commit() {
+  local actual
+  actual="$(git -C "$1" rev-parse --verify --quiet "$2^{commit}" || true)"
+  if [ "$actual" != "$PINNED_RELEASE_COMMIT" ]; then
+    die "Tag ${PINNED_RELEASE_TAG} is at commit ${actual:-unknown}, not the pinned ${PINNED_RELEASE_COMMIT}. Nothing from it was installed."
+  fi
+  ok "Verified ${PINNED_RELEASE_TAG} is commit ${PINNED_RELEASE_COMMIT}"
+}
+
+no_release_tag() {
+  die "Could not fetch ${PINNED_RELEASE_TAG} from ${REPO_URL}. Check the network connection. If this is your own copy of the repository without that tag, name a branch with --branch <name>."
+}
+
+# quickstart installs packages and builds only when they are missing, so an update has to retire what belongs to the
+# commit it replaced: packages when the lockfile changed, and the marker of a finished production build.
+refresh_web_app() {
+  local before="$1"
+  [ -n "$before" ] && [ "$before" != "$(git -C "$INSTALL_DIR" rev-parse HEAD)" ] || return 0
+  rm -f "${INSTALL_DIR}/.next/BUILD_ID"
+  if [ -d "${INSTALL_DIR}/node_modules" ] && ! git -C "$INSTALL_DIR" diff --quiet "$before" HEAD -- package-lock.json; then
+    step "Updating the web app's packages"
+    (cd "$INSTALL_DIR" && npm ci)
+  fi
+}
+
+# Starting the web app used to change this checkout itself: `next dev` appended a marked block to AGENTS.md, so every
+# install that had run once looked edited and could not be updated. Put the file back when that block is all that changed.
+undo_framework_edit() {
+  local file="${INSTALL_DIR}/AGENTS.md" kept
+  [ "$(git -C "$INSTALL_DIR" status --porcelain)" = " M AGENTS.md" ] || return 0
+  # $(...) drops the blank lines the block left at the end of the file, on both sides.
+  kept="$(sed '/^<!-- BEGIN:nextjs-agent-rules -->$/,/^<!-- END:nextjs-agent-rules -->$/d' "$file")"
+  [ "$kept" = "$(git -C "$INSTALL_DIR" show HEAD:AGENTS.md)" ] || return 0
+  [ "$DRY_RUN" -eq 1 ] || git -C "$INSTALL_DIR" checkout --quiet -- AGENTS.md
+  FRAMEWORK_EDIT=1
+}
+
+update_repo() {
+  local dirty FRAMEWORK_EDIT=0
+  undo_framework_edit
+  dirty="$(git -C "$INSTALL_DIR" status --porcelain)"
+  [ "$FRAMEWORK_EDIT" -eq 0 ] || dirty=""
+  if [ -n "$dirty" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      warn "[dry-run] ${INSTALL_DIR} has uncommitted changes; a real install would stop here to avoid overwriting local edits."
+      return 0
     fi
+    die "${INSTALL_DIR} has uncommitted changes. Refusing to overwrite local edits. Commit or stash your changes, or install elsewhere with --dir <path>."
+  fi
 
-    local prev_head prev_origin
-    prev_head="$(git -C "$INSTALL_DIR" rev-parse HEAD 2>/dev/null || true)"
-    prev_origin="$(git -C "$INSTALL_DIR" rev-parse --verify "refs/remotes/origin/${BRANCH}" 2>/dev/null || true)"
-    if [ -n "$prev_origin" ] && [ -n "$prev_head" ] && [ "$prev_head" != "$prev_origin" ]; then
-      if [ "$DRY_RUN" -eq 1 ]; then
-        warn "[dry-run] ${INSTALL_DIR} has local commits not matching origin/${BRANCH}; a real install would stop here."
-        return 0
-      fi
-      die "${INSTALL_DIR} has local commits on ${BRANCH} (HEAD does not match origin/${BRANCH}). Refusing to overwrite local history; push/branch your commits or use --dir <path>."
+  if has_local_commits; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      warn "[dry-run] ${INSTALL_DIR} has local commits that are not in Align's repository; a real install would stop here."
+      return 0
     fi
+    die "${INSTALL_DIR} has local commits that are not in Align's repository. Refusing to overwrite local history; push/branch your commits or use --dir <path>."
+  fi
 
+  local before
+  before="$(git -C "$INSTALL_DIR" rev-parse --verify --quiet HEAD || true)"
+  if [ -n "$BRANCH" ]; then
     if [ "$DRY_RUN" -eq 1 ]; then
       info "[dry-run] git -C \"${INSTALL_DIR}\" fetch --depth 1 origin \"${BRANCH}\""
       info "[dry-run] git -C \"${INSTALL_DIR}\" checkout -B \"${BRANCH}\" \"origin/${BRANCH}\""
       return 0
     fi
-
     git -C "$INSTALL_DIR" fetch --depth 1 origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
     git -C "$INSTALL_DIR" checkout -B "$BRANCH" "origin/${BRANCH}"
-    INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
-    ok "Updated existing checkout in ${INSTALL_DIR}"
+  else
+    if [ "$DRY_RUN" -eq 1 ]; then
+      info "[dry-run] git -C \"${INSTALL_DIR}\" fetch --depth 1 origin tag ${PINNED_RELEASE_TAG}"
+      info "[dry-run] verify the tag is commit ${PINNED_RELEASE_COMMIT}"
+      info "[dry-run] git -C \"${INSTALL_DIR}\" checkout --detach ${PINNED_RELEASE_COMMIT}"
+      return 0
+    fi
+    # The fetched commit stays out of the checkout's own tags until it is verified.
+    git -C "$INSTALL_DIR" fetch --depth 1 --no-tags origin "refs/tags/${PINNED_RELEASE_TAG}" || no_release_tag
+    verify_release_commit "$INSTALL_DIR" FETCH_HEAD
+    # An older installer followed main, which can be ahead of the release. Align refuses a database newer than its code
+    # and has no way to downgrade one, so going back over a schema step would leave a web app that cannot start.
+    local have want
+    have="$(schema_of HEAD)"
+    want="$(schema_of FETCH_HEAD)"
+    if [ -n "$have" ] && [ -n "$want" ] && [ "$have" -gt "$want" ]; then
+      die "${INSTALL_DIR} follows unreleased code with database schema ${have}; ${PINNED_RELEASE_TAG} has schema ${want} and could not open its database. Nothing was changed. Run this installer again after the next release, or stay on unreleased code with --branch main."
+    fi
+    git -C "$INSTALL_DIR" update-ref "refs/tags/${PINNED_RELEASE_TAG}" FETCH_HEAD
+    git -C "$INSTALL_DIR" -c advice.detachedHead=false checkout --detach "$PINNED_RELEASE_COMMIT"
+  fi
+  refresh_web_app "$before"
+  INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
+  ok "Updated existing checkout in ${INSTALL_DIR}"
+}
+
+sync_repo() {
+  if [ -n "$BRANCH" ]; then
+    step "Fetching Align source (branch ${BRANCH})"
+    warn "Branch ${BRANCH} is not a release: its commit is not pinned or checked. Leave out --branch (and ALIGN_BRANCH) to install ${PINNED_RELEASE_TAG}."
+  else
+    step "Fetching Align source (${PINNED_RELEASE_TAG})"
+    info "Commit:     ${PINNED_RELEASE_COMMIT}"
+  fi
+  info "Repository: ${REPO_URL}"
+  info "Directory:  ${INSTALL_DIR}"
+
+  if [ -e "$INSTALL_DIR/.git" ]; then
+    update_repo
     return 0
   fi
 
@@ -541,12 +654,25 @@ sync_repo() {
 
   if [ "$DRY_RUN" -eq 1 ]; then
     info "[dry-run] mkdir -p \"$(dirname "$INSTALL_DIR")\""
-    info "[dry-run] git clone --depth 1 --branch \"${BRANCH}\" \"${REPO_URL}\" \"${INSTALL_DIR}\""
+    if [ -n "$BRANCH" ]; then
+      info "[dry-run] git clone --depth 1 --branch \"${BRANCH}\" \"${REPO_URL}\" \"${INSTALL_DIR}\""
+    else
+      info "[dry-run] git clone --depth 1 --no-checkout --branch ${PINNED_RELEASE_TAG} \"${REPO_URL}\" \"${INSTALL_DIR}\""
+      info "[dry-run] verify the tag is commit ${PINNED_RELEASE_COMMIT}, then check it out"
+    fi
     return 0
   fi
 
   mkdir -p "$(dirname "$INSTALL_DIR")"
-  git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$INSTALL_DIR"
+  if [ -n "$BRANCH" ]; then
+    git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$INSTALL_DIR"
+  else
+    NEW_CLONE="$INSTALL_DIR"
+    git -c advice.detachedHead=false clone --depth 1 --no-checkout --branch "$PINNED_RELEASE_TAG" "$REPO_URL" "$INSTALL_DIR" || no_release_tag
+    verify_release_commit "$INSTALL_DIR" HEAD
+    git -C "$INSTALL_DIR" -c advice.detachedHead=false checkout --detach "$PINNED_RELEASE_COMMIT"
+    NEW_CLONE=""
+  fi
   INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
   ok "Cloned Align into ${INSTALL_DIR}"
 }
@@ -648,12 +774,35 @@ EOF
   ok "Installed executable wrapper at ${wrapper_path}"
 }
 
+# `align on` asks for an OpenAI key unless --provider names another, and off macOS it needs the software key opt-in.
+align_on_line() {
+  if [ "$(uname -s)" = "Darwin" ]; then
+    printf 'align on   # or: align on --provider anthropic'
+  else
+    printf 'align on --allow-software-key   # or add: --provider anthropic'
+  fi
+}
+
 print_summary() {
   local wrapper_path="${BIN_DIR}/align"
 
   printf '\n'
   if [ "$DRY_RUN" -eq 1 ]; then
     printf '%sDry run complete.%s No files were modified.\n' "$C_BOLD" "$C_RESET"
+    return 0
+  fi
+
+  if [ "$APP_ONLY" -eq 1 ]; then
+    printf '%sAlign web app installed (--app-only).%s\n' "$C_GREEN$C_BOLD" "$C_RESET"
+    printf '  Install dir: %s\n' "$INSTALL_DIR"
+    printf '\n%sNext steps:%s\n' "$C_BOLD" "$C_RESET"
+    printf '  1. Start the local Align web app:\n'
+    printf '     cd "%s" && npm run quickstart\n' "$INSTALL_DIR"
+    printf '  2. In another terminal, pair the align CLI you already have:\n'
+    printf '     align login --server http://127.0.0.1:3100 && align install\n'
+    printf '  3. In the folder you work in, share its new sessions toward a goal (they stay private until you do):\n'
+    printf '     align goals\n'
+    printf '     align share --dir --workspace "<workspace>" --goal "<goal title>"\n'
     return 0
   fi
 
@@ -670,12 +819,15 @@ print_summary() {
     fi
 
     printf '\n%sNext steps:%s\n' "$C_BOLD" "$C_RESET"
-    printf '  1. Pair the CLI with your Align server:\n'
-    printf '     align login --dev && align install\n'
-    printf '  2. Enable approvals, sandbox, and Teammate Inbox:\n'
-    printf '     align on\n'
+    printf '  1. Pair the CLI with your Align server (a local one: align login --dev):\n'
+    printf '     align login --server <url> && align install\n'
+    printf '  2. In the folder you work in, share its new sessions toward a goal (they stay private until you do):\n'
+    printf '     align goals\n'
+    printf '     align share --dir --workspace "<workspace>" --goal "<goal title>"\n'
+    printf '  3. Optional: approvals, sandbox, and Teammate Inbox (needs a model provider key):\n'
+    printf '     %s\n' "$(align_on_line)"
     printf '\nNote: Installed CLI-only without cloning the local web app.\n'
-    printf 'Re-run without --cli-only to clone the local web app, or install via Homebrew (`brew install liminalworksinc/tap/align`).\n'
+    printf 'Re-run with --app-only to add the local web app.\n'
     return 0
   fi
 
@@ -693,10 +845,13 @@ print_summary() {
   printf '\n%sNext steps:%s\n' "$C_BOLD" "$C_RESET"
   printf '  1. Start the local Align web app:\n'
   printf '     cd "%s" && npm run quickstart\n' "$INSTALL_DIR"
-  printf '  2. Pair the CLI with your local server:\n'
+  printf '  2. In another terminal, pair the CLI with your local server:\n'
   printf '     align login --server http://127.0.0.1:3100 && align install\n'
-  printf '  3. Enable macOS Touch ID, sandbox, and Teammate Inbox:\n'
-  printf '     align on\n'
+  printf '  3. In the folder you work in, share its new sessions toward a goal (they stay private until you do):\n'
+  printf '     align goals\n'
+  printf '     align share --dir --workspace "<workspace>" --goal "<goal title>"\n'
+  printf '  4. Optional: approvals, sandbox, and Teammate Inbox (needs a model provider key):\n'
+  printf '     %s\n' "$(align_on_line)"
 }
 
 main() {
@@ -706,9 +861,9 @@ main() {
     install_cli_only
   else
     sync_repo
-    build_agent
+    [ "$APP_ONLY" -eq 1 ] || build_agent
   fi
-  install_wrapper
+  [ "$APP_ONLY" -eq 1 ] || install_wrapper
   print_summary
 }
 

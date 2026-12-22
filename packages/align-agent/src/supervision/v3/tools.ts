@@ -7,6 +7,7 @@ import type { Tool, ToolCtx } from "../mcp/tools.ts";
 import { headerHarnessFor } from "../mcp/server.ts";
 import type { Schema } from "../mcp/validate.ts";
 import { untrusted } from "../untrusted.ts";
+import { tellHandoffs } from "./approval-handoff.ts";
 import { refusalFor, review, usd } from "./ask.ts";
 import { change, undo } from "./change.ts";
 import { listTransfers, summarizeTransfers } from "./receipts.ts";
@@ -23,6 +24,7 @@ import type { Runner } from "./runner.ts";
 import { repoIdentity } from "./snapshot.ts";
 import { V3Refusal } from "./types.ts";
 import type { RepoRuleBinding, V3Config } from "./types.ts";
+import { headlessHandoffMessage } from "./tty-helper.ts";
 import { sinceRequest } from "./window-time.ts";
 
 const S: Schema = { type: "string" };
@@ -70,7 +72,7 @@ export function v3Runtime(alignHomeDir: string | null = null): V3Runtime {
     if (hosted) { relays.delete(old); void hosted.stop().catch(() => undefined); }
   }
   if (!runtime) {
-    runtimes.set(key, runtime = createRuntime({ env, recover, runner, db }));
+    runtimes.set(key, runtime = createRuntime({ env, recover, runner, db, terminalHandoff: true }));
     // A process that ends without closing its daemon still removes its containers. One hook per home, for whichever
     // runtime is current then: a replaced runtime shares its runner with the one that took its place.
     if (first) {
@@ -197,13 +199,17 @@ export function harnessFor(ctx: ToolCtx): string {
 
 interface JobOwner { readonly session: string; readonly home: string | null }
 interface Job {
-  readonly promise: Promise<Record<string, unknown>>;
+  promise: Promise<Record<string, unknown>>;
   settled: Record<string, unknown> | null;
   readonly startedAt: number;
   /** When the result was ready. A result is kept for its caller from then, however long the work took. */
   settledAt: number | null;
   readonly session: string;
   readonly home: string | null;
+  /** The approval this work waits for in a terminal, and whether its caller was told of it. */
+  approval: { readonly id: string; told: boolean } | null;
+  /** Wakes a caller that is waiting, so the person hears of an approval while it can still be given. */
+  wake: (() => void) | null;
 }
 const jobs = new Map<string, Job>();
 
@@ -252,7 +258,13 @@ function startJob(owner: JobOwner, work: () => Promise<Record<string, unknown>>)
     }
   }
   const handle = `a_${randomBytes(12).toString("hex")}`;
-  const job: Job = { promise: work().catch(refusal), settled: null, startedAt: now, settledAt: null, session: owner.session, home: owner.home };
+  const job: Job = {
+    promise: Promise.resolve({}), settled: null, startedAt: now, settledAt: null, session: owner.session, home: owner.home, approval: null, wake: null,
+  };
+  job.promise = tellHandoffs(notice => {
+    job.approval = notice ? { id: notice.id, told: false } : null;
+    if (notice) job.wake?.();
+  }, work).catch(refusal);
   void job.promise.then(value => { job.settled = value; job.settledAt = Date.now(); });
   jobs.set(handle, job);
   return handle;
@@ -269,11 +281,21 @@ async function awaitJob(owner: JobOwner, handle: string, waitMs: number): Promis
   }
   if (!job.settled) {
     let value: Record<string, unknown> | null = null;
-    if (waitMs > 0) {
+    // An approval in a terminal has two minutes. The caller hears of it at once, one time, and then waits as usual.
+    if (waitMs > 0 && (!job.approval || job.approval.told)) {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const running = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), waitMs); });
+      const running = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), waitMs); job.wake = () => resolve(null); });
       value = await Promise.race([job.promise, running]);
       clearTimeout(timer);
+      job.wake = null;
+    }
+    if (value === null && job.approval) {
+      job.approval.told = true;
+      return {
+        status: "running", handle, seconds: Math.round((Date.now() - job.startedAt) / 1000),
+        approval_needed: job.approval.id, message: headlessHandoffMessage(job.approval.id),
+        next: `Tell the person now: only they can run \`align approve ${job.approval.id}\`, in their own terminal. Then call align_wait with this handle.`,
+      };
     }
     if (value === null) {
       return { status: "running", handle, seconds: Math.round((Date.now() - job.startedAt) / 1000),
@@ -601,7 +623,8 @@ const alignSend: Tool = {
   name: "align_send",
   description: "Send a request to a person in your Align workspace: a message, a review request or a change request. The text is " +
     "written here and secrets are removed on this machine. The first request to a person opens one approval window on the Mac. " +
-    "To answer a request you received, pass reply_to with its request_id instead of to.",
+    "Pass summary: one line on what the request is about. The other person and the Align server see it before the request is accepted, " +
+    "so leave private details in body. To answer a request you received, pass reply_to with its request_id instead of to.",
   inputSchema: {
     type: "object",
     properties: {
@@ -730,7 +753,7 @@ export const V3_LISTED: Record<string, { description: string; inputSchema: Schem
     inputSchema: { type: "object", properties: { receipt: S, limit: { type: "integer" } } },
   },
   align_send: {
-    description: "Send a message, review request or change request to a person in your Align workspace. Secrets removed locally. To answer a received request pass reply_to.",
+    description: "Send a message, review request or change request to a person in your Align workspace. Secrets removed locally. Pass summary: one line they and the server see before accepting. To answer a received request pass reply_to.",
     inputSchema: {
       type: "object",
       properties: { to: S, workspace: S, action: { type: "string", enum: ["message", "review", "change"] }, body: S, summary: S, reply_to: S, wait_sec: { type: "integer" } },

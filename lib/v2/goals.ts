@@ -181,12 +181,12 @@ function parentsFor(pp: PolicyPrincipal, g: GoalRow): ParentRef[] {
 
 /** The goal's owner confirms it still fits a parent's current version. */
 export async function confirmParent(pp: PolicyPrincipal, goalId: string, parentId: string) {
-  const g = goalRow(pp.wsId, goalId);
-  if (!g) throw notFound();
-  need(pp, "goal.edit", goalObj(g));
-  if (!parentIds(pp.wsId, goalId).includes(parentId)) throw notFound();
-  const at = nowIso();
   await tx(() => {
+    const g = goalRow(pp.wsId, goalId);
+    if (!g) throw notFound();
+    need(pp, "goal.edit", goalObj(g));
+    if (!parentIds(pp.wsId, goalId).includes(parentId)) throw notFound();
+    const at = nowIso();
     reviewParents(pp.wsId, goalId, at, parentId);
     audit(pp.wsId, pp.userId, "goal.parent_reviewed", goalId, at);
   });

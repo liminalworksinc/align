@@ -14,7 +14,7 @@ import { ANTIGRAVITY_HOT, CURSOR_HOT, GEMINI_CLI_HOT } from "./adapters/hot.ts";
 import { credentialsFile, loadCredentials, loadPendingRevokes } from "./api.ts";
 import { hooksBuildDiffers } from "./build.ts";
 import type { Config } from "./context.ts";
-import { hookEvents, pluginHooksFile, POST_FLAG, sha256File, type InstallRecord } from "./install.ts";
+import { claudeHookState, hookEvents, pluginHooksFile, POST_FLAG, sha256File, type InstallRecord } from "./install.ts";
 import { resolvePaths } from "./paths.ts";
 import { readJson } from "./shared/fsx.ts";
 import { layout } from "./shared/layout.ts";
@@ -281,24 +281,24 @@ function inspectHooksReadOnly(env: NodeJS.ProcessEnv, distDir?: string): HooksIn
   const home = paths.alignHome;
   const rec = readJson<InstallRecord>(layout.install(home));
   const marker = path.join(home, "bin", "current", "hook.js");
-  const countEvents = (file: string, events: readonly string[], key: (j: Record<string, unknown>) => unknown) => {
+  const present = (file: string, events: readonly string[], key: (j: Record<string, unknown>) => unknown): readonly string[] => {
     try {
       const j = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
       const hooks = (key(j) || {}) as Record<string, unknown>;
-      return events.filter((e) => JSON.stringify(hooks[e] || []).includes(marker)).length;
+      return events.filter((e) => JSON.stringify(hooks[e] || []).includes(marker));
     } catch {
-      return 0;
+      return [];
     }
   };
-  const c = countEvents(pluginHooksFile(paths), hookEvents("claude"), (j) => j.hooks);
+  const countEvents = (...a: Parameters<typeof present>) => present(...a).length;
+  const claudeEvents = present(pluginHooksFile(paths), hookEvents("claude"), (j) => j.hooks);
   let older = false;
   try {
     const parsed = JSON.parse(fs.readFileSync(pluginHooksFile(paths), "utf8")) as { hooks?: { PreToolUse?: unknown } };
-    older = c > 0 && !JSON.stringify(parsed.hooks?.PreToolUse || []).includes(POST_FLAG);
+    older = claudeEvents.length > 0 && !JSON.stringify(parsed.hooks?.PreToolUse || []).includes(POST_FLAG);
   } catch {
     /* not installed */
   }
-  const olderWords = "edits in its sessions are confirmed from the files' content, not by Claude Code; run `align install`";
   const x = countEvents(path.join(paths.codexHome, "hooks.json"), hookEvents("codex"), (j) => j.hooks);
   const agCount = countEvents(path.join(hPaths.geminiConfigDir, "hooks.json"), ANTIGRAVITY_HOT.hookEvents, (j) => j.hooks);
   const curCount = countEvents(path.join(hPaths.cursorDir, "hooks.json"), CURSOR_HOT.hookEvents, (j) => j.hooks);
@@ -313,12 +313,11 @@ function inspectHooksReadOnly(env: NodeJS.ProcessEnv, distDir?: string): HooksIn
   }
   const installed = sha256File(marker);
   const hash = !rec ? "not installed" : !installed ? "missing" : installed === rec.hook_sha256 ? "ok" : "modified since install";
-  const n = hookEvents("claude").length;
   const m = hookEvents("codex").length;
   const agTotal = ANTIGRAVITY_HOT.hookEvents.length;
   const curTotal = CURSOR_HOT.hookEvents.length;
   const gemTotal = GEMINI_CLI_HOT.hookEvents.length;
-  const claude = c === n && !older ? "installed" : c === n ? `installed by an older Align (${olderWords})` : c ? `partial (${c}/${n}; ${olderWords})` : "not installed";
+  const claude = claudeHookState(claudeEvents, older);
   const codex = x === m ? "installed (trust them in Codex /hooks)" : x ? `partial (${x}/${m})` : "not installed";
   const antigravity = agCount === agTotal ? "installed" : agCount ? `partial (${agCount}/${agTotal})` : "not installed";
   const cursor = curCount === curTotal ? "installed" : curCount ? `partial (${curCount}/${curTotal})` : "not installed";

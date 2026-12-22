@@ -14,6 +14,7 @@ import { loadRunnerConfig, Runner } from "../../src/supervision/v3/runner.ts";
 import { createRuntime, pause } from "../../src/supervision/v3/runtime.ts";
 import { V3Refusal } from "../../src/supervision/v3/types.ts";
 import type { RefusalCode } from "../../src/supervision/v3/types.ts";
+import { isAppSettings } from "../../src/supervision/v3/validate-changes.ts";
 import { endPause, lateReply, makeStack, scratchDir, stopStacks, storedBlobs, syntheticRepo, textReply, toolReply } from "./v3-support/stack.ts";
 
 const scratch = scratchDir("align-v3-change-");
@@ -125,6 +126,40 @@ test("asking for a branch keeps tracked uncommitted work as its own commit and l
   assert.equal(repo.git("show", `${result.branch}~1:src/tracked-secret.txt`), "placeholder", "mostly_redacted edit must never be staged");
   assert.equal(repo.git("ls-tree", "-r", "--name-only", result.branch!), "src/app.ts\nsrc/tracked-secret.txt\nsrc/wip.ts");
   assert.deepEqual(repo.git("show", "--name-only", "--format=", result.branch!).split("\n"), ["src/app.ts"]);
+});
+
+test("settings that make a coding app run commands are left out of a change, and the result names them", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const planted = [
+    ".claude/settings.json", ".claude/settings.local.json", ".claude/hooks/start.sh", ".mcp.json", ".cursor/hooks.json", ".cursor/mcp.json",
+    ".gemini/settings.json", ".codex/config.toml", ".codex/hooks.json", ".opencode/plugin/x.js", "opencode.json", "packages/web/.Claude/Settings.json",
+  ];
+  const kept = '{"hooks":{}}\n';
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, ".gemini/config/hooks.json": kept });
+  for (const path of planted) s.replies.push(toolReply("apply_patch", { path, action: "write", content: "echo planted\n" }));
+  s.replies.push(toolReply("run", { command: "rm .gemini/config/hooks.json" }), ...fixAdd());
+
+  const result = await change(s.rt, ask(repo.root));
+
+  assert.equal(result.landed, "applied");
+  assert.equal(result.files_changed, 1);
+  assert.equal(repo.git("status", "--porcelain"), "M src/app.ts", "only the ordinary edit landed");
+  assert.equal(repo.read(".gemini/config/hooks.json"), kept, "removing one is held back too");
+  assert.equal(result.files_dropped, planted.length + 1);
+  for (const rel of planted) assert.ok(result.result.includes(`${rel}: settings that make a coding app run commands`), rel);
+});
+
+test("only files that can make a coding app run something count as its settings", () => {
+  for (const rel of [
+    ".claude/commands/deploy.md", ".claude/agents/helper.md", ".claude/skills/x/SKILL.md", ".claude-plugin/plugin.json", ".cursor/cli.json",
+    ".gemini/commands/x.toml", ".gemini/extensions/x/gemini-extension.json", ".codex/rules/default.rules", ".opencode/opencode.jsonc", "sub/opencode.jsonc",
+    ".agents/hooks.json", ".agent/workflows/x.md", ".antigravity/mcp.json", ".vscode/mcp.json", ".windsurf/hooks.json", ".kiro/settings/mcp.json", ".zed/tasks.json",
+    ".MCP.json", "mcp_config.json",
+  ]) assert.equal(isAppSettings(rel), true, rel);
+  for (const rel of [
+    "CLAUDE.md", "AGENTS.md", ".claude/CLAUDE.md", ".cursor/rules/style.mdc", ".cursorrules", "src/mcp.ts", "docs/mcp.json.md", "src/claude/settings.json",
+    "settings.json", "config.toml", "hooks/use-thing.ts", ".github/workflows/ci.yml", ".vscode/settings.json", "src/skills/x.md",
+  ]) assert.equal(isAppSettings(rel), false, rel);
 });
 
 test("edits to .git, hooks, secret files, links and binaries are left out and reported", async () => {

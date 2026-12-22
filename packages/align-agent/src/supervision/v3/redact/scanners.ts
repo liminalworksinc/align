@@ -8,15 +8,16 @@ import {
   ALGORITHM_LITERAL, ALNUM, AUTH_SCHEME, AUTHORITY_MAX, AUTHORITY_STOP, BARE_MAX, BARE_STOP, CALL_OR_INDEX,
   CLOSES_OBJECT, CODE_AFTER_QUOTE, CONNECTION_SCHEMES, DECLARED, DIGEST_WORDS, DOMAIN, EMAIL_DOMAIN, EMAIL_LOCAL,
   ENTROPY_MIN, ENTROPY_MIN_LENGTH, ENV_LOOKUP, FIELD_LIST_END, FIELD_NAME_CODE, FILE_SUFFIXES, FLAG_NOUNS,
-  HEX_LIST_GAP, HEX_NAME_REACH, HTML_TAGS, HYPHEN_WORD, IDENTIFIER, KEY_BACK_MAX, KEY_CHARS, KEY_HINT, KEY_MAX,
+  HEX_DECODER, HEX_ENCODING_NEXT, HEX_LIST_GAP, HEX_NAME_REACH, HTML_TAGS, HYPHEN_WORD, IDENTIFIER, KEY_BACK_MAX, KEY_CHARS, KEY_HINT, KEY_MAX,
   KEY_WORDS, KNOWN_ROOTS, LETTERS_ONLY, LINE_LEADING, LITERAL_OPEN, LOWER_HEX_ONLY, MEMBER_CHAIN, MEMBER_READ,
   MIN_VALUE, MORE_PAIRS, MULTI_WORD, NEGATION, NEXT_PAIR, NEXT_WORD, OPERATOR_AFTER, PASCAL, PATH_WORDS, PEM_BEGIN,
   PEM_BODY, PEM_END, PEM_MAX, PLAIN_WORD, QUOTED_MAX, REFERENCE_GROUP_AT_START, REGEX_BODY, REGEX_LITERAL, RUN_CHARS,
   SCHEME_CHARS, STOP_WORDS, STRING_PREFIX, TERNARY, TOKEN_RULES, TRAILING_COMMENT, TYPE_NAMES, TYPE_SUFFIX, WORD_SPLIT,
   XML_KEY_ATTR, XML_NAME_ATTR, XML_SCAN, XML_VALUE_ATTR, XML_VALUE_ELEMENT, YAML_BLOCK_HEADER, YAML_NESTED_KEY,
-  classifyKey, computedTemplate, inTable, isBlank, isPlaceholder, isQuote, isReference, skipBlanks, valueKind,
+  classifyKey, computedTemplate, inTable, isBlank, isPlaceholder, isQuote, isReference, passIsPassword, skipBlanks, valueKind,
   type KeyInfo, type RedactionKind, type Span,
 } from "./patterns.ts";
+import { continuedValue, detectCommandPasswords, detectPgpass, detectSplitLiterals } from "./shapes.ts";
 
 // ---- Provider tokens -------------------------------------------------------------------------------------------
 
@@ -674,9 +675,13 @@ export function detectAssignments(text: string, out: Span[]): void {
       if (!quotedKey && vs - lineStart <= 512 && closesString(text, lineStart, vs)) continue;
       span = parseValue(text, vs, assignCtx);
     }
+    if (span && info.bare && !passIsPassword(text.slice(Math.max(0, ks - 160), ks), text.slice(span.s, span.e))) span = null;
     if (span && span.e > span.s) {
       out.push(span);
       covered = Math.max(covered, span.e);
+      // `password = "abc" + "def"`: the rest of the value is in the literals after it.
+      const close = text.charCodeAt(span.e) === 92 ? span.e + 1 : span.e;
+      if (isQuote(text.charCodeAt(close))) covered = Math.max(covered, continuedValue(text, close, span.kind!, out));
     }
   }
 }
@@ -767,7 +772,7 @@ const blankOut = (m: string): string => " ".repeat(m.length);
  * A 40 or 64 character lower-case hex string is a commit id or a SHA-256 digest almost everywhere, so the random
  * test passes over it. It is also what `openssl rand -hex 32` makes. As a whole string literal, with a word before it
  * on its line or the line above that speaks of a key and none that speaks of a hash, it is taken as a key:
- * `hmac.new(b"...")`, `const key = "..."`.
+ * `hmac.new(b"...")`, `const key = "..."`. So is one that a call decodes into bytes.
  */
 function hexKeyLiteral(text: string, s: number, e: number): boolean {
   // Double or single quotes only: a backtick around a hash is inline code in Markdown.
@@ -799,7 +804,8 @@ function hexKeyLiteral(text: string, s: number, e: number): boolean {
   // The line above names a key only for a literal that opens its own line, as an element of a list under it does.
   const opens = line.trim().length === 0;
   const above = lineStart > ls ? clean(ls, lineStart).split(WORD_SPLIT) : [];
-  let key = false;
+  const decoder = HEX_DECODER.exec(text.slice(Math.max(0, s - 40), s));
+  let key = decoder !== null && (decoder[1] === undefined || HEX_ENCODING_NEXT.test(text.slice(e, e + 16)));
   for (const word of named) if (KEY_WORDS.has(word.toLowerCase())) key = true;
   for (const word of above) {
     const lower = word.toLowerCase();
@@ -863,7 +869,10 @@ export function scanAll(text: string): Span[] {
   detectTokens(text, spans);
   detectUrlCredentials(text, spans, userinfoAts);
   detectAssignments(text, spans);
+  detectCommandPasswords(text, spans);
+  detectPgpass(text, spans);
   detectEmails(text, spans, userinfoAts);
   detectHighEntropy(text, spans);
+  detectSplitLiterals(text, spans);
   return spans;
 }

@@ -38,6 +38,35 @@ const GIT_HOOK_NAMES = new Set(["applypatch-msg", "pre-applypatch", "post-applyp
   "p4-changelist", "p4-prepare-changelist", "p4-post-changelist", "p4-pre-submit", "post-index-change"]);
 
 const HOOK_SETTINGS = "settings for a tool that runs git hooks";
+/**
+ * Files a coding app reads from the repository it is opened in to decide what to run: hooks, tool servers it starts,
+ * plugins it loads, and commands, agents and skills, which may carry a hook or a shell line. Writing one is the same
+ * as writing a git hook: the next session in this repository runs it, outside any container. Matched on the folded
+ * path, at any depth, because an app may be opened in a folder below the top one.
+ */
+const APP_SETTINGS = [
+  // Claude Code, and the tool server file several apps read.
+  /(?:^|\/)\.claude\/(?:settings[^/]*\.json|(?:hooks|commands|agents|skills|plugins)\/.+)$/,
+  /(?:^|\/)\.claude-plugin\/.+$/,
+  /(?:^|\/)\.?mcp(?:[._-]config)?\.json$/,
+  // Cursor.
+  /(?:^|\/)\.cursor\/(?:[^/]+\.json|(?:hooks|commands|agents|skills|plugins)\/.+)$/,
+  // Gemini.
+  /(?:^|\/)\.gemini\/(?:[^/]+\.json|config\/.+|(?:hooks|commands|agents|skills|extensions|policies)\/.+)$/,
+  /(?:^|\/)gemini-extension\.json$/,
+  // Codex.
+  /(?:^|\/)\.codex\/(?:[^/]+\.(?:toml|json)|(?:hooks|agents|skills|rules|prompts|plugins)\/.+)$/,
+  // OpenCode.
+  /(?:^|\/)(?:\.opencode\/.+|opencode\.jsonc?)$/,
+  // Antigravity and the shared agent folders.
+  /(?:^|\/)(?:\.antigravity\/.+|\.agents?\/(?:[^/]+\.(?:json|toml)|(?:hooks|workflows|commands|agents|skills|plugins)\/.+))$/,
+  // Editors and other agents with the same kind of file.
+  /(?:^|\/)\.windsurf\/(?:[^/]+\.json|(?:hooks|workflows)\/.+)$/,
+  /(?:^|\/)\.kiro\/(?:hooks|settings)\/.+$/,
+  /(?:^|\/)\.zed\/(?:tasks|settings|debug)\.json$/,
+  /(?:^|\/)\.github\/hooks\/.+$/,
+];
+const RUNS_COMMANDS = "settings that make a coding app run commands";
 const PLACEHOLDER = `it contains the ${REDACTED} placeholder, which is not a real value`;
 
 export interface SeededFile {
@@ -139,6 +168,12 @@ export const isHookSettings = (rel: string): boolean => {
   const base = folded.slice(folded.lastIndexOf("/") + 1);
   if (HOOK_SETTINGS_FILES.has(base)) return true;
   return folded === ".vscode/tasks.json" || folded.endsWith("/.vscode/tasks.json");
+};
+
+/** True for a file that tells a coding app which commands to run. See APP_SETTINGS. */
+export const isAppSettings = (rel: string): boolean => {
+  const folded = fold(rel);
+  return APP_SETTINGS.some(pattern => pattern.test(folded));
 };
 
 /**
@@ -265,7 +300,7 @@ export interface ValidateChangesInput {
 
 /**
  * Shared host-side validator for proposed changes from both Tier 1 (VirtualWorkspace) and Tier 2 (RunnerSession).
- * Rejects .git paths, hooks, hook settings, package.json hooks, submodules, deny-listed files, symlinks, files >1 MB,
+ * Rejects .git paths, hooks, hook settings, coding-app settings that run commands, package.json hooks, submodules, deny-listed files, symlinks, files >1 MB,
  * binary files, [redacted] leakage, unshared existing paths, macOS case collisions, and lone deletions.
  */
 export async function validateChanges(input: ValidateChangesInput): Promise<CheckedChanges> {
@@ -303,6 +338,7 @@ export async function validateChanges(input: ValidateChangesInput): Promise<Chec
     const reason = !safeRepoPath(c.path) || c.path.split("/").some(part => fold(part) === ".git") ? "inside .git or not a plain repository path"
       : hooks.some(dir => under(dir, c.path)) ? "a git hook"
       : isHookSettings(c.path) ? HOOK_SETTINGS
+      : isAppSettings(c.path) ? RUNS_COMMANDS
       : fold(c.path) === ".gitmodules" || submodules.some(dir => under(dir, c.path)) ? "part of a submodule"
       : isDenyListed(c.path) ? "a file that holds secrets by convention"
       : pathBlocked(repoRoot, c.path) ? "reached through a link that may leave the repository"

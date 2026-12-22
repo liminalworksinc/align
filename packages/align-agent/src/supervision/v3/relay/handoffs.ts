@@ -9,9 +9,9 @@ import type { RelayItem, RelayRefused } from "../relay-client.ts";
 import { consumeOnceRule, currentEnrollment, ruleStillValid } from "../rules.ts";
 import { v3Tx } from "../store.ts";
 import { V3Refusal } from "../types.ts";
-import type { RuleRecord, SignedDecision } from "../types.ts";
+import type { RelayAction, RuleRecord, SignedDecision } from "../types.ts";
 import {
-  askPersonRule, authorityFor, denyOnServer, directory, linkOf, personRules, reconcileRules, registerRule, resolvePerson,
+  askPersonRule, authorityFor, directory, linkOf, personRules, reconcileRules, registerRule, resolvePerson,
   resolveWorkspace, signedOf, standingRule, workspaceLabel,
 } from "./rules.ts";
 import {
@@ -24,13 +24,31 @@ import {
 
 // ---- Sending ---------------------------------------------------------------------------------------------------
 
+const SUMMARY_SEEN = "The other person and the Align server see this summary before the request is accepted.";
+const SUMMARY_MISSING = "Next time pass a summary: one line that says what the request is about and gives away nothing private.";
+
 function oneLine(text: string): string {
   return text.toWellFormed().replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ").replace(/\s+/g, " ").trim();
 }
 
-function summaryFor(given: string | undefined, body: string): string {
-  const source = given !== undefined && given.trim().length > 0 ? given : body.trim().split("\n", 1)[0] ?? "";
-  const line = oneLine(redactForEgress(source).text);
+const SUMMARY_KINDS: Record<RelayAction, string> = { message: "A message", review: "A review request", change: "A change request" };
+
+/** The summary for a request whose author gave none: its kind and its size, and no word of its text. */
+function neutralSummary(action: RelayAction, bytes: number): string {
+  return `${SUMMARY_KINDS[action]}, ${bytes < 1024 ? `${bytes} bytes` : `${Math.ceil(bytes / 1024)} KB`}. No summary was given.`;
+}
+
+/**
+ * The summary that goes with a proposal. The server and the other person see it before anyone accepts, so it is never
+ * taken from the text: a request without a summary, or whose summary is its whole text, gets a neutral one.
+ */
+function summaryFor(given: string | undefined, body: string, action: RelayAction, bytes: number): { readonly text: string; readonly given: boolean } {
+  const line = oneLine(redactForEgress(given ?? "").text);
+  if (line.length === 0 || line === oneLine(body)) return { text: neutralSummary(action, bytes), given: false };
+  return { text: shortened(line), given: true };
+}
+
+function shortened(line: string): string {
   if (line.length <= MAX_SUMMARY_CHARS) return line;
   // The cut counts UTF-16 units and may fall inside a character, which the server refuses. Such a half is dropped.
   let cut = line.slice(0, MAX_SUMMARY_CHARS - 3);
@@ -59,7 +77,8 @@ export async function send(relay: Relay, request: SendRequest): Promise<SendResu
     throw refusal("relay_refused", "The request is larger than 256 KB.", "Shorten it or send it in parts, then ask again.");
   }
   const digest = sha256Hex(bytes);
-  const summary = summaryFor(request.summary, safe.text);
+  const summarized = summaryFor(request.summary, safe.text, request.action, bytes.byteLength);
+  const summary = summarized.text;
 
   // Who it is for. A reply goes back to whoever sent the request it answers.
   let workspaceId: string, wanted: string, replyTo: string | null = null;
@@ -122,7 +141,7 @@ export async function send(relay: Relay, request: SendRequest): Promise<SendResu
     // What is signed names this request: its id, its kind and its exact bytes. "Allow once" is good for nothing else.
     const made = await askPersonRule(relay, {
       workspace: dir.workspace, person, direction: "send", draftBranch: false, choices: ["always", "once"],
-      about: { purpose: "send", id, action: request.action, digest, bytes: bytes.byteLength },
+      about: { purpose: "send", id, action: request.action, digest, bytes: bytes.byteLength, summary },
     });
     if (typeof made === "string") return stop(made === "decision_cancelled" ? "cancelled" : "failed", refusal(made));
     rule = made;
@@ -189,6 +208,7 @@ export async function send(relay: Relay, request: SendRequest): Promise<SendResu
   return {
     request_id: id, state: row.state, to: person.label, workspace: dir.workspace.label, action: request.action, bytes: bytes.byteLength,
     secrets_removed: safe.count, first_use: firstUse, expires_at: expiresAt, note: entry.note,
+    summary, summary_note: summarized.given ? SUMMARY_SEEN : `${SUMMARY_SEEN} ${SUMMARY_MISSING}`,
   };
 }
 
@@ -355,10 +375,12 @@ function keepInbound(relay: Relay, item: RelayItem, state: InState, label: strin
 }
 
 /**
- * The window for a request waiting on this person: Always, Allow once, or Deny. `Always` becomes a standing rule on
- * the server, which accepts this request and later ones. `Allow once` accepts this request only.
+ * The window for a request waiting on this person: Always or Allow once. `Always` becomes a standing rule on the
+ * server, which accepts this request and later ones. `Allow once` accepts this request only. A window that was closed
+ * or cancelled, by the person or by the system, and a failed Touch ID all look the same from here, so none of them
+ * answers the request: it stays waiting, and no window comes back by itself. Only `align decline` declines it.
  */
-async function askToReceive(relay: Relay, row: InRow): Promise<"accepted" | "denied" | "left"> {
+async function askToReceive(relay: Relay, row: InRow): Promise<"accepted" | "left"> {
   const { rt, client } = relay;
   const { db, cfg } = rt;
   if (rt.paused() || !currentEnrollment(db)) return "left";
@@ -386,8 +408,9 @@ async function askToReceive(relay: Relay, row: InRow): Promise<"accepted" | "den
     about: { purpose: "accept", id: row.id, action: row.action, digest: row.sha256, bytes: row.byte_length },
   });
   if (made === "decision_cancelled") {
-    await denyOnServer(relay, row);
-    return "denied";
+    rt.notifyOnce(`relay-still-waiting:${row.id}`, "Align", `The request from ${person.name} is still waiting. ` +
+      `Run \`align approve ${row.id}\` to answer it, or \`align decline ${row.id}\` to decline it.`);
+    return "left";
   }
   if (typeof made === "string") return "left";
   // The person said yes, and it did not take. They are told, and `align approve` asks again.
@@ -416,7 +439,7 @@ async function askToReceive(relay: Relay, row: InRow): Promise<"accepted" | "den
   return "accepted";
 }
 
-/** True when a window about this sender was shown recently and went unanswered or was denied. */
+/** True when a window about this sender was shown recently and went unanswered. */
 export function askedLately(relay: Relay, row: InRow): boolean {
   const last = relay.rt.db.prepare(`SELECT MAX(r.asked_at) AS at FROM v3_relay_in r JOIN v3_inbox i ON i.id = r.id
     WHERE i.workspace = ? AND i.sender = ? AND r.id <> ?`).get(row.workspace, row.sender, row.id) as { at: number | null };

@@ -8,7 +8,7 @@ import { bindDevice, loadCredentials, signedIn } from "../api.ts";
 import type { Ctx } from "../context.ts";
 import { loadFeed, loadMe, refreshFeed, refreshMe, resolveGoal, resolveWorkspace } from "../goals.ts";
 import { agentMayRead } from "../hooks/siblings.ts";
-import { hookEvents, pluginHooksFile, POST_FLAG, sha256File, type InstallRecord } from "../install.ts";
+import { claudeHookState, hookEvents, pluginHooksFile, POST_FLAG, sha256File, type InstallRecord } from "../install.ts";
 import { willUpload, type PendingRow } from "../ledger.ts";
 import { gitInfo } from "../shared/anchors.ts";
 import { clean } from "../shared/envelope.ts";
@@ -51,15 +51,20 @@ export const HELP = `align ${VERSION}: Align local agent
   align status [--json]        pairing, hooks, local coordination (v3), inbox, and service status
   align doctor [--online] [--fix] [--json]
                                check Node, all 3 local state stores, hooks, v3 readiness, and service
-  align on [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]
-                               turn Align on so your coding app can have Codex review or change code
+  align share --dir [folder] --goal <goal> [--workspace <name>] [--yes]
+                               share a folder's new sessions toward a goal; until then your agent gets nothing
+  align on [--provider openai|anthropic|openai-compatible] [--base-url <url>] [--model <id>] [--key-file <path>]
+           [--allow-software-key] [--skip-image] [--no-requests]
+                               turn on model reviews, sandbox edits and teammate requests from your coding app
+                               (provider: openai unless you say; on Linux add --allow-software-key)
   align off [--forget-keys]    turn Align off, end saved permissions and stop containers
   align inbox [--json]         requests from teammates, requests you sent, and saved teammate permissions
   align approve <request id>   open the approval window for a request waiting for you
   align drafts <name or email> on|off
                                draft change requests from a teammate on a new branch without touching your working files
   align sent [--since <hours>h|<days>d] [--conversation <id>] [--json]
-                               list what was sent off this machine (alias: align receipt)
+                               list the reviews, edits and teammate requests sent off this machine
+                               (alias: align receipt; for shared sessions, align sessions)
   align sent --show <sha256>   print the exact bytes of one transfer
   align undo [--cwd <dir>]     reverse the most recent change Align applied in a repository
   align limit <dollars>        set the daily spending limit
@@ -399,29 +404,27 @@ export function unuploadedRows(ctx: Ctx): number {
 export function installState(ctx: Ctx): { claude: string; codex: string; hash: string } {
   const rec = readJson<InstallRecord>(layout.install(ctx.home));
   const marker = path.join(ctx.home, "bin", "current", "hook.js");
-  const count = (file: string, harness: "claude" | "codex", key: (j: any) => any) => {
+  const present = (file: string, harness: "claude" | "codex", key: (j: any) => any): string[] => {
     try {
       const j = JSON.parse(fs.readFileSync(file, "utf8"));
       const hooks = key(j) || {};
-      return hookEvents(harness).filter((e) => JSON.stringify(hooks[e] || []).includes(marker)).length;
+      return hookEvents(harness).filter((e) => JSON.stringify(hooks[e] || []).includes(marker));
     } catch {
-      return 0;
+      return [];
     }
   };
-  const c = count(pluginHooksFile(ctx.paths), "claude", (j) => j.hooks);
+  const claudeEvents = present(pluginHooksFile(ctx.paths), "claude", (j) => j.hooks);
   // A plugin an older Align wrote: no PostToolUse (5 events), or one whose PreToolUse does not say it has it. Its
   // sessions' edits are then confirmed from the files' content instead of by Claude Code (E2E acycle2 A2-local-1).
   let older = false;
   try {
-    older = c > 0 && !JSON.stringify(JSON.parse(fs.readFileSync(pluginHooksFile(ctx.paths), "utf8")).hooks?.PreToolUse || []).includes(POST_FLAG);
+    older = claudeEvents.length > 0 && !JSON.stringify(JSON.parse(fs.readFileSync(pluginHooksFile(ctx.paths), "utf8")).hooks?.PreToolUse || []).includes(POST_FLAG);
   } catch {
     /* counted as not installed above */
   }
-  const olderWords = "edits in its sessions are confirmed from the files' content, not by Claude Code; run `align install`";
-  const x = count(path.join(ctx.paths.codexHome, "hooks.json"), "codex", (j) => j.hooks);
+  const x = present(path.join(ctx.paths.codexHome, "hooks.json"), "codex", (j) => j.hooks).length;
   const installed = sha256File(marker);
   const hash = !rec ? "not installed" : !installed ? "missing" : installed === rec.hook_sha256 ? "ok" : "modified since install";
-  const n = hookEvents("claude").length;
   const m = hookEvents("codex").length;
-  return { claude: c === n && !older ? "installed" : c === n ? `installed by an older Align (${olderWords})` : c ? `partial (${c}/${n}; ${olderWords})` : "not installed", codex: x === m ? "installed (trust them in Codex /hooks)" : x ? `partial (${x}/${m})` : "not installed", hash };
+  return { claude: claudeHookState(claudeEvents, older), codex: x === m ? "installed (trust them in Codex /hooks)" : x ? `partial (${x}/${m})` : "not installed", hash };
 }

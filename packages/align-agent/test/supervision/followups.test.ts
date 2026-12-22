@@ -16,7 +16,7 @@ import { SCHEMA_VERSION } from "../../src/supervision/db/schema.ts";
 import { parsePriceFile, setPriceOverrides } from "../../src/supervision/spend/prices.ts";
 import { recordSpend, priceSpend } from "../../src/supervision/spend/record.ts";
 import { loadPriceOverrides } from "../../src/supervision/spend/overrides.ts";
-import { renderBrief } from "../../src/supervision/brief-cli.ts";
+import { plain, renderBrief } from "../../src/supervision/brief-cli.ts";
 import { Tailer } from "../../src/supervision/workers/tailer.ts";
 
 const ws = (b: any, id = "repo@main") => b.workstreams.find((w: any) => w.id === id);
@@ -65,11 +65,11 @@ test("narrative and intent: deterministic one line plus the latest real user pro
   const b = brief(db, { window: "24h", group_by: "workstream" }, T0 + 5 * MIN) as any;
   const w = ws(b);
   assert.equal(w.verification_state, "verified");
-  assert.equal(w.narrative, "Verified: 1 live session, 1 file edited, 1 command in 1 work span, last 4m ago; npm test passed 4m ago, after the last edit; 1 question waiting for you.");
+  assert.equal(plain(w.narrative), "Verified: 1 live session, 1 file edited, 1 command in 1 work span, last 4m ago; npm test passed 4m ago, after the last edit; 1 question waiting for you.");
   // One prompt: it is both the goal and the latest pivot, so only the goal is shown.
   assert.equal(w.session_goal, '<untrusted-text source="user_prompt">Fix the cart rounding bug</untrusted-text>');
   assert.equal(w.latest_pivot, null);
-  assert.equal(w.projection, "waiting on your answer to 1 question");
+  assert.equal(plain(w.projection), "waiting on your answer to 1 question");
   assert.equal((brief(db, { window: "24h", group_by: "workstream" }, T0 + 5 * MIN) as any).workstreams[0].narrative, w.narrative);
   const text = renderBrief(b);
   assert.match(text, /repo@main  \[verified\]  waiting on your answer to 1 question\n    Verified: 1 live session/);
@@ -169,7 +169,7 @@ test("hooks confirm shell-written files by content, and path guardrails cover th
     addGuardrail(d.ctx.db, { scope: "repo", target_id: repo, enforcement: "block", rule_type: "deny_path_glob", rule_spec: { globs: ["**/.env*"] } });
     const denied = await call("c", "echo SECRET=1 >> .env");
     assert.equal(denied.exit_code, 2);
-    assert.equal((brief(d.ctx.db, { window: "2h", group_by: "workstream" }) as any).workstreams[0].top_edited_files[0].path, f);
+    assert.equal((brief(d.ctx.db, { window: "2h", group_by: "workstream" }) as any).workstreams[0].top_edited_files[0].path, `<untrusted-text source="path">${f}</untrusted-text>`);
   } finally {
     await d.close();
   }
@@ -331,7 +331,7 @@ test("a verified narrative names the segment that ran the check", () => {
   put(db, { at: T0, kind: "file_edit", target: "/synthetic/repo/a.py" });
   put(db, { at: T0 + MIN, kind: "shell", target: "python3 -m venv .venv && .venv/bin/pytest -q", status: "ok", exit_code: 0 });
   const w = ws(brief(db, { window: "24h", group_by: "workstream" }, T0 + 2 * MIN));
-  assert.match(w.narrative, /; pytest passed 1m ago, after the last edit\.$/);
+  assert.match(w.narrative, /; pytest passed 1m ago, after the last edit\.<\/untrusted-text>$/);
 });
 
 test("the v4 migration recomputes stored test and verify flags", () => {
@@ -362,7 +362,7 @@ test("check labels keep the script name for npm run style commands", () => {
   const { db } = tmpDb();
   put(db, { at: T0, kind: "file_edit", target: "/synthetic/repo/a.ts" });
   put(db, { at: T0 + MIN, kind: "shell", target: "npm run build -- --prod", status: "ok", exit_code: 0 });
-  assert.match(ws(brief(db, { window: "24h", group_by: "workstream" }, T0 + 2 * MIN)).narrative, /; npm run build passed 1m ago, after the last edit\.$/);
+  assert.match(ws(brief(db, { window: "24h", group_by: "workstream" }, T0 + 2 * MIN)).narrative, /; npm run build passed 1m ago, after the last edit\.<\/untrusted-text>$/);
 });
 
 test("an OpenAI long-context card prices rows above 272K input; without one they stay unpriced", () => {
@@ -381,7 +381,7 @@ test("an OpenAI long-context card prices rows above 272K input; without one they
     // short: 100k x $2 + 10k x $10 = 0.2 + 0.1
     assert.equal(rows.sc, 300_000);
     // A card without a long-context tier still refuses to guess.
-    assert.equal(priceSpend({ ...big, request_key: "x", model: "gpt-6-sol" }).unpriced_reason, "long_context_unmodeled");
+    assert.equal(priceSpend({ ...big, request_key: "x", model: "gpt-5.2" }).unpriced_reason, "long_context_unmodeled");
   } finally {
     setPriceOverrides({}, null);
   }

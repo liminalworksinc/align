@@ -578,6 +578,38 @@ what was measured.
 
 Work nobody asked for at the keyboard never opens a window. It runs only under a standing rule that already covers it.
 
+A background service on Linux or over SSH has no terminal to ask in. With a software approval key, a tool call that
+needs an approval there SHALL wait for `align approve <id>` in the person's own terminal, and the call SHALL return at
+once with that command so the coding app can tell the person. The service leaves the challenge in a file (0600) in a
+folder of its own (0700). The command SHALL show it only when it is the unexpired, unused challenge this store issued,
+under the current policy revision and with the statement whose hash the store recorded. It shows the same statement as
+the approval in a terminal, and asks for the same confirmation code and the passphrase. A software key signs
+the SHA-256 of the exact content it was given as well, and an answer that names other content than the service issued
+SHALL be refused. The signed answer is accepted only through the checks above, so the folder carries messages and gives
+no authority. The 120 second expiry does not
+change. A cancel, the end of that time, or an answer that does not verify approves nothing, and both files are removed.
+Only an approval a tool call waits for is handed over. Creating an approval key, and work in the background, never are.
+A Touch ID key is asked for only in its window on the Mac.
+
+A shell that carries the mark of Claude Code, Codex, Cursor, Gemini, OpenCode or Antigravity SHALL NOT answer an
+approval or be asked for the passphrase, and the hook rules refuse `align approve` to an agent. A program can remove a
+mark from its own environment and give itself a terminal, so the passphrase, which only the person has, is what keeps
+an agent from signing.
+
+An enrollment states which kind of key it creates: a Touch ID key in the Mac's secure hardware, a passkey, or a
+software key in a file under a passphrase. The text for the Touch ID key is unchanged.
+
+#### Scenario: The service has no terminal
+
+- **WHEN** a review on a Linux machine needs an approval and the person runs `align approve <id>` in their own terminal
+- **THEN** they see the statement the service asked about, sign it there with their passphrase, and the waiting review
+  goes on
+
+#### Scenario: A waiting approval is answered by something else
+
+- **WHEN** a program writes an answer that the enrolled approval key did not sign
+- **THEN** the request is refused, no rule is created and nothing is sent
+
 #### Scenario: A decision is presented a second time
 
 - **WHEN** a signed decision that already created a rule is presented again
@@ -623,7 +655,10 @@ mostly secrets is left out and listed. The ask fails with `nothing_to_send` only
 
 A snapshot SHALL be built with a temporary git index so the person's index, working tree and `HEAD` are untouched. It
 honors `.gitignore` and never includes binaries, files over 256 KB, symlinks that leave the repository, submodules, or
-deny-listed paths such as `.env*`, key files, `.npmrc`, `.netrc` and `credentials*.json`.
+deny-listed paths: `.env*` and `*.env`, key files, the credential files of common tools (`.npmrc`, `.netrc`, `.pypirc`,
+`.git-credentials`, `.pgpass`, `.htpasswd`, `.dockercfg`, `.docker/config.json`, `.my.cnf`, `.vault-token`, `kubeconfig`),
+`secrets` and `credentials` files, service account and cloud key JSON, `wg0.conf`, Terraform state and variables, and
+everything in `.aws`, `.ssh`, `.gnupg` and `.kube`.
 
 A deny-listed file SHALL be kept back wherever its text could travel. It is not sent as a file, also when a request
 names it. The diff against the last commit never shows it: not as a change, and not as a deletion or a rename when the
@@ -643,7 +678,10 @@ hold a change are written.
 
 Every outbound body SHALL be redacted before it is canonicalized, hashed and granted: code, prompts, tool output, a
 request to another person, and results returned to a coding app. Redaction covers provider tokens, private keys, JWTs,
-secret-named assignments, URLs with credentials, connection strings, email addresses and long high-entropy strings. The
+secret-named assignments, URLs with credentials, connection strings, email addresses and long high-entropy strings. It
+also covers passwords given to a command (`curl -u`, `mysql -p` and the like), `.pgpass` lines, password hashes, a
+64-digit hex key passed to a call that says it is a secret, and a secret split over adjacent string literals. Git
+hashes, digests and lockfile integrity values stay. The
 planted-secret corpus is a release blocker: at least 200 secrets across every class with zero leaks, and under 2% of
 characters removed from clean code.
 
@@ -707,7 +745,12 @@ shutdown stop and remove containers and confirm it with the runtime; an unconfir
 changes until cleared.
 
 At the end the daemon diffs the snapshot against the container's copy. It SHALL drop and report any hunk that touches
-`.git`, git hooks, submodules, deny-listed files, binaries or a symlink leaving the repository.
+`.git`, git hooks, settings that make a coding app run commands, submodules, deny-listed files, binaries or a symlink
+leaving the repository.
+
+A preview of a change is a git worktree of Align's own. Clearing one up SHALL remove that worktree's record and no
+other: Align never runs `git worktree prune` in a person's repository, because that also deletes the record, with its
+staged work, of a worktree whose folder is only missing for a while.
 
 - **Clean changes land in the working tree.** When every touched file still matches the snapshot, the daemon writes the
   new contents atomically and records an undo entry. It does not stage, commit, move `HEAD` or touch other files.
@@ -716,6 +759,11 @@ At the end the daemon diffs the snapshot against the container's copy. It SHALL 
   tool or vendor. The working tree, index and `HEAD` are untouched and the result says why.
 - **Every apply can be undone** for 7 days with `align_undo` or `align v3 undo`, when the files still match what Align
   wrote. Otherwise it says which files it could not restore.
+
+#### Scenario: Another worktree is on a disk that is not mounted
+
+- **WHEN** a change is previewed, or old previews are cleared, while the folder of the person's own worktree is missing
+- **THEN** that worktree's record stays, and its branch, `HEAD` and staged work are there when the folder is back
 
 #### Scenario: A file edited since the snapshot
 
@@ -783,7 +831,9 @@ time with `align v3 revoke --person`, which takes effect on the machine at once.
 ### Requirement: The server holds metadata until both sides agree, then delivers once
 
 A proposal carries the workspace, the recipient, the kind, a summary, the SHA-256, the byte count, an expiry and a
-correlation id, and no text. The server issues a delivery grant only when the recipient's rule or one-time acceptance
+correlation id, and no text. The summary is the one the sender gave, with secrets removed. Without one, or when it is
+the whole text, Align writes a neutral one from the kind and the size, and the result asks the agent to give one next
+time. The sender's window and the result show the summary the other person sees before they accept. The server issues a delivery grant only when the recipient's rule or one-time acceptance
 matches. Agents and bearer tokens cannot accept in a browser's place, and a browser cannot use a device route.
 
 Upload is one transaction: recheck both memberships, both opt-ins, both authorities, the hold state and the expiry;
@@ -886,7 +936,9 @@ A review of the build on December 6 settled these cases. Each SHALL hold.
 
 Relay, on the computer:
 - A window about one request (send, accept, release) shows, outside the signed statement, which request it covers: its
-  kind, its size in bytes and its id. The sender's summary is not shown there.
+  kind, its size in bytes and its id. A window for sending also shows the summary the other person will see. A window for
+  an incoming request does not show the sender's summary, and says that closing it leaves the request waiting and how
+  to decline.
 - A proposal whose answers were all lost is reported as possibly sent. If the server turns out to hold it open, the
   sender's computer withdraws it, because the person was told it was not sent.
 - When a claim gets no answer and the server then reports the request as taken, the recipient's computer shows it as
@@ -908,11 +960,15 @@ Relay, on the server:
 - When a departed person becomes a former member, the live relay rows about them in that workspace are deleted.
 
 Snapshot, redaction and change:
-- `.env*` means any file whose own name starts with `.env`, except `.env.example` and `.env.sample`.
+- `.env*` means any file whose own name starts with `.env`, except `.env.example` and `.env.sample`. `*.env` means any
+  file whose name ends with `.env`, except `example.env`, `sample.env`, `template.env` and `dist.env`, also with a prefix.
 - Connection strings include `;`-separated `Name=value` fields, also a last field that ends with `;`. XML element text,
   value attributes and value children whose element, key or name says secret are redacted.
 - Hook, submodule and `.git` paths are matched after Unicode case and compatibility folding. Git hooks include the
-  settings files hook managers read to decide what runs, and the hook keys in package.json.
+  settings files hook managers read to decide what runs, and the hook keys in package.json. The files a coding app reads
+  from a repository to decide what to run are treated the same way, in any folder: `.claude/settings*.json`,
+  `.mcp.json`, the settings, hooks, plugins, commands, agents and skills of Claude Code, Cursor, Gemini, Codex, OpenCode
+  and Antigravity, and the same kind of file of other editors.
 - A file is left out when the change adds the `[redacted]` placeholder to it. A deletion whose matching addition will
   not be written is left out too.
 - A touched file still matches the snapshot when it is exactly what git would check out from it. A filter that drops
@@ -947,7 +1003,8 @@ Settled founder rulings (December 7, 2026; all eight open items from December 2 
   recent browser session stand.
 - **Failed or system-cancelled Touch ID prompt, or closed window:** Leave an incoming request waiting (`pending_consent`).
   Only an explicit Decline transitions the handoff to `denied`; cancellation creates zero authority and keeps the request
-  queued.
+  queued. The window does not come back by itself: one notification names `align approve <id>`, which shows it again, and
+  `align decline <id>`, which is the explicit Decline. The window has no Decline button.
 - **Git clean filters (`git-lfs`, `git-crypt`) during a snapshot:** Leave filtered files out by default (skip running repo
   clean filters during snapshot assembly, and list skipped paths in snapshot metadata).
 - **Dropped background rule or policy revision change while an approval window is open:** Invalidate the open approval
@@ -955,6 +1012,12 @@ Settled founder rulings (December 7, 2026; all eight open items from December 2 
 - **Crash between spend reservation and send:** Auto-release stale reservations on daemon startup after a 5-minute TTL
   only if no `sent` or `unknown` transfer row exists for that grant; any request that reached the broker (`sent` or
   `unknown`) keeps its conservative reservation.
+
+#### Scenario: The window about an incoming request is closed
+
+- **WHEN** a person closes the window about an incoming request, or Touch ID fails
+- **THEN** the request stays `pending_consent`, the server is not told it was declined, and no window opens again until
+  the person runs `align approve <id>`
 
 #### Scenario: A rule ends while another request is in flight
 
@@ -997,6 +1060,11 @@ Known limits:
   a decision against the key its owner confirmed in a browser, so a replaced key is refused there.
 - The deny list goes by a file's name. A file that held credentials and now has an ordinary name is sent like any
   other file, with secret-shaped values removed.
+- Redaction goes by the shape of a value and the words around it. A secret in a form it does not know, or a password
+  with no word near it that says so, is sent.
+- A program running as the same user can end a waiting terminal approval, by writing a cancel or deleting its file. That
+  approves nothing.
+- `align decline <id>` can be run by an agent. It ends a request and gives no authority.
 - The helper writes the new key file before the daemon records the enrollment. If the daemon stops in between, asks
   fail until `align v3 off --forget-keys` and then `align v3 on` are run.
 - When the window is shown again because the provider key was replaced, its text does not say that this is the reason.

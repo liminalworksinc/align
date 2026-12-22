@@ -1,28 +1,36 @@
 # Required check for main's branch protection: a pull request must contain the current tip of its base branch.
 # Branch protection also requires branches to be up to date, so a PR that falls behind main is blocked until rebased.
+#
+# It runs on pull_request_target, so GitHub takes this file from the default branch: a pull request cannot edit the
+# check it has to pass. That event is only safe while no code from the pull request runs here. Keep it that way: no
+# checkout, no install, a read-only token, and every value from the event passed through env, never into the script.
 name: rebased-on-main
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, synchronize, reopened, edited]
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 jobs:
   rebased-on-main:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
       - name: Contains the base branch tip
         env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          if git merge-base --is-ancestor "$BASE_SHA" HEAD; then
-            echo "Up to date with $BASE_REF ($BASE_SHA)."
+          # The base branch as it is now, not as it was when the event fired. Any answer but a plain 0 fails.
+          base_sha="$(gh api "repos/$REPO/git/ref/heads/$BASE_REF" --jq .object.sha)"
+          behind="$(gh api "repos/$REPO/compare/$base_sha...$HEAD_SHA?per_page=1" --jq .behind_by)"
+          if [ "$behind" = "0" ]; then
+            echo "Up to date with $BASE_REF ($base_sha)."
           else
-            echo "::error::This branch is behind $BASE_REF. Rebase it onto $BASE_REF and push again."
+            echo "::error::This branch is behind $BASE_REF by ${behind:-an unknown number of} commit(s). Rebase it onto $BASE_REF and push again."
             exit 1
           fi

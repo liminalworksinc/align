@@ -5,6 +5,8 @@ import { readRecord, alignHomeFor } from "./install/install.ts";
 import { DEFAULT_PORT } from "./version.ts";
 import { endpointName, requestOptions, type Endpoint } from "./endpoint.ts";
 import { ago } from "./engine/status.ts";
+import { ingestNote } from "./workers/tailer-health.ts";
+import { openEnvelope } from "./untrusted.ts";
 
 function post(port: Endpoint, body: unknown, sid: string | null): Promise<{ sid: string | null; result: unknown }> {
   return new Promise((resolve, reject) => {
@@ -76,23 +78,23 @@ export const fetchBrief = (port: Endpoint, args: Record<string, unknown>): Promi
 export const cliPort = (env: NodeJS.ProcessEnv): number => Number(env.ALIGN_PORT) || readRecord(alignHomeFor(env))?.port || DEFAULT_PORT;
 
 /** Text out of an <untrusted-text> envelope, for display to a human. */
-export const plain = (v: unknown): string => String(v ?? "").replace(/^<untrusted-text source="[^"]*">([\s\S]*)<\/untrusted-text>$/, "$1").replace(/&lt;\/untrusted-text/g, "</untrusted-text");
+export const plain = (v: unknown): string => openEnvelope(String(v ?? "")) ?? String(v ?? "");
 
 const money = (n: number) => `$${n.toFixed(2)}`;
 const short = (s: string, n: number) => (s.length > n ? s.slice(0, n - 3) + "..." : s);
 const hhmm = (isoTs: string) => new Date(isoTs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 function attentionLine(a: any): string {
-  const who = a.session_id ?? (a.sessions ? a.sessions.join(" + ") : "");
+  const who = plain(a.session_id ?? (a.sessions ? a.sessions.map(plain).join(" + ") : ""));
   const d = a.detail ?? {};
   const what =
     a.type === "waiting_for_input" && d.question == null ? `${d.name ? `${short(plain(d.name), 40)}: ` : ""}${d.reason ? `usage or rate limit (${short(plain(d.reason), 70)})` : "blocked, reason not stated"}` :
-    a.type === "waiting_for_input" ? `${d.name ? `${short(plain(d.name), 40)}: ` : ""}"${short(plain(d.question), 90)}"${d.options?.length ? ` [${d.options.join(" / ")}]` : ""}` :
+    a.type === "waiting_for_input" ? `${d.name ? `${short(plain(d.name), 40)}: ` : ""}"${short(plain(d.question), 90)}"${d.options?.length ? ` [${d.options.map(plain).join(" / ")}]` : ""}${d.quiet_days ? ` (session silent for ${d.quiet_days} days)` : ""}` :
     a.type === "spin_loop" ? plain(d.reason) :
     a.type === "file_collision" ? `${plain(d.file)} edited by ${d.edits ?? 2}+ edits from ${a.sessions?.length ?? 2} sessions` :
-    a.type === "guardrail_violation" ? `${d.label ?? d.rule_type} (${d.hits} hits, ${d.blocked} blocked)` :
-    a.type === "steering_drift" ? `rules changed on disk: ${(d.changed ?? []).map((c: any) => c.label).join(", ")}` :
-    a.type === "stalled_session" ? `${d.reason === "tool_call_open" ? `tool call open ${d.minutes}m (${d.oldest_tool ?? "tool"})` : `interrupt undelivered ${d.minutes}m`}` :
+    a.type === "guardrail_violation" ? `${d.label ? plain(d.label) : d.rule_type} (${d.hits} hits, ${d.blocked} blocked)` :
+    a.type === "steering_drift" ? `rules changed on disk: ${(d.changed ?? []).map((c: any) => plain(c.label)).join(", ")}` :
+    a.type === "stalled_session" ? `${d.reason === "tool_call_open" ? `tool call open ${d.minutes}m (${plain(d.oldest_tool ?? "tool")})` : `interrupt undelivered ${d.minutes}m`}` :
     a.type === "promote_to_asset" ? `${d.steers_7d} steers in 7d${d.project_id ? ` to ${d.project_id}` : ""}: ${d.hint}` :
     a.type === "spend_spike" ? (d.reason === "session_30m_over_threshold" ? `${money(d.peak_30m_usd)} in 30m` : `span ${money(d.cost_usd)} vs median ${money(d.median_usd)}`) :
     JSON.stringify(d);
@@ -107,7 +109,7 @@ export function renderBrief(b: any): string {
     const sp = s.spend;
     out.push(
       `${s.sessions.total} sessions (${s.sessions.live} live), ${s.exec_events} exec events, ${s.exec_spans} work spans. ` +
-        `${s.sessions.waiting_for_input ? `${s.sessions.waiting_for_input} waiting on you. ` : ""}${s.sessions.blocked_limited ? `${s.sessions.blocked_limited} held by a usage or rate limit. ` : ""}${s.sessions.blocked_unstated ? `${s.sessions.blocked_unstated} blocked without a stated reason. ` : ""}` +
+        `${s.sessions.waiting_for_input ? `${s.sessions.waiting_for_input} waiting on you. ` : ""}${s.sessions.unanswered_quiet ? `${s.sessions.unanswered_quiet} older unanswered from sessions silent for 3 days or more. ` : ""}${s.sessions.blocked_limited ? `${s.sessions.blocked_limited} held by a usage or rate limit. ` : ""}${s.sessions.blocked_unstated ? `${s.sessions.blocked_unstated} blocked without a stated reason. ` : ""}` +
         `Spend ${money(sp.estimated_usd)} estimated${sp.metered_usd ? ` + ${money(sp.metered_usd)} metered` : ""}` +
         `${sp.unpriced_requests ? `, ${sp.unpriced_requests} requests unpriced` : ""}${sp.checkpoint_requests ? `, ${sp.checkpoint_requests} Antigravity checkpoints (no model name, not priced)` : ""}. Waste ${money(s.waste_usd)}${s.waste_unpriced_spans ? " (lower bound)" : ""}.`,
     );
@@ -115,10 +117,10 @@ export function renderBrief(b: any): string {
   const d = b.since_last_brief;
   if (d) {
     out.push("", `Since your last brief (${hhmm(d.since)})`);
-    for (const c of d.commits ?? []) out.push(`  committed  ${c.workstream_id} ${c.sha.slice(0, 7)} "${short(plain(c.subject), 70)}"`);
-    for (const p of d.now_passing ?? []) out.push(`  passing    ${p.workstream_id}${p.outcome_tail ? ` "${short(plain(p.outcome_tail), 70)}"` : ""}`);
-    for (const p of d.now_failing ?? []) out.push(`  failing    ${p.workstream_id}${p.outcome_tail ? ` "${short(plain(p.outcome_tail), 70)}"` : ""}`);
-    for (const p of d.went_idle ?? []) out.push(`  idle       ${p.workstream_id} (${String(p.session_id).slice(0, 8)})`);
+    for (const c of d.commits ?? []) out.push(`  committed  ${plain(c.workstream_id)} ${c.sha.slice(0, 7)} "${short(plain(c.subject), 70)}"`);
+    for (const p of d.now_passing ?? []) out.push(`  passing    ${plain(p.workstream_id)}${p.outcome_tail ? ` "${short(plain(p.outcome_tail), 70)}"` : ""}`);
+    for (const p of d.now_failing ?? []) out.push(`  failing    ${plain(p.workstream_id)}${p.outcome_tail ? ` "${short(plain(p.outcome_tail), 70)}"` : ""}`);
+    for (const p of d.went_idle ?? []) out.push(`  idle       ${plain(p.workstream_id)} (${plain(p.session_id).slice(0, 8)})`);
     for (const m of d.steers_delivered ?? []) out.push(`  delivered  ${m.message_id} via ${m.delivery_channel ?? "?"}`);
   }
   if (b.attention) {
@@ -129,14 +131,14 @@ export function renderBrief(b: any): string {
   if (b.workstreams) {
     out.push("", b.workstreams.length ? `${b.group_by === "project" ? "Projects" : `Workstreams (by ${b.group_by})`}` : "Nothing active in this window");
     for (const w of b.workstreams) {
-      out.push(`  ${w.label ? `${w.label} (${w.id})` : w.id}  [${w.verification_state}]  ${w.projection ?? ""}`.trimEnd());
-      out.push(`    ${w.narrative}`);
+      out.push(`  ${w.label ? `${plain(w.label)} (${plain(w.id)})` : plain(w.id)}  [${w.verification_state}]  ${plain(w.projection)}`.trimEnd());
+      out.push(`    ${plain(w.narrative)}`);
       if (w.session_goal) out.push(`    Goal: "${short(plain(w.session_goal), 160)}"`);
       if (w.latest_pivot) out.push(`    Now: "${short(plain(w.latest_pivot), 160)}"${w.pivot_at ? ` (${ago(Date.parse(w.pivot_at), Date.parse(b.generated_at))})` : ""}`);
-      if (w.top_edited_files?.length) out.push(`    Files: ${w.top_edited_files.map((f: any) => `${f.path.split("/").slice(-2).join("/")} x${f.edits}`).join(", ")}`);
+      if (w.top_edited_files?.length) out.push(`    Files: ${w.top_edited_files.map((f: any) => `${plain(f.path).split("/").slice(-2).join("/")} x${f.edits}`).join(", ")}`);
     }
     if (b.workstreams_more) out.push(`  (+ ${b.workstreams_more} more)`);
-    if (b.unclassified_workstreams?.length) out.push(`  Not yet in a project: ${b.unclassified_workstreams.join(", ")} (align supervise project assign <workstream> <project>)`);
+    if (b.unclassified_workstreams?.length) out.push(`  Not yet in a project: ${b.unclassified_workstreams.map(plain).join(", ")} (align supervise project assign <workstream> <project>)`);
   }
   if (b.pending_deliveries?.length) out.push("", `Pending steering: ${b.pending_deliveries.length} message(s) not yet delivered`);
   return out.join("\n");
@@ -162,14 +164,9 @@ function health(port: Endpoint): Promise<any> {
   });
 }
 
-/** A note when transcript backfill has not yet reached the start of the window (the brief would undercount). */
+/** What this brief is missing because logs were not read: reading stopped, a folder is stuck, or history still loads. */
 export function backfillNote(b: any, h: any, now = Date.now()): string | null {
-  const t = h?.tailer;
-  if (!t || t.caught_up) return null;
-  const from = Date.parse(b.window.from);
-  if (t.complete_since != null && t.complete_since <= from) return null;
-  const since = t.complete_since == null ? "nothing yet" : `${new Date(t.complete_since).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })} (${Math.round((now - t.complete_since) / 3_600_000)}h ago)`;
-  return `Note: transcript history is still loading (complete back to ${since}); counts before that are partial. Hook-captured activity is complete.`;
+  return h ? ingestNote(h.tailer, Date.parse(b.window.from), now) : null;
 }
 
 export async function briefCommand(argv: string[], env: NodeJS.ProcessEnv = process.env, endpoint?: Endpoint): Promise<number> {
@@ -202,7 +199,8 @@ const PROJECT_USAGE = `usage: align supervise project list
 `;
 
 /** `align supervise project ...`: inspect and correct the project enum (a human's choice is recorded with source "human"). */
-export async function projectCommand(argv: string[], env: NodeJS.ProcessEnv = process.env, write: (s: string) => void = (s) => void process.stdout.write(s), endpoint?: Endpoint): Promise<number> {
+export async function projectCommand(argv: string[], env: NodeJS.ProcessEnv = process.env, write: (s: string) => void = (s) => void process.stdout.write(s), endpoint?: Endpoint,
+  call?: (args: Record<string, unknown>) => Promise<any>): Promise<number> {
   const [action, ...rest] = argv;
   const many = (name: string) => rest.flatMap((x, i) => (x === name && rest[i + 1] ? [rest[i + 1]] : []));
   const one = (name: string) => many(name)[0];
@@ -239,7 +237,7 @@ export async function projectCommand(argv: string[], env: NodeJS.ProcessEnv = pr
   const port = endpoint ?? cliPort(env);
   let r: any;
   try {
-    r = await callAlignTool(port, "align_project", args);
+    r = await (call ? call(args) : callAlignTool(port, "align_project", args));
   } catch (err) {
     process.stderr.write(`align supervise project: ${(err as Error).message}\n`);
     return 1;
@@ -250,12 +248,12 @@ export async function projectCommand(argv: string[], env: NodeJS.ProcessEnv = pr
   }
   const out: string[] = [];
   for (const p of r.projects ?? []) {
-    out.push(`${p.project_id}  ${p.label}  (${p.workstreams} workstream${p.workstreams === 1 ? "" : "s"})`);
-    out.push(`    ${p.description}`);
-    if (p.path_prefixes.length) out.push(`    paths: ${p.path_prefixes.join(", ")}`);
+    out.push(`${p.project_id}  ${plain(p.label)}  (${p.workstreams} workstream${p.workstreams === 1 ? "" : "s"})`);
+    out.push(`    ${plain(p.description)}`);
+    if (p.path_prefixes.length) out.push(`    paths: ${p.path_prefixes.map(plain).join(", ")}`);
   }
   if (!out.length) out.push("No projects yet.");
-  if (r.unclassified_workstreams?.length) out.push("", `Not yet in a project: ${r.unclassified_workstreams.join(", ")}`);
+  if (r.unclassified_workstreams?.length) out.push("", `Not yet in a project: ${r.unclassified_workstreams.map(plain).join(", ")}`);
   out.push("", r.auto ? "Auto classification: on (new workstreams go to the OpenAI classifier once)" : "Auto classification: off (projects are named after their repository; align supervise project auto on to change)");
   write(out.join("\n") + "\n");
   return 0;

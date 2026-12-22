@@ -4,6 +4,7 @@ import { stmt } from "../db/open.ts";
 // its exit code. Logging and advisory work fails open; pause latches, supervisor interrupts and block guardrails fail
 // closed (the call is denied).
 import type { Db } from "../db/open.ts";
+import { callFolder } from "../block-rules.ts";
 import { checkGuardrails } from "../engine/guardrails.ts";
 import { gateArmed } from "../v3/armed.ts";
 import { gateCall } from "../v3/gate-local.ts";
@@ -13,6 +14,7 @@ import { hashFile, isCodeModeScript, normalizeTool } from "../engine/normalize.t
 import { outputText } from "../engine/outcomes.ts";
 import { safeWakeUrl } from "../endpoint.ts";
 import { captureRepoRules, updateSessionSteering } from "../engine/steering.ts";
+import { ledgerWorkstreamId } from "../engine/workstream-name.ts";
 import { recordSpend } from "../spend/record.ts";
 import { providerForModel } from "../spend/provider.ts";
 import type { Manifest } from "../adapters/manifest.ts";
@@ -357,7 +359,7 @@ function preTool(db: Db, home: string | null, input: HookInput, now: number, obs
     // names is checked, so a blocked git push inside the script stops the whole script.
     const checkItems = [...tool.items, ...(isCodeModeScript(input.tool_name, input.tool_input) ? normalizeTool(input.tool_name, input.tool_input, session.cwd, { expandCodeMode: true }).items : [])];
     for (const it of checkItems) {
-      const check = checkGuardrails(db, { session_id: input.session_id, workstream_id: session.workstream_id, repo_root: session.repo_root, harness: input.harness, model: input.model ?? session.model, kind: it.kind, tool_name: input.tool_name, target: it.target });
+      const check = checkGuardrails(db, { session_id: input.session_id, workstream_id: session.workstream_id, repo_root: session.repo_root, cwd: callFolder(input.tool_input, input.cwd ?? session.cwd), harness: input.harness, model: input.model ?? session.model, kind: it.kind, tool_name: input.tool_name, target: it.target });
       if (check.decision === "deny") {
         record("denied", check.reason ?? "guardrail");
         return denyOutput(input.flavor, `Align guardrail: ${check.reason}. This tool call was not run.`);
@@ -443,13 +445,13 @@ function sessionlessDenial(db: Db, input: HookInput): string | null {
   if (!rules.length) return null;
   if (input.cwd) {
     const repo = resolveRepo(input.cwd);
-    const workstreams = new Set([repo.workstream_id]);
+    const workstreams = new Set([ledgerWorkstreamId(db, repo.repo_root, repo.git_branch, input.cwd)]);
     // Outside git the work may be kept under any folder above this one.
     if (!repo.repo_root) for (let d = path.resolve(input.cwd); d !== path.dirname(d); d = path.dirname(d)) workstreams.add(workstreamId(null, null, d));
     const items = [false, isCodeModeScript(input.tool_name, input.tool_input)]
       .flatMap((expandCodeMode, i) => (i && !expandCodeMode ? [] : normalizeTool(input.tool_name, input.tool_input, input.cwd, { expandCodeMode }).items));
     for (const workstream_id of workstreams) for (const it of items) {
-      const check = checkGuardrails(db, { session_id: "", workstream_id, repo_root: repo.repo_root, harness: input.harness, model: input.model, kind: it.kind, tool_name: input.tool_name, target: it.target });
+      const check = checkGuardrails(db, { session_id: "", workstream_id, repo_root: repo.repo_root, cwd: callFolder(input.tool_input, input.cwd), harness: input.harness, model: input.model, kind: it.kind, tool_name: input.tool_name, target: it.target });
       if (check.decision === "deny") return `Align guardrail: ${check.reason}. This tool call was not run.`;
     }
   }

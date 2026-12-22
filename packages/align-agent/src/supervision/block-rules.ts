@@ -4,7 +4,9 @@
 // Node built-ins only, and with no record a hook takes one look at one path.
 import fs from "node:fs";
 import path from "node:path";
-import { resolveRepo, workstreamId } from "./workstream.ts";
+import { commandText, normalizeTool } from "./engine/normalize.ts";
+import { shellPlaces } from "./engine/shell-actions.ts";
+import { gitDirFor, resolveRepo, workstreamId } from "./workstream.ts";
 
 export interface BlockRecord {
   schema: 1;
@@ -41,11 +43,114 @@ function readRecord(home: string): BlockRecord | "unknown" | null {
 
 const FOLDER_KEYS = ["cwd", "workspace_root", "workspaceRoot", "directory", "workspace", "workspace_paths", "workspacePaths", "workspace_roots", "workspaceRoots"];
 
-/** Every folder a harness's hook input names for the call. */
+const TOOL_NAME_KEYS = ["tool_name", "toolName", "tool", "name"];
+const TOOL_INPUT_KEYS = ["tool_input", "toolInput", "args", "input", "tool_args", "toolArgs", "arguments"];
+/** Marks a place the call acts on, as opposed to a folder its session is in. Only repository rules follow a call there. */
+const ACTS_ON = "\0";
+const MAX_PLACES = 500;
+/** A longer command is not read in a hook, which has 300 ms for everything. It may act anywhere. */
+const MAX_COMMAND = 128 * 1024;
+
+/** Every folder a harness's hook input names for the call, and the places the call itself acts on. */
 export function inputFolders(input: unknown): string[] {
   if (!input || typeof input !== "object") return [];
-  return FOLDER_KEYS.flatMap((k) => (input as Record<string, unknown>)[k]).filter((v): v is string => typeof v === "string" && v.length > 0);
+  const body = input as Record<string, unknown>;
+  const folders = FOLDER_KEYS.flatMap((k) => body[k]).filter((v): v is string => typeof v === "string" && v.length > 0);
+  const nested = body.toolCall ?? body.tool_call;
+  const call = nested && typeof nested === "object" ? (nested as Record<string, unknown>) : body;
+  const name = TOOL_NAME_KEYS.map((k) => call[k]).find((v) => typeof v === "string") as string | undefined;
+  // Cursor's shell event carries the command itself and no tool name.
+  if (!name && typeof body.command === "string") return [...folders, ...callPlaces("Shell", { command: body.command }, folders[0])];
+  return [...folders, ...callPlaces(name, TOOL_INPUT_KEYS.map((k) => call[k]).find((v) => v != null), folders[0])];
 }
+
+/** The folder a tool call runs in: the one its own input names (`workdir`, `cwd`), else the session's. */
+export function callFolder(input: unknown, cwd: string | null | undefined): string | null {
+  const own = input && typeof input === "object" ? ((input as Record<string, unknown>).workdir ?? (input as Record<string, unknown>).cwd) : null;
+  return typeof own === "string" && own ? path.resolve(cwd ?? "/", own) : (cwd ?? null);
+}
+
+/** The places a tool call acts on, for blockRuleMayApply: a file it names, `cd <dir>`, `git -C <dir>`, a path in a command. */
+export function callPlaces(tool: string | null | undefined, input: unknown, cwd: string | null | undefined): string[] {
+  if (!tool || input == null) return [];
+  try {
+    const text = typeof input === "string" ? input : commandText(input as Record<string, unknown>);
+    if (text && text.length > MAX_COMMAND) return [ACTS_ON];
+    const items = normalizeTool(tool, input, cwd, { expandCodeMode: true }).items;
+    const dir = callFolder(input, cwd);
+    return [...new Set(items.flatMap((it) => itemPlaces(it.kind, it.target, dir) ?? [""]))].map((p) => ACTS_ON + p);
+  } catch {
+    return [ACTS_ON]; // somewhere
+  }
+}
+
+/** The files and folders one action of a tool call touches, as absolute paths. Null when they cannot all be told. */
+function itemPlaces(kind: string, target: string | null | undefined, cwd: string | null): string[] | null {
+  if (!target) return [];
+  if (kind === "file_edit" || kind === "file_read") return path.isAbsolute(target) ? [target] : [];
+  if (kind !== "shell" && kind !== "git") return [];
+  const { places, complete } = shellPlaces(target, cwd);
+  return complete && places.length <= MAX_PLACES ? places : null;
+}
+
+/** The git checkout a folder or file is in, read from disk without running git. */
+export interface GitPlace {
+  root: string;
+  gitDir: string;
+  /** The folder all worktrees of one repository share. */
+  common: string;
+  /** A linked worktree (`git worktree add`), not the main checkout. */
+  linked: boolean;
+}
+
+export function gitPlace(at: string): GitPlace | null {
+  for (let dir = path.resolve(at); ; dir = path.dirname(dir)) {
+    const gitDir = gitDirFor(dir);
+    if (gitDir) return gitPlaceOf(dir, gitDir);
+    if (dir === path.dirname(dir)) return null;
+  }
+}
+
+/** The same for a git directory named outright (`git --git-dir`). */
+export function gitPlaceOf(root: string, gitDir: string): GitPlace {
+  let common = gitDir;
+  try {
+    common = path.resolve(gitDir, fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim());
+  } catch {
+    /* not a linked worktree */
+  }
+  return { root: realPath(root), gitDir, common: realPath(common), linked: common !== gitDir };
+}
+
+/** The path with symbolic links followed, as far as it exists. */
+export function realPath(p: string): string {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    const up = path.dirname(p);
+    return up === p ? p : path.join(realPath(up), path.basename(p));
+  }
+}
+
+/** The repository a rule names: every worktree of it is covered. A rule on a linked worktree covers that one alone. */
+export interface RuledRepo {
+  root: string;
+  common: string | null;
+}
+export function ruledRepo(target: string): RuledRepo {
+  const root = realPath(target);
+  try {
+    const gitDir = gitDirFor(target);
+    if (gitDir) {
+      const place = gitPlaceOf(target, gitDir);
+      return { root, common: place.linked ? null : place.common };
+    }
+  } catch {
+    /* a .git file that cannot be read: the folder itself is still covered */
+  }
+  return { root, common: root }; // a bare repository, or a folder that is gone
+}
+export const ruledRepoCovers = (rule: RuledRepo, place: GitPlace | null): boolean => !!place && (place.root === rule.root || place.common === rule.common);
 
 /** Could a block rule cover a tool call of this session in any of these folders? What is not known counts as yes. */
 export function blockRuleMayApply(home: string, sessionId: string | null | undefined, folders: readonly string[]): boolean {
@@ -56,8 +161,23 @@ export function blockRuleMayApply(home: string, sessionId: string | null | undef
   if (!scoped && !record.sessions.length) return false;
   if (!sessionId || record.sessions.includes(sessionId)) return true;
   if (!scoped) return false;
-  if (!folders.length) return true;
-  return folders.some((folder) => folderNamed(record, folder));
+  if (!folders.some((f) => !f.startsWith(ACTS_ON))) return true;
+  if (folders.some((f) => !f.startsWith(ACTS_ON) && folderNamed(record, f))) return true;
+  return record.repos.length > 0 && placeNamed(record, folders);
+}
+
+/** Is any folder or place in a repository a rule names, or in a linked worktree of one? */
+function placeNamed(record: BlockRecord, folders: readonly string[]): boolean {
+  try {
+    if (folders.includes(ACTS_ON)) return true;
+    const rules = record.repos.map(ruledRepo);
+    return folders.some((f) => {
+      const place = gitPlace(f.replace(ACTS_ON, ""));
+      return !!place && rules.some((rule) => ruledRepoCovers(rule, place));
+    });
+  } catch {
+    return true;
+  }
 }
 
 function folderNamed(record: BlockRecord, cwd: string): boolean {

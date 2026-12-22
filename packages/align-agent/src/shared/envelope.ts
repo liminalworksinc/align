@@ -6,7 +6,7 @@
 // reaches the user through `align team` and `align asks`, never through hooks. Requests (REQ-002) are Align-written
 // sentences, fixed per type, naming the sender and quoting their note as data; goal holds are tool-deny reasons.
 // Budgets (plan rev 2): envelope <= 1,200 chars (target 1,000), or 1,800 when the goal has limits; the accepted-asks
-// block <= 2,200 more; delta <= 300 chars (target 250), card <= 300 chars.
+// block <= 2,200 more; delta <= 300 chars (typical 270), card <= 300 chars.
 import type { AcceptedAsk, ContextGoal, GoalSnapshot, HoldLatch, HotRequest, Limit, Measure, TeamAsks } from "./types.ts";
 import { latchNoticeTail } from "./ended.ts";
 
@@ -140,15 +140,17 @@ export function asksBlock(ta: TeamAsks | null | undefined): string | null {
   return text.slice(0, ASKS_MAX);
 }
 
+/** A goal's measures on one line, each with its target. Those that do not fit are counted, never dropped silently. */
 function measuresInline(goal: GoalSnapshot, budget: number): string {
-  const items = (Array.isArray(goal.measures) ? goal.measures : []).map((m) => clean(m.text, 80));
-  let out = "";
-  for (const item of items) {
-    const next = out ? `${out}; ${item}` : item;
-    if (next.length > budget) break;
-    out = next;
+  const measures = Array.isArray(goal.measures) ? goal.measures : [];
+  for (const max of [80, 50]) {
+    const items = measures.map((m) => `${clean(m.text, max)}${m.target ? ` (target: ${clean(m.target, 60)})` : ""}`);
+    for (let n = items.length; n > 0; n--) {
+      const out = `${items.slice(0, n).join("; ")}${n < items.length ? ` (+${items.length - n} more)` : ""}`;
+      if (out.length <= budget) return out;
+    }
   }
-  return out;
+  return "";
 }
 
 function fit(prefix: string, goal: GoalSnapshot, suffix: string): string {
@@ -195,12 +197,62 @@ function limitNote(kind: DeltaKind, c: LimitChange, max: number): string {
   return parts.join(" ");
 }
 
+/** The goal's measures as remembered in `injected/<lid>.json` (`context_measures`, under the goal's id). */
+export const measuresSeen = (goal: GoalSnapshot): string[] => (Array.isArray(goal.measures) ? goal.measures : []).map(measureKey).slice(0, 10);
+
+/** The target in a remembered measure (`measureKey`) with this text, "" when it had none, null when it is another measure. */
+function targetSeen(key: string, text: string): string | null {
+  if (key === text) return "";
+  const head = `${text} (target: `;
+  return key.startsWith(head) && key.endsWith(")") ? key.slice(head.length, -1) : null;
+}
+
+/** One sentence per measure that changed since `before`, its measure text cut to `max`: targets first, then new ones,
+ *  then removed ones. */
+function measureChanges(goal: GoalSnapshot, before: string[], max: number): string[] {
+  const now = (Array.isArray(goal.measures) ? goal.measures : []).slice(0, 10);
+  const left = before.filter((b) => !now.some((m) => measureKey(m) === b));
+  const targets: string[] = [];
+  const added: Measure[] = [];
+  for (const m of now) {
+    if (before.includes(measureKey(m))) continue;
+    const text = clean(m.text, 200);
+    const at = left.findIndex((b) => targetSeen(b, text) !== null);
+    if (at < 0) {
+      added.push(m);
+      continue;
+    }
+    const was = targetSeen(left.splice(at, 1)[0], text);
+    const target = m.target ? clean(m.target, 60) : "";
+    targets.push(`Target of ${quoted(text, max)} ${target ? `is now ${quoted(target, 60)}${was ? ` (was ${quoted(was, 60)})` : ""}` : `removed (was ${quoted(was, 60)})`}.`);
+  }
+  const reworded = added.length === 1 && left.length === 1;
+  return [
+    ...targets,
+    ...added.map((m) => `${reworded ? "Changed" : "New"} measure: ${quoted(m.text, max)}${m.target ? ` (target: ${clean(m.target, 60)})` : ""}.`),
+    ...(reworded ? [] : left.map((b) => `Measure removed: ${quoted(b, max)}.`)),
+  ];
+}
+
+/** As many of `changes` as fit in `room` (all of them, or none, with `all`), with the number left out. Null when not
+ *  even one fits. */
+function fitChanges(changes: string[], room: number, all: boolean): string | null {
+  for (let n = changes.length; n > (all ? changes.length - 1 : 0); n--) {
+    const more = changes.length - n;
+    const text = `${changes.slice(0, n).join(" ")}${more ? ` (+${more} more measure change${more > 1 ? "s" : ""}.)` : ""}`;
+    if (text.length <= room) return text;
+  }
+  return null;
+}
+
 /**
  * A goal change for a running session. With `limits` (a changed set of limits, or a newly bound goal's limits) the note
- * names the first added or removed limit instead of the measures; when it adds more than one, the caller puts all the
- * goal's limits below it (`boundLimits`).
+ * names the first added or removed limit; when it adds more than one, the caller puts all the goal's limits below it
+ * (`boundLimits`). With `before` (the goal's measures last put into context) it names each measure that changed, with
+ * its target and the one it replaces; a change that does not fit is counted. When neither changed, it lists the
+ * measures with their targets.
  */
-export function renderDelta(kind: DeltaKind, goal: GoalSnapshot | null, limits: LimitChange | null = null): string {
+export function renderDelta(kind: DeltaKind, goal: GoalSnapshot | null, limits: LimitChange | null = null, before?: string[]): string {
   if (kind === "unbound" || !goal) {
     return "[Align] This session is no longer bound to an Align goal. Continue the user's task as instructed.";
   }
@@ -209,6 +261,25 @@ export function renderDelta(kind: DeltaKind, goal: GoalSnapshot | null, limits: 
   const suffix = " No added authority.";
   const prefix = (title: string) =>
     kind === "bound" ? `[Align] From this turn this session counts toward goal "${title}" (v${v}, ${status}).` : `[Align] Goal "${title}" is now v${v} (${status}).`;
+  const changed = kind === "updated" && before ? measureChanges(goal, before, 80).length : 0;
+  if (changed) {
+    const sizes = [
+      [120, 120, 80],
+      [60, 80, 80],
+      [40, 50, 50],
+      [30, 30, 30],
+    ];
+    // Every change with shorter words before some of them in full.
+    for (const all of [true, false]) {
+      for (const [titleMax, limitMax, measureMax] of all ? sizes : sizes.slice(1)) {
+        const base = `${prefix(clean(goal.title, titleMax))}${limits ? ` ${limitNote(kind, limits, limitMax)}` : ""}`;
+        const note = fitChanges(measureChanges(goal, before!, measureMax), DELTA_MAX - base.length - 1 - suffix.length, all);
+        if (note) return `${base} ${note}${suffix}`;
+      }
+    }
+    const text = `${prefix(clean(goal.title, 30))}${limits ? ` ${limitNote(kind, limits, 30)}` : ""} ${changed} measure${changed > 1 ? "s" : ""} changed.${suffix}`;
+    if (text.length <= DELTA_MAX) return text;
+  }
   if (!limits) return fit(prefix(clean(goal.title, 120)), goal, suffix);
   for (const [titleMax, limitMax] of [
     [120, 120],

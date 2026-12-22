@@ -1,6 +1,5 @@
 import { config } from "@/lib/config";
-import { cappedJson } from "@/lib/v2/http";
-import { clientOf } from "@/lib/ratelimit";
+import { cappedJson, clientKey } from "@/lib/v2/http";
 import { registerClient, RegistrationError } from "@/lib/oauth/clients";
 import { takeOAuthCall } from "@/lib/oauth/limits";
 import { grantedScopes } from "@/lib/oauth/server";
@@ -13,7 +12,7 @@ const headers = { "cache-control": "no-store" };
 
 export async function POST(req: Request) {
   try {
-    takeOAuthCall(clientOf(req), "register");
+    takeOAuthCall(clientKey(req), "register");
     const meta = await cappedJson(req, 8 * 1024);
     if (meta.scope !== undefined && meta.scope !== null && typeof meta.scope !== "string") {
       return Response.json({ error: "invalid_client_metadata", error_description: "scope must be a space-separated string" }, { status: 400, headers });

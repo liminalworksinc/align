@@ -1,5 +1,6 @@
 import { revokeGrantsFor } from "../oauth/grants";
 import { all, run, sql } from "./db";
+import { dropPendingGrant } from "./devices";
 import { nowIso } from "./ids";
 import { endSessions } from "./sessions";
 import { deleteOrphanDirectives } from "./retention";
@@ -18,12 +19,17 @@ import { closeLiveHandoffsFor } from "./v3-relay-retention.mts";
  *  workspace end, and so do their live shared sessions there (ended_reason member_removed, as a revoked device's end:
  *  no device of theirs can fetch this workspace's directives any more, so nothing could deliver a stop, a resume or a
  *  release, and requests still waiting on them expire). Their goals, sessions and history stay (pseudonymised 30 days
- *  later, lib/v2/retention-core.mts). */
+ *  later, lib/v2/retention-core.mts).
+ *
+ *  What an owner made for others to use needs nothing here: an invite (lib/v2/invite-policy.ts) and a CI reading
+ *  credential (lib/v2/readings.ts) are checked against their maker's current role each time they are used, so a removal,
+ *  a demotion and an account deletion all end them, including the ones made before that rule. */
 export function onMemberRemoved(wsId: string, userId: string) {
   revokeGrantsFor(wsId, userId);
   endSessions(all<{ ws_id: string; session_key: string }>("SELECT ws_id, session_key FROM v2_sessions WHERE ws_id = ? AND user_id = ? AND state <> 'stopped'", wsId, userId), "member_removed", nowIso());
   run("DELETE FROM v2_pod_members WHERE ws_id = ? AND user_id = ?", wsId, userId);
   run("DELETE FROM v2_device_grants WHERE ws_id = ? AND device_id IN (SELECT id FROM v2_devices WHERE user_id = ?)", wsId, userId);
+  dropPendingGrant(userId, wsId);
   // Requests between people (the live relay): nothing of theirs stays in flight here, and no rule names them.
   closeLiveHandoffsFor(sql, wsId, userId, userId, Date.now());
 }

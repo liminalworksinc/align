@@ -1,4 +1,4 @@
-// Claude Code transcript fallback parser (~/.claude/projects/<proj>/<session>.jsonl and <session>/subagents/*.jsonl).
+// Claude Code transcript fallback parser (~/.claude/projects/<proj>/<session>.jsonl and <session>/subagents/**/agent-*.jsonl).
 // Ported rules from liminal-desktop session_reader.rs:
 // - One line per content block repeats the message usage, so a request is keyed by requestId (else message.id) and
 //   the finalized row (non-empty stop_reason) wins; unfinalized rows are kept locally but never uploaded.
@@ -118,6 +118,7 @@ export function parseClaudeLine(line: string, st: ClaudeFileState): ParsedEvent[
     model,
     query_source: subagent ? "subagent" : "main",
     counts: claudeCounts(m.usage),
+    ...((m.usage as Record<string, unknown>).speed === "fast" ? { fast: true } : {}),
     finalized: typeof m.stop_reason === "string" && m.stop_reason.length > 0,
     root_turn: subagent ? str(row.promptId) : st.prompt_id,
     source: "transcript",

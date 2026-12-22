@@ -294,11 +294,10 @@ export const geminiCliAdapter: HarnessAdapter = {
         keys: edit?.keys,
         createdParents: edit?.created_parents,
         createdByUs: edit ? !edit.existed : false,
-        writtenSha256: edit?.written_sha256,
         preferredBackup: edit?.backup,
       });
       if (r.removedHooks > 0 || r.removedKeys > 0 || r.restoredBytes || r.deleted) {
-        lines.push(`Removed ${r.removedHooks} Align hook handlers from ${settingsFile}${r.deleted ? " (file deleted; Align created it)" : ""}.`);
+        lines.push(`Removed ${r.removedHooks} Align hook handlers${r.removedKeys ? " and Align's MCP entry" : ""} from ${settingsFile}${r.deleted ? " (file deleted; Align created it)" : ""}.`);
       }
     }
     return lines;

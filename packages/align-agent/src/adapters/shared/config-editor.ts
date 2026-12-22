@@ -2,9 +2,11 @@
 // Guarantees:
 // 1. Idempotent no-op: byte-identical merges write nothing and create no spurious backup.
 // 2. Timestamped `.align-backup-<ISO>` backups before modifying existing files.
-// 3. JSONC safety: commented/non-strict JSON files are left untouched with a clear warning.
+// 3. JSONC safety: commented or invalid JSON files are left untouched with a clear warning.
 // 4. Non-clobbering of third-party hooks and foreign `mcpServers.align` entries.
-// 5. Byte-for-byte restore or surgical removal on uninstall, plus empty file/dir cleanup.
+// 5. Uninstall takes out Align's own entries and nothing else. A backup gives the file its old bytes back only when it
+//    says the same as what is left, and is deleted only when everything of the user's in it is still in the file.
+// 6. A config file that is a symbolic link stays one: its target is written.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -14,8 +16,35 @@ import type { BuiltinHarnessId, FileEditRecord } from "../types.ts";
 export const ALIGN_TOML_BEGIN = "# >>> align (managed by `align install`; `align uninstall` removes this block) >>>";
 export const ALIGN_TOML_END = "# <<< align <<<";
 
-export function jsonText(value: unknown): string {
-  return JSON.stringify(value, null, 2) + "\n";
+export function jsonText(value: unknown, indent: string | number = 2): string {
+  return JSON.stringify(value, null, indent) + "\n";
+}
+
+/** The indentation a JSON text uses. */
+function indentOf(text: string): string | number {
+  return /^\s*\{\r?\n([ \t]+)"/.exec(text)?.[1] ?? 2;
+}
+
+/** The file a path stands for: the end of its symbolic links, which may not exist. Writing or deleting that file leaves
+ *  the link itself (a dotfiles repository's, say) in place. */
+export function linkTarget(file: string): string {
+  let cur = file;
+  for (let i = 0; i < 40; i++) {
+    let to: string;
+    try {
+      to = fs.readlinkSync(cur);
+    } catch {
+      return cur;
+    }
+    cur = path.resolve(fs.realpathSync(path.dirname(cur)), to);
+  }
+  throw new Error(`${file}: too many symbolic links`);
+}
+
+/** Replace a user's config file, through its symbolic link if it is one, keeping the file's mode. */
+function writeConfig(file: string, data: string | Buffer, createMode = 0o600): void {
+  const target = linkTarget(file);
+  writeFileAtomic(target, data, fs.existsSync(target) ? fs.statSync(target).mode & 0o777 : createMode);
 }
 
 export function sha256Buffer(buf: Buffer | string): string {
@@ -71,7 +100,7 @@ export function stripMatcherGroupHooks(hooks: Record<string, unknown> | undefine
       if (rest.length === handlers.length) kept.push(g);
       else if (rest.length) kept.push({ ...(g as object), hooks: rest });
     }
-    if (kept.length) hooks[event] = kept;
+    if (kept.length || !groups.length) hooks[event] = kept;
     else delete hooks[event];
   }
   return removed;
@@ -92,7 +121,7 @@ export function stripFlatCommandHooks(hooks: Record<string, unknown> | undefined
       }
       return true;
     });
-    if (kept.length) hooks[event] = kept;
+    if (kept.length || !entries.length) hooks[event] = kept;
     else delete hooks[event];
   }
   return removed;
@@ -115,8 +144,8 @@ export function isAlignMcpEntry(entry: unknown, alignHome: string, remoteMcpUrl:
   return false;
 }
 
-/** JSON with keys sorted and empty `hooks` omitted, for semantic equivalence checks against pre-Align backups. */
-function canonicalJson(value: unknown): string {
+/** JSON with keys sorted and hooks that name no handler omitted, to compare what is left of a file with a backup. */
+function canonicalJson(value: Record<string, unknown>): string {
   const norm = (v: unknown): unknown =>
     Array.isArray(v)
       ? v.map(norm)
@@ -127,11 +156,31 @@ function canonicalJson(value: unknown): string {
               .map((k) => [k, norm((v as Record<string, unknown>)[k])]),
           )
         : v;
-  const top = { ...(value as Record<string, unknown>) };
-  if (top.hooks && typeof top.hooks === "object" && !Array.isArray(top.hooks) && !Object.keys(top.hooks).length) {
-    delete top.hooks;
+  const top = { ...value };
+  if (isObject(top.hooks)) {
+    const hooks = Object.fromEntries(Object.entries(top.hooks).filter(([, v]) => !(Array.isArray(v) && !v.length)));
+    if (Object.keys(hooks).length) top.hooks = hooks;
+    else delete top.hooks;
   }
   return JSON.stringify(norm(top));
+}
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === "object" && !Array.isArray(v);
+}
+
+/** Every setting in `part` is also in `whole`, at the same place. Lists need the same items, in any order. Elsewhere a
+ *  setting that now has another plain value (a counter the app keeps, a changed preference) is still there. */
+function covered(part: unknown, whole: unknown, exact = false): boolean {
+  if (Array.isArray(part)) return part.every((p) => Array.isArray(whole) && whole.some((w) => covered(p, w, true)));
+  if (isObject(part)) return Object.keys(part).every((k) => covered(part[k], isObject(whole) ? whole[k] : undefined, exact));
+  return part === whole || (!exact && whole !== undefined && !isObject(whole) && !Array.isArray(whole));
+}
+
+function parseObject(text: string): Record<string, unknown> {
+  const parsed: unknown = text.trim() ? JSON.parse(text) : {};
+  if (!isObject(parsed)) throw new Error("not a JSON object");
+  return parsed;
 }
 
 function isLikelyJsonc(text: string): boolean {
@@ -157,8 +206,13 @@ function deleteNested(obj: Record<string, unknown>, keys: string[]): boolean {
   return true;
 }
 
+function setNested(obj: Record<string, unknown>, keys: string[], value: unknown): void {
+  const parent = keys.length > 1 ? getNested(obj, keys.slice(0, -1)) : obj;
+  if (isObject(parent)) parent[keys[keys.length - 1]] = value;
+}
+
 export interface JsonEditResult {
-  readonly status: "written" | "unchanged" | "jsonc_skipped";
+  readonly status: "written" | "unchanged" | "jsonc_skipped" | "invalid_skipped";
   readonly edit: FileEditRecord | null;
   readonly warning?: string;
 }
@@ -175,18 +229,57 @@ export interface JsonEditOptions {
 }
 
 export class ConfigEditor {
+  private readonly alignHome: string;
   private readonly hookMarker: string;
   readonly cleanedBackups: string[] = [];
+  /** Files uninstall could not take Align's entries out of, with why. */
+  readonly notReverted: { file: string; why: string }[] = [];
+  /** Backups uninstall left because they hold something of the user's that their file no longer has. */
+  readonly keptBackups: { backup: string; file: string }[] = [];
 
   constructor(alignHome: string) {
+    this.alignHome = alignHome;
     this.hookMarker = path.join(alignHome, "bin", "current", "hook.js");
   }
 
-  private removeBackups(backups: string[]): void {
-    for (const b of backups) {
-      fs.rmSync(b, { force: true });
-      if (!this.cleanedBackups.includes(b)) this.cleanedBackups.push(b);
+  /** What a config holds besides Align's entries. */
+  private withoutAlign(doc: Record<string, unknown>, keys: readonly string[][]): Record<string, unknown> {
+    const rest = structuredClone(doc);
+    if (isObject(rest.hooks)) {
+      stripFlatCommandHooks(rest.hooks, this.hookMarker);
+      stripMatcherGroupHooks(rest.hooks, this.hookMarker);
     }
+    for (const k of keys) if (isAlignMcpEntry(getNested(rest, k), this.alignHome, null)) deleteNested(rest, k);
+    // Cursor's file format number, which Align's install adds.
+    if (rest.version === 1) delete rest.version;
+    return rest;
+  }
+
+  /** Delete the backups Align made of `file`, except one with something of the user's that is not in `file` now. */
+  cleanBackups(file: string, keys: readonly string[][] = []): string[] {
+    const cleaned: string[] = [];
+    let now: Record<string, unknown> = {};
+    try {
+      now = parseObject(fs.readFileSync(file, "utf8"));
+    } catch {
+      /* missing or unreadable: it covers nothing */
+    }
+    for (const b of backupsOf(file)) {
+      let safe = false;
+      try {
+        const text = fs.readFileSync(b, "utf8");
+        // An older copy of a file that is Align's own (the OpenCode plugin) holds nothing of the user's.
+        safe = text.includes("align-local-managed") || covered(this.withoutAlign(parseObject(text), keys), now);
+      } catch {
+        /* a copy that can't be read is left */
+      }
+      if (safe) {
+        fs.rmSync(b, { force: true });
+        cleaned.push(b);
+        if (!this.cleanedBackups.includes(b)) this.cleanedBackups.push(b);
+      } else if (!this.keptBackups.some((k) => k.backup === b)) this.keptBackups.push({ backup: b, file });
+    }
+    return cleaned;
   }
 
   get marker(): string {
@@ -233,11 +326,16 @@ export class ConfigEditor {
               warning: `Skipped ${opts.file} because it contains JSONC comments or trailing commas; leaving it untouched.`,
             };
           }
-          throw e;
+          return {
+            status: "invalid_skipped",
+            edit: null,
+            warning: `Skipped ${opts.file} because it is not a valid JSON object (${(e as Error).message}); leaving it untouched. Fix it and run \`align install\` again.`,
+          };
         }
       }
     }
 
+    const before = JSON.stringify(doc);
     const beforeParents: string[][] = [];
     for (const p of opts.createdParents ?? []) {
       if (getNested(doc, p) === undefined) beforeParents.push(p);
@@ -247,8 +345,10 @@ export class ConfigEditor {
     if (keep === false) {
       return { status: "unchanged", edit: null };
     }
-    const nextText = jsonText(doc);
-    if (existed && origText === nextText) {
+    // The same settings in the user's own layout are left as they are.
+    const same = existed && !!origText.trim() && JSON.stringify(doc) === before;
+    const nextText = same ? origText : jsonText(doc, indentOf(origText));
+    if (same) {
       return {
         status: "unchanged",
         edit: {
@@ -269,8 +369,7 @@ export class ConfigEditor {
     const backupPath = existed ? this.backup(opts.file, opts.dryRun) : null;
     if (!opts.dryRun) {
       fs.mkdirSync(path.dirname(opts.file), { recursive: true });
-      const mode = existed ? fs.statSync(opts.file).mode & 0o777 : 0o600;
-      writeFileAtomic(opts.file, nextText, mode);
+      writeConfig(opts.file, nextText);
     }
 
     return {
@@ -331,7 +430,8 @@ export class ConfigEditor {
     };
   }
 
-  /** Safely revert a JSON config file: byte-for-byte backup restore when unchanged, or surgical strip preserving user edits. */
+  /** Take Align's own entries out of a JSON config file. When what is left says the same as a backup made before Align's
+   *  entries went in, the file gets that backup's bytes back; otherwise it is written with the user's edits kept. */
   revertJson(opts: {
     file: string;
     hookStyle?: "matcher_groups" | "flat_commands";
@@ -339,120 +439,106 @@ export class ConfigEditor {
     keys?: readonly string[][];
     createdParents?: readonly string[][];
     createdByUs?: boolean;
-    writtenSha256?: string | null;
+    /** The copy from before Align's first install: what it had under `keys` is put back. */
     preferredBackup?: string | null;
     emptyKeys?: readonly string[];
   }): { removedHooks: number; removedKeys: number; deleted: boolean; restoredBytes: boolean; backupsCleaned: string[] } {
-    const backups = backupsOf(opts.file);
-    if (!fs.existsSync(opts.file)) {
-      this.removeBackups(backups);
-      return { removedHooks: 0, removedKeys: 0, deleted: false, restoredBytes: false, backupsCleaned: backups };
-    }
-
-    // Fast path: if file still matches written_sha256 and a pre-Align backup exists, restore byte-for-byte.
-    const currentSha = sha256File(opts.file);
-    const exactBackup = opts.preferredBackup && fs.existsSync(opts.preferredBackup) ? opts.preferredBackup : null;
-    if (exactBackup && opts.writtenSha256 && currentSha === opts.writtenSha256) {
-      const mode = fs.statSync(opts.file).mode & 0o777;
-      writeFileAtomic(opts.file, fs.readFileSync(exactBackup), mode);
-      this.removeBackups(backups);
-      return { removedHooks: 1, removedKeys: 0, deleted: false, restoredBytes: true, backupsCleaned: backups };
-    }
+    const nothing = { removedHooks: 0, removedKeys: 0, deleted: false, restoredBytes: false };
+    const keys = opts.keys ?? [];
+    if (!fs.existsSync(opts.file)) return { ...nothing, backupsCleaned: this.cleanBackups(opts.file, keys) };
 
     const text = fs.readFileSync(opts.file, "utf8");
     let doc: Record<string, unknown>;
     try {
-      const parsed = text.trim() ? JSON.parse(text) : {};
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return { removedHooks: 0, removedKeys: 0, deleted: false, restoredBytes: false, backupsCleaned: [] };
-      }
-      doc = parsed as Record<string, unknown>;
-    } catch {
-      return { removedHooks: 0, removedKeys: 0, deleted: false, restoredBytes: false, backupsCleaned: [] };
+      doc = parseObject(text);
+    } catch (e) {
+      const ours = (opts.stripHooks !== false && text.includes(this.hookMarker)) || keys.some((k) => text.includes(JSON.stringify(k[k.length - 1])));
+      if (ours) this.notReverted.push({ file: opts.file, why: (e as Error).message });
+      return { ...nothing, backupsCleaned: [] };
     }
 
     let removedHooks = 0;
-    if (opts.stripHooks !== false && doc.hooks && typeof doc.hooks === "object" && !Array.isArray(doc.hooks)) {
-      const hooksObj = doc.hooks as Record<string, unknown>;
+    if (opts.stripHooks !== false && isObject(doc.hooks)) {
       removedHooks =
         opts.hookStyle === "flat_commands"
-          ? stripFlatCommandHooks(hooksObj, this.hookMarker)
-          : stripMatcherGroupHooks(hooksObj, this.hookMarker);
-      if (!Object.keys(hooksObj).length) delete doc.hooks;
+          ? stripFlatCommandHooks(doc.hooks, this.hookMarker)
+          : stripMatcherGroupHooks(doc.hooks, this.hookMarker);
+      if (removedHooks && !Object.keys(doc.hooks).length) delete doc.hooks;
     }
 
-    let removedKeys = 0;
-    for (const keyPath of opts.keys ?? []) {
-      if (deleteNested(doc, [...keyPath])) removedKeys++;
-    }
-    for (const parentPath of [...(opts.createdParents ?? [])].reverse()) {
-      const v = getNested(doc, [...parentPath]);
-      if (v && typeof v === "object" && !Array.isArray(v) && !Object.keys(v).length) {
-        deleteNested(doc, [...parentPath]);
+    let original: Record<string, unknown> | null = null;
+    if (keys.length && opts.preferredBackup && !opts.createdByUs) {
+      try {
+        original = parseObject(fs.readFileSync(opts.preferredBackup, "utf8"));
+      } catch {
+        /* gone: Align's entry is removed */
       }
     }
+    let removedKeys = 0;
+    for (const k of keys) {
+      const cur = getNested(doc, k);
+      if (!isAlignMcpEntry(cur, this.alignHome, null)) continue; // The user put their own there.
+      const was = original ? getNested(original, k) : undefined;
+      if (was !== undefined && !JSON.stringify(was).includes(path.join(this.alignHome, "bin", "current"))) {
+        if (JSON.stringify(was) === JSON.stringify(cur)) continue;
+        setNested(doc, k, was);
+      } else deleteNested(doc, k);
+      removedKeys++;
+    }
+    if (!removedHooks && !removedKeys) return { ...nothing, backupsCleaned: this.cleanBackups(opts.file, keys) };
 
-    if (!removedHooks && !removedKeys) {
-      this.removeBackups(backups);
-      return { removedHooks: 0, removedKeys: 0, deleted: false, restoredBytes: false, backupsCleaned: backups };
+    for (const parentPath of [...(opts.createdParents ?? [])].reverse()) {
+      const v = getNested(doc, [...parentPath]);
+      if (isObject(v) && !Object.keys(v).length) deleteNested(doc, [...parentPath]);
     }
 
     const allowedEmptyKeys = new Set(["hooks", ...(opts.emptyKeys ?? [])]);
     const isEmpty = Object.keys(doc).every((k) => {
       if (!allowedEmptyKeys.has(k)) return false;
       const v = doc[k];
-      return v === undefined || (typeof v === "object" && v !== null && !Object.keys(v).length) || k === "version";
+      return (isObject(v) && !Object.keys(v).length) || (k === "version" && v === 1);
     });
-
     if (opts.createdByUs && isEmpty) {
-      fs.rmSync(opts.file, { force: true });
-      this.removeBackups(backups);
-      return { removedHooks, removedKeys, deleted: true, restoredBytes: false, backupsCleaned: backups };
+      fs.rmSync(linkTarget(opts.file), { force: true });
+      return { removedHooks, removedKeys, deleted: true, restoredBytes: false, backupsCleaned: this.cleanBackups(opts.file, keys) };
     }
 
-    // Check if any pre-Align backup semantically matches the cleaned doc -> restore its exact bytes.
-    const want = canonicalJson(doc);
+    let next: string | Buffer = jsonText(doc, indentOf(text));
     let restoredBytes = false;
-    for (const b of backups) {
+    for (const b of backupsOf(opts.file).reverse()) {
       try {
-        const bt = fs.readFileSync(b, "utf8");
-        const bv = bt.trim() ? (JSON.parse(bt) as Record<string, unknown>) : {};
-        if (!bv || typeof bv !== "object" || Array.isArray(bv)) continue;
-        const bh = bv.hooks as Record<string, unknown> | undefined;
-        const hasOurs =
-          opts.hookStyle === "flat_commands"
-            ? stripFlatCommandHooks(bh, this.hookMarker)
-            : stripMatcherGroupHooks(bh, this.hookMarker);
-        if (hasOurs) continue;
-        if (canonicalJson(bv) === want) {
-          writeFileAtomic(opts.file, fs.readFileSync(b), fs.statSync(opts.file).mode & 0o777);
-          restoredBytes = true;
-          break;
-        }
+        const bytes = fs.readFileSync(b);
+        const was = parseObject(bytes.toString("utf8"));
+        // Align's install added the version number to a file without one.
+        const left = opts.emptyKeys?.includes("version") && was.version === undefined && doc.version === 1 ? { ...doc, version: undefined } : doc;
+        if (bytes.includes(this.hookMarker) || canonicalJson(was) !== canonicalJson(left)) continue;
+        next = bytes;
+        restoredBytes = true;
+        break;
       } catch {
         /* ignore unreadable backup */
       }
     }
-    if (!restoredBytes) {
-      writeFileAtomic(opts.file, jsonText(doc), fs.statSync(opts.file).mode & 0o777);
-    }
-    this.removeBackups(backups);
-    return { removedHooks, removedKeys, deleted: false, restoredBytes, backupsCleaned: backups };
+    writeConfig(opts.file, next);
+    return { removedHooks, removedKeys, deleted: false, restoredBytes, backupsCleaned: this.cleanBackups(opts.file, keys) };
   }
 
-  /** Remove Align's managed TOML block (if present) without disturbing other config.toml keys. */
+  /** Remove Align's managed TOML blocks (if present), and the blank line written before each, from config.toml. */
   stripTomlBlock(file: string): boolean {
     if (!fs.existsSync(file)) return false;
-    const text = fs.readFileSync(file, "utf8");
-    const begin = text.indexOf(ALIGN_TOML_BEGIN);
-    if (begin < 0) return false;
-    const end = text.indexOf(ALIGN_TOML_END, begin);
-    if (end < 0) return false;
-    const before = text.slice(0, begin).replace(/\n+$/, "");
-    const after = text.slice(end + ALIGN_TOML_END.length).replace(/^\n+/, "");
-    const next = [before, after].filter(Boolean).join("\n\n") + (before || after ? "\n" : "");
-    writeFileAtomic(file, next, fs.statSync(file).mode & 0o777);
-    return true;
+    let text = fs.readFileSync(file, "utf8");
+    let removed = false;
+    for (let begin = text.indexOf(ALIGN_TOML_BEGIN); begin >= 0; begin = text.indexOf(ALIGN_TOML_BEGIN)) {
+      const end = text.indexOf(ALIGN_TOML_END, begin);
+      if (end < 0) {
+        this.notReverted.push({ file, why: `the line "${ALIGN_TOML_END}" that ends Align's block is missing` });
+        break;
+      }
+      text = text.slice(0, begin).replace(/\n\n$/, "\n") + text.slice(end + ALIGN_TOML_END.length).replace(/^\n/, "");
+      removed = true;
+    }
+    if (removed) writeConfig(file, text === "\n" ? "" : text);
+    return removed;
   }
 }
 

@@ -12,7 +12,6 @@ import {
   binaryOnPath,
   isAlignMcpEntry,
   stripMatcherGroupHooks,
-  walkFiles,
 } from "./shared/config-editor.ts";
 import { shellQuote } from "./shared/hook-wire.ts";
 import { probeToDoctorCheck, runSyntheticHookProbe } from "./shared/probe.ts";
@@ -223,7 +222,7 @@ export const antigravityAdapter: HarnessAdapter = {
             : {}) as Record<string, unknown>;
           if (servers.align !== undefined && !isAlignMcpEntry(servers.align, ctx.alignHome, ctx.remoteMcpUrl)) {
             skippedForeign = true;
-            return;
+            return false;
           }
           servers.align = ctx.remoteMcpUrl
             ? { serverUrl: ctx.remoteMcpUrl }
@@ -260,7 +259,6 @@ export const antigravityAdapter: HarnessAdapter = {
         hookStyle: "matcher_groups",
         stripHooks: true,
         createdByUs: hooksEdit ? !hooksEdit.existed : false,
-        writtenSha256: hooksEdit?.written_sha256,
         preferredBackup: hooksEdit?.backup,
       });
       if (r.removedHooks > 0 || r.restoredBytes || r.deleted) {
@@ -277,7 +275,6 @@ export const antigravityAdapter: HarnessAdapter = {
         keys: mcpEdit.keys,
         createdParents: mcpEdit.created_parents,
         createdByUs: !mcpEdit.existed,
-        writtenSha256: mcpEdit.written_sha256,
         preferredBackup: mcpEdit.backup,
       });
       if (r.removedKeys > 0 || r.restoredBytes || r.deleted) {
@@ -338,32 +335,28 @@ export const antigravityAdapter: HarnessAdapter = {
   },
 
   discoverTranscripts(paths: ResolvedHarnessPaths, minMtimeMs: number): TranscriptSource[] {
-    const brainDir = path.join(paths.antigravityDir, "brain");
     const out: TranscriptSource[] = [];
-    let convDirs: fs.Dirent[];
-    try {
-      convDirs = fs.readdirSync(brainDir, { withFileTypes: true });
-    } catch {
-      return out;
-    }
-    for (const d of convDirs) {
-      if (!d.isDirectory()) continue;
-      // Explicitly target .system_generated/logs/transcript.jsonl (dot-directory skipped by generic walkers).
-      const file = path.join(brainDir, d.name, ".system_generated", "logs", "transcript.jsonl");
+    // The app, the command line and the editor keep their conversations apart. Only the two known places in each
+    // conversation are checked: its folder can hold scratch copies of whole projects.
+    for (const root of [paths.antigravityDir, `${paths.antigravityDir}-cli`, `${paths.antigravityDir}-ide`]) {
+      const brainDir = path.join(root, "brain");
+      let convDirs: fs.Dirent[];
       try {
-        const st = fs.statSync(file);
-        if (st.isFile() && st.mtimeMs >= minMtimeMs) {
-          out.push({ file, harness: "antigravity", format: "jsonl", mtimeMs: st.mtimeMs });
-        }
+        convDirs = fs.readdirSync(brainDir, { withFileTypes: true });
       } catch {
-        /* no transcript yet */
+        continue;
       }
-    }
-    // Also support any directly nested transcript.jsonl under brain/ for test fixtures.
-    const seen = new Set(out.map((x) => x.file));
-    for (const hit of walkFiles(brainDir, (f) => path.basename(f) === "transcript.jsonl", minMtimeMs, 4)) {
-      if (!seen.has(hit.file)) {
-        out.push({ file: hit.file, harness: "antigravity", format: "jsonl", mtimeMs: hit.mtimeMs });
+      for (const d of convDirs) {
+        if (!d.isDirectory()) continue;
+        for (const rel of [[".system_generated", "logs"], []]) {
+          const file = path.join(brainDir, d.name, ...rel, "transcript.jsonl");
+          try {
+            const st = fs.statSync(file);
+            if (st.isFile() && st.mtimeMs >= minMtimeMs) out.push({ file, harness: "antigravity", format: "jsonl", mtimeMs: st.mtimeMs });
+          } catch {
+            /* no transcript here */
+          }
+        }
       }
     }
     return out;

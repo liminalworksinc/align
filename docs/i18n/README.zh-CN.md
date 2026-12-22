@@ -74,7 +74,7 @@
 <table>
   <tr>
     <td><b>版本化目标与提案</b></td>
-    <td>为公司与团队定义清晰的目标，包含负责人、衡量指标与约束边界（<code>must</code>、<code>must not</code>、<code>out of scope</code>）。任何人都可以在<b>目标提案</b>（<code>/app/w/&lt;ws&gt;/requests</code>）中发起变更，仅审批人集合有权决定（其他人将收到 HTTP 403），且<b>批准不等于上线</b>：在审批人正式发布更新前，已连接的会话仍停留在当前版本。</td>
+    <td>为公司与团队定义清晰的目标，包含负责人、衡量指标与约束边界（<code>must</code>、<code>must not</code>、<code>out of scope</code>）。任何人都可以在<b>目标提案</b>（<code>/app/w/&lt;ws&gt;/requests</code>）中发起变更，仅审批人集合有权决定（其他人将收到 HTTP 403），且<b>批准不等于上线</b>：在审批人正式发布更新前，已连接的会话仍停留在当前版本。目标的负责人也可以不经提案直接保存新版本，该目标的会话会在下一轮收到。</td>
   </tr>
   <tr>
     <td><b>覆盖 5 大编程客户端的实时 Hooks</b></td>
@@ -98,7 +98,7 @@
   </tr>
   <tr>
     <td><b>本地优先与内置信任页面</b></td>
-    <td>默认运行在本地 <code>127.0.0.1:3100</code>，仅依赖单个 SQLite 文件且无任何外部依赖（开箱即启用 Teammate Inbox）；也可通过托管模式（<code>HOSTED=1</code>）自托管部署，内置 Turnstile、通行密钥（Passkeys）、Google/GitHub OAuth、邮箱验证码、自动数据保留策略，以及直接由 <code>docs/trust/</code> 构建的实时 <code>/privacy</code> 与 <code>/trust</code> 页面。</td>
+    <td>默认运行在本地 <code>127.0.0.1:3100</code>，仅依赖单个 SQLite 文件且无需外部账号或数据库（开箱即启用 Teammate Inbox）；也可通过托管模式（<code>HOSTED=1</code>）自托管部署，内置 Turnstile、通行密钥（Passkeys）、Google/GitHub OAuth、邮箱验证码、自动数据保留策略，以及直接由 <code>docs/trust/</code> 构建的实时 <code>/privacy</code> 与 <code>/trust</code> 页面。</td>
   </tr>
 </table>
 
@@ -120,7 +120,7 @@ flowchart LR
 ```
 
 1. **人在 Web 应用中做决策。** 目标包含不可变的版本号、衡量指标、约束边界与目标时间占比。审批人对提案做出决定，并自行选择何时向运行中的会话发布更新。
-2. **本地 Hooks 让会话保持同步。** 覆盖 Claude Code、Codex、Antigravity、Cursor 与 Gemini CLI 的离线 Hooks 仅读取本地文件（从不发起网络请求），在 300 ms 内退出，并在后台触发一次轻量级单轮 `align sync`。停止锁存（stop latches）与目标暂停（goal holds）会立即默认阻断。
+2. **本地 Hooks 让会话保持同步。** 覆盖 Claude Code、Codex、Antigravity、Cursor 与 Gemini CLI 的离线 Hooks 仅读取本地文件（从不发起网络请求），在 300 ms 内退出，并在后台触发一次轻量级单轮 `align sync`。停止与目标暂停在同步送达本机后即默认阻断（fail-closed）；在此之前的一次工具调用仍会执行。
 3. **敏感的本地操作始终受控。** 直连 BYOK 代码审查（Anthropic、OpenAI 或本地端点）、零 Docker 或封闭容器沙盒编辑，以及 `/app/h/<token>` 队友交接均需人工审批确认（macOS Touch ID 或 Linux/SSH Ed25519 TTY；WebAuthn 通行密钥用于浏览器登录），保留完整的本地回执（`align sent --share-card`），并可干净地撤销。
 
 ---
@@ -128,11 +128,17 @@ flowchart LR
 <a id="quick-start"></a>
 ## 快速开始
 
-需要 **Node.js 24 或更高版本**。一行命令安装 `align` CLI，无需任何外部账号，30 秒内在本地启动 Align：
+需要 **Node.js 24 或更高版本**以及 git。一切都在你的电脑上运行，无需任何外部账号。首次运行会下载依赖包，需要几分钟。安装脚本会获取最新的发布版本并用提交 ID 校验；再次运行即可更新。
 
 ```sh
-# 一行命令快速安装 align CLI（macOS / Linux，需要 Node.js 24+）
+# macOS 或 Linux：align CLI 与本地 Web 应用，位于 ~/.align-app
 curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
+```
+
+```sh
+# 或在 macOS 上：用 Homebrew 安装 CLI，再只安装 Web 应用
+brew install liminalworksinc/tap/align
+curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash -s -- --app-only
 ```
 
 ```sh
@@ -145,12 +151,24 @@ npm run quickstart    # 自动安装依赖、启动 Align 并打开预填登录�
 首次启动时，Align 会在 `/` 提供免登录可交互的公开预览，同时创建一个 **Local owner** 账号（`owner@align.localhost`），并在终端打印一次性登录链接（同时保存在 `data/v2/sign-in.txt`）。打开该链接即可创建工作区，或先体验内置的 **Northstar** 示例工作区。
 
 ```sh
-# 2. 将 align CLI 与本地服务配对
+# 2. 在另一个终端中，将 align CLI 与本地服务器配对
 align login --server http://127.0.0.1:3100   # 在 /app/device 页面确认设备码
 align install                                # 为检测到的客户端安装 hooks（Claude Code、Codex、Antigravity、Cursor、Gemini CLI）
 
-# 3. 启用 BYOK 审查、零 Docker 沙盒、跨系统审批与 Teammate Inbox
-align on                                     # 支持 Anthropic、OpenAI 或本地 OpenAI 兼容端点
+# 3. 将某个文件夹的新会话共享到一个目标。在此之前，不会有任何内容送达代理，也不会发送任何会话数据
+cd ~/your-project
+align goals                                  # 可选择的目标
+align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # 显示将要发送的内容
+align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # 正式开启
+```
+
+现在在该文件夹中启动新的 Claude Code 或 Codex 会话：会话一开始就带有目标、衡量指标与限制。在 Codex 中，请先打开 `/hooks` 并信任 Align 的 Hooks。
+
+```sh
+# 4. 可选：模型审查、沙箱修改、审批与 Teammate Inbox。会要求输入模型提供商的 API 密钥
+align on --provider anthropic                # 或 openai（默认），或配合 --base-url 与 --model 使用 openai-compatible
+                                             # 在 Linux 上请加上 --allow-software-key
+align supervise up                           # 上述审查与收件箱使用的服务，请保持运行
 ```
 
 如需完整上手指南（通行密钥、邀请队友、MCP 配置与日常工作流），请参阅 [docs/user/getting-started.md](../user/getting-started.md)。如需了解环境变量、数据保留策略、团队预算、测试套件与自托管部署（`HOSTED=1`），请参阅 [docs/OPERATIONS.md](../OPERATIONS.md)。
@@ -166,11 +184,11 @@ align on                                     # 支持 Anthropic、OpenAI 或本�
 | `align status` | 汇总已配对工作区、活跃 Hooks、审查记录、Teammate Inbox 与本地服务的统一只读状态（支持 `--json`） |
 | `align doctor` | 检查本地状态存储、客户端 Hook 探针、审批密钥状态及可选的在线连通性（`--fix`、`--online`） |
 | `align on` | 配置跨系统审批（macOS Touch ID 或 Linux/SSH Ed25519 TTY）、BYOK 模型提供商（Anthropic / OpenAI / 本地端点）、零 Docker 或封闭容器沙盒以及 Teammate Inbox |
-| `align ask <email> <cwd> <prompt>` | 向队友发送脱敏代码审查或 `--change` 修改请求，或生成静态零字节留存的 `/app/h/<token>` 交接邀请链接 |
-| `align sent` | 列出所有曾离开本机的负载记录（`align sent --show <sha256>` 可逐字节查看原始内容；`align sent --share-card` 可输出不含源码的 Markdown PR 安全回执卡片） |
+| `align ask <email> --files <path> "<summary>"` | 向队友发送脱敏代码审查或 `--change` 修改请求，或生成静态零字节留存的 `/app/h/<token>` 交接邀请链接 |
+| `align sent` | 列出从本机发出的审查、修改与队友请求（`align sent --show <sha256>` 可逐字节查看原始内容；`align sent --share-card` 可输出不含源码的 Markdown PR 安全回执卡片）。共享会话的数据不在此列表中：`align sessions` 会显示哪些会话已共享 |
 | `align undo` | 撤销当前代码仓库中最近一次应用的沙盒编辑 |
 | `align inbox` | 查看收到与发出的队友代码审查及编辑请求（与 `/app/inbox` 同步） |
-| `align approve <id>` | 批准某条队友请求或待处理的无头 TTY 审批质询（另提供 `align decline`、`align withdraw`） |
+| `align approve <id>` | 批准某条队友请求（另提供 `align decline`、`align withdraw`） |
 | `align drafts <person> on` | 将某位队友发来的编辑请求落地到新的草稿分支，不改动当前工作区文件 |
 | `align permissions` | 查看或撤销针对某个仓库或队友保存的权限 |
 | `align limit <dollars>` | 设置每日消费上限（单位：美元） |

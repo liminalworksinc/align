@@ -116,7 +116,7 @@ export const cursorAdapter: HarnessAdapter = {
             : {}) as Record<string, unknown>;
           if (servers.align !== undefined && !isAlignMcpEntry(servers.align, ctx.alignHome, ctx.remoteMcpUrl)) {
             skippedForeign = true;
-            return;
+            return false;
           }
           servers.align = ctx.remoteMcpUrl
             ? { url: ctx.remoteMcpUrl }
@@ -153,7 +153,6 @@ export const cursorAdapter: HarnessAdapter = {
         hookStyle: "flat_commands",
         stripHooks: true,
         createdByUs: hooksEdit ? !hooksEdit.existed : false,
-        writtenSha256: hooksEdit?.written_sha256,
         preferredBackup: hooksEdit?.backup,
         emptyKeys: ["version"],
       });
@@ -171,7 +170,6 @@ export const cursorAdapter: HarnessAdapter = {
         keys: mcpEdit.keys,
         createdParents: mcpEdit.created_parents,
         createdByUs: !mcpEdit.existed,
-        writtenSha256: mcpEdit.written_sha256,
         preferredBackup: mcpEdit.backup,
       });
       if (r.removedKeys > 0 || r.restoredBytes || r.deleted) {

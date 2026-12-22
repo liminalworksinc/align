@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { mostlyRedacted, redactForEgress, REDACTED } from "../../src/supervision/v3/redact.ts";
 import type { RedactionReport } from "../../src/supervision/v3/types.ts";
-import { ALNUM, BASE64, CARRIERS, DIGITS, HEX, LOWER, UPPER, mixed, pick, plantedCorpus, seeded } from "./v3-corpus/planted.ts";
+import { ALNUM, BASE64, CARRIERS, DIGITS, HEX, LOWER, UPPER, j, mixed, pick, plantedCorpus, seeded } from "./v3-corpus/planted.ts";
 import type { PlantedCase } from "./v3-corpus/planted.ts";
 
 const ENGINE_DIR = path.join(import.meta.dirname, "..", "..", "src", "supervision", "engine");
@@ -87,7 +87,7 @@ test("each planted secret is named by its own detector", () => {
   const expected = [
     "private_key", "anthropic_key", "openai_key", "github_token", "gitlab_token", "aws_access_key", "aws_secret_key",
     "google_api_key", "gcp_service_account_key", "azure_key", "slack_token", "slack_webhook", "stripe_key", "npm_token",
-    "pypi_token", "huggingface_token", "twilio_key", "twilio_auth_token", "sendgrid_key", "jwt", "connection_string",
+    "pypi_token", "huggingface_token", "twilio_key", "twilio_auth_token", "sendgrid_key", "vendor_token", "password_hash", "jwt", "connection_string",
     "url_credentials", "bearer_token", "basic_auth", "assignment", "email", "high_entropy",
   ];
   assert.deepEqual(expected.filter((kind) => !seen.has(kind)), [], "detector kinds the corpus never triggered");
@@ -509,6 +509,119 @@ test("a generated hex key is redacted as a string literal, and digests in git ou
   ]);
 });
 
+test("tokens that are a prefix and hex, and password hashes, are redacted wherever they stand", () => {
+  const rng = seeded(0x00c0ffe7);
+  const hex = (n: number): string => pick(rng, HEX, n);
+  const tokens = [
+    j("dop", "_v1_", hex(64)), j("doo", "_v1_", hex(64)), j("sbp", "_", hex(40)), j("pul", "-", hex(40)), j("squ", "_", hex(40)),
+    j("shippo", "_live_", hex(40)), j("GOC", "SPX-", mixed(rng, 28)),
+  ];
+  const cases: [string, string][] = [];
+  for (const token of tokens) {
+    cases.push([token, REDACTED], [`const api = createClient("${token}");`, `const api = createClient("${REDACTED}");`],
+      [`tool auth init -t ${token}`, `tool auth init -t ${REDACTED}`]);
+  }
+  const apr1 = j("$ap", "r1$", mixed(rng, 8), "$", mixed(rng, 22));
+  const md5 = j("$", "1$", mixed(rng, 8), "$", mixed(rng, 22));
+  cases.push([`admin:${apr1}`, `admin:${REDACTED}`], [`root:${md5}:19000:0:99999:7:::`, `root:${REDACTED}:19000:0:99999:7:::`]);
+  expectRedacted(cases, [...tokens, apr1, md5]);
+  // The words that describe such a token, and a digest beside a word, are kept.
+  expectKept(["/^dop_v1_[0-9a-f]{64}$/", `build_v1_${hex(12)}`, `cache_${hex(40)}`, "echo $1$2$3"]);
+});
+
+test("a bare pass key is a password when its value or its neighbours say so", () => {
+  const rng = seeded(0x00c0ffe8);
+  const chosen = j("Tr0ub4dor", "&3x");
+  const random = mixed(rng, 16);
+  const plain = j("correct", "horse");
+  expectRedacted([
+    [`auth: { user: "mailer", pass: "${chosen}" }`, `auth: { user: "mailer", pass: "${REDACTED}" }`],
+    [`auth: { user: "m", pass: "${random}" }`, `auth: { user: "m", pass: "${REDACTED}" }`],
+    [`smtp:\n  host: mail\n  pass: ${chosen}\n`, `smtp:\n  host: mail\n  pass: ${REDACTED}\n`],
+    [`db:\n  user: admin\n  pass: ${plain}\n`, `db:\n  user: admin\n  pass: ${REDACTED}\n`],
+    [`+  "pass": "${random}",`, `+  "pass": "${REDACTED}",`],
+  ], [chosen, random, plain]);
+  expectKept([
+    "pass: 12, fail: 0", "{ pass: true, fail: false }", "pass = results.filter(r => r.ok).length;", "  pass: 1234\n", 'pass: "every check is green"',
+    '"pass": "unit-tests"', "const pass = await run(suite);", "pass: v2.10.3", "    pass\n", 'auth: { user, pass }', 'auth: { user: env.USER, pass: env.PASS }',
+    `auth: { user: "m", pass: process.env.SMTP_PASS }`, 'auth: { user: "m", pass: "<your-password>" }', '"pass": "\u6240\u306b\u306f1\u3064\u306e"',
+  ]);
+});
+
+test("passwords in the arguments of a command are redacted", () => {
+  const rng = seeded(0x00c0ffe9);
+  const p = mixed(rng, 14);
+  const chosen = j("hunter", "22!");
+  expectRedacted([
+    [`curl -u admin:${p} https://api.example.test/v1`, `curl -u admin:${REDACTED} https://api.example.test/v1`],
+    [`curl -sSu 'admin:${chosen}' https://api.example.test`, `curl -sSu 'admin:${REDACTED}' https://api.example.test`],
+    [`curl --user=admin:${p} -X POST https://api.example.test`, `curl --user=admin:${REDACTED} -X POST https://api.example.test`],
+    [`+curl https://api.example.test \\\n+  --proxy-user "svc:${p}" \\\n+  -d @body.json`, `+curl https://api.example.test \\\n+  --proxy-user "svc:${REDACTED}" \\\n+  -d @body.json`],
+    [`"deploy": "curl -u admin:${p}",`, `"deploy": "curl -u admin:${REDACTED}",`],
+    [`mysql -h db.example.test -u root -p${p} app`, `mysql -h db.example.test -u root -p${REDACTED} app`],
+    [`/usr/bin/mysqldump -p'${chosen}' app > out.sql`, `/usr/bin/mysqldump -p'${REDACTED}' app > out.sql`],
+    [`sshpass -p ${p} ssh host`, `sshpass -p ${REDACTED} ssh host`],
+    [`docker login -u me -p ${p} registry.example`, `docker login -u me -p ${REDACTED} registry.example`],
+    [`helm registry login -p ${p} registry.example`, `helm registry login -p ${REDACTED} registry.example`],
+    [`redis-cli -h cache -a ${p} ping`, `redis-cli -h cache -a ${REDACTED} ping`],
+  ], [p, chosen]);
+  expectKept([
+    "curl -u admin https://api.example.test", 'curl -u "$USER:$PASS" https://api.example.test', "curl -u ${USER}:${PASS} https://api.example.test",
+    "curl -u <user>:<password> https://api.example.test", "curl https://api.example.test -o out.json", "mysql -u root -p app", "mysql -p$MYSQL_PASS app",
+    "docker run --name mysql -p3306:3306 mysql:8", "docker run --name mysql -p127.0.0.1:3306:3306 mysql:8", "sort -u names:values", "use curl; tar -u a:bcdef",
+  ]);
+});
+
+test("a line of a PostgreSQL password file is redacted, and places in files and addresses are not", () => {
+  const rng = seeded(0x00c0ffea);
+  const p = mixed(rng, 14);
+  expectRedacted([
+    [`db.example.test:5432:app:admin:${p}`, `db.example.test:5432:app:admin:${REDACTED}`],
+    [`# local\n+*:*:*:postgres:${p}\n`, `# local\n+*:*:*:postgres:${REDACTED}\n`],
+    [`echo "localhost:5432:*:app:${p}" >> ~/.pgpass`, `echo "localhost:5432:*:app:${REDACTED}" >> ~/.pgpass`],
+  ], [p]);
+  expectKept([
+    "cli.ts:1200:name:value:other", "src/cli.ts:120:foo:bar:bazqux", "fe80:1234:abcd:ef01:2345", "arn:aws:logs:*:*:log-group:thing", "arn:*:iam:x:role",
+    "2026-12-21T10:100:20", "localhost:5432", "at run (index.js:100:20)", "db.example.test:5432:app:admin:$PGPASSWORD",
+  ]);
+});
+
+test("a key written as adjacent string literals is redacted in every piece", () => {
+  const rng = seeded(0x00c0ffeb);
+  const live = j("sk", "_live_", mixed(rng, 24));
+  const random = mixed(rng, 40);
+  const a = live.slice(0, 16), b = live.slice(16);
+  const chosen = [j("Sup3r", "S3cret"), j("Pass", "w0rd99")];
+  expectRedacted([
+    [`const k = "${a}" + "${b}";`, `const k = "${REDACTED}" + "${REDACTED}";`],
+    [`k = ("${a}"\n     "${b}")`, `k = ("${REDACTED}"\n     "${REDACTED}")`],
+    [`+  '${a}' +\n+  '${b}'`, `+  '${REDACTED}' +\n+  '${REDACTED}'`],
+    [`$k = '${a}' . '${b}';`, `$k = '${REDACTED}' . '${REDACTED}';`],
+    [`const k = "${live.slice(0, 11)}" + "${live.slice(11, 21)}" + "${live.slice(21)}";`, `const k = "${REDACTED}" + "${REDACTED}" + "${REDACTED}";`],
+    [`const k = "${random.slice(0, 20)}" + "${random.slice(20)}";`, `const k = "${REDACTED}" + "${REDACTED}";`],
+    [`const password = "${chosen[0]}" + "${chosen[1]}";`, `const password = "${REDACTED}" + "${REDACTED}";`],
+  ], [a, b, random.slice(0, 20), random.slice(20), ...chosen]);
+  const commit = pick(rng, HEX, 40);
+  expectKept([
+    'const text = "The request was refused because " + "the workspace is not shared.";', `git diff "${commit}" "${pick(rng, HEX, 40)}"`,
+    'const name = "supervision" + "-" + "approval" + "-" + "helper";', "`src/BuildId` `gaeCwtbOu3Bm9oxWMYE`", '["alpha", "beta"]',
+  ]);
+});
+
+test("a hex literal that a call decodes into bytes is a key, unless a word for a hash stands beside it", () => {
+  const rng = seeded(0x00c0ffec);
+  const key = pick(rng, HEX, 64);
+  expectRedacted([
+    [`const k = Buffer.from("${key}", "hex");`, `const k = Buffer.from("${REDACTED}", "hex");`],
+    [`k = bytes.fromhex('${key}')`, `k = bytes.fromhex('${REDACTED}')`],
+    [`const api = createClient("${key}");`, `const api = createClient("${REDACTED}");`],
+  ], [key]);
+  expectKept([
+    `const digest = Buffer.from("${key}", "hex");`, `expected_sha256 = bytes.fromhex("${key}")`, `const text = Buffer.from("${key}", "utf8");`,
+    `run("${key}");`, `git show ${key.slice(0, 40)}`,
+  ]);
+});
+
 test("an env-style value that starts with a symbol is still the value", () => {
   const rng = seeded(0x00c0ffe7);
   const values = ["*", "&", "(", "<", "|", "{", "["].map((symbol) => [symbol, mixed(rng, 12)].join(""));
@@ -721,6 +834,12 @@ test("512 KB is scanned well inside the time limit, hostile shapes included", (t
     ["connection-string fields", fill("Server=a;Password=bcd;")],
     ["quoted hex", fill(`"${"0123456789abcdef".repeat(4).split("").reverse().join("")}" `)],
     ["long key names", fill(`${"a_".repeat(200)}password=abc123 `)],
+    ["curl words", fill("curl ")],
+    ["curl options", fill("curl -u a:")],
+    ["password file fields", fill("a:5432:b:c:")],
+    ["short literals side by side", fill('"ab" + ')],
+    ["quotes and blanks", fill(`"a"${" ".repeat(150)}`)],
+    ["pass and nothing", fill("pass: ")],
     ["reference pieces", fill("password=\"#{${{a}{}%s<%$(\"\n")],
   ];
   redactForEgress(realistic.slice(0, 64 * 1024)); // Warm the code paths so the first measurement is not compile time.

@@ -1,14 +1,14 @@
 import { randomBytes } from "node:crypto";
 import { listAlignments } from "./alignments";
 import { listChangeRequests } from "./changes";
-import { all, onWsChange } from "./db";
+import { all, get, onWsChange, openDb } from "./db";
 import { V2Error } from "./errors";
 import { goalsFeed, visibleGoals } from "./goals";
 import { workspaceHome } from "./home";
 import { webAuth } from "./http";
 import { sha256hex } from "./ids";
 import type { PolicyPrincipal } from "./policy";
-import { listSessions } from "./sessions";
+import { everyonesSessions, FUTURE_SKEW_MS, mySessions } from "./sessions";
 import { enter } from "./workspaces";
 
 // The live workspace (LIM-2503): one Server-Sent Events stream per workspace and tab, GET
@@ -29,6 +29,12 @@ import { enter } from "./workspaces";
 // membership again and reads the views again, so a missed write costs at most 30 s, and a person signed out or removed
 // gets `gone` and the stream ends.
 //
+// One write wakes every open stream of its workspace, and SQLite here is synchronous, so the reads are arranged to let
+// ordinary requests through: the streams read one at a time, each in its own turn of the event loop, and what does not
+// depend on who reads (which sessions Align heard from, the owners' list of everyone's sessions) is read once for all of
+// them, as are the views of one person with several tabs, for as long as nothing in the database changed (`shared`).
+// What differs by reader (goals they can read, their own sessions) is always worked out for that reader.
+//
 // Caps, so streams never crowd out ordinary requests on one machine (founder ruling 2026-11-11): STREAM_CAP per person
 // per workspace, a workspace-wide cap and a total for the process (ALIGN_LIVE_STREAMS_PER_WORKSPACE, default 50;
 // ALIGN_LIVE_STREAMS_TOTAL, default 200, well under fly.toml's hard limit of 300). One more is 429 too_many_streams,
@@ -38,6 +44,9 @@ export const STREAM_CAP = 4;
 const KEEPALIVE_MS = 15_000;
 const RECHECK_MS = 30_000;
 const SETTLE_MS = 60;
+/** How long rows read for one stream may answer the others while the database stays unchanged: the presence window moves
+ *  with the clock, so not for long. */
+const SHARED_MS = 2000;
 /** Presence: a session counts as "now" when Align heard from it (shared, bound, usage, a receipt, activity) this recently. */
 export const PRESENCE_WINDOW_MS = 15 * 60_000;
 /** Ids remembered per reader for resume, and readers remembered (least recently used dropped first). */
@@ -63,12 +72,16 @@ interface LiveState {
   total: number;
   /** Per reader (`${user}\0${ws}`): the views sent under each of their recent event ids. */
   sent: Map<string, Map<string, Record<LiveView, string>>>;
+  /** What streams read once for several of them, by name, from one unchanged state of the database. */
+  shared: { of: string; db: unknown; at: number; read: Map<string, unknown> } | null;
+  /** The last stream in line to read its views again. */
+  line: Promise<void>;
   unhook: () => void;
 }
 const gs = globalThis as unknown as { __alignLive?: LiveState };
 function state(): LiveState {
   if (gs.__alignLive) return gs.__alignLive;
-  const s: LiveState = { subs: new Map(), conns: new Map(), wsConns: new Map(), total: 0, sent: new Map(), unhook: () => undefined };
+  const s: LiveState = { subs: new Map(), conns: new Map(), wsConns: new Map(), total: 0, sent: new Map(), shared: null, line: Promise.resolve(), unhook: () => undefined };
   s.unhook = onWsChange((ws) => {
     for (const f of s.subs.get(ws) ?? []) f();
   });
@@ -95,29 +108,50 @@ export interface GoalPresence {
   mine: PresenceSession[];
 }
 
+interface HeardSession {
+  session_key: string;
+  user_id: string;
+  goal_id: string;
+  state: string;
+  agent_stopped: number;
+}
+
+/** The workspace's shared sessions with a goal now that Align heard from in the last PRESENCE_WINDOW_MS: what presence
+ *  is counted from, before any reader's view of it (it names sessions and goals a reader may not see, so it never leaves
+ *  this file). Each kind of news is read from its recent end, never as a session's newest row: MAX(ts) for one session
+ *  makes SQLite walk the workspace's usage from its newest row back to that session's, once per session. Usage dated in
+ *  the future (stored before uploads refused it) is not news. */
+function heardSessions(wsId: string, nowMs: number): HeardSession[] {
+  const since = new Date(nowMs - PRESENCE_WINDOW_MS).toISOString();
+  return all<HeardSession>(
+    `SELECT s.session_key, s.user_id, e.goal_id, s.state, s.agent_stopped
+     FROM v2_sessions s
+     JOIN v2_epochs e ON e.ws_id = s.ws_id AND e.session_key = s.session_key AND e.ends_at IS NULL
+     WHERE s.ws_id = ?1 AND s.state <> 'stopped' AND e.goal_id IS NOT NULL
+       AND (s.updated_at >= ?2 OR e.starts_at >= ?2
+         OR s.session_key IN (SELECT u.session_key FROM v2_usage u WHERE u.ws_id = ?1 AND u.ts >= ?2 AND u.ts <= ?3)
+         OR s.session_key IN (SELECT a.session_key FROM v2_activity a WHERE a.ws_id = ?1 AND a.expires_at >= ?2 AND a.at >= ?2)
+         OR EXISTS (SELECT 1 FROM v2_directive_targets t INDEXED BY v2_directive_targets_key
+                      CROSS JOIN v2_receipts r ON r.directive_id = t.directive_id AND r.session_key = t.session_key
+                    WHERE t.ws_id = s.ws_id AND t.session_key = s.session_key AND r.recorded_at >= ?2))
+     ORDER BY s.started_at, s.session_key`,
+    wsId,
+    since,
+    new Date(nowMs + FUTURE_SKEW_MS).toISOString(),
+  );
+}
+
 /** For each active goal the reader can read: the shared sessions bound to it now (their current epoch), heard from in
  *  the last PRESENCE_WINDOW_MS, from rows Align holds. Founder ruling 2026-11-11: members and owners see counts only for
- *  other people's sessions, and their own in full; viewers see no presence at all. */
-export function presenceFor(pp: PolicyPrincipal, nowMs = Date.now()): GoalPresence[] {
+ *  other people's sessions, and their own in full; viewers see no presence at all. `heard` is the workspace's
+ *  heardSessions(), when several readers are answered at once. */
+export function presenceFor(pp: PolicyPrincipal, nowMs = Date.now(), heard?: () => HeardSession[]): GoalPresence[] {
   if (pp.wsRole !== "owner" && pp.wsRole !== "member") return [];
   const goals = visibleGoals(pp).filter((g) => g.status === "active");
   if (!goals.length) return [];
   const readable = new Set(goals.map((g) => g.id));
   const held = new Set(all<{ goal_id: string }>("SELECT goal_id FROM v2_goal_holds WHERE ws_id = ?", pp.wsId).map((h) => h.goal_id));
-  const since = new Date(nowMs - PRESENCE_WINDOW_MS).toISOString();
-  const rows = all<{ session_key: string; user_id: string; goal_id: string; state: string; agent_stopped: number; heard: string | null }>(
-    `SELECT s.session_key, s.user_id, e.goal_id, s.state, s.agent_stopped,
-       MAX(s.updated_at, e.starts_at,
-           COALESCE((SELECT MAX(u.ts) FROM v2_usage u WHERE u.ws_id = s.ws_id AND u.session_key = s.session_key), ''),
-           COALESCE((SELECT MAX(r.recorded_at) FROM v2_receipts r WHERE r.ws_id = s.ws_id AND r.session_key = s.session_key), ''),
-           COALESCE((SELECT MAX(a.at) FROM v2_activity a WHERE a.ws_id = s.ws_id AND a.session_key = s.session_key), '')) AS heard
-     FROM v2_sessions s
-     JOIN v2_epochs e ON e.ws_id = s.ws_id AND e.session_key = s.session_key AND e.ends_at IS NULL
-     WHERE s.ws_id = ? AND s.state <> 'stopped' AND e.goal_id IS NOT NULL
-     ORDER BY s.started_at, s.session_key`,
-    pp.wsId,
-  );
-  const activeRows = rows.filter((r) => readable.has(r.goal_id) && !!r.heard && r.heard >= since);
+  const activeRows = (heard?.() ?? heardSessions(pp.wsId, nowMs)).filter((r) => readable.has(r.goal_id));
   const myKeys = [...new Set(activeRows.filter((r) => r.user_id === pp.userId).map((r) => r.session_key))];
   const latestBySession = new Map<string, { kind: string; at: string; delivery: Delivery }>();
   const BATCH = 400;
@@ -158,8 +192,36 @@ export function presenceFor(pp: PolicyPrincipal, nowMs = Date.now()): GoalPresen
   return goals.filter((g) => by.has(g.id)).map((g) => by.get(g.id)!);
 }
 
+/** `read()`, or what it gave another stream under the same `name` since the database last changed (this connection's
+ *  writes and any other's) and at most SHARED_MS ago. `name` says everything the answer depends on: a value that differs
+ *  by reader names the reader. */
+function shared<T>(name: string, read: () => T): T {
+  const s = state();
+  const db = openDb().domain;
+  const of = `${get<{ data_version: number }>("PRAGMA data_version")!.data_version}.${get<{ n: number }>("SELECT total_changes() AS n")!.n}`;
+  if (!s.shared || s.shared.of !== of || s.shared.db !== db || Date.now() - s.shared.at > SHARED_MS || Date.now() < s.shared.at) s.shared = { of, db, at: Date.now(), read: new Map() };
+  const { read: kept } = s.shared;
+  if (!kept.has(name)) kept.set(name, read());
+  return kept.get(name) as T;
+}
+
+/** Wait in line to read: one stream per turn of the event loop, so other requests are served between two of them. */
+function myTurn(): Promise<void> {
+  const s = state();
+  s.line = s.line.then(() => new Promise((r) => setImmediate(r)));
+  return s.line;
+}
+
+interface Views {
+  hashes: Record<LiveView, string>;
+  presence: GoalPresence[] | null;
+}
+
+/** The reader's views (the same for each of one person's tabs, whose role and teams are rows like any other). */
+const views = (pp: PolicyPrincipal): Views => shared(`views\0${pp.wsId}\0${pp.userId}`, () => readViews(pp));
+
 /** The reader's views, each as a hash of what its read returns them. A view whose read fails hashes as "unread". */
-function views(pp: PolicyPrincipal): { hashes: Record<LiveView, string>; presence: GoalPresence[] | null } {
+function readViews(pp: PolicyPrincipal): Views {
   const h = (fn: () => unknown) => {
     try {
       return sha256hex(JSON.stringify(fn())).slice(0, 20);
@@ -172,9 +234,9 @@ function views(pp: PolicyPrincipal): { hashes: Record<LiveView, string>; presenc
     home: h(() => workspaceHome(pp)),
     changes: h(() => listChangeRequests(pp)),
     goals: h(() => goalsFeed(pp).version),
-    sessions: h(() => listSessions(pp)),
+    sessions: h(() => [mySessions(pp), pp.wsRole === "owner" ? shared(`everyone\0${pp.wsId}`, () => sha256hex(JSON.stringify(everyonesSessions(pp)))) : null]),
     alignments: h(() => listAlignments(pp)),
-    presence: h(() => (presence = presenceFor(pp))),
+    presence: h(() => (presence = presenceFor(pp, undefined, () => shared(`heard\0${pp.wsId}`, () => heardSessions(pp.wsId, Date.now()))))),
   };
   return { hashes, presence };
 }
@@ -258,6 +320,8 @@ export async function openStream(req: Request, wsId: string): Promise<Response> 
     }
     checking = true;
     try {
+      await myTurn();
+      if (closed) return;
       let pp: PolicyPrincipal;
       try {
         pp = enter(await webAuth(req), wsId);

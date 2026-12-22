@@ -3,7 +3,7 @@ import { softDeleteWorkspace } from "./core.mts";
 import { admitCreation, checkMemberCap, checkRestoreCaps, precheckCreation } from "./creation";
 import { V2Error, badRequest, conflict, forbidden, notFound } from "./errors";
 import { newId, nowIso, secretToken, sha256hex } from "./ids";
-import { hasInviteSetting } from "./invite-policy";
+import { hasInviteSetting, isOwnerNow, usableInviteIds } from "./invite-policy";
 import { authorize, type Action, type PodRole, type PolicyObject, type PolicyPrincipal, type WsRole } from "./policy";
 import type { Principal, WebPrincipal } from "./http";
 import { config } from "../config";
@@ -350,13 +350,21 @@ export async function createInvite(pp: PolicyPrincipal, email: string, role: WsR
   return { id, email: e, role, team_id: teamId, team_role: teamRole, path: `/app/invite/${token}`, token };
 }
 
+/** Every invite with who made it (`created_by`) and whether it can still be accepted (`usable`: false once accepted or
+ *  expired, and while its maker may not invite, lib/v2/invite-policy.ts). */
 export function listInvites(pp: PolicyPrincipal) {
   need(pp, "workspace.manage");
-  return all<{ id: string; email: string; role: WsRole; team_id: string | null; team_name: string | null; team_role: PodRole | null; created_at: string; expires_at: string; accepted_at: string | null }>(
-    `SELECT i.id, i.email, i.role, i.team_id, p.name AS team_name, i.team_role, i.created_at, i.expires_at, i.accepted_at
+  const usable = usableInviteIds(pp.wsId, nowIso());
+  return all<{ id: string; email: string; role: WsRole; team_id: string | null; team_name: string | null; team_role: PodRole | null; created_by: string; created_at: string; expires_at: string; accepted_at: string | null }>(
+    `SELECT i.id, i.email, i.role, i.team_id, p.name AS team_name, i.team_role, i.created_by, i.created_at, i.expires_at, i.accepted_at
      FROM v2_invites i LEFT JOIN v2_pods p ON p.ws_id = i.ws_id AND p.id = i.team_id WHERE i.ws_id = ? ORDER BY i.created_at DESC`,
     pp.wsId,
-  ).map(({ team_name, ...i }) => ({ ...i, team: i.team_id ? { id: i.team_id, name: team_name ?? "" } : null }));
+  ).map(({ team_name, created_by, ...i }) => ({
+    ...i,
+    team: i.team_id ? { id: i.team_id, name: team_name ?? "" } : null,
+    created_by: { id: created_by, name: memberName(created_by) },
+    usable: usable.has(i.id),
+  }));
 }
 
 export async function deleteInvite(pp: PolicyPrincipal, inviteId: string) {
@@ -376,22 +384,25 @@ interface InviteRow {
   role: WsRole;
   team_id: string | null;
   team_role: PodRole | null;
+  created_by: string;
   expires_at: string;
   accepted_at: string | null;
 }
 
+/** The waiting invite behind this link, else 404. It works only while the owner who made it is still an owner, so
+ *  removing or demoting an owner also ends the invites they left behind, in the preview and inside the accepting tx(). */
 function inviteByToken(token: string): InviteRow {
   if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw notFound();
   const r = hasHandoffInvitesTable()
     ? get<InviteRow>(
-        `SELECT i.id, i.ws_id, i.email, i.role, i.team_id, i.team_role, i.expires_at, i.accepted_at
+        `SELECT i.id, i.ws_id, i.email, i.role, i.team_id, i.team_role, i.created_by, i.expires_at, i.accepted_at
          FROM v2_invites i
          WHERE i.token_hash = ? AND NOT EXISTS (SELECT 1 FROM v3_handoff_invites hi WHERE hi.invite_id = i.id)`,
         sha256hex(token),
       )
-    : get<InviteRow>("SELECT id, ws_id, email, role, team_id, team_role, expires_at, accepted_at FROM v2_invites WHERE token_hash = ?", sha256hex(token));
+    : get<InviteRow>("SELECT id, ws_id, email, role, team_id, team_role, created_by, expires_at, accepted_at FROM v2_invites WHERE token_hash = ?", sha256hex(token));
   if (!r || r.accepted_at || Date.parse(r.expires_at) <= Date.now()) throw notFound();
-  if (!get(`SELECT 1 AS x WHERE ${LIVE_WS("?")}`, r.ws_id)) throw notFound();
+  if (!get(`SELECT 1 AS x WHERE ${LIVE_WS("?")}`, r.ws_id) || !isOwnerNow(r.ws_id, r.created_by)) throw notFound();
   return r;
 }
 

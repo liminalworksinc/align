@@ -9,7 +9,7 @@ import { ingestEvent, touchSession } from "./engine/ingest.ts";
 import { updateSessionSteering } from "./engine/steering.ts";
 import { claudeCounts } from "./spend/claude.ts";
 import type { Counts } from "./spend/prices.ts";
-import { recordSpend } from "./spend/record.ts";
+import { FAST_SOURCE, proxyGroup, recordSpend } from "./spend/record.ts";
 import { readBody } from "./http-io.ts";
 
 export type Provider = "anthropic" | "openai" | "google";
@@ -102,7 +102,8 @@ export function sessionFor(p: Provider, body: any, headers: http.IncomingHttpHea
   // Claude Code puts its session id in metadata.user_id; using it joins proxy capture with hook capture.
   const uid = body?.metadata?.user_id;
   if (typeof uid === "string") {
-    const m = /session_([0-9a-f-]{36})/i.exec(uid);
+    // `..._session_<id>`, or JSON with a `session_id`.
+    const m = /session_(?:id"\s*:\s*")?([0-9a-f-]{36})/i.exec(uid);
     if (m) return m[1];
   }
   const key = typeof body?.prompt_cache_key === "string" ? body.prompt_cache_key : null;
@@ -120,6 +121,8 @@ export interface Captured {
   /** OpenAI/Google total input (cached included), for the long-context check. */
   total_input?: number;
   tools: string[];
+  /** Anthropic usage.speed said "fast". */
+  fast?: boolean;
 }
 
 function sseEvents(text: string): { event: string | null; data: any }[] {
@@ -169,6 +172,7 @@ export function captureResponse(p: Provider, text: string, streaming: boolean): 
       out.id = j.id ?? null;
       out.model = j.model ?? null;
       out.counts = claudeCounts(j.usage);
+      out.fast = j.usage?.speed === "fast";
       for (const b of Array.isArray(j.content) ? j.content : []) if (b?.type === "tool_use" && b.name) out.tools.push(b.name);
       return out;
     }
@@ -185,6 +189,7 @@ export function captureResponse(p: Provider, text: string, streaming: boolean): 
       }
     }
     out.counts = usage ? claudeCounts(usage) : null;
+    out.fast = usage?.speed === "fast";
     return out;
   }
   if (p === "openai") {
@@ -289,14 +294,14 @@ export async function handleProxy(db: Db, req: http.IncomingMessage, res: http.S
   res.end();
   // Recording happens after the client has its bytes; a capture failure never breaks the call.
   try {
-    recordExchange(db, p, rest, req.headers, parsed, upstream.status, String(upstream.headers.get("content-type") ?? ""), Buffer.concat(chunks).toString("utf8"), truncated, started);
+    recordExchange(db, p, rest, req.headers, parsed, upstream.status, String(upstream.headers.get("content-type") ?? ""), Buffer.concat(chunks).toString("utf8"), truncated, started, Date.now(), upstream.headers.get("request-id"));
   } catch {
     /* best effort */
   }
 }
 
 export function recordExchange(
-  db: Db, p: Provider, pathname: string, reqHeaders: http.IncomingHttpHeaders, body: any, status: number, contentType: string, text: string, truncated: boolean, started: number, now = Date.now(),
+  db: Db, p: Provider, pathname: string, reqHeaders: http.IncomingHttpHeaders, body: any, status: number, contentType: string, text: string, truncated: boolean, started: number, now = Date.now(), requestId: string | null = null,
 ): { session_id: string; captured: Captured | null } | null {
   if (!body || typeof body !== "object") return null;
   const ua = String(reqHeaders["user-agent"] ?? "");
@@ -318,12 +323,16 @@ export function recordExchange(
     cap = { id: null, model: null, counts: null, tools: [] };
   }
   const model = cap.model ?? reqModel ?? "unknown";
-  const key = cap.id ? `proxy:${p}:${cap.id}` : `proxy:${p}:${crypto.createHash("sha256").update(`${session_id}\0${started}\0${text.length}`).digest("hex").slice(0, 24)}`;
-  recordSpend(db, {
+  // Claude Code writes the same request, under the same request id, to its session log. One key means one row, whichever
+  // is read first, and the log's row replaces the proxy's.
+  const logged = p === "anthropic" && harness === "claude-code" && requestId ? requestId : null;
+  const known = logged ? db.prepare("SELECT 1 FROM spend_events WHERE request_key = ?").get(`claude-code:${logged}`) : undefined;
+  const key = logged && cap.counts ? `claude-code:${logged}` : cap.id ? `proxy:${p}:${cap.id}` : `proxy:${p}:${crypto.createHash("sha256").update(`${session_id}\0${started}\0${text.length}`).digest("hex").slice(0, 24)}`;
+  if (!known) recordSpend(db, {
     request_key: key, ts: now, session_id, harness, provider: p, model, query_source: "main",
     input_tokens: cap.counts?.input ?? 0, output_tokens: cap.counts?.output ?? 0, cache_read_tokens: cap.counts?.cache_read ?? 0,
     cache_write_5m: cap.counts?.cache_write_5m ?? 0, cache_write_1h: cap.counts?.cache_write_1h ?? 0, cache_write_unsplit: cap.counts?.cache_write_unsplit ?? 0,
-    total_input_for_long_context: cap.total_input, source: "proxy", force_unpriced: cap.counts ? null : truncated ? "capture_truncated" : "usage_missing",
+    total_input_for_long_context: cap.total_input, source: `proxy${cap.fast ? FAST_SOURCE : ""}`, fast: cap.fast, retract_group: logged ? proxyGroup(logged) : null, force_unpriced: cap.counts ? null : truncated ? "capture_truncated" : "usage_missing",
   });
   ingestEvent(db, { ts: now, session_id, harness, kind: "model_step", tool_name: model, target: cap.tools.length ? cap.tools.join(",") : null, args: cap.tools.length ? { tool_calls: cap.tools } : null, status: "ok", duration_ms: now - started }, now);
   return { session_id, captured: cap };

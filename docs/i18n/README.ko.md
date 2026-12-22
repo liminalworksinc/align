@@ -74,7 +74,7 @@
 <table>
   <tr>
     <td><b>버전 관리 목표 및 제안</b></td>
-    <td>담당자, 지표, 제약 조건(<code>must</code>, <code>must not</code>, <code>out of scope</code>)을 갖춘 회사 및 팀 목표를 정의합니다. 누구나 <b>목표 제안(Goal proposals)</b>(<code>/app/w/&lt;ws&gt;/requests</code>)에서 변경을 제안할 수 있지만 결정은 승인자 그룹만 내릴 수 있으며(그 외에는 HTTP 403), <b>승인과 배포(launch)는 분리</b>되어 승인자가 업데이트를 배포하기 전까지 연결된 세션은 기존 버전에 머뭅니다.</td>
+    <td>담당자, 지표, 제약 조건(<code>must</code>, <code>must not</code>, <code>out of scope</code>)을 갖춘 회사 및 팀 목표를 정의합니다. 누구나 <b>목표 제안(Goal proposals)</b>(<code>/app/w/&lt;ws&gt;/requests</code>)에서 변경을 제안할 수 있지만 결정은 승인자 그룹만 내릴 수 있으며(그 외에는 HTTP 403), <b>승인과 배포(launch)는 분리</b>되어 승인자가 업데이트를 배포하기 전까지 연결된 세션은 기존 버전에 머뭅니다. 목표 소유자는 제안 없이 새 버전을 바로 저장할 수도 있으며, 해당 목표의 세션은 다음 턴에 이를 받습니다.</td>
   </tr>
   <tr>
     <td><b>5개 코딩 하네스를 아우르는 실시간 훅</b></td>
@@ -98,7 +98,7 @@
   </tr>
   <tr>
     <td><b>로컬 퍼스트 &amp; 내장 트러스트 페이지</b></td>
-    <td>단일 SQLite 파일과 외부 의존성 제로 환경으로 로컬 <code>127.0.0.1:3100</code>에서 실행하며(Teammate Inbox 기본 활성화), 호스팅 모드(<code>HOSTED=1</code>)로 셀프 호스팅할 수도 있습니다. Turnstile, 패스키(Passkeys), Google/GitHub OAuth, 이메일 인증 코드, 자동 데이터 보관 정책, 그리고 <code>docs/trust/</code>에서 직접 빌드되는 실시간 <code>/privacy</code> 및 <code>/trust</code> 페이지를 기본 제공합니다.</td>
+    <td>단일 SQLite 파일과 외부 계정이나 데이터베이스 없이 로컬 <code>127.0.0.1:3100</code>에서 실행하며(Teammate Inbox 기본 활성화), 호스팅 모드(<code>HOSTED=1</code>)로 셀프 호스팅할 수도 있습니다. Turnstile, 패스키(Passkeys), Google/GitHub OAuth, 이메일 인증 코드, 자동 데이터 보관 정책, 그리고 <code>docs/trust/</code>에서 직접 빌드되는 실시간 <code>/privacy</code> 및 <code>/trust</code> 페이지를 기본 제공합니다.</td>
   </tr>
 </table>
 
@@ -120,7 +120,7 @@ flowchart LR
 ```
 
 1. **사람이 웹 앱에서 의사결정합니다.** 목표는 불변 버전, 지표, 제약 조건, 목표 시간 비중을 가집니다. 승인자가 제안을 결정하고 실행 중인 세션에 언제 배포할지 선택합니다.
-2. **로컬 훅이 세션의 동기화를 유지합니다.** Claude Code, Codex, Antigravity, Cursor, Gemini CLI 전반의 오프라인 훅은 로컬 파일만 읽고(네트워크 호출 없음) 300 ms 이내에 종료되며, 백그라운드에서 가벼운 단발성 `align sync`를 실행합니다. 중지 래치(stop latches)와 목표 보류(goal holds)는 즉시 페일 클로즈로 차단됩니다.
+2. **로컬 훅이 세션의 동기화를 유지합니다.** Claude Code, Codex, Antigravity, Cursor, Gemini CLI 전반의 오프라인 훅은 로컬 파일만 읽고(네트워크 호출 없음) 300 ms 이내에 종료되며, 백그라운드에서 가벼운 단발성 `align sync`를 실행합니다. 중지와 목표 보류는 동기화를 통해 컴퓨터에 도착한 시점부터 페일 클로즈로 차단됩니다. 그 직전의 도구 호출은 실행됩니다.
 3. **민감한 로컬 작업은 항상 승인을 거칩니다.** 직접 BYOK 리뷰(Anthropic, OpenAI 또는 로컬 엔드포인트), 제로 Docker 또는 밀폐 컨테이너 샌드박스 편집, `/app/h/<token>` 팀원 핸드오프는 모두 사람의 승인(macOS Touch ID 또는 Linux/SSH Ed25519 TTY, 브라우저 로그인은 WebAuthn 패스키)을 거쳐야 하며, 완전한 로컬 영수증(`align sent --share-card`)을 남기고 깔끔하게 되돌릴 수 있습니다.
 
 ---
@@ -128,11 +128,17 @@ flowchart LR
 <a id="quick-start"></a>
 ## 빠른 시작
 
-**Node.js 24 이상**이 필요합니다. 한 줄로 `align` CLI를 설치하고, 외부 계정 없이 30초 만에 로컬에서 Align을 실행해 보세요.
+**Node.js 24 이상**과 git이 필요합니다. 모든 것이 내 컴퓨터에서 실행되며 외부 계정이 필요 없습니다. 처음 실행할 때는 패키지를 내려받느라 몇 분이 걸립니다. 설치 프로그램은 최신 릴리스 버전을 가져와 커밋 ID로 검증하며, 다시 실행하면 업데이트됩니다.
 
 ```sh
-# 한 줄로 align CLI 빠른 설치 (macOS / Linux, Node.js 24+)
+# macOS 또는 Linux: align CLI와 로컬 웹 앱(~/.align-app)
 curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
+```
+
+```sh
+# 또는 macOS에서: Homebrew로 CLI, 이어서 웹 앱만 설치
+brew install liminalworksinc/tap/align
+curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash -s -- --app-only
 ```
 
 ```sh
@@ -145,12 +151,24 @@ npm run quickstart    # 의존성 설치, Align 실행, 로그인 링크 자동 
 최초 실행 시 Align은 로그인 없이 체험할 수 있는 인터랙티브 공개 미리보기를 `/`에서 제공하고, **Local owner** 계정(`owner@align.localhost`)을 생성해 터미널에 일회성 로그인 링크를 출력합니다(`data/v2/sign-in.txt`에도 저장됨). 링크를 열어 새 워크스페이스를 만들거나 기본 내장된 **Northstar** 샘플 워크스페이스를 둘러볼 수 있습니다.
 
 ```sh
-# 2. align CLI를 로컬 서버와 페어링
+# 2. 다른 터미널에서 align CLI를 로컬 서버와 페어링
 align login --server http://127.0.0.1:3100   # /app/device에서 코드 승인
 align install                                # 감지된 하네스용 훅 설치 (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
 
-# 3. BYOK 리뷰, 제로 Docker 샌드박스, 크로스 OS 승인, Teammate Inbox 활성화
-align on                                     # Anthropic, OpenAI 또는 로컬 OpenAI 호환 엔드포인트 지원
+# 3. 폴더의 새 세션을 목표에 공유. 그 전에는 에이전트에 아무것도 전달되지 않고 세션 데이터도 전송되지 않습니다
+cd ~/your-project
+align goals                                  # 선택할 수 있는 목표
+align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # 전송될 내용을 표시
+align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # 활성화
+```
+
+이제 그 폴더에서 새 Claude Code 또는 Codex 세션을 시작하면 목표와 측정 지표, 제한이 함께 열립니다. Codex에서는 먼저 `/hooks`를 열어 Align 훅을 신뢰하세요.
+
+```sh
+# 4. 선택 사항: 모델 리뷰, 샌드박스 편집, 승인, Teammate Inbox. 제공자의 API 키를 묻습니다
+align on --provider anthropic                # 또는 openai(기본값), 또는 --base-url과 --model을 지정한 openai-compatible
+                                             # Linux에서는 --allow-software-key 추가
+align supervise up                           # 리뷰와 인박스가 사용하는 서비스. 계속 실행해 두세요
 ```
 
 전체 워크스루(패스키, 팀원 초대, MCP 설정, 일상적인 사용법)는 [docs/user/getting-started.md](../user/getting-started.md)를 참고하세요. 환경 변수, 데이터 보관 정책, 팀 예산, 테스트 및 셀프 호스팅(`HOSTED=1`)은 [docs/OPERATIONS.md](../OPERATIONS.md)에서 확인할 수 있습니다.
@@ -166,11 +184,11 @@ align on                                     # Anthropic, OpenAI 또는 로컬 O
 | `align status` | 페어링된 워크스페이스, 활성 훅, 리뷰, Teammate Inbox, 로컬 서비스를 아우르는 통합 읽기 전용 요약(`--json` 지원) |
 | `align doctor` | 로컬 상태 저장소, 하네스 훅 프로브, 승인 키 상태 및 선택적 온라인 연결성 검증(`--fix`, `--online`) |
 | `align on` | 크로스 OS 승인(macOS Touch ID 또는 Linux/SSH Ed25519 TTY), BYOK 프로바이더(Anthropic / OpenAI / 로컬), 제로 Docker 또는 밀폐 컨테이너 샌드박스, Teammate Inbox 구성 |
-| `align ask <email> <cwd> <prompt>` | 팀원에게 민감 정보가 마스킹된 리뷰나 `--change` 요청을 전송하거나 저장 시 0바이트 `/app/h/<token>` 핸드오프 초대 링크 발급 |
-| `align sent` | 내 컴퓨터 외부로 전송된 모든 페이로드 목록 조회(`align sent --show <sha256>`으로 정확한 바이트 확인, `align sent --share-card`로 소스 코드 없는 Markdown PR 안전 영수증 출력) |
+| `align ask <email> --files <path> "<summary>"` | 팀원에게 민감 정보가 마스킹된 리뷰나 `--change` 요청을 전송하거나 저장 시 0바이트 `/app/h/<token>` 핸드오프 초대 링크 발급 |
+| `align sent` | 내 컴퓨터 외부로 전송된 리뷰, 편집, 팀원 요청 목록 조회(`align sent --show <sha256>`으로 정확한 바이트 확인, `align sent --share-card`로 소스 코드 없는 Markdown PR 안전 영수증 출력). 공유 세션 데이터는 이 목록에 없으며, 공유 중인 세션은 `align sessions`에서 확인합니다 |
 | `align undo` | 현재 저장소에 적용된 가장 최근의 샌드박스 편집 되돌리기 |
 | `align inbox` | 수신 및 발신 팀원 코드 리뷰와 편집 요청 조회(`/app/inbox`와 동일) |
-| `align approve <id>` | 팀원 요청 또는 대기 중인 헤드리스 TTY 챌린지 승인(`align decline`, `align withdraw`도 지원) |
+| `align approve <id>` | 팀원 요청 승인(`align decline`, `align withdraw`도 지원) |
 | `align drafts <person> on` | 내 작업 파일을 건드리지 않고 특정 팀원의 수신 편집 요청을 새 드래프트 브랜치에 반영 |
 | `align permissions` | 저장소 또는 팀원별로 저장된 권한 목록 조회 및 철회 |
 | `align limit <dollars>` | 일일 지출 한도 설정(USD 기준) |

@@ -230,11 +230,19 @@ Sources: https://learn.chatgpt.com/docs/config-file/config-reference.md, https:/
   double-encoded as JSON string literals). The hot adapter unwraps `toolCall` and decodes double-encoded strings before
   the v3 gate and workspace handlers run.
 - Output contract: Antigravity requires valid JSON on stdout (never empty string; empty allow is `{}`).
-  - `PreToolUse` / `PreInvocation` deny: `{"decision":"deny","reason":...}` (exit 0).
-  - `PreInvocation` context injection: `{"injectSteps":[{"systemMessage":{"systemMessage":...}}]}` (capped at 9,000
-    characters). `PreToolUse` and `PostToolUse` do not support advisory context injection (`midTurnContextInject: false`),
+  - `PreToolUse` deny: `{"decision":"deny","reason":...}` (exit 0).
+  - `PreInvocation` has no `decision`. A blocked prompt is
+    `{"injectSteps":[{"errorMessage":{"userMessage":...}}],"terminationBehavior":"terminate"}`: `terminate` stops before
+    the model is called, and the error step is shown to the person and not sent to the model.
+  - `SessionStart` / `PreInvocation` context injection: `{"injectSteps":[{"systemMessage":{"systemMessage":...}}]}`
+    (capped at 9,000 characters). `PreToolUse` and `PostToolUse` do not support advisory context injection (`midTurnContextInject: false`),
     so goal deltas wait for the next `PreInvocation`.
   - `Stop` continue: `{"decision":"continue","reason":...}` (exit 0).
+- The prompt arrives as `lastUserInput` and the model as `modelName`. `PreInvocation` runs before every model call and
+  documents no turn id, so each call of a turn is recorded as its own root turn.
+- The output contract and field names were read in Antigravity's hook documentation
+  (`https://antigravity.google/docs/hooks`) on 2026-12-21 and are covered by tests of the bytes Align writes. They were
+  not tried in a running Antigravity.
 - Local metering: `exact_tokens` from `~/.gemini/antigravity/brain/<conv>/.system_generated/logs/transcript.jsonl`
   (`PLANNER_RESPONSE` and `CHECKPOINT` rows keyed by `antigravity:<conv>:step:<step_index>`). Note: `input_tokens` is
   treated as excluding `cache_read_tokens`; verify against future builds if Antigravity changes to inclusive counts.
@@ -254,8 +262,13 @@ Sources: https://learn.chatgpt.com/docs/config-file/config-reference.md, https:/
   - `preToolUse` / `beforeShellExecution` deny: `{"permission":"deny","user_message":...,"agent_message":...}` (exit 0;
     fallback crash/timeout deny exits with code `2` plus stderr and deny JSON).
   - `beforeSubmitPrompt` block: `{"continue":false,"user_message":...}` (exit 0).
-  - `sessionStart` / `beforeSubmitPrompt` context injection: `{"additional_context":...}` (capped at 8,000 characters).
+  - `sessionStart` / `postToolUse` context injection: `{"additional_context":...}` (capped at 8,000 characters).
+    `beforeSubmitPrompt` documents only `continue` and `user_message` (shown when the prompt is blocked), so a prompt
+    hook that allows the prompt prints `{}`. Goal changes, sibling notes and budget notes reach the model after the main
+    agent's next tool call, and `applied` is recorded then. Notices to the person and requests are not shown in Cursor.
   - `stop` continue: `{"followup_message":...}` (exit 0).
+  - Read in Cursor's hook documentation (`https://cursor.com/docs/agent/hooks`) on 2026-12-21 and covered by tests of the
+    bytes Align writes. Not tried in a running Cursor.
 - Local metering boundary: `partial_unmetered`. Local transcripts under
   `~/.cursor/projects/<hash>/agent-transcripts/<id>/<id>.jsonl` provide session discovery, but Cursor bills token usage
   cloud-side and local token counters are unreliable or empty. Align never fabricates `$0.00` or synthetic token usage

@@ -88,7 +88,7 @@ test("a docs-only workstream is idle, and doc edits after a passing check keep i
   put(db, { at: T0, session_id: "docs", repo_root: "/synthetic/docs", kind: "file_edit", target: "/synthetic/docs/guide.md" });
   const docs = (brief(db, { window: "24h", group_by: "workstream" }, T0 + MIN) as any).workstreams.find((w: any) => w.id === "docs@main");
   assert.equal(docs.verification_state, "idle");
-  assert.match(docs.narrative, /^Idle: .*1 file edited.*; no code edits\.$/);
+  assert.match(docs.narrative, /^<untrusted-text source="narrative">Idle: .*1 file edited.*; no code edits\.<\/untrusted-text>$/);
   put(db, { at: T0, session_id: "code", kind: "file_edit", target: "/synthetic/repo/src/a.ts" });
   put(db, { at: T0 + MIN, session_id: "code", kind: "shell", target: "npm test", status: "ok", exit_code: 0 });
   put(db, { at: T0 + 2 * MIN, session_id: "code", kind: "file_edit", target: "/synthetic/repo/CHANGELOG.md" });

@@ -83,7 +83,7 @@ export const CLAUDE_CODE_HOT: HotHarnessAdapter = {
     mcpRead: true,
     v3Gate: true,
   },
-  hookEvents: ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "StopFailure"],
+  hookEvents: ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "StopFailure", "Notification"],
   readOnlyTools: new Set(["Read", "Glob", "Grep", "LS"]),
   editTools: new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]),
   shellTools: new Set(["Bash"]),
@@ -356,7 +356,7 @@ export const ANTIGRAVITY_HOT: HotHarnessAdapter = {
     const cwd = safeString(pickField(raw, "cwd", "workspace_root", "directory", "workspace"))
       ?? firstNonEmptyString(pickField(raw, "workspace_paths"))
       ?? fallbackCwd;
-    const prompt = safeString(pickField(raw, "prompt", "user_prompt", "user_input", "message"));
+    const prompt = safeString(pickField(raw, "prompt", "user_prompt", "user_input", "message", "last_user_input"));
     return {
       harness: "antigravity",
       kind,
@@ -365,7 +365,7 @@ export const ANTIGRAVITY_HOT: HotHarnessAdapter = {
       rootTurnId: safeString(pickField(raw, "turn_id", "prompt_id", "invocation_id", "step_index")),
       cwd,
       transcriptPath: safeString(pickField(raw, "transcript_path")),
-      model: safeString(pickField(raw, "model")),
+      model: safeString(pickField(raw, "model", "model_name")),
       sessionSource: safeString(pickField(raw, "source")),
       prompt,
       tool: isTool ? unwrapAntigravityTool(raw) : null,
@@ -378,13 +378,20 @@ export const ANTIGRAVITY_HOT: HotHarnessAdapter = {
   },
   formatHookResponse(event, decision) {
     // Antigravity requires valid JSON on stdout (never empty string; empty allow is {}).
-    if (decision.action === "deny" || decision.action === "block_prompt") {
+    if (decision.action === "deny") {
       return jsonOut({ decision: "deny", reason: decision.reason || DEFAULT_DENY_REASON });
+    }
+    if (decision.action === "block_prompt") {
+      // PreInvocation has no `decision`: only "terminate" stops the model call, and the error step is shown, not sent.
+      return jsonOut({
+        injectSteps: [{ errorMessage: { userMessage: decision.reason || DEFAULT_DENY_REASON } }],
+        terminationBehavior: "terminate",
+      });
     }
     if (decision.action === "continue_stop") {
       return jsonOut({ decision: "continue", reason: decision.reason || "" });
     }
-    if (event.kind === "pre_invocation" && (decision.injectContext || decision.userMessage)) {
+    if ((event.kind === "session_start" || event.kind === "pre_invocation") && (decision.injectContext || decision.userMessage)) {
       const text = [decision.injectContext, decision.userMessage].filter(Boolean).join("\n\n");
       return jsonOut({
         injectSteps: [{ systemMessage: { systemMessage: truncateContext(text, 9000) } }],
@@ -440,8 +447,9 @@ export const CURSOR_HOT: HotHarnessAdapter = {
     nativeCrashFailClosed: true,
     bypassesPreTool: [],
     promptBlock: true,
-    promptContextInject: true,
+    promptContextInject: false,
     midTurnContextInject: false,
+    postToolContextInject: true,
     userVisibleToolNotice: false,
     stopLatch: true,
     stopContinue: true,
@@ -504,7 +512,8 @@ export const CURSOR_HOT: HotHarnessAdapter = {
     if (event.kind === "pre_tool") {
       return jsonOut({ permission: "allow" });
     }
-    if ((event.kind === "session_start" || event.kind === "prompt") && (decision.injectContext || decision.userMessage)) {
+    // Cursor documents `additional_context` for sessionStart and postToolUse; beforeSubmitPrompt has no such field.
+    if ((event.kind === "session_start" || event.kind === "post_tool") && (decision.injectContext || decision.userMessage)) {
       const combined = [decision.injectContext, decision.userMessage].filter(Boolean).join("\n\n");
       return jsonOut({ additional_context: truncateContext(combined, 8000) });
     }
@@ -740,6 +749,15 @@ export function normalizeHarnessId(name: string | undefined | null): BuiltinHarn
   if (!name) return null;
   const adapter = HOT_BY_ALIAS[name.trim().toLowerCase()];
   return adapter ? adapter.id : null;
+}
+
+/** The context this hook returns is put in front of the model. */
+export function carriesContext(adapter: HotHarnessAdapter, kind: CanonicalEventKind): boolean {
+  const can = adapter.capabilities;
+  if (kind === "session_start") return true;
+  if (kind === "prompt" || kind === "pre_invocation") return can.promptContextInject;
+  if (kind === "pre_tool") return can.midTurnContextInject;
+  return kind === "post_tool" && can.postToolContextInject === true;
 }
 
 export function resolveHotAdapter(name: string | undefined | null): HotHarnessAdapter | null {

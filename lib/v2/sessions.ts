@@ -266,6 +266,7 @@ export async function putSession(pp: PolicyPrincipal, dev: DevicePrincipal, key:
       throw badRequest("harness must be claude-code or codex on this database schema version");
     }
     const defaults = DEFAULT_HARNESS_CAPABILITIES[harness];
+    need(memberPrincipal(pp.wsId, pp.userId), "session.share"); // again, inside the transaction
     touchWs(pp.wsId);
     const s = sessionRow(pp.wsId, key);
     const ended = s?.state === "stopped" && (s.ended_reason === "device_signed_out" ? s.device_id !== dev.deviceId : s.ended_reason === "member_removed");
@@ -382,7 +383,8 @@ export async function putSession(pp: PolicyPrincipal, dev: DevicePrincipal, key:
 }
 
 const EPOCH_ID = /^ep_[A-Za-z0-9_-]{22,64}$/;
-const FUTURE_SKEW_MS = 5 * 60 * 1000;
+/** How far ahead of the server's clock a time from a device may lie. */
+export const FUTURE_SKEW_MS = 5 * 60 * 1000;
 
 function recordedEpochOrigin(ws: string, key: string, cause: string, origin: EpochOrigin | null, goalId: string | null): EpochOrigin | null {
   const directiveOrigin = origin === "alignment" || origin === "switch_request";
@@ -408,7 +410,8 @@ function recordedEpochOrigin(ws: string, key: string, cause: string, origin: Epo
 }
 
 export function openBindingEpoch(pp: PolicyPrincipal, dev: DevicePrincipal, key: string, b: Body) {
-  return tx(() => recordBindingEpoch(pp, dev, key, b));
+  // The role as it is when the epoch is written: a person made a viewer meanwhile opens none.
+  return tx(() => recordBindingEpoch(memberPrincipal(pp.wsId, pp.userId), dev, key, b));
 }
 
 function recordBindingEpoch(pp: PolicyPrincipal, dev: DevicePrincipal, key: string, b: Body) {
@@ -428,6 +431,9 @@ function recordBindingEpoch(pp: PolicyPrincipal, dev: DevicePrincipal, key: stri
     if (same.goal_id === goalId && same.starts_at === startsAt && same.root_turn === rootTurn && same.cause === cause && !originConflict) return epochOut(same);
     throw conflict("epoch_conflict", "This epoch id was already used with different values");
   }
+  // A viewer changes nothing, so opens no spending period, with a goal or without one. Repeating a stored one, above, does
+  // not change anything.
+  need(pp, "session.share");
 
   if (Date.parse(startsAt) > Date.now() + FUTURE_SKEW_MS) throw clockSkew("starts_at", startsAt);
   // A start stored in the future came from a clock that ran ahead: an epoch from the corrected clock moves it back
@@ -501,6 +507,11 @@ export const USAGE_FIELDS = ["epoch_id", "ts", "model", "query_source", "input",
 
 type UsageRow = Record<(typeof USAGE_FIELDS)[number] | "request_key", string | number | null>;
 
+/** The most one row may count: a row is one request to a model, so a billion tokens of one kind or an estimate of a
+ *  million US dollars is a broken client, never real use (the largest context windows are a few million tokens). */
+export const MAX_ROW_TOKENS = 1_000_000_000;
+export const MAX_ROW_USD_MICROS = 1_000_000_000_000;
+
 function usageRowIn(v: unknown, i: number): UsageRow {
   if (!v || typeof v !== "object" || Array.isArray(v)) throw badRequest(`rows[${i}] must be an object`);
   const b = v as Body;
@@ -511,14 +522,14 @@ function usageRowIn(v: unknown, i: number): UsageRow {
       ts: iso(b, "ts"),
       model: str(b, "model", 100),
       query_source: oneOf(b, "query_source", QUERY_SOURCES),
-      input: nonNegInt(b, "input"),
-      output: nonNegInt(b, "output"),
-      cache_read: nonNegInt(b, "cache_read"),
-      cache_write_5m: nonNegInt(b, "cache_write_5m"),
-      cache_write_1h: nonNegInt(b, "cache_write_1h"),
-      cache_write_unsplit: nonNegInt(b, "cache_write_unsplit"),
+      input: nonNegInt(b, "input", MAX_ROW_TOKENS),
+      output: nonNegInt(b, "output", MAX_ROW_TOKENS),
+      cache_read: nonNegInt(b, "cache_read", MAX_ROW_TOKENS),
+      cache_write_5m: nonNegInt(b, "cache_write_5m", MAX_ROW_TOKENS),
+      cache_write_1h: nonNegInt(b, "cache_write_1h", MAX_ROW_TOKENS),
+      cache_write_unsplit: nonNegInt(b, "cache_write_unsplit", MAX_ROW_TOKENS),
       basis: oneOf(b, "basis", BASES),
-      est_list_usd_micros: optInt(b, "est_list_usd_micros"),
+      est_list_usd_micros: optInt(b, "est_list_usd_micros", MAX_ROW_USD_MICROS),
       price_table_version: optStr(b, "price_table_version", 64),
       source: oneOf(b, "source", SOURCES),
     };
@@ -534,16 +545,35 @@ function usageRowIn(v: unknown, i: number): UsageRow {
  *  session was stopped for good (E2E-AGENT cycle 6 C6-3). */
 const sharingStopped = (s: SessionRow) => new V2Error(409, "sharing_stopped", "Sharing was stopped for this session", { ended_reason: s.ended_reason ?? null });
 
+/** From when this person's usage no longer counts here: null while their role may share. A viewer never changes anything
+ *  (specs/align/workspaces.md, Vocabulary), so what they used from the moment they became one is not stored; what they
+ *  used before it, as a member, still is. That moment is their latest role change on the audit trail. Without that row
+ *  (audit rows are kept 12 months) nothing says when, so nothing counts ("" is before every time). */
+function sharingEndedAt(pp: PolicyPrincipal): string | null {
+  if (authorize(pp, "session.share", { kind: "workspace" }).ok) return null;
+  return (
+    get<{ at: string }>("SELECT at FROM v2_audit WHERE ws_id = ? AND object_id = ? AND action = 'member.role_changed' ORDER BY seq DESC LIMIT 1", pp.wsId, pp.userId)?.at ?? ""
+  );
+}
+
 /** Idempotent usage batch: INSERT OR IGNORE on (ws, session_key, request_key). The same key with different values is
  *  a conflict and never overwrites; a row whose epoch is unknown or another session's is a conflict too. */
 export async function ingestUsage(pp: PolicyPrincipal, dev: DevicePrincipal, key: string, b: Body) {
-  const s = ownSession(pp, dev, key);
-  if (s.state === "stopped") throw sharingStopped(s);
+  const sharedNow = (by: PolicyPrincipal) => {
+    const s = ownSession(by, dev, key);
+    if (s.state === "stopped") throw sharingStopped(s);
+  };
+  sharedNow(pp);
   if (!Array.isArray(b.rows)) throw badRequest("rows must be a list");
   if (b.rows.length > 500) throw new V2Error(413, "too_many_rows", "At most 500 rows per batch");
   const rows = b.rows.map(usageRowIn);
-  const at = nowIso();
   return tx(() => {
+    // Again, inside the transaction: sharing may have stopped, or the person's role changed, while this waited.
+    const now = memberPrincipal(pp.wsId, pp.userId);
+    sharedNow(now);
+    const endedAt = sharingEndedAt(now);
+    const at = nowIso();
+    const latest = Date.parse(at) + FUTURE_SKEW_MS;
     touchWs(pp.wsId);
     const list = all<{ epoch_id: string; starts_at: string; ends_at: string | null; goal_id: string | null; spend_team_id: string | null }>(
       "SELECT epoch_id, starts_at, ends_at, goal_id, spend_team_id FROM v2_epochs WHERE ws_id = ? AND session_key = ?",
@@ -556,8 +586,8 @@ export async function ingestUsage(pp: PolicyPrincipal, dev: DevicePrincipal, key
     let accepted = 0;
     let duplicates = 0;
     let conflicts = 0;
-    // The conflicts that were never stored (an unknown epoch, or made while the session was not shared or before its
-    // epoch started), by key, so the
+    // The conflicts that were never stored (an unknown epoch, made while the session was not shared, before its epoch
+    // started or while its person was a viewer), by key, so the
     // device counts them as not shared (E2E-AGENT cycle 6); a key stored before with other values is not one of them.
     const refused: string[] = [];
     const thisMonth = at.slice(0, 7);
@@ -572,7 +602,17 @@ export async function ingestUsage(pp: PolicyPrincipal, dev: DevicePrincipal, key
       // A row from after its epoch ended, at a time no epoch of this session covers, was made while the session was not
       // shared (its share had ended and it was shared again later): it is never stored (C5-1). A row from after its
       // epoch ended while a later epoch was open is the tail of a turn that started in its epoch, and counts there.
-      const t = Date.parse(r.ts as string);
+      // Dated more than a few minutes ahead: that computer's clock jumped. The request was made by now at the latest, so
+      // it counts now. Kept as sent, it would count in a month that has not come and keep its session "working";
+      // refused, its cost would be lost for good, since a device never sends a refused row again.
+      const sent = r.ts as string;
+      const ts = Date.parse(sent) > latest ? at : sent;
+      const t = Date.parse(ts);
+      if (endedAt !== null && ts >= endedAt) {
+        conflicts++;
+        refused.push(r.request_key as string);
+        continue;
+      }
       // A row from before its epoch started can't have been made in it (in the gap before a re-share, say): never
       // stored either (Z7).
       if (t < Date.parse(e.starts_at)) {
@@ -591,18 +631,20 @@ export async function ingestUsage(pp: PolicyPrincipal, dev: DevicePrincipal, key
         pp.wsId,
         key,
         r.request_key,
-        ...USAGE_FIELDS.map((f) => r[f]),
+        ...USAGE_FIELDS.map((f) => (f === "ts" ? ts : r[f])),
         at,
       );
       if (n) {
         accepted++;
-        if (typeof r.ts === "string" && r.ts.slice(0, 7) === thisMonth && typeof r.est_list_usd_micros === "number" && r.est_list_usd_micros > 0) {
+        if (ts.slice(0, 7) === thisMonth && typeof r.est_list_usd_micros === "number" && r.est_list_usd_micros > 0) {
           touchedEpochs.add(e.epoch_id);
         }
         continue;
       }
-      const prev = get<Record<string, unknown>>(`SELECT ${USAGE_FIELDS.join(", ")} FROM v2_usage WHERE ws_id = ? AND session_key = ? AND request_key = ?`, pp.wsId, key, r.request_key);
-      if (prev && USAGE_FIELDS.every((f) => prev[f] === r[f])) duplicates++;
+      const prev = get<Record<string, unknown>>(`SELECT ${USAGE_FIELDS.join(", ")}, received_at FROM v2_usage WHERE ws_id = ? AND session_key = ? AND request_key = ?`, pp.wsId, key, r.request_key);
+      // A row that came dated ahead was stored with the time it came.
+      const sameTime = prev && (prev.ts === sent || (prev.ts === prev.received_at && Date.parse(sent) > Date.parse(prev.received_at as string) + FUTURE_SKEW_MS));
+      if (prev && sameTime && USAGE_FIELDS.every((f) => f === "ts" || prev[f] === r[f])) duplicates++;
       else conflicts++;
     }
     if (conflicts) run("UPDATE v2_sessions SET conflicts = conflicts + ? WHERE ws_id = ? AND session_key = ?", conflicts, pp.wsId, key);
@@ -680,22 +722,23 @@ export async function deleteSession(pp: PolicyPrincipal, p: Principal, key: stri
 
 /** Stop or resume the session's agent (its local stop latch). The session owner or a workspace owner. */
 export async function setAgentStop(pp: PolicyPrincipal, key: string, stop: boolean) {
-  const s = sessionRow(pp.wsId, key);
-  if (!s) throw notFound();
-  need(pp, "session.stop", { kind: "session", ownerId: s.user_id });
-  // Never report a stop or resume as sent when nothing can deliver it.
-  if (s.ended_reason === "device_signed_out") {
-    throw conflict(
-      "device_signed_out",
-      // The machine offers `::align share` once it is signed in again, as the member_removed refusal says (E2E-AGENT
-      // cycle 14, section 5).
-      "The machine that shared this session signed out of Align, so its sharing ended and a stop or resume can't reach it. Once that machine is signed in again (align login), ::align share in the session shares it again, and then Stop and Resume here reach it; until then, a stopped session stays stopped.",
-    );
-  }
-  if (s.ended_reason === "member_removed") throw conflict("member_removed", memberRemovedRefusal(pp, s));
-  if (s.state === "stopped") throw conflict("sharing_stopped", sharingStoppedRefusal(pp, s));
-  const at = nowIso();
+  // Checked in the transaction that writes it: sharing may end while this waits for its turn.
   const id = await tx(() => {
+    const s = sessionRow(pp.wsId, key);
+    if (!s) throw notFound();
+    need(pp, "session.stop", { kind: "session", ownerId: s.user_id });
+    // Never report a stop or resume as sent when nothing can deliver it.
+    if (s.ended_reason === "device_signed_out") {
+      throw conflict(
+        "device_signed_out",
+        // The machine offers `::align share` once it is signed in again, as the member_removed refusal says (E2E-AGENT
+        // cycle 14, section 5).
+        "The machine that shared this session signed out of Align, so its sharing ended and a stop or resume can't reach it. Once that machine is signed in again (align login), ::align share in the session shares it again, and then Stop and Resume here reach it; until then, a stopped session stays stopped.",
+      );
+    }
+    if (s.ended_reason === "member_removed") throw conflict("member_removed", memberRemovedRefusal(pp, s));
+    if (s.state === "stopped") throw conflict("sharing_stopped", sharingStoppedRefusal(pp, s));
+    const at = nowIso();
     run("UPDATE v2_sessions SET agent_stopped = ?, updated_at = ? WHERE ws_id = ? AND session_key = ?", stop ? 1 : 0, at, pp.wsId, key);
     audit(pp.wsId, pp.userId, stop ? "session.agent_stopped" : "session.agent_resumed", null, at);
     return writeDirective(pp.wsId, stop ? "stop" : "resume", [key], null, null);
@@ -742,17 +785,46 @@ function sharedFrom(wsId: string, deviceId: string | null) {
   return { id: d.id, name: d.name, signed_out: !!d.revoked_at, has_workspace: has };
 }
 
-/** The sessions page: the caller's own shared sessions in full; for workspace owners, every shared session's
- *  alias, owner, start and state (for stop/resume), never its title or usage. */
-export function listSessions(pp: PolicyPrincipal) {
-  // Epochs can share a start time. Prefer the one recorded last.
-  const binding = (key: string) =>
-    openEpoch(pp.wsId, key) ??
-    get<EpochRow>(
-      "SELECT * FROM v2_epochs WHERE ws_id = ? AND session_key = ? ORDER BY starts_at DESC, rowid DESC LIMIT 1",
-      pp.wsId,
-      key,
-    );
+/** Per session (of `keys`, a JSON list), its spending periods, latest start first. They can share a start time: the one
+ *  recorded last comes first. */
+function epochsOf(ws: string, keys: string): Map<string, EpochRow[]> {
+  return Map.groupBy(
+    all<EpochRow>("SELECT * FROM v2_epochs WHERE ws_id = ? AND session_key IN (SELECT value FROM json_each(?)) ORDER BY session_key, starts_at DESC, rowid DESC", ws, keys),
+    (e) => e.session_key,
+  );
+}
+
+/** Per session (of `keys`, a JSON list), its latest stop or resume and its receipts: stopStatus() (lib/v2/directives.ts)
+ *  for a whole list at once. */
+function stopStatuses(ws: string, keys: string): Map<string, NonNullable<ReturnType<typeof stopStatus>>> {
+  type Status = NonNullable<ReturnType<typeof stopStatus>>;
+  const out = new Map<string, Status>();
+  const rows = all<{ session_key: string; id: string; kind: Status["kind"]; created_at: string; state: Status["receipts"][number]["state"] | null; at: string | null }>(
+    `SELECT l.session_key, l.id, l.kind, l.created_at, r.state, r.at FROM (
+       SELECT t.session_key, d.id, d.kind, d.created_at, ROW_NUMBER() OVER (PARTITION BY t.session_key ORDER BY d.seq DESC) AS n
+       FROM v2_directive_targets t JOIN v2_directives d ON d.id = t.directive_id
+       WHERE t.ws_id = ? AND t.session_key IN (SELECT value FROM json_each(?)) AND d.kind IN ('stop','resume')
+     ) l LEFT JOIN v2_receipts r ON r.directive_id = l.id AND r.session_key = l.session_key
+     WHERE l.n = 1 ORDER BY l.session_key, r.at, r.state`,
+    ws,
+    keys,
+  );
+  for (const r of rows) {
+    let s = out.get(r.session_key);
+    if (!s) out.set(r.session_key, (s = { directive_id: r.id, kind: r.kind, created_at: r.created_at, receipts: [] }));
+    if (r.state !== null) s.receipts.push({ state: r.state, at: r.at! });
+  }
+  return out;
+}
+
+const keysOf = (rows: { session_key: string }[]) => JSON.stringify(rows.map((r) => r.session_key));
+/** SQLite reads LIMIT -1 as no limit. */
+const NO_LIMIT = -1;
+
+/** The caller's own shared sessions in full, newest first (at most `limit`). */
+export function mySessions(pp: PolicyPrincipal, limit = NO_LIMIT) {
+  const rows = all<SessionRow>("SELECT * FROM v2_sessions WHERE ws_id = ? AND user_id = ? ORDER BY started_at DESC, session_key LIMIT ?", pp.wsId, pp.userId, limit);
+  const keys = keysOf(rows);
   const labels = new Map(all<{ session_key: string; name: string; goal_id: string | null; owner_id: string; visibility: "private" | "pod" | "workspace"; pod_id: string | null }>(
     `SELECT s.session_key, p.name, e.goal_id, g.owner_id, g.visibility, g.pod_id FROM v2_sessions s
      JOIN v2_epochs e ON e.ws_id = s.ws_id AND e.session_key = s.session_key AND e.ends_at IS NULL
@@ -761,22 +833,33 @@ export function listSessions(pp: PolicyPrincipal) {
      JOIN v2_team_budgets b ON b.ws_id = p.ws_id AND b.pod_id = p.id AND b.month = ?
      WHERE s.ws_id = ? AND s.user_id = ? AND (? = 'owner' OR EXISTS (SELECT 1 FROM v2_pod_members pm WHERE pm.ws_id = p.ws_id AND pm.pod_id = p.id AND pm.user_id = ?))`, new Date().toISOString().slice(0, 7), pp.wsId, pp.userId, pp.wsRole, pp.userId,
   ).filter((r) => !r.goal_id || canReadGoal(pp, { kind: "goal", ownerId: r.owner_id, visibility: r.visibility, podId: r.pod_id })).map((r) => [r.session_key, `This session's spend counts toward ${r.name}'s team budget this month.`]));
-  const goalLabel = (id: string | null) => {
-    if (!id) return null;
+  const once = <T>(read: (id: string) => T) => {
+    const seen = new Map<string, T>();
+    return (id: string): T => {
+      if (!seen.has(id)) seen.set(id, read(id));
+      return seen.get(id)!;
+    };
+  };
+  const label = once((id) => {
     const g = goalRow(pp.wsId, id);
     return g && canReadGoal(pp, goalObj(g)) ? { id: g.id, title: g.title, version: g.version } : { id: null, title: null, private: true };
-  };
-  const mine = all<SessionRow>("SELECT * FROM v2_sessions WHERE ws_id = ? AND user_id = ? ORDER BY started_at DESC", pp.wsId, pp.userId).map((s) => {
-    const earlier = all<EpochRow & { ends_at: string }>(
-      "SELECT * FROM v2_epochs WHERE ws_id = ? AND session_key = ? AND ends_at IS NOT NULL ORDER BY starts_at DESC, rowid DESC",
-      pp.wsId, s.session_key,
-    );
-    const e = openEpoch(pp.wsId, s.session_key);
-    const tokens = get<{ requests: number; input: number; output: number }>(
-      "SELECT COUNT(*) AS requests, COALESCE(SUM(input), 0) AS input, COALESCE(SUM(output), 0) AS output FROM v2_usage WHERE ws_id = ? AND session_key = ?",
+  });
+  const goalLabel = (id: string | null) => (id ? label(id) : null);
+  const machine = once((id) => sharedFrom(pp.wsId, id));
+  const epochs = epochsOf(pp.wsId, keys);
+  const stops = stopStatuses(pp.wsId, keys);
+  // TOTAL, not SUM: a sum past what a JavaScript number holds makes node:sqlite throw (see lib/v2/spend.ts).
+  const usage = new Map(
+    all<{ session_key: string; requests: number; input: number; output: number }>(
+      "SELECT session_key, COUNT(*) AS requests, TOTAL(input) AS input, TOTAL(output) AS output FROM v2_usage WHERE ws_id = ? AND session_key IN (SELECT value FROM json_each(?)) GROUP BY session_key",
       pp.wsId,
-      s.session_key,
-    );
+      keys,
+    ).map(({ session_key, ...sums }) => [session_key, sums]),
+  );
+  return rows.map((s) => {
+    const list = epochs.get(s.session_key) ?? [];
+    const earlier = list.filter((e): e is EpochRow & { ends_at: string } => e.ends_at !== null);
+    const e = list.find((x) => x.ends_at === null);
     return {
       session_key: s.session_key,
       harness: s.harness,
@@ -787,7 +870,7 @@ export function listSessions(pp: PolicyPrincipal) {
       state: s.state,
       stopped_at: s.stopped_at,
       ended_reason: s.ended_reason,
-      device: sharedFrom(pp.wsId, s.device_id),
+      device: s.device_id ? machine(s.device_id) : null,
       current_epoch: e ? { ...epochOut(e), goal: goalLabel(e.goal_id) } : null,
       last_epoch: !e && earlier[0] ? { origin: earlier[0].origin } : null,
       earlier_bindings: earlier.map((b) => ({
@@ -796,34 +879,56 @@ export function listSessions(pp: PolicyPrincipal) {
       team_budget_label: labels.get(s.session_key) ?? null,
       governing_goal: goalLabel(s.governing_goal_id),
       agent_stopped: !!s.agent_stopped,
-      stop_status: stopStatus(pp.wsId, s.session_key),
+      stop_status: stops.get(s.session_key) ?? null,
       conflicts: s.conflicts,
-      usage: tokens,
+      usage: usage.get(s.session_key) ?? { requests: 0, input: 0, output: 0 },
     };
   });
-  const everyone =
-    pp.wsRole === "owner"
-      ? all<SessionRow & { owner_name: string | null }>(
-          `SELECT s.*, u.name AS owner_name FROM v2_sessions s LEFT JOIN ba_user u ON u.id = s.user_id
-           WHERE s.ws_id = ? AND s.state <> 'stopped' ORDER BY s.started_at DESC`,
-          pp.wsId,
-        ).map((s) => {
-          const e = binding(s.session_key);
-          return {
-            session_key: s.session_key,
-            owner: { id: s.user_id, name: personName(s.user_id, s.owner_name) },
-            repo_alias: s.repo_alias,
-            harness: s.harness,
-            ...sessionCapabilities(s),
-            // When it started: with the key's end, it tells one person's sessions in one repository apart (W3).
-            started_at: s.started_at,
-            origin: e?.origin ?? null,
-            origin_scope: e ? (e.ends_at === null ? "current" : "last") : null,
-            state: s.state,
-            agent_stopped: !!s.agent_stopped,
-            stop_status: stopStatus(pp.wsId, s.session_key),
-          };
-        })
-      : null;
-  return { mine, all: everyone };
+}
+
+/** Every session shared in the workspace now, newest first (at most `limit`), as its owners see it: alias, person, start
+ *  and state (for stop/resume), never a title or usage. The same for every owner; null for anyone else. */
+export function everyonesSessions(pp: PolicyPrincipal, limit = NO_LIMIT) {
+  if (pp.wsRole !== "owner") return null;
+  const rows = all<SessionRow & { owner_name: string | null }>(
+    `SELECT s.*, u.name AS owner_name FROM v2_sessions s LEFT JOIN ba_user u ON u.id = s.user_id
+     WHERE s.ws_id = ? AND s.state <> 'stopped' ORDER BY s.started_at DESC, s.session_key LIMIT ?`,
+    pp.wsId,
+    limit,
+  );
+  const keys = keysOf(rows);
+  const epochs = epochsOf(pp.wsId, keys);
+  const stops = stopStatuses(pp.wsId, keys);
+  return rows.map((s) => {
+    const list = epochs.get(s.session_key);
+    const e = list?.find((x) => x.ends_at === null) ?? list?.[0];
+    return {
+      session_key: s.session_key,
+      owner: { id: s.user_id, name: personName(s.user_id, s.owner_name) },
+      repo_alias: s.repo_alias,
+      harness: s.harness,
+      ...sessionCapabilities(s),
+      // When it started: with the key's end, it tells one person's sessions in one repository apart (W3).
+      started_at: s.started_at,
+      origin: e?.origin ?? null,
+      origin_scope: e ? (e.ends_at === null ? "current" : "last") : null,
+      state: s.state,
+      agent_stopped: !!s.agent_stopped,
+      stop_status: stops.get(s.session_key) ?? null,
+    };
+  });
+}
+
+/** The sessions page: the caller's own sessions, and for workspace owners everyone's. With `limit`, the newest that
+ *  many of each; `mine_total` and `all_total` always say how many there are, so a page that shows fewer says so. */
+export function listSessions(pp: PolicyPrincipal, limit: number | null = null) {
+  const count = (sql: string, ...args: string[]) => get<{ n: number }>(`SELECT COUNT(*) AS n FROM v2_sessions WHERE ws_id = ? AND ${sql}`, pp.wsId, ...args)!.n;
+  const mine = mySessions(pp, limit ?? NO_LIMIT);
+  const everyone = everyonesSessions(pp, limit ?? NO_LIMIT);
+  return {
+    mine,
+    mine_total: limit === null ? mine.length : count("user_id = ?", pp.userId),
+    all: everyone,
+    all_total: everyone && (limit === null ? everyone.length : count("state <> 'stopped'")),
+  };
 }

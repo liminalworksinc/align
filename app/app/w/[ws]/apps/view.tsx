@@ -77,13 +77,13 @@ interface App {
 
 function ReadingCredentials({ ws, me }: { ws: string; me: Me }) {
   const path = `/api/v2/workspaces/${ws}/reading-credentials`;
-  const list = useApi<{ credentials: { id: string; label: string; created_at: string }[] }>(path);
+  const list = useApi<{ credentials: { id: string; label: string; created_at: string; created_by: { id: string; name: string }; active: boolean }[] }>(path);
   const act = useAction();
   const [label, setLabel] = useState("");
   const [secret, setSecret] = useState<{ id: string; value: string } | null>(null);
   return (
     <Panel title="CI reading credentials">
-      <p className="mb-2 text-[14px] text-(--text-2)">Create a credential for a CI job to send readings to measures configured for CI in this workspace.</p>
+      <p className="mb-2 text-[14px] text-(--text-2)">Create a credential for a CI job to send readings to measures configured for CI in this workspace. It works while the person who created it is an owner here. If they leave or change role, readings from that job stop until an owner creates a new one.</p>
       <form onSubmit={(e) => {
         e.preventDefault();
         if (act.busy) return;
@@ -111,6 +111,10 @@ function ReadingCredentials({ ws, me }: { ws: string; me: Me }) {
         {list.data?.credentials.map((credential) => (
           <li key={credential.id} className="flex min-w-0 flex-wrap items-center gap-2">
             <span className="[overflow-wrap:anywhere]">{credential.label}</span>
+            <span className="text-[14px] text-(--text-2) [overflow-wrap:anywhere]">
+              created by {credential.created_by.id === me.id ? "you" : credential.created_by.name}
+              {!credential.active && ". No longer works: they are not an owner now, so this job's readings are refused. Create a new one."}
+            </span>
             <Btn kind="secondary" disabled={act.busy} onClick={() => void act.run(
               () => api(`${path}/${credential.id}`, { method: "DELETE" }),
               () => {

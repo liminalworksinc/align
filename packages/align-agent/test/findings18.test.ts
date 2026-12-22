@@ -371,5 +371,6 @@ describe("A2-cross-8: `align team` is not offered to the agent, and keeps open a
     assert.equal(agentMayRead(false, {}), true);
     assert.equal(agentMayRead(true, { CLAUDECODE: "1" }), true);
     assert.equal(agentMayRead(true, { CODEX_SANDBOX_NETWORK_DISABLED: "1" }), true);
+    for (const mark of ["CURSOR_AGENT", "GEMINI_CLI", "OPENCODE", "ANTIGRAVITY_AGENT"]) assert.equal(agentMayRead(true, { [mark]: "1" }), true, mark);
   });
 });

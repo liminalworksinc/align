@@ -97,11 +97,13 @@ interface StoredSnapshot {
   last_activity_at: string | null;
 }
 
-/** The goal's latest activity: a request uploaded under it, a session bound to it, or a work signal on it. */
+/** The goal's latest activity: a request uploaded under it, a session bound to it, or a work signal on it. The usage is
+ *  read from the goal's epochs (CROSS JOIN keeps that order): from the newest usage back, a goal nobody worked on would
+ *  read all of the workspace's. */
 function lastActivity(ws: string, goalId: string): string | null {
   const r = get<{ at: string | null }>(
     `SELECT MAX(at) AS at FROM (
-       SELECT MAX(u.ts) AS at FROM v2_usage u JOIN v2_epochs e ON e.ws_id = u.ws_id AND e.session_key = u.session_key AND e.epoch_id = u.epoch_id WHERE e.ws_id = ? AND e.goal_id = ?
+       SELECT MAX(u.ts) AS at FROM v2_epochs e CROSS JOIN v2_usage u ON u.ws_id = e.ws_id AND u.session_key = e.session_key AND u.epoch_id = e.epoch_id WHERE e.ws_id = ? AND e.goal_id = ?
        UNION ALL SELECT MAX(starts_at) FROM v2_epochs WHERE ws_id = ? AND goal_id = ?
        UNION ALL SELECT MAX(at) FROM v2_activity WHERE ws_id = ? AND goal_id = ?
      )`,

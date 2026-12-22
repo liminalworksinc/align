@@ -190,6 +190,20 @@ const MIXED_PATHS = [
   "tool.sh", "unstaged.txt",
 ];
 
+test("files that hold credentials by convention are on the deny list, and files that only sound like them are not", () => {
+  for (const name of [
+    "prod.env", "app.env", "config/production.env", ".git-credentials", ".pgpass", ".htpasswd", ".dockercfg", ".docker/config.json", "home/.Docker/config.json",
+    ".kube/config", "kubeconfig", "staging.kubeconfig", "deploy/secrets.yaml", "secrets.json", "secret.yml", ".streamlit/secrets.toml", "config/credentials",
+    "credentials.yml", "config/credentials.yml.enc", "service-account.json", "gcp-service-account-prod.json", "gcp-key.json", "deploy.ppk", "wg0.conf",
+    ".my.cnf", ".mylogin.cnf", ".vault-token", "_netrc",
+  ]) assert.equal(isDenyListed(name), true, name);
+  for (const name of [
+    ".env.example", "example.env", "prod.example.env", "template.env", "src/env.ts", "environment.md", "lib/secret.ts", "secrets.go", "src/credentials.ts",
+    "app/api/credentials/route.ts", "docker/config.json", "config.json", "kube/config", "service-accounts.md", "translation-key.json", "schema/primary-key.json",
+    "nginx.conf", "wg.conf.md", "package-lock.json",
+  ]) assert.equal(isDenyListed(name), false, name);
+});
+
 test("staged, unstaged, deleted and untracked files are captured, and the repository is not touched", (t) => {
   const { repo, cache } = fixture(t);
   mixedCheckout(repo);
@@ -629,7 +643,7 @@ test("the deny list and the binary test behave as documented", () => {
   ]) assert.equal(isDenyListed(denied), true, denied);
   for (const allowed of [
     ".env.example", ".env.sample", "sub/.env.example", "src/env.ts", "docs/pem.md", "keys.ts", "src/credentials.ts",
-    "credentials/readme.md", "environment.yml", "aws/config.ts", "ssh/config", "README.md", "app.env",
+    "credentials/readme.md", "environment.yml", "aws/config.ts", "ssh/config", "README.md",
     "dotenv.ts",
   ]) assert.equal(isDenyListed(allowed), false, allowed);
 

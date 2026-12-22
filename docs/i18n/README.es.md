@@ -74,7 +74,7 @@ Los agentes de código avanzan rápido, y los planes cambian todavía más rápi
 <table>
   <tr>
     <td><b>Objetivos y propuestas versionados</b></td>
-    <td>Define objetivos de empresa y de equipo con responsables claros, métricas y límites (<code>must</code>, <code>must not</code>, <code>out of scope</code>). Cualquiera puede proponer cambios en <b>Goal proposals</b> (<code>/app/w/&lt;ws&gt;/requests</code>), solo el grupo de aprobadores decide (HTTP 403 para el resto) y <b>aprobar no equivale a desplegar</b>: las sesiones conectadas siguen en la versión actual hasta que un aprobador lanza la actualización.</td>
+    <td>Define objetivos de empresa y de equipo con responsables claros, métricas y límites (<code>must</code>, <code>must not</code>, <code>out of scope</code>). Cualquiera puede proponer cambios en <b>Goal proposals</b> (<code>/app/w/&lt;ws&gt;/requests</code>), solo el grupo de aprobadores decide (HTTP 403 para el resto) y <b>aprobar no equivale a desplegar</b>: las sesiones conectadas siguen en la versión actual hasta que un aprobador lanza la actualización. Quien es responsable de un objetivo también puede guardar una versión nueva directamente, sin propuesta, y sus sesiones la reciben en el siguiente turno.</td>
   </tr>
   <tr>
     <td><b>Hooks en vivo en 5 harnesses de código</b></td>
@@ -98,7 +98,7 @@ Los agentes de código avanzan rápido, y los planes cambian todavía más rápi
   </tr>
   <tr>
     <td><b>Local-first y páginas de confianza integradas</b></td>
-    <td>Funciona localmente en <code>127.0.0.1:3100</code> con un único archivo SQLite y cero dependencias externas (con Teammate Inbox habilitado de fábrica), o autoalojado en modo servidor (<code>HOSTED=1</code>) con Turnstile, passkeys, OAuth de Google/GitHub, códigos por correo, retención automatizada y páginas vivas en <code>/privacy</code> y <code>/trust</code> generadas desde <code>docs/trust/</code>.</td>
+    <td>Funciona localmente en <code>127.0.0.1:3100</code> con un único archivo SQLite y sin cuentas ni bases de datos externas (con Teammate Inbox habilitado de fábrica), o autoalojado en modo servidor (<code>HOSTED=1</code>) con Turnstile, passkeys, OAuth de Google/GitHub, códigos por correo, retención automatizada y páginas vivas en <code>/privacy</code> y <code>/trust</code> generadas desde <code>docs/trust/</code>.</td>
   </tr>
 </table>
 
@@ -120,7 +120,7 @@ flowchart LR
 ```
 
 1. **Las personas deciden en la app web.** Los objetivos incluyen versiones inmutables, métricas, límites y cuotas objetivo. Los aprobadores deciden las propuestas y eligen cuándo lanzarlas a las sesiones activas.
-2. **Los hooks locales mantienen las sesiones sincronizadas.** Los hooks locales en Claude Code, Codex, Antigravity, Cursor y Gemini CLI leen únicamente archivos locales (nunca la red), terminan en menos de 300 ms y disparan en segundo plano una pasada breve de `align sync`. Los cerrojos de detención y las pausas de objetivo fallan en modo cerrado (fail-closed) de inmediato.
+2. **Los hooks locales mantienen las sesiones sincronizadas.** Los hooks locales en Claude Code, Codex, Antigravity, Cursor y Gemini CLI leen únicamente archivos locales (nunca la red), terminan en menos de 300 ms y disparan en segundo plano una pasada breve de `align sync`. Las detenciones y las pausas de objetivo bloquean (fail-closed) en cuanto una sincronización las trae al equipo; una llamada a herramienta justo antes todavía se ejecuta.
 3. **Las acciones locales sensibles siguen protegidas.** Las revisiones BYOK directas (Anthropic, OpenAI o endpoints locales), las ediciones en sandbox sin Docker o en contenedor sellado y las entregas entre compañeros `/app/h/<token>` requieren aprobación humana (macOS Touch ID o Linux/SSH Ed25519 TTY; los passkeys WebAuthn se usan para iniciar sesión en el navegador), registran recibos locales completos (`align sent --share-card`) y se deshacen de forma limpia.
 
 ---
@@ -128,11 +128,17 @@ flowchart LR
 <a id="quick-start"></a>
 ## Inicio rápido
 
-Requiere **Node.js 24 o superior**. Instala el CLI `align` en una sola línea y arranca Align en local en 30 segundos sin cuentas externas:
+Requiere **Node.js 24 o superior** y git. Todo se ejecuta en tu equipo y no necesita ninguna cuenta externa. La primera ejecución descarga paquetes y tarda unos minutos. El instalador obtiene la última versión publicada, verificada por el id de su commit; si lo ejecutas de nuevo, la actualiza.
 
 ```sh
-# Instalación rápida del CLI en una línea (macOS / Linux, Node.js 24+)
+# macOS o Linux: el CLI align y la app web local, en ~/.align-app
 curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
+```
+
+```sh
+# O en macOS: el CLI desde Homebrew y después solo la app web
+brew install liminalworksinc/tap/align
+curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash -s -- --app-only
 ```
 
 ```sh
@@ -145,12 +151,24 @@ npm run quickstart    # instala dependencias, inicia Align y abre el enlace de i
 En el primer arranque, Align sirve la vista previa pública interactiva en `/` (sin inicio de sesión), crea una cuenta **Local owner** (`owner@align.localhost`) e imprime un enlace de inicio de sesión de un solo uso en la terminal (también guardado en `data/v2/sign-in.txt`). Ábrelo para crear un workspace o explorar el workspace de ejemplo **Northstar** incluido.
 
 ```sh
-# 2. Vincula el CLI align con tu servidor local
+# 2. En otra terminal, vincula el CLI align con tu servidor local
 align login --server http://127.0.0.1:3100   # aprueba el código en /app/device
 align install                                # instala hooks para los harnesses detectados (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
 
-# 3. Activa revisiones BYOK, sandbox sin Docker, aprobación multiplataforma y Teammate Inbox
-align on                                     # admite Anthropic, OpenAI o endpoints locales compatibles con OpenAI
+# 3. Comparte las sesiones nuevas de una carpeta con un objetivo. Hasta entonces, nada llega a tu agente ni se envían datos de sesión
+cd ~/your-project
+align goals                                  # los objetivos que puedes elegir
+align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # muestra lo que se enviará
+align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # lo activa
+```
+
+Ahora inicia una sesión nueva de Claude Code o Codex en esa carpeta: empieza con el objetivo, sus medidas y sus límites. En Codex, abre antes `/hooks` y confía en los hooks de Align.
+
+```sh
+# 4. Opcional: revisiones con modelos, ediciones en sandbox, aprobación y Teammate Inbox. Pide la clave de API del proveedor
+align on --provider anthropic                # u openai (por defecto), u openai-compatible con --base-url y --model
+                                             # en Linux, añade --allow-software-key
+align supervise up                           # el servicio que usan esas revisiones y la bandeja; déjalo en marcha
 ```
 
 Para la guía completa (passkeys, invitación a compañeros, configuración de MCP y uso diario), consulta [docs/user/getting-started.md](../user/getting-started.md). Para variables de entorno, retención, presupuestos de equipo, pruebas y autoalojamiento (`HOSTED=1`), consulta [docs/OPERATIONS.md](../OPERATIONS.md).
@@ -166,11 +184,11 @@ Comandos principales para coordinación local, privacidad, presupuestos y flujos
 | `align status` | Resumen unificado de solo lectura con workspaces vinculados, hooks activos, revisiones, Teammate Inbox y servicio local (compatible con `--json`) |
 | `align doctor` | Verifica almacenes de estado locales, sondas de hooks de harnesses, estado de la clave de aprobación y conectividad opcional en línea (`--fix`, `--online`) |
 | `align on` | Configura la aprobación multiplataforma (macOS Touch ID o Linux/SSH Ed25519 TTY), proveedor BYOK (Anthropic / OpenAI / local), sandbox sin Docker o en contenedor sellado y Teammate Inbox |
-| `align ask <email> <cwd> <prompt>` | Envía una revisión redactada o una solicitud `--change` a un compañero, o genera un enlace de invitación de entrega `/app/h/<token>` sin bytes en reposo |
-| `align sent` | Lista cada payload enviado fuera de tu equipo (`align sent --show <sha256>` imprime los bytes exactos; `align sent --share-card` genera una tarjeta de seguridad Markdown sin código lista para PR) |
+| `align ask <email> --files <path> "<summary>"` | Envía una revisión redactada o una solicitud `--change` a un compañero, o genera un enlace de invitación de entrega `/app/h/<token>` sin bytes en reposo |
+| `align sent` | Lista las revisiones, ediciones y solicitudes a compañeros enviadas fuera de tu equipo (`align sent --show <sha256>` imprime los bytes exactos; `align sent --share-card` genera una tarjeta de seguridad Markdown sin código lista para PR). Los datos de las sesiones compartidas no están en esta lista: `align sessions` muestra cuáles se comparten |
 | `align undo` | Revierte la edición de sandbox más reciente aplicada en el repositorio actual |
 | `align inbox` | Muestra revisiones de código y solicitudes de edición entrantes y salientes entre compañeros (espejo de `/app/inbox`) |
-| `align approve <id>` | Aprueba una solicitud de un compañero o un reto TTY pendiente en entornos sin interfaz gráfica (ver también `align decline`, `align withdraw`) |
+| `align approve <id>` | Aprueba una solicitud de un compañero (ver también `align decline`, `align withdraw`) |
 | `align drafts <person> on` | Aterriza las solicitudes de edición entrantes de un compañero en una rama de borrador nueva sin tocar tus archivos de trabajo |
 | `align permissions` | Lista o revoca permisos guardados para un repositorio o compañero |
 | `align limit <dollars>` | Define tu límite de gasto diario en USD |

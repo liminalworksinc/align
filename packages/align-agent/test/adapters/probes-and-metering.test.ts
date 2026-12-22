@@ -111,11 +111,11 @@ describe("Live synthetic allow + fail-closed deny probes across all 5 harnesses"
       t,
       "antigravity",
       "PreInvocation",
-      JSON.stringify({ conversation_id: "agy-cmd", prompt: "::align status", workspace_paths: [t.root] }),
+      JSON.stringify({ conversationId: "agy-cmd", lastUserInput: "::align status", workspacePaths: [t.root] }),
     );
     assert.equal(agy.code, 0);
-    assert.equal(JSON.parse(agy.stdout).decision, "deny");
-    assert.match(JSON.parse(agy.stdout).reason, /Align status/i);
+    assert.equal(JSON.parse(agy.stdout).terminationBehavior, "terminate");
+    assert.match(JSON.parse(agy.stdout).injectSteps[0].errorMessage.userMessage, /Align status/i);
 
     const cursor = invokeHookRaw(
       t,

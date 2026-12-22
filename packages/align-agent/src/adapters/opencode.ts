@@ -95,7 +95,7 @@ export const opencodeAdapter: HarnessAdapter = {
             : {}) as Record<string, unknown>;
           if (mcp.align !== undefined && !isAlignMcpEntry(mcp.align, ctx.alignHome, ctx.remoteMcpUrl)) {
             skippedForeign = true;
-            return;
+            return false;
           }
           mcp.align = { type: "remote", url: ctx.remoteMcpUrl, enabled: true };
           doc.mcp = mcp;
@@ -136,7 +136,6 @@ export const opencodeAdapter: HarnessAdapter = {
         keys: mcpEdit.keys,
         createdParents: mcpEdit.created_parents,
         createdByUs: !mcpEdit.existed,
-        writtenSha256: mcpEdit.written_sha256,
         preferredBackup: mcpEdit.backup,
       });
       if (r.removedKeys > 0 || r.restoredBytes || r.deleted) {

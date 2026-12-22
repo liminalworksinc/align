@@ -1456,6 +1456,8 @@ The create and edit forms SHALL offer an explicit source choice, defaulting to h
 Selecting an automated source SHALL require a measure label in that row before save. A blank label SHALL
 show a message beside the measure field using its name and preserve the other entries.
 The Apps page SHALL let workspace owners create and revoke CI reading credentials and show a new secret once.
+It SHALL show who created each credential and mark one that no longer works. The People page SHALL show who made each
+invite and mark one that no longer works.
 The goal page, change record and Spend by goal SHALL label each reported period "Spend during the period"
 and identify the measure, launch and first report time.
 Readers SHALL be able to open the last 20 readings on demand. People allowed to record a reading SHALL see a

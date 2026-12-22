@@ -81,6 +81,7 @@ assert_contains "$help_out" "--dir" "--help lists --dir"
 assert_contains "$help_out" "--bin-dir" "--help lists --bin-dir"
 assert_contains "$help_out" "--repo" "--help lists --repo"
 assert_contains "$help_out" "--branch" "--help lists --branch"
+assert_contains "$help_out" "--app-only" "--help lists --app-only"
 assert_contains "$help_out" "--skip-helper" "--help lists --skip-helper"
 assert_contains "$help_out" "--dry-run" "--help lists --dry-run"
 
@@ -539,6 +540,176 @@ if [ "$cli_skip_rc" -eq 0 ] && [ ! -e "${CLI_SKIP_HELPER_DIR}/dist/native/align-
   pass "--cli-only --skip-helper omits helper install cleanly"
 else
   fail "--cli-only --skip-helper omits helper install cleanly" "rc=${cli_skip_rc} out=${cli_skip_out}"
+fi
+
+# 12. The default install is the pinned release: its tag, verified against its commit id, never the tip of main.
+# The fixture is a tiny stand-in for the repository (no packages to download), and the installer under test is a copy
+# whose pinned commit is the fixture's: the real installer has no setting that changes the pin.
+FAKE_REPO="${TMP_ROOT}/release-origin"
+FAKE_URL="file://${FAKE_REPO}"
+REL_TAG="$(sed -nE 's/^PINNED_RELEASE_VERSION="([^"]+)"$/agent-v\1/p' "$INSTALLER")"
+fake_git() { git -C "$FAKE_REPO" -c user.email=test@example.com -c user.name=Test "$@"; }
+fake_commit() { # fake_commit <text the CLI prints> <database schema>
+  printf '{"name":"fake","version":"1.0.0","scripts":{"build":"mkdir -p dist && cp cli.js dist/cli.js"}}\n' >"${FAKE_REPO}/packages/align-agent/package.json"
+  printf '{"name":"fake","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"fake","version":"1.0.0"}}}\n' >"${FAKE_REPO}/packages/align-agent/package-lock.json"
+  printf 'console.log("%s");\n' "$1" >"${FAKE_REPO}/packages/align-agent/cli.js"
+  printf 'export const SCHEMA_VERSION = %s;\n' "$2" >"${FAKE_REPO}/lib/v2/core.mts"
+  printf '# Rules\n\n- One.\n' >"${FAKE_REPO}/AGENTS.md"
+  fake_git add .gitignore AGENTS.md packages lib
+  fake_git commit --quiet -m "$1"
+}
+mkdir -p "${FAKE_REPO}/packages/align-agent" "${FAKE_REPO}/lib/v2"
+git -C "$FAKE_REPO" init --quiet -b main
+printf 'node_modules/\ndist/\n.next/\n' >"${FAKE_REPO}/.gitignore"
+fake_commit "old release" 1
+fake_git tag agent-v0.0.1
+OLD_SHA="$(fake_git rev-parse HEAD)"
+fake_commit "released" 2
+fake_git tag "$REL_TAG"
+REL_SHA="$(fake_git rev-parse HEAD)"
+fake_commit "tip of main" 2
+TIP_SHA="$(fake_git rev-parse HEAD)"
+
+PINNED_COPY="${TMP_ROOT}/install-pinned.sh"
+sed -E "s/^PINNED_RELEASE_COMMIT=.*/PINNED_RELEASE_COMMIT=\"${REL_SHA}\"/" "$INSTALLER" >"$PINNED_COPY"
+
+REL_DIR="${TMP_ROOT}/release-app"
+REL_BIN="${TMP_ROOT}/release-bin"
+install_pinned() { bash "$PINNED_COPY" --dir "$REL_DIR" --bin-dir "$REL_BIN" --repo "$FAKE_URL" --skip-helper "$@" 2>&1; }
+head_of() { git -C "$1" rev-parse HEAD 2>/dev/null || echo none; }
+expect() { # expect <label> <wanted exit: 0 or 1> <actual exit> <output> <wanted HEAD> <dir>
+  local as_wanted=1
+  if [ "$2" -eq 0 ] && [ "$3" -ne 0 ]; then as_wanted=0; fi
+  if [ "$2" -ne 0 ] && [ "$3" -eq 0 ]; then as_wanted=0; fi
+  if [ "$as_wanted" -eq 1 ] && [ "$(head_of "$6")" = "$5" ]; then pass "$1"; else fail "$1" "rc=$3 head=$(head_of "$6") want=$5 out=$4"; fi
+}
+
+set +e
+rel_out="$(install_pinned)"; rel_rc=$?
+expect "default install checks out the pinned release, not the tip of main" 0 "$rel_rc" "$rel_out" "$REL_SHA" "$REL_DIR"
+assert_contains "$rel_out" "Verified ${REL_TAG} is commit ${REL_SHA}" "default install says which commit it verified"
+assert_contains "$("${REL_BIN}/align" 2>&1)" "released" "default install's align runs the released code"
+rel_out="$(install_pinned)"; rel_rc=$?
+expect "default install re-runs cleanly on its own checkout" 0 "$rel_rc" "$rel_out" "$REL_SHA" "$REL_DIR"
+
+# main is a choice, and leaving it returns to the release. A local web app is not left on an old production build.
+rel_out="$(install_pinned --branch main)"; rel_rc=$?
+expect "--branch main follows the tip of main" 0 "$rel_rc" "$rel_out" "$TIP_SHA" "$REL_DIR"
+assert_contains "$rel_out" "is not a release" "--branch says the code is not a release"
+mkdir -p "${REL_DIR}/.next"; printf 'x\n' >"${REL_DIR}/.next/BUILD_ID"
+rel_out="$(install_pinned)"; rel_rc=$?
+expect "a checkout on main moves to the pinned release" 0 "$rel_rc" "$rel_out" "$REL_SHA" "$REL_DIR"
+if [ ! -e "${REL_DIR}/.next/BUILD_ID" ]; then pass "an update retires the old production build"; else fail "an update retires the old production build"; fi
+
+# The checkout an installer before this pin made: branch main, cloned with --branch main.
+LEGACY_DIR="${TMP_ROOT}/legacy-app"
+git clone --quiet --depth 1 --branch main "$FAKE_URL" "$LEGACY_DIR"
+rel_out="$(REL_DIR="$LEGACY_DIR"; install_pinned)"; rel_rc=$?
+expect "an install made by an earlier installer updates to the pinned release" 0 "$rel_rc" "$rel_out" "$REL_SHA" "$LEGACY_DIR"
+
+# Starting the web app appended the framework's own block to AGENTS.md, which must not read as the person's edit.
+LEGACY_RAN="${TMP_ROOT}/legacy-ran"
+git clone --quiet --depth 1 --branch main "$FAKE_URL" "$LEGACY_RAN"
+framework_block() { printf '\n<!-- BEGIN:nextjs-agent-rules -->\n\n## Read the docs\n\n<!-- END:nextjs-agent-rules -->\n' >>"${LEGACY_RAN}/AGENTS.md"; }
+framework_block
+rel_out="$(REL_DIR="$LEGACY_RAN"; install_pinned --dry-run)"; rel_rc=$?
+expect "--dry-run on an install whose web app has run changes nothing" 0 "$rel_rc" "$rel_out" "$TIP_SHA" "$LEGACY_RAN"
+assert_contains "$(cat "${LEGACY_RAN}/AGENTS.md")" "nextjs-agent-rules" "--dry-run leaves AGENTS.md as it is"
+rel_out="$(REL_DIR="$LEGACY_RAN"; install_pinned)"; rel_rc=$?
+expect "an install whose web app has run still updates" 0 "$rel_rc" "$rel_out" "$REL_SHA" "$LEGACY_RAN"
+framework_block
+printf 'My own rule.\n' >>"${LEGACY_RAN}/AGENTS.md"
+rel_out="$(REL_DIR="$LEGACY_RAN"; install_pinned)"; rel_rc=$?
+expect "a person's own edit to AGENTS.md is still refused" 1 "$rel_rc" "$rel_out" "$REL_SHA" "$LEGACY_RAN"
+assert_contains "$(cat "${LEGACY_RAN}/AGENTS.md")" "My own rule." "the refused edit is kept"
+
+# An install of an earlier release (detached at its tag) updates too.
+OLDREL_DIR="${TMP_ROOT}/oldrel-app"
+git -c advice.detachedHead=false clone --quiet --depth 1 --branch agent-v0.0.1 "$FAKE_URL" "$OLDREL_DIR"
+expect "fixture: an earlier release is installed" 0 0 "" "$OLD_SHA" "$OLDREL_DIR"
+rel_out="$(REL_DIR="$OLDREL_DIR"; install_pinned)"; rel_rc=$?
+expect "an earlier release updates to the pinned release" 0 "$rel_rc" "$rel_out" "$REL_SHA" "$OLDREL_DIR"
+
+# A commit made on the detached release checkout is not lost.
+printf 'mine\n' >"${OLDREL_DIR}/mine.txt"
+git -C "$OLDREL_DIR" add mine.txt
+git -C "$OLDREL_DIR" -c user.email=test@example.com -c user.name=Test commit --quiet -m "Mine"
+MINE_SHA="$(head_of "$OLDREL_DIR")"
+rel_out="$(REL_DIR="$OLDREL_DIR"; install_pinned)"; rel_rc=$?
+expect "a local commit on a release checkout is refused safely" 1 "$rel_rc" "$rel_out" "$MINE_SHA" "$OLDREL_DIR"
+
+# Main ahead by a database step: the release could not open that database, so the installer stops.
+fake_commit "newer schema" 3
+NEWER_SHA="$(fake_git rev-parse HEAD)"
+rel_out="$(install_pinned --branch main)"; rel_rc=$?
+expect "--branch main advances over a schema step" 0 "$rel_rc" "$rel_out" "$NEWER_SHA" "$REL_DIR"
+rel_out="$(install_pinned)"; rel_rc=$?
+expect "going back over a database schema step is refused" 1 "$rel_rc" "$rel_out" "$NEWER_SHA" "$REL_DIR"
+assert_contains "$rel_out" "--branch main" "the schema refusal says how to stay on unreleased code"
+
+# --app-only: the web app for a CLI that came from Homebrew. No build, no second `align` on PATH.
+APP_DIR="${TMP_ROOT}/app-only"
+APP_BIN="${TMP_ROOT}/app-only-bin"
+app_out="$(bash "$PINNED_COPY" --app-only --dir "$APP_DIR" --bin-dir "$APP_BIN" --repo "$FAKE_URL" 2>&1)"; app_rc=$?
+expect "--app-only checks out the pinned release" 0 "$app_rc" "$app_out" "$REL_SHA" "$APP_DIR"
+if [ ! -e "$APP_BIN" ] && [ ! -e "${APP_DIR}/packages/align-agent/dist" ]; then
+  pass "--app-only builds no CLI and writes no align command"
+else
+  fail "--app-only builds no CLI and writes no align command"
+fi
+assert_contains "$app_out" "npm run quickstart" "--app-only says how to start the web app"
+both_out="$(bash "$INSTALLER" --app-only --cli-only --dry-run 2>&1)"; both_rc=$?
+if [ "$both_rc" -ne 0 ]; then pass "--app-only and --cli-only together are refused"; else fail "--app-only and --cli-only together are refused" "$both_out"; fi
+
+# A tag that was moved is refused before anything is checked out, for an existing checkout and for a new one.
+git -C "$LEGACY_DIR" checkout --quiet main
+fake_git tag -f "$REL_TAG" >/dev/null
+rel_out="$(REL_DIR="$LEGACY_DIR"; install_pinned)"; rel_rc=$?
+expect "a moved release tag is refused on update, and the checkout is left as it was" 1 "$rel_rc" "$rel_out" "$TIP_SHA" "$LEGACY_DIR"
+assert_contains "$rel_out" "not the pinned ${REL_SHA}" "a moved release tag is named in the refusal"
+MOVED_DIR="${TMP_ROOT}/moved-app"
+rel_out="$(REL_DIR="$MOVED_DIR"; REL_BIN="${TMP_ROOT}/moved-bin"; install_pinned)"; rel_rc=$?
+if [ "$rel_rc" -ne 0 ] && [ ! -e "$MOVED_DIR" ] && [ ! -e "${TMP_ROOT}/moved-bin" ]; then
+  pass "a moved release tag is refused on a new install, and nothing is left behind"
+else
+  fail "a moved release tag is refused on a new install, and nothing is left behind" "rc=${rel_rc} out=${rel_out}"
+fi
+fake_git tag -d "$REL_TAG" >/dev/null
+rel_out="$(REL_DIR="$MOVED_DIR"; REL_BIN="${TMP_ROOT}/moved-bin"; install_pinned)"; rel_rc=$?
+if [ "$rel_rc" -ne 0 ] && [ ! -e "$MOVED_DIR" ]; then pass "a missing release tag fails and leaves nothing"; else fail "a missing release tag fails and leaves nothing" "$rel_out"; fi
+assert_contains "$rel_out" "--branch <name>" "a missing release tag says how to name a branch"
+set -e
+
+# 13. The places that name the release agree: a bump that misses one fails here.
+PIN_CHECK="$(cd "$REPO_ROOT" && node --no-warnings --input-type=module -e '
+  import fs from "node:fs";
+  import { AGENT_RELEASE } from "./lib/paste-lines.ts";
+  const sh = fs.readFileSync("scripts/install.sh", "utf8");
+  const pin = (n) => new RegExp("^" + n + "=\"([^\"]*)\"$", "m").exec(sh)?.[1];
+  const problems = [];
+  if (pin("PINNED_RELEASE_VERSION") !== AGENT_RELEASE?.version) problems.push("version differs from AGENT_RELEASE");
+  if (pin("PINNED_TARBALL_SHA256") !== AGENT_RELEASE?.sha256) problems.push("tarball SHA-256 differs from AGENT_RELEASE");
+  if (!/^[0-9a-f]{40}$/.test(pin("PINNED_RELEASE_COMMIT") ?? "")) problems.push("PINNED_RELEASE_COMMIT is not a full commit id");
+  if (!fs.readFileSync("lib/paste-lines.ts", "utf8").includes(pin("PINNED_RELEASE_COMMIT"))) problems.push("lib/paste-lines.ts names another build commit");
+  console.log(problems.join("; ") || "agree");
+' 2>&1)" || true
+if [ "$PIN_CHECK" = "agree" ]; then pass "install.sh and lib/paste-lines.ts pin the same release"; else fail "install.sh and lib/paste-lines.ts pin the same release" "$PIN_CHECK"; fi
+PIN_COMMIT="$(sed -nE 's/^PINNED_RELEASE_COMMIT="([^"]+)"$/\1/p' "$INSTALLER")"
+if TAG_COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify --quiet "refs/tags/${REL_TAG}^{commit}")"; then
+  if [ "$TAG_COMMIT" = "$PIN_COMMIT" ]; then pass "the pinned commit is where ${REL_TAG} points"; else fail "the pinned commit is where ${REL_TAG} points" "tag=${TAG_COMMIT} pin=${PIN_COMMIT}"; fi
+else
+  printf 'SKIP  the pinned commit is where %s points (this checkout has no tags; the default install itself checks it)\n' "$REL_TAG"
+fi
+
+# 14. Running the web app from the installed checkout sends no usage reports and edits no file in it.
+if grep -Eq '^[[:space:]]*agentRules: false,' "${REPO_ROOT}/next.config.ts"; then pass "the web app does not edit AGENTS.md when it runs"; else fail "the web app does not edit AGENTS.md when it runs"; fi
+if [ "$(grep -Ec '"(dev|build|start)": "node scripts/next.mjs ' "${REPO_ROOT}/package.json")" -eq 3 ] &&
+  grep -q 'NEXT_TELEMETRY_DISABLED ??= "1"' "${REPO_ROOT}/scripts/next.mjs" &&
+  grep -q 'NEXT_TELEMETRY_DISABLED ??= "1"' "${REPO_ROOT}/scripts/quickstart.mjs" &&
+  [ "$(grep -c 'NEXT_TELEMETRY_DISABLED=1' "${REPO_ROOT}/Dockerfile")" -eq 2 ]; then
+  pass "every shipped way to build or start the web app turns usage reports off"
+else
+  fail "every shipped way to build or start the web app turns usage reports off"
 fi
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"

@@ -84,3 +84,50 @@ test("the key and URL patterns still match after anchoring", () => {
   assert.equal(scrubText('{"github_token": "abc"}'), '{"github_token": "[REDACTED]"}');
   assert.equal(scrubText("x=https://u:p4ss@h.test"), "x=https://u:[REDACTED]@h.test");
 });
+
+test("secrets in the short forms of common tools are redacted", () => {
+  const cases: [string, string][] = [
+    ["curl -u admin:hunter2 https://h.test", "curl -u admin:[REDACTED] https://h.test"],
+    ["curl -sSu 'admin:hunter2 x' https://h.test", "curl -sSu 'admin:[REDACTED]' https://h.test"],
+    ["curl https://h.test --user admin:hunter2", "curl https://h.test --user admin:[REDACTED]"],
+    ["curl -u hunter2: https://h.test", "curl -u [REDACTED]: https://h.test"],
+    ["mysql -uroot -phunter2 shop", "mysql -uroot -p[REDACTED] shop"],
+    ["mysqldump -h db -p'hunter2' shop", "mysqldump -h db -p[REDACTED] shop"],
+    ["sshpass -p hunter2 ssh host", "sshpass -p [REDACTED] ssh host"],
+    ["docker login -u me -p hunter2 reg.test", "docker login -u me -p [REDACTED] reg.test"],
+    ["MYSQL_PWD=hunter2 mysql shop", "MYSQL_PWD=[REDACTED] mysql shop"],
+    ["export STRIPE_KEY=hunter2", "export STRIPE_KEY=[REDACTED]"],
+    ["ENCRYPTION_KEY='hunter2' npm start", "ENCRYPTION_KEY=[REDACTED] npm start"],
+    ['{"encryption_key": "hunter2"}', '{"encryption_key": "[REDACTED]"}'],
+  ];
+  for (const [from, to] of cases) assert.equal(scrubText(from), to);
+  assert.deepEqual(scrubValue({ env: { STRIPE_KEY: "x", MYSQL_PWD: "y" } }), { env: { STRIPE_KEY: "[REDACTED]", MYSQL_PWD: "[REDACTED]" } });
+});
+
+test("more provider tokens are redacted wherever they stand", () => {
+  for (const s of [fake("hf_", 34), fake("lin_api_", 40), fake("xapp-1-A0-", 40, "1"), fake("whsec_", 32), "SG." + "a".repeat(22) + "." + "b".repeat(43), fake("ya29.", 60), "FlyV1 " + fake("fm2_", 80)]) {
+    const secret = s.replace("FlyV1 ", "");
+    const out = scrubText(`the value is ${s} here`);
+    assert.ok(!out.includes(secret) && out.includes("[REDACTED] here"), out);
+  }
+});
+
+test("ordinary commands and text stay as they are", () => {
+  const plain = [
+    "mkdir -p src/deep/folder && cp -p a.txt b.txt", "mysql -P 3306 -u root -p shop", "mysql --port 3306 --protocol tcp shop", "python3 -u run.py a:b", "sort -u names.txt",
+    "curl -sS https://h.test/a:b -o out.json", "curl has a flag -u that takes a user name", "docker run -p 8080:80 web", "docker build . && mkdir -p x", "ssh -p 2222 host",
+    "PWD=/work/site OLDPWD=/work", "SORT_KEY=name PRIMARY_KEY=id DB_FOREIGN_KEY=user_id SSH_PUBLIC_KEY=x", '{"issue_key": "ENG-12", "sort_key": "name", "max_tokens": 100}',
+    "from huggingface_hub import hf_hub_download", "the SG. region and ya29. are short", "the monkey=1 keyboard=us", "git commit -m 'Rename the KEY column'",
+  ];
+  for (const s of plain) assert.equal(scrubText(s), s);
+  assert.deepEqual(scrubValue({ PWD: "/work", cache_key: "k", PRIMARY_KEY: "id" }), { PWD: "/work", cache_key: "k", PRIMARY_KEY: "id" });
+});
+
+test("the tool patterns stay linear on repeated command names and long key names", () => {
+  for (const s of ["curl ".repeat(40_000), "mysql -".repeat(30_000), "docker login ".repeat(15_000), "A_".repeat(100_000), "_KEY".repeat(50_000), "sshpass -p".repeat(20_000)]) {
+    const t = performance.now();
+    scrubText(s);
+    const ms = performance.now() - t;
+    assert.ok(ms < 500, `${ms.toFixed(0)}ms on a ${s.length}-char input`);
+  }
+});

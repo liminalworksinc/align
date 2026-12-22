@@ -74,7 +74,7 @@ Coding agents तेजी से काम करते हैं, और य�
 <table>
   <tr>
     <td><b>Versioned लक्ष्य और प्रस्ताव</b></td>
-    <td>स्पष्ट मालिकों, मापदंडों और सीमाओं (<code>must</code>, <code>must not</code>, <code>out of scope</code>) के साथ कंपनी और टीम के लक्ष्य परिभाषित करें। कोई भी <b>Goal proposals</b> (<code>/app/w/&lt;ws&gt;/requests</code>) पर बदलाव का प्रस्ताव दे सकता है, निर्णय केवल approval set लेता है (बाकी सभी के लिए HTTP 403), और <b>स्वीकृति का अर्थ लॉन्च नहीं है</b>: कनेक्टेड sessions मौजूदा संस्करण पर ही रहते हैं जब तक कोई अनुमोदक अपडेट लॉन्च न करे।</td>
+    <td>स्पष्ट मालिकों, मापदंडों और सीमाओं (<code>must</code>, <code>must not</code>, <code>out of scope</code>) के साथ कंपनी और टीम के लक्ष्य परिभाषित करें। कोई भी <b>Goal proposals</b> (<code>/app/w/&lt;ws&gt;/requests</code>) पर बदलाव का प्रस्ताव दे सकता है, निर्णय केवल approval set लेता है (बाकी सभी के लिए HTTP 403), और <b>स्वीकृति का अर्थ लॉन्च नहीं है</b>: कनेक्टेड sessions मौजूदा संस्करण पर ही रहते हैं जब तक कोई अनुमोदक अपडेट लॉन्च न करे। लक्ष्य का मालिक बिना प्रस्ताव के सीधे नया संस्करण भी सहेज सकता है, और उसके sessions को वह अगले turn पर मिलता है।</td>
   </tr>
   <tr>
     <td><b>5 कोडिंग हार्नेस में लाइव hooks</b></td>
@@ -98,7 +98,7 @@ Coding agents तेजी से काम करते हैं, और य�
   </tr>
   <tr>
     <td><b>Local-first और इन-बिल्ट ट्रस्ट पेज</b></td>
-    <td>एक एकल SQLite फ़ाइल और शून्य बाहरी निर्भरताओं के साथ <code>127.0.0.1:3100</code> पर लोकली चलता है (Teammate Inbox शुरू से ही सक्षम), या hosted मोड (<code>HOSTED=1</code>) में Turnstile, passkeys, Google/GitHub OAuth, ईमेल कोड, स्वचालित रिटेंशन, और <code>docs/trust/</code> से बने लाइव <code>/privacy</code> व <code>/trust</code> पेजों के साथ self-host किया जा सकता है।</td>
+    <td>एक एकल SQLite फ़ाइल और बिना किसी बाहरी खाते या डेटाबेस के <code>127.0.0.1:3100</code> पर लोकली चलता है (Teammate Inbox शुरू से ही सक्षम), या hosted मोड (<code>HOSTED=1</code>) में Turnstile, passkeys, Google/GitHub OAuth, ईमेल कोड, स्वचालित रिटेंशन, और <code>docs/trust/</code> से बने लाइव <code>/privacy</code> व <code>/trust</code> पेजों के साथ self-host किया जा सकता है।</td>
   </tr>
 </table>
 
@@ -120,7 +120,7 @@ flowchart LR
 ```
 
 1. **लोग वेब ऐप में निर्णय लेते हैं।** लक्ष्यों में immutable संस्करण, मापदंड, सीमाएं और लक्ष्य हिस्सेदारी होती है। अनुमोदक प्रस्तावों पर फैसला लेते हैं और तय करते हैं कि उन्हें चल रहे sessions में कब लॉन्च करना है।
-2. **लोकल hooks sessions को सिंक में रखते हैं।** Claude Code, Codex, Antigravity, Cursor और Gemini CLI में ऑफ़लाइन hooks केवल लोकल फाइलें पढ़ते हैं (कभी नेटवर्क नहीं), 300 ms के भीतर बाहर निकलते हैं, और बैकग्राउंड में एक छोटा वन-पास `align sync` चलाते हैं। Stop latches और goal holds तुरंत fail-closed लागू होते हैं।
+2. **लोकल hooks sessions को सिंक में रखते हैं।** Claude Code, Codex, Antigravity, Cursor और Gemini CLI में ऑफ़लाइन hooks केवल लोकल फाइलें पढ़ते हैं (कभी नेटवर्क नहीं), 300 ms के भीतर बाहर निकलते हैं, और बैकग्राउंड में एक छोटा वन-पास `align sync` चलाते हैं। Stops और goal holds तब fail-closed लागू होते हैं जब कोई sync उन्हें कंप्यूटर तक ले आता है; उससे ठीक पहले का टूल कॉल फिर भी चल जाता है।
 3. **संवेदनशील लोकल क्रियाएं सुरक्षित रहती हैं।** डायरेक्ट BYOK समीक्षाएं (Anthropic, OpenAI या लोकल endpoints), zero-Docker या sealed-container sandbox edits, और `/app/h/<token>` teammate हैंडऑफ़ के लिए मानव स्वीकृति (macOS Touch ID या Linux/SSH Ed25519 TTY; ब्राउज़र साइन-इन के लिए WebAuthn passkeys) जरूरी है, ये पूर्ण लोकल रसीदें (`align sent --share-card`) रिकॉर्ड करते हैं और साफ तरीके से undo हो जाते हैं।
 
 ---
@@ -128,11 +128,17 @@ flowchart LR
 <a id="quick-start"></a>
 ## त्वरित शुरुआत
 
-इसके लिए **Node.js 24 या नया संस्करण** आवश्यक है। एक लाइन में `align` CLI इंस्टॉल करें, फिर बिना किसी बाहरी खाते के 30 सेकंड में Align को लोकली शुरू करें:
+इसके लिए **Node.js 24 या नया संस्करण** और git आवश्यक हैं। सब कुछ आपके कंप्यूटर पर चलता है और किसी बाहरी खाते की ज़रूरत नहीं है। पहली बार चलाने पर पैकेज डाउनलोड होते हैं और कुछ मिनट लगते हैं। इंस्टॉलर नवीनतम जारी संस्करण लेता है और उसे commit id से सत्यापित करता है; दोबारा चलाने पर वह अपडेट हो जाता है।
 
 ```sh
-# एक-लाइन CLI इंस्टॉल (macOS / Linux, Node.js 24+)
+# macOS या Linux: align CLI और लोकल वेब ऐप, ~/.align-app में
 curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
+```
+
+```sh
+# या macOS पर: Homebrew से CLI, फिर केवल वेब ऐप
+brew install liminalworksinc/tap/align
+curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash -s -- --app-only
 ```
 
 ```sh
@@ -145,12 +151,24 @@ npm run quickstart    # निर्भरताएँ इंस्टॉल क
 पहली बार शुरू होने पर, Align `/` पर इंटरैक्टिव पब्लिक प्रीव्यू दिखाता है (लॉगिन की आवश्यकता नहीं), एक **Local owner** खाता (`owner@align.localhost`) बनाता है, और आपके टर्मिनल में एक वन-टाइम साइन-इन लिंक प्रिंट करता है (यह `data/v2/sign-in.txt` में भी सेव होता है)। नया workspace बनाने या इन-बिल्ट **Northstar** सैंपल workspace देखने के लिए इसे खोलें।
 
 ```sh
-# 2. align CLI को अपने लोकल सर्वर से पेयर करें
+# 2. दूसरे टर्मिनल में align CLI को अपने लोकल सर्वर से पेयर करें
 align login --server http://127.0.0.1:3100   # /app/device पर कोड स्वीकृत करें
 align install                                # पहचाने गए हार्नेस के लिए hooks इंस्टॉल करें (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
 
-# 3. BYOK समीक्षाएं, zero-Docker sandbox, cross-OS स्वीकृति और Teammate Inbox चालू करें
-align on                                     # Anthropic, OpenAI या लोकल OpenAI-compatible endpoints का समर्थन
+# 3. किसी फ़ोल्डर के नए sessions को एक लक्ष्य के साथ साझा करें। इससे पहले agent तक कुछ नहीं पहुंचता और session का कोई डेटा नहीं भेजा जाता
+cd ~/your-project
+align goals                                  # वे लक्ष्य जिन्हें आप चुन सकते हैं
+align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # दिखाता है कि क्या भेजा जाएगा
+align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # चालू करता है
+```
+
+अब उसी फ़ोल्डर में नया Claude Code या Codex session शुरू करें: वह लक्ष्य, उसके माप और उसकी सीमाओं के साथ खुलता है। Codex में पहले `/hooks` खोलकर Align hooks पर भरोसा करें।
+
+```sh
+# 4. वैकल्पिक: मॉडल समीक्षा, sandbox संपादन, स्वीकृति और Teammate Inbox। प्रदाता की API key मांगता है
+align on --provider anthropic                # या openai (डिफ़ॉल्ट), या --base-url और --model के साथ openai-compatible
+                                             # Linux पर --allow-software-key जोड़ें
+align supervise up                           # इन समीक्षाओं और inbox की सेवा; इसे चलता रहने दें
 ```
 
 पूर्ण गाइड (passkeys, teammates को आमंत्रित करना, MCP सेटअप और दैनिक उपयोग) के लिए [docs/user/getting-started.md](../user/getting-started.md) देखें। Environment variables, रिटेंशन, टीम बजट, टेस्ट और self-hosting (`HOSTED=1`) के लिए [docs/OPERATIONS.md](../OPERATIONS.md) देखें।
@@ -166,11 +184,11 @@ align on                                     # Anthropic, OpenAI या लो�
 | `align status` | पेयर किए गए workspaces, सक्रिय hooks, समीक्षाओं, Teammate Inbox और लोकल सेवा का एकीकृत रीड-ओनली सारांश (`--json` समर्थित) |
 | `align doctor` | लोकल स्टेट स्टोर्स, हार्नेस hook प्रोब्स, स्वीकृति कुंजी की स्थिति और वैकल्पिक ऑनलाइन कनेक्टिविटी की जांच करें (`--fix`, `--online`) |
 | `align on` | Cross-OS स्वीकृति (macOS Touch ID या Linux/SSH Ed25519 TTY), BYOK प्रोवाइडर (Anthropic / OpenAI / लोकल), zero-Docker या sealed-container sandbox और Teammate Inbox कॉन्फ़िगर करें |
-| `align ask <email> <cwd> <prompt>` | किसी teammate को redacted समीक्षा या `--change` अनुरोध भेजें या zero-bytes-at-rest `/app/h/<token>` हैंडऑफ़ आमंत्रण लिंक बनाएं |
-| `align sent` | आपके कंप्यूटर से बाहर भेजे गए हर पेलोड की सूची देखें (`align sent --show <sha256>` सटीक बाइट्स दिखाता है; `align sent --share-card` बिना कोड वाली Markdown PR सुरक्षा रसीद प्रिंट करता है) |
+| `align ask <email> --files <path> "<summary>"` | किसी teammate को redacted समीक्षा या `--change` अनुरोध भेजें या zero-bytes-at-rest `/app/h/<token>` हैंडऑफ़ आमंत्रण लिंक बनाएं |
+| `align sent` | आपके कंप्यूटर से बाहर भेजी गई समीक्षाओं, संपादनों और teammate अनुरोधों की सूची (`align sent --show <sha256>` सटीक बाइट्स दिखाता है; `align sent --share-card` बिना कोड वाली Markdown PR सुरक्षा रसीद प्रिंट करता है)। साझा sessions का डेटा इस सूची में नहीं है: कौन से साझा हैं, यह `align sessions` दिखाता है |
 | `align undo` | वर्तमान रिपॉजिटरी में लागू सबसे हालिया sandbox edit को वापस लें |
 | `align inbox` | आने और जाने वाली teammate कोड समीक्षाएं और edit अनुरोध देखें (`/app/inbox` के समान) |
-| `align approve <id>` | किसी teammate अनुरोध या लंबित headless TTY चुनौती को स्वीकृत करें (`align decline`, `align withdraw` भी देखें) |
+| `align approve <id>` | किसी teammate अनुरोध को स्वीकृत करें (`align decline`, `align withdraw` भी देखें) |
 | `align drafts <person> on` | अपनी वर्किंग फाइलों को छुए बिना किसी teammate के आने वाले edit अनुरोधों को नई draft branch पर उतारें |
 | `align permissions` | किसी रिपॉजिटरी या teammate के लिए सेव की गई अनुमतियां देखें या रद्द करें |
 | `align limit <dollars>` | USD में अपनी दैनिक खर्च सीमा सेट करें |

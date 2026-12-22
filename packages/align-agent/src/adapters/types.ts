@@ -35,10 +35,12 @@ export interface HarnessCapabilities {
   readonly bypassesPreTool: readonly string[];
   /** Can block UserPromptSubmit / BeforeAgent / PreInvocation / beforeSubmitPrompt. */
   readonly promptBlock: boolean;
-  /** Can inject goal envelopes and directives at session start / prompt boundaries. */
+  /** A prompt hook's context reaches the model (at session start it does in every coding app). */
   readonly promptContextInject: boolean;
   /** Can inject mid-turn goal deltas or sibling change notes during a tool call. */
   readonly midTurnContextInject: boolean;
+  /** The context of a PostToolUse hook reaches the model, and a prompt hook's does not (Cursor). */
+  readonly postToolContextInject?: boolean;
   /** Can surface a user-visible notice on a tool call without polluting model context (Claude systemMessage). */
   readonly userVisibleToolNotice: boolean;
   /** Supports persistent fail-closed Stop Latch and Goal Hold enforcement across turns. */

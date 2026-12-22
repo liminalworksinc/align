@@ -137,6 +137,14 @@ function* programs(command: string, depth = 0): Generator<{ program: string; arg
       if (flag >= 0 && tokens[flag + 1]) yield* programs(tokens[flag + 1], depth + 1);
       continue;
     }
+    if (program === "script" && depth < 3) {
+      // `script` gives a command a terminal of its own: `script -qc "align on" /dev/null`, or `script -q /dev/null align on`.
+      const rest = tokens.slice(i + 1);
+      const flag = rest.findIndex(token => /^-[a-zA-Z]*c$/.test(token) || token === "--command");
+      if (flag >= 0 && rest[flag + 1]) yield* programs(rest[flag + 1], depth + 1);
+      const file = rest.findIndex((token, at) => !token.startsWith("-") && rest[at - 1] !== "-t");
+      if (file >= 0 && flag < 0) yield* programs(rest.slice(file + 1).map(word => `'${word.replaceAll("'", "'\\''")}'`).join(" "), depth + 1);
+    }
     yield { program, args: tokens.slice(i + 1) };
   }
 }

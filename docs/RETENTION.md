@@ -10,6 +10,9 @@ estimated cost. It sends no title.
 
 ## The schedule
 
+Months are calendar months in UTC. When the month counted back to has no such day, the count ends on its last day: on
+31 March the job deletes what is older than 28 February of the year before (29 February in a leap year), 13 months back.
+
 | Data | Kept | Then |
 |---|---|---|
 | Full session transcripts and model check inputs | Stay outside the Align server | The configured decision recipient applies its own retention to any opted-in input |
@@ -38,7 +41,7 @@ estimated cost. It sends no title.
 | An account, when its owner deletes it (`/app/account`) | Deleted at once | Their memberships end as above, and in every workspace their rows become "Former member #n" at once. Their product events lose the keyed hash that stood for them. Their devices, sign-in sessions, linked sign-in methods, passkeys (with when each was last used), their answer to the "add a passkey" prompt, codes, access requests, unused creation codes bound to their email, email-keyed rate-limit counters and the account are deleted. A workspace where they were the only member is deleted with it (see the next row). The audit records that an account was deleted, with no name or email. Refused while they are the only owner of a workspace that has other members |
 | A deleted workspace (by an owner, with the account of its only member, or by the operator) | 30 days, during which its owners can restore it from Your workspaces | Every row is deleted by the daily job on day 30 or within the 24 hours after, its audit included (its content-free product events stay, under a random id, until their own 13 months are up). The operator can erase one at once (`align-admin workspaces delete <ws> --purge --yes`) |
 | Fly.io volume snapshots (hosted) | Daily snapshots, each kept seven days | Expire, so deleted data leaves the snapshots within 7 days. A purged workspace is gone from every copy within 38 days of its deletion |
-| Off-site backups | None are made | |
+| Off-site backups | None are made. If the server is restored from a snapshot, what was deleted after that snapshot comes back, and the operator deletes it again | |
 | Email sign-in codes | 5 minutes, 3 attempts | Deleted by the daily job once expired |
 | Sign-in sessions (with the client IP address and user agent when hosted) | 7 days, extended while used, and never more than 30 days after the sign-in (`ALIGN_SESSION_MAX_DAYS`). Signing out everywhere ends them all at once | A session past the 30 days is deleted when it is next presented; the daily job deletes the rest once expired or past the 30 days |
 | Pending invites | 7 days | Deleted 7 days after they expire. An accepted invite is kept while the person is a member, and deleted when they become a former member or with the workspace |
@@ -51,7 +54,7 @@ estimated cost. It sends no title.
 | No-goal team daily totals | Workspace lifetime | Keep only team, UTC day, billing category, token and request counts and list-price estimate totals, without a person or session. Periods opened before this feature have no home team and their no-goal usage stays unallocated. Personal home-team preferences disappear with membership |
 | Paired devices (name, public key, last seen) | Until the person revokes the device; a revoked device's row stays, without working tokens | Deleted with the account |
 | AI apps that registered themselves (`_oauth_clients.json`: an app's name and redirect addresses, nothing about people) | Kept | |
-| Server logs | When hosted, Align logs no request body, path, address, email or code; a server error logs only its error name, and the retention job logs counts only | Fly.io keeps a machine's log output on its platform for a limited time; Align keeps no copy |
+| Server logs | When hosted, Align logs no request body, path, address, email or code; a server error logs its name and code, the route's shape and the built file and line, never its message; the retention job logs counts only | Fly.io keeps a machine's log output on its platform for a limited time; Align keeps no copy |
 | Email provider message logs | The provider's own retention (set it to the shortest it offers) | The provider deletes them |
 | Local mode (Mode L) | Align keeps its records in `data/v2/align.sqlite` on the person's own machine. Separately enabled goal suggestions and limit checks go directly to the chosen service | The same job runs there, on that machine |
 

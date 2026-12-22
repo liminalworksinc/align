@@ -169,6 +169,19 @@ describe("Antigravity hot adapter wire format", () => {
       injectSteps: [{ systemMessage: { systemMessage: "[Align] Active goal" } }],
     });
 
+    const start = a.parseHookPayload("SessionStart", { conversationId: "conv-123" }, "/work/proj")!;
+    assert.deepEqual(JSON.parse(a.formatHookResponse(start, { action: "allow", injectContext: "[Align] Active goal" }).stdout), {
+      injectSteps: [{ systemMessage: { systemMessage: "[Align] Active goal" } }],
+    });
+
+    const typed = a.parseHookPayload("PreInvocation", { conversationId: "conv-123", lastUserInput: "::align status", modelName: "gemini-3.6-flash-medium" }, "/work/proj")!;
+    assert.equal(typed.prompt, "::align status");
+    assert.equal(typed.model, "gemini-3.6-flash-medium");
+    assert.deepEqual(JSON.parse(a.formatHookResponse(typed, { action: "block_prompt", reason: "status ok" }).stdout), {
+      injectSteps: [{ errorMessage: { userMessage: "status ok" } }],
+      terminationBehavior: "terminate",
+    });
+
     const stopEv = a.parseHookPayload("Stop", { conversation_id: "conv-123" }, "/work/proj")!;
     const cont = a.formatHookResponse(stopEv, { action: "continue_stop", reason: "check tests" });
     assert.deepEqual(JSON.parse(cont.stdout), { decision: "continue", reason: "check tests" });
@@ -208,7 +221,11 @@ describe("Cursor hot adapter wire format", () => {
 
     const promptEv = a.parseHookPayload("beforeSubmitPrompt", { conversation_id: "cur-1", prompt: "hello" }, "/repo")!;
     const inject = a.formatHookResponse(promptEv, { action: "allow", injectContext: "[Align] Goal envelope" });
-    assert.deepEqual(JSON.parse(inject.stdout), { additional_context: "[Align] Goal envelope" });
+    assert.deepEqual(JSON.parse(inject.stdout), {}, "beforeSubmitPrompt has no context field");
+    for (const event of ["sessionStart", "postToolUse"]) {
+      const at = a.parseHookPayload(event, { conversation_id: "cur-1", tool_name: "Read" }, "/repo")!;
+      assert.deepEqual(JSON.parse(a.formatHookResponse(at, { action: "allow", injectContext: "[Align] Goal envelope" }).stdout), { additional_context: "[Align] Goal envelope" }, event);
+    }
 
     const blocked = a.formatHookResponse(promptEv, { action: "block_prompt", reason: "paused locally" });
     assert.deepEqual(JSON.parse(blocked.stdout), { continue: false, user_message: "paused locally" });

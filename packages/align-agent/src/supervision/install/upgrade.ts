@@ -293,7 +293,7 @@ function current(file: string): string | null {
 function stopped(home: string): void {
   const state = layout(home);
   if (fs.lstatSync(state.socket, { throwIfNoEntry: false })) {
-    throw new Error("Stop the supervision service and remove any stale socket before migrating.");
+    throw new Error("Stop the supervision service and remove any stale socket before migrating: run `align supervise stop`. If that says nothing is running, remove " + state.socket + ".");
   }
   if (!fs.lstatSync(state.pidFile, { throwIfNoEntry: false })) return;
   const pid = Number(bytes(state.pidFile).toString("utf8").trim());
@@ -304,7 +304,7 @@ function stopped(home: string): void {
     if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
     throw error;
   }
-  throw new Error("Stop the old supervision service before migrating.");
+  throw new Error("Stop the old supervision service before migrating: run `align supervise stop`.");
 }
 
 function recoveryFile(home: string): string {

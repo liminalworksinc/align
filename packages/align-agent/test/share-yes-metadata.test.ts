@@ -20,6 +20,7 @@ import { syncOnce } from "../src/sync.ts";
 import { record } from "../src/hooks/siblings.ts";
 import { localId } from "../src/shared/layout.ts";
 import { FakeServer } from "./fake-server.ts";
+import { AGENT_MARKS } from "../src/hooks/siblings.ts";
 import { claudeAssistant, claudeUser, CLI, ctxFor, makeEnv, runCli, runCliAsPerson, runHook, usage, writeLines } from "./helpers.ts";
 
 const ENFORCE = process.env.ALIGN_ENFORCE_TRANSFER === "1";
@@ -146,7 +147,7 @@ sys.exit(os.waitstatus_to_exitcode(status))
 // Asynchronous, so this process's fake server can answer the command while it runs.
 function personRuns(t: ReturnType<typeof makeEnv>, line: string, answers: string[]): Promise<{ out: string; code: number | null }> {
   const env: NodeJS.ProcessEnv = { ...t.env };
-  for (const k of ["CLAUDECODE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID"]) delete env[k];
+  for (const k of AGENT_MARKS) delete env[k];
   return new Promise((resolve) => {
     const p = spawn("python3", ["-c", PTY, answers.join(","), `'${process.execPath}' '${CLI}' ${line}`], { env, timeout: 60_000 });
     let out = "";

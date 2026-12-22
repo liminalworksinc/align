@@ -6,10 +6,12 @@
 // when a stop latch, goal hold, local pause, or v3 gate blocks the call (or cannot be ruled out).
 import fs from "node:fs";
 import path from "node:path";
-import { resolveHotAdapter } from "./adapters/hot.ts";
+import { carriesContext, resolveHotAdapter } from "./adapters/hot.ts";
 import type { CanonicalHookEvent, FormattedHookResponse, HookDecision } from "./adapters/types.ts";
 import { alignHomeForHook, layout, localId } from "./shared/layout.ts";
 import { kickSync } from "./hooks/autostart.ts";
+import { holdRecords, settleRecords, type Told } from "./hooks/delivery.ts";
+import { listActivityOnce } from "./hooks/evidence.ts";
 import {
   DENY_REASON,
   denyOutput,
@@ -17,6 +19,7 @@ import {
   failureDenyUncounted,
   latchDenyUncounted,
   latchedOnFailure,
+  postToolContext,
   postToolUse,
   preToolUse,
   sessionStart,
@@ -120,6 +123,7 @@ function emitWire(
   observe = true,
   acknowledge?: () => Promise<void>,
   denied: HookDenial = null,
+  reaches: Told = { context: false, message: false },
 ): void {
   if (settled) process.exit(wire.exitCode);
   settled = true;
@@ -138,6 +142,7 @@ function emitWire(
       /* stderr closed */
     }
   }
+  settleRecords({ context: wroteAll && reaches.context, message: wroteAll && reaches.message });
   if (wroteAll && acknowledge) {
     void acknowledge().then(() => process.exit(wire.exitCode), () => process.exit(wire.exitCode));
     return;
@@ -161,7 +166,18 @@ function emit(
   acknowledge?: () => Promise<void>,
   denied: HookDenial = deniedByWorkspace(out) ? "workspace" : null,
 ): void {
-  emitWire(formatWorkspaceOutput(out), observe, acknowledge, denied);
+  emitWire(formatWorkspaceOutput(out), observe, acknowledge, denied, reaching(out));
+}
+
+/** Who hears what the handler decided when `out` is what the coding app gets: nothing of it, when `out` replaced it. */
+function reaching(out: HookOutput): Told {
+  if (decided === undefined || !canonicalEvent || !adapter) return { context: false, message: false };
+  const { action, injectContext, userMessage } = hookOutputToDecision(canonicalEvent, out);
+  const had = hookOutputToDecision(canonicalEvent, decided).injectContext;
+  return {
+    context: action === "allow" && (!had || (!!injectContext && carriesContext(adapter, canonicalEvent.kind))),
+    message: action === "allow" || !!userMessage,
+  };
 }
 
 function canonicalToHookInput(c: CanonicalHookEvent): HookInput & { stop_hook_active?: boolean } {
@@ -205,10 +221,14 @@ function steeringOutput(out: HookOutput, offer: SteeringOffer): HookOutput {
   if (kind === "stop") return offer.mode === "stop_gate" ? { decision: "block", reason: offer.text } : null;
   if (kind === "pre_tool" && offer.mode === "mid_turn_interrupt") return localDeny(out, offer.text);
   const isPrompt = kind === "prompt" || kind === "pre_invocation";
+  // The message stays queued where this hook's context does not reach the model.
+  if (isPrompt && !(adapter && carriesContext(adapter, kind))) return null;
   const canMidTurn = adapter?.capabilities.midTurnContextInject !== false;
   const advisory =
     kind === "session_start"
       ? offer.mode === "next_turn"
+      : kind === "post_tool"
+      ? !!adapter && carriesContext(adapter, kind) && (offer.mode === "mid_turn_advisory" || offer.mode === "next_turn")
       : (offer.mode === "mid_turn_advisory" && (kind !== "pre_tool" || canMidTurn)) || (isPrompt && offer.mode === "next_turn");
   if (!advisory) return null;
   const current = out?.hookSpecificOutput as Record<string, unknown> | undefined;
@@ -371,6 +391,8 @@ async function main(): Promise<void> {
   }
 
   supervisionInput = raw || "{}";
+  holdRecords();
+  listActivityOnce();
   switch (canonical.kind) {
     case "session_start": {
       const out = (decided = sessionStart(home, harness, input, process.env));
@@ -381,9 +403,12 @@ async function main(): Promise<void> {
     case "prompt":
     case "pre_invocation": {
       settleQuietly(input);
-      const out = (decided = userPromptSubmit(home, harness, input));
       const command = typeof input.prompt === "string" && /^\s*::align\b/i.test(input.prompt);
+      // Paused: this prompt starts no turn, so nothing is opened, told or used up for it.
+      const paused = command ? null : localPauseReason(supervisionHome, sessionId);
+      const out = (decided = paused ? pausedOutput(null, paused) : userPromptSubmit(home, harness, input));
       await kickSync(home, process.argv[1] || "", process.env, command ? "Command" : event).catch(() => undefined);
+      if (paused) return emit(out, true, undefined, "pause");
       return finishWithSupervision(out, input);
     }
     case "stop":
@@ -413,7 +438,8 @@ async function main(): Promise<void> {
       } catch {
         /* best effort */
       }
-      return emit(null);
+      if (canonical.kind !== "post_tool" || !carriesContext(adapter, "post_tool")) return emit(null);
+      return finishWithSupervision((decided = postToolContext(home, harness, input)), input);
     }
     default:
       return emit(null);

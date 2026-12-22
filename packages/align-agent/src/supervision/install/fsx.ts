@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { linkTarget } from "../../adapters/shared/config-editor.ts";
 
 export const sha256File = (p: string): string | null => {
   try {
@@ -10,8 +11,10 @@ export const sha256File = (p: string): string | null => {
   }
 };
 
-/** Write via a temp file and rename, keeping the target's mode (new files get `mode`). */
-export function writeAtomic(file: string, data: string | Buffer, mode = 0o600, preserveMode = true): void {
+/** Write via a temp file and rename, keeping the target's mode (new files get `mode`). A symbolic link (a dotfiles
+ *  repository's, say) stays one: its target is written. */
+export function writeAtomic(link: string, data: string | Buffer, mode = 0o600, preserveMode = true): void {
+  const file = linkTarget(link);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const keep = preserveMode && fs.existsSync(file) ? fs.statSync(file).mode & 0o777 : mode;
   const tmp = `${file}.align-tmp-${process.pid}`;

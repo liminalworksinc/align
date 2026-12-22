@@ -9,6 +9,8 @@ import { DEFAULT_PORT } from "../version.ts";
 import { alignHomeFor, harnessPaths, readRecord } from "./install.ts";
 import { sha256File } from "./fsx.ts";
 import { toolsFor } from "../mcp/server.ts";
+import { ingestNote, readerFault } from "../workers/tailer-health.ts";
+import { DAY } from "../time.ts";
 
 export type Level = "ok" | "warn" | "fail" | "action";
 export interface Check {
@@ -71,6 +73,9 @@ export async function doctor(o: { env?: NodeJS.ProcessEnv; port?: number; socket
     if (h.status === 200 && h.json?.ok) {
       add("ok", "align-d", `running (pid ${h.json.pid}, version ${h.json.version}) on ${endpointName(port)}`);
       add(h.json.journal_mode === "wal" ? "ok" : "fail", "database", `journal_mode ${h.json.journal_mode}`);
+      const fault = readerFault(h.json.tailer);
+      const loading = fault ? null : ingestNote(h.json.tailer, Date.now() - 7 * DAY);
+      add(fault ? (h.json.tailer ? "fail" : "warn") : "ok", "logs", fault ?? loading ?? `${h.json.tailer.files} log files read`);
       for (const e of h.json.adapter_errors ?? []) add("warn", "adapter", `${e.file}: ${e.error}`);
       const pr = h.json.prices;
       if (pr?.loaded) add(pr.errors?.length ? "warn" : "ok", "prices", `${pr.file}: ${pr.models.length} operator rate card(s)${pr.errors?.length ? `; skipped: ${pr.errors.join("; ")}` : ""}${pr.repriced ? `; repriced ${pr.repriced} earlier rows` : ""}`);

@@ -19,7 +19,8 @@ import { handleOtlp } from "./otlp.ts";
 import { handleProxy } from "./proxy.ts";
 import { listenIngress, type IngressOptions } from "./ingress.ts";
 import { readBody, sendJson } from "./http-io.ts";
-import { Tailer } from "./workers/tailer.ts";
+import { Tailer, type TailerOptions } from "./workers/tailer.ts";
+import { ingestNote } from "./workers/tailer-health.ts";
 import { loadPriceOverrides, type OverrideState } from "./spend/overrides.ts";
 import { classifierConfig, classifyPass } from "./engine/projects.ts";
 import { findOnPath, probeBlockedSessions, probeQuietSessions, pushMessage, realWakeDeps, type WakeDeps, type WakeTarget } from "./engine/wake.ts";
@@ -53,6 +54,9 @@ export interface DaemonContext {
   };
 }
 
+/** What the MCP spend answers say about log reading: the same words as `align brief`, from the reader as it is now. */
+const ingestNoteOf = (ctx: DaemonContext) => (fromMs: number, now: number) => ingestNote(ctx.tailer?.stats, fromMs, now);
+
 export interface DaemonOptions {
   home?: string;
   port?: number;
@@ -67,6 +71,8 @@ export interface DaemonOptions {
   ingress?: IngressOptions;
   routes?: Map<string, Handler>;
   sweepMs?: number;
+  /** Limits for listing log folders (tests). */
+  tailer?: TailerOptions;
   /** Run the transcript tailer and workspace watcher (default true; ALIGN_WORKERS=0 disables). */
   workers?: boolean;
   tailMs?: number;
@@ -213,7 +219,7 @@ function routeTable(observeOnly: boolean, guardrails: boolean, steering: boolean
     if (mcpToken && !tokenMatches(req, mcpToken)) {
       return sendJson(res, 401, { error: "unauthorized" });
     }
-    return handleMcp(ctx.db, ctx.layout.home, req, res, url, ctx.wake, observeOnly);
+    return handleMcp(ctx.db, ctx.layout.home, req, res, url, ctx.wake, observeOnly, ingestNoteOf(ctx));
   });
   return r;
 }
@@ -339,7 +345,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     }
     if (guardrails) writeBlockRecord(db, lay.home);
     else if (opts.privateSocket) removeBlockRecord(lay.home);
-    if (bridge) adapterServer = await listenAdapterBridge(db, lay.home, bridge);
+    if (bridge) adapterServer = await listenAdapterBridge(db, lay.home, bridge, ingestNoteOf(ctx));
     if (opts.privateSocket && opts.ingress && (opts.ingress.proxy || opts.ingress.otlp)) ingress = await listenIngress(db, lay.home, opts.ingress, env);
   } catch (error) {
     if (adapterServer) {
@@ -500,7 +506,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   const workers = opts.workers ?? env.ALIGN_WORKERS !== "0";
   if (workers) {
     const roots = { ...defaultRoots(env), ...(opts.roots ?? {}) };
-    ctx.tailer = new Tailer(db, { ...roots, manifests: ctx.manifests });
+    ctx.tailer = new Tailer(db, { ...roots, manifests: ctx.manifests }, { ...opts.tailer, log: (line) => process.stderr.write(`align-d: ${new Date().toISOString()} ${line}\n`) });
     // Time-budgeted tailing: at most ~150 ms of work per tick so hooks are answered promptly during a catch-up; while
     // data remains the next tick follows 25 ms later, otherwise after tailMs.
     let linesAtOptimize = 0;
@@ -565,6 +571,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       if (v3Started || v3EnabledAt(lay.home) || hasLoadedV3()) {
         try { (await import("./v3/tools.ts")).stopV3Runtime(); } catch { /* reported at the next start */ }
       }
+      ctx.tailer?.stop();
       await Promise.allSettled([...inflight]);
       server.closeAllConnections?.();
       adapterServer?.closeAllConnections?.();

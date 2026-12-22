@@ -1,3 +1,5 @@
+import type { Instrumentation } from "next";
+
 // Runs once when the server starts, before it handles requests.
 // A refused start must stop the process: `next start` logs an error thrown here but keeps running and answers
 // every request with 500, which a platform would count as a live machine. Exit instead, so it fails visibly.
@@ -23,3 +25,12 @@ export async function register() {
     }
   }
 }
+
+/** Errors Next.js catches itself (a page that fails to render, a route outside the /api/v2 wrapper): hosted, one line
+ *  with the route's file pattern and the loggable part of the error (lib/v2/error-log.ts), never the address or the
+ *  headers. Routes under /api/v2 catch and log their own (lib/v2/http.ts). */
+export const onRequestError: Instrumentation.onRequestError = async (err, request, context) => {
+  if (process.env.NEXT_RUNTIME !== "nodejs" || process.env.HOSTED !== "1") return;
+  const { buildCommit, safeError } = await import("./lib/v2/error-log");
+  console.error("Server error:", JSON.stringify({ method: request.method, route: context.routePath, kind: context.routeType, ...safeError(err), commit: buildCommit() }));
+};

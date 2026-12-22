@@ -4,6 +4,8 @@ const nextConfig: NextConfig = {
   cacheComponents: true,
   partialPrefetching: true,
   devIndicators: false,
+  // `next dev` would append its own block to AGENTS.md, and the installer does not update an edited checkout.
+  agentRules: false,
   allowedDevOrigins: ["127.0.0.1"],
   // Sensitive consent and approval pages (OAuth consent, approval-key confirmation, and live relay inbox): never
   // framed (clickjacking), cached, or leaked in a Referer header.

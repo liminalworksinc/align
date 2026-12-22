@@ -5,8 +5,12 @@
 # and the five modules it imports (lib/v2/core.mts, lib/v2/retention-core.mts, lib/v2/metrics-core.mts,
 # lib/v2/excerpt-retention.mts, lib/v2/v3-relay-retention.mts), which the runtime gets so `fly ssh console` can run it.
 # The trust documents (docs/trust, docs/RETENTION.md) enter the build stage only.
-FROM node:26-bookworm-slim AS build
+# Node 24 is the version CI, the release and the Homebrew formula use, so the image runs what was tested. Change the
+# major version in all of them together (.github/dependabot.yml leaves it alone); the digest is Dependabot's to move.
+FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS build
 WORKDIR /app
+# No usage reports to the framework's maker, from the build or the server (docs/trust/subprocessors.md).
+ENV NEXT_TELEMETRY_DISABLED=1
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY app ./app
@@ -19,9 +23,9 @@ COPY docs/RETENTION.md ./docs/RETENTION.md
 RUN npx next build
 
 # Runtime: production dependencies and the build output only, run as the unprivileged node user.
-FROM node:26-bookworm-slim
+FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
 WORKDIR /app
-ENV NODE_ENV=production HOSTED=1 ALIGN_DATA_DIR=/data PORT=8080
+ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 HOSTED=1 ALIGN_DATA_DIR=/data PORT=8080
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=build /app/.next ./.next
@@ -32,6 +36,11 @@ COPY next.config.ts ./
 COPY scripts/align-admin.mjs ./scripts/align-admin.mjs
 COPY lib/v2/core.mts lib/v2/retention-core.mts lib/v2/metrics-core.mts lib/v2/excerpt-retention.mts lib/v2/v3-relay-retention.mts ./lib/v2/
 RUN mkdir -p /data && chown -R node:node /data /app/.next
+# The commit the image was built from: /api/v2/health and every logged server error name it. UNKNOWN when the deploy
+# doesn't pass --build-arg ALIGN_BUILD_COMMIT (docs/HOSTING.md). Last, so it never costs a cached layer.
+ARG ALIGN_BUILD_COMMIT=UNKNOWN
+ENV ALIGN_BUILD_COMMIT=$ALIGN_BUILD_COMMIT
+LABEL org.opencontainers.image.revision=$ALIGN_BUILD_COMMIT
 EXPOSE 8080
 # Fly mounts the volume over /data owned by root on first boot, so the container starts as root only to hand /data to
 # the node user when ownership is missing or mismatched (skipping a slow recursive chown on every restart); setpriv

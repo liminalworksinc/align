@@ -19,9 +19,10 @@ import { initClaudeState, parseClaudeLine } from "../spend/claude.ts";
 import { initCodexState, parseCodexLine } from "../spend/codex.ts";
 import type { ParsedEvent, UsageEvent } from "../spend/events.ts";
 import { providerForModel } from "../spend/provider.ts";
-import { recordSpend, retractSpend } from "../spend/record.ts";
+import { FAST_SOURCE, proxyGroup, recordSpend, retractSpend } from "../spend/record.ts";
 import { DAY, MIN } from "../time.ts";
 import { captureRepoRules, updateSessionSteering } from "../engine/steering.ts";
+import type { TailerStats } from "./tailer-health.ts";
 
 export interface TailerRoots {
   claudeDir: string;
@@ -79,13 +80,35 @@ const CHUNK = 512 * 1024;
 const IDLE_FLUSH_MS = 10 * MIN;
 const MAX_AGE_MS = 30 * DAY;
 const MAX_PENDING = 500;
+/** One pattern's file listing may take this long before the reader goes on without it. */
+const SCAN_LIMIT_MS = 20_000;
+/** A pattern whose listing never answered is tried again this often. */
+const SCAN_RETRY_MS = 10 * MIN;
+/** Unanswered listings allowed at once. Each can hold one of Node's four file system threads. */
+const MAX_UNANSWERED = 3;
+
+export interface TailerOptions {
+  scanLimitMs?: number;
+  scanRetryMs?: number;
+  /** Lists the files of one pattern (tests replace it to simulate a file system that does not answer). */
+  glob?: (pattern: string) => AsyncIterable<string>;
+  log?: (line: string) => void;
+}
 
 export class Tailer {
   private db: Db;
   private roots: TailerRoots;
   private lastDiscover = 0;
   private known = new Map<string, ParserId>();
-  stats = { files: 0, lines: 0, requests: 0, exec: 0, gaps: 0, passes: 0, caught_up: false, complete_since: null as number | null };
+  private opts: Required<TailerOptions>;
+  stats: TailerStats = { files: 0, lines: 0, requests: 0, exec: 0, gaps: 0, passes: 0, caught_up: false, complete_since: null, last_poll_at: Date.now(), stuck: [], failed_files: 0, last_error: null };
+  /** Patterns whose listing passed the limit: when that began, the last try, and how many listings have not answered. */
+  private stuck = new Map<string, { path: string; since: number; tried: number; open: number }>();
+  private unanswered = 0;
+  private failed = 0;
+  private stopping = false;
+  private halt!: () => void;
+  private halted = new Promise<void>((r) => (this.halt = r));
   /** Last seen modification time per file; cycles walk files newest first. */
   private mtimes = new Map<string, number>();
   private order: string[] = [];
@@ -100,9 +123,16 @@ export class Tailer {
   /** True between polls while a cycle is unfinished. */
   midCycle = false;
 
-  constructor(db: Db, roots: TailerRoots) {
+  constructor(db: Db, roots: TailerRoots, opts: TailerOptions = {}) {
     this.db = db;
     this.roots = roots;
+    this.opts = { scanLimitMs: SCAN_LIMIT_MS, scanRetryMs: SCAN_RETRY_MS, glob: (p) => fs.promises.glob(p), log: () => {}, ...opts };
+  }
+
+  /** End any wait for a file listing, so the service can close while a file system does not answer. */
+  stop(): void {
+    this.stopping = true;
+    this.halt();
   }
 
   /** Transcript globs and the parser for each. */
@@ -111,11 +141,15 @@ export class Tailer {
     const cursorDir = this.roots.cursorDir ?? path.join(path.dirname(geminiDir), ".cursor");
     const out: [string, ParserId][] = [
       [path.join(claudeDir, "projects", "*", "*.jsonl"), "claude"],
-      [path.join(claudeDir, "projects", "*", "*", "subagents", "*.jsonl"), "claude"],
+      // Subagent logs sit in the session's subagents folder, or deeper: a workflow's are in workflows/wf_<id>/. The
+      // workflow's own journal.jsonl holds no requests.
+      [path.join(claudeDir, "projects", "*", "*", "subagents", "**", "agent-*.jsonl"), "claude"],
       [path.join(codexHome, "sessions", "**", "rollout-*.jsonl"), "codex"],
-      // Antigravity keeps transcripts under a dot-directory, which "**" does not descend into: name it explicitly.
-      [path.join(geminiDir, "antigravity", "brain", "*", ".system_generated", "logs", "transcript.jsonl"), "antigravity"],
-      [path.join(geminiDir, "**", "transcript.jsonl"), "antigravity"],
+      // Antigravity's app, command line and editor each keep their own conversations. Exact places only: these folders
+      // also hold agents' scratch copies of whole projects, so a "**" search walks 100,000 folders every minute.
+      ...["antigravity", "antigravity-cli", "antigravity-ide"].map((app): [string, ParserId] => [path.join(geminiDir, app, "brain", "*", ".system_generated", "logs", "transcript.jsonl"), "antigravity"]),
+      [path.join(geminiDir, "antigravity", "brain", "*", "transcript.jsonl"), "antigravity"],
+      [path.join(geminiDir, "antigravity", "*", "transcript.jsonl"), "antigravity"],
       [path.join(geminiDir, "tmp", "*", "chats", "*.jsonl"), "gemini-cli"],
       [path.join(cursorDir, "projects", "*", "agent-transcripts", "*.jsonl"), "cursor"],
     ];
@@ -150,26 +184,68 @@ export class Tailer {
     this.stats.files = this.known.size;
   }
 
-  /** discover() without blocking: async glob and stat, yielding to the event loop as it goes. */
+  /**
+   * discover() without blocking. A file system call can stay unanswered for good (a drive that went away, a stalled
+   * network folder), so each pattern gets a time limit: past it the reader goes on with the files it knows and the other
+   * patterns, says which folder is stuck, and tries it again later. A late answer is still used.
+   */
   async discoverAsync(now = Date.now()): Promise<void> {
-    let n = 0;
     for (const [pattern, parser] of this.patterns()) {
-      try {
-        for await (const f of fs.promises.glob(pattern)) {
-          if (++n % 200 === 0) await new Promise((r) => setImmediate(r));
-          if (this.known.has(f)) continue;
-          try {
-            this.remember(f, parser, (await fs.promises.stat(f)).mtimeMs, now);
-          } catch {
-            /* vanished */
-          }
-        }
-      } catch {
-        /* unreadable root */
+      if (this.stopping) break;
+      const known = this.stuck.get(pattern);
+      if (known && (this.unanswered >= MAX_UNANSWERED || (known.open > 0 && now - known.tried < this.opts.scanRetryMs))) continue;
+      if (this.unanswered >= MAX_UNANSWERED) {
+        this.markStuck(pattern, now, 0);
+        continue;
       }
+      let answered = false;
+      let late = false;
+      const scan = this.scan(pattern, parser, now).then(() => {
+        answered = true;
+        if (late) this.unanswered--;
+        if (this.stuck.delete(pattern)) this.opts.log(`log folder answers again: ${pattern}`);
+        this.publishStuck();
+      });
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([scan, this.halted, new Promise<void>((r) => (timer = setTimeout(r, this.opts.scanLimitMs)))]);
+      clearTimeout(timer);
+      if (answered || this.stopping) continue;
+      late = true;
+      this.unanswered++;
+      this.markStuck(pattern, now, 1);
     }
     this.lastDiscover = now;
     this.stats.files = this.known.size;
+  }
+
+  private async scan(pattern: string, parser: ParserId, now: number): Promise<void> {
+    let n = 0;
+    try {
+      for await (const f of this.opts.glob(pattern)) {
+        if (++n % 200 === 0) await new Promise((r) => setImmediate(r));
+        if (this.known.has(f)) continue;
+        try {
+          this.remember(f, parser, (await fs.promises.stat(f)).mtimeMs, now);
+        } catch {
+          /* vanished */
+        }
+      }
+    } catch {
+      /* unreadable root */
+    }
+  }
+
+  private markStuck(pattern: string, now: number, open: number): void {
+    const was = this.stuck.get(pattern);
+    this.stuck.set(pattern, { path: was?.path ?? pattern.split(`${path.sep}*`)[0], since: was?.since ?? now, tried: now, open: (was?.open ?? 0) + open });
+    if (!was) this.opts.log(`no answer listing ${pattern}; reading the other logs and trying again later`);
+    this.publishStuck();
+  }
+
+  private publishStuck(): void {
+    const byPath = new Map<string, number>();
+    for (const s of this.stuck.values()) byPath.set(s.path, Math.min(s.since, byPath.get(s.path) ?? Infinity));
+    this.stats.stuck = [...byPath].map(([p, since]) => ({ path: p, since }));
   }
 
   /**
@@ -188,6 +264,7 @@ export class Tailer {
       if (!this.midCycle || performance.now() - started >= budgetMs) break;
       await new Promise((r) => setImmediate(r));
     }
+    this.stats.last_poll_at = Date.now();
     return { more, maxSliceMs };
   }
 
@@ -216,8 +293,13 @@ export class Tailer {
         // Drain this file while the budget lasts before moving to an older one.
         do more = this.readFile(file, parser, now);
         while (more && !over());
-      } catch {
-        // A file that vanished or is unreadable is retried next pass.
+      } catch (err) {
+        // Retried next pass. A file that vanished has nothing left to read; any other failure leaves costs out.
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          this.failed++;
+          this.stats.last_error = (err as NodeJS.ErrnoException).code ?? (err as Error).message.slice(0, 200);
+          this.frontierBroken = true;
+        }
       }
       if (more) {
         this.cycleMore = true;
@@ -239,7 +321,11 @@ export class Tailer {
     this.cycleMore = false;
     this.midCycle = false;
     this.stats.passes++;
-    if (!more) {
+    this.stats.failed_files = this.failed;
+    if (!this.failed) this.stats.last_error = null;
+    const failed = this.failed;
+    this.failed = 0;
+    if (!more && !failed && !this.stuck.size) {
       this.stats.caught_up = true;
       this.stats.complete_since = this.frontier ?? this.stats.complete_since;
     }
@@ -439,6 +525,8 @@ export class Tailer {
     const c = ev.counts;
     const ts = ev.ts ? Date.parse(ev.ts) : now;
     this.ensureSession(ev.native_session_id, ev.harness, ts, now);
+    // The proxy may have recorded this request already: the log's row says more, and replaces that one.
+    if (c && ev.harness === "claude-code") retractSpend(this.db, proxyGroup(ev.provider_id));
     recordSpend(this.db, {
       request_key: `${ev.harness}:${ev.provider_id}`,
       ts,
@@ -454,7 +542,8 @@ export class Tailer {
       cache_write_1h: c?.cache_write_1h ?? 0,
       ...(c ? { cache_write_unsplit: c.cache_write_unsplit } : {}),
       total_input_for_long_context: ev.total_input,
-      source: `${ev.harness}:${ev.source}`,
+      source: `${ev.harness}:${ev.source}${ev.fast ? FAST_SOURCE : ""}`,
+      fast: ev.fast,
       retract_group: ev.retract_group ?? null,
       force_unpriced: c ? null : "invalid_counters",
     });

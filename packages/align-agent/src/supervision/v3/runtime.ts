@@ -3,6 +3,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { clearHandoffs, terminalHandoff } from "./approval-handoff.ts";
 import { Broker } from "./broker.ts";
 import type { BrokerPorts } from "./broker.ts";
 import { keyFingerprint, loadV3Config, readProviderKey } from "./config.ts";
@@ -69,6 +70,11 @@ export interface RuntimeOptions {
    * settings must leave this false, or it would end the daemon's work in progress.
    */
   readonly recover?: boolean;
+  /**
+   * True only for the daemon: an approval it has no terminal to ask in waits for `align approve` in the person's own.
+   * A command has a terminal, or nobody to ask.
+   */
+  readonly terminalHandoff?: boolean;
 }
 
 /**
@@ -122,6 +128,7 @@ export function createRuntime(options: RuntimeOptions = {}): V3Runtime {
       throw new V3Refusal("config_missing", "Align could not clear the previous run's open work from its local store.",
         "Check free disk space and the permissions of the Align folder, then start Align again.");
     }
+    clearHandoffs(cfg.home);
   }
   const provider = createProvider(cfg.destination, { allowLan: cfg.allowLan });
   const readKey = (): string | null => readProviderKey(cfg.home, cfg.destination.provider, env);
@@ -140,7 +147,10 @@ export function createRuntime(options: RuntimeOptions = {}): V3Runtime {
       })
     : createApprovalHelper({
         mode: "software-key",
-        tty: { keyPath: softwareKeyPath(cfg), env },
+        tty: {
+          keyPath: softwareKeyPath(cfg), env, now: cfg.now,
+          ...(options.terminalHandoff ? { onHeadless: terminalHandoff({ home: cfg.home, now: cfg.now }) } : {}),
+        },
       }));
   const cacheSystemPrefix = cfg.destination.provider === "anthropic";
   const ports: BrokerPorts = {
