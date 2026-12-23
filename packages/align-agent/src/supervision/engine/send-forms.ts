@@ -59,8 +59,9 @@ function form(words: string, kind: FormKind, operands: readonly [number, number]
   for (const [names, spec] of Object.entries(flags)) {
     const at = spec.indexOf(" ");
     const kindOf = at < 0 ? spec : spec.slice(0, at);
+    const many = kindOf.endsWith("*");
     const all = names.split(" ");
-    const flag: Flag = { name: all[0], takes: kindOf.replace("*", "") as Takes, many: kindOf.endsWith("*"), label: at < 0 ? all[all.length - 1] : spec.slice(at + 1) };
+    const flag: Flag = { name: all[0], takes: (many ? kindOf.slice(0, -1) : kindOf) as Takes, many, label: at < 0 ? all[all.length - 1] : spec.slice(at + 1) };
     for (const n of all) map.set(n, flag);
   }
   return { words, kind, operands, flags: map, oneOf, write };

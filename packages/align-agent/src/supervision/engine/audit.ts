@@ -37,7 +37,7 @@ import { inlineRunner, scanRowSettler, type ScanFile, type ScanResult, type Scan
 import { BASIS, merge, windowRows } from "./brief.ts";
 import { isPollingCommand } from "./commands.ts";
 import { harnessLabel, plainAgentText } from "./human-voice.ts";
-import { noMention } from "./updates.ts";
+import { noMention, noMentionCell } from "./updates.ts";
 import {
   BLOAT_TOKENS, BLOAT_TRANSCRIPT_BYTES, EXPLORATION_FRONTIER_USD, POLL_ALERT, TEMP_BURN_USD_PER_DAY, THRASH_ALERT,
 } from "./mc-thresholds.ts";
@@ -1547,7 +1547,7 @@ export interface AuditReceiptOptions {
  */
 const inert = (s: string, max: number): string => noMention(plainAgentText(plain(s), max));
 /** A table cell: inert, and a pipe cannot end the cell. */
-const cell = (s: string, max: number): string => inert(s, max).replace(/\|/g, "\\|");
+const cell = (s: string, max: number): string => noMentionCell(plainAgentText(plain(s), max));
 /**
  * A place as a receipt names it: its last folder name only ("code/relay" is "relay", "temp/relay-ci" is "relay-ci"), so
  * the folders above the repository on this machine never reach a pull request.
