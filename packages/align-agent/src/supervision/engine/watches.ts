@@ -397,24 +397,38 @@ const BUILTIN_POINTS: Record<string, number[]> = {
   ".": [0x0a, 0x0d, 0x2028, 0x2029],
 };
 
-/** The code point a character escape at src[i] (a backslash) stands for, or null when it is not a single character. */
+/** A pattern the regex engine would refuse, or one written in a way this check does not read. */
+class RxSyntax extends Error {}
+const bad = (): never => {
+  throw new RxSyntax();
+};
+
+/** The number these hex digits stand for. */
+const hex = (digits: string): number => (/^[0-9a-fA-F]+$/.test(digits) ? parseInt(digits, 16) : bad());
+
+/**
+ * The code point a character escape at src[i] (a backslash) stands for, or null when it is not a single character. With
+ * flag "u" only punctuation that has a meaning in a pattern can be escaped; any other escape is a mistake.
+ */
 function charEscape(src: string, i: number, inClass: boolean): { cp: number; next: number } | null {
-  const c = src[i + 1];
-  const simple: Record<string, number> = { t: 9, n: 10, v: 11, f: 12, r: 13 };
-  if (c in simple) return { cp: simple[c], next: i + 2 };
-  if (c === "0") return { cp: 0, next: i + 2 };
+  const c = src[i + 1] ?? bad();
+  const simple = "tnvfr".indexOf(c);
+  if (simple >= 0) return { cp: [9, 10, 11, 12, 13][simple], next: i + 2 };
+  if (c === "0") return /[0-9]/.test(src[i + 2] ?? "") ? bad() : { cp: 0, next: i + 2 };
   if (inClass && c === "b") return { cp: 8, next: i + 2 };
-  if (c === "c") return { cp: src.charCodeAt(i + 2) % 32, next: i + 3 };
-  if (c === "x") return { cp: parseInt(src.slice(i + 2, i + 4), 16), next: i + 4 };
+  if (c === "c") return /[a-zA-Z]/.test(src[i + 2] ?? "") ? { cp: src.charCodeAt(i + 2) % 32, next: i + 3 } : bad();
+  if (c === "x") return /^[0-9a-fA-F]{2}$/.test(src.slice(i + 2, i + 4)) ? { cp: hex(src.slice(i + 2, i + 4)), next: i + 4 } : bad();
   if (c === "u") {
     if (src[i + 2] === "{") {
       const close = src.indexOf("}", i + 3);
-      return { cp: parseInt(src.slice(i + 3, close), 16), next: close + 1 };
+      const cp = close === -1 ? bad() : hex(src.slice(i + 3, close));
+      return cp > 0x10ffff ? bad() : { cp, next: close + 1 };
     }
-    let cp = parseInt(src.slice(i + 2, i + 6), 16);
+    if (!/^[0-9a-fA-F]{4}$/.test(src.slice(i + 2, i + 6))) return bad();
+    let cp = hex(src.slice(i + 2, i + 6));
     let next = i + 6;
     if (cp >= 0xd800 && cp <= 0xdbff && src.startsWith("\\u", next) && /^[0-9a-fA-F]{4}$/.test(src.slice(next + 2, next + 6))) {
-      const low = parseInt(src.slice(next + 2, next + 6), 16);
+      const low = hex(src.slice(next + 2, next + 6));
       if (low >= 0xdc00 && low <= 0xdfff) {
         cp = (cp - 0xd800) * 0x400 + (low - 0xdc00) + 0x10000;
         next += 6;
@@ -422,27 +436,48 @@ function charEscape(src: string, i: number, inClass: boolean): { cp: number; nex
     }
     return { cp, next };
   }
-  if (/[dDwWsSpPkbB1-9]/.test(c)) return null;
-  const cp = src.codePointAt(i + 1) as number;
-  return { cp, next: i + 1 + (cp > 0xffff ? 2 : 1) };
+  if ("dDwWsSpP".includes(c) || (!inClass && "bB".includes(c))) return null;
+  if ("^$\\.*+?()[]{}|/".includes(c) || (inClass && c === "-")) return { cp: c.charCodeAt(0), next: i + 2 };
+  return bad();
 }
 
-const charSet = (cp: number): CharSet => ({ src: `\\u{${cp.toString(16)}}`, points: [cp], unknown: false });
+const charSource = (cp: number): string => `\\u{${cp.toString(16)}}`;
 
-/** A parser for patterns that already compiled with flag "u" (so the syntax is the strict Unicode-mode syntax). */
+/** Every character a \p{...} name or a group's flags can have. */
+const NAME_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_=";
+/** `text`, put together from NAME_CHARS; any other character is refused. */
+const nameSource = (text: string): string => Array.from(text, (c) => NAME_CHARS[NAME_CHARS.indexOf(c)] ?? bad()).join("");
+/** The largest count the engine tells apart; it reads every larger one as this one. */
+const COUNT_MAX = 2 ** 31 - 1;
+
+/**
+ * Reads a pattern (the syntax of flag "u") and writes it again in `out`, part by part as it understood each: every
+ * character as its number, everything else from the fixed pieces in this class. Only `out` is ever compiled, so the
+ * engine runs exactly the pattern whose cost was worked out, also where the two would read the person's text
+ * differently. A part this class does not know is refused. Groups capture nothing in `out`: a watch only asks whether
+ * a line matches.
+ */
 class RxParser {
-  i = 0;
+  out = "";
+  private i = 0;
   private readonly src: string;
   private readonly caseFolds: boolean;
-  constructor(src: string, caseFolds: boolean) {
+  constructor(src: string) {
     this.src = src;
-    this.caseFolds = caseFolds;
+    this.caseFolds = /\(\?[a-zA-Z-]+:/.test(src);
   }
 
-  alternatives(): RxAtom[][] {
+  /** The whole pattern. */
+  parse(): RxAtom[][] {
+    const branches = this.alternatives();
+    return this.i === this.src.length ? branches : bad();
+  }
+
+  private alternatives(): RxAtom[][] {
     const out = [this.sequence()];
     while (this.src[this.i] === "|") {
       this.i++;
+      this.out += "|";
       out.push(this.sequence());
     }
     return out;
@@ -452,13 +487,16 @@ class RxParser {
     const out: RxAtom[] = [];
     while (this.i < this.src.length && this.src[this.i] !== "|" && this.src[this.i] !== ")") {
       const a = this.atom();
-      const m = /^(?:([*+?])|\{(\d+)(?:(,)(\d*))?\})\??/.exec(this.src.slice(this.i));
-      if (m && a.kind !== "anchor" && a.kind !== "look") {
+      const m = /^(?:([*+?])|\{(\d+)(?:(,)(\d*))?\})(\??)/.exec(this.src.slice(this.i));
+      if (m) {
+        if (a.kind === "anchor" || a.kind === "look") return bad();
         if (m[1]) [a.min, a.max] = m[1] === "*" ? [0, Infinity] : m[1] === "+" ? [1, Infinity] : [0, 1];
         else {
-          a.min = Number(m[2]);
-          a.max = m[3] === undefined ? a.min : m[4] === "" ? Infinity : Number(m[4]);
+          a.min = Math.min(COUNT_MAX, Number(m[2]));
+          a.max = m[3] === undefined ? a.min : m[4] === "" ? Infinity : Math.min(COUNT_MAX, Number(m[4]));
+          if (a.max < a.min) return bad();
         }
+        this.out += `{${a.min},${a.max === Infinity ? "" : a.max}}${m[5] ? "?" : ""}`;
         this.i += m[0].length;
       }
       out.push(a);
@@ -467,100 +505,135 @@ class RxParser {
   }
 
   private set(src: string, points: number[], unknown = false): RxAtom {
+    this.out += src;
     return { kind: "set", set: { src, points, unknown: unknown || this.caseFolds }, min: 1, max: 1 };
   }
 
-  private group(kind: "group" | "look", skip: number): RxAtom {
+  private group(kind: "group" | "look", open: string, skip: number): RxAtom {
     this.i += skip;
+    this.out += open;
     const branches = this.alternatives();
-    this.i += 1; // ")"
+    if (this.src[this.i] !== ")") return bad();
+    this.i += 1;
+    this.out += ")";
     return { kind, branches, min: 1, max: 1 };
+  }
+
+  private anchor(anchor: RxAtom["anchor"], src: string): RxAtom {
+    this.i += src.length;
+    this.out += src;
+    return { kind: "anchor", anchor, min: 1, max: 1 };
+  }
+
+  /** \d, \D, \w, \W, \s or \S at src[i], or null. */
+  private builtin(i: number): { src: string; points: number[] } | null {
+    const at = this.src[i] === "\\" ? "dDwWsS".indexOf(this.src[i + 1] || " ") : -1;
+    return at < 0 ? null : { src: ["\\d", "\\D", "\\w", "\\W", "\\s", "\\S"][at], points: BUILTIN_POINTS["ddwwss"[at]] };
+  }
+
+  /** \p{...} or \P{...} at src[i], or null. The engine knows the names, and refuses one that does not exist. */
+  private property(i: number): { src: string; next: number } | null {
+    const m = /^\\(?:(p)|P)\{([^}]*)\}/.exec(this.src.slice(i));
+    return m && { src: `${m[1] ? "\\p" : "\\P"}{${nameSource(m[2])}}`, next: i + m[0].length };
   }
 
   private atom(): RxAtom {
     const s = this.src;
     const c = s[this.i];
-    if (c === "^" || c === "$") {
-      this.i++;
-      return { kind: "anchor", anchor: c === "^" ? "start" : "end", min: 1, max: 1 };
-    }
+    if (c === "^") return this.anchor("start", "^");
+    if (c === "$") return this.anchor("end", "$");
     if (c === ".") {
       this.i++;
       return this.set(".", BUILTIN_POINTS["."]);
     }
     if (c === "(") {
-      if (s.startsWith("(?=", this.i) || s.startsWith("(?!", this.i)) return this.group("look", 3);
-      if (s.startsWith("(?<=", this.i) || s.startsWith("(?<!", this.i)) return this.group("look", 4);
-      if (s.startsWith("(?<", this.i)) return this.group("group", s.indexOf(">", this.i) + 1 - this.i);
-      if (s.startsWith("(?", this.i)) return this.group("group", s.indexOf(":", this.i) + 1 - this.i);
-      return this.group("group", 1);
+      if (s[this.i + 1] !== "?") return this.group("group", "(?:", 1);
+      if (s.startsWith("(?=", this.i)) return this.group("look", "(?=", 3);
+      if (s.startsWith("(?!", this.i)) return this.group("look", "(?!", 3);
+      const named = /^\(\?<[\p{ID_Start}$_][\p{ID_Continue}$\u200c\u200d]*>/u.exec(s.slice(this.i));
+      if (named) return this.group("group", "(?:", named[0].length);
+      const flags = /^\(\?([ims]*)(?:(-)([ims]*))?:/.exec(s.slice(this.i)) ?? bad();
+      return this.group("group", `(?${nameSource(flags[1])}${flags[2] ? "-" : ""}${nameSource(flags[3] ?? "")}:`, flags[0].length);
     }
     if (c === "[") return this.charClass();
     if (c === "\\") {
-      const e = s[this.i + 1];
-      if (e === "b" || e === "B") {
+      if (s[this.i + 1] === "b") return this.anchor("boundary", "\\b");
+      if (s[this.i + 1] === "B") return this.anchor("boundary", "\\B");
+      const known = this.builtin(this.i);
+      if (known) {
         this.i += 2;
-        return { kind: "anchor", anchor: "boundary", min: 1, max: 1 };
-      }
-      if (/[dDwWsS]/.test(e)) {
-        this.i += 2;
-        return this.set(`\\${e}`, BUILTIN_POINTS[e.toLowerCase()]);
+        return this.set(known.src, known.points);
       }
       const ch = charEscape(s, this.i, false);
       if (ch) {
         this.i = ch.next;
-        return this.set(charSet(ch.cp).src, [ch.cp]);
+        return this.set(charSource(ch.cp), [ch.cp]);
       }
-      // \p{...}, \P{...}, or a backreference (refused earlier): a set this check cannot reason about.
-      const len = escapeLength(s, this.i);
-      const atom = this.set(s.slice(this.i, this.i + len), [], true);
-      this.i += len;
-      return atom;
+      // A set this check cannot reason about.
+      const prop = this.property(this.i) ?? bad();
+      this.i = prop.next;
+      return this.set(prop.src, [], true);
     }
+    if ("*+?{}]".includes(c)) return bad();
     const cp = s.codePointAt(this.i) as number;
     this.i += cp > 0xffff ? 2 : 1;
-    return this.set(charSet(cp).src, [cp]);
+    return this.set(charSource(cp), [cp]);
   }
 
   private charClass(): RxAtom {
     const s = this.src;
-    const start = this.i;
     let j = this.i + 1;
-    if (s[j] === "^") j++;
+    let src = "[";
+    if (s[j] === "^") {
+      j++;
+      src += "^";
+    }
     const points: number[] = [];
     let unknown = false;
+    /** One character's code point, or null for a class such as \d, which is written to `src` here. */
     const classAtom = (): number | null => {
-      if (s[j] === "\\") {
-        const e = s[j + 1];
-        if (/[dDwWsS]/.test(e)) {
-          points.push(...BUILTIN_POINTS[e.toLowerCase()]);
-          j += 2;
-          return null;
-        }
-        const ch = charEscape(s, j, true);
-        if (ch) {
-          j = ch.next;
-          return ch.cp;
-        }
-        unknown = true;
-        j += escapeLength(s, j);
+      if (s[j] !== "\\") {
+        const cp = s.codePointAt(j) as number;
+        j += cp > 0xffff ? 2 : 1;
+        return cp;
+      }
+      const known = this.builtin(j);
+      if (known) {
+        points.push(...known.points);
+        src += known.src;
+        j += 2;
         return null;
       }
-      const cp = s.codePointAt(j) as number;
-      j += cp > 0xffff ? 2 : 1;
-      return cp;
+      const ch = charEscape(s, j, true);
+      if (ch) {
+        j = ch.next;
+        return ch.cp;
+      }
+      const prop = this.property(j) ?? bad();
+      unknown = true;
+      src += prop.src;
+      j = prop.next;
+      return null;
     };
     while (j < s.length && s[j] !== "]") {
       const lo = classAtom();
-      if (lo !== null) points.push(lo);
-      if (lo !== null && s[j] === "-" && s[j + 1] !== "]" && j + 1 < s.length) {
-        j++;
-        const hi = classAtom();
-        if (hi !== null) points.push(hi);
+      const range = s[j] === "-" && j + 1 < s.length && s[j + 1] !== "]";
+      if (lo === null) {
+        if (range) return bad();
+        continue;
       }
+      points.push(lo);
+      src += charSource(lo);
+      if (!range) continue;
+      j++;
+      const hi = classAtom();
+      if (hi === null || hi < lo) return bad();
+      points.push(hi);
+      src += `-${charSource(hi)}`;
     }
+    if (s[j] !== "]") return bad();
     this.i = j + 1;
-    return this.set(s.slice(start, this.i), points, unknown);
+    return this.set(`${src}]`, points, unknown);
   }
 }
 
@@ -721,13 +794,13 @@ function sequenceCost(atoms: RxAtom[], next: RxNext, rest: RxCost): RxCost {
 
 /** The cost a pattern that has no exponential form is given by the check (exported for tests). */
 export function regexCost(src: string): RxCost {
-  const parser = new RxParser(src, /\(\?[a-zA-Z-]+:/.test(src));
-  return alternativesCost(parser.alternatives(), { kind: "success" }, { deg: 0, ways: 1 });
+  return costOf(new RxParser(src).parse());
 }
 
+const costOf = (branches: RxAtom[][]): RxCost => alternativesCost(branches, { kind: "success" }, { deg: 0, ways: 1 });
+
 /** Why a pattern that has no exponential form could still be slow (a clause, and a hint for after the sentence), or null. */
-function slowReason(src: string): { clause: string; hint?: string } | null {
-  const cost = regexCost(src);
+function slowReason(cost: RxCost): { clause: string; hint?: string } | null {
   if (cost.deg > REGEX_MAX_DEG) {
     return {
       clause: "two repeats without a limit (*, + or {n,}) that can match the same text, as in .*a.*b or \\w+\\s*\\w+",
@@ -741,7 +814,7 @@ function slowReason(src: string): { clause: string; hint?: string } | null {
 }
 
 /**
- * Compile a person's watch pattern with flag "u", or throw WatchError("unsafe_regex"). At most 200 characters; no
+ * Compile what RxParser read of a person's watch pattern, with flag "u", or throw WatchError("unsafe_regex"). At most 200 characters; no
  * backreferences, lookbehinds, or repeated groups that repeat inside (the exponential forms); and none of the slow
  * polynomial forms: two repeats without a limit that can trade characters between them (`.*.*x`, `.*a.*b`, `\d+\w+x`,
  * `\s+\s+$`), or too many optional parts, ranges and alternatives that can match the same text (`.*a?a?a?x`,
@@ -761,23 +834,21 @@ export function safeRegex(src: string): RegExp {
   if (typeof src !== "string" || src.length === 0) throw new WatchError("unsafe_regex", "The pattern is empty.");
   if (src.length > REGEX_MAX_CHARS) throw new WatchError("unsafe_regex", `The pattern is longer than ${REGEX_MAX_CHARS} characters.`);
   if (src.includes("\0")) throw new WatchError("unsafe_regex", "The pattern contains a NUL character.");
-  let re: RegExp;
-  try {
-    re = new RegExp(src, "u");
-  } catch {
-    throw new WatchError("unsafe_regex", "The pattern is not a valid regular expression.");
-  }
   const unsafe = unsafeReason(src);
   let why: { clause: string; hint?: string } | null = unsafe ? { clause: unsafe } : null;
+  let re: RegExp | null = null;
   if (!why) {
     try {
-      why = slowReason(src);
+      const parser = new RxParser(src);
+      why = slowReason(costOf(parser.parse()));
+      // Never the text itself: what the parser wrote is what was checked (RxParser).
+      if (!why) re = new RegExp(parser.out, "u");
     } catch {
-      why = { clause: "a form this check cannot read" };
+      throw new WatchError("unsafe_regex", "The pattern is not a valid regular expression.");
     }
   }
-  if (why) {
-    throw new WatchError("unsafe_regex", `The pattern has ${why.clause}, which can make matching very slow.${why.hint ? ` ${why.hint}` : ""} Use a simpler pattern.`);
+  if (why || !re) {
+    throw new WatchError("unsafe_regex", `The pattern has ${why?.clause}, which can make matching very slow.${why?.hint ? ` ${why.hint}` : ""} Use a simpler pattern.`);
   }
   return re;
 }
