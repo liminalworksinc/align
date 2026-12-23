@@ -3472,10 +3472,10 @@ function cmdInner(args: string[], raws: string[] | null = null): Inner[] {
     return cmdTexts(text);
   }
   // The command may be joined to the switch: `cmd /c"rd /s /q C:\x"`, `cmd /s/c"..."`, `cmd /crd /s /q C:\x`.
-  const joined = args.findIndex((a) => /^(?:\/[A-Za-z](?::\S*?)?)*?\/[ckCK]\S/.test(a));
+  const joined = args.findIndex((a) => /^(?:(?:\/[A-Za-z])*?|(?:\/[A-Za-z])+:\S*?)\/[ckCK]\S/.test(a));
   if (joined < 0) return [];
   const own = raws && raws.length === args.length ? raws : args;
-  const first = own[joined].replace(/^(?:\/[A-Za-z](?::\S*?)?)*?\/[ckCK]/, "");
+  const first = own[joined].replace(/^(?:(?:\/[A-Za-z])*?|(?:\/[A-Za-z])+:\S*?)\/[ckCK]/, "");
   let text = [first, ...own.slice(joined + 1)].join(" ");
   if (/^".*"$/s.test(text)) text = text.slice(1, -1);
   return text.trim() ? cmdTexts(text) : [];
