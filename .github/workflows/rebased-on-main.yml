@@ -4,14 +4,19 @@
 # It runs on pull_request_target, so GitHub takes this file from the default branch: a pull request cannot edit the
 # check it has to pass. That event is only safe while no code from the pull request runs here. Keep it that way: no
 # checkout, no install, a read-only token, and every value from the event passed through env, never into the script.
+#
+# It also runs on pull_request. main requires this check, and pull_request_target only starts once this file is on main,
+# so the pull request that brings it in could never pass. Remove pull_request in a later change.
 name: rebased-on-main
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, edited]
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 jobs:
   rebased-on-main:
