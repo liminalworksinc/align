@@ -1017,8 +1017,23 @@ const MEMO_TEXTS = 8;
 /** The memo of each text read last; the oldest text is dropped first. */
 const textMemos = new Map<string, TextMemo>();
 
+/**
+ * The text read last and its memo. Two equal strings that are separate objects are compared character by character, on
+ * every lookup: a 64 KB line of backticks took over a second. Holding the caller's own string makes the next lookup
+ * a comparison of one object with itself.
+ */
+let lastText: string | undefined;
+let lastMemo: TextMemo | undefined;
+
 /** The memo of `text`, made empty when it is not kept. */
 function textMemo(text: string): TextMemo {
+  if (lastMemo === undefined || text !== lastText) lastMemo = keptMemo(text);
+  lastText = text;
+  return lastMemo;
+}
+
+/** The memo kept for `text`, or a new one. */
+function keptMemo(text: string): TextMemo {
   let memo = textMemos.get(text);
   if (memo === undefined) {
     if (textMemos.size >= MEMO_TEXTS) textMemos.delete(textMemos.keys().next().value as string);
