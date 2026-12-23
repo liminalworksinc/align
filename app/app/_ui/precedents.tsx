@@ -5,8 +5,8 @@ import type { Precedent } from "@/lib/v2/changes";
 import { api, ApiError } from "./kit";
 import type { ChangeFields, ChangeRequest } from "./types";
 
-const STATE_WORDS = { approved: "Approved", rejected: "Declined", superseded: "Superseded" } as const;
-const FIELD_WORDS: Record<string, string> = { title: "title", status: "status", anchors: "work references" };
+const STATE_WORDS = { approved: "Approved", rejected: "Declined", superseded: "Out of date" } as const;
+const FIELD_WORDS: Record<string, string> = { title: "title", status: "status", anchors: "repositories and folders" };
 
 function timeAgo(iso: string | null, now: number) {
   const at = iso ? Date.parse(iso) : NaN;
@@ -22,7 +22,7 @@ function timeAgo(iso: string | null, now: number) {
 
 function launchLabel(earlier: Precedent) {
   if (earlier.launch === "launched") return earlier.resulting_version === null ? "Launched" : `Launched as v${earlier.resulting_version}`;
-  if (earlier.launch === "not_yet") return "Launch deferred";
+  if (earlier.launch === "not_yet") return "Launch put off";
   if (earlier.launch === "pending") return "Waiting to launch";
   return "Launch state unknown";
 }

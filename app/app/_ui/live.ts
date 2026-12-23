@@ -6,8 +6,16 @@ import { apiActivity } from "./kit";
 // The page's side of the live workspace (LIM-2503; the server is lib/v2/live.ts). One EventSource per workspace per tab,
 // shared by every component that asks for it, opened while one is mounted. The stream says which of this person's views
 // moved; each page reads its own views again (useLiveReload), so what it shows still comes from the reads it already
-// makes, scoped like them. When the stream can't be had (a refusal, five tabs, a proxy that drops it) the status is
-// "off" and the pages keep today's behaviour: they read when they open, after an action, and Home's Since check.
+// makes, scoped like them. When the stream can't be had (a refusal, a proxy that drops it) the status is "off" and the
+// pages keep today's behaviour: they read when they open, after an action, and Home's Since check.
+//
+// The first stream opens after the page's own reads: seconds later, or much later (a hidden tab, a refusal). What changed
+// in between, or changed and changed back, is known to nobody, so the page reads its views once more when it goes live.
+//
+// Only a tab on screen holds a stream. A browser opens at most six connections to one HTTP/1.1 address (a self-hosted
+// Align), over all its tabs, and a stream keeps its connection for as long as it is open: with six tabs' streams the next
+// page would not open and a pressed Hold would wait unsent. Shown again, a tab says which event it had last and is told
+// what moved meanwhile.
 
 export type LiveStatus = "connecting" | "live" | "reconnecting" | "off";
 export type { GoalPresence, LiveView };
@@ -57,6 +65,7 @@ function open(h: Hub) {
     }
   };
   es.addEventListener("hello", (e) => {
+    const first = !h.lastId;
     const d = take(e as MessageEvent);
     h.tries = 0;
     if (h.down) clearTimeout(h.down);
@@ -64,8 +73,7 @@ function open(h: Hub) {
     h.presence = d.presence ?? null;
     h.status = "live";
     notify(h);
-    if (d.resync) emit(h, "all");
-    else emit(h, d.views ?? []);
+    emit(h, d.resync || first ? "all" : (d.views ?? []));
   });
   es.addEventListener("change", (e) => {
     const d = take(e as MessageEvent);
@@ -89,13 +97,14 @@ function open(h: Hub) {
       return;
     }
     // Closed for good (a refusal or a server that went away): try again a few times, slower each time, then stay off.
+    // After the second failure the page says that it doesn't update by itself, which is true until a try succeeds.
     es.close();
     h.es = null;
     if (h.tries >= MAX_TRIES) {
       h.presence = null;
       return setStatus(h, "off");
     }
-    setStatus(h, "reconnecting");
+    setStatus(h, h.tries ? "off" : "reconnecting");
     const wait = Math.min(30_000, 1000 * 2 ** h.tries++);
     h.retry = setTimeout(() => {
       h.retry = null;
@@ -120,10 +129,12 @@ function hubFor(ws: string): Hub {
   }
   return h;
 }
-/** The first stream opens once the page's own reads have been quiet for QUIET_MS (or after OPEN_LATEST_MS at the
- *  latest): it never competes with them, and "the network is idle" still means the page has loaded (a stream is one
- *  long request). */
-const QUIET_MS = 1000;
+/** The first stream opens once the page's own reads have been quiet for QUIET_LOOKS looks in a row, one second when the
+ *  page has nothing else to do (or after OPEN_LATEST_MS at the latest): it never competes with them, and "the network is
+ *  idle" still means the page has loaded (a stream is one long request). Looks and not the clock, since a slow computer
+ *  can spend that second drawing the page. */
+const LOOK_MS = 200;
+const QUIET_LOOKS = 5;
 const OPEN_LATEST_MS = 8000;
 /** Count every fetch the page makes (some reads don't go through api()), so "quiet" means the whole page is quiet. */
 let fetchCounted = false;
@@ -150,19 +161,43 @@ function countFetches() {
     }
   };
 }
-function acquire(h: Hub) {
-  countFetches();
-  h.refs++;
-  if (h.refs !== 1 || h.es || h.retry) return;
+/** Open the stream once the page has come to rest, if its tab is on screen. */
+function start(h: Hub) {
+  if (document.hidden) return;
   const began = Date.now();
+  let quiet = 0;
   const tick = () => {
     h.retry = null;
     if (h.refs <= 0) return;
-    const quiet = apiActivity.inflight === 0 && Date.now() - Math.max(apiActivity.settledAt, began) >= QUIET_MS;
-    if (quiet || Date.now() - began >= OPEN_LATEST_MS) open(h);
-    else h.retry = setTimeout(tick, 200);
+    quiet = apiActivity.inflight === 0 && Date.now() - apiActivity.settledAt >= LOOK_MS ? quiet + 1 : 0;
+    if (quiet >= QUIET_LOOKS || Date.now() - began >= OPEN_LATEST_MS) open(h);
+    else h.retry = setTimeout(tick, LOOK_MS);
   };
-  h.retry = setTimeout(tick, 200);
+  h.retry = setTimeout(tick, LOOK_MS);
+}
+/** The tab was hidden, or the person came back to it. */
+function onTab() {
+  for (const h of hubs.values()) {
+    if (document.hidden) close(h);
+    else if (h.refs > 0 && !h.es && !h.retry) {
+      h.tries = 0;
+      if (h.lastId) open(h);
+      else start(h);
+    }
+  }
+}
+let tabWatched = false;
+function watchTab() {
+  if (tabWatched) return;
+  tabWatched = true;
+  document.addEventListener("visibilitychange", onTab);
+  window.addEventListener("focus", onTab); // a window beside another one is never hidden
+}
+function acquire(h: Hub) {
+  countFetches();
+  watchTab();
+  h.refs++;
+  if (h.refs === 1 && !h.es && !h.retry) start(h);
 }
 function release(h: Hub) {
   h.refs--;

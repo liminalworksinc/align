@@ -5,13 +5,15 @@ import { badRequest, conflict, forbidden, notFound } from "../errors";
 import { sha256hex } from "../ids";
 import { scheduleOptionalSessionExpiry } from "../retention";
 import { personLabel, personSubject, workspaceLabel, type ApprovalAssurance, type ApprovalKeyAlg, type RelayAction, type RelayDirection } from "../v3-approval.mts";
-import { expireLiveHandoffs, HANDOFF_MAX_MS, markRelayPayloadCleanup } from "../v3-relay-retention.mts";
+import { markStorageCleanup } from "../excerpt-retention.mts";
+import { expireLiveHandoffs, HANDOFF_MAX_MS } from "../v3-relay-retention.mts";
+import { openLinks } from "./handoff-invites";
 import { listPersonRules } from "./rules";
 import {
   acceptUnderRule, account, approvalKey, close, consumeSigned, covers, deliverable, device, ensureAccount, grantVoid,
   HANDOFF_COLUMNS, heldRefusal, inviteApprovalStands, isMember, isOpen, issueGrant, itemOf, liveRule, member, MIN_LIFETIME_MS, needLiveRelay,
   needsPerson, nextSeq, notApproved, onceStatements, OPEN, OUTSTANDING_PER_SENDER, POLL_BATCH, PROPOSALS_PER_DAY, ref,
-  userRow, wrongState, wsRow, type Decider, type Grant, type Handoff, type HandoffState,
+  takingComputer, userRow, wrongState, wsRow, type Decider, type Grant, type Handoff, type HandoffState,
 } from "./shared";
 import { notifyRelayChange } from "./wakeup";
 
@@ -227,7 +229,7 @@ export async function claimHandoff(p: DevicePrincipal, ws: string, id: string) {
       : !!h.draft_branch;
     if (run("UPDATE v3_handoffs SET state = 'claimed', payload = NULL, draft_branch = ?, claimed_at = ?, seq = ? WHERE id = ? AND state = 'deliverable' AND held = 0 AND expires_at > ?",
       +draftBranch, now, nextSeq(), h.id, now) !== 1) throw wrongState();
-    markRelayPayloadCleanup(sql);
+    markStorageCleanup(sql);
     return { ...view(handoff(ws, id, now), p.user.id, now), draft_branch: draftBranch, payload: body };
   });
   notifyRelayChange({ workspaceId: ws, userIds: participants });
@@ -282,7 +284,8 @@ export function relayDirectory(p: DevicePrincipal, ws: string) {
   };
 }
 
-/** The browser's page for one workspace: what is waiting for this person, what a pause is holding, and their rules. */
+/** The browser's page for one workspace: what is waiting for this person, the links they made that nobody has answered,
+ *  what a pause is holding, and their rules. */
 export function relayInbox(user: string, ws: string) {
   needLiveRelay();
   member(ws, user);
@@ -295,14 +298,30 @@ export function relayInbox(user: string, ws: string) {
     WHERE m.ws_id = ? AND m.role <> 'viewer' AND m.user_id <> ? ORDER BY u.email, u.id LIMIT 500`, ws, user);
   return {
     workspace: { id: w.id, name: w.name }, account: { opted_in: !!a.opted_in, held: !!a.held },
-    requests: rows.map((h) => view(h, user, now)), rules: listPersonRules({ user }, ws),
+    requests: rows.map((h) => view(h, user, now)), links: openLinks(ws, user, now), rules: listPersonRules({ user }, ws),
     people: people.map((u) => ({ id: u.id, label: personLabel(u) })),
+    computer: takingComputer(ws, user),
     computers: all<{ name: string; key_id: string; key_alg: ApprovalKeyAlg; assurance: ApprovalAssurance }>(
       `SELECT d.name, k.key_id, k.key_alg, k.assurance FROM v3_approval_keys k JOIN v2_devices d ON d.id = k.device_id
        WHERE k.user_id = ? AND d.revoked_at IS NULL ORDER BY d.name, d.id LIMIT 50`,
       user,
     ),
   };
+}
+
+/** The teammate requests that wait for this person's answer, the oldest first; none where this server has them off. */
+export function waitingHandoffs(user: string, ws: string) {
+  try {
+    needLiveRelay();
+  } catch {
+    return [];
+  }
+  return all<{ id: string; sender_id: string; action: RelayAction; summary: string; created_at: number }>(
+    "SELECT id, sender_id, action, summary, created_at FROM v3_handoffs WHERE ws_id = ? AND recipient_id = ? AND state = 'pending_consent' AND expires_at > ? ORDER BY created_at, id",
+    ws,
+    user,
+    Date.now(),
+  );
 }
 
 export const newCorrelationId = () => randomBytes(18).toString("base64url");

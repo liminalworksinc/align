@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// End-to-end verification of zero-bytes-at-rest shareable links for a person (/app/h/<token>):
+// End-to-end verification of shareable links for a person (/app/h/<token>):
 // create -> metadata GET -> atomic accept -> v3_handoffs + v3_delivery_grants materialization ->
-// live relay upload & claim, expired/duplicate/decline refusals, workspace policy enforcement,
+// live relay upload & claim, taking a link back, what the sender hears of a decline, expired/duplicate refusals,
+// workspace policy enforcement,
 // and zero code bytes stored in v3_handoff_invites.
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
@@ -11,8 +12,10 @@ import { test } from "node:test";
 import {
   approvalKeyId, canonicalJson, challengeIdFor, inviteeLabel, inviteePerson, personRuleStatement, personSubject, relayItem, ruleScope, sha256Hex,
 } from "../lib/v2/v3-approval.mts";
+import { AGENT_RELEASE } from "../lib/paste-lines.ts";
 import { createCoordinationFixture } from "./fixtures/coordination.mjs";
 
+const CHROME = process.env.CHROME_PATH || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const sha = (text) => createHash("sha256").update(text, "utf8").digest("hex");
 
 /** A software approval key. `approve` signs one invite the way the window on the sender's computer does. */
@@ -118,7 +121,7 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     await stop();
 
     await start(false, { relay: false });
-    assert.equal(read("PRAGMA user_version")[0].user_version, 44);
+    assert.equal(read("PRAGMA user_version")[0].user_version, 45);
     const r404Api = await request("GET", `/api/v2/v3/relay/handoff-invites/${"A".repeat(43)}`);
     assert.equal(r404Api.status, 404);
     const r404Page = await request("GET", `/app/h/${"A".repeat(43)}`);
@@ -128,7 +131,7 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
 
   await t.test("create -> metadata GET -> atomic accept -> upload & claim, with zero bytes at rest", async () => {
     await start(false, { relay: true });
-    assert.equal(read("PRAGMA user_version")[0].user_version, 44);
+    assert.equal(read("PRAGMA user_version")[0].user_version, 45);
 
     const codePayload = "diff --git a/src/auth.ts b/src/auth.ts\n+export const rateLimit = 60;\n";
     const digest = sha(codePayload);
@@ -266,6 +269,7 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     assert.equal(preview.payload_digest_prefix, digest.slice(0, 12));
     assert.equal(preview.state, "pending");
     assert.equal("email_matches" in preview, false);
+    assert.equal("member" in preview, false);
     const previewJson = JSON.stringify(preview);
     assert.equal(previewJson.includes(alice.email), false, "preview must never leak sender email");
     assert.equal(previewJson.includes(bob.email), false, "preview must never leak recipient email");
@@ -282,6 +286,7 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     // Signed-in wrong recipient sees email_matches: false and is refused with 403 email_mismatch.
     const wrongPreview = expect(await request("GET", `/api/v2/v3/relay/handoff-invites/${created.token}`, undefined, carol), 200);
     assert.equal(wrongPreview.email_matches, false);
+    assert.equal("member" in wrongPreview, false, "nobody else learns whether the invited person is in the workspace");
     assert.equal(JSON.stringify(wrongPreview).includes(bob.email), false);
     const wrongAccept = await post(`/api/v2/v3/relay/handoff-invites/${created.token}`, { decision: "accept" }, carol);
     assert.equal(wrongAccept.status, 403);
@@ -299,6 +304,7 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     setSignedInAt(bob, Date.now());
     const bobPreview = expect(await request("GET", `/api/v2/v3/relay/handoff-invites/${created.token}`, undefined, bob), 200);
     assert.equal(bobPreview.email_matches, true);
+    assert.equal(bobPreview.member, false);
 
     const accepted = expect(
       await post(`/api/v2/v3/relay/handoff-invites/${created.token}`, { decision: "accept" }, bob),
@@ -313,6 +319,8 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     assert.equal(accepted.payload_bytes, bytes);
     assert.match(accepted.handoff_id, /^ho_/);
     assert.match(accepted.grant_id, /^dgrant_/);
+    // What the page needs for the next step: this made Bob join, he has no computer yet, and whom to name in a command.
+    assert.deepEqual([accepted.joined, accepted.computer, accepted.sender_email], [true, "none", alice.email]);
 
     // Inspect SQLite tables to verify atomic materialization.
     const invRow = read("SELECT accepted_at, accepted_by FROM v2_invites WHERE id = ?", created.invite_id)[0];
@@ -394,6 +402,155 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     assert.equal(read("SELECT payload FROM v3_handoffs WHERE id = ?", accepted.handoff_id)[0].payload, null);
   });
 
+  await t.test("the sender lists and takes back their own links, from a computer and from a browser", async () => {
+    const text = "a question";
+    const body = { recipient_email: carol.email, action: "message", summary: "Quick question", payload_digest: sha(text), payload_bytes: Buffer.byteLength(text) };
+    const route = "/api/v2/v3/relay/handoff-invites";
+    const links = async (auth) => expect(await request("GET", `${route}?workspace_id=${ws}`, undefined, auth), 200).links;
+    const end = (id, auth) => request("DELETE", route, { workspace_id: ws, id }, auth);
+    const one = expect(await invite(deviceAlice, aliceKey, body), 201);
+    const two = expect(await invite(deviceAlice, aliceKey, body), 201);
+    const listed = await links(deviceAlice);
+    assert.deepEqual(listed.map((l) => l.id).sort(), [one.id, two.id].sort());
+    assert.equal(listed[0].email, carol.email);
+    assert.equal(JSON.stringify(listed).includes(one.token), false, "the link itself is only on the computer that made it");
+    assert.deepEqual(await links(alice), listed);
+    assert.deepEqual(expect(await request("GET", `/api/v2/v3/relay/requests?workspace_id=${ws}`, undefined, alice), 200).links, listed);
+    assert.deepEqual(await links(bob), []);
+
+    // Nobody but the person who made it, and no other site in their browser.
+    assert.equal((await end(one.id, bob)).status, 404);
+    assert.equal((await end(one.id, deviceBob)).status, 404);
+    assert.equal((await end(one.id, { cookie: alice.cookie, site: false, headers: { origin: "https://elsewhere.example" } })).status, 403);
+    assert.equal((await end(one.id, {})).status, 401);
+
+    assert.deepEqual(expect(await end(one.id, deviceAlice), 200), { id: one.id, state: "withdrawn" });
+    assert.deepEqual(expect(await end(two.id, alice), 200), { id: two.id, state: "withdrawn" });
+    assert.deepEqual(await links(deviceAlice), []);
+    for (const l of [one, two]) {
+      assert.equal((await request("GET", `${route}/${l.token}`)).status, 404);
+      assert.equal((await post(`${route}/${l.token}`, { decision: "accept" }, carol)).status, 404);
+      assert.equal((await end(l.id, deviceAlice)).status, 404);
+    }
+  });
+
+  await t.test("the pages say what happened, what the server holds, and what is left to do (Chrome)", async () => {
+    const { default: puppeteer } = await import("puppeteer-core");
+    const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-first-run", "--no-default-browser-check"] });
+    try {
+      const text = "please rename the flag";
+      const body = { summary: "Rename the flag", payload_digest: sha(text), payload_bytes: Buffer.byteLength(text) };
+      const link = async (who, action) => expect(await invite(deviceAlice, aliceKey, { ...body, recipient_email: who.email, action }), 201);
+      async function open(who, route) {
+        const page = await (await browser.createBrowserContext()).newPage();
+        const at = who.cookie.indexOf("=");
+        await page.setCookie({ name: who.cookie.slice(0, at), value: who.cookie.slice(at + 1), url: fixture.origin });
+        await page.goto(fixture.origin + route, { waitUntil: "domcontentloaded" });
+        return page;
+      }
+      const shown = (page) => page.evaluate(() => document.body.innerText);
+      async function says(page, ...words) {
+        for (const w of words) {
+          await page.waitForFunction((x) => document.body.innerText.includes(x), { timeout: 20_000 }, w)
+            .catch(async () => assert.fail(`the page does not say "${w}":\n${await shown(page)}`));
+        }
+        return shown(page);
+      }
+      const press = async (page, label) => {
+        const button = await page.waitForFunction((l) => [...document.querySelectorAll("button")].find((b) => b.innerText.trim() === l && !b.disabled), { timeout: 20_000 }, label);
+        await button.click();
+      };
+      const missing = (page) => page.evaluate(() => document.querySelector("[data-connect-computer]")?.getAttribute("data-connect-computer") ?? "ready");
+      const toPaste = (page) => page.$$eval("[data-connect-computer] code", (all) => all.map((c) => c.textContent));
+      // The commands that the release named on the page does not have are marked.
+      const later = AGENT_RELEASE.version === "0.5.0" ? " (in versions after 0.5.0)" : "";
+
+      // Someone new, with no computer: what the server holds before and after, then how to connect a computer.
+      const frank = await signup("frank"), grace = await signup("grace");
+      const first = await open(frank, (await link(frank, "change")).path);
+      const before = await says(first, "alice sent you an edit request in Acme Eng.", "Waiting for your answer", "What this page shows is on the Align server, and anyone who has the link can read it.",
+        "The full text, with any files, is still on alice's computer.", "72 hours at most");
+      assert.doesNotMatch(before, /zero|consent|isolated/i);
+      await press(first, "Accept and join workspace");
+      const joined = await says(first, "You joined Acme Eng", "The Align server keeps it until your computer collects it", "Accepted",
+        "Your computer collects it while Align is on and ~/.local/bin/align supervise up is running there.", `prints the text${later}.`, `~/.local/bin/align drafts alice@example.com on there${later}.`);
+      assert.doesNotMatch(joined, /Waiting for|zero|grant/i);
+      assert.equal(await missing(first), "none");
+      const lines = await toPaste(first);
+      assert.ok(lines.some((l) => l.endsWith(` && align login --server '${fixture.origin}'`)), lines.join("\n"));
+      assert.deepEqual(lines.slice(-2), ["~/.local/bin/align on", "~/.local/bin/align supervise up"]);
+
+      // "Copied" is said when it was copied, and not by a browser that has no clipboard here or refuses.
+      const clipboard = (page, write) => page.evaluate((body) => {
+        Object.defineProperty(navigator, "clipboard", { configurable: true, value: body && { writeText: new Function("text", body) } });
+      }, write);
+      const copy = (page) => page.evaluate(() => [...document.querySelectorAll("[data-connect-computer] li:last-child button")].at(-1).click());
+      for (const [write, said] of [[null, "Not copied"], ["return Promise.reject(new Error('refused'))", "Not copied"], ["window.copied = text; return Promise.resolve()", "Copied"]]) {
+        await first.goto(`${fixture.origin}/app/inbox?workspace_id=${ws}`, { waitUntil: "domcontentloaded" });
+        await says(first, "Requests are delivered to your computer, and none is connected yet.");
+        await clipboard(first, write);
+        await copy(first);
+        await says(first, said);
+      }
+      assert.equal(await first.evaluate(() => window.copied), "~/.local/bin/align supervise up");
+      const inbox = await open(frank, `/app/inbox?workspace_id=${ws}`);
+      await says(inbox, "Requests are delivered to your computer, and none is connected yet.", "72 hours at most");
+
+      // A member with a computer that never ran `align on`, and then with one that did.
+      const toMember = await open(bob, (await link(bob, "message")).path);
+      await press(toMember, "Accept");
+      assert.doesNotMatch(await says(toMember, "You accepted this in Acme Eng"), /You joined/);
+      assert.equal(await missing(toMember), "turn_on");
+      assert.deepEqual((await toPaste(toMember)).filter((l) => l.startsWith("align")), ["align on", "align supervise up"]);
+      await registerKey(deviceBob, bob, bobKey);
+      const again = await open(bob, (await link(bob, "message")).path);
+      await press(again, "Accept");
+      await says(again, "You accepted this in Acme Eng", "Your computer collects it while Align is on and align supervise up is running there.", "align inbox lists it");
+      assert.equal(await missing(again), "ready");
+
+      // Someone whose only computer is connected to another workspace.
+      const heidi = await signup("heidi");
+      await pair(heidi, expect(await post("/api/v2/workspaces", { name: "Elsewhere" }, heidi), 201).id);
+      const elsewhere = await open(heidi, (await link(heidi, "message")).path);
+      await press(elsewhere, "Accept and join workspace");
+      await says(elsewhere, "Your computer is not connected to this workspace yet.");
+      assert.deepEqual(await toPaste(elsewhere), ["align on", "align supervise up"]);
+
+      // A decline says so. A link that was taken back or ran out meanwhile says that, whichever button is pressed.
+      const no = await open(grace, (await link(grace, "review")).path);
+      await press(no, "Decline");
+      assert.doesNotMatch(await says(no, "You declined. Nothing was sent to you, and you did not join the workspace.", "Declined"), /Waiting for/);
+      for (const label of ["Decline", "Accept and join workspace"]) {
+        const taken = await link(grace, "review");
+        const late = await open(grace, taken.path);
+        await says(late, "Waiting for your answer");
+        expect(await request("DELETE", "/api/v2/v3/relay/handoff-invites", { workspace_id: ws, id: taken.id }, deviceAlice), 200);
+        await press(late, label);
+        assert.doesNotMatch(await says(late, "This handoff link is not valid."), /You declined|Waiting for your answer|Decline|Accept/, label);
+      }
+      const over = await link(grace, "review");
+      const tooLate = await open(grace, over.path);
+      await says(tooLate, "Waiting for your answer");
+      execSql("UPDATE v3_handoff_invites SET created_at = ?, expires_at = ? WHERE id = ?", Date.now() - 3_600_000, Date.now() - 1_000, over.id);
+      await press(tooLate, "Accept and join workspace");
+      assert.doesNotMatch(await says(tooLate, "This handoff invite has expired. Ask your teammate to send a fresh link."), /Waiting for your answer|Decline/);
+
+      // The sender sees a link nobody has answered, and takes it back.
+      await link(grace, "message");
+      const sender = await open(alice, `/app/inbox?workspace_id=${ws}`);
+      await says(sender, "Message, sent as a link", grace.email, "Not answered yet");
+      await press(sender, "Withdraw");
+      await says(sender, "Withdrawn. The link no longer works.");
+
+      // Drafts allowed in the browser: the page says that this computer still has to agree.
+      expect(await post("/api/v2/v3/relay/rules", { workspace_id: ws, person_id: alice.id, direction: "receive", actions: ["change"], draft_branch: true }, bob), 200);
+      const rules = await open(bob, `/app/inbox?workspace_id=${ws}`);
+      await says(rules, "No draft is made until you approve that on your computer too.", `align drafts alice@example.com on there${later}.`);
+    } finally {
+      await browser.close();
+    }
+  });
+
   await t.test("handles decline, expiry, viewer refusal, and members_may_send_handoff_invites policy fail-closed", async () => {
     const text = "review this change please";
     const digest = sha(text);
@@ -401,7 +558,7 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
 
     await registerKey(deviceBob, bob, bobKey);
 
-    // 1. Decline deletes invite cleanly without joining workspace or creating handoff.
+    // 1. Decline ends the invite without joining the workspace, and the sender hears of it.
     const forCarol = expect(
       await invite(deviceAlice, aliceKey, {
           recipient_email: carol.email,
@@ -420,15 +577,22 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     assert.equal(declined.state, "declined");
     assert.equal(read("SELECT COUNT(*) AS n FROM v2_members WHERE ws_id = ? AND user_id = ?", ws, carol.id)[0].n, 0);
     assert.equal((await request("GET", `/api/v2/v3/relay/handoff-invites/${forCarol.token}`)).status, 404);
+    const heard = expect(await request("GET", "/api/v2/v3/relay/poll?cursor=0&wait=0", undefined, deviceAlice), 200).requests
+      .find((r) => r.correlation_id === forCarol.correlation_id);
+    assert.deepEqual([heard?.state, heard?.role, heard?.person.email], ["denied", "sender", carol.email]);
 
-    // An approval is spent even after its invite is gone.
-    const once = { workspace_id: ws, correlation_id: key(), recipient_email: carol.email, action: "review", summary: "Once",
-      payload_digest: digest, payload_bytes: bytes };
-    const onceBody = { ...once, signed: aliceKey.approve(once) };
-    const spent = expect(await post("/api/v2/v3/relay/handoff-invites", onceBody, deviceAlice), 201);
-    expect(await post(`/api/v2/v3/relay/handoff-invites/${spent.token}`, { decision: "decline" }, carol), 200);
-    const again = await post("/api/v2/v3/relay/handoff-invites", onceBody, deviceAlice);
-    assert.deepEqual([again.status, again.json?.error], [409, "decision_used"]);
+    // An approval is spent even after its invite is gone, and a declined request cannot be sent again under its id.
+    for (const [end, code] of [
+      [(spent) => post(`/api/v2/v3/relay/handoff-invites/${spent.token}`, { decision: "decline" }, carol), "relay_conflict"],
+      [(spent) => request("DELETE", "/api/v2/v3/relay/handoff-invites", { workspace_id: ws, id: spent.id }, deviceAlice), "decision_used"],
+    ]) {
+      const once = { workspace_id: ws, correlation_id: key(), recipient_email: carol.email, action: "review", summary: "Once",
+        payload_digest: digest, payload_bytes: bytes };
+      const onceBody = { ...once, signed: aliceKey.approve(once) };
+      expect(await end(expect(await post("/api/v2/v3/relay/handoff-invites", onceBody, deviceAlice), 201)), 200);
+      const again = await post("/api/v2/v3/relay/handoff-invites", onceBody, deviceAlice);
+      assert.deepEqual([again.status, again.json?.error], [409, code]);
+    }
 
     // An invite with no approval on record cannot be accepted, and a request from one cannot be uploaded.
     const forget = (id) => execSql("DELETE FROM v3_relay_decisions WHERE used_for = ?", `invite:${id}`);
@@ -525,7 +689,7 @@ test("v3 shareable handoff invites (/app/h/<token>)", { timeout: 300_000 }, asyn
     assert.deepEqual([at39.status, at39.json?.error], [403, "handoff_invites_disabled"]);
     assert.equal(expect(await request("GET", `/api/v2/v3/relay/handoff-invites/${bobInvite.token}`), 200).state, "revoked");
     expect(await invite(deviceAlice, aliceKey, { ...fromBob, recipient_email: dave.email }), 201);
-    execSql("PRAGMA user_version = 44");
+    execSql("PRAGMA user_version = 45");
 
     // Non-owner cannot toggle members_may_send_handoff_invites (403); owner updates via PATCH /api/v2/workspaces/:ws.
     const memberToggle = await request("PATCH", `/api/v2/workspaces/${ws}`, { members_may_send_handoff_invites: false }, bob);

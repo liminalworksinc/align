@@ -23,7 +23,8 @@ problem before you disclose it. We will not pursue anyone who follows these rule
 
 ## Supported versions
 
-The hosted service and the latest commit of the default branch. Fixes are not backported.
+The hosted service, the latest published release of the `align` CLI (what Homebrew and the install script give you), and the latest
+commit of the default branch. A fix for the CLI comes in the next release. Older releases get no fixes.
 
 ## More
 

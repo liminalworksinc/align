@@ -4,6 +4,7 @@ import { all, audit, get, LIVE_WS, run, sql, tx } from "./db";
 import { revokeDevicesOf } from "./devices";
 import { actorOf } from "./events";
 import { badRequest, conflict, notFound } from "./errors";
+import { markStorageCleanup } from "./excerpt-retention.mts";
 import { nowIso } from "./ids";
 import { onMemberRemoved } from "./lifecycle";
 import { accessEmailKey, otpEmailKey } from "./limits";
@@ -31,9 +32,19 @@ export function listPasskeys(userId: string): PasskeyRow[] {
   ).map((p) => ({ id: p.id, name: p.name || null, created_at: p.created_at, last_used_at: p.last_used_at }));
 }
 
-/** Show the "add a passkey" prompt: the person has no passkey and has not dismissed it. */
-export function passkeyPromptDue(userId: string): boolean {
-  return !get("SELECT 1 AS x FROM ba_passkey WHERE userId = ? LIMIT 1", userId) && !get("SELECT 1 AS x FROM v2_passkey_prompt_dismissed WHERE user_id = ?", userId);
+/** Show the "add a passkey" prompt: the person has no passkey, has not dismissed it, and is past their first run: they
+ *  have shared a session, or were in a workspace before this sign-in (so it is not their first). */
+export function passkeyPromptDue(userId: string, signedInAt: Date): boolean {
+  return (
+    !get("SELECT 1 AS x FROM ba_passkey WHERE userId = ? LIMIT 1", userId) &&
+    !get("SELECT 1 AS x FROM v2_passkey_prompt_dismissed WHERE user_id = ?", userId) &&
+    !!get(
+      `SELECT 1 AS x FROM v2_members m
+       WHERE m.user_id = ? AND (m.created_at < ? OR EXISTS (SELECT 1 FROM v2_sessions s WHERE s.ws_id = m.ws_id AND s.user_id = m.user_id)) LIMIT 1`,
+      userId,
+      signedInAt.toISOString(),
+    )
+  );
 }
 
 /** "Not now" on the prompt: never shown to this person again (adding a passkey later is still on /app/account). */
@@ -91,7 +102,8 @@ export async function signOutEverywhere(userId: string, also: { devices: boolean
 //     deleted if unused, and a used one (the operator's record of what created a workspace) keeps no email or
 //     redeemer; the durable rate-limit counters keyed by their email (an HMAC of it) are deleted;
 //   - their product events (v2_events) lose their actor, the keyed hash of their id, so none can be tied to them;
-//   - one audit row without a workspace, actor or email records that an account was deleted.
+//   - one audit row without a workspace, actor or email records that an account was deleted;
+//   - the write-ahead log, which still holds the rows as they were, is cleared after the commit.
 
 /** Live workspaces where this person is the only owner and someone else is a member. */
 function soleOwnerWithOthers(userId: string) {
@@ -166,5 +178,6 @@ export async function deleteAccount(p: WebPrincipal, confirmEmail: string) {
     run("DELETE FROM ba_user WHERE id = ?", userId);
     if (get("SELECT 1 AS x FROM ba_user WHERE id = ?", userId)) throw new Error("account not deleted");
     audit(null, null, "account.deleted", null, at);
+    markStorageCleanup(sql);
   });
 }

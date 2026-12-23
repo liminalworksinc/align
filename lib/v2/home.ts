@@ -9,8 +9,11 @@ import { goalListReviewDue } from "./goal-list-review";
 import { goalRow, visibleGoals } from "./goals";
 import { alignmentWaits, appEvidence, changeWaits, launchWaits, type EvidenceClass, type HomeNext, type HomePerson } from "./home-core.mts";
 import type { PolicyPrincipal } from "./policy";
+import { openReallocations, outdatedReallocations, type ReallocationView } from "./reallocations";
+import { declinedAgentRequests } from "./requests";
+import { waitingHandoffs } from "./relay/handoffs";
 import { memberName } from "./workspaces";
-import { homeBudgetRequests, homeBudgetCrossings } from "./budgets";
+import { homeBudgetRequests, homeBudgetCrossings, homeMissingBudgets } from "./budgets";
 
 // The workspace Home (PORT2-001, from v1's "Know what needs you", main #41/#42): one read of what needs this person
 // and what waits on others, the active goals, and the connected AI apps with when each last read the goals. Built
@@ -22,6 +25,8 @@ import { homeBudgetRequests, homeBudgetCrossings } from "./budgets";
 // "Declined" (main #53, M2): the reader's own latest request on an active goal, when an approver declined it, so the
 // requester sees the decision and its reason ("<requester> sees your reason", the decide card) without opening the goal;
 // it stays until they send a newer request on that goal or the goal closes. It waits on nobody and is never counted.
+// Target changes, the reader's requests to agents that were declined, and launched versions an app was not sent are read
+// here over every goal, in one query each, so Home's list needs no read per goal and no limit on how many it checks.
 
 export interface HomeChange {
   id: string;
@@ -43,6 +48,34 @@ export interface HomeDeclined {
   rejected_by: HomePerson | null;
   rejection_reason: string | null;
   decided_at: string | null;
+}
+
+/** A target change (lib/v2/reallocations.ts) that waits on someone and involves the reader. */
+export interface HomeTargetChange {
+  id: string;
+  state: string;
+  launch: string | null;
+  requester: HomePerson;
+  /** The goals in it the reader can read, with the target now and the one proposed; `hidden_goals` counts the others. */
+  goals: { id: string; title: string; from: number | null; to: number | null }[];
+  hidden_goals: number;
+  reason: string | null;
+  next: HomeNext;
+  waiting_on: HomePerson[];
+  updated_at: string;
+}
+
+/** The reader's own target change that someone else's change put out of date (outdatedReallocations). */
+export type HomeOutdatedTargets = Pick<HomeTargetChange, "id" | "goals" | "hidden_goals" | "updated_at"> & { out_of_date: ReallocationView["out_of_date"] };
+
+/** A launched version an app was not sent: the newest one of a goal, for an app that has read some goal. */
+export interface HomeUnsent {
+  app: { id: string; name: string };
+  connected_by: HomePerson;
+  goal: { id: string; title: string };
+  version: number;
+  current_version: number;
+  launched_at: string;
 }
 
 export interface HomeAsk {
@@ -92,6 +125,16 @@ export interface HomeApp {
   /** The last tool call that returned goal content (lib/mcp/register.ts): the only read Align observes. */
   last_read_at: string | null;
   evidence_class: EvidenceClass;
+}
+
+/** A request from a teammate that waits for the reader's answer, under Teammate requests. */
+export interface HomeTeammateRequest {
+  id: string;
+  from: HomePerson;
+  action: "message" | "review" | "change";
+  /** The sender's own words for it. */
+  summary: string;
+  created_at: string;
 }
 
 /** One section, or null when reading it failed (logged like a route's server error). */
@@ -198,6 +241,37 @@ export function workspaceHome(pp: PolicyPrincipal) {
     return { waiting_on_me: onMe, waiting_on_others: onOthers };
   });
 
+  const target_changes = section(() => {
+    const onMe: HomeTargetChange[] = [];
+    const onOthers: HomeTargetChange[] = [];
+    /** The goals the reader can read, with the target now and the one proposed, and how many others there are. */
+    const goalsIn = (v: ReallocationView) => {
+      const read = v.targets.filter((t) => t.goal);
+      return { goals: read.map((t) => ({ ...t.goal!, from: t.current_share, to: t.target_share })), hidden_goals: v.targets.length - read.length };
+    };
+    for (const { view: v, launchers } of openReallocations(pp)) {
+      const next: HomeNext = v.state === "countered" ? "accept_counter" : v.state === "approved" ? "launch" : "decide";
+      const mineToAct = v.can.approve || v.can.accept_counter || v.can.launch;
+      const deciders = next === "accept_counter" ? [v.requester] : next === "launch" ? launchers : v.targets.filter((t) => !t.approved).flatMap((t) => t.approvers);
+      if (!mineToAct && v.requester.id !== me && !v.targets.some((t) => t.goal && ours(t.goal.id))) continue;
+      (mineToAct ? onMe : onOthers).push({
+        id: v.id,
+        state: v.state,
+        launch: v.launch,
+        requester: v.requester,
+        ...goalsIn(v),
+        reason: v.history[0]?.note ?? null,
+        next,
+        waiting_on: mineToAct ? [{ id: me, name: memberName(me) }] : byName(deciders.filter((p) => p.id !== me)),
+        updated_at: v.updated_at,
+      });
+    }
+    const outdated = outdatedReallocations(pp).map((v): HomeOutdatedTargets => ({ id: v.id, ...goalsIn(v), out_of_date: v.out_of_date, updated_at: v.updated_at }));
+    return { waiting_on_me: onMe, waiting_on_others: onOthers, out_of_date: outdated };
+  });
+
+  const agent_requests = section(() => ({ declined: declinedAgentRequests(pp) }));
+
   const active_goals =
     goals &&
     section(() =>
@@ -233,10 +307,29 @@ export function workspaceHome(pp: PolicyPrincipal) {
     ),
   }));
 
+  const unsent = section((): HomeUnsent[] => {
+    const read = listGrants(pp).filter((a) => a.last_read_at);
+    if (!read.length) return [];
+    const sent = new Set(all<{ k: string }>("SELECT grant_id || ' ' || goal_id || ' ' || version AS k FROM v2_oauth_goal_sends WHERE ws_id = ?", pp.wsId).map((r) => r.k));
+    return all<{ goal_id: string; version: number; launch_at: string }>(
+      `SELECT goal_id, MAX(version) AS version, launch_at FROM v2_change_requests WHERE ws_id = ? AND launch = 'launched' GROUP BY goal_id ORDER BY launch_at DESC, goal_id`,
+      pp.wsId,
+    ).flatMap((r) => {
+      const g = goalById.get(r.goal_id);
+      if (!g) return [];
+      return read
+        .filter((a) => !sent.has(`${a.id} ${r.goal_id} ${r.version}`))
+        .map((a) => ({ app: { id: a.id, name: a.name }, connected_by: a.user, goal: { id: g.id, title: g.title }, version: r.version, current_version: g.version, launched_at: r.launch_at }));
+    });
+  });
+
   const outcomes = section(() => ({ waiting_on_me: dueExpectations(pp) }));
   const goal_list_review_due = active_goals === null ? null : active_goals.length > 0 && section(() => goalListReviewDue(pp));
   const budget_requests = section(() => homeBudgetRequests(pp));
-  return { me, change_requests, asks, alignments, budget_requests, budget_crossings: section(() => homeBudgetCrossings(pp)), goals: active_goals, apps, outcomes, goal_list_review_due };
+  const teammate_requests = section(() =>
+    waitingHandoffs(me, pp.wsId).map((h): HomeTeammateRequest => ({ id: h.id, from: { id: h.sender_id, name: memberName(h.sender_id) }, action: h.action, summary: h.summary, created_at: new Date(h.created_at).toISOString() })),
+  );
+  return { me, change_requests, asks, alignments, target_changes, agent_requests, unsent, budget_requests, budget_crossings: section(() => homeBudgetCrossings(pp)), missing_budgets: section(() => homeMissingBudgets(pp)), goals: active_goals, apps, outcomes, goal_list_review_due, teammate_requests };
 }
 
 export type WorkspaceHome = ReturnType<typeof workspaceHome>;

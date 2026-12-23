@@ -1,10 +1,11 @@
 "use client";
 import { PAGE_H1 } from "@/app/app/_ui/page-title";
 import Link from "next/link";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, ApiError, Btn, Err, Field, Input, Note, Shell, SignInAgain, useAction, useApi, type WsSummary } from "../_ui/kit";
 import { Panel } from "../_ui/ds";
 import type { Me } from "../_ui/server";
+import { loginLine } from "@/lib/paste-lines";
 import { count } from "@/lib/v2/plural.mts";
 
 interface Pending {
@@ -38,7 +39,8 @@ function connectedLine(asked: string, name: string, same: string[]): string {
   return `${lead}: you already have devices named ${quoted(same)}. If this is a new align login on one of those machines, it keeps that machine's name instead. You can close this page.`;
 }
 
-/** The refusal for a code nobody is waiting on any more (approved or denied in another tab, or expired). */
+/** The server's refusal for a code nobody is waiting on any more (approved or denied in another tab, or expired). The
+ *  page adds the server's address to the command: a bare align login goes to the server a computer used last. */
 const NOT_WAITING = "No device is waiting for that code. Check it, or run align login again.";
 
 /** How long ago the device asked, with the count-and-noun helper (C6-4: never "1 minutes ago"). */
@@ -49,7 +51,10 @@ export default function DeviceApprove({ me, code: code0, recent }: { me: Me; cod
   const [code, setCode] = useState(code0);
   const [stale, setStale] = useState(!recent);
   const [pending, setPending] = useState<Pending | null>(null);
-  const [chosen, setChosen] = useState<string[]>([]);
+  /** The workspaces ticked, or null until the person ticks one: then their only workspace is ticked for them. */
+  const [picked, setPicked] = useState<string[] | null>(null);
+  const only = list.data?.workspaces.length === 1 ? [list.data.workspaces[0].id] : [];
+  const chosen = picked ?? only;
   const [done, setDone] = useState<string | null>(null);
   const act = useAction();
   /** The code in the field now, and which Look up is the latest: an answer arriving after the field changed to another
@@ -64,7 +69,7 @@ export default function DeviceApprove({ me, code: code0, recent }: { me: Me; cod
       // A device looked up before is not the one this code names: its panel goes, also when this code finds nothing, and
       // so do its ticks, so a workspace ticked for one device is never approved for the next (E2E-WEB cycle 9 C9-2).
       setPending(null);
-      setChosen([]);
+      setPicked(null);
       const looked = code.trim();
       const mine = ++lookups.current;
       const current = () => mine === lookups.current && codeKey(field.current) === codeKey(looked);
@@ -79,6 +84,14 @@ export default function DeviceApprove({ me, code: code0, recent }: { me: Me; cod
       if (current()) setPending({ ...found, code: looked });
     });
 
+  // A code in the link (align login prints it) is looked up at once. Approving stays the person's press.
+  const linked = useRef(recent && !!code0);
+  useEffect(() => {
+    if (!linked.current) return;
+    linked.current = false;
+    void lookup();
+  });
+
   /** The field changed to another code: the panel and its ticks belong to the device looked up before, so they go, as
    *  a new Look up would clear them (E2E-WEB cycle 10 C10-1); a Look up still on its way for the code before is dropped
    *  when it answers (C11-1). A refusal shown is about the code before ("No device is waiting for that code"), so it
@@ -90,7 +103,7 @@ export default function DeviceApprove({ me, code: code0, recent }: { me: Me; cod
     if (other) act.setError(null);
     if (pending && codeKey(next) !== codeKey(pending.code)) {
       setPending(null);
-      setChosen([]);
+      setPicked(null);
       act.setError(null);
     }
   };
@@ -113,7 +126,7 @@ export default function DeviceApprove({ me, code: code0, recent }: { me: Me; cod
         // closes, as after an approval, and only the refusal stays (E2E-WEB cycle 8 W1).
         if (e instanceof ApiError && e.status === 404 && e.message === NOT_WAITING) {
           setPending(null);
-          setChosen([]);
+          setPicked(null);
           throw e;
         }
         // A ticked workspace that is no longer theirs (deleted or left in another tab): the list is read again and the
@@ -121,14 +134,14 @@ export default function DeviceApprove({ me, code: code0, recent }: { me: Me; cod
         if (e instanceof ApiError && e.status === 404) {
           const now = await api<{ workspaces: WsSummary[] }>("/api/v2/workspaces").catch(() => null);
           list.reload();
-          if (now) setChosen((c) => c.filter((id) => now.workspaces.some((w) => w.id === id)));
+          if (now) setPicked(chosen.filter((id) => now.workspaces.some((w) => w.id === id)));
         }
         throw e;
       }
       const asked = out.asked_as ?? pending?.device_name ?? "The device";
       setDone(approve ? connectedLine(asked, out.device_name ?? asked, Array.isArray(out.same_name) ? out.same_name : []) : "Denied. That device was not connected.");
       setPending(null);
-      setChosen([]);
+      setPicked(null);
       setCode("");
       field.current = "";
     });
@@ -142,7 +155,7 @@ export default function DeviceApprove({ me, code: code0, recent }: { me: Me; cod
         </SignInAgain>
       ) : (
         <Panel className="mb-4">
-          <Note>Only enter a code that your own terminal just showed you. Approving gives that device access to the workspaces you tick.</Note>
+          <Note>Only approve a code that your own terminal just showed you. Approving gives that device access to the workspaces you tick.</Note>
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -163,7 +176,7 @@ export default function DeviceApprove({ me, code: code0, recent }: { me: Me; cod
               <p className="mb-2 text-[15px] text-(--text-2)">Workspaces this device may use:</p>
               {list.data?.workspaces.map((w) => (
                 <label key={w.id} className="mb-1 flex min-h-[44px] items-center gap-2 text-[15px] text-(--text-1)">
-                  <input type="checkbox" className="size-4 shrink-0 accent-(--accent-text)" checked={chosen.includes(w.id)} onChange={(e) => setChosen((c) => (e.target.checked ? [...c, w.id] : c.filter((x) => x !== w.id)))} />
+                  <input type="checkbox" className="size-4 shrink-0 accent-(--accent-text)" checked={chosen.includes(w.id)} onChange={(e) => setPicked(e.target.checked ? [...chosen, w.id] : chosen.filter((x) => x !== w.id))} />
                   {w.name}
                 </label>
               ))}
@@ -187,11 +200,21 @@ export default function DeviceApprove({ me, code: code0, recent }: { me: Me; cod
             </div>
           )}
           {done && (
-            <Note>
-              <span className="block overflow-hidden [overflow-wrap:anywhere]">{done}</span>
-            </Note>
+            <div role="status" data-notice="done" tabIndex={-1}>
+              <Note>
+                <span className="block overflow-hidden [overflow-wrap:anywhere]">{done}</span>
+              </Note>
+            </div>
           )}
-          <Err>{act.error}</Err>
+          <Err>
+            {act.error === NOT_WAITING ? (
+              <>
+                No device is waiting for that code. Check it, or run <code className="font-mono text-[13px] [overflow-wrap:anywhere]">{loginLine(window.location.origin) ?? "align login"}</code> again.
+              </>
+            ) : (
+              act.error
+            )}
+          </Err>
         </Panel>
       )}
     </Shell>

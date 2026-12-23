@@ -1,5 +1,7 @@
-import { EvidenceLabel, EvidenceSummary, hasEvidence, type Delivery } from "../ds";
+import { EvidenceLabel, EvidenceSummary, hasEvidence } from "../ds";
+import type { ChangeRequest } from "../types";
 import type { EvidenceCounts, Need } from "./needs";
+import { useValue } from "./value-cache";
 
 /** Evidence counts as labelled chips, one per class present. */
 export function EvidenceChips({ e }: { e: EvidenceCounts }) {
@@ -23,12 +25,15 @@ export function needHref(ws: string, n: Need, base = ""): string {
   return `/app/w/${ws}${tab ? `/${tab}` : ""}`;
 }
 
-/** The full inbox and the brief must describe the same evidence, including gaps. */
-export function NeedEvidence({ ws, need, values }: {
-  ws: string;
-  need: Need;
-  values: ReadonlyMap<string, Delivery>;
-}) {
+/** A launched proposal's evidence with its delivery, read once per launch through Home's shared cache. Nothing shows
+ *  while it is read: "Delivery not read" is for a read that failed. */
+function LaunchedEvidence({ ws, cr }: { ws: string; cr: ChangeRequest }) {
+  const { value, loading } = useValue(ws, cr.goal.id, cr.id);
+  return loading ? null : <EvidenceSummary ws={ws} cr={cr} variant="inline" max={2} value={value} />;
+}
+
+/** The full list and the short one must describe the same evidence, including gaps. */
+export function NeedEvidence({ ws, need }: { ws: string; need: Need }) {
   const { cr, kind, phase } = need;
   if (need.outcome) return <EvidenceLabel kind="self" size="s" />;
   if (!cr) return <EvidenceChips e={need.evidence} />;
@@ -36,5 +41,6 @@ export function NeedEvidence({ ws, need, values }: {
     return <span className="text-xs text-(--text-3)">No evidence attached</span>;
   if (kind === "launch" && phase !== "done" && cr.approved_without_evidence)
     return <span className="text-xs text-(--text-3)">Approved without evidence</span>;
-  return <EvidenceSummary ws={ws} cr={cr} variant="inline" max={2} value={cr.launch === "launched" ? values.get(cr.id) : null} />;
+  if (cr.launch === "launched") return <LaunchedEvidence ws={ws} cr={cr} />;
+  return <EvidenceSummary ws={ws} cr={cr} variant="inline" max={2} value={null} />;
 }

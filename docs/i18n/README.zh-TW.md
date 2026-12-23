@@ -124,11 +124,14 @@ align share --dir --workspace "Northstar (sample)" --goal "Pass the security rev
 
 現在在該資料夾中啟動新的 Claude Code 或 Codex 工作階段：一開始就會帶入目標、衡量指標與限制。在 Codex 中，請先開啟 `/hooks` 並信任 Align 的 Hooks。如果只想共享目前的工作階段，請在其中輸入 `::align share`。`align unshare --dir` 會移除資料夾規則。
 
+要查看這台電腦上的所有 Agent 以及它們需要你做什麼，請執行 `align open`（0.5.0 之後的版本）：它會在瀏覽器中開啟 **Mission Control**，如果 Align 背景服務沒有執行，也會將其啟動。如果它啟動了該服務，請略過步驟 5 中的 `align supervise up`。
+
 **5. 選用：開啟程式碼審查、沙箱編輯和團隊成員請求。**
 
 ```sh
 align on --provider anthropic                # 或 openai（預設），或搭配 --base-url 與 --model 使用 openai-compatible
                                              # 在 Linux 上請加上 --allow-software-key
+align supervise install
 align supervise up                           # 上述審查與收件匣使用的服務，請保持執行
 ```
 
@@ -148,7 +151,7 @@ flowchart LR
 ```
 
 1. **由人做決定。** 任何人都可以提議修改目標，只有該目標的核准者可以接受。**核准不等於發佈：** 在核准者發佈新版本之前，共享的工作階段會停留在目前版本。目標負責人也可以不經提案直接儲存新版本，相關工作階段會在下一輪收到。
-2. **由本機 hooks 送達。** Hooks 只讀取本機檔案，從不存取網路，時限為 300 ms。更新由背景的一次短同步取得。暫停和停止會阻擋工具呼叫，直到被解除。它們在同步送達電腦之後才生效，所以在此之前的一次工具呼叫仍會執行。
+2. **由本機 hooks 送達。** Hooks 只讀取本機檔案，從不存取網路，時限為 300 ms。更新由背景的一次短同步取得，共享工作階段中的提示最多等待最新計畫 1.5 秒。暫停和停止會阻擋工具呼叫，直到被解除。它們在同步送達電腦之後才生效，所以在此之前的一次工具呼叫仍會執行。
 3. **離開你電腦的內容由你核准。** 程式碼審查、沙箱編輯和團隊成員請求都需要你確認：macOS 上使用 Touch ID，Linux 和 SSH 上使用本機金鑰。對信任的人和儲存庫，你可以儲存權限。
 
 **你的提示詞和模型流量從不經過 Align。** 工作階段在你共享之前保持私密，共享時預設只傳送中繼資料。Web 應用程式所用的框架 Next.js 會向其開發商傳送使用情況報告，除非將其關閉：0.5.0 之後的版本會關閉它，在 0.5.0 及更早版本中請設定 `NEXT_TELEMETRY_DISABLED=1`。請參閱[安全概覽](../trust/security-overview.md)和[隱私權政策](../trust/privacy-policy.md)。
@@ -158,7 +161,7 @@ flowchart LR
 
 - **它不檢查工作成果。** Align 記錄哪些目標已送達、已讀取，不記錄 Agent 是否達成目標。佐證連結會標明由誰新增，但未經查核。
 - **它只能更新或停止你透過 `align` CLI 共享的工作階段。** 僅透過 MCP 連線的 AI 應用程式可以讀取目標，但 Align 無法停止它，也無法得知它依據的是哪個版本。
-- **各個 Agent 的支援程度不同。** 例如，Codex 託管的 `WebSearch` 會繞過 hook；Cursor 不顯示團隊成員的請求，其 Token 用量也無法在本機計量。請參閱[各 Agent 的支援情況](../../packages/align-agent/HARNESS_FACTS.md)。
+- **各個 Agent 的支援程度不同。** 例如，Codex 託管的 `WebSearch` 會繞過 hook；Cursor 不顯示團隊成員的請求，其 Token 用量也無法在本機計量。請參閱[各 Agent 的支援情況](../../packages/align-agent/README.md#coding-apps)。
 - **目標限制和阻擋規則不是安全邊界。** 目標的限制只作為上下文提供給 Agent，不會阻擋任何操作。你可以新增的本機阻擋規則只讀取 Agent 寫出的指令，看不到指令碼、別名或其他程式隨後做了什麼。對於不允許推送的分支，請在 Git 代管平台上使用分支保護。
 - **目標決策紀錄沒有密碼學簽章。** 它們儲存在 Align 的資料庫中，與用於核准傳輸的本機簽章是兩回事。
 - **尚無外部團隊對它做過獨立評估。** 請參閱[路線圖](../roadmap/active-work.md)。
@@ -174,11 +177,11 @@ flowchart LR
 | `align doctor` | 驗證本機狀態儲存庫、工具 Hook 探測、核准金鑰狀態與選用的線上連線能力（`--fix`、`--online`） |
 | `align audit` | 讀取你在本機最近的程式設計工作階段，列出你反覆說的話和可能糾正過 Agent 的地方，並給出一項可以嘗試的改動（`--last <n>`、`--days <n>`、`--show-text`、`--json`）。`--since <date>` 比較某次改動前後的日子。不傳送也不寫入任何內容 |
 | `align on` | 設定跨系統核准（macOS Touch ID 或 Linux/SSH Ed25519 TTY）、BYOK 供應商（Anthropic / OpenAI / 本機端點）、零 Docker 或封閉容器沙盒與 Teammate Inbox |
-| `align ask <email> [--files <path>...] "<summary>"` | 為團隊成員建立交接連結：預設為程式碼審查，也可用 `--change` 或 `--message`（`--files` 選擇要包含的內容）。每一次都要先由你在 Align 視窗中核准 |
+| `align ask <email> [--files <path> --files <path>...] "<summary>"` | 為團隊成員建立交接連結：預設為程式碼審查，也可用 `--change` 或 `--message`（`--files` 選擇要包含的內容）。每一次都要先由你在 Align 視窗中核准 |
 | `align sent` | 列出從本機送出的審查、修改與團隊成員請求（`align sent --show <sha256>` 可逐位元組檢視原始內容；`align sent --share-card` 可印出無原始碼的 Markdown PR 安全收據）。已分享工作階段的資料不在此清單中：`align sessions` 會顯示哪些工作階段已分享 |
 | `align undo` | 復原目前儲存庫中最近一次套用的沙盒編輯 |
 | `align inbox` | 檢視收到與發出的團隊成員程式碼審查及編輯請求（對應 `/app/inbox`） |
-| `align approve [<id>]` | 答覆團隊成員請求（`rq_...`）；0.5.0 之後的版本還可以在你自己的終端機中簽署程式設計應用程式在 Linux 或 SSH 上等待的核准（`ap_...`）；不帶 id 時列出等待中的項目（另見 `align decline`、`align withdraw`） |
+| `align approve [<id>]` | 答覆團隊成員請求（`ho_...`）；0.5.0 之後的版本還可以在你自己的終端機中簽署程式設計應用程式在 Linux 或 SSH 上等待的核准（`ap_...`）；不帶 id 時列出等待中的項目（另見 `align decline`、`align withdraw`） |
 | `align drafts <person> on` | 將指定成員送來的編輯請求套用至全新草稿分支，不更動你目前的工作樹檔案 |
 | `align permissions` | 檢視或撤銷針對特定儲存庫或成員儲存的權限 |
 | `align limit <dollars>` | 設定每日消費上限（單位：美元） |

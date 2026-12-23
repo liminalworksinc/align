@@ -124,11 +124,14 @@ align share --dir --workspace "Northstar (sample)" --goal "Pass the security rev
 
 Sekarang mulai sesi Claude Code atau Codex baru di folder itu: sesi dibuka dengan tujuan, ukuran, dan batasannya. Di Codex, buka dahulu `/hooks` dan percayai hook Align. Untuk membagikan sesi yang sedang Anda buka saja, ketik `::align share` di dalamnya. `align unshare --dir` menghapus aturan folder.
 
+Untuk melihat semua agent di komputer ini dan apa yang mereka butuhkan dari Anda, jalankan `align open` (pada versi setelah 0.5.0): perintah ini membuka **Mission Control** di browser Anda dan memulai layanan latar belakang Align jika belum berjalan. Jika perintah ini memulainya, lewati `align supervise up` di langkah 5.
+
 **5. Opsional: aktifkan tinjauan, suntingan sandbox, dan permintaan rekan tim.**
 
 ```sh
 align on --provider anthropic                # atau openai (bawaan), atau openai-compatible dengan --base-url dan --model
                                              # di Linux, tambahkan --allow-software-key
+align supervise install
 align supervise up                           # layanan untuk tinjauan dan inbox itu; biarkan berjalan
 ```
 
@@ -148,7 +151,7 @@ flowchart LR
 ```
 
 1. **Manusia yang memutuskan.** Siapa pun dapat mengusulkan perubahan pada tujuan. Hanya penyetujunya yang dapat menerima. **Menyetujui bukan berarti meluncurkan:** sesi yang dibagikan tetap pada versi saat ini sampai penyetuju meluncurkan versi baru. Penanggung jawab tujuan juga dapat langsung menyimpan versi baru tanpa proposal, dan sesinya menerimanya pada giliran berikutnya.
-2. **Hook lokal yang mengirimkan.** Hook hanya membaca berkas lokal, tidak pernah mengakses jaringan, dan memiliki batas waktu 300 ms. Sinkronisasi singkat di latar belakang mengambil pembaruan. Penahanan dan penghentian memblokir panggilan alat sampai dicabut. Keduanya berlaku setelah sinkronisasi membawanya ke komputer, sehingga panggilan alat tepat sebelum itu masih berjalan.
+2. **Hook lokal yang mengirimkan.** Hook hanya membaca berkas lokal, tidak pernah mengakses jaringan, dan memiliki batas waktu 300 ms. Sinkronisasi singkat di latar belakang mengambil pembaruan, dan prompt dalam sesi yang dibagikan menunggu rencana terbaru paling lama 1,5 detik. Penahanan dan penghentian memblokir panggilan alat sampai dicabut. Keduanya berlaku setelah sinkronisasi membawanya ke komputer, sehingga panggilan alat tepat sebelum itu masih berjalan.
 3. **Anda menyetujui apa yang keluar dari komputer Anda.** Tinjauan, suntingan sandbox, dan permintaan kepada rekan tim memerlukan konfirmasi Anda dengan Touch ID di macOS atau kunci lokal di Linux dan SSH. Anda dapat menyimpan izin untuk orang dan repositori yang Anda percayai.
 
 **Prompt dan lalu lintas model Anda tidak pernah melewati Align.** Sesi tetap privat sampai Anda membagikannya, dan secara bawaan yang dikirim hanya metadata. Next.js, framework aplikasi web, mengirim laporan pemakaian kepada pembuatnya kecuali dimatikan: versi setelah 0.5.0 mematikannya, dan pada 0.5.0 atau sebelumnya Anda perlu mengatur `NEXT_TELEMETRY_DISABLED=1`. Lihat [ikhtisar keamanan](../trust/security-overview.md) dan [kebijakan privasi](../trust/privacy-policy.md).
@@ -158,7 +161,7 @@ flowchart LR
 
 - **Align tidak memeriksa hasil kerja.** Align mencatat tujuan mana yang terkirim dan dibaca, bukan apakah agent mencapainya. Tautan bukti menunjukkan siapa yang menambahkannya dan tidak diverifikasi.
 - **Align hanya dapat memperbarui atau menghentikan sesi yang Anda bagikan melalui `align` CLI.** Aplikasi AI yang hanya terhubung lewat MCP dapat membaca tujuan, tetapi Align tidak dapat menghentikannya atau mengetahui versi mana yang dijalankannya.
-- **Cakupan berbeda untuk setiap agent.** Misalnya, `WebSearch` hosted milik Codex melewati hook. Cursor tidak menampilkan permintaan dari rekan tim, dan pemakaian tokennya tidak dapat diukur secara lokal. Lihat [apa yang didukung setiap agent](../../packages/align-agent/HARNESS_FACTS.md).
+- **Cakupan berbeda untuk setiap agent.** Misalnya, `WebSearch` hosted milik Codex melewati hook. Cursor tidak menampilkan permintaan dari rekan tim, dan pemakaian tokennya tidak dapat diukur secara lokal. Lihat [apa yang didukung setiap agent](../../packages/align-agent/README.md#coding-apps).
 - **Batasan tujuan dan aturan blokir bukan batas keamanan.** Batasan tujuan sampai ke agent sebagai konteks dan tidak memblokir apa pun. Aturan blokir lokal yang dapat Anda tambahkan membaca perintah yang ditulis agent, bukan apa yang kemudian dilakukan skrip, alias, atau program lain. Untuk branch yang tidak boleh di-push, gunakan perlindungan branch di host Git Anda.
 - **Catatan keputusan tujuan tidak ditandatangani secara kriptografis.** Catatan itu tersimpan di basis data Align. Ini terpisah dari tanda tangan lokal yang digunakan untuk menyetujui transfer.
 - **Belum ada tim eksternal yang mengevaluasinya secara independen.** Lihat [peta jalan](../roadmap/active-work.md).
@@ -174,11 +177,11 @@ flowchart LR
 | `align doctor` | Memverifikasi penyimpanan status lokal, pemeriksaan hook harness, status kunci persetujuan, dan konektivitas daring opsional (`--fix`, `--online`) |
 | `align audit` | Membaca sesi coding terbaru Anda di mesin ini dan menampilkan apa yang terus Anda ulangi serta di mana Anda mungkin mengoreksi agent, beserta satu perubahan untuk dicoba (`--last <n>`, `--days <n>`, `--show-text`, `--json`). `--since <date>` membandingkan hari sebelum dan sesudah perubahan yang Anda buat. Tidak ada yang dikirim atau ditulis |
 | `align on` | Mengonfigurasi persetujuan lintas OS (macOS Touch ID atau Linux/SSH Ed25519 TTY), penyedia BYOK (Anthropic / OpenAI / lokal), sandbox tanpa Docker atau kontainer tertutup, dan Teammate Inbox |
-| `align ask <email> [--files <path>...] "<summary>"` | Membuat tautan serah terima untuk rekan tim: tinjauan secara bawaan, atau `--change` atau `--message` (`--files` memilih isinya). Anda menyetujui masing-masing di jendela Align terlebih dahulu |
+| `align ask <email> [--files <path> --files <path>...] "<summary>"` | Membuat tautan serah terima untuk rekan tim: tinjauan secara bawaan, atau `--change` atau `--message` (`--files` memilih isinya). Anda menyetujui masing-masing di jendela Align terlebih dahulu |
 | `align sent` | Menampilkan tinjauan, suntingan, dan permintaan ke rekan tim yang dikirim keluar dari komputer Anda (`align sent --show <sha256>` mencetak byte persisnya; `align sent --share-card` mencetak tanda terima keamanan PR Markdown tanpa kode). Data sesi yang dibagikan tidak ada dalam daftar ini: `align sessions` menunjukkan sesi mana yang dibagikan |
 | `align undo` | Membatalkan suntingan sandbox terakhir yang diterapkan di repositori saat ini |
 | `align inbox` | Melihat tinjauan kode dan permintaan suntingan rekan tim yang masuk dan keluar (sama seperti `/app/inbox`) |
-| `align approve [<id>]` | Menjawab permintaan rekan tim (`rq_...`) atau, pada versi setelah 0.5.0, menandatangani di terminal Anda sendiri persetujuan yang ditunggu aplikasi coding di Linux atau lewat SSH (`ap_...`); tanpa id, menampilkan daftar yang menunggu (lihat juga `align decline`, `align withdraw`) |
+| `align approve [<id>]` | Menjawab permintaan rekan tim (`ho_...`) atau, pada versi setelah 0.5.0, menandatangani di terminal Anda sendiri persetujuan yang ditunggu aplikasi coding di Linux atau lewat SSH (`ap_...`); tanpa id, menampilkan daftar yang menunggu (lihat juga `align decline`, `align withdraw`) |
 | `align drafts <person> on` | Mendaratkan permintaan suntingan masuk dari rekan tim ke cabang draf baru tanpa menyentuh berkas kerja Anda |
 | `align permissions` | Melihat atau mencabut izin tersimpan untuk sebuah repositori atau rekan tim |
 | `align limit <dollars>` | Menetapkan batas pengeluaran harian Anda dalam USD |

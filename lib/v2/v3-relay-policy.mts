@@ -2,7 +2,7 @@
 export const LIVE_RELAY_SCHEMA = 39;
 
 /**
- * The live relay (Teammate Inbox) between two people's computers. It uses real sign-in and requires the database to be
+ * The live relay (teammate requests) between two people's computers. It uses real sign-in and requires the database to be
  * at LIVE_RELAY_SCHEMA (lib/v2/v3-live-relay.ts).
  * - Explicit override wins in every mode: ALIGN_V3_RELAY=1 turns it on, ALIGN_V3_RELAY=0 turns it off.
  * - Any other non-empty value (for example "true") returns false so typos fail closed.

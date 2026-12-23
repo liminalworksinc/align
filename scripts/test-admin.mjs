@@ -2,7 +2,7 @@
 // Operator argument tests against test data in a disposable database. No server or installed packages.
 // Usage: node scripts/test-admin.mjs   (from the repository root)
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -526,6 +526,7 @@ registerHooks({ resolve(specifier, context, nextResolve) {
       { args: ["workspaces", "list"], values: [], switches: [] },
       { args: ["workspaces", "delete", WS], values: [], switches: ["purge", "yes"] },
       { args: ["retention", "run"], values: [], switches: ["dry-run"] },
+      { args: ["backup", "copy.sqlite"], values: [], switches: [] },
       { args: ["report"], values: ["since"], switches: ["json"] },
       { args: ["events", "record", "loi_sent"], values: ["workspace", "note-ref"], switches: [] },
       { args: ["events", "record", "loi_signed"], values: ["workspace", "note-ref"], switches: ["verified-original"] },
@@ -575,13 +576,82 @@ registerHooks({ resolve(specifier, context, nextResolve) {
       const r = admin(args, dir, { preload });
       check(`${JSON.stringify(args)}: invalid command exits 2 with usage before loading the database`, r.status === 2 && /Usage:/.test(r.err), `${r.status} ${r.err}`);
     }
-    for (const args of [["--help"], ["codes", "--help"], ["requests", "--help"], ["workspaces", "--help"], ["retention", "--help"], ["events", "--help"], ["events", "record", "--help"]]) {
+    for (const args of [["--help"], ["codes", "--help"], ["requests", "--help"], ["workspaces", "--help"], ["retention", "--help"], ["backup", "--help"], ["events", "--help"], ["events", "record", "--help"]]) {
       const r = admin(args, dir, { preload });
       check(`${args.join(" ")}: help exits 0 without a database`, r.status === 0 && /Usage:/.test(r.err), `${r.status} ${r.err}`);
     }
     const typo = admin(["--dryrun", "true"], dir, { script: "retention.mjs", preload });
     check("retention.mjs: typo exits 2 before loading the database", typo.status === 2 && /usage:/.test(typo.err), `${typo.status} ${typo.err}`);
     check("invalid arguments and help leave every table unchanged", snapshot(d) === before);
+  });
+
+  fixture("backup", (dir, d) => {
+    // As the running server has it: a write-ahead log that is not in the main file yet.
+    d.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+    d.prepare("INSERT INTO v2_audit (ws_id, actor_id, action, object_id, at) VALUES ('ws_test_live', 'test_owner', 'test.latest', 'latest', ?)").run(NOW);
+    const [file, one] = [path.join(testDir, "copy one.sqlite"), path.join(testDir, "main-file-only.sqlite")];
+    const before = snapshot(d);
+    const read = (f) => {
+      const c = new DatabaseSync(f, { readOnly: true });
+      try {
+        return [snapshot(c), c.prepare("PRAGMA user_version").get().user_version, c.prepare("PRAGMA integrity_check").get().integrity_check];
+      } finally {
+        c.close();
+      }
+    };
+    const r = admin(["backup", file], dir);
+    check("backup: exits 0 and says where the copy is and that it is private", r.status === 0 && r.out.includes(file) && /keep it private/.test(r.out), `${r.status} ${r.out} ${r.err}`);
+    check("backup: the copy has every row of the running database, and its schema version", existsSync(file) && JSON.stringify(read(file)) === JSON.stringify([before, SCHEMA_VERSION, "ok"]));
+    copyFileSync(path.join(dir, "v2/align.sqlite"), one);
+    check("backup: copying the main file alone, as the guides must not say, loses the latest rows", read(one)[0] !== before);
+    check("backup: only its owner can read the copy", (statSync(file).mode & 0o777) === 0o600, (statSync(file).mode & 0o777).toString(8));
+    check("backup: the running database is unchanged", snapshot(d) === before);
+
+    const kept = path.join(testDir, "kept.txt");
+    const link = path.join(testDir, "link.sqlite");
+    writeFileSync(kept, "keep me");
+    symlinkSync(path.join(testDir, "elsewhere.sqlite"), link);
+    for (const [what, to] of [["a file that is there", kept], ["an earlier backup", file], ["a link", link]]) {
+      const again = admin(["backup", to], dir);
+      check(`backup: refuses ${what}`, again.status === 1 && /already there. A backup never writes over a file/.test(again.err), `${again.status} ${again.err}`);
+    }
+    check("backup: what was there is as it was", readFileSync(kept, "utf8") === "keep me" && read(file)[0] === before && !existsSync(path.join(testDir, "elsewhere.sqlite")));
+    const nowhere = admin(["backup", path.join(testDir, "no-folder/copy.sqlite")], dir);
+    check("backup: a folder that is not there is named", nowhere.status === 1 && /Can't make .*no-folder.*ENOENT/.test(nowhere.err), `${nowhere.status} ${nowhere.err}`);
+
+    // The process is killed when the copy is written and not yet safe on the disk (Ctrl-C, a dropped connection).
+    const cutOff = path.join(testDir, "cut off.sqlite");
+    const preload = path.join(testDir, "kill-backup.mjs");
+    writeFileSync(preload, `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+fs.fsyncSync = () => process.kill(process.pid, "SIGKILL");
+syncBuiltinESMExports();
+`);
+    const killed = admin(["backup", cutOff], dir, { preload });
+    check("backup: one that is cut off leaves nothing under the backup's name", killed.status === null && !existsSync(cutOff) && existsSync(`${cutOff}.part`), `${killed.status} ${killed.err}`);
+    writeFileSync(`${cutOff}.part-journal`, "left over");
+    const next = admin(["backup", cutOff], dir);
+    check("backup: the next one says which file is in the way", next.status === 1 && next.err.includes(`${cutOff}.part is already there: another backup is running, or one was cut off. If none is running, delete that file.`) && !existsSync(cutOff), `${next.status} ${next.err}`);
+    rmSync(`${cutOff}.part`);
+    const redone = admin(["backup", cutOff], dir);
+    check("backup: without that file it works again, and leaves only the backup", redone.status === 0 && read(cutOff)[0] === before && !readdirSync(testDir).some((f) => f.startsWith("cut off.sqlite.")), `${redone.status} ${redone.err}`);
+
+    for (const args of [["backup"], ["backup", file, "another"], ["backup", file, "--yes"]]) {
+      const bad = admin(args, dir);
+      check(`${args.map((a) => path.basename(a)).join(" ")}: exits 2`, bad.status === 2, `${bad.status} ${bad.err}`);
+    }
+  });
+
+  fixture("backup of a damaged database", (dir, d) => {
+    d.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    const page = d.prepare("SELECT rootpage FROM sqlite_master WHERE name = 'v2_audit'").get().rootpage;
+    const size = d.prepare("PRAGMA page_size").get().page_size;
+    const fd = openSync(path.join(dir, "v2/align.sqlite"), "r+");
+    writeSync(fd, Buffer.alloc(size, 0x5a), 0, size, (page - 1) * size);
+    closeSync(fd);
+    const file = path.join(testDir, "unfinished.sqlite");
+    const r = admin(["backup", file], dir);
+    check("backup: one that fails says so and leaves no file", r.status === 1 && /The backup failed, and its unfinished file was removed: .*malformed/.test(r.err) && !readdirSync(testDir).some((f) => f.startsWith("unfinished")), `${r.status} ${r.err}`);
   });
 
   fixture("valid commands", (dir, d) => {

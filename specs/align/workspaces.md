@@ -441,8 +441,14 @@ update and delete routes off.
 ### Requirement: Add-a-passkey prompt state
 
 The server SHALL report, as `prompt` on `GET /api/v2/account/passkeys` and to the `/app` pages, that a person should be
-offered a passkey when they have none and have not dismissed the offer, and SHALL remember a dismissal per person on
+offered a passkey when they have none, have not dismissed the offer and are past their first run: they have shared a
+session, or were in a workspace before this sign-in. It SHALL remember a dismissal per person on
 `DELETE /api/v2/account/passkey-prompt` (204).
+
+#### Scenario: First run
+
+- **WHEN** a person signs in for the first time and creates a workspace; then shares a session; and another person signs in a second time (`scripts/test-v2.mjs` "passkey prompt: ...")
+- **THEN** `prompt` is false, then true, and true for the other person
 
 #### Scenario: Dismissed
 
@@ -529,13 +535,39 @@ cross-origin cookie writes including those from another localhost port, and refu
 - **WHEN** a request to `/api/mcp` carries any `Origin` header, in either mode
 - **THEN** the server responds 403 without reading its token
 
+### Requirement: Starting Align from a local install
+
+`npm run quickstart` (`scripts/quickstart.mjs`, which `align start` runs) SHALL install the web app's packages when they
+are missing or their installation was cut short, build the web app when there is no finished build of the code in the folder, start the production server on
+`127.0.0.1:3100` (or `--port`), and print the one-time sign-in link, which it also opens in the browser when it runs in a
+terminal. Before a build it SHALL say "Building the web app. This takes about a minute, or a few on a busy computer, once after
+each install or update."; a build that fails SHALL show its output and start nothing. When Align already answers on that port it SHALL
+print the link and start nothing, and say so when Align was updated after the running one was started. Ctrl+C SHALL stop
+it, also while a page is open: the server waits for open pages, so 2 seconds after it was asked to stop it is ended.
+`--dev` runs the development server instead, for contributors.
+
+#### Scenario: Starting again
+
+- **WHEN** a person starts Align again and its code did not change (`scripts/test-quickstart.mjs` "later starts do not build ...")
+- **THEN** nothing is built, and a browser tab left open from before works again without reloading itself
+
+#### Scenario: Ctrl+C with a page open
+
+- **WHEN** a person presses Ctrl+C where Align runs while a page of it is open in a browser (`scripts/test-quickstart.mjs` "Ctrl+C ends Align, also while a page is open, ..."; `align start`: test `first-steps` "after Ctrl+C it ends once the web app has stopped, ...")
+- **THEN** within seconds the server has stopped, the command ends without an error, and the next start works
+
+#### Scenario: An update
+
+- **WHEN** the installer moves the folder to another commit, whether or not the web app's own code changed, and the person starts Align; in another case Align still runs from before the update (`scripts/test-quickstart.mjs` "an update that changed none of the web app's code still starts: ...", "while Align is running, a second start ..."; `scripts/test-install.sh` "an update says to stop a running Align ...")
+- **THEN** it builds once and starts; in the other case the installer and the second start both say to stop the running one with Ctrl+C, so that the new version starts
+
 ### Requirement: Served paths in both modes
 
 The server SHALL serve the public landing and interactive Northstar preview at `/` (200, zero cookies), serve every path
-under `/app`, and answer every path under `/api/v2`, in both modes and without any feature flag. Teammate Inbox relay
+under `/app`, and answer every path under `/api/v2`, in both modes and without any feature flag. The relay for teammate requests
 pages (`/app/h/<token>`, `/app/approval-key`, `/app/relay`) and `/api/v2/v3/*` routes require `ALIGN_V3_RELAY=1` (on by
 default in Mode L, strictly opt-in when hosted) and schema 38+ (schema 39 for multi-harness support, multi-algorithm
-approval keys, and zero-bytes-at-rest `/app/h/<token>` handoff invites; schema 40 for the owners' setting on inviting outsiders;
+approval keys, and `/app/h/<token>` handoff invites; schema 40 for the owners' setting on inviting outsiders;
 schema 43 for agent questions to goal owners, proposed in `directives`).
 
 #### Scenario: Root
@@ -591,7 +623,7 @@ origin whose host is in `ALIGN_HOSTS`, sign-in is possible (all three of `ALIGN_
 `open` and `closed`, each cap that is set (`ALIGN_MAX_WORKSPACES`, `ALIGN_MAX_OWNED_WORKSPACES`, `ALIGN_MAX_MEMBERS`,
 `ALIGN_MAX_SESSIONS_PER_DEVICE_DAY`) is a positive whole number, `ALIGN_TURNSTILE_SITE_KEY` and
 `ALIGN_TURNSTILE_SECRET_KEY` are set together or not at all, and `ALIGN_TURNSTILE_VERIFY_URL`, when set, is an https
-URL; and SHALL log one warning when it starts hosted without the Turnstile keys.
+URL, and `ALIGN_REQUIRE_DATA` is unset, `0` or `1`; and SHALL log one warning when it starts hosted without the Turnstile keys.
 
 #### Scenario: No way to sign in
 
@@ -627,7 +659,51 @@ when `BETTER_AUTH_SECRET` is unset, migrate the database before serving, and run
 #### Scenario: Second server
 
 - **WHEN** a second process starts on the same data directory while the pid file `<data>/.pid` names a live process
-- **THEN** it exits with `Another Align server (pid <n>) is using <dir>. Stop it first.` and does not serve
+- **THEN** it exits with `Another Align server (pid <n>) is using <dir>. Stop it first. If process <n> is not Align, delete <data>/.pid.` and does not serve
+
+#### Scenario: A pid file left behind
+
+- **WHEN** a server was killed or its machine went down, and the number in `<data>/.pid` now belongs to nobody, or to a process that started after the file was written (test `scripts/test-server-load.mjs` "a pid file left behind ...")
+- **THEN** the server starts and writes its own number
+
+A hosted server whose database has no account SHALL say in its log that it is a new, empty Align, which file it opened,
+what to do when it had data before, and who can sign in first, naming no address. `GET /api/v2/health` SHALL then add
+`"empty": true` for the platform's own checks, whose trusted client address header holds `fly-health-check`, and in Mode
+L, and nothing for anyone else. A device gives up its sign-in for good on a 401, so a hosted server SHALL answer the token
+refresh of a device it does not know with 503 `unavailable` while nobody has paired a device there and no account is older
+than a day: an operator can sign in to look at an empty volume without signing anyone's computer out. With
+`ALIGN_REQUIRE_DATA=1` a hosted server SHALL refuse to start without a database that has an account, and SHALL make no file.
+
+The operator's `scripts/align-admin.mjs backup <file>` SHALL copy the whole database of a running server, the write-ahead
+log included, into a new file that only its owner can read. It SHALL refuse a file or link that is already there. The copy
+SHALL get its name only when it is complete: a backup that fails leaves no file, and one that is cut off leaves
+`<file>.part`, which the next backup to that name names and does not touch. A database whose schema is above `ALIGN_SCHEMA_MAX` SHALL stop the start with an error that
+names that setting and the value to use, or, when this build does not know the schema, says so.
+
+#### Scenario: The volume is missing
+
+- **WHEN** a hosted server starts on an empty data directory, a device that was paired with the server's lost data refreshes its token, and the platform and a stranger read the health answer (`scripts/test-access.mjs`, "a hosted server with no account says so in its log and to the platform's own check, and tells strangers nothing new")
+- **THEN** the log says it is a new, empty Align, the refresh is 503, the platform's answer has `"empty": true` and the stranger's is as before; on a server with data none of this happens and an unknown device's refresh is 401
+
+#### Scenario: An operator looks at the empty server
+
+- **WHEN** someone signs in to a hosted server that started on an empty volume, and a device that was paired with the missing data refreshes its token (`scripts/test-access.mjs`, "an operator who signs in to an empty hosted server to look signs no computer out, for a day or until one is paired there")
+- **THEN** the refresh is 503; it is 401 once that account is a day old, or once a computer is paired there; in Mode L it is 401 at once
+
+#### Scenario: Only with its data
+
+- **WHEN** a hosted server starts with `ALIGN_REQUIRE_DATA=1` on an empty data directory, and on one with a database that has no account (`scripts/test-access.mjs`, "ALIGN_REQUIRE_DATA=1 starts on its data and on nothing else, and makes no database")
+- **THEN** it does not start, says which file it looked for and which folder should hold the volume, and makes nothing there; in Mode L the setting is ignored
+
+#### Scenario: A backup of a running server
+
+- **WHEN** the operator runs `backup <file>` while the newest rows are still in the write-ahead log, then again for the same file, for a link, on a damaged database, and once more after it was killed half way (`scripts/test-admin.mjs`)
+- **THEN** the copy has every row, passes SQLite's integrity check and has mode 0600; the second run and the link are refused and nothing is overwritten; the damaged database gives an error and no file; the killed one leaves nothing under the backup's name
+
+#### Scenario: The schema setting is lost
+
+- **WHEN** a server whose database is at schema 42 starts with `ALIGN_SCHEMA_MAX` at 40 or left out, and one whose database is newer than the build starts (`scripts/test-migration-upgrade.mjs`)
+- **THEN** it refuses, leaves the database as it is, and says "Set ALIGN_SCHEMA_MAX=42. Every start needs it from now on", or that this build knows schemas up to its own
 
 #### Scenario: First request during migration
 
@@ -914,7 +990,7 @@ minutes restore it on `POST /api/v2/workspaces/{ws}/restore` within 30 days of i
 #### Scenario: Rename
 
 - **WHEN** an owner PATCHes `{name:"Acme Robotics"}`
-- **THEN** the response is `{id, name:"Acme Robotics", steering}` and the audit records `workspace.renamed`; a member gets 403 `owner_only`, a viewer 403 `read_only`
+- **THEN** the response is `{id, name:"Acme Robotics", was, steering}`, `was` the name it replaced, and the audit records `workspace.renamed` (a name it already has is not a rename and records nothing); a member gets 403 `owner_only`, a viewer 403 `read_only`
 
 #### Scenario: Steering switch
 
@@ -1102,14 +1178,20 @@ when the invite is accepted, add the person to that team with that role in the s
 
 ### Requirement: Teams and team membership
 
-The server SHALL let workspace owners create teams on `POST /api/v2/workspaces/{ws}/teams {name}` (1 to 100
-characters), let an owner or the team's lead add, change or remove team members on `.../teams/{team}/members`, and
+The server SHALL let workspace owners create teams on `POST /api/v2/workspaces/{ws}/teams {name, lead?}` (1 to 100
+characters; with `lead: true` the owner who makes it is its first lead, in the same transaction; a `lead` that is not a
+boolean is 400), let an owner or the team's lead add, change or remove team members on `.../teams/{team}/members`, and
 allow a person in any number of teams, with no team inside another.
 
 #### Scenario: Create a team
 
 - **WHEN** an owner POSTs `{name:"Security"}`
 - **THEN** the response is 201 `{id:"pod_…", name:"Security"}` and the audit records `team.created`
+
+#### Scenario: Create a team and lead it
+
+- **WHEN** an owner presses **Create team** on People with "I lead this team" ticked, as it is at first (`scripts/test-v2.mjs` "web-plan, two people: ...")
+- **THEN** the owner is that team's lead, the audit records `team.created` and `team.member_set`, and the owner can set goals for the team at once
 
 #### Scenario: Team members
 
@@ -1120,6 +1202,30 @@ allow a person in any number of teams, with no team inside another.
 
 - **WHEN** an owner adds the same person to the Product and Security teams
 - **THEN** both memberships exist, and `GET /api/v2/workspaces/{ws}` lists the person under both teams
+
+### Requirement: Rename and archive a team
+
+The server SHALL let a workspace owner, and nobody else, rename a team and archive it or bring it back on
+`PATCH /api/v2/workspaces/{ws}/teams/{team} {name?, archived?}` (at least one of them, 400 otherwise; `name` 1 to 100
+characters), answering `{id, name, was, archived}`, `was` the name before the change, and auditing `team.renamed`, `team.archived` or `team.restored` by the owner
+when something changed. A team is never deleted: an archived team's goals, members, budgets and history stay as they are,
+the same people read and change them, and its leads still approve on its goals. An archived team SHALL leave the `teams` of
+`GET /api/v2/workspaces/{ws}` and stand in `archived_teams` (`{id, name, archived_at}`, for owners; `[]` for anyone else),
+and SHALL take nothing new: a new goal, a new team member, an invite that names it and an ask of it are 409
+`team_archived` "This team is archived. Choose another team. A workspace owner can bring it back on the People page.". An invite sent before
+the team was archived still works, without the team. The archive needs schema 45 (`v2_pods.archived_at`,
+`lib/v2/migrations/m45.mts`): below it `archived_teams` is `null`, the app offers no **Archive**, and `archived` is refused
+with 503 `team_archive_unavailable`; renaming works on every schema.
+
+#### Scenario: Archive a team that has a goal
+
+- **WHEN** an owner archives a team with an active goal, a member sets a new goal for that team, and the owner brings the team back (`scripts/test-v2.mjs` "web-plan 24 (ui): ...")
+- **THEN** the team leaves `teams` and stands in `archived_teams`, its goal is still read and changed by the same people, the new goal is 409 `team_archived`, and after `{archived: false}` the team is in `teams` again and takes goals
+
+#### Scenario: A lead who doesn't own the workspace
+
+- **WHEN** a team's lead who is a member of the workspace sends `{name}` or `{archived: true}`
+- **THEN** the response is 403 `owner_only` and nothing changes
 
 ### Requirement: Team lead rules
 
@@ -1226,8 +1332,17 @@ owners see and revoke every grant and other members only their own.
 The server SHALL write an audit row naming its actor for every change a person makes to a workspace's settings,
 members, invites, teams, goals, alignments, change requests, reallocations, asks, team budgets and budget requests, connected-app revocations and session controls (stop sharing, history
 deletion, agent stop and resume), with actor null only for system actions and the row that records an account
-deletion, show a former member as `{id:"fm_<n>", name:"Former member #<n>"}`, and serve the newest 200 rows of that
-workspace to workspace owners only on `GET /api/v2/workspaces/{ws}/audit`. Device uploads (sharing a session, opening an
+deletion, show a former member as `{id:"fm_<n>", name:"Former member #<n>"}`, and serve that
+workspace's rows to workspace owners only on `GET /api/v2/workspaces/{ws}/audit?order=&cursor=&limit=&actor=&kind=`: the
+newest 200, or with `order=oldest` the oldest, `limit` (1 to 200) at a time from `cursor`, with `next` the cursor of the
+following page (`null` at the end). `actor` (a person's id, or `align` for rows with none) and `kind` (one of `RECORD_KINDS`,
+400 otherwise) SHALL narrow the whole record, and the first page SHALL carry `holds`, everyone and every kind the whole
+record has. Each row SHALL carry its `kind` and `say`, the sentence that follows the actor's name in the app ("put the agents on
+“Checkout finishes fast” on hold"), as a list of texts and links; a goal the reader can't read is "a goal you can't see".
+Every action the server audits SHALL have such a sentence (`lib/v2/record.ts`; `scripts/test-v2.mjs` "web-plan 20: every
+action the code records ..."). The row of a stop or a resume SHALL keep the id of the directive the agent's computer reads, so
+its sentence names that agent and, once the agent's shared history is deleted, no agent, never another one. Closing a goal
+SHALL be told as that ("dropped <goal>", "marked <goal> achieved"), not as a version someone saved. Device uploads (sharing a session, opening an
 spending period, usage, activity and steering reports) write no audit row. A device-filed budget request is a recorded request by its person and writes `budget_request.requested` with that person as actor; it never writes an allowance grant. Budget writes use `team_budget.set`, `.changed` and `.removed`; browser-filed allowance grants and decisions use `budget_request.requested`, `.allowance_granted`, `.approved`, `.declined`, `.withdrawn` and `.second_look`. Device pairing and revocation, passkeys added and deleted, and
 signing out everywhere are recorded without a workspace, so they never appear in a workspace's audit; giving a paired
 device a workspace at an invite (`device.workspace_added`) is recorded in that workspace's audit.
@@ -1235,7 +1350,17 @@ device a workspace at an invite (`device.workspace_added`) is recorded in that w
 #### Scenario: Reading the audit
 
 - **WHEN** an owner calls `GET /api/v2/workspaces/{ws}/audit`
-- **THEN** the response is `{audit:[{at, actor:{id, name}|null, action, object_id}]}`, newest first, at most 200 rows; a member gets 403 `owner_only`, a viewer 403 `read_only`
+- **THEN** the response is `{audit:[{at, actor:{id, name}|null, action, object_id, kind, say}], next, holds:{actors, kinds}}`, newest first, at most 200 rows; a member gets 403 `owner_only`, a viewer 403 `read_only`
+
+#### Scenario: A stopped agent whose history is deleted
+
+- **WHEN** an owner stops two agents one after the other, and the first one's owner then deletes its shared history (`scripts/test-v2.mjs` "web-plan: once the shared history of a stopped agent is deleted, ...")
+- **THEN** the first stop reads "stopped an agent" and the second still names its own agent, in the audit and in `/since`
+
+#### Scenario: History, 50 at a time
+
+- **WHEN** an owner opens History in a workspace with more than 50 events and presses "Show 50 older events" (`scripts/test-v2.mjs` "web-plan 20 (ui): ...")
+- **THEN** the page shows the newest 50 as sentences with names and links, then 50 more, with no action code names and no raw ids
 
 #### Scenario: Attributed actions
 
@@ -1251,6 +1376,30 @@ device a workspace at an invite (`device.workspace_added`) is recorded in that w
 
 - **WHEN** a device files a budget request and a signed-in person decides it in the browser
 - **THEN** the workspace audit contains `budget_request.requested` and the resulting decision with each person's actor, and the device request has no allowance-grant event
+
+### Requirement: What others did since a time
+
+The server SHALL answer `GET /api/v2/workspaces/{ws}/since?at=<ISO time>` (browser session, any member or viewer) with
+`{events, more, everyones_agents}`: what other people did after that time, newest first, at most 100, each `{id, at, actor:
+{id, name}, say, review}` with the sentence of the audit trail and, when it is about a change request, the goal and id
+that open it. It SHALL hold goals made, versions saved, holds and releases, change requests and their decisions, target
+changes, alignments, asks, requests to agents, team budgets and budget decisions, and agents stopped and resumed. An agent's
+answer to a request SHALL be told only to the person who asked, the goal's approvers and workspace owners, who see it on the
+goal. Closing a goal that is on hold SHALL be one event ("dropped <goal>, so its hold ended"). It SHALL
+leave out what the reader did themselves, and everything about a goal, an ask, an alignment, a budget request or a session
+the reader may not see. One action SHALL be one event: a launch is told once, not also as a new version and an approval.
+`more` is true when there was more than the list holds, and `everyones_agents` is true for a reader who is told of every
+session (a workspace owner), false for one who is told of their own only. A missing or malformed `at` is 400.
+
+#### Scenario: A hold while someone was away
+
+- **WHEN** a lead holds a goal's agents, releases them and records an ask of a colleague's team, and the colleague then reads `/since` with the time before that (`scripts/test-v2.mjs` "web-plan 4: ...")
+- **THEN** the events name the lead, the hold, the release and the ask, newest first, and a reader who can't see that goal gets none of them
+
+#### Scenario: A goal closed while on hold
+
+- **WHEN** a lead holds a goal's agents and then drops the goal (`scripts/test-v2.mjs` "web-plan: closing a goal that is on hold ...")
+- **THEN** a colleague reads "dropped <goal>, so its hold ended" and the hold before it, and the audit says "dropped <goal>"
 
 ### Requirement: Device pairing flow
 
@@ -1404,7 +1553,13 @@ from a live device is passed back: a replacement whose name is exactly the name 
 #### Scenario: Tokens once
 
 - **WHEN** a device polls an approved code
-- **THEN** the response is `{device_id, access_token:"alnd_…", expires_in:3600, refresh_token:"alnr_…", user:{id, name, email}}` with grants for the approved workspaces the person still belongs to, and the next poll gets 400 `expired_token`; only SHA-256 hashes of the tokens are stored
+- **THEN** the response is `{device_id, access_token:"alnd_…", expires_in:3600, refresh_token:"alnr_…", user:{id, name, email}}` with grants for the approved workspaces the person still belongs to, and once any of it has been used the next poll gets 400 `expired_token`; only SHA-256 hashes of the tokens are stored
+
+#### Scenario: The answer to an approved code is lost
+
+- **WHEN** the server answered 200 and the device, which never got that answer (a timeout, a dropped connection), polls the same code again before it expires, once or more often (test `scripts/test-v2.mjs` "device: a poll whose answer was lost ...")
+- **THEN** it gets the same `device_id` with a new token pair, no second device is made, the pair that never arrived stops working (its refresh token counts as rotated, so presenting it revokes the device) and one `device.pairing_retried` audit row is written each time
+- **AND WHEN** the device has used its access token or refreshed, or is revoked, or the code's 10 minutes are over, **THEN** the poll gets 400 `expired_token`
 
 ### Requirement: Device approval, refresh and revocation
 
@@ -1414,11 +1569,13 @@ workspaces they belong to on `POST /api/v2/device/approve {user_code, workspace_
 signature from the paired key, and revoke a device on `DELETE /api/v2/devices/self` (its own token) or
 `DELETE /api/v2/devices/{id}` (its owner's browser session). Presenting a refresh token that was already rotated SHALL
 revoke the whole device, with one exception for a device whose answer was lost: a retry of the device's latest
-rotation, more than 0 and at most 30 seconds after it, signed anew with a `ts` later than the rotating request's (the
-server keeps that `ts` with the rotated token), while the pair that rotation issued is still unused (its refresh token
-not rotated, its access token never presented: the server records an access token's first use), SHALL delete that
-pair, issue a new one and write a `device.refresh_retried` audit row, leaving the device paired. A byte-identical
-replay of the rotating request, a retry signed no later than it, and a second retry of the same token revoke the
+rotation, signed anew with a `ts` later than the last request accepted for that token (the server keeps that `ts` with
+the rotated token), while the pair issued last is still unused (its refresh token not rotated, its access token never
+presented: the server records an access token's first use), SHALL retire that pair, issue a new one and write a
+`device.refresh_retried` audit row, leaving the device paired. It holds however long after the rotation the retry comes
+(a computer closed on the lost answer retries when it is opened) and however often an answer is lost, until the token
+itself expires (401, revoking nothing). The refresh token of a retired pair counts as rotated, so presenting it
+revokes the device. A byte-identical replay of an accepted request and a retry signed no later than it revoke the
 device. A refresh whose signature is valid but whose `ts` is more
 than 5 minutes off the server's clock SHALL be answered 400 `clock_skew` with the message `This device's clock is <n>
 minutes ahead of|behind the server's` and `server_time`, rotating nothing and leaving the device paired (the window
@@ -1439,13 +1596,13 @@ its sessions that is not stopped: close its open spending period, clear its gove
 
 #### Scenario: Refresh token reuse
 
-- **WHEN** a device presents, with a valid signature, a refresh token that was already rotated, outside the retry grace (a second retry of its latest rotation, a retry more than 30 seconds after it, a byte-identical replay of the rotating request or a retry signed no later than it, or a token whose new refresh or access token was already used: `scripts/test-v2.mjs` "refresh (LIM-2441 H7a): a byte-identical replay ...")
+- **WHEN** a device presents, with a valid signature, a refresh token that was already rotated, and it is not a retry as below (a byte-identical replay of the rotating request or a retry signed no later than it, a token whose new refresh or access token was already used, or the refresh token of a pair that a retry replaced: `scripts/test-v2.mjs` "refresh (LIM-2441 H7a): a byte-identical replay ...")
 - **THEN** the server responds 401 `invalid_grant` and revokes the whole device; a bad signature, an expired token or a revoked device also get 401 `invalid_grant`, a correctly signed refresh of the revoked device with `reason` `refresh_reuse`, a badly signed one with no `reason`, and an unknown device id with `reason` `unknown_device` (`scripts/test-v2.mjs` "refresh: reusing an old refresh token revokes the device ...")
 
 #### Scenario: Retrying a refresh whose answer was lost
 
-- **WHEN** a device presents again within 30 seconds the refresh token it just rotated, signed anew with a later `ts`, and neither token of the pair that rotation issued has been used
-- **THEN** the server responds 200 with a new pair, the unused pair's access and refresh tokens are dead (the refresh one gets 401 `invalid_grant` without revoking), the device stays paired and one `device.refresh_retried` audit row is written (`scripts/test-v2.mjs` "refresh (LIM-2441 H7a): retrying the latest rotation within 30 s ...", "refresh (LIM-2441 H7a): outside the grace, reuse still revokes ...")
+- **WHEN** a device presents again, a second or a day later, the refresh token it rotated last, signed anew with a later `ts`, and neither token of the newest pair has been used
+- **THEN** the server responds 200 with a new pair, the unused pair's access token is dead, the device stays paired and one `device.refresh_retried` audit row is written for each retry (`scripts/test-v2.mjs` "refresh (LIM-2441 H7a): retrying the latest rotation while its new pair is unused ...", "refresh (LIM-2441 H7a): a retry a day after the rotation ...", "refresh (LIM-2441 H7a): any other reuse still revokes ...")
 
 #### Scenario: A device clock that is off
 
@@ -1516,18 +1673,27 @@ is off` and `server_time`.
 
 #### Scenario: Stopping a session that had ended
 
-- **WHEN** a member's session ends `member_removed` when they are removed, they are let back in and their device is given the workspace again, and they stop sharing the session on the web (the Sessions tab's **Stop sharing for good**, `interface` "Workspace Sessions tab") (`scripts/test-v2.mjs` "sessions (E2E-AGENT cycle 6): a person who stops sharing on the web a session that had ended member_removed ..." and "W8 (ui): ...")
+- **WHEN** a member's session ends `member_removed` when they are removed, they are let back in and their device is given the workspace again, and they stop sharing the session on the web (the Agents page's **Stop sharing for good**, `interface` "Agents page") (`scripts/test-v2.mjs` "sessions (E2E-AGENT cycle 6): a person who stops sharing on the web a session that had ended member_removed ..." and "W8 (ui): ...")
 - **THEN** the session is `stopped` with no `ended_reason`, its device's usage is refused 409 `sharing_stopped` with `ended_reason: null`, and its device's `PUT` is 409 `sharing_stopped`
 
 #### Scenario: Session list
 
 - **WHEN** a member calls `GET .../sessions`
-- **THEN** `mine` lists their own sessions in full (state, `ended_reason`, current spending period with its origin and goal, governing goal, stop status, conflicts and token totals, and `device`: the machine that shared it as `{id, name, signed_out, has_workspace}`, whether it signed out of Align and whether it has this workspace now, or null when no device is left, so the Sessions tab can say how to share an ended session again). If there is no current spending period, `last_epoch` is `{origin}` from the most recent spending period if there is one, and is null otherwise. `all` is null except for workspace owners, for whom it lists every non-stopped session's key, alias, owner, harness, `started_at`, state, `origin` of the current or most recent closed spending period and `origin_scope` ("current", "last", or null when no spending period exists), and stop status, never the binding's goal or directive, the session's title or usage (`scripts/test-v2.mjs` "W3: the owner's list of everyone's sessions carries each session's started_at ...")
+- **THEN** `mine` lists their own sessions in full (state, `ended_reason`, current spending period with its origin and goal, governing goal, stop status, conflicts and token totals, and `device`: the machine that shared it as `{id, name, signed_out, has_workspace}`, whether it signed out of Align and whether it has this workspace now, or null when no device is left, so the Agents page can say how to share an ended session again). If there is no current spending period, `last_epoch` is `{origin}` from the most recent spending period if there is one, and is null otherwise. `all` is null except for workspace owners, for whom it lists every non-stopped session's key, alias, owner, harness, `started_at`, state, `origin` of the current or most recent closed spending period and `origin_scope` ("current", "last", or null when no spending period exists), and stop status, never the binding's goal or directive, the session's title or usage (`scripts/test-v2.mjs` "W3: the owner's list of everyone's sessions carries each session's started_at ...")
 
 #### Scenario: A long session list
 
 - **WHEN** a person calls `GET .../sessions?limit=2` with three sessions of their own shared (`scripts/test-server-load.mjs`, "the session list can be cut to the newest, and says how many there are")
-- **THEN** `mine` is the newest two by `started_at` and `mine_total` is 3; for a workspace owner `all` is cut the same way with `all_total`, which is null when `all` is null. Without `limit` both lists are complete, and a `limit` that is not a whole number from 1 is 400. The Sessions tab asks for the newest 200 and, when there are more, says "Showing the newest 200 of <n> sessions." with a Show more button
+- **THEN** `mine` is the newest two by `started_at` and `mine_total` is 3; for a workspace owner `all` is cut the same way with `all_total`, which is null when `all` is null. Without `limit` both lists are complete, and a `limit` that is not a whole number from 1 is 400
+
+### Requirement: The Agents page's list
+
+`GET /api/v2/workspaces/{ws}/agents` (browser session) SHALL return the sessions of `GET .../sessions` that the caller may see, the one last heard from first, for the web's Agents page (`interface` "Agents page"): their own, and for a workspace owner everyone's non-stopped ones. Each row SHALL have its person, app and folder, its goal (`{id: null, title: null, private: true}` for one the caller can't read) and how it was chosen, the goal version it has and how far the newest one got, when Align last heard from it, whether that is within 15 minutes, how far the goal's hold got to it, its latest stop or resume with who and why, and whether its app lets Align block a tool. A row of the caller's own SHALL also have what `mine` says about it; another person's SHALL never have a title, usage, earlier goals or a budget. `q`, `person`, `goal` (an id or `none`), `app` and `state` narrow the list, `limit` (1 to 500, default 50) cuts it, and the sessions not heard from in a day are counted in `older_total` and listed only with `older` (0 to 500, default 0). An unknown `state`, or a number outside its range, SHALL be 400.
+
+#### Scenario: Who sees which rows
+
+- **WHEN** a workspace owner, a member and a viewer read the list while a member runs an agent on their own private goal (`scripts/test-agents-pages.mjs`, part "which agent is which")
+- **THEN** the owner gets everyone's rows, with the private goal unnamed and without titles or usage; the member and the viewer get only their own
 
 ### Requirement: Session owners can read earlier bindings
 
@@ -1548,7 +1714,11 @@ The server SHALL let the sharing device open a binding spending period on `POST 
 starts_at, root_turn?, cause, origin?}`, closing the previous spending period at `starts_at`, only toward a goal the person has authority
 to bind (as defined in `goals-and-proposals`). A `starts_at` more than 5 minutes ahead of the server's clock SHALL be
 answered 400 `clock_skew` (`starts_at is <n> minutes ahead of the server's clock; this device's clock is off`, with
-`server_time`), never a bare `bad_request`. A session whose stored `started_at` lies in the future on the server's clock
+`server_time`), never a bare `bad_request`. The device SHALL say which version of the goal the session's agent has been
+given so far (`in_context`, null for none). The period SHALL then record that version, and when it is not the goal's
+current one the server SHALL send the session the current one (a `goal_version` directive), and no page SHALL say that the
+agent has it before the receipt says so. A device that does not say it (an older CLI) gets the goal's current version. A
+session whose stored `started_at` lies in the future on the server's clock
 (it came from a device clock that ran ahead) SHALL take a spending period that starts before it, and that spending period SHALL move the
 session's `started_at` back to its own `starts_at` in the same transaction, so a corrected clock need not wait for real
 time to catch up.
@@ -1557,6 +1727,11 @@ time to catch up.
 
 - **WHEN** a device POSTs `{epoch_id:"ep_…", goal_id|null, starts_at, cause:"manual"|"directive:<dir id>"}`
 - **THEN** the response is `{epoch_id, goal_id, goal_version_at_start, starts_at, ends_at:null, origin}` and the previous spending period ends at `starts_at`; the session becomes `shared` again if it was suspended
+
+#### Scenario: A session shared before its agent was told the goal
+
+- **WHEN** a session is shared from a terminal toward a goal at version 2 and its agent has been given nothing yet (`in_context: null`), or version 1 (tests `version-told`; `scripts/test-agent-live.mjs` "version: a session shared from a terminal ...")
+- **THEN** the goal page does not count it among the agents that have version 2, the session's next prompt tells it version 2, and after that receipt the page does
 
 #### Scenario: Spending period refusals
 
@@ -1670,7 +1845,7 @@ the caller may not see.
 #### Scenario: Spend by goal
 
 - **WHEN** a member requests spend by goal
-- **THEN** the response is `{by, from, to, note, total, unallocated, unpriced_requests, rows}`, `note` says costs are list-price estimates, not a bill, usage in spending periods without a goal is `unallocated`, and usage on goals the caller cannot read is one `Private goals` row
+- **THEN** the response is `{by, from, to, note, total, unallocated, unpriced_requests, rows}`, `note` says costs are list-price estimates, not a bill, usage in spending periods without a goal is `unallocated`, and usage on goals the caller cannot read is one `Goals you can't see` row
 
 #### Scenario: Spend by team and session
 
@@ -1680,7 +1855,7 @@ the caller may not see.
 #### Scenario: A readable goal's spend by origin
 
 - **WHEN** a member requests `by=goal`
-- **THEN** each readable goal row includes `by_origin` with `{origin, rolled_up, requests, est_list_usd_micros, unpriced_requests}` for each group of usage. Live usage uses the origin of the spending period it was uploaded with, including null. Older rolled-up days give one group per goal with `origin: null` and `rolled_up: true`. Each split sums to its goal row. `Private goals` carries only the existing totals and never gives an origin split.
+- **THEN** each readable goal row includes `by_origin` with `{origin, rolled_up, requests, est_list_usd_micros, unpriced_requests}` for each group of usage. Live usage uses the origin of the spending period it was uploaded with, including null. Older rolled-up days give one group per goal with `origin: null` and `rolled_up: true`. Each split sums to its goal row. `Goals you can't see` carries only the existing totals and never gives an origin split.
 
 #### Scenario: Rolled-up spend
 
@@ -1692,7 +1867,7 @@ Align SHALL offer no per-person spend view. Team totals can reveal one person's 
 ### Requirement: Monthly team spend CSV
 
 The server SHALL export one UTC calendar month through browser-only `GET /api/v2/workspaces/{ws}/spend/export?month=YYYY-MM`. It SHALL use the shared month validator, require exactly one month from 0001-01 through 9999-12, preserve request timestamps in the half-open month and retained UTC-day totals, and return a UTF-8 CSV attachment named `align-spend-YYYY-MM.csv` with `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`.
-The first rows SHALL give the estimate disclaimer, UTC month and UTC generation time, then a blank row and columns `month`, `team`, `requests`, `estimated_list_cost_usd`, `unpriced_requests`, `input`, `output`, `cache_read`, `cache_write_5m`, `cache_write_1h`, `cache_write_unsplit`. Costs SHALL use six decimal places. The CSV SHALL contain exactly the on-screen team report's data rows and numeric amounts for that reader and month, as required by `budgets.md`, "Monthly CSV and spend table visibility parity". Hidden goal spend SHALL remain in its single unnamed `Private goals` row. All no-goal usage SHALL remain together in `Not bound to a goal`, without named home-team subtotals. The separate team budget, burn, forecast, no-goal subtotal and budget history SHALL remain readable only by team members and workspace owners. `Goals without a team` SHALL appear only when the table has that row. `Not bound to a goal` and `Total` SHALL always exist, including as zero rows. `Total` SHALL equal all preceding data rows for every numeric column. The on-screen report SHALL preserve its existing behavior and totals.
+The first rows SHALL give the estimate disclaimer, UTC month and UTC generation time, then a blank row and columns `month`, `team`, `requests`, `estimated_list_cost_usd`, `unpriced_requests`, `input`, `output`, `cache_read`, `cache_write_5m`, `cache_write_1h`, `cache_write_unsplit`. Costs SHALL use six decimal places. The CSV SHALL contain exactly the on-screen team report's data rows and numeric amounts for that reader and month, as required by `budgets.md`, "Monthly CSV and spend table visibility parity". Hidden goal spend SHALL remain in its single unnamed `Goals you can't see` row. All no-goal usage SHALL remain together in `Work with no goal`, without named home-team subtotals. The separate team budget, burn, forecast, no-goal subtotal and budget history SHALL remain readable only by team members and workspace owners. `Goals without a team` SHALL appear only when the table has that row. `Work with no goal` and `Total` SHALL always exist, including as zero rows. `Total` SHALL equal all preceding data rows for every numeric column. The on-screen report SHALL preserve its existing behavior and totals.
 
 #### Scenario: Monthly team spend CSV
 
@@ -1711,7 +1886,7 @@ The first rows SHALL give the estimate disclaimer, UTC month and UTC generation 
 
 #### Scenario: Download from Spend on a phone
 
-- **WHEN** a member or viewer opens the Spend tab and selects a month in the labelled `Export month (UTC)` control, initially the current UTC month
+- **WHEN** a member or viewer opens Spend, presses **Download a month by team** and selects a month in the labelled `Export month (UTC)` control, initially the current UTC month
 - **THEN** `Download team CSV` downloads that month's team report regardless of the screen's group choice, says amounts are estimates at list price and not a bill, shows a failed download as an alert on the page, and has controls at least 44 px tall with no sideways scrolling at 390 px
 
 ### Requirement: Agent time against targets
@@ -1726,7 +1901,7 @@ rows, note}`, where each row is `{kind, goal, fresh_tokens, share, target_share,
 unpriced_requests, sessions}`: one `goal` row per goal the caller can read that had usage or is active with a target
 (its `share` of the total in percent to one decimal, its target while active, and `gap` = share minus target, to one
 decimal, `null` without a target; the goals feed sends devices this same gap for the trailing 7 days as
-`allocation.gap_7d`, so the Spend tab's pill and the agents' steering agree on 10 points), one unnamed `private` row for goals the caller cannot read (no target shown), and one `unallocated`
+`allocation.gap_7d`, so Spend's pill and the reminders to agents agree on 10 points), one unnamed `private` row for goals the caller cannot read (no target shown), and one `unallocated`
 row for usage bound to no goal, so that the rows' fresh tokens add up to the total. `weekly` holds the last `weeks`
 calendar weeks (default 6, 1 to 26; weeks start Monday 00:00 UTC), oldest first, each `{week_start,
 total_fresh_tokens, rows:[{kind, goal, share, target_share}]}`; `steering` is `{steering, total, days:[{day, n}]}`, the
@@ -1852,7 +2027,8 @@ The server SHALL let workspace owners import asks on `POST /api/v2/workspaces/{w
 `owner_only`, viewers 403 `read_only`), at most 60 a call, each an ask as in "Asks between teams" plus an optional
 `state` (`open`, `accepted`, `done` or `declined`, recorded as decided by the importer) and up to 10 earlier `mentions`,
 naming its team by `team_id` or, since people write imports by hand, by `team` (a team's name in the workspace, matched
-without regard to case; 400 when no team, or more than one, has that name), all validated before anything is stored
+without regard to case; an archived team counts only when no other team has the name, and is then 409 `team_archived`; 400
+when no team, or more than one, has it), all validated before anything is stored
 (400 naming the item); it SHALL append and merge, never replace: an item whose
 team, text (ignoring case and runs of spaces) and source date equal an existing ask changes nothing, one whose team and
 text match an open or accepted ask with another date becomes a mention of it, and anything else is created, within the
@@ -1976,6 +2152,17 @@ markers deleted sessions leave ("Shared session ownership") 13 months after the 
 (`deleted_session_markers_deleted`); a goal hold has no
 expiry and ends only when it is released. Stamps (which goal version a commit was made under) SHALL be deleted in the
 same transaction as their session: by this job 13 months after it ended, or when its person deletes its shared history.
+
+Deleting an account, a session's shared history or a member's sessions, purging a workspace, and every step of this job
+that deleted something SHALL overwrite the freed SQLite content and trigger the truncating checkpoint that excerpts use
+("Deliberate excerpts with named readers"), with the same retries, so the values are in neither the database file nor its
+log.
+
+#### Scenario: A deleted account leaves no copy in the database files
+
+- **WHEN** a person deletes their account, or a session's shared history, on a running server (`scripts/test-v2.mjs`
+  "deleted data leaves the database files ...")
+- **THEN** their email, name and id, or the session's key, are in no byte of `align.sqlite` or `align.sqlite-wal`
 
 #### Scenario: Deleted workspaces
 
@@ -2319,6 +2506,8 @@ excerpts.
 - app/api/v2/account/passkey-prompt/route.ts
 - app/api/v2/account/sign-out-everywhere/route.ts
 - app/api/v2/workspaces/[ws]/sessions/route.ts
+- app/api/v2/workspaces/[ws]/agents/route.ts
+- lib/v2/agents.ts
 - app/api/v2/workspaces/[ws]/sessions/[key]/route.ts
 - app/api/v2/workspaces/[ws]/sessions/[key]/epochs/route.ts
 - app/api/v2/workspaces/[ws]/sessions/[key]/usage/route.ts

@@ -1,6 +1,6 @@
 import Link from "next/link";
 
-// Decision, work and record, one click each (LIM-2472 direction 9b5b870f: "From any decision: one click to the work on
+// Decision, work and history, one click each (LIM-2472 direction 9b5b870f: "From any decision: one click to the work on
 // that goal, one click back, one click to its record"). The same links in the review, on Work's evidence panel and in the
 // record, so the three never name or style the way between them differently. `here` leaves out the page you're on.
 //   Review         /app/w/<ws>/record?cr=<id>        (the review leads that page; needs a change request)
@@ -18,10 +18,10 @@ export function DecisionLinks({ ws, goalId, crId, here, className = "" }: { ws: 
   const links: { place: DecisionPlace; href: string; label: string }[] = [
     ...(crId ? [{ place: "review" as const, href: `/app/w/${ws}/record?cr=${crId}`, label: "Review" }] : []),
     { place: "work", href: `/app/w/${ws}/work?goal=${goalId}${crId ? `&cr=${crId}` : ""}`, label: "Work on this goal" },
-    { place: "record", href: crId ? `/app/w/${ws}/record?cr=${crId}#record` : `/app/w/${ws}/record?goal=${goalId}`, label: "Record" },
+    { place: "record", href: crId ? `/app/w/${ws}/record?cr=${crId}#record` : `/app/w/${ws}/record?goal=${goalId}`, label: "History" },
   ];
   return (
-    <nav aria-label="Decision, work and record" data-decision-links className={`flex flex-wrap items-center gap-x-4 ${className}`}>
+    <nav aria-label="Decision, work and history" data-decision-links className={`flex flex-wrap items-center gap-x-4 ${className}`}>
       {links
         .filter((l) => l.place !== here)
         .map((l) => (

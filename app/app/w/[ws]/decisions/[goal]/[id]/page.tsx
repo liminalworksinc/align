@@ -4,7 +4,7 @@ import { inWorkspace, requireUser } from "../../../../../_ui/server";
 import { NotInWorkspace } from "../../../../../_ui/missing";
 import DecisionPage from "./view";
 
-export const metadata: Metadata = { title: "Decision" };
+export const metadata: Metadata = { title: "Proposal" };
 
 export default function Page({ params }: PageProps<"/app/w/[ws]/decisions/[goal]/[id]">) {
   return (

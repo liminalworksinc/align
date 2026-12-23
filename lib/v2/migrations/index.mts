@@ -7,8 +7,9 @@ import { MIGRATION_41 } from "./m41.mts";
 import { MIGRATION_42 } from "./m42.mts";
 import { MIGRATION_43 } from "./m43.mts";
 import { MIGRATION_44 } from "./m44.mts";
+import { MIGRATION_45 } from "./m45.mts";
 
-// All forward-only domain schema migrations (PRAGMA user_version 1..44).
+// All forward-only domain schema migrations (PRAGMA user_version 1..45).
 export const MIGRATIONS: string[] = [
   ...MIGRATIONS_01_15,
   ...MIGRATIONS_16_30,
@@ -19,4 +20,5 @@ export const MIGRATIONS: string[] = [
   MIGRATION_42,
   MIGRATION_43,
   MIGRATION_44,
+  MIGRATION_45,
 ];

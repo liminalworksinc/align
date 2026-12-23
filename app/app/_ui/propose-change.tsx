@@ -1,11 +1,11 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import { api, ApiError, Btn, Err, Field, Input, Loading, Select, TextArea, useAction, useApi } from "./kit";
-import { LimitEditor, MeasuresEditor, limitsDraft, limitsOut, measuresDraft, measuresOut, sameLimits, type LimitDraft, type MeasureDraft } from "./goalform";
+import { api, ApiError, Btn, Err, Field, Input, Loading, Select, TextArea, useAction, useApi, when } from "./kit";
+import { LimitEditor, MeasuresEditor, focusFirstError, limitsDraft, limitsOut, measuresDraft, measuresOut, missingMeasureLabel, sameLimits, type LimitDraft, type MeasureDraft } from "./goalform";
 import { DraftPrecedents } from "./precedents";
 import type { ChangeFields, ChangeRequest, Goal } from "./types";
-import { counterSameAsBase, counterSameAsRequest, dependsOnFull, hiddenGoals, limitChanged } from "@/lib/v2/change-words.mts";
-import { isBlankText } from "@/lib/v2/text-core.mts";
+import { changesOnto, counterSameAsBase, counterSameAsRequest, dependsOnFull, hiddenGoals, limitChanged } from "@/lib/v2/change-words.mts";
+import { goalList, inline, isBlankText } from "@/lib/v2/text-core.mts";
 
 const sameMeasures = (a: { id?: string; text: string; target: string | null }[], b: Goal["measures"]) =>
   JSON.stringify(a.map((m) => [m.id ?? null, m.text, m.target ?? null])) === JSON.stringify(b.map((m) => [m.id, m.text, m.target ?? null]));
@@ -44,6 +44,7 @@ export function ChangesForm({
   requesterName,
   noteLabel,
   noteRequired,
+  startNote = "",
   withCondition = false,
   showDraftPrecedents = false,
   sendLabel,
@@ -65,6 +66,7 @@ export function ChangesForm({
   requesterName?: string;
   noteLabel: string;
   noteRequired: boolean;
+  startNote?: string;
   withCondition?: boolean;
   showDraftPrecedents?: boolean;
   sendLabel: string;
@@ -76,13 +78,14 @@ export function ChangesForm({
   const [title, setTitle] = useState(start.title ?? goal.title);
   const [status, setStatus] = useState<Goal["status"]>(start.status ?? goal.status);
   const [measures, setMeasures] = useState<MeasureDraft[]>(measuresDraft({ ...goal, measures: start.measures ?? goal.measures }));
+  const [missingLabel, setMissingLabel] = useState(false);
   // A dependency the request has that now depends on this goal would close a loop, which the server refuses (409 cycle):
   // the counter form leaves it unticked and unoffered, and says so (C6-1). A goal's own dependencies never loop.
   const [looped] = useState<string[]>(() => (start.depends_on ?? []).filter((id) => loops?.includes(id)));
   const [startDeps] = useState<string[]>(() => (start.depends_on ?? goal.depends_on ?? []).filter((id) => !looped.includes(id)));
   const [deps, setDeps] = useState<string[]>(startDeps);
   const [limits, setLimits] = useState<LimitDraft[]>(limitsDraft(start.limits ?? goal.limits ?? []));
-  const [note, setNote] = useState("");
+  const [note, setNote] = useState(startNote);
   const [condition, setCondition] = useState("");
   const listed = feed.data?.goals.filter((g) => g.id !== goal.id && (g.status === "active" || deps.includes(g.id))) ?? [];
   const offered = (id: string) => !choices || choices.includes(id) || startDeps.includes(id);
@@ -112,13 +115,18 @@ export function ChangesForm({
     <form
       onSubmit={(e) => {
         e.preventDefault();
+        if (measures.some(missingMeasureLabel)) {
+          setMissingLabel(true);
+          focusFirstError(e.currentTarget);
+          return;
+        }
         onSend(changes, note.trim(), condition.trim());
       }}
     >
       <Field label="Goal">
         <Input value={title} onChange={(e) => setTitle(e.target.value)} maxLength={300} required />
       </Field>
-      <MeasuresEditor value={measures} onChange={setMeasures} liveMeasures={goal.measures} />
+      <MeasuresEditor value={measures} onChange={setMeasures} liveMeasures={goal.measures} showLabelErrors={missingLabel} />
       <LimitEditor value={limits} onChange={setLimits} />
       <Field label="Status">
         <Select value={status} onChange={(e) => setStatus(e.target.value as Goal["status"])}>
@@ -164,8 +172,8 @@ export function ChangesForm({
           {looped.length > 0 && feed.data && (
             <p className="text-[14px] text-zinc-500" data-deps-loop-dropped>
               {looped.length === 1
-                ? `The request's dependency on ${titleOf(looped[0])} is left out: it already depends on this goal`
-                : `The request's dependencies on ${looped.map(titleOf).join(", ")} are left out: they already depend on this goal`}
+                ? `The proposal's dependency on ${titleOf(looped[0])} is left out: it already depends on this goal`
+                : `The proposal's dependencies on ${looped.map(titleOf).join(", ")} are left out: they already depend on this goal`}
               , so keeping {them(looped.length)} would make a loop.
             </p>
           )}
@@ -182,7 +190,7 @@ export function ChangesForm({
       )}
       {nothingLeft && feed.data && (
         <p className="mb-2 text-[15px] text-zinc-700" data-counter-nothing-left>
-          Without {looped.length === 1 ? `its dependency on ${titleOf(looped[0])}` : "the dependencies that would make a loop"}, this request changes nothing, so there is nothing left to
+          Without {looped.length === 1 ? `its dependency on ${titleOf(looped[0])}` : "the dependencies that would make a loop"}, this proposal changes nothing, so there is nothing left to
           suggest. To close it, choose <strong>Decline</strong> above{requesterName ? ` (or ${requesterName} can withdraw it)` : ""}; to suggest something else, change a field
           here.
         </p>
@@ -206,13 +214,15 @@ export function ChangesForm({
   );
 }
 
-/** "Full change form" on a goal detail page: for a member who can read an active goal but doesn't own it. */
+/** "Full change form" on a goal detail page: for a member who can read an active goal but doesn't own it. `again`: this
+ *  person's own closed proposal, whose changes and reason the form opens with. */
 export function ProposeChange({
   ws,
   goal,
   choices = null,
   loops = null,
   hiddenDeps = 0,
+  again = null,
   onDone,
 }: {
   ws: string;
@@ -220,9 +230,16 @@ export function ProposeChange({
   choices?: string[] | null;
   loops?: string[] | null;
   hiddenDeps?: number;
-  onDone: () => void;
+  again?: ChangeRequest | null;
+  /** Sent: the new proposal's id. */
+  onDone: (id: string) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(!!again);
+  // What opened the form is gone by then (its own button, or a link on another page), so the focus goes to the form.
+  const box = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (open) box.current?.focus();
+  }, [open]);
   const [error, setError] = useState<{ code: string; message: string } | null>(null);
   const act = useAction();
   if (!open)
@@ -231,8 +248,18 @@ export function ProposeChange({
         Full change form
       </Btn>
     );
+  const { changes: start, gone } = again ? changesOnto<ChangeFields>(again.diff, goal) : { changes: {}, gone: [] };
+  const left = (Object.keys(start) as (keyof ChangeFields)[]).some((k) => !sameField(k, start[k], goal[k]));
   return (
-    <div className="rounded-[12px] border border-zinc-300 p-4">
+    <div ref={box} tabIndex={-1} role="group" aria-label={again ? "Propose again" : "Propose a change"} className="rounded-[12px] border border-zinc-300 p-4 focus:outline-none" data-propose-change={again ? "again" : "new"}>
+      {again && (
+        <p className="mb-3 text-[15px] font-medium text-(--text-1)" data-propose-again-from={again.id}>
+          Filled in from your proposal of {when(again.created_at)}
+          {again.base_version !== goal.version ? `, written for version ${again.base_version}. This is version ${goal.version} with your changes in it` : ""}.
+          {gone.length > 0 && ` ${goalList(gone.map((t) => `“${inline(t)}”`), 0).join("")} ${gone.length === 1 ? "is no longer on this goal, so your change to it is" : "are no longer on this goal, so your changes to them are"} left out.`}
+          {left ? " It goes out as a new proposal." : gone.length ? " Nothing else it asked for is left to change." : " The goal already says what you asked for, so there is nothing to send."}
+        </p>
+      )}
       <p className="mb-3 text-[15px] text-zinc-600">
         Edit what should change. The goal&apos;s owner or a lead of its team decides. Once approved and launched it becomes version {goal.version + 1}; agents switch at launch.
       </p>
@@ -240,7 +267,8 @@ export function ProposeChange({
         key={goal.version}
         ws={ws}
         goal={goal}
-        start={{}}
+        start={start}
+        startNote={again?.reason}
         choices={choices}
         loops={loops}
         hiddenDeps={hiddenDeps}
@@ -253,9 +281,9 @@ export function ProposeChange({
           setError(null);
           void act.run(async () => {
             try {
-              await api(`/api/v2/workspaces/${ws}/goals/${goal.id}/change-requests`, { body: { base_version: goal.version, changes, reason } });
+              const { id } = await api<ChangeRequest>(`/api/v2/workspaces/${ws}/goals/${goal.id}/change-requests`, { body: { base_version: goal.version, changes, reason } });
               setOpen(false);
-              onDone();
+              onDone(id);
             } catch (e) {
               if (e instanceof ApiError) setError({ code: e.code, message: e.message });
               else throw e;
@@ -266,7 +294,7 @@ export function ProposeChange({
       {error?.code === "stale_version" && <Err>{error.message}</Err>}
       {error?.code === "already_open" && (
         <Err>
-          You already have an open change request on this goal. <a href="#change-requests" className="underline">See it below.</a>
+          You already have an open proposal on this goal. <a href="#change-requests" className="underline">See it below.</a>
         </Err>
       )}
       {error && error.code !== "stale_version" && error.code !== "already_open" && <Err>{error.message}</Err>}

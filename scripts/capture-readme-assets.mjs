@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Automated README screenshot capture script using puppeteer-core.
 // Connects to a running local Align server, captures crisp 2x dark & light PNGs
-// for the landing preview, Northstar proposals, and Teammate Inbox into docs/assets/.
+// for the landing preview, Northstar proposals, and Teammate requests into docs/assets/.
 
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";

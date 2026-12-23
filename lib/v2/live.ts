@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { openGoals } from "./agents";
 import { listAlignments } from "./alignments";
 import { listAsksFrom, storedAsks } from "./asks";
 import { listChangeRequests } from "./changes";
@@ -8,9 +9,11 @@ import { goalsFeed, visibleGoals } from "./goals";
 import { workspaceHome } from "./home";
 import { webAuth } from "./http";
 import { sha256hex } from "./ids";
+import { heardSessions, reachOf, type HeardSession, type Reach } from "./plan-reach";
 import type { PolicyPrincipal } from "./policy";
 import { questionsFor } from "./questions";
-import { everyonesSessions, FUTURE_SKEW_MS, mySessions } from "./sessions";
+import { confirmedHold, holdsOf, listHolds } from "./requests";
+import { everyonesSessions, mySessions } from "./sessions";
 import { enter } from "./workspaces";
 
 // The live workspace (LIM-2503): one Server-Sent Events stream per workspace and tab, GET
@@ -18,7 +21,7 @@ import { enter } from "./workspaces";
 //
 // What a stream says is computed from the reader's own reads, never from the write that caused it: after a write to the
 // workspace (lib/v2/db.ts touchWs, at COMMIT), each open stream reads its reader's views again (the Home, the change
-// requests, the goals feed, the sessions, the alignments, the asks, and presence below) and sends `change` with the
+// requests, the goals feed, the sessions, the alignments, the asks, the holds, and presence below) and sends `change` with the
 // names of the views that differ for that reader. So a stream carries no content of its own and tells a reader only what
 // their own reads would show them a moment later: a change they can't read moves none of their views and sends nothing.
 // Another workspace's writes never reach the stream at all (the listeners are per workspace).
@@ -27,6 +30,8 @@ import { enter } from "./workspaces";
 // no reader can count writes they can't see (audit M1, LIM-2503). The server keeps, per reader, which views it sent
 // under each of their last few ids; a browser that reconnects sends its last one back as Last-Event-ID and is told the
 // views that moved since, or `resync` (read everything again) when that id is unknown (a restart, or long ago).
+// A page's first stream has no id and is told no views: it opens after the page's own reads, and the server can't know
+// what those returned, so the page reads its views once more then (app/app/_ui/live.ts).
 // Keep-alive: a comment every 15 s (proxies drop idle connections). Every 30 s the stream checks the sign-in and
 // membership again and reads the views again, so a missed write costs at most 30 s, and a person signed out or removed
 // gets `gone` and the stream ends.
@@ -50,8 +55,6 @@ const SETTLE_MS = 60;
 /** How long rows read for one stream may answer the others while the database stays unchanged: the presence window moves
  *  with the clock, so not for long. */
 const SHARED_MS = 2000;
-/** Presence: a session counts as "now" when Align heard from it (shared, bound, usage, a receipt, activity) this recently. */
-export const PRESENCE_WINDOW_MS = 15 * 60_000;
 /** Ids remembered per reader for resume, and readers remembered (least recently used dropped first). */
 const SENT_PER_READER = 16;
 const SENT_READERS = 5000;
@@ -64,7 +67,7 @@ export const streamsTotal = () => envInt("ALIGN_LIVE_STREAMS_TOTAL", 200);
 /** An event id: random, opaque, never derived from a counter. */
 const newEventId = () => randomBytes(12).toString("base64url");
 
-export const LIVE_VIEWS = ["home", "changes", "goals", "sessions", "alignments", "asks", "questions", "presence"] as const;
+export const LIVE_VIEWS = ["home", "changes", "goals", "sessions", "alignments", "asks", "questions", "presence", "holds", "record"] as const;
 export type LiveView = (typeof LIVE_VIEWS)[number];
 
 interface LiveState {
@@ -96,52 +99,31 @@ type Delivery = "sent" | "received" | "applied" | "enforced";
 /** One of the reader's OWN sessions on a goal, in full: never its key or title; `id` is a stand-in for animation. */
 export interface PresenceSession {
   id: string;
-  /** working: shared, bound to this goal, not stopped, its goal not held. paused: its agent is stopped, its sharing is
-   *  suspended, or its goal is held. */
+  /** working: shared, bound to this goal, not stopped or on hold. paused: its agent is stopped, its sharing is
+   *  suspended, or its computer confirmed the hold on its goal. */
   state: "working" | "paused";
   /** The newest directive Align sent it and how far it got: sent (no receipt yet), received, applied or enforced. */
   directive: { kind: string; at: string; delivery: Delivery } | null;
+  /** The goal version its agent has in context (null: none recorded), and how far the goal's version now got to it. */
+  version: number | null;
+  reach: Reach;
 }
-/** Presence on one goal: how many sessions are working toward it and paused (everyone's, as counts), and the reader's own
- *  sessions among them in full. Nothing about another person's session but that it counts. */
+/** Presence on one goal: how many sessions are working toward it and paused (everyone's, as counts), which version of the
+ *  goal they have (counts too), and the reader's own sessions among them in full. Nothing about another person's session
+ *  but that it counts. */
 export interface GoalPresence {
   goal_id: string;
   working: number;
   paused: number;
+  /** The goal is on hold: the paused ones have the hold, the others work on until their computer confirms it. */
+  on_hold: boolean;
+  /** Of these sessions, how many don't have the goal's version now in context but do have it on their computer: a computer
+   *  that confirms a launch moves this, so the page of the person who launched it can say so. */
+  received: number;
+  /** The goal's version now, how many of these sessions have it in context, and what the others have (newest first;
+   *  null: no version recorded). */
+  plan: { version: number; have: number; older: { version: number | null; sessions: number }[] };
   mine: PresenceSession[];
-}
-
-interface HeardSession {
-  session_key: string;
-  user_id: string;
-  goal_id: string;
-  state: string;
-  agent_stopped: number;
-}
-
-/** The workspace's shared sessions with a goal now that Align heard from in the last PRESENCE_WINDOW_MS: what presence
- *  is counted from, before any reader's view of it (it names sessions and goals a reader may not see, so it never leaves
- *  this file). Each kind of news is read from its recent end, never as a session's newest row: MAX(ts) for one session
- *  makes SQLite walk the workspace's usage from its newest row back to that session's, once per session. Usage dated in
- *  the future (stored before uploads refused it) is not news. */
-function heardSessions(wsId: string, nowMs: number): HeardSession[] {
-  const since = new Date(nowMs - PRESENCE_WINDOW_MS).toISOString();
-  return all<HeardSession>(
-    `SELECT s.session_key, s.user_id, e.goal_id, s.state, s.agent_stopped
-     FROM v2_sessions s
-     JOIN v2_epochs e ON e.ws_id = s.ws_id AND e.session_key = s.session_key AND e.ends_at IS NULL
-     WHERE s.ws_id = ?1 AND s.state <> 'stopped' AND e.goal_id IS NOT NULL
-       AND (s.updated_at >= ?2 OR e.starts_at >= ?2
-         OR s.session_key IN (SELECT u.session_key FROM v2_usage u WHERE u.ws_id = ?1 AND u.ts >= ?2 AND u.ts <= ?3)
-         OR s.session_key IN (SELECT a.session_key FROM v2_activity a WHERE a.ws_id = ?1 AND a.expires_at >= ?2 AND a.at >= ?2)
-         OR EXISTS (SELECT 1 FROM v2_directive_targets t INDEXED BY v2_directive_targets_key
-                      CROSS JOIN v2_receipts r ON r.directive_id = t.directive_id AND r.session_key = t.session_key
-                    WHERE t.ws_id = s.ws_id AND t.session_key = s.session_key AND r.recorded_at >= ?2))
-     ORDER BY s.started_at, s.session_key`,
-    wsId,
-    since,
-    new Date(nowMs + FUTURE_SKEW_MS).toISOString(),
-  );
 }
 
 /** For each active goal the reader can read: the shared sessions bound to it now (their current epoch), heard from in
@@ -153,8 +135,9 @@ export function presenceFor(pp: PolicyPrincipal, nowMs = Date.now(), heard?: () 
   const goals = visibleGoals(pp).filter((g) => g.status === "active");
   if (!goals.length) return [];
   const readable = new Set(goals.map((g) => g.id));
-  const held = new Set(all<{ goal_id: string }>("SELECT goal_id FROM v2_goal_holds WHERE ws_id = ?", pp.wsId).map((h) => h.goal_id));
   const activeRows = (heard?.() ?? heardSessions(pp.wsId, nowMs)).filter((r) => readable.has(r.goal_id));
+  const worked = new Set(activeRows.map((r) => r.goal_id));
+  const held = new Map([...holdsOf(pp.wsId)].filter(([goal]) => worked.has(goal)).map(([goal, h]) => [goal, confirmedHold(pp.wsId, h)]));
   const myKeys = [...new Set(activeRows.filter((r) => r.user_id === pp.userId).map((r) => r.session_key))];
   const latestBySession = new Map<string, { kind: string; at: string; delivery: Delivery }>();
   const BATCH = 400;
@@ -177,21 +160,34 @@ export function presenceFor(pp: PolicyPrincipal, nowMs = Date.now(), heard?: () 
       latestBySession.set(d.session_key, { kind: d.kind, at: d.created_at, delivery: (d.delivery ?? "sent") as Delivery });
     }
   }
+  const versionNow = new Map(goals.map((g) => [g.id, g.version]));
   const by = new Map<string, GoalPresence>();
   for (const r of activeRows) {
-    const paused = !!r.agent_stopped || r.state === "suspended" || held.has(r.goal_id);
-    const p = by.get(r.goal_id) ?? { goal_id: r.goal_id, working: 0, paused: 0, mine: [] };
+    const paused = !!r.agent_stopped || r.state === "suspended" || !!held.get(r.goal_id)?.has(r.session_key);
+    const now = versionNow.get(r.goal_id)!;
+    const p = by.get(r.goal_id) ?? { goal_id: r.goal_id, working: 0, paused: 0, on_hold: held.has(r.goal_id), received: 0, plan: { version: now, have: 0, older: [] }, mine: [] };
     if (paused) p.paused++;
     else p.working++;
+    const { version, reach } = reachOf(r, now);
+    if (reach === "in_context") p.plan.have++;
+    else {
+      if (reach === "received") p.received++;
+      const same = p.plan.older.find((o) => o.version === version);
+      if (same) same.sessions++;
+      else p.plan.older.push({ version, sessions: 1 });
+    }
     if (r.user_id === pp.userId) {
       p.mine.push({
         id: sha256hex(`${pp.wsId}\0presence\0${r.session_key}`).slice(0, 12),
         state: paused ? "paused" : "working",
         directive: latestBySession.get(r.session_key) ?? null,
+        version,
+        reach,
       });
     }
     by.set(r.goal_id, p);
   }
+  for (const p of by.values()) p.plan.older.sort((a, b) => (b.version ?? 0) - (a.version ?? 0));
   return goals.filter((g) => by.has(g.id)).map((g) => by.get(g.id)!);
 }
 
@@ -233,16 +229,21 @@ function readViews(pp: PolicyPrincipal): Views {
     }
   };
   let presence: GoalPresence[] | null = null;
+  const heard = () => shared(`heard\0${pp.wsId}`, () => heardSessions(pp.wsId, Date.now()));
   const hashes: Record<LiveView, string> = {
     home: h(() => workspaceHome(pp)),
     changes: h(() => listChangeRequests(pp)),
     goals: h(() => goalsFeed(pp).version),
-    sessions: h(() => [mySessions(pp), pp.wsRole === "owner" ? shared(`everyone\0${pp.wsId}`, () => sha256hex(JSON.stringify(everyonesSessions(pp)))) : null]),
+    sessions: h(() => [mySessions(pp), pp.wsRole === "owner" ? shared(`everyone\0${pp.wsId}`, () => sha256hex(JSON.stringify([everyonesSessions(pp), openGoals(pp.wsId)]))) : null]),
     alignments: h(() => listAlignments(pp)),
     // Every ask the reader can read, as the Asks tab lists them (LIM-2516): the Home counts only the ones waiting on them.
     asks: h(() => listAsksFrom(pp, shared(`asks\0${pp.wsId}`, () => storedAsks(pp.wsId)))),
     questions: h(() => questionsFor(pp)),
-    presence: h(() => (presence = presenceFor(pp, undefined, () => shared(`heard\0${pp.wsId}`, () => heardSessions(pp.wsId, Date.now()))))),
+    presence: h(() => (presence = presenceFor(pp, undefined, heard))),
+    // How far each hold got, everyone's agents counted: an agent of someone else that confirms one shows at once.
+    holds: h(() => listHolds(pp, new Set(heard().map((s) => s.session_key)))),
+    // The workspace's record (its newest row) is read by its owners only.
+    record: h(() => (pp.wsRole === "owner" ? get("SELECT MAX(seq) AS seq FROM v2_audit WHERE ws_id = ?", pp.wsId) : null)),
   };
   return { hashes, presence };
 }

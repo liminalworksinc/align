@@ -4,10 +4,9 @@ import { useLiveReload } from "../../_ui/live";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useGoalTitles } from "../../_ui/goal-titles";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Drawer, ReviewActions, ReviewBody, type ReviewChoice } from "../../_ui/ds";
-import { parseReview } from "../../_ui/home/decision-brief.mts";
-import { crStatus } from "../../_ui/home/cr-status";
+import { parseReview, restoreReviewFocus } from "../../_ui/home/decision-brief.mts";
 import { api, ApiError, Loading, Note } from "../../_ui/kit";
 import type { ChangeRequest } from "../../_ui/types";
 import { WhoDecides } from "../../_ui/b/who-decides";
@@ -16,8 +15,6 @@ import { WhoDecides } from "../../_ui/b/who-decides";
 // the shared ReviewBody (who asked, the reason once, Compare, evidence, what it waits on); the footer is the shared
 // ReviewActions, always on screen: this person's dominant action, the rest folded into "More actions" on a phone, or
 // "Not yours" with who can. Every action is the real POST. ReviewBody carries the links to the work and the record.
-
-export { crStatus };
 
 const quiet = "inline-flex min-h-[44px] items-center text-[13px] text-(--accent-text) hover:underline";
 
@@ -30,7 +27,7 @@ function Loaded({ ws, cr, me, choice, onClose, done, onPick, after }: { ws: stri
       open
       onClose={onClose}
       width="l"
-      eyebrow="Review"
+      eyebrow="Proposal"
       title={cr.goal.title}
       footer={<ReviewActions ws={ws} cr={cr} me={me} onDone={done} compact initialChoice={choice} after={after} />}
     >
@@ -67,6 +64,13 @@ export function useReview(): [ReviewTarget | null, (r: ReviewTarget | null) => v
     } else u.searchParams.delete("review");
     window.history[next ? "pushState" : "replaceState"](null, "", u);
   }, []);
+  // Closed, the drawer gives the focus back to the row that opened it. A decision may have taken that row away: then the
+  // list takes the focus.
+  const last = useRef<ReviewTarget | null>(null);
+  useEffect(() => {
+    if (!target && last.current && document.activeElement === document.body) restoreReviewFocus(document, last.current, null);
+    last.current = target;
+  });
   return [target ? { ...target, choice } : null, set];
 }
 
@@ -96,22 +100,22 @@ export function ReviewDrawer({ ws, goal, id, me, choice, onClose, onChanged, onP
 
   if (!r.cr && (r.status === 404 || r.status === 400))
     return (
-      <Drawer open onClose={onClose} width="l" eyebrow="Review" title="No such request in this workspace">
+      <Drawer open onClose={onClose} width="l" eyebrow="Proposal" title="No such proposal in this workspace">
         <div className="flex flex-col gap-3 text-[15px] text-(--text-2)" data-review-missing>
           {/* The same words as the record page's missing state (decision-record.tsx), so both say one thing. */}
-          <p>Align has no change request with this address here that you can read. It may be in another workspace, or on a goal you can&apos;t see.</p>
+          <p>Align has no proposal with this address here that you can read. It may be in another workspace, or on a goal you can&apos;t see.</p>
           <Link href={`/app/w/${ws}/requests`} className={quiet}>
-            Open Requests
+            Open Proposals
           </Link>
         </div>
       </Drawer>
     );
   if (!r.cr)
     return (
-      <Drawer open onClose={onClose} width="l" eyebrow="Review" title="Change request">
+      <Drawer open onClose={onClose} width="l" eyebrow="Proposal" title="Proposal">
         {r.error ? (
           <div className="flex flex-col gap-2" data-review-error>
-            <Note>Align couldn&apos;t read this request just now: {r.error}</Note>
+            <Note>Align couldn&apos;t read this proposal just now: {r.error}</Note>
             <button type="button" className={quiet} onClick={reload}>
               Try again
             </button>

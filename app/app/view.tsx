@@ -7,6 +7,7 @@ import { Panel } from "./_ui/ds";
 import type { CreationOptions, Me } from "./_ui/server";
 import { useTurnstile } from "./_ui/turnstile";
 import { firstRunWords } from "./_ui/words";
+import { loginLine } from "@/lib/paste-lines";
 import { isBlankText } from "@/lib/v2/text-core.mts";
 
 // LIM-2472 (stream R): the signed-in landing, token-only in both themes. The workspaces lead (left, or first on a
@@ -78,7 +79,7 @@ export default function Home({ me, creation }: { me: Me; creation: CreationOptio
         <div className={highlightSample ? "rounded-(--radius-l) ring-1 ring-(--accent-text)" : undefined} data-sample-highlight={highlightSample ? "1" : undefined}>
         <Panel title="Try Align with a sample" actions={<Pill tone="violet">Fictional</Pill>}>
           <p className="mb-3 max-w-prose text-[15px] text-(--text-2)">
-            Northstar is a made-up company with a company goal, two team goals that contribute to it and a change request waiting for a decision. You own all of it, so you can try every step. It is an ordinary workspace you can delete from its People tab.
+            Northstar is a made-up company with a company goal, two team goals that contribute to it, a proposal waiting for a decision, two sample agents with a few days of spend, and a budget request. You own all of it, so you can try every step. It is an ordinary workspace you can delete from its People tab.
           </p>
           <Btn
             disabled={sample.busy || !bot.ready}
@@ -168,7 +169,7 @@ export default function Home({ me, creation }: { me: Me; creation: CreationOptio
       {list.data && !newcomer && (
         <Panel title="Connect a device">
           <p className="text-[15px] text-(--text-2)">
-            Run <code className="rounded-[6px] bg-(--bg-inset) px-1.5 py-0.5 font-mono text-[13px] text-(--text-1)">align login</code> on your machine, then enter the code it shows on the device page.
+            Run <code className="rounded-[6px] bg-(--bg-inset) px-1.5 py-0.5 font-mono text-[13px] text-(--text-1) [overflow-wrap:anywhere]">{loginLine(window.location.origin) ?? "align login"}</code> in a terminal on it, then approve it on the page the terminal links to.
           </p>
           <Link href="/app/device" className="mt-2 inline-flex min-h-[44px] items-center text-[15px] font-medium text-(--text-1) underline underline-offset-2 sm:min-h-[36px]">
             Enter a device code

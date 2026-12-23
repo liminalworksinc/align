@@ -6,7 +6,8 @@ import { StatusPill, type StatusKind } from "./status-pill";
 // The rows of Home's "needs a human" list (LIM-2472 direction, 2026-11-05): judgment is the unit, agent work is its
 // evidence. One anatomy for every kind: the kind, the goal, who asked or what caused it, how long it has waited, its
 // evidence and one outlined action. The list has no table header, so one row reads as a row, not a hollow table; the
-// columns line up through subgrid and stack by the list's own width (a container query), not the window's.
+// columns line up through subgrid and stack by the list's own width (a container query), not the window's. Between the
+// two, the kind stands above the title, so a long kind ("Approved, not yet launched") never takes the title's width.
 
 const FRESH_WORD: Record<Fresh, string> = { new: "New", changed: "Changed just now" };
 
@@ -21,6 +22,15 @@ export function FreshTag({ fresh }: { fresh: Fresh }) {
   );
 }
 
+/** Beside the kind of a row that the sample workspace came with. */
+export function SampleTag() {
+  return (
+    <span data-sample className="inline-flex items-center whitespace-nowrap rounded-full border border-dashed border-(--edge) px-1.5 text-[12px] leading-[16px] text-(--text-2)">
+      Sample
+    </span>
+  );
+}
+
 /** One row. The title is the row's link: its ::after stretches over the row, so the whole row is one target while
  *  `action` stays a separate control above it. Never a filled button: the one filled action in a view is the review's
  *  (use NeedAction). `tone` colours the kind with an existing pill; the kind's word is the caller's. */
@@ -28,6 +38,7 @@ export function NeedRow({
   kind,
   tone = "draft",
   fresh,
+  sample = false,
   title,
   sub,
   waited,
@@ -36,13 +47,17 @@ export function NeedRow({
   evidence,
   action,
   href,
+  onOpen,
   selected = false,
 }: {
   kind: string;
   tone?: StatusKind;
   /** Added or changed by a live re-read just now: the row carries a FreshTag beside its kind. */
   fresh?: Fresh;
+  /** One of the sample workspace's own rows. */
+  sample?: boolean;
   title: ReactNode;
+  /** A sentence of Align's own: what people wrote in it is set apart already (iso, lib/v2/text-core.mts). */
   sub?: ReactNode;
   waited?: string;
   waitedLabel?: string;
@@ -50,22 +65,25 @@ export function NeedRow({
   evidence?: ReactNode;
   action?: ReactNode;
   href?: string;
+  /** Called as the row's link is followed. */
+  onOpen?: () => void;
   selected?: boolean;
 }) {
-  const textLayout = wrapText ? "[overflow-wrap:anywhere]" : "@3xl:truncate";
+  const textLayout = wrapText ? "[overflow-wrap:anywhere]" : "@3xl:line-clamp-2 @3xl:[overflow-wrap:anywhere]";
   const heading = "text-[14px] font-medium text-(--text-1) group-first/need:font-semibold @3xl:group-first/need:text-[15px]";
   return (
     <li
       aria-current={selected ? "true" : undefined}
-      className={`group/need relative grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1.5 border-b border-(--line) px-3 py-3 last:border-b-0 @3xl:col-span-full @3xl:grid-cols-subgrid @3xl:items-center @3xl:gap-y-0 @3xl:py-1.5 ${selected ? "bg-(--accent-soft) [--text-3:var(--text-2)] shadow-[inset_2px_0_0_var(--accent-text)]" : href ? "hover:bg-(--bg-raised)" : ""}${fresh && !selected ? " al-fresh-row" : ""}`}
+      className={`group/need relative grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1.5 border-b border-(--line) px-3 py-3 last:border-b-0 @3xl:col-span-full @3xl:grid-cols-subgrid @3xl:items-center @3xl:gap-y-1 @3xl:py-2 @5xl:gap-y-0 @5xl:py-1.5 ${selected ? "bg-(--accent-soft) [--text-3:var(--text-2)] shadow-[inset_2px_0_0_var(--accent-text)]" : href ? "hover:bg-(--bg-raised)" : ""}${fresh && !selected ? " al-fresh-row" : ""}`}
     >
       {/* Stacked, the top line (kind, time) and the bottom line (evidence, action) size apart, so a long action can never
-          squeeze the kind. Wide, the bottom wrapper dissolves and `order` puts all five cells in the subgrid's columns. */}
-      <div className="flex min-w-0 flex-wrap items-center gap-1.5 @3xl:order-1">
+          squeeze the kind. Wide, the bottom wrapper dissolves and each cell takes its place in the subgrid's columns. */}
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5 @3xl:col-start-1 @3xl:row-start-1">
         <StatusPill kind={tone} label={kind} size="s" />
+        {sample && <SampleTag />}
         {fresh && <FreshTag fresh={fresh} />}
       </div>
-      <div className="whitespace-nowrap pt-0.5 text-right font-mono text-[12px] tabular-nums text-(--text-3) @3xl:order-4 @3xl:pt-0">
+      <div className="whitespace-nowrap pt-0.5 text-right font-mono text-[12px] tabular-nums text-(--text-3) @3xl:col-start-3 @3xl:row-start-1 @3xl:row-end-3 @3xl:pt-0 @5xl:col-start-4 @5xl:row-end-2">
         {waited && (
           <>
             <span className="sr-only">{waitedLabel}</span>
@@ -73,19 +91,19 @@ export function NeedRow({
           </>
         )}
       </div>
-      <div className="col-span-2 min-w-0 @3xl:order-2 @3xl:col-span-1">
+      <div className="col-span-2 min-w-0 @3xl:col-span-1 @3xl:col-start-1 @3xl:row-start-2 @5xl:col-start-2 @5xl:row-start-1">
         {href ? (
-          <Link href={href} className={`${heading} block underline-offset-4 after:absolute after:inset-0 after:content-[''] hover:underline ${textLayout}`}>
+          <Link href={href} onClick={onOpen} dir="auto" className={`${heading} block underline-offset-4 after:absolute after:inset-0 after:content-[''] hover:underline ${textLayout}`}>
             {title}
           </Link>
         ) : (
-          <p className={`${heading} ${textLayout}`}>{title}</p>
+          <p dir="auto" className={`${heading} ${textLayout}`}>{title}</p>
         )}
         {sub && <p className={`text-[13px] leading-[18px] text-(--text-2) ${textLayout}`}>{sub}</p>}
       </div>
       <div className="col-span-2 flex flex-wrap items-center justify-end gap-x-2 gap-y-1.5 empty:hidden @3xl:contents">
-        <div className="flex min-h-[44px] max-w-full flex-[1_1_auto] flex-wrap items-center gap-1 empty:hidden @3xl:order-3 @3xl:min-h-0 @3xl:flex-none @3xl:empty:block">{evidence}</div>
-        <div className="relative z-10 max-w-full empty:hidden @3xl:order-5 @3xl:self-center @3xl:text-right @3xl:empty:block">{action}</div>
+        <div className="flex min-h-[44px] max-w-full flex-[1_1_auto] flex-wrap items-center gap-1 empty:hidden @3xl:col-start-2 @3xl:row-start-1 @3xl:row-end-3 @3xl:min-h-0 @3xl:flex-none @3xl:empty:block @5xl:col-start-3 @5xl:row-end-2">{evidence}</div>
+        <div className="relative z-10 max-w-full empty:hidden @3xl:col-start-4 @3xl:row-start-1 @3xl:row-end-3 @3xl:self-center @3xl:text-right @3xl:empty:block @5xl:col-start-5 @5xl:row-end-2">{action}</div>
       </div>
     </li>
   );
@@ -99,7 +117,7 @@ export function NeedAction({ children, href, onClick, disabled, quiet = false, d
   const look = quiet ? "px-2 font-normal text-(--text-2) underline underline-offset-4 hover:text-(--text-1)" : "border border-(--edge) px-3 font-medium text-(--text-1) hover:bg-(--bg-overlay)";
   const cls = `inline-flex items-center justify-center whitespace-nowrap rounded-(--radius-s) text-[13px] transition-[color,background-color,border-color] disabled:cursor-not-allowed disabled:opacity-50 ${dense ? "min-h-[24px]" : "min-h-[36px] max-sm:min-h-[44px] @max-3xl:min-h-[44px]"} ${look}`;
   return href ? (
-    <Link href={href} aria-label={name} className={cls}>
+    <Link href={href} onClick={onClick} aria-label={name} className={cls}>
       {children}
     </Link>
   ) : (
@@ -122,7 +140,7 @@ export function NeedList({ rankNote, children, empty }: { rankNote?: ReactNode; 
   return (
     <div className="@container min-w-0">
       {rows.length > 1 && rankNote ? <div className="mb-1.5 px-1 text-[12px] text-(--text-3)">{rankNote}</div> : null}
-      <ol className="grid rounded-(--radius-m) border border-(--line) bg-(--bg-panel) @3xl:grid-cols-[auto_minmax(0,1fr)_auto_auto_auto] @3xl:gap-x-4">{rows}</ol>
+      <ol className="grid rounded-(--radius-m) border border-(--line) bg-(--bg-panel) @3xl:grid-cols-[minmax(0,1fr)_auto_auto_auto] @3xl:gap-x-4 @5xl:grid-cols-[auto_minmax(0,1fr)_auto_auto_auto]">{rows}</ol>
     </div>
   );
 }

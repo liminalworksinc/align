@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Align: Keep every coding agent on the approved plan</title>
-  <meta name="description" content="Versioned team goals, offline fail-closed hooks across 5 coding harnesses, Touch ID sandboxes, and multiplayer Teammate Inbox. Try the zero-login interactive demo.">
+  <meta name="description" content="Align delivers approved plan changes to the coding-agent sessions your team shares, and can block an agent's next edit.">
   <meta name="theme-color" content="#0A0A0B">
   <link rel="canonical" href="https://liminalworksinc.github.io/align/">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
@@ -15,18 +15,19 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Align">
   <meta property="og:title" content="Align: Keep every coding agent on the approved plan">
-  <meta property="og:description" content="Versioned team goals, offline fail-closed hooks across 5 coding harnesses, Touch ID sandboxes, and multiplayer Teammate Inbox. Try the zero-login interactive demo.">
+  <meta property="og:description" content="Align delivers approved plan changes to the coding-agent sessions your team shares, and can block an agent's next edit.">
   <meta property="og:url" content="https://liminalworksinc.github.io/align/">
   <meta property="og:image" content="https://liminalworksinc.github.io/align/assets/social-preview.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
-  <meta property="og:image:alt" content="Align: Local-first control plane for coding agents">
+  <meta property="og:image:alt" content="The Align logo above the words: Keep every coding agent on the approved plan. Align delivers approved plan changes to the coding-agent sessions your team shares, and can block an agent's next edit.">
 
   <!-- Twitter Card -->
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Align: Keep every coding agent on the approved plan">
-  <meta name="twitter:description" content="Versioned team goals, offline fail-closed hooks across 5 coding harnesses, Touch ID sandboxes, and multiplayer Teammate Inbox.">
+  <meta name="twitter:description" content="Align delivers approved plan changes to the coding-agent sessions your team shares, and can block an agent's next edit.">
   <meta name="twitter:image" content="https://liminalworksinc.github.io/align/assets/social-preview.png">
+  <meta name="twitter:image:alt" content="The Align logo above the words: Keep every coding agent on the approved plan. Align delivers approved plan changes to the coding-agent sessions your team shares, and can block an agent's next edit.">
 
   <script>
     (function () {
@@ -60,796 +61,238 @@
 
   <header class="site-header">
     <div class="container header-inner">
-      <div class="brand-group">
-        <a class="brand-lockup" href="#top" aria-label="Align home">
-          <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M11.75 31.68 L11.45 31.57 L11.15 31.44 L10.86 31.29 L10.57 31.13 L10.30 30.96 L10.04 30.77 L9.78 30.56 L9.54 30.35 L9.31 30.12 L9.08 29.89 L8.87 29.64 L8.67 29.39 L8.49 29.12 L8.31 28.85 L8.15 28.57 L8.01 28.28 L7.87 27.99 L7.76 27.69 L7.66 27.38 L7.59 27.07 L7.53 26.75 L7.50 26.43 L7.49 26.11 L7.50 25.79 L7.54 25.47 L7.60 25.15 L7.68 24.84 L7.79 24.54 L7.92 24.24 L8.08 23.96 L8.26 23.69 L8.46 23.44 L8.67 23.19 L8.91 22.97 L9.16 22.77 L9.43 22.58 L9.71 22.42 L10.00 22.27 L10.30 22.14 L10.60 22.04 L10.91 21.94 L11.22 21.87 L11.53 21.82 L11.84 21.77 L12.14 21.74 L12.44 21.72 L12.72 21.71 L12.99 21.71 L13.25 21.72 L13.50 21.74 L13.72 21.77 L13.93 21.81 L14.13 21.87 L14.32 21.93 L14.49 22.02 L14.65 22.12 L14.81 22.23 L14.96 22.37 L15.10 22.52 L15.25 22.68 L15.40 22.86 L15.55 23.05 L15.70 23.26 L15.86 23.48 L16.02 23.70 L16.18 23.93 L16.36 24.16 L16.55 24.37 L16.77 24.56 L17.03 24.70 L17.32 24.76 L17.63 24.74 L17.93 24.65 L18.20 24.49 L18.45 24.28 L18.68 24.05 L18.90 23.81 L19.11 23.57 L19.32 23.32 L19.53 23.08 L19.75 22.84 L19.97 22.60 L20.20 22.37 L20.43 22.15 L20.67 21.92 L20.91 21.71 L21.16 21.50 L21.41 21.29 L21.66 21.09 L21.92 20.90 L22.19 20.71 L22.46 20.52 L22.73 20.35 L23.01 20.19 L23.30 20.03 L23.59 19.87 L23.88 19.73 L24.18 19.60 L24.48 19.48 L24.78 19.36 L25.09 19.24 L25.39 19.13 L25.69 18.99 L25.96 18.82 L26.18 18.58 L26.32 18.29 L26.36 17.97 L26.30 17.66 L26.17 17.36 L25.99 17.09 L25.82 16.82 L25.64 16.55 L25.47 16.28 L25.30 16.00 L25.14 15.72 L24.99 15.44 L24.84 15.15 L24.70 14.86 L24.57 14.56 L24.45 14.26 L24.33 13.96 L24.21 13.66 L24.10 13.36 L24.00 13.05 L23.91 12.75 L23.82 12.44 L23.73 12.13 L23.65 11.81 L23.58 11.50 L23.51 11.19 L23.45 10.87 L23.39 10.55 L23.32 10.24 L23.24 9.93 L23.14 9.62 L23.02 9.32 L22.83 9.05 L22.59 8.81 L22.30 8.63 L21.98 8.50 L21.63 8.42 L21.26 8.40 L20.90 8.42 L20.53 8.46 L20.15 8.51 L19.76 8.55 L19.36 8.60 L18.96 8.65 L18.53 8.70 L18.10 8.75 L17.65 8.79 L17.20 8.84 L16.74 8.91 L16.28 8.98 L15.83 9.06 L15.38 9.14 L14.95 9.22 L14.52 9.30 L14.12 9.38 L13.72 9.44 L13.34 9.50 L12.97 9.54 L12.61 9.56 L12.26 9.57 L11.92 9.56 L11.58 9.53 L11.25 9.47 L10.93 9.40 L10.62 9.30 L10.31 9.18 L10.02 9.05 L9.73 8.88 L9.47 8.70 L9.22 8.49 L8.98 8.27 L8.77 8.03 L8.57 7.77 L8.40 7.49 L8.26 7.21 L8.14 6.91 L8.04 6.60 L7.97 6.28 L7.93 5.97 L7.91 5.64 L7.91 5.32 L7.94 5.00 L8.00 4.68 L8.07 4.37 L8.17 4.07 L8.29 3.76 L8.42 3.47 L8.57 3.19 L8.74 2.91 L8.92 2.64 L9.11 2.38 L9.31 2.13 L9.53 1.89 L9.76 1.66 L10.00 1.44 L10.25 1.23 L10.51 1.04 L10.78 0.86 L11.06 0.70 L11.35 0.55 L11.65 0.42 L11.96 0.31 L12.27 0.21 L12.59 0.13 L12.91 0.07 L13.23 0.03 L13.56 0.01 L13.88 0.00 L14.21 0.01 L14.54 0.03 L14.86 0.07 L15.18 0.12 L15.50 0.19 L15.82 0.27 L16.13 0.37 L16.44 0.47 L16.74 0.59 L17.04 0.73 L17.33 0.88 L17.61 1.04 L17.88 1.22 L18.15 1.41 L18.40 1.61 L18.64 1.82 L18.88 2.05 L19.11 2.27 L19.34 2.50 L19.57 2.73 L19.82 2.94 L20.08 3.13 L20.36 3.30 L20.65 3.45 L20.95 3.58 L21.25 3.70 L21.56 3.81 L21.87 3.91 L22.18 3.99 L22.50 4.06 L22.83 4.10 L23.15 4.11 L23.48 4.10 L23.81 4.08 L24.13 4.05 L24.46 4.03 L24.78 4.02 L25.11 4.02 L25.43 4.04 L25.76 4.08 L26.08 4.13 L26.40 4.20 L26.71 4.29 L27.02 4.39 L27.33 4.51 L27.63 4.63 L27.92 4.77 L28.21 4.92 L28.49 5.08 L28.77 5.26 L29.03 5.45 L29.29 5.65 L29.53 5.87 L29.76 6.10 L29.97 6.34 L30.17 6.60 L30.35 6.87 L30.51 7.15 L30.65 7.44 L30.77 7.73 L30.88 8.04 L30.97 8.35 L31.05 8.66 L31.10 8.98 L31.14 9.30 L31.17 9.62 L31.18 9.94 L31.18 10.26 L31.17 10.58 L31.13 10.90 L31.08 11.22 L31.02 11.54 L30.93 11.84 L30.83 12.15 L30.70 12.45 L30.55 12.73 L30.40 13.02 L30.22 13.29 L30.05 13.56 L29.89 13.84 L29.77 14.14 L29.69 14.45 L29.64 14.77 L29.63 15.09 L29.64 15.41 L29.68 15.73 L29.75 16.05 L29.86 16.35 L30.01 16.64 L30.19 16.90 L30.39 17.16 L30.60 17.41 L30.80 17.66 L30.99 17.92 L31.16 18.20 L31.32 18.48 L31.46 18.77 L31.58 19.07 L31.69 19.37 L31.78 19.68 L31.85 19.99 L31.91 20.31 L31.95 20.63 L31.98 20.95 L32.00 21.27 L32.00 21.59 L31.98 21.91 L31.95 22.23 L31.90 22.55 L31.83 22.87 L31.75 23.18 L31.65 23.48 L31.53 23.79 L31.40 24.08 L31.25 24.36 L31.08 24.64 L30.90 24.91 L30.69 25.16 L30.48 25.40 L30.25 25.63 L30.01 25.85 L29.76 26.06 L29.50 26.25 L29.23 26.43 L28.95 26.60 L28.67 26.76 L28.37 26.90 L28.08 27.04 L27.78 27.16 L27.47 27.27 L27.16 27.37 L26.84 27.45 L26.52 27.52 L26.20 27.57 L25.88 27.60 L25.55 27.62 L25.22 27.61 L24.90 27.60 L24.57 27.57 L24.25 27.53 L23.92 27.49 L23.60 27.47 L23.27 27.46 L22.94 27.48 L22.62 27.53 L22.30 27.60 L21.99 27.69 L21.68 27.80 L21.38 27.92 L21.08 28.05 L20.79 28.19 L20.51 28.36 L20.24 28.54 L19.99 28.75 L19.76 28.98 L19.55 29.22 L19.33 29.47 L19.11 29.71 L18.89 29.94 L18.66 30.16 L18.41 30.38 L18.16 30.58 L17.90 30.77 L17.62 30.94 L17.34 31.10 L17.05 31.25 L16.75 31.39 L16.45 31.51 L16.14 31.61 L15.83 31.71 L15.51 31.79 L15.19 31.86 L14.87 31.92 L14.55 31.96 L14.22 31.99 L13.90 32.00 L13.57 32.00 L13.24 31.98 L12.92 31.95 L12.60 31.90 L12.28 31.83 L11.96 31.74 Z M3.08 20.41 L2.80 20.25 L2.53 20.06 L2.27 19.87 L2.03 19.65 L1.80 19.43 L1.58 19.19 L1.36 18.95 L1.17 18.69 L0.98 18.43 L0.81 18.15 L0.65 17.87 L0.50 17.59 L0.38 17.29 L0.26 16.99 L0.17 16.68 L0.10 16.37 L0.04 16.05 L0.01 15.73 L0.00 15.41 L0.01 15.09 L0.03 14.77 L0.08 14.45 L0.15 14.13 L0.23 13.82 L0.33 13.51 L0.45 13.21 L0.58 12.92 L0.73 12.63 L0.89 12.35 L1.06 12.08 L1.25 11.82 L1.45 11.57 L1.66 11.32 L1.90 11.10 L2.15 10.89 L2.41 10.70 L2.69 10.53 L2.98 10.39 L3.28 10.26 L3.59 10.16 L3.91 10.10 L4.23 10.06 L4.56 10.05 L4.89 10.07 L5.21 10.11 L5.53 10.19 L5.83 10.29 L6.13 10.43 L6.42 10.59 L6.69 10.77 L6.94 10.97 L7.17 11.20 L7.39 11.44 L7.58 11.70 L7.76 11.97 L7.92 12.25 L8.06 12.54 L8.19 12.83 L8.30 13.13 L8.40 13.44 L8.49 13.75 L8.56 14.06 L8.63 14.38 L8.68 14.70 L8.72 15.02 L8.75 15.34 L8.77 15.66 L8.78 15.98 L8.78 16.30 L8.77 16.62 L8.74 16.94 L8.70 17.26 L8.64 17.58 L8.58 17.89 L8.48 18.20 L8.37 18.50 L8.24 18.80 L8.09 19.08 L7.92 19.35 L7.72 19.61 L7.50 19.85 L7.26 20.06 L7.00 20.26 L6.72 20.43 L6.43 20.58 L6.13 20.70 L5.82 20.79 L5.50 20.85 L5.17 20.89 L4.85 20.89 L4.52 20.87 L4.20 20.82 L3.88 20.74 L3.57 20.64 L3.28 20.51 Z" fill="currentColor" fill-rule="evenodd"/></svg>
-          <span>Align</span>
-        </a>
-        <span class="brand-pill">Local-first control plane</span>
-      </div>
-
+      <a class="brand-lockup" href="#top" aria-label="Align home">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M11.75 31.68 L11.45 31.57 L11.15 31.44 L10.86 31.29 L10.57 31.13 L10.30 30.96 L10.04 30.77 L9.78 30.56 L9.54 30.35 L9.31 30.12 L9.08 29.89 L8.87 29.64 L8.67 29.39 L8.49 29.12 L8.31 28.85 L8.15 28.57 L8.01 28.28 L7.87 27.99 L7.76 27.69 L7.66 27.38 L7.59 27.07 L7.53 26.75 L7.50 26.43 L7.49 26.11 L7.50 25.79 L7.54 25.47 L7.60 25.15 L7.68 24.84 L7.79 24.54 L7.92 24.24 L8.08 23.96 L8.26 23.69 L8.46 23.44 L8.67 23.19 L8.91 22.97 L9.16 22.77 L9.43 22.58 L9.71 22.42 L10.00 22.27 L10.30 22.14 L10.60 22.04 L10.91 21.94 L11.22 21.87 L11.53 21.82 L11.84 21.77 L12.14 21.74 L12.44 21.72 L12.72 21.71 L12.99 21.71 L13.25 21.72 L13.50 21.74 L13.72 21.77 L13.93 21.81 L14.13 21.87 L14.32 21.93 L14.49 22.02 L14.65 22.12 L14.81 22.23 L14.96 22.37 L15.10 22.52 L15.25 22.68 L15.40 22.86 L15.55 23.05 L15.70 23.26 L15.86 23.48 L16.02 23.70 L16.18 23.93 L16.36 24.16 L16.55 24.37 L16.77 24.56 L17.03 24.70 L17.32 24.76 L17.63 24.74 L17.93 24.65 L18.20 24.49 L18.45 24.28 L18.68 24.05 L18.90 23.81 L19.11 23.57 L19.32 23.32 L19.53 23.08 L19.75 22.84 L19.97 22.60 L20.20 22.37 L20.43 22.15 L20.67 21.92 L20.91 21.71 L21.16 21.50 L21.41 21.29 L21.66 21.09 L21.92 20.90 L22.19 20.71 L22.46 20.52 L22.73 20.35 L23.01 20.19 L23.30 20.03 L23.59 19.87 L23.88 19.73 L24.18 19.60 L24.48 19.48 L24.78 19.36 L25.09 19.24 L25.39 19.13 L25.69 18.99 L25.96 18.82 L26.18 18.58 L26.32 18.29 L26.36 17.97 L26.30 17.66 L26.17 17.36 L25.99 17.09 L25.82 16.82 L25.64 16.55 L25.47 16.28 L25.30 16.00 L25.14 15.72 L24.99 15.44 L24.84 15.15 L24.70 14.86 L24.57 14.56 L24.45 14.26 L24.33 13.96 L24.21 13.66 L24.10 13.36 L24.00 13.05 L23.91 12.75 L23.82 12.44 L23.73 12.13 L23.65 11.81 L23.58 11.50 L23.51 11.19 L23.45 10.87 L23.39 10.55 L23.32 10.24 L23.24 9.93 L23.14 9.62 L23.02 9.32 L22.83 9.05 L22.59 8.81 L22.30 8.63 L21.98 8.50 L21.63 8.42 L21.26 8.40 L20.90 8.42 L20.53 8.46 L20.15 8.51 L19.76 8.55 L19.36 8.60 L18.96 8.65 L18.53 8.70 L18.10 8.75 L17.65 8.79 L17.20 8.84 L16.74 8.91 L16.28 8.98 L15.83 9.06 L15.38 9.14 L14.95 9.22 L14.52 9.30 L14.12 9.38 L13.72 9.44 L13.34 9.50 L12.97 9.54 L12.61 9.56 L12.26 9.57 L11.92 9.56 L11.58 9.53 L11.25 9.47 L10.93 9.40 L10.62 9.30 L10.31 9.18 L10.02 9.05 L9.73 8.88 L9.47 8.70 L9.22 8.49 L8.98 8.27 L8.77 8.03 L8.57 7.77 L8.40 7.49 L8.26 7.21 L8.14 6.91 L8.04 6.60 L7.97 6.28 L7.93 5.97 L7.91 5.64 L7.91 5.32 L7.94 5.00 L8.00 4.68 L8.07 4.37 L8.17 4.07 L8.29 3.76 L8.42 3.47 L8.57 3.19 L8.74 2.91 L8.92 2.64 L9.11 2.38 L9.31 2.13 L9.53 1.89 L9.76 1.66 L10.00 1.44 L10.25 1.23 L10.51 1.04 L10.78 0.86 L11.06 0.70 L11.35 0.55 L11.65 0.42 L11.96 0.31 L12.27 0.21 L12.59 0.13 L12.91 0.07 L13.23 0.03 L13.56 0.01 L13.88 0.00 L14.21 0.01 L14.54 0.03 L14.86 0.07 L15.18 0.12 L15.50 0.19 L15.82 0.27 L16.13 0.37 L16.44 0.47 L16.74 0.59 L17.04 0.73 L17.33 0.88 L17.61 1.04 L17.88 1.22 L18.15 1.41 L18.40 1.61 L18.64 1.82 L18.88 2.05 L19.11 2.27 L19.34 2.50 L19.57 2.73 L19.82 2.94 L20.08 3.13 L20.36 3.30 L20.65 3.45 L20.95 3.58 L21.25 3.70 L21.56 3.81 L21.87 3.91 L22.18 3.99 L22.50 4.06 L22.83 4.10 L23.15 4.11 L23.48 4.10 L23.81 4.08 L24.13 4.05 L24.46 4.03 L24.78 4.02 L25.11 4.02 L25.43 4.04 L25.76 4.08 L26.08 4.13 L26.40 4.20 L26.71 4.29 L27.02 4.39 L27.33 4.51 L27.63 4.63 L27.92 4.77 L28.21 4.92 L28.49 5.08 L28.77 5.26 L29.03 5.45 L29.29 5.65 L29.53 5.87 L29.76 6.10 L29.97 6.34 L30.17 6.60 L30.35 6.87 L30.51 7.15 L30.65 7.44 L30.77 7.73 L30.88 8.04 L30.97 8.35 L31.05 8.66 L31.10 8.98 L31.14 9.30 L31.17 9.62 L31.18 9.94 L31.18 10.26 L31.17 10.58 L31.13 10.90 L31.08 11.22 L31.02 11.54 L30.93 11.84 L30.83 12.15 L30.70 12.45 L30.55 12.73 L30.40 13.02 L30.22 13.29 L30.05 13.56 L29.89 13.84 L29.77 14.14 L29.69 14.45 L29.64 14.77 L29.63 15.09 L29.64 15.41 L29.68 15.73 L29.75 16.05 L29.86 16.35 L30.01 16.64 L30.19 16.90 L30.39 17.16 L30.60 17.41 L30.80 17.66 L30.99 17.92 L31.16 18.20 L31.32 18.48 L31.46 18.77 L31.58 19.07 L31.69 19.37 L31.78 19.68 L31.85 19.99 L31.91 20.31 L31.95 20.63 L31.98 20.95 L32.00 21.27 L32.00 21.59 L31.98 21.91 L31.95 22.23 L31.90 22.55 L31.83 22.87 L31.75 23.18 L31.65 23.48 L31.53 23.79 L31.40 24.08 L31.25 24.36 L31.08 24.64 L30.90 24.91 L30.69 25.16 L30.48 25.40 L30.25 25.63 L30.01 25.85 L29.76 26.06 L29.50 26.25 L29.23 26.43 L28.95 26.60 L28.67 26.76 L28.37 26.90 L28.08 27.04 L27.78 27.16 L27.47 27.27 L27.16 27.37 L26.84 27.45 L26.52 27.52 L26.20 27.57 L25.88 27.60 L25.55 27.62 L25.22 27.61 L24.90 27.60 L24.57 27.57 L24.25 27.53 L23.92 27.49 L23.60 27.47 L23.27 27.46 L22.94 27.48 L22.62 27.53 L22.30 27.60 L21.99 27.69 L21.68 27.80 L21.38 27.92 L21.08 28.05 L20.79 28.19 L20.51 28.36 L20.24 28.54 L19.99 28.75 L19.76 28.98 L19.55 29.22 L19.33 29.47 L19.11 29.71 L18.89 29.94 L18.66 30.16 L18.41 30.38 L18.16 30.58 L17.90 30.77 L17.62 30.94 L17.34 31.10 L17.05 31.25 L16.75 31.39 L16.45 31.51 L16.14 31.61 L15.83 31.71 L15.51 31.79 L15.19 31.86 L14.87 31.92 L14.55 31.96 L14.22 31.99 L13.90 32.00 L13.57 32.00 L13.24 31.98 L12.92 31.95 L12.60 31.90 L12.28 31.83 L11.96 31.74 Z M3.08 20.41 L2.80 20.25 L2.53 20.06 L2.27 19.87 L2.03 19.65 L1.80 19.43 L1.58 19.19 L1.36 18.95 L1.17 18.69 L0.98 18.43 L0.81 18.15 L0.65 17.87 L0.50 17.59 L0.38 17.29 L0.26 16.99 L0.17 16.68 L0.10 16.37 L0.04 16.05 L0.01 15.73 L0.00 15.41 L0.01 15.09 L0.03 14.77 L0.08 14.45 L0.15 14.13 L0.23 13.82 L0.33 13.51 L0.45 13.21 L0.58 12.92 L0.73 12.63 L0.89 12.35 L1.06 12.08 L1.25 11.82 L1.45 11.57 L1.66 11.32 L1.90 11.10 L2.15 10.89 L2.41 10.70 L2.69 10.53 L2.98 10.39 L3.28 10.26 L3.59 10.16 L3.91 10.10 L4.23 10.06 L4.56 10.05 L4.89 10.07 L5.21 10.11 L5.53 10.19 L5.83 10.29 L6.13 10.43 L6.42 10.59 L6.69 10.77 L6.94 10.97 L7.17 11.20 L7.39 11.44 L7.58 11.70 L7.76 11.97 L7.92 12.25 L8.06 12.54 L8.19 12.83 L8.30 13.13 L8.40 13.44 L8.49 13.75 L8.56 14.06 L8.63 14.38 L8.68 14.70 L8.72 15.02 L8.75 15.34 L8.77 15.66 L8.78 15.98 L8.78 16.30 L8.77 16.62 L8.74 16.94 L8.70 17.26 L8.64 17.58 L8.58 17.89 L8.48 18.20 L8.37 18.50 L8.24 18.80 L8.09 19.08 L7.92 19.35 L7.72 19.61 L7.50 19.85 L7.26 20.06 L7.00 20.26 L6.72 20.43 L6.43 20.58 L6.13 20.70 L5.82 20.79 L5.50 20.85 L5.17 20.89 L4.85 20.89 L4.52 20.87 L4.20 20.82 L3.88 20.74 L3.57 20.64 L3.28 20.51 Z" fill="currentColor" fill-rule="evenodd"/></svg>
+        <span>Align</span>
+      </a>
       <nav class="site-nav" aria-label="Primary navigation">
-        <a class="nav-link" href="#demo">Demo</a>
-        <a class="nav-link" href="evidence/">Evidence</a>
-        <a class="nav-link" href="#video">Video</a>
-        <a class="nav-link" href="#harnesses">Harnesses</a>
-        <a class="nav-link" href="#boundaries">Boundaries</a>
-        <a class="nav-link" href="#screenshots">Screenshots</a>
-        <button
-          type="button"
-          class="theme-toggle"
-          data-theme-toggle
-          aria-label="Obsidian theme. Switch to the light theme"
-        >
+        <a class="nav-link nav-section" href="#demo">Preview</a>
+        <a class="nav-link nav-section" href="#apps">Apps</a>
+        <a class="nav-link nav-section" href="#limits">Limits</a>
+        <a class="nav-link" href="https://github.com/liminalworksinc/align" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <button type="button" class="theme-toggle" data-theme-toggle aria-label="Dark theme. Switch to the light theme">
           <span class="theme-dot" aria-hidden="true"></span>
-          <span data-theme-label>Obsidian</span>
+          <span data-theme-label>Dark</span>
         </button>
-        <a
-          class="btn btn-primary btn-sm"
-          href="https://github.com/liminalworksinc/align"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-            <path d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.75.75 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/>
-          </svg>
-          <span>Star on GitHub</span>
-        </a>
       </nav>
     </div>
   </header>
 
   <main id="main" class="container">
-    <!-- Hero -->
-    <section id="top" class="hero" aria-label="Introduction">
+    <section id="top" class="hero" aria-labelledby="hero-title">
       <div>
-        <p class="hero-eyebrow">
-          <span class="dot dot-pink" aria-hidden="true"></span>
-          <span>Versioned goals, offline fail-closed hooks, Touch ID sandboxes &amp; Teammate Inbox</span>
+        <h1 id="hero-title" class="hero-title">Keep every coding agent on the approved plan.</h1>
+        <p class="hero-lead">
+          For engineering teams that run several coding agents at once. Plans change in Slack or in a doc, and agents that are already running keep building the old one. Align delivers the approved change to the sessions your team shares, and can block an agent's next edit.
         </p>
-
-        <h1 class="hero-title">Keep every coding agent on the approved plan.</h1>
-
-        <p class="hero-subtitle">
-          People approve and launch versioned goals with an auditable decision record, while sub-300 ms offline hooks keep Claude Code, Codex, Antigravity, Cursor, and Gemini CLI in sync without proxying your prompts or model traffic.
-        </p>
-
         <div class="hero-actions">
-          <a class="btn btn-primary" href="#demo">Try Interactive Demo</a>
-          <a class="btn btn-secondary" href="evidence/">See the evidence demo</a>
-          <a
-            class="btn btn-secondary"
-            href="https://github.com/liminalworksinc/align"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-              <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
-            </svg>
-            <span>Star on GitHub</span>
-          </a>
-          <a
-            class="release-link"
-            href="https://github.com/liminalworksinc/align/releases/tag/agent-v0.5.0"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <span class="dot dot-green" aria-hidden="true"></span>
-            <span>agent-v0.5.0 attested release</span>
-          </a>
+          <a class="btn btn-primary" href="#demo">Try the 3-click preview</a>
+          <a class="btn btn-secondary" href="#audit">Try it on your own logs</a>
+        </div>
+        <p class="hero-note">
+          Open source under the MIT license, and early: no outside team has evaluated it yet. <a href="#limits">What Align does not do yet</a>
+        </p>
+      </div>
+
+      <div id="audit" class="audit" role="group" aria-labelledby="audit-title">
+        <h2 id="audit-title" class="audit-title">Try it on your own logs</h2>
+        <p class="audit-lead">
+          <code>align audit</code> reads the Claude Code and Codex logs already on your computer and shows which instructions you keep repeating. If you repeat yourself to one agent, a team repeats itself to all of them. It needs no account, server, or API key. It sends nothing and writes nothing.
+        </p>
+
+        <div class="audit-head">
+          <p class="audit-step" id="install-step">1. Install</p>
+          <div class="install-tabs" role="tablist" aria-labelledby="install-step">
+            <button type="button" role="tab" class="install-tab" id="install-tab-homebrew" aria-selected="true" aria-controls="install-panel" tabindex="0" data-install-tab="homebrew">Homebrew</button>
+            <button type="button" role="tab" class="install-tab" id="install-tab-cli" aria-selected="false" aria-controls="install-panel" tabindex="-1" data-install-tab="cli">Script</button>
+            <button type="button" role="tab" class="install-tab" id="install-tab-studio" aria-selected="false" aria-controls="install-panel" tabindex="-1" data-install-tab="studio">With the web app</button>
+          </div>
+        </div>
+        <div role="tabpanel" id="install-panel" aria-labelledby="install-tab-homebrew">
+          <div class="cmd">
+            <code data-install-code>brew install liminalworksinc/tap/align</code>
+            <button type="button" class="btn btn-secondary btn-sm" data-copy><span aria-live="polite" data-copy-label>Copy</span><span class="sr-only"> the install command</span></button>
+          </div>
+          <p class="audit-note" data-install-note>macOS with Homebrew. Installs the align command.</p>
         </div>
 
-        <!-- 1-click Install Tabs -->
-        <div class="install-card" role="group" aria-label="Install Align">
-          <div class="install-header">
-            <span class="eyebrow-label">Quick install · Node.js 24+ · MIT License</span>
-            <div class="install-tabs" role="tablist" aria-label="Install method">
-              <button
-                type="button"
-                role="tab"
-                class="install-tab"
-                id="install-tab-homebrew"
-                aria-selected="true"
-                aria-controls="install-panel"
-                tabindex="0"
-                data-install-tab="homebrew"
-              >
-                Homebrew
-              </button>
-              <button
-                type="button"
-                role="tab"
-                class="install-tab"
-                id="install-tab-cli"
-                aria-selected="false"
-                aria-controls="install-panel"
-                tabindex="-1"
-                data-install-tab="cli"
-              >
-                CLI only
-              </button>
-              <button
-                type="button"
-                role="tab"
-                class="install-tab"
-                id="install-tab-studio"
-                aria-selected="false"
-                aria-controls="install-panel"
-                tabindex="-1"
-                data-install-tab="studio"
-              >
-                Full local studio
-              </button>
-            </div>
-          </div>
+        <p class="audit-step">2. Run</p>
+        <div class="cmd">
+          <code>align audit --show-text</code>
+          <button type="button" class="btn btn-secondary btn-sm" data-copy><span aria-live="polite" data-copy-label>Copy</span><span class="sr-only"> the audit command</span></button>
+        </div>
 
-          <div role="tabpanel" id="install-panel" aria-labelledby="install-tab-homebrew">
-            <div class="install-cmd-row">
-              <div class="install-cmd-wrap">
-                <code class="install-cmd" data-install-code><span class="prompt-sigil">$</span>brew install liminalworksinc/tap/align</code>
-              </div>
-              <button type="button" class="btn btn-secondary btn-sm" data-install-copy>
-                Copy
-              </button>
-            </div>
-            <p class="install-note" data-install-note>
-              macOS Homebrew tap: installs the zero-dependency align CLI and universal Touch ID confirm helper.
+        <figure class="audit-sample">
+          <figcaption>Part of the output, from five made-up sessions:</figcaption>
+          <pre>Instructions you keep repeating:
+- "verify before relying on it": stated 4 times across 4 sessions.
+- In your words, "Don't edit the lockfile.": 4 times across 4 sessions.</pre>
+        </figure>
+      </div>
+    </section>
+
+    <section id="demo" class="section" aria-labelledby="demo-title">
+      <h2 id="demo-title" class="section-title">One plan change, two running agents</h2>
+      <p class="section-lead">
+        The goal is to ship a CSV export. The file will go to people outside the company, so a teammate asks for a new limit. You are Dana Lee, who approves changes to this goal. Press the three buttons in order.
+      </p>
+
+      <div class="demo" data-demo>
+        <p class="demo-tag">Preview with sample data. No real agent.</p>
+
+        <div class="demo-plan">
+          <div class="demo-goal">
+            <h3>Goal: Ship CSV export</h3>
+            <span class="pill" data-demo-goal>Version 1</span>
+          </div>
+          <div class="demo-change">
+            <p class="demo-change-head">
+              <span>Proposed change</span>
+              <span class="pill pill-pending" data-demo-change>Waiting for approval</span>
             </p>
+            <p><strong>Must not:</strong> include customer email addresses in the export</p>
           </div>
+          <div class="demo-steps" role="group" aria-label="Preview steps">
+            <button type="button" class="step is-next" data-demo-action="approve"><span class="step-mark" aria-hidden="true">1</span><span data-step-label>Approve the change</span></button>
+            <button type="button" class="step" data-demo-action="launch" aria-disabled="true"><span class="step-mark" aria-hidden="true">2</span><span data-step-label>Send it to the running agents</span></button>
+            <button type="button" class="step" data-demo-action="hold"><span class="step-mark" aria-hidden="true">3</span><span data-step-label>Put the goal on hold</span></button>
+          </div>
+          <p class="demo-status" role="status" data-demo-status>Both agents are working from version 1.</p>
+        </div>
+
+        <div class="demo-agents">
+          <article class="agent" data-agent="claude" aria-labelledby="agent-claude">
+            <div class="agent-head"><h3 id="agent-claude">Sam's Claude Code</h3><span class="pill" data-agent-version>Version 1</span></div>
+            <p class="agent-edit"><span>Next edit: <code>src/export/csv.ts</code></span><strong data-agent-verdict>Allowed</strong></p>
+            <p class="agent-says" data-agent-says>Working from version 1, which says nothing about email addresses.</p>
+          </article>
+          <article class="agent" data-agent="codex" aria-labelledby="agent-codex">
+            <div class="agent-head"><h3 id="agent-codex">Your Codex</h3><span class="pill" data-agent-version>Version 1</span></div>
+            <p class="agent-edit"><span>Next edit: <code>src/export/columns.ts</code></span><strong data-agent-verdict>Allowed</strong></p>
+            <p class="agent-says" data-agent-says>Working from version 1, which says nothing about email addresses.</p>
+          </article>
+        </div>
+
+        <div class="demo-foot">
+          <p>The people and the goal are made up; the messages are Align's own, shortened. A new plan reaches the agent as context. From the web app, only a hold on a goal or a stop on one session blocks a tool call.</p>
+          <button type="button" class="demo-reset" data-demo-action="reset">Start again</button>
         </div>
       </div>
     </section>
 
-    <!-- Interactive 3-Step Northstar Control-Loop Preview -->
-    <section id="demo" class="demo-shell" aria-label="Interactive Northstar control-loop preview" data-landing-demo>
-      <div class="demo-topbar">
-        <div>
-          <div class="demo-badges">
-            <span class="eyebrow-label">Interactive preview</span>
-            <span class="pill">Fictional: Northstar (sample)</span>
-            <span class="pill pill-receipt">Zero login · Client-side</span>
-          </div>
-          <h2 class="demo-heading">Try the 3-step control loop right in your browser</h2>
-        </div>
-        <button type="button" class="reset-link" data-demo-reset>Reset demo</button>
-      </div>
+    <!-- A recording of a real session goes here once there is one. -->
 
-      <!-- 3-step segmented switcher -->
-      <div class="step-tabs" role="tablist" aria-label="Northstar control-loop steps">
-        <button
-          type="button"
-          role="tab"
-          class="step-tab"
-          id="demo-tab-approve"
-          aria-selected="true"
-          aria-controls="demo-panel-goal"
-          tabindex="0"
-          data-demo-tab="approve"
-          data-completed="false"
-        >
-          <span class="step-tab-left">
-            <span class="step-num" data-step-num="approve">1</span>
-            <span>Approve proposal</span>
-          </span>
-          <span class="step-done hidden" data-step-done="approve">done</span>
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          class="step-tab"
-          id="demo-tab-launch"
-          aria-selected="false"
-          aria-controls="demo-panel-goal"
-          tabindex="-1"
-          data-demo-tab="launch"
-          data-completed="false"
-        >
-          <span class="step-tab-left">
-            <span class="step-num" data-step-num="launch">2</span>
-            <span>Launch v2 &amp; Hold goal</span>
-          </span>
-          <span class="step-done hidden" data-step-done="launch">done</span>
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          class="step-tab"
-          id="demo-tab-inbox"
-          aria-selected="false"
-          aria-controls="demo-panel-inbox"
-          tabindex="-1"
-          data-demo-tab="inbox"
-          data-completed="false"
-        >
-          <span class="step-tab-left">
-            <span class="step-num" data-step-num="inbox">3</span>
-            <span>Teammate inbox</span>
-          </span>
-          <span class="step-done hidden" data-step-done="inbox">done</span>
-        </button>
-      </div>
-
-      <!-- Step 1 & Step 2 workspace split -->
-      <div class="demo-grid" role="tabpanel" id="demo-panel-goal" aria-labelledby="demo-tab-approve" data-pane-main>
-        <!-- Left card: Proposal, budget cap, and Launch/Hold controls -->
-        <div class="demo-card">
-          <div class="demo-card-head">
-            <div>
-              <p class="eyebrow-label">Security team goal</p>
-              <h3 class="demo-card-title">Pass the security review</h3>
-            </div>
-            <div class="term-pills">
-              <span class="pill pill-receipt">Given to the agent as context</span>
-              <span class="pill pill-pending" data-goal-status>Pending approval</span>
-            </div>
-          </div>
-
-          <p class="demo-meta-row">
-            Contributes to <strong>Expand to regulated customers</strong> · Blocks <strong>Ship self-serve onboarding</strong>
-          </p>
-
-          <!-- Proposed diff summary -->
-          <div class="inset-box">
-            <p class="eyebrow-label">Proposed diff (rev 1 -&gt; v2)</p>
-            <ul class="measure-list">
-              <li class="measure-row">
-                <span>Open high-severity findings</span>
-                <span class="measure-target">0</span>
-              </li>
-              <li class="measure-row">
-                <span>Review signed off</span>
-                <span class="measure-target">end of quarter</span>
-              </li>
-              <li class="measure-row added">
-                <span>+ Pen test window booked</span>
-                <span class="measure-target">before launch</span>
-              </li>
-            </ul>
-            <div class="limit-line">
-              <span class="limit-tag">Must not:</span>
-              <span> Push the pen-test window past May (Security review kickoff)</span>
-            </div>
-          </div>
-
-          <!-- Budget cap and spend meter -->
-          <div class="spend-meter" role="group" aria-label="Team budget and spend meter">
-            <div class="spend-meter-top">
-              <span class="eyebrow-label">Monthly team budget cap</span>
-              <span class="pill pill-watch" data-budget-badge>80% notice · $240 / $300 UTC</span>
-            </div>
-            <div class="meter-track" role="progressbar" aria-valuenow="80" aria-valuemin="0" aria-valuemax="100" aria-label="Monthly budget spent">
-              <div class="meter-fill" style="width: 80%"></div>
-            </div>
-            <div class="spend-meter-foot">
-              <span>Daily cap: $25.00 via align limit</span>
-              <span>Transcript metered · 0 prompts proxied</span>
-            </div>
-          </div>
-
-          <!-- Step 1 actions -->
-          <div data-step-controls="approve">
-            <div class="action-row">
-              <button type="button" class="btn btn-primary" data-action="approve">
-                Approve proposal
-              </button>
-              <button type="button" class="btn btn-secondary" data-action="request-changes">
-                Request changes
-              </button>
-              <button type="button" class="btn btn-ghost hidden" data-action="goto-launch">
-                Next: Launch v2 &amp; Hold -&gt;
-              </button>
-            </div>
-            <div class="callout" style="margin-top: 10px;" data-approve-note>
-              Approver set: <strong>Security lead</strong>. Click <strong>Approve proposal</strong> to record approval without silently mutating running agents, or click <strong>Request changes</strong> to counter.
-            </div>
-          </div>
-
-          <!-- Step 2 actions -->
-          <div class="hidden" data-step-controls="launch">
-            <div class="action-row">
-              <button type="button" class="btn btn-primary" data-action="launch">
-                Launch v2
-              </button>
-              <button type="button" class="btn btn-danger" data-action="toggle-hold">
-                Hold goal
-              </button>
-              <button type="button" class="btn btn-secondary" data-action="goto-inbox">
-                Next: Teammate inbox -&gt;
-              </button>
-            </div>
-            <div class="callout" style="margin-top: 10px;" data-launch-note>
-              Active run monitored across <strong>Claude Code</strong> and <strong>Codex</strong>. Launch v2 to push the approved diff at the next turn, or click <strong>Hold goal</strong> to test fail-closed PreToolUse blocking.
-            </div>
-          </div>
-
-          <div class="decision-strip" role="status">
-            Decision record: <strong data-decision-record>Waiting for Security lead review</strong>
-          </div>
-        </div>
-
-        <!-- Right pane: Live agent monitor + fail-closed hook output + audit stream -->
-        <div class="demo-terminal">
-          <div class="term-head">
-            <div class="term-agent">
-              <span class="dot dot-green" data-agent-dot aria-hidden="true"></span>
-              <span>Live monitor · Claude Code hook</span>
-            </div>
-            <div class="term-pills">
-              <span class="pill" data-plan-pill>Plan: v1</span>
-              <span class="pill pill-receipt" data-receipt-pill>Receipt: received</span>
-            </div>
-          </div>
-
-          <div data-hook-view>
-            <p class="term-cmd">$ PreToolUse check · offline 24 ms · Edit src/signup/regulated-gate.ts</p>
-            <div class="term-box" style="margin-top: 8px;">
-              <div><strong>Active plan:</strong> Pass the security review (v1)</div>
-              <div>Measures: Open high-severity findings (0), Review signed off (end of quarter)</div>
-              <div>Limit (must not): Push the pen-test window past May</div>
-              <div style="margin-top: 6px; color: var(--st-approved);">Status: PreToolUse allow · No unlaunched changes injected.</div>
-            </div>
-          </div>
-
-          <div class="audit-stream">
-            <p class="eyebrow-label">Live audit stream</p>
-            <ul class="audit-list" data-audit-list tabindex="0" aria-label="Live audit stream"></ul>
-          </div>
-
-          <p class="term-foot">
-            Hooks read local SQLite cache only (&lt; 300 ms offline). Prompts and model API traffic stay directly between your machine and your model provider.
-          </p>
-        </div>
-      </div>
-
-      <!-- Step 3: Teammate Inbox & Touch ID draft-branch preview -->
-      <div class="demo-grid hidden" role="tabpanel" id="demo-panel-inbox" aria-labelledby="demo-tab-inbox" data-pane-inbox>
-        <div class="demo-card">
-          <div class="demo-card-head">
-            <div>
-              <p class="eyebrow-label">Teammate inbox · Incoming edit request</p>
-              <h3 class="demo-card-title">Add SOC 2 pen-test window check to self-serve signup route</h3>
-            </div>
-            <span role="status"><span class="pill pill-pending" data-inbox-status>Waiting for Touch ID</span></span>
-          </div>
-
-          <div class="inset-box">
-            <dl class="meta-dl">
-              <div>
-                <dt>From</dt>
-                <dd>Maya Chen (Product)</dd>
-              </div>
-              <div>
-                <dt>Repository</dt>
-                <dd class="mono">northstar/onboarding</dd>
-              </div>
-              <div>
-                <dt>Payload metadata</dt>
-                <dd>4.2 KB · 1 secret redacted locally</dd>
-              </div>
-              <div>
-                <dt>SHA-256 binding</dt>
-                <dd class="mono">9f3a81e4d0c2b719...4d2c</dd>
-              </div>
-              <div>
-                <dt>Shareable handoff</dt>
-                <dd class="mono">/app/h/9f3a81e4 (0 bytes at rest)</dd>
-              </div>
-              <div>
-                <dt>Target draft branch</dt>
-                <dd class="mono">align/pen-test-gate-check</dd>
-              </div>
-            </dl>
-            <div class="files-strip">
-              Files: src/signup/regulated-gate.ts, test/signup/regulated-gate.test.ts
-            </div>
-          </div>
-
-          <div class="action-row">
-            <button type="button" class="btn btn-primary" data-action="inbox-touch-id">
-              Confirm with Touch ID &amp; land draft branch
-            </button>
-            <button type="button" class="btn btn-secondary" data-action="inbox-always">
-              Always allow (draft branches)
-            </button>
-            <button type="button" class="btn btn-danger" data-action="inbox-decline">
-              Decline
-            </button>
-            <button type="button" class="btn btn-secondary hidden" data-action="inbox-undo">
-              align undo --cwd ~/code/onboarding
-            </button>
-          </div>
-
-          <div class="decision-strip">
-            Approval mode: <strong>macOS Touch ID (Secure Enclave P-256) / Linux &amp; SSH Ed25519 TTY software key</strong> (WebAuthn passkey for browser sign-in)
-          </div>
-        </div>
-
-        <div class="demo-terminal">
-          <div class="term-head">
-            <div class="term-agent">
-              <span class="dot dot-blue" data-inbox-dot aria-hidden="true"></span>
-              <span>Local machine · git worktree</span>
-            </div>
-            <span class="pill pill-receipt" data-worktree-pill>Working tree: untouched</span>
-          </div>
-
-          <div data-inbox-terminal>
-            <div class="term-box">
-              <div><strong>Zero source bytes on server before consent.</strong></div>
-              <div style="margin-top: 6px;">1. Maya Chen confirmed locally with Touch ID and shared metadata only via /app/h/9f3a81e4.</div>
-              <div style="margin-top: 4px;">2. Click <strong>Confirm with Touch ID &amp; land draft branch</strong> to verify a single-use SHA-256 grant and land onto <code>align/pen-test-gate-check</code>.</div>
-            </div>
-          </div>
-
-          <p class="term-foot">
-            Incoming edits land only onto isolated <code>align/*</code> draft branches. Your active working tree is never modified without explicit merge or apply.
-          </p>
-        </div>
-      </div>
-
-      <div class="demo-footer">
-        <span>
-          Want the live SQLite-backed studio on your machine? Run the installer above or inspect the
-          <a href="https://github.com/liminalworksinc/align" target="_blank" rel="noopener noreferrer">source on GitHub</a>.
-        </span>
-        <span class="eyebrow-label">Zero external requests · MIT local core</span>
-      </div>
+    <section id="how" class="section" aria-labelledby="how-title">
+      <h2 id="how-title" class="section-title">How it works</h2>
+      <ol class="columns">
+        <li>
+          <h3>1. People decide.</h3>
+          <p>A plan in Align is a goal, with versions, measures and limits. Its owner can save a new version directly. Anyone else on the team, except a viewer, can propose a change, and only the goal's approvers can accept one. Approving is not launching: shared sessions keep the current version until an approver launches the new one.</p>
+        </li>
+        <li>
+          <h3>2. A hook on each computer delivers.</h3>
+          <p>The coding app runs Align's hook, a small local program, at each prompt and before each tool call, such as an edit or a command. The hook reads local files, never the network. A background sync brings in new versions, holds and stops.</p>
+          <p>A hold pauses every shared session on a goal: once it has reached the computer, Align refuses every tool call, reading included, even with no network. A stop pauses one session and leaves only the app's read-only tools working.</p>
+        </li>
+        <li>
+          <h3>3. You choose what leaves your computer.</h3>
+          <p>Sessions stay private until you share one. By default, sharing sends only metadata: no prompts, replies or code. Reviews, sandboxed edits and requests to teammates need your confirmation, or a permission you saved earlier. In 0.5.0 the web app's framework, Next.js, sends usage reports to its maker unless you set <code>NEXT_TELEMETRY_DISABLED=1</code>.</p>
+        </li>
+      </ol>
     </section>
 
-    <!-- 33-second Embedded Demo Video -->
-    <section id="video" class="section" aria-label="33-second walkthrough video">
-      <div class="section-head">
+    <section id="apps" class="section" aria-labelledby="apps-title">
+      <h2 id="apps-title" class="section-title">Works with five coding apps</h2>
+      <p class="section-lead">
+        <code>align install</code> adds Align's hooks to the apps it finds on your computer. In each of them, a hold or a stop blocks the agent's next edit. A few things differ:
+      </p>
+      <table class="apps">
+        <thead>
+          <tr><th scope="col">App</th><th scope="col">Good to know</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">Claude Code</th><td>New versions arrive at the next prompt, or at the next tool call if the agent is already working.</td></tr>
+          <tr><th scope="row">Codex</th><td>New versions arrive at the next prompt, or at the next tool call if the agent is already working. First open <code>/hooks</code> and trust the Align hooks. Hosted web search bypasses them.</td></tr>
+          <tr><th scope="row">Cursor</th><td>In 0.5.0, start a new session to get a new version of the plan. In later releases it arrives after the next tool call. Token use cannot be metered locally, and requests sent to the agent, such as one to update its plan, do not show.</td></tr>
+          <tr><th scope="row">Gemini CLI</th><td>New versions arrive at the next prompt.</td></tr>
+          <tr><th scope="row">Antigravity</th><td>New versions arrive at the next prompt, or before the agent's next step if it is already working. In 0.5.0, a hold or a stop can miss its subagents.</td></tr>
+        </tbody>
+      </table>
+      <p class="section-foot">
+        The hooks have been used in live Claude Code and Codex sessions. For Cursor, Gemini CLI and Antigravity they are written from each app's published format and covered by tests, but no run inside the app itself is on record yet. <a href="https://github.com/liminalworksinc/align/blob/main/packages/align-agent/HARNESS_FACTS.md" target="_blank" rel="noopener noreferrer">What each app supports, with sources</a>
+      </p>
+    </section>
+
+    <section id="more" class="section" aria-labelledby="more-title">
+      <h2 id="more-title" class="section-title">Also in Align</h2>
+      <div class="columns">
         <div>
-          <p class="eyebrow-label">See it in action</p>
-          <h2 class="section-title">33-second live walkthrough</h2>
-          <p class="section-lead">
-            Watch the full Northstar control loop, Teammate Inbox handoff, 5-harness hook setup, <code>align doctor</code>, and <code>align sent --share-card</code> in one uninterrupted clip.
-          </p>
+          <h3>Requests between teammates</h3>
+          <p>Send a review or an edit request to a teammate's inbox. Incoming edits can land on a draft branch, away from their working files.</p>
         </div>
-        <span class="pill pill-receipt">1440x900 H.264 · Self-hosted</span>
-      </div>
-
-      <div class="video-frame">
-        <div class="video-chrome">
-          <div class="window-dots" aria-hidden="true">
-            <span class="window-dot"></span>
-            <span class="window-dot"></span>
-            <span class="window-dot"></span>
-          </div>
-          <span class="eyebrow-label">align-demo.mp4 · 0:33</span>
+        <div>
+          <h3>Edits you can undo</h3>
+          <p>An edit an agent makes in a sandbox needs your approval, leaves a receipt of exactly what was sent, and reverses with <code>align undo</code>.</p>
         </div>
-
-        <video
-          class="video-player"
-          controls
-          playsinline
-          preload="metadata"
-          poster="assets/align-banner-dark.png"
-          width="1440"
-          height="900"
-          data-demo-video
-        >
-          <source src="assets/align-demo.mp4" type="video/mp4">
-          <img
-            src="assets/align-demo.gif"
-            alt="Align 33-second live walkthrough showing the Northstar control loop, Teammate Inbox, 5-harness setup, align doctor, and align sent share card"
-            width="1440"
-            height="900"
-          >
-        </video>
-
-        <div class="video-chapters">
-          <span class="pill">0:00 Northstar approval &amp; launch</span>
-          <span class="pill">0:11 Fail-closed goal hold</span>
-          <span class="pill">0:18 Teammate Inbox &amp; draft branch</span>
-          <span class="pill">0:25 align doctor &amp; share-card receipt</span>
+        <div>
+          <h3>Token use by goal</h3>
+          <p>See usage by goal, estimated at list price. Set monthly team budgets, with notices at 80% and 100%.</p>
         </div>
       </div>
     </section>
 
-    <!-- 5-Harness Control Plane -->
-    <section id="harnesses" class="section" aria-label="5-Harness Control Plane">
-      <div class="section-head">
-        <div>
-          <p class="eyebrow-label">One local CLI · Five coding harnesses</p>
-          <h2 class="section-title">5-Harness Control Plane</h2>
-          <p class="section-lead">
-            <code>align install</code> detects installed coding apps on your machine and wires offline hooks that enforce goal holds, deliver launched deltas, and report honest per-harness capabilities.
-          </p>
-        </div>
-        <span class="pill pill-reported">Plus OpenCode plugin adapter</span>
-      </div>
-
-      <div class="harness-grid">
-        <article class="harness-card">
-          <div class="harness-top">
-            <h3 class="harness-name">Claude Code</h3>
-            <span class="pill pill-approved">Exact tokens</span>
-          </div>
-          <p class="harness-body">
-            Synchronous <code>PreToolUse</code> and <code>UserPromptSubmit</code> fail-closed enforcement under 300 ms, mid-turn goal delta injection, and user-only <code>systemMessage</code> budget notices outside model context.
-          </p>
-          <div class="harness-kv">
-            <span><strong>Config:</strong> ~/.claude/skills/align/</span>
-            <span><strong>Metering:</strong> Local JSONL transcripts</span>
-          </div>
-        </article>
-
-        <article class="harness-card">
-          <div class="harness-top">
-            <h3 class="harness-name">OpenAI Codex</h3>
-            <span class="pill pill-approved">Exact tokens</span>
-          </div>
-          <p class="harness-body">
-            Fail-closed <code>PreToolUse</code> and <code>UserPromptSubmit</code> hooks covering local shell, <code>apply_patch</code>, MCP, and local function tools, with content-hash edit confirmation.
-          </p>
-          <div class="harness-kv">
-            <span><strong>Config:</strong> ~/.codex/hooks.json</span>
-            <span><strong>Caveat:</strong> Hosted WebSearch bypasses PreToolUse</span>
-          </div>
-        </article>
-
-        <article class="harness-card">
-          <div class="harness-top">
-            <h3 class="harness-name">Antigravity</h3>
-            <span class="pill pill-approved">Exact tokens</span>
-          </div>
-          <p class="harness-body">
-            Strict JSON fail-closed <code>PreToolUse</code> and <code>PreInvocation</code> hooks with automatic <code>toolCall</code> unwrapping and goal deltas injected cleanly at <code>PreInvocation</code>.
-          </p>
-          <div class="harness-kv">
-            <span><strong>Config:</strong> ~/.gemini/config/hooks.json</span>
-            <span><strong>Metering:</strong> Local brain transcript.jsonl</span>
-          </div>
-        </article>
-
-        <article class="harness-card">
-          <div class="harness-top">
-            <h3 class="harness-name">Cursor</h3>
-            <span class="pill pill-watch">Unmetered locally</span>
-          </div>
-          <p class="harness-body">
-            Native <code>failClosed: true</code> on <code>preToolUse</code> and <code>beforeShellExecution</code> so process errors or timeouts block tool runs instead of failing open.
-          </p>
-          <div class="harness-kv">
-            <span><strong>Config:</strong> ~/.cursor/hooks.json &amp; mcp.json</span>
-            <span><strong>Metering:</strong> Cloud-billed (never faked as $0)</span>
-          </div>
-        </article>
-
-        <article class="harness-card">
-          <div class="harness-top">
-            <h3 class="harness-name">Gemini CLI</h3>
-            <span class="pill pill-approved">Exact tokens</span>
-          </div>
-          <p class="harness-body">
-            Strict JSON-only <code>BeforeTool</code> and <code>BeforeAgent</code> hooks with millisecond timeouts, RegExp tool matchers, and one-command OAuth MCP setup via <code>/mcp auth align</code>.
-          </p>
-          <div class="harness-kv">
-            <span><strong>Config:</strong> ~/.gemini/settings.json</span>
-            <span><strong>Metering:</strong> Local chat transcripts + thoughts</span>
-          </div>
-        </article>
-
-        <article class="harness-card">
-          <div class="harness-top">
-            <h3 class="harness-name">MCP &amp; OpenCode</h3>
-            <span class="pill pill-launched">Read-only OAuth</span>
-          </div>
-          <p class="harness-body">
-            Connect any OAuth MCP client to <code>/api/mcp</code> to read goals, limits, and briefs as the signed-in user. OpenCode also supports hard fail-closed enforcement via <code>tool.execute.before</code>.
-          </p>
-          <div class="harness-kv">
-            <span><strong>Endpoint:</strong> /api/mcp (read-only)</span>
-            <span><strong>Boundary:</strong> MCP-only apps cannot be halted</span>
-          </div>
-        </article>
-      </div>
-    </section>
-
-    <!-- Before vs. After -->
-    <section id="before-after" class="section" aria-label="Before and after comparison">
-      <div class="section-head">
-        <div>
-          <p class="eyebrow-label">Why teams add a control plane</p>
-          <h2 class="section-title">Before vs. After Align</h2>
-        </div>
-      </div>
-
-      <div class="compare-grid">
-        <article class="compare-card">
-          <h3 class="compare-title">Agent drift</h3>
-          <div class="compare-pair">
-            <div class="compare-before">
-              <span class="compare-tag">Without Align</span>
-              <div>Plan changes sit in Slack or Notion while running agent sessions keep building against yesterday's spec.</div>
-            </div>
-            <div class="compare-after">
-              <span class="compare-tag">With Align</span>
-              <div>Immutable versioned goals, explicit approval sets, delivery receipts on every read, and live replan, hold, or stop directives across 5 harnesses.</div>
-            </div>
-          </div>
-        </article>
-
-        <article class="compare-card">
-          <h3 class="compare-title">Unaudited edits &amp; reviews</h3>
-          <div class="compare-pair">
-            <div class="compare-before">
-              <span class="compare-tag">Without Align</span>
-              <div>One-off shell runs mutate your working tree with no approval signature, no receipt, and no clean rollback.</div>
-            </div>
-            <div class="compare-after">
-              <span class="compare-tag">With Align</span>
-              <div>Multi-provider BYOK reviews, zero-Docker <code>patch_worktree</code> or sealed-container sandboxes, macOS Touch ID or Linux/SSH Ed25519 TTY approval (WebAuthn passkey for browser sign-in), <code>align sent --share-card</code>, and instant <code>align undo</code>.</div>
-            </div>
-          </div>
-        </article>
-
-        <article class="compare-card">
-          <h3 class="compare-title">Invisible token spend</h3>
-          <div class="compare-pair">
-            <div class="compare-before">
-              <span class="compare-tag">Without Align</span>
-              <div>No visibility into which goals burn tokens or when a team crosses its monthly budget until the invoice arrives.</div>
-            </div>
-            <div class="compare-after">
-              <span class="compare-tag">With Align</span>
-              <div>Local transcript metering at list price (with honest unmetered labels where a harness is cloud-opaque), goal-level target shares, and monthly UTC budgets with 80% / 100% notices.</div>
-            </div>
-          </div>
-        </article>
-
-        <article class="compare-card">
-          <h3 class="compare-title">Slack copy-paste handoffs</h3>
-          <div class="compare-pair">
-            <div class="compare-before">
-              <span class="compare-tag">Without Align</span>
-              <div>Teammates paste diffs over chat, leak local secrets, and overwrite each other's uncommitted working files.</div>
-            </div>
-            <div class="compare-after">
-              <span class="compare-tag">With Align</span>
-              <div>Multiplayer Teammate Inbox and zero-bytes-at-rest <code>/app/h/&lt;token&gt;</code> links with local redaction, double consent, and isolated <code>align/*</code> draft branches.</div>
-            </div>
-          </div>
-        </article>
-      </div>
-    </section>
-
-    <!-- Honest Boundaries -->
-    <section id="boundaries" class="section" aria-label="Honest boundaries">
-      <div class="section-head">
-        <div>
-          <p class="eyebrow-label">Built for trust, not hype</p>
-          <h2 class="section-title">Honest Boundaries</h2>
-          <p class="section-lead">
-            Align labels exactly what is locally enforced, what is locally metered, and what remains outside its reach.
-          </p>
-        </div>
-      </div>
-
-      <div class="boundaries-grid">
-        <article class="boundary-card enforced">
-          <span class="pill pill-approved">Hook-enforced</span>
-          <h3>Fail-closed local gates</h3>
-          <ul class="boundary-list">
-            <li><strong>Goal holds &amp; stop latches:</strong> Local hooks block tool calls offline under 300 ms on connected CLI harnesses, from the next sync after they are set until someone releases them. A goal's limits are context for the agent: hooks do not block a tool call for breaking one.</li>
-            <li><strong>Transfer &amp; sandbox consent:</strong> Outbound BYOK reviews, sandbox edits, and Teammate Inbox deliveries require macOS Touch ID or Linux/SSH Ed25519 TTY approval with SHA-256 receipts (WebAuthn passkeys are used for browser sign-in).</li>
-            <li><strong>Zero prompt proxy:</strong> Model prompts and responses travel directly between your computer and your model provider.</li>
-          </ul>
-        </article>
-
-        <article class="boundary-card metered">
-          <span class="pill pill-launched">Metered locally</span>
-          <h3>Transcript list-price tracking</h3>
-          <ul class="boundary-list">
-            <li><strong>Exact token reads:</strong> Deduplicated local transcript and rollout parsing for Claude Code, Codex, Antigravity, and Gemini CLI (plus plugin-reported counts for OpenCode).</li>
-            <li><strong>Budgets &amp; target shares:</strong> Trailing 7-day and 6-week goal allocations plus monthly UTC team budgets with non-blocking 80% / 100% notices.</li>
-            <li><strong>Private by default:</strong> Sessions stay on your disk until you explicitly run <code>align share</code>; metadata-only is the default.</li>
-          </ul>
-        </article>
-
-        <article class="boundary-card unmetered">
-          <span class="pill pill-watch">Unmetered &amp; non-claims</span>
-          <h3>What Align does not claim</h3>
-          <ul class="boundary-list">
-            <li><strong>Cursor spend is unmetered:</strong> Cursor bills cloud-side, so Align displays <em>Spend not metered locally</em> and never invents <code>$0.00</code> rows.</li>
-            <li><strong>Harness &amp; MCP limits:</strong> Codex hosted <code>WebSearch</code> bypasses <code>PreToolUse</code>. MCP-only apps can read goals over OAuth, not be stopped by Align.</li>
-            <li><strong>No outcome verification:</strong> Evidence links are labelled (<code>self-reported</code> or <code>agent-reported</code>) and never verified. Goal decision records live in SQLite without external signatures.</li>
-          </ul>
-        </article>
-      </div>
-    </section>
-
-    <!-- Screenshots Showcase -->
-    <section id="screenshots" class="section" aria-label="Application screenshots">
-      <div class="section-head">
-        <div>
-          <p class="eyebrow-label">Local web studio</p>
-          <h2 class="section-title">Obsidian &amp; Warm Paper surfaces</h2>
-          <p class="section-lead">
-            Capture-verified screenshots from the live Next.js 16 + SQLite studio in both dark and light Brand-4 themes.
-          </p>
-        </div>
-        <div class="shot-controls" role="group" aria-label="Screenshot theme preview">
-          <button type="button" class="shot-btn" data-shot-theme="dark" aria-pressed="true">Dark</button>
-          <button type="button" class="shot-btn" data-shot-theme="light" aria-pressed="false">Light</button>
-        </div>
-      </div>
-
-      <div class="shots-grid">
-        <figure class="shot-card">
-          <img
-            class="shot-img"
-            src="assets/preview-landing-dark.png"
-            data-shot-img="landing"
-            alt="Align public landing page and interactive Northstar control-loop preview"
-            width="1440"
-            height="900"
-            loading="lazy"
-          >
-          <figcaption class="shot-caption">
-            <span><strong>Public landing &amp; preview</strong> (<code>/</code>)</span>
-            <span class="eyebrow-label" data-shot-label="landing">Obsidian dark</span>
-          </figcaption>
+    <section id="web-app" class="section" aria-labelledby="web-app-title">
+      <h2 id="web-app-title" class="section-title">What the web app looks like</h2>
+      <p class="section-lead">The same story in the real app, with sample data. The app runs on your own computer.</p>
+      <div class="shots">
+        <figure>
+          <img class="only-dark" src="assets/app-request-dark.webp" width="1120" height="862" loading="lazy" alt="A pending change request in Align. Sam Ortiz asks to change Ship CSV export and says why. A table adds the limit: Must not include customer email addresses in the export. Buttons below approve it, suggest a change or decline.">
+          <img class="only-light" src="assets/app-request-light.webp" width="1120" height="862" loading="lazy" alt="A pending change request in Align. Sam Ortiz asks to change Ship CSV export and says why. A table adds the limit: Must not include customer email addresses in the export. Buttons below approve it, suggest a change or decline.">
+          <figcaption>A proposed change: who asked, why, and exactly what it adds.</figcaption>
         </figure>
-
-        <figure class="shot-card">
-          <img
-            class="shot-img"
-            src="assets/preview-inbox-dark.png"
-            data-shot-img="inbox"
-            alt="Align Teammate Inbox and 4-item daily-loop workspace navigation"
-            width="1440"
-            height="900"
-            loading="lazy"
-          >
-          <figcaption class="shot-caption">
-            <span><strong>Multiplayer Teammate Inbox</strong> (<code>/app/inbox</code>)</span>
-            <span class="eyebrow-label" data-shot-label="inbox">Obsidian dark</span>
-          </figcaption>
+        <figure>
+          <img class="only-dark" src="assets/app-hold-dark.webp" width="1120" height="862" loading="lazy" alt="The goal Ship CSV export, now version 2, under a banner that says all agents on this goal are on hold and their tools are blocked until someone who can approve for the goal releases it.">
+          <img class="only-light" src="assets/app-hold-light.webp" width="1120" height="862" loading="lazy" alt="The goal Ship CSV export, now version 2, under a banner that says all agents on this goal are on hold and their tools are blocked until someone who can approve for the goal releases it.">
+          <figcaption>The same goal on version 2, put on hold.</figcaption>
         </figure>
       </div>
     </section>
 
-    <!-- 14-Language README links -->
-    <section id="languages" class="section" aria-label="Documentation in 14 languages">
-      <div class="lang-panel">
-        <p class="eyebrow-label">Global documentation</p>
-        <h2 class="section-title" style="font-size: 26px;">Read the README in 14 languages on GitHub</h2>
-        <div class="lang-grid">
-          <a class="lang-link" href="https://github.com/liminalworksinc/align/blob/main/README.md" target="_blank" rel="noopener noreferrer">English</a>
-          <a class="lang-link" href="https://github.com/liminalworksinc/align/blob/main/docs/i18n/README.zh-CN.md" target="_blank" rel="noopener noreferrer">简体中文</a>
-          <a class="lang-link" href="https://github.com/liminalworksinc/align/blob/main/docs/i18n/README.zh-TW.md" target="_blank" rel="noopener noreferrer">繁體中文</a>
-          <a class="lang-link" href="https://github.com/liminalworksinc/align/blob/main/docs/i18n/README.ja.md" target="_blank" rel="noopener noreferrer">日本語</a>
-          <a class="lang-link" href="https://github.com/liminalworksinc/align/blob/main/docs/i18n/README.ko.md" target="_blank" rel="noopener noreferrer">한국어</a>
-          <a class="lang-link" href="https://github.com/liminalworksinc/align/blob/main/docs/i18n/README.es.md" target="_blank" rel="noopener noreferrer">Español</a>
-          <a class="lang-link" href="https://github.com/liminalworksinc/align/blob/main/docs/i18n/README.pt-BR.md" target="_blank" rel="noopener noreferrer">Português (Brasil)</a>
-          <a class="lang-link" href="https://github.com/liminalworksinc/align/blob/main/docs/i18n/README.fr.md" target="_blank" rel="noopener noreferrer">Français</a>
-          <a class="lang-link" href="https://github.com/liminalworksinc/align/blob/main/docs/i18n/README.de.md" target="_blank" rel="noopener noreferrer">Deutsch</a>
-          <a class="lang-link" href="https://github.com/liminalworksinc/align/blob/main/docs/i18n/README.ru.md" target="_blank" rel="noopener noreferrer">Русский</a>
-          <a class="lang-link" href="https://github.com/liminalworksinc/align/blob/main/docs/i18n/README.hi.md" target="_blank" rel="noopener noreferrer">हिन्दी</a>
-          <a class="lang-link" href="https://github.com/liminalworksinc/align/blob/main/docs/i18n/README.tr.md" target="_blank" rel="noopener noreferrer">Türkçe</a>
-          <a class="lang-link" href="https://github.com/liminalworksinc/align/blob/main/docs/i18n/README.vi.md" target="_blank" rel="noopener noreferrer">Tiếng Việt</a>
-          <a class="lang-link" href="https://github.com/liminalworksinc/align/blob/main/docs/i18n/README.id.md" target="_blank" rel="noopener noreferrer">Bahasa Indonesia</a>
-        </div>
-      </div>
+    <section id="limits" class="section" aria-labelledby="limits-title">
+      <h2 id="limits-title" class="section-title">What Align does not do yet</h2>
+      <ul class="limits">
+        <li><strong>It does not check the work.</strong> Align records which version it delivered, not whether the agent met the goal. Evidence links are labelled by who added them and are not verified.</li>
+        <li><strong>It reaches only the sessions you share through the <code>align</code> command.</strong> An AI app connected only over MCP can read goals, but Align cannot stop it or tell which version it acted on.</li>
+        <li><strong>A hold is not instant.</strong> It takes effect once a sync has brought it to the computer, so a tool call just before that still runs.</li>
+        <li><strong>A crashed hook may block nothing.</strong> If Align's hook itself crashes, most of the apps let that tool call run, even during a hold. Cursor is set to block it.</li>
+        <li><strong>Coverage differs by app.</strong> Codex's hosted web search bypasses the hook. Cursor does not show requests sent to the agent, and its token use cannot be metered locally. In 0.5.0, a hold or a stop can miss Antigravity's subagents.</li>
+        <li><strong>Goal limits and block rules are not a security boundary.</strong> A goal's limits reach the agent as context and block nothing. Block rules you add on your computer catch ordinary commands, and an agent can get around them.</li>
+        <li><strong>Goal decision records are not cryptographically signed.</strong> They live in Align's database.</li>
+        <li><strong>No outside team has evaluated it yet.</strong> <a href="https://github.com/liminalworksinc/align/blob/main/docs/roadmap/README.md" target="_blank" rel="noopener noreferrer">What works today and what is being worked on</a></li>
+      </ul>
+    </section>
+
+    <section id="read-more" class="section" aria-labelledby="read-more-title">
+      <h2 id="read-more-title" class="section-title">Read more</h2>
+      <ul class="links">
+        <li><a href="https://github.com/liminalworksinc/align#readme" target="_blank" rel="noopener noreferrer">README</a>, in 14 languages</li>
+        <li><a href="https://github.com/liminalworksinc/align/blob/main/docs/user/getting-started.md" target="_blank" rel="noopener noreferrer">Getting started</a>, from install to the first shared session</li>
+        <li><a href="https://github.com/liminalworksinc/align/blob/main/docs/trust/security-overview.md" target="_blank" rel="noopener noreferrer">Security overview</a>, with what is stored and where</li>
+        <li><a href="evidence/">A synthetic test</a>: scripted events run through Align's local log, with no coding agent and no model</li>
+      </ul>
     </section>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <div>
-        <strong style="font-family: var(--font-display); font-size: 19px; color: var(--text-1); margin-right: 10px;">Align</strong>
-        <span>MIT License · Built by Sean Nejad and Shruti Rajagopal Nejad at Liminal.</span>
-      </div>
+      <p>MIT License. Built by Sean Nejad and Shruti Rajagopal Nejad at Liminal.</p>
       <div class="footer-links">
         <a href="https://github.com/liminalworksinc/align" target="_blank" rel="noopener noreferrer">GitHub</a>
-        <a href="https://github.com/liminalworksinc/align/releases/tag/agent-v0.5.0" target="_blank" rel="noopener noreferrer">agent-v0.5.0</a>
+        <a href="https://github.com/liminalworksinc/align/releases/tag/agent-v0.5.0" target="_blank" rel="noopener noreferrer">Release 0.5.0</a>
         <a href="https://github.com/liminalworksinc/align/blob/main/packages/align-agent/README.md" target="_blank" rel="noopener noreferrer">CLI reference</a>
         <a href="https://github.com/liminalworksinc/align/blob/main/docs/MCP.md" target="_blank" rel="noopener noreferrer">MCP setup</a>
         <a href="https://github.com/liminalworksinc/align/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Security</a>
+        <a href="https://github.com/liminalworksinc/align/issues" target="_blank" rel="noopener noreferrer">Ask a question</a>
       </div>
     </div>
   </footer>

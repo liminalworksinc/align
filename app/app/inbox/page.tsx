@@ -9,7 +9,7 @@ import { PAGE_H1 } from "../_ui/page-title";
 import { currentUser } from "../_ui/server";
 import RelayInbox from "../relay/view";
 
-export const metadata: Metadata = { title: "Teammate inbox" };
+export const metadata: Metadata = { title: "Teammate requests" };
 
 type Props = { searchParams: Promise<{ workspace_id?: string }> };
 
@@ -32,17 +32,17 @@ async function Gate({ searchParams }: Props) {
     const content = (
       <div className="mx-auto max-w-3xl space-y-5">
         <header className="space-y-1.5">
-          <h1 className={PAGE_H1}>Teammate inbox</h1>
-          <p className="text-[15px] text-(--text-2)">Messages, code reviews, and edit requests with teammates.</p>
+          <h1 className={PAGE_H1}>Teammate requests</h1>
+          <p className="text-[15px] text-(--text-2)">Messages, code reviews and edit requests between you and your teammates.</p>
         </header>
         <Panel>
-          <p className="text-[15px] text-(--text-2)">Teammate inbox is not enabled on this server yet.</p>
+          <p className="text-[15px] text-(--text-2)">Teammate requests are not turned on for this server yet.</p>
         </Panel>
       </div>
     );
     if (me) {
       return (
-        <Shell me={me} ws={workspace_id} tab="Teammate inbox">
+        <Shell me={me} ws={workspace_id} tab="Teammate requests">
           {content}
         </Shell>
       );

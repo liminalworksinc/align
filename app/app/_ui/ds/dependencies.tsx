@@ -6,11 +6,12 @@ import { VersionsCompare, type VersionRow } from "./compare";
 import { EmptyState } from "./empty-state";
 import { Panel } from "./panel";
 import { useRead } from "./read";
+import { useLiveReload } from "../live";
 import { when } from "@/lib/v2/when.mts";
 
 // Goal dependencies (LIM-2472 workstream S, P1): the goals the reader can read as an indented list, not a graph: each
 // goal under the goal it contributes to (contributes_to), with what it depends on (depends_on) said beside it. Select a
-// goal for its details, and compare two of its versions (VersionsCompare, from GET …/goals/<goal> → versions).
+// goal for its details, and compare two of its versions (VersionsCompare).
 // `stale` on a contribution is a real signal: the goal it contributes to has a newer version than the one this goal was
 // last reviewed against. Reads: GET …/goals (feed), GET …/goals/<goal> (versions). Body only: /app/w/<ws>/dependencies.
 
@@ -53,6 +54,7 @@ const STATUS = { active: "Active", achieved: "Achieved", dropped: "Dropped" } as
 
 function Details({ ws, goal, byId }: { ws: string; goal: Goal; byId: Map<string, Goal> }) {
   const d = useRead<{ versions: VersionRow[] }>(`/api/v2/workspaces/${ws}/goals/${goal.id}`);
+  useLiveReload(ws, ["goals"], d.reload);
   const versions = d.data?.versions ?? [];
   const [a, setA] = useState<number | null>(null);
   const [b, setB] = useState<number | null>(null);
@@ -75,7 +77,7 @@ function Details({ ws, goal, byId }: { ws: string; goal: Goal; byId: Map<string,
               Work
             </Link>
             <Link href={`/app/w/${ws}/record?goal=${goal.id}`} className={LINK}>
-              Record
+              History
             </Link>
           </span>
         }
@@ -161,7 +163,7 @@ function Details({ ws, goal, byId }: { ws: string; goal: Goal; byId: Map<string,
                 </select>
               </label>
             </div>
-            {older.version === newer.version ? <p className="text-[14px] text-(--text-2)">Choose two different versions.</p> : <VersionsCompare a={older} b={newer} />}
+            {older.version === newer.version ? <p className="text-[14px] text-(--text-2)">Choose two different versions.</p> : <VersionsCompare key={`${older.version}-${newer.version}`} ws={ws} goalId={goal.id} a={older.version} b={newer.version} titleOf={(id) => byId.get(id)?.title ?? "A goal you can't see"} />}
           </div>
         )}
       </Panel>
@@ -171,6 +173,7 @@ function Details({ ws, goal, byId }: { ws: string; goal: Goal; byId: Map<string,
 
 export function GoalDependencies({ ws, goalId }: { ws: string; goalId?: string }) {
   const feed = useRead<{ goals: Goal[] }>(`/api/v2/workspaces/${ws}/goals`);
+  useLiveReload(ws, ["goals"], feed.reload);
   const goals = useMemo(() => feed.data?.goals ?? [], [feed.data]);
   const nodes = useMemo(() => flatten(goals), [goals]);
   const byId = useMemo(() => new Map(goals.map((g) => [g.id, g])), [goals]);

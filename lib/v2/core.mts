@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { SQLInputValue } from "node:sqlite";
+import { markStorageCleanup } from "./excerpt-retention.mts";
 import { closeLiveWorkspace } from "./v3-relay-retention.mts";
 
 // The parts of lib/v2 that the operator script (scripts/align-admin.mjs) runs outside the app, against the same
@@ -20,7 +21,7 @@ export interface Sql {
 
 /** The PRAGMA user_version of a fully migrated database (lib/v2/db.ts MIGRATIONS.length; db.ts checks they agree).
  *  The operator script refuses any other, so it never writes to a schema it doesn't know. */
-export const SCHEMA_VERSION = 44;
+export const SCHEMA_VERSION = 45;
 /** The newest schema ordinary (hosted) startup migrates to. The operator script accepts this version through
  *  SCHEMA_VERSION, so it keeps working on a hosted database that has not taken the newer migrations. */
 export const STABLE_SCHEMA_VERSION = 36;
@@ -453,6 +454,7 @@ export function purgeWorkspace(db: Sql, wsId: string): boolean {
     const ids = JSON.parse(r.ws_ids_json) as string[];
     if (ids.includes(wsId)) db.run("UPDATE v2_device_requests SET ws_ids_json = ? WHERE id = ?", JSON.stringify(ids.filter((w) => w !== wsId)), r.id);
   }
+  markStorageCleanup(db);
   return db.run("DELETE FROM v2_workspaces WHERE id = ?", wsId) === 1;
 }
 

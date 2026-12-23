@@ -94,7 +94,7 @@ interface ReportRow {
 /** The request (404 when the caller can't read it or it is on another goal), and 409 not_approved unless approved. */
 function approvedRequest(pp: PolicyPrincipal, goalId: string, requestId: string) {
   const cr = getChangeRequest(pp, requestId, goalId);
-  if (cr.state !== "approved" || !cr.approved_by || !cr.decided_at) throw conflict("not_approved", "This change request isn't approved, so it has no value card.");
+  if (cr.state !== "approved" || !cr.approved_by || !cr.decided_at) throw conflict("not_approved", "This proposal isn't approved, so it has no value card.");
   return cr;
 }
 
@@ -135,11 +135,13 @@ export function valueView(pp: PolicyPrincipal, goalId: string, requestId: string
   const team = g.pod_id ? get<{ id: string; name: string }>("SELECT id, name FROM v2_pods WHERE ws_id = ? AND id = ?", pp.wsId, g.pod_id) ?? null : null;
 
   // Delivery: the goal_version directive the launch wrote for this version (none before the launch, or when no session
-  // was bound).
+  // was bound), never one written for a session that joined later.
   const launched = cr.launch === "launched" && cr.version !== null;
   const dir = launched
     ? get<{ id: string }>(
-        "SELECT id FROM v2_directives WHERE ws_id = ? AND goal_id = ? AND kind = 'goal_version' AND json_extract(goal_json, '$.version') = ? ORDER BY seq LIMIT 1",
+        `SELECT d.id FROM v2_directives d WHERE d.ws_id = ? AND d.goal_id = ? AND d.kind = 'goal_version' AND json_extract(d.goal_json, '$.version') = ?
+           AND NOT EXISTS (SELECT 1 FROM v2_directive_targets t JOIN v2_epochs e ON e.ws_id = t.ws_id AND e.session_key = t.session_key AND e.created_at = d.created_at WHERE t.directive_id = d.id)
+         ORDER BY d.seq LIMIT 1`,
         pp.wsId,
         g.id,
         cr.version,

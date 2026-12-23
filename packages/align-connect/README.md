@@ -29,5 +29,5 @@ with JSON-RPC error `-32603` naming the check, and leaves the token file as it w
 - `ALIGN_CONNECT_NO_BROWSER=1` writes the sign-in URL to stderr (the app's MCP log) instead of opening a browser.
 - stdout carries only MCP messages; diagnostics go to stderr.
 
-Checked 2026-10-26 on a local server: Claude Desktop started it, signed in and loaded the five tools (its MCP log);
+Checked 2026-10-26 on a local server: Claude Desktop started it, signed in and loaded the read tools (its MCP log);
 a Claude Code session using the same command held on a pending proposal and picked up the approved one.

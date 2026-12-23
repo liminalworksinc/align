@@ -65,8 +65,9 @@ is a person's judgment, recorded.
 | Review time | For an accepted work item, the time from its latest Ready to the `accepted` review that followed |
 
 A spending period (its wire name is an epoch) follows a binding, not a goal version. Launching a version does not open
-a new one, so one spending period can hold work under several versions. `goal_version_at_start` is the version when
-the period opened, and SHALL NOT be used as the version of work done later in it.
+a new one, so one spending period can hold work under several versions. `goal_version_at_start` is the version
+the agent had when the period was recorded (the goal's version when it had none yet, or its CLI does not say), and SHALL
+NOT be used as the version of work done later in it.
 
 ## What leaves the machine
 
@@ -124,6 +125,11 @@ run outside the hooks, and SHALL never delay or block the agent.
 
 - **WHEN** a commit could belong to either of two shared sessions working in the same folder
 - **THEN** no stamp is kept or sent, and a local lookup says the commit's session is ambiguous
+
+#### Scenario: A commit the person made after refusing the session's
+
+- **WHEN** the person refuses the session's `git commit -m 'Same words'`, commits with the same words themselves, and prompts the session again (test `stamps` "a private session's commits, a commit that failed and those made by hand ...")
+- **THEN** no stamp is kept or sent, since the commit was made when no turn of the session was known to run
 
 ### Requirement: Nothing new is recorded until the person accepts the notice that describes it
 
@@ -654,8 +660,8 @@ plus a new one, with the note as text to edit and its type left to choose, throu
 form for a person who can edit the goal, and a change request for anyone else (`interface` "Limits from pasted meeting
 notes"). Align SHALL write no limit by itself, and the limit SHALL reach agents only in a saved or launched version.
 
-After saving, the page SHALL say "Version <n> is saved. Sessions on this goal get it at their next turn." or that the
-change was proposed and to whom, and offer **Review the next one** when work is waiting.
+After saving, the page SHALL say "Version <n> is saved. Agents on this goal get it at their next prompt or tool call." or
+that the change was proposed and to whom, and offer **Review the next one** when work is waiting.
 
 The correction SHALL read "Carried forward in v<n>" only once a version holding that limit is current, and "Proposed as
 a limit" before then. If a later version drops the limit it SHALL read "No longer in the plan". It SHALL never say that

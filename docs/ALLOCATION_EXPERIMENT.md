@@ -10,16 +10,16 @@ session's answer. This is the three-week A/B/A from the allocation work, run fir
    the target on the Alignments tab (Target changes): its approvers approve and someone launches it.
 3. `align login`, then `align share --dir <folder> --workspace <ws> --goal <goal>` for each working folder. For work
    with no folder of its own, use `::align bind <goal>` inside the session.
-4. Hand-check 30 sessions' bindings (`align sessions`, the Sessions tab) and record the error rate.
+4. Hand-check 30 sessions' bindings (`align sessions`, the Agents page) and record the error rate.
 
 ## Weeks
 | Week | Steering | What to record |
 |---|---|---|
-| 1 | off | Baseline: share of fresh tokens per goal against target (`align allocation --week <monday>`, or the Spend tab). |
-| 2 | on (Spend tab switch, workspace owner) | Same, plus steering lines shown (`align steering status`). |
+| 1 | off | Baseline: share of fresh tokens per goal against target (`align allocation --week <monday>`, or the Spend page). |
+| 2 | on (**Turn reminders on** on the Spend page, workspace owner) | Same, plus steering lines shown (`align steering status`). |
 | 3 | off | Same. |
 
-Changing a target during the run is a new goal version: agents hear it at their next turn, so note the date.
+Changing a target during the run is a new goal version: agents hear it at their next prompt or tool call, so note the date.
 
 ## Pass
 - Push-goal share moves at least 15 points toward target in week 2 and falls back in week 3.

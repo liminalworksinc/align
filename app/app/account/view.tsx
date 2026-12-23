@@ -1,7 +1,8 @@
 "use client";
 import { PAGE_H1 } from "@/app/app/_ui/page-title";
 import { useEffect, useState } from "react";
-import { api, Btn, Err, Field, Input, Loading, Note, Pill, Shell, SignInAgain, go, useAction, useApi, when } from "../_ui/kit";
+import { api, Btn, Err, Field, Input, Loading, Note, Pill, Shell, SignInAgain, leave, useAction, useApi, when } from "../_ui/kit";
+import { ConfirmBtn } from "../_ui/confirm";
 import { Panel } from "../_ui/ds";
 import { ThemeSetting } from "../_ui/ds/theme";
 import { addPasskey, usePasskeyPlace } from "../_ui/passkey";
@@ -42,7 +43,7 @@ function linkMessage(code: string): string {
 }
 
 /** One passkey row: its name (renamable), when it was added and last used, and Delete. */
-function PasskeyItem({ p, busy, onRename, onDelete }: { p: Passkey; busy: boolean; onRename: (name: string) => Promise<boolean>; onDelete: () => void }) {
+function PasskeyItem({ p, busy, onRename, onDelete }: { p: Passkey; busy: boolean; onRename: (name: string) => Promise<boolean>; onDelete: () => Promise<boolean> }) {
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(p.name ?? "");
   return (
@@ -73,9 +74,15 @@ function PasskeyItem({ p, busy, onRename, onDelete }: { p: Passkey; busy: boolea
           Rename
         </button>
       )}
-      <button type="button" className={`${TEXT_BTN} text-(--st-declined) hover:bg-(--st-declined-soft)`} disabled={busy} onClick={onDelete}>
+      <ConfirmBtn
+        kind="danger"
+        label={`Delete the passkey ${p.name || "Unnamed passkey"}`}
+        disabled={busy}
+        onConfirm={onDelete}
+        question={`Delete the passkey “${p.name || "Unnamed passkey"}”? It will no longer sign you in to Align.`}
+      >
         Delete
-      </button>
+      </ConfirmBtn>
     </li>
   );
 }
@@ -112,11 +119,7 @@ function Passkeys({ options, onReauth }: { options: SignInOptions; onReauth: (me
             p={p}
             busy={act.busy}
             onRename={(n) => act.run(() => api(`/api/v2/account/passkeys/${p.id}`, { method: "PATCH", body: { name: n } }), list.reload)}
-            onDelete={() => {
-              if (window.confirm(`Delete the passkey "${p.name || "Unnamed passkey"}"? It will no longer sign you in to Align.`)) {
-                void act.run(() => api(`/api/v2/account/passkeys/${p.id}`, { method: "DELETE" }), list.reload);
-              }
-            }}
+            onDelete={() => act.run(() => api(`/api/v2/account/passkeys/${p.id}`, { method: "DELETE" }), list.reload)}
           />
         ))}
       </ul>
@@ -161,11 +164,7 @@ function SignOutEverywhere({ onReauth }: { onReauth: (message: string) => void }
   useEffect(() => {
     if (act.reauth) onReauth(act.reauth);
   }, [act.reauth, onReauth]);
-  const signOutAll = () => {
-    const also = [devices && "unpair all your devices", apps && "disconnect all your AI apps"].filter(Boolean).join(" and ");
-    if (!window.confirm(`Sign out of Align on every browser, this one included${also ? `, and ${also}` : ""}?`)) return;
-    void act.run(() => api("/api/v2/account/sign-out-everywhere", { body: { devices, apps } }), () => go("/app/sign-in"));
-  };
+  const also = [devices && "unpair all your devices", apps && "disconnect all your AI apps"].filter(Boolean).join(" and ");
   return (
     <Panel title="Sign out everywhere">
       <p className="mb-3 text-[15px] text-(--text-2)">Ends your Align sign-in on every browser, this one included. Use it if you lost a device or signed in somewhere you shouldn&apos;t have.</p>
@@ -179,9 +178,14 @@ function SignOutEverywhere({ onReauth }: { onReauth: (message: string) => void }
         <input type="checkbox" className="size-4 shrink-0 accent-(--accent-text)" name="apps" checked={apps} onChange={(e) => setApps(e.target.checked)} />
         <span className="min-w-0">Also disconnect all my AI apps, in every workspace</span>
       </label>
-      <Btn kind="danger" disabled={act.busy} onClick={signOutAll}>
+      <ConfirmBtn
+        kind="danger"
+        disabled={act.busy}
+        onConfirm={() => act.run(() => api("/api/v2/account/sign-out-everywhere", { body: { devices, apps } }), leave)}
+        question={`Sign out of Align on every browser, this one included${also ? `, and ${also}` : ""}?`}
+      >
         Sign out everywhere
-      </Btn>
+      </ConfirmBtn>
       <Note>This needs a sign-in from the last 15 minutes.</Note>
       <Err>{act.error}</Err>
     </Panel>
@@ -256,7 +260,7 @@ export default function Account({ me, options, linkError }: { me: Me; options: S
           }}
         >
           <div className="min-w-[200px] flex-1">
-            <Field label="Display name" hint="Shown to teammates in workspaces, proposals, and Teammate Inbox (1 to 80 characters).">
+            <Field label="Display name" hint="Shown to teammates in workspaces, proposals and teammate requests (1 to 80 characters).">
               <Input
                 name="name"
                 value={displayName}
@@ -356,7 +360,7 @@ function DeleteAccount({ me }: { me: Me }) {
           e.preventDefault();
           void act.run(async () => {
             await api("/api/v2/me", { method: "DELETE", body: { email: typed.trim() } });
-            go("/app/sign-in");
+            leave();
           });
         }}
       >

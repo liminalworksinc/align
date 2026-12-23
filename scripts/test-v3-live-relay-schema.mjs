@@ -3,7 +3,7 @@
 // logic called in-process against the same database, and the approval statement and signature format, checked against
 // the local agent's own code. No server, account or network.
 import assert from "node:assert/strict";
-import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createRequire, registerHooks } from "node:module";
 import { tmpdir } from "node:os";
@@ -117,10 +117,10 @@ const deliver = (id) => exec("UPDATE v3_handoffs SET state='deliverable', payloa
 const state = (id) => row("SELECT state, payload FROM v3_handoffs WHERE id=?", id);
 
 test("relay and schema ceiling defaults are mode-aware, explicit flags win, and typos fail closed", () => {
-  assert.equal(SCHEMA_VERSION, 44);
+  assert.equal(SCHEMA_VERSION, 45);
   assert.equal(STABLE_SCHEMA_VERSION, 36);
   assert.equal(policy.LIVE_RELAY_SCHEMA, 39);
-  assert.equal(row("PRAGMA user_version").user_version, 44);
+  assert.equal(row("PRAGMA user_version").user_version, 45);
   // Local mode (HOSTED !== "1"): relay on by default, ALIGN_V3_RELAY=0 disables, typos fail closed.
   assert.equal(policy.isV3LiveRelayOn({}), true);
   assert.equal(policy.isV3LiveRelayOn({ ALIGN_V3_RELAY: "" }), true);
@@ -134,7 +134,7 @@ test("relay and schema ceiling defaults are mode-aware, explicit flags win, and 
   assert.equal(policy.isV3LiveRelayOn({ HOSTED: "1", ALIGN_V3_RELAY: "0" }), false);
   assert.equal(policy.isV3LiveRelayOn({ HOSTED: "1", ALIGN_V3_RELAY: "1" }), true);
   assert.equal(policy.isV3LiveRelayOn({ HOSTED: "1", ALIGN_V3_RELAY: "true" }), false);
-  // Schema ceiling defaults: SCHEMA_VERSION (44) in local mode, STABLE_SCHEMA_VERSION (36) when hosted.
+  // Schema ceiling defaults: SCHEMA_VERSION (45) in local mode, STABLE_SCHEMA_VERSION (36) when hosted.
   assert.equal(defaultSchemaMax({}), SCHEMA_VERSION);
   assert.equal(defaultSchemaMax({ HOSTED: "" }), SCHEMA_VERSION);
   assert.equal(defaultSchemaMax({ HOSTED: "1" }), STABLE_SCHEMA_VERSION);
@@ -981,6 +981,69 @@ test("relay registration persists key_alg and assurance, rejects ed25519 claimin
   assert.equal(accepted.state, "accepted");
   const decRow = row("SELECT approval_assurance FROM v3_relay_decisions WHERE key_id = ? AND used_for = ?", edKeyId, `accept:${h.id}`);
   assert.equal(decRow.approval_assurance, "software-key");
+});
+
+test("the person who made a link can take it back, and hears when it was declined", async () => {
+  const R = await relay();
+  const { createJiti } = await import(createRequire(import.meta.url).resolve("jiti"));
+  const L = await createJiti(import.meta.url, { alias: { "@/": new URL("../", import.meta.url).pathname } })
+    .import(new URL("../lib/v2/relay/handoff-invites.ts", import.meta.url).pathname);
+  const t = team(["ann", "bo"]);
+  const person = (name) => {
+    const user = { id: `${name}_${t.ws}`, name, email: `${name}-${t.ws}@example.test` };
+    exec("INSERT INTO ba_user VALUES (?,?,?)", user.id, user.name, user.email);
+    return user;
+  };
+  const cy = person("cy"), bo = { id: t.bo.id, name: "bo", email: `${t.bo.id}@example.test` };
+  /** A link Ann made and approved, as createHandoffInvite stores it. */
+  let made = 0;
+  const link = (email, left = 3_600_000) => {
+    const n = `${t.ws}_${++made}`, now = Date.now(), token = randomBytes(32).toString("base64url");
+    exec("INSERT INTO v2_invites(id,ws_id,token_hash,email,role,created_by,created_at,expires_at) VALUES (?,?,?,?,'member',?,?,?)",
+      `inv_${n}`, t.ws, createHash("sha256").update(token).digest("hex"), email, t.ann.id, new Date(now).toISOString(), new Date(now + left).toISOString());
+    exec(`INSERT INTO v3_handoff_invites(id,invite_id,ws_id,sender_id,sender_device_id,correlation_id,action,summary,payload_digest,payload_bytes,expires_at,created_at)
+      VALUES (?,?,?,?,?,?,'message','look',?,?,?,?)`, `hi_${n}`, `inv_${n}`, t.ws, t.ann.id, t.ann.device.deviceId, `corr_${n}`, TEXT_SHA, TEXT_BYTES, now + left, now - 60_000);
+    exec("INSERT INTO v3_relay_decisions(key_id,challenge_id,user_id,used_for,used_at,approval_assurance) VALUES (?,?,?,?,?,'touch-id')",
+      "k".repeat(32), `ch_${n}`, t.ann.id, `invite:hi_${n}`, now);
+    return { id: `hi_${n}`, token, correlation: `corr_${n}` };
+  };
+  const mine = { user: t.ann.id }, onComputer = { user: t.ann.id, device: t.ann.device };
+  const first = link(cy.email), second = link(cy.email), forBo = link(bo.email), gone = link(cy.email, -1000);
+  const listed = L.listHandoffInvites(onComputer, t.ws);
+  assert.deepEqual(listed.map((l) => l.id).sort(), [first.id, second.id, forBo.id].sort(), "one past its deadline is not listed");
+  assert.deepEqual({ ...listed.find((l) => l.id === first.id), created_at: 0, expires_at: 0 },
+    { id: first.id, correlation_id: first.correlation, email: cy.email, action: "message", summary: "look", bytes: TEXT_BYTES, created_at: 0, expires_at: 0 });
+  assert.deepEqual(R.relayInbox(t.ann.id, t.ws).links, listed, "the sender's inbox page lists the same links");
+  assert.deepEqual([L.listHandoffInvites({ user: t.bo.id }, t.ws), R.relayInbox(t.bo.id, t.ws).links], [[], []], "they are the sender's only");
+
+  // Only the person who made a link takes it back, from their computer or a browser. Nobody can open it after that.
+  await assert.rejects(L.withdrawHandoffInvite({ user: t.bo.id }, t.ws, first.id), { status: 404 });
+  assert.deepEqual(await L.withdrawHandoffInvite(onComputer, t.ws, first.id), { id: first.id, state: "withdrawn" });
+  assert.throws(() => L.previewHandoffInvite(first.token), { status: 404 });
+  await assert.rejects(L.respondHandoffInvite(first.token, cy, true, { decision: "accept" }), { status: 404 });
+  await assert.rejects(L.withdrawHandoffInvite(mine, t.ws, first.id), { status: 404 });
+  assert.equal(row("SELECT COUNT(*) AS n FROM v2_audit WHERE action = 'handoff_invite.withdrawn' AND ws_id = ? AND actor_id = ?", t.ws, t.ann.id).n, 1);
+
+  // A decline reaches the sender's computer with its next poll. Nobody joins and no text is stored.
+  assert.deepEqual(await L.respondHandoffInvite(second.token, cy, true, { decision: "decline" }), { decision: "decline", state: "declined" });
+  const heard = R.changedHandoffs(t.ann.device, 0).requests.find((r) => r.correlation_id === second.correlation);
+  assert.deepEqual([heard.state, heard.role, heard.person.email], ["denied", "sender", cy.email]);
+  assert.deepEqual({ ...row("SELECT summary, payload FROM v3_handoffs WHERE correlation_id = ?", second.correlation) }, { summary: "", payload: null },
+    "the summary of a link can be its whole text, so it goes too");
+  assert.equal(row("SELECT COUNT(*) AS n FROM v2_members WHERE ws_id = ? AND user_id = ?", t.ws, cy.id).n, 0);
+  assert.throws(() => L.previewHandoffInvite(second.token), { status: 404 });
+
+  // Accepted: it is a request by now. It is taken back while its text has not been delivered, and not after.
+  const taken = await L.respondHandoffInvite(forBo.token, bo, true, { decision: "accept" });
+  assert.equal((await L.withdrawHandoffInvite(mine, t.ws, forBo.id)).state, "withdrawn");
+  assert.equal(live(taken.handoff_id).state, "withdrawn");
+  assert.ok(row("SELECT voided_at FROM v3_delivery_grants WHERE handoff_id=?", taken.handoff_id).voided_at);
+  const late = link(bo.email);
+  const arrived = await L.respondHandoffInvite(late.token, bo, true, { decision: "accept" });
+  await upload(R, t, "ann", { id: arrived.handoff_id, grant_id: arrived.grant_id });
+  await R.claimHandoff(t.bo.device, t.ws, arrived.handoff_id);
+  await assert.rejects(L.withdrawHandoffInvite(mine, t.ws, late.id), { code: "relay_conflict" });
+  assert.ok(gone.id);
 });
 
 test("an email code makes an account for an outsider only on an invite that can be accepted", async () => {

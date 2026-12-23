@@ -1,12 +1,15 @@
 import { approvalSet } from "./approval";
 import { all, audit, get, run, tx } from "./db";
-import { goalTargets, writeDirective, type ReceiptState } from "./directives";
+import { goalSamples, goalTargets, writeDirective, type ReceiptState } from "./directives";
 import { V2Error, badRequest, conflict, forbidden, notFound } from "./errors";
 import { event } from "./events";
 import { newId, nowIso } from "./ids";
 import { goalObj, goalRow, visibleGoal, type GoalRow } from "./goals";
+import { heardSessions, sessionPlans } from "./plan-reach";
 import { authorize, canReadGoal, type PolicyPrincipal } from "./policy";
-import type { EndedReason } from "./sessions";
+import { canBlockTools, type EndedReason, type SessionRow } from "./sessions";
+import type { HoldAgents, HoldReach } from "./hold-words.mts";
+import { isSample } from "./sample-data";
 import { optStr, oneOf, SESSION_KEY_RE, str, type Body } from "./validate";
 import { memberName, memberPrincipal } from "./workspaces";
 
@@ -78,9 +81,12 @@ const person = (id: string) => ({ id, name: memberName(id) });
 const sender = (r: RequestRow) => ({ ...person(r.sender_id), role: r.sender_role });
 const requestRow = (ws: string, id: string) => get<RequestRow>("SELECT * FROM v2_requests WHERE ws_id = ? AND id = ?", ws, id);
 export const holdRow = (ws: string, goalId: string) => get<HoldRow>("SELECT * FROM v2_goal_holds WHERE ws_id = ? AND goal_id = ?", ws, goalId);
+/** The workspace's holds, by goal. */
+export const holdsOf = (ws: string) => new Map(all<HoldRow>("SELECT * FROM v2_goal_holds WHERE ws_id = ? ORDER BY held_at", ws).map((h) => [h.goal_id, h]));
 
-/** Who sends requests and holds for a goal: its approval set, plus every workspace owner. Viewers never. */
-function canSend(pp: PolicyPrincipal, g: GoalRow): boolean {
+/** Who sends requests and holds for a goal, and so sees the sessions on it by person, app and folder: its approval set,
+ *  plus every workspace owner. Viewers never. */
+export function canSend(pp: PolicyPrincipal, g: GoalRow): boolean {
   if (pp.wsRole === "owner") return true;
   return pp.wsRole === "member" && approvalSet(g).includes(pp.userId);
 }
@@ -154,7 +160,7 @@ export function requestWriter(pp: PolicyPrincipal, goalId: string, b: Body, inAn
     const onGoal = goalTargets(pp.wsId, g.id);
     if (keys && keys.some((k) => !onGoal.includes(k))) throw badRequest("session_keys must be sessions on this goal");
     const targets = keys ?? onGoal;
-    if (!targets.length) throw conflict("no_sessions", "No shared session is working on this goal, so there is nobody to ask.");
+    if (!targets.length) throw conflict("no_sessions", "No agent is on this goal now, so there is nobody to ask.");
     const to = target;
     if (to && !targets.every((k) => bindableForSession(pp.wsId, k, to))) {
       throw conflict("not_bindable", "That goal can't be taken up by every chosen session: it is not active, or it isn't a session owner's own goal or their team's. An approved alignment moves the sessions it lists by itself.");
@@ -311,27 +317,81 @@ function requestView(pp: PolicyPrincipal, g: GoalRow, r: RequestRow, approvers =
 export type RequestView = ReturnType<typeof requestView>;
 
 /** GET …/goals/{goal}/requests: the goal's requests, newest first (at most 50), whether the caller may send one, and
- *  for a sender the sessions on the goal to pick from. */
+ *  for a sender the sessions on the goal to pick from, with the sample workspace's agents apart: nothing is sent to one. */
 export function listRequests(pp: PolicyPrincipal, goalId: string) {
   const g = visibleGoal(pp, goalId);
   const approvers = approvalSet(g);
   const rows = all<RequestRow>("SELECT * FROM v2_requests WHERE ws_id = ? AND goal_id = ? ORDER BY created_at DESC, id LIMIT 50", pp.wsId, g.id);
   const sender = canSend(pp, g);
-  const sessions = sender
-    ? goalTargets(pp.wsId, g.id).map((k) => {
-        const s = get<{ user_id: string; repo_alias: string | null; harness: string; started_at: string }>(
-          "SELECT user_id, repo_alias, harness, started_at FROM v2_sessions WHERE ws_id = ? AND session_key = ?",
-          pp.wsId,
-          k,
-        )!;
-        // The start time tells two sessions of one person in one repository apart in the switch-goal picker. `title` stays
-        // on the wire as null: Align keeps none.
-        const mine = s.user_id === pp.userId;
-        return { session_key: k, owner: person(s.user_id), mine, repo_alias: s.repo_alias, harness: s.harness, title: null, started_at: s.started_at };
-      })
+  let sessions = null;
+  const samples = sender
+    ? goalSamples(pp.wsId, g.id).map((k) => ({
+        session_key: k,
+        ...get<{ repo_alias: string | null; harness: string }>("SELECT repo_alias, harness FROM v2_sessions WHERE ws_id = ? AND session_key = ?", pp.wsId, k)!,
+      }))
     : null;
-  return { requests: rows.map((r) => requestView(pp, g, r, approvers)), can_send: sender && g.status === "active", sessions, hold: holdView(pp, g) };
+  if (sender) {
+    const on = goalTargets(pp.wsId, g.id).map((k) => ({
+      session_key: k,
+      goal_id: g.id,
+      now: g.version,
+      ...get<{ user_id: string; repo_alias: string | null; harness: string; started_at: string; agent_stopped: number; start: number | null }>(
+        `SELECT s.user_id, s.repo_alias, s.harness, s.started_at, s.agent_stopped, e.goal_version_at_start AS start FROM v2_sessions s
+         LEFT JOIN v2_epochs e ON e.ws_id = s.ws_id AND e.session_key = s.session_key AND e.ends_at IS NULL AND e.goal_id = ?
+         WHERE s.ws_id = ? AND s.session_key = ?`,
+        g.id,
+        pp.wsId,
+        k,
+      )!,
+    }));
+    // Which version of the goal each one has, and whether Align heard from it lately: "who is still on the old plan", for
+    // the person who can send to it, hold it or launch the next version (lib/v2/plan-reach.ts).
+    const plans = sessionPlans(pp.wsId, on);
+    const held = holdRow(pp.wsId, g.id);
+    const reach = held ? holdReach(pp.wsId, held, goalAgents(pp.wsId, g.id).get(g.id) ?? []) : null;
+    const heard = new Set(on.length ? heardSessions(pp.wsId, Date.now()).map((s) => s.session_key) : []);
+    // The start time tells two sessions of one person in one repository apart in the switch-goal picker. `title` stays on
+    // the wire as null: Align keeps none.
+    sessions = on.map((s) => ({
+      session_key: s.session_key,
+      owner: person(s.user_id),
+      mine: s.user_id === pp.userId,
+      repo_alias: s.repo_alias,
+      harness: s.harness,
+      title: null,
+      started_at: s.started_at,
+      ...plans.get(s.session_key)!,
+      heard: heard.has(s.session_key),
+      /** How far the goal's hold got to it; null when the goal is not on hold. */
+      hold: reach?.get(s.session_key) ?? null,
+      stopped: !!s.agent_stopped,
+    }));
+  }
+  return { requests: rows.map((r) => requestView(pp, g, r, approvers)), can_send: sender && g.status === "active", sessions, samples, hold: holdView(pp, g) };
 }
+
+/** The reader's own requests to agents that a session declined, over every active goal they read, newest first: Home's
+ *  "Agent declined" rows in one read (lib/v2/home.ts). */
+export function declinedAgentRequests(pp: PolicyPrincipal) {
+  const rows = all<{ id: string; goal_id: string; type: RequestType; updated_at: string; harness: string; repo_alias: string | null }>(
+    `SELECT r.id, r.goal_id, r.type, t.updated_at, s.harness, s.repo_alias FROM v2_requests r
+     JOIN v2_request_targets t ON t.request_id = r.id AND t.state = 'declined'
+     JOIN v2_sessions s ON s.ws_id = t.ws_id AND s.session_key = t.session_key
+     JOIN v2_goals g ON g.ws_id = r.ws_id AND g.id = r.goal_id AND g.status = 'active'
+     WHERE r.ws_id = ? AND r.sender_id = ? AND r.cancelled_at IS NULL ORDER BY r.created_at DESC, r.id, t.session_key`,
+    pp.wsId,
+    pp.userId,
+  );
+  const out = new Map<string, { id: string; type: RequestType; goal: { id: string; title: string }; sessions: { harness: string; repo_alias: string | null; declined_at: string }[] }>();
+  for (const r of rows) {
+    const g = goalRow(pp.wsId, r.goal_id)!;
+    if (!canReadGoal(pp, goalObj(g))) continue;
+    if (!out.has(r.id)) out.set(r.id, { id: r.id, type: r.type, goal: { id: g.id, title: g.title }, sessions: [] });
+    out.get(r.id)!.sessions.push({ harness: r.harness, repo_alias: r.repo_alias, declined_at: r.updated_at });
+  }
+  return [...out.values()];
+}
+export type DeclinedAgentRequest = ReturnType<typeof declinedAgentRequests>[number];
 
 /** A request on the device wire (GET /api/v2/directives, kind request). Goal titles are withheld (null) from a person
  *  who can no longer read that goal; null when the request no longer exists. A cancelled one says why (cancel_reason
@@ -396,11 +456,58 @@ export function requestReceipt(ws: string, requestId: string, sessionKey: string
 
 // ---- goal holds ----
 
+/** The shared sessions on each goal now (bound to it, or following it through an alignment), as goalTargets counts them. */
+function goalAgents(ws: string, goalId: string | null = null): Map<string, SessionRow[]> {
+  const by = new Map<string, Map<string, SessionRow>>();
+  for (const s of all<SessionRow & { on_goal: string }>(
+    `SELECT s.*, e.goal_id AS on_goal FROM v2_sessions s JOIN v2_epochs e ON e.ws_id = s.ws_id AND e.session_key = s.session_key AND e.ends_at IS NULL
+     WHERE s.ws_id = ?1 AND s.state <> 'stopped' AND e.goal_id IS NOT NULL AND (?2 IS NULL OR e.goal_id = ?2)
+     UNION ALL SELECT s.*, s.governing_goal_id FROM v2_sessions s
+     WHERE s.ws_id = ?1 AND s.state <> 'stopped' AND s.governing_goal_id IS NOT NULL AND (?2 IS NULL OR s.governing_goal_id = ?2)`,
+    ws,
+    goalId,
+  )) {
+    if (isSample(s.session_key)) continue;
+    const on = by.get(s.on_goal) ?? by.set(s.on_goal, new Map()).get(s.on_goal)!;
+    on.set(s.session_key, s);
+  }
+  return new Map([...by].map(([id, on]) => [id, [...on.values()]]));
+}
+
+const heardNow = (ws: string) => new Set(heardSessions(ws, Date.now()).map((s) => s.session_key));
+
+/** The sessions whose computers confirmed this hold. */
+export const confirmedHold = (ws: string, h: HoldRow) =>
+  new Set(
+    all<{ session_key: string }>(
+      `SELECT DISTINCT r.session_key FROM v2_directives d JOIN v2_receipts r ON r.directive_id = d.id AND r.state = 'enforced'
+       WHERE d.ws_id = ? AND d.goal_id = ? AND d.kind = 'hold' AND json_extract(d.hold_json, '$.at') = ?`,
+      ws,
+      h.goal_id,
+      h.held_at,
+    ).map((r) => r.session_key),
+  );
+
+/** How far a hold got to each of these sessions, from the receipts their computers sent for it. `h` null: no hold, so
+ *  how far one would get. */
+export function holdReach(ws: string, h: HoldRow | null, sessions: SessionRow[], heard = heardNow(ws)): Map<string, HoldReach> {
+  const has = h && sessions.length ? confirmedHold(ws, h) : new Set<string>();
+  return new Map(sessions.map((s) => [s.session_key, has.has(s.session_key) ? "has" : !canBlockTools(s) ? "cannot" : heard.has(s.session_key) ? "next" : "quiet"]));
+}
+
+function countAgents(reach: Map<string, HoldReach>): HoldAgents {
+  const n: HoldAgents = { total: reach.size, has: 0, next: 0, quiet: 0, cannot: 0 };
+  for (const r of reach.values()) n[r]++;
+  return n;
+}
+
+/** Counts for members and owners, as presence shows them (lib/v2/live.ts); a viewer sees no agents. */
 function holdView(pp: PolicyPrincipal, g: GoalRow) {
   const h = holdRow(g.ws_id, g.id);
   return {
     held: h ? { held_by: person(h.held_by), reason: h.reason, held_at: h.held_at } : null,
     can_hold: pp.wsRole !== "viewer" && canSend(pp, g),
+    agents: pp.wsRole === "viewer" ? null : countAgents(holdReach(g.ws_id, h ?? null, goalAgents(g.ws_id, g.id).get(g.id) ?? [])),
   };
 }
 
@@ -416,7 +523,7 @@ export function getHold(pp: PolicyPrincipal, goalId: string) {
 }
 
 /** PUT …/goals/{goal}/hold { reason? }: hold every session on the goal (a `hold` directive to each). 201 when it
- *  becomes held; 200 with nothing new when it already is. */
+ *  becomes held; 200 with nothing new, and `already` true, when it already is. */
 export async function holdGoal(pp: PolicyPrincipal, goalId: string, b: Body) {
   const g = visibleGoal(pp, goalId);
   requireSender(pp, g, "hold its agents");
@@ -431,7 +538,7 @@ export async function holdGoal(pp: PolicyPrincipal, goalId: string, b: Body) {
     event("first_hold", { ws: pp.wsId, user: pp.userId, at });
     return true;
   });
-  return { status: created ? 201 : 200, body: getHold(pp, goalId) };
+  return { status: created ? 201 : 200, body: { ...getHold(pp, goalId), already: !created } };
 }
 
 /** Every session a hold directive of this hold reached (the one written when it was held and those written for
@@ -486,10 +593,26 @@ export function holdWire(pp: PolicyPrincipal, kind: "hold" | "release", goalId: 
   return { goal, held_by: person(j.by), reason: j.reason ?? null, at: j.at };
 }
 
-/** GET /api/v2/workspaces/{ws}/holds: the held goals this caller can read (the Goals and Sessions tabs' banners). */
-export function listHolds(pp: PolicyPrincipal) {
-  return all<HoldRow>("SELECT * FROM v2_goal_holds WHERE ws_id = ? ORDER BY held_at", pp.wsId)
-    .map((h) => ({ h, g: goalRow(pp.wsId, h.goal_id) }))
-    .filter(({ g }) => g && canReadGoal(pp, goalObj(g)))
-    .map(({ h, g }) => ({ goal: { id: g!.id, title: g!.title }, held_by: person(h.held_by), reason: h.reason, held_at: h.held_at }));
+/** GET /api/v2/workspaces/{ws}/holds. `holds`: the goals on hold this caller can read, and how far each hold got.
+ *  `goals`: the others they may hold that have an agent on them now, most agents first. `heard`: the sessions Align heard
+ *  from lately, when several readers are answered at once (lib/v2/live.ts). */
+export function listHolds(pp: PolicyPrincipal, heard?: Set<string>) {
+  const on = pp.wsRole === "viewer" ? null : goalAgents(pp.wsId);
+  const lately = on?.size ? (heard ?? heardNow(pp.wsId)) : new Set<string>();
+  const agents = (h: HoldRow | null, id: string) => on && countAgents(holdReach(pp.wsId, h, on.get(id) ?? [], lately));
+  const readable = (id: string) => {
+    const g = goalRow(pp.wsId, id);
+    return g && canReadGoal(pp, goalObj(g)) ? g : null;
+  };
+  const held = holdsOf(pp.wsId);
+  const holds = [...held.values()].flatMap((h) => {
+    const g = readable(h.goal_id);
+    if (!g) return [];
+    return [{ goal: { id: g.id, title: g.title }, held_by: person(h.held_by), reason: h.reason, held_at: h.held_at, can_hold: canSend(pp, g) && pp.wsRole !== "viewer", agents: agents(h, g.id) }];
+  });
+  const goals = [...(on?.keys() ?? [])].flatMap((id) => {
+    const g = held.has(id) ? null : readable(id);
+    return g && g.status === "active" && canSend(pp, g) ? [{ goal: { id: g.id, title: g.title }, agents: agents(null, id)! }] : [];
+  });
+  return { holds, goals: goals.sort((a, b) => b.agents.total - a.agents.total || a.goal.title.localeCompare(b.goal.title)) };
 }

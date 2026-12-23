@@ -16,8 +16,8 @@ import type { Goal } from "../../../_ui/types";
 const LIMIT_WORD: Record<QuestionView["limit"]["type"], string> = { must: "Must", must_not: "Must not", out_of_scope: "Out of scope" };
 const EVIDENCE_WORD: Record<QuestionView["evidence"], string> = {
   tool: "a tool the agent ran",
-  git: "the session's changes in git",
-  file: "a file the session changed",
+  git: "the agent's changes in git",
+  file: "a file the agent changed",
   model: "the person's own model check",
   example: "wording like the limit's example",
   wording: "wording in the agent's replies",
@@ -27,7 +27,7 @@ const CLOSED_WORD: Record<NonNullable<QuestionView["closed_reason"]>, string> = 
   timed_out: "Nobody answered in time.",
   limit_removed: "The goal no longer has this limit.",
   goal_closed: "The goal was achieved or dropped.",
-  epoch_ended: "The session left this goal, or stopped sharing.",
+  epoch_ended: "The agent left this goal, or stopped sharing.",
   owner_left: "The goal's owner left the workspace.",
   asker_withdrew: "The person whose agent asked took the question back.",
 };
@@ -148,8 +148,8 @@ function QuestionCard({ ws, q, me, goals, onDone }: { ws: string; q: QuestionVie
             <div className="mt-3 rounded-(--radius-m) border border-(--edge) p-3">
               <p className="mb-2 text-[14px] text-(--text-2)">
                 {form === "steer"
-                  ? "Asks the session to plan again within the goal. The new plan takes effect when its developer accepts it."
-                  : "Asks the session to move to another goal. It moves only when its developer accepts, and this goal does not change."}
+                  ? "Asks the agent to plan again within the goal. The new plan takes effect when its developer accepts it."
+                  : "Asks the agent to move to another goal. It moves only when its developer accepts, and this goal does not change."}
               </p>
               {form === "switch_goal" && (
                 <Field label="Move it to">

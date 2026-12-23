@@ -2,14 +2,14 @@
 
 import Link from "next/link";
 import type { OutcomePeriod } from "@/lib/v2/outcome-periods";
-import { Err, Loading, usd, useApi, when } from "./kit";
+import { Loading, ReadErr, usd, useApi, when } from "./kit";
 import { readingWords } from "./measure-readings";
 
 export function OutcomePeriods({ ws, me, goal, request }: { ws: string; me: string; goal?: string; request?: string }) {
   const query = request ? `?request=${request}` : goal ? `?goal=${goal}` : "";
   const d = useApi<{ periods: OutcomePeriod[] }>(`/api/v2/workspaces/${ws}/outcome-periods${query}`);
   if (d.loading) return request ? <Loading /> : null;
-  if (d.error) return <Err>Could not load spend and readings for the period.</Err>;
+  if (d.error) return <ReadErr read={d}>Could not load spend and readings for the period.</ReadErr>;
   if (!d.data?.periods.length) return null;
   return (
     <section aria-label="Spend during the period" className="my-3 min-w-0 space-y-3 text-[14px] [overflow-wrap:anywhere]" data-outcome-periods>

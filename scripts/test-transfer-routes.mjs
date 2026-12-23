@@ -84,7 +84,7 @@ const ROUTES = {
   "v2/v3/relay/account/route.ts": { POST: relay },
   "v2/v3/relay/approval-key/route.ts": { POST: relay },
   "v2/v3/relay/directory/route.ts": { GET: reads },
-  "v2/v3/relay/handoff-invites/route.ts": { POST: relay },
+  "v2/v3/relay/handoff-invites/route.ts": { GET: reads, POST: relay, DELETE: narrows },
   "v2/v3/relay/poll/route.ts": { GET: reads },
   "v2/v3/relay/requests/route.ts": { GET: person, POST: relay },
   "v2/v3/relay/requests/[id]/route.ts": { POST: relay },

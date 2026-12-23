@@ -1,25 +1,18 @@
 #!/usr/bin/env node
-// Stages the standalone GitHub Pages site from site/ plus shared PNG/GIF assets
-// from docs/assets/ into a clean output directory without duplicating tracked images.
+// Stages the standalone GitHub Pages site from site/ plus the sharing picture from docs/assets/ into a clean output
+// directory, then checks that every local file and #anchor its pages point at is there.
 
-import { cpSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SITE_DIR = path.join(ROOT, "site");
 const DOCS_ASSETS_DIR = path.join(ROOT, "docs", "assets");
+const SITE_URL = "https://liminalworksinc.github.io/align/";
 
-const SHARED_ASSETS = [
-  "align-banner-dark.png",
-  "align-banner-light.png",
-  "social-preview.png",
-  "align-demo.gif",
-  "preview-landing-dark.png",
-  "preview-landing-light.png",
-  "preview-inbox-dark.png",
-  "preview-inbox-light.png",
-];
+const SHARED_ASSETS = ["social-preview.png"];
+const PAGES = ["index.html", "evidence/index.html"];
 
 function parseOutDir(argv) {
   for (let i = 0; i < argv.length; i++) {
@@ -59,11 +52,10 @@ for (const filename of SHARED_ASSETS) {
 }
 
 const requiredOutputs = [
-  "index.html",
+  ...PAGES,
   "styles.css",
   "app.js",
   ".nojekyll",
-  path.join("assets", "align-demo.mp4"),
   ...SHARED_ASSETS.map((name) => path.join("assets", name)),
 ];
 
@@ -75,4 +67,25 @@ for (const rel of requiredOutputs) {
   }
 }
 
-console.log(`stage-pages: staged ${requiredOutputs.length} core files into ${outDir}`);
+let targets = 0;
+const broken = [];
+for (const page of PAGES) {
+  const html = readFileSync(path.join(outDir, page), "utf8");
+  for (const [, link, meta] of html.matchAll(/\b(?:href|src)="([^"]+)"|\bcontent="(https:[^"]+)"/g)) {
+    const address = link ?? meta;
+    const url = new URL(address, SITE_URL + page);
+    if (!url.href.startsWith(SITE_URL)) continue;
+    const rel = decodeURIComponent(url.href.slice(SITE_URL.length).split(/[?#]/)[0]);
+    const file = path.join(outDir, rel === "" || rel.endsWith("/") ? `${rel}index.html` : rel);
+    const id = decodeURIComponent(url.hash.slice(1));
+    targets++;
+    if (!existsSync(file) || !statSync(file).isFile()) broken.push(`${page}: no file for ${address}`);
+    else if (id && !readFileSync(file, "utf8").includes(`id="${id}"`)) broken.push(`${page}: no element for ${address}`);
+  }
+}
+if (broken.length) {
+  for (const b of broken) console.error(`stage-pages: ${b}`);
+  process.exit(1);
+}
+
+console.log(`stage-pages: staged ${requiredOutputs.length} core files into ${outDir}; ${targets} local addresses lead somewhere`);

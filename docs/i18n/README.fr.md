@@ -124,11 +124,14 @@ align share --dir --workspace "Northstar (sample)" --goal "Pass the security rev
 
 Démarrez maintenant une nouvelle session Claude Code ou Codex dans ce dossier : elle s'ouvre avec l'objectif, ses mesures et ses limites. Dans Codex, ouvrez d'abord `/hooks` et approuvez les hooks Align. Pour ne partager que la session en cours, tapez-y `::align share`. `align unshare --dir` supprime la règle du dossier.
 
+Pour voir tous les agents de cet ordinateur et ce qu'ils attendent de vous, lancez `align open` (dans les versions postérieures à la 0.5.0) : la commande ouvre **Mission Control** dans votre navigateur et démarre le service d'arrière-plan d'Align s'il ne tourne pas. Si elle l'a démarré, ignorez `align supervise up` à l'étape 5.
+
 **5. Facultatif : activez les revues, les modifications en bac à sable et les demandes de collègues.**
 
 ```sh
 align on --provider anthropic                # ou openai (par défaut), ou openai-compatible avec --base-url et --model
                                              # sous Linux, ajoutez --allow-software-key
+align supervise install
 align supervise up                           # le service utilisé par ces revues et l'inbox ; laissez-le tourner
 ```
 
@@ -148,7 +151,7 @@ flowchart LR
 ```
 
 1. **Les humains décident.** Tout le monde peut proposer un changement d'objectif. Seuls ses approbateurs peuvent l'accepter. **Approuver n'est pas lancer :** les sessions partagées restent sur la version actuelle jusqu'à ce qu'un approbateur lance la nouvelle. Le responsable d'un objectif peut aussi enregistrer directement une nouvelle version, sans proposition, et ses sessions la reçoivent au tour suivant.
-2. **Les hooks locaux transmettent.** Les hooks ne lisent que des fichiers locaux, jamais le réseau, et ont un délai maximal de 300 ms. Une courte synchronisation en arrière-plan récupère les mises à jour. Les suspensions et les arrêts bloquent les appels d'outils jusqu'à leur levée. Ils prennent effet une fois qu'une synchronisation les a apportés sur l'ordinateur : un appel d'outil juste avant s'exécute encore.
+2. **Les hooks locaux transmettent.** Les hooks ne lisent que des fichiers locaux, jamais le réseau, et ont un délai maximal de 300 ms. Une courte synchronisation en arrière-plan récupère les mises à jour, et un prompt dans une session partagée attend au plus 1,5 seconde le plan le plus récent. Les suspensions et les arrêts bloquent les appels d'outils jusqu'à leur levée. Ils prennent effet une fois qu'une synchronisation les a apportés sur l'ordinateur : un appel d'outil juste avant s'exécute encore.
 3. **Vous approuvez ce qui quitte votre ordinateur.** Les revues, les modifications en bac à sable et les demandes aux collègues exigent votre confirmation avec Touch ID sur macOS ou une clé locale sous Linux et SSH. Vous pouvez enregistrer des autorisations pour les personnes et les dépôts de confiance.
 
 **Vos prompts et vos échanges avec les modèles ne passent jamais par Align.** Les sessions restent privées tant que vous ne les partagez pas, et le partage n'envoie que des métadonnées par défaut. Next.js, le framework de l'application web, envoie des rapports d'usage à son éditeur s'ils ne sont pas désactivés : les versions postérieures à la 0.5.0 les désactivent ; dans la 0.5.0 et les versions antérieures, définissez `NEXT_TELEMETRY_DISABLED=1`. Voir la [présentation de la sécurité](../trust/security-overview.md) et la [politique de confidentialité](../trust/privacy-policy.md).
@@ -158,7 +161,7 @@ flowchart LR
 
 - **Il ne contrôle pas le travail.** Align enregistre quels objectifs ont été transmis et lus, pas si l'agent les a atteints. Les liens de preuve indiquent qui les a ajoutés et ne sont pas vérifiés.
 - **Il ne peut mettre à jour ou arrêter que les sessions partagées avec le CLI `align`.** Une application d'IA connectée uniquement par MCP peut lire les objectifs, mais Align ne peut ni l'arrêter ni savoir sur quelle version elle a agi.
-- **La prise en charge varie selon l'agent.** Par exemple, le `WebSearch` hébergé de Codex contourne le hook. Cursor n'affiche pas les demandes de collègues et son usage de tokens ne peut pas être mesuré localement. Voir [ce que chaque agent prend en charge](../../packages/align-agent/HARNESS_FACTS.md).
+- **La prise en charge varie selon l'agent.** Par exemple, le `WebSearch` hébergé de Codex contourne le hook. Cursor n'affiche pas les demandes de collègues et son usage de tokens ne peut pas être mesuré localement. Voir [ce que chaque agent prend en charge](../../packages/align-agent/README.md#coding-apps).
 - **Les limites d'objectif et les règles de blocage ne sont pas une barrière de sécurité.** Les limites d'un objectif parviennent à l'agent comme contexte et ne bloquent rien. Les règles de blocage locales que vous pouvez ajouter lisent la commande écrite par l'agent, pas ce que fait ensuite un script, un alias ou un autre programme. Pour une branche sur laquelle il ne faut pas pousser, utilisez la protection de branche de votre hébergeur Git.
 - **Les décisions d'objectif ne sont pas signées cryptographiquement.** Elles sont conservées dans la base de données d'Align. Elles sont distinctes des signatures locales qui servent à approuver les transferts.
 - **Aucune équipe externe ne l'a encore évalué de façon indépendante.** Voir la [feuille de route](../roadmap/active-work.md).
@@ -174,11 +177,11 @@ flowchart LR
 | `align doctor` | Vérifie les bases d'état locales, les sondes de hooks des harnesses, l'état de la clé d'approbation et la connectivité en ligne optionnelle (`--fix`, `--online`) |
 | `align audit` | Lit vos sessions de code récentes sur cette machine et affiche ce que vous répétez et les endroits où vous avez pu corriger l'agent, avec un changement à essayer (`--last <n>`, `--days <n>`, `--show-text`, `--json`). `--since <date>` compare les jours avant et après un changement que vous avez fait. Rien n'est envoyé ni écrit |
 | `align on` | Configure l'approbation multi-OS (macOS Touch ID ou Linux/SSH Ed25519 TTY), le fournisseur BYOK (Anthropic / OpenAI / local), la sandbox sans Docker ou en conteneur scellé et Teammate Inbox |
-| `align ask <email> [--files <path>...] "<summary>"` | Crée un lien de transfert pour un collègue : une revue par défaut, ou `--change` ou `--message` (`--files` choisit ce qui est inclus). Vous approuvez d'abord chaque envoi dans la fenêtre Align |
+| `align ask <email> [--files <path> --files <path>...] "<summary>"` | Crée un lien de transfert pour un collègue : une revue par défaut, ou `--change` ou `--message` (`--files` choisit ce qui est inclus). Vous approuvez d'abord chaque envoi dans la fenêtre Align |
 | `align sent` | Liste les revues, modifications et demandes à des collègues envoyées hors de votre machine (`align sent --show <sha256>` affiche les octets exacts ; `align sent --share-card` génère un reçu de sécurité Markdown sans code prêt pour PR). Les données des sessions partagées n'y figurent pas : `align sessions` indique lesquelles sont partagées |
 | `align undo` | Annule la dernière édition en sandbox appliquée dans le dépôt courant |
 | `align inbox` | Affiche les revues de code et demandes d'édition entrantes et sortantes entre collègues (miroir de `/app/inbox`) |
-| `align approve [<id>]` | Répond à une demande de collègue (`rq_...`) ou, dans les versions postérieures à la 0.5.0, signe dans votre propre terminal une approbation qu'une application de code attend sous Linux ou en SSH (`ap_...`) ; sans id, liste celles en attente (voir aussi `align decline`, `align withdraw`) |
+| `align approve [<id>]` | Répond à une demande de collègue (`ho_...`) ou, dans les versions postérieures à la 0.5.0, signe dans votre propre terminal une approbation qu'une application de code attend sous Linux ou en SSH (`ap_...`) ; sans id, liste celles en attente (voir aussi `align decline`, `align withdraw`) |
 | `align drafts <person> on` | Applique les demandes de modification entrantes d'un collègue sur une nouvelle branche brouillon sans toucher à vos fichiers de travail |
 | `align permissions` | Liste ou révoque les permissions enregistrées pour un dépôt ou un collègue |
 | `align limit <dollars>` | Fixe votre plafond de dépense quotidien en USD |

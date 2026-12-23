@@ -139,6 +139,23 @@ export async function approvalChecks({ base, cli, call, check, signUp, read, tmp
     check("approvals: a link for someone who is not in the workspace is approved in the terminal and the server takes the signature",
       stranger.code === 0 && links().some((l) => l.email === "cy.new@live.example.test"), stranger.text);
 
+    // ---- how a link ends: taken back by the person who made it, or declined by the person it was for ----
+    const idOf = (made) => /align withdraw (\S+)/.exec(made.text)?.[1] ?? "none";
+    const tokenOf = (made) => /\/app\/h\/([A-Za-z0-9_-]{43})/.exec(made.text)?.[1] ?? "none";
+    const answer = (made, body) => call("POST", `/api/v2/v3/relay/handoff-invites/${tokenOf(made)}`, { cookie: boUser.cookie, headers: { origin: base }, body });
+    const taken = await ann.run(["withdraw", idOf(stranger)]);
+    const page = await call("GET", `/api/v2/v3/relay/handoff-invites/${tokenOf(stranger)}`);
+    check("approvals: `align withdraw` ends a link nobody has opened, and its page says so",
+      taken.code === 0 && /The link no longer works\./.test(taken.text) && page.status === 404 && !links().some((l) => l.email === "cy.new@live.example.test"),
+      `${taken.code} ${taken.text} ${page.status} ${page.text}`);
+    const declined = await answer(review, { decision: "decline" });
+    await ann.serve();
+    let sent = { code: 1, text: "" };
+    for (let i = 0; i < 40 && !/They declined the request\./.test(sent.text); i++) { sent = await ann.run(["inbox"]); await sleep(250); }
+    check("approvals: the person who sent a link reads in `align inbox` that it was declined",
+      declined.status === 200 && sent.text.split("\n").some((l) => l.includes(idOf(review)) && /They declined the request\./.test(l)),
+      `${declined.status} ${declined.text} ${sent.text}`);
+
     // ---- a request that waits for the other person, answered with `align approve` ----
     await call("POST", "/api/v2/v3/relay/rules", { cookie: annUser.cookie, headers: { origin: base }, body: { workspace_id: ws, person_id: boUser.id, direction: "send", actions: ["message"], draft_branch: false } });
     const words = "Synthetic request: rename the helper.";

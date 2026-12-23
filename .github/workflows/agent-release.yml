@@ -70,6 +70,10 @@ jobs:
               console.error(`Version mismatch: package.json=${pkg.version} dist/version.js=${VERSION}`);
               process.exit(1);
             }
+            if (!/^\d+\.\d+\.\d+$/.test(VERSION)) {
+              console.error(`${VERSION} is a development version. Set the release number in package.json, package-lock.json and src/version.ts first.`);
+              process.exit(1);
+            }
             console.log(`Version verified: ${VERSION}`);
           '
       - name: Pack tarball and compute SHA-256

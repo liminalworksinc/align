@@ -10,7 +10,7 @@ export default function Work({ me, ws, goal, cr }: { me: Me; ws: string; goal?: 
   return (
     <Shell me={me} ws={ws}>
       <h1 className={`${PAGE_H1} mb-1`}>Work</h1>
-      <p className="mb-5 max-w-prose text-[15px] text-(--text-2)">What Align knows about the work behind a decision: its evidence, what Align sent, the sessions on the goal and connected apps&apos; goal reads. Each item says where it came from.</p>
+      <p className="mb-5 max-w-prose text-[15px] text-(--text-2)">What Align knows about the work behind a decision: its evidence, what Align sent, the agents on the goal and connected apps&apos; goal reads. Each item says where it came from.</p>
       <WorkPanels ws={ws} goalId={goal} crId={cr} me={me.id} />
     </Shell>
   );

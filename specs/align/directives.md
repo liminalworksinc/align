@@ -214,7 +214,7 @@ A3-cross-2).
 
 ### Requirement: Stop and resume authority
 
-The server SHALL accept `POST /api/v2/workspaces/{ws}/sessions/{key}/stop` and `POST /api/v2/workspaces/{ws}/sessions/{key}/resume` only from a same-site, signed-in browser session of the session's owner or of a workspace owner, and on success set the session's `agent_stopped` flag (true for stop, false for resume) and write one `stop` or `resume` directive targeting only that session in one transaction, responding HTTP 200 `{ "directive_id": "dir_…", "agent_stopped": <bool> }`.
+The server SHALL accept `POST /api/v2/workspaces/{ws}/sessions/{key}/stop` and `POST /api/v2/workspaces/{ws}/sessions/{key}/resume` only from a same-site, signed-in browser session of the session's owner or of a workspace owner, and on success set the session's `agent_stopped` flag (true for stop, false for resume) and write one `stop` or `resume` directive targeting only that session in one transaction, responding HTTP 200 `{ "directive_id": "dir_…", "agent_stopped": <bool> }`. A stop MAY carry `{ "reason" }`, at most 280 characters. The directive SHALL keep who pressed it, the reason and when, in the column a hold uses for the same (`hold_json`), for Align's own pages only: no device ever gets them. An agent that is stopped already keeps the stop it has: another stop SHALL write nothing and be answered with that stop's `directive_id` and `already`, its `stop_status`. Neither SHALL count as news from the agent ("last heard").
 
 #### Scenario: Workspace owner stops a member's agent
 
@@ -225,6 +225,11 @@ The server SHALL accept `POST /api/v2/workspaces/{ws}/sessions/{key}/stop` and `
 
 - **WHEN** a member calls `.../sessions/{key}/resume` for their own stopped session
 - **THEN** the response is `{ "directive_id": "dir_…", "agent_stopped": false }` and a `resume` directive targets that session
+
+#### Scenario: Who stopped it, and why
+
+- **WHEN** a workspace owner stops a member's session with a reason, and the member resumes it (`scripts/test-agents-pages.mjs`, part "stop, with who and why")
+- **THEN** both read `stop_status.by` as the owner and `stop_status.reason` as written; the audit names who pressed each (`session.agent_stopped`, `session.agent_resumed`), and because the stop was someone else's a third row `session.stop_lifted` has the person who resumed it as actor and the person whose stop it was as object, for their Home
 
 #### Scenario: Someone else's session is not found
 
@@ -244,7 +249,7 @@ The server SHALL accept `POST /api/v2/workspaces/{ws}/sessions/{key}/stop` and `
 #### Scenario: The session's person left the workspace
 
 - **WHEN** the owner calls `.../stop` or `.../resume` for a session that ended because its person was removed from the workspace (`ended_reason` `member_removed`) (`scripts/test-v2.mjs` "members (E2E-AGENT cycle 2): removing a member ends their live sessions ...")
-- **THEN** the response is HTTP 409 `member_removed`, "This session's sharing ended when <name> left this workspace, so a stop or resume can't reach it." ("you left" to the person themself), followed by what shares it again as things stand, never only `align stop-sharing` (which gives the session up): while they are not a member, "Once <name> is back in the workspace and the machine that shared it has the workspace again, ::align share in that session shares it again, and then Stop and Resume here reach it."; back in the workspace, the very sentence the person's Sessions tab note shows for where that machine stands (`interface` "Workspace Sessions tab", one wording for both: E2E-WEB cycle 13 W1), "<name> …" with "their Devices page" to an owner and the tab's own words to the person, then "Then Stop and Resume here reach it.": still paired without the workspace, "To share it again now that <name> is back, <name> gives its machine, <device>, this workspace on their Devices page (Give this device the workspace), then runs ::align share in the session."; given the workspace again, "Its machine, <device>, has this workspace again: to share it again, <name> runs ::align share in the session." (as the machine itself offers `::align share` then); signed out of Align, "To share it again now that <name> is back, <name> runs align login on that machine (it has signed out of Align) and gives it this workspace, then ::align share in the session." (`scripts/test-v2.mjs` "c12 member_removed (E2E-AGENT cycle 12, section 6; E2E-WEB cycle 13 W1): ..." and "c13 W1 (E2E-WEB cycle 13): ..."); and once their account is deleted (its devices gone, and no other account can share it), "Their account was deleted, so nothing can share it again." in place of any of those (`scripts/test-v2.mjs` "c13 C13-1 (E2E-WEB cycle 13): ..."); no directive is written
+- **THEN** the response is HTTP 409 `member_removed`, "This session's sharing ended when <name> left this workspace, so a stop or resume can't reach it." ("you left" to the person themself), followed by what shares it again as things stand, never only `align stop-sharing` (which gives the session up): while they are not a member, "Once <name> is back in the workspace and the machine that shared it has the workspace again, ::align share in that session shares it again, and then Stop and Resume here reach it."; back in the workspace, the very sentence the person's Agents page shows for where that machine stands (`interface` "Agents page", one wording for both: E2E-WEB cycle 13 W1), "<name> …" with "their Devices page" to an owner and the page's own words to the person, then "Then Stop and Resume here reach it.": still paired without the workspace, "To share it again now that <name> is back, <name> gives its machine, <device>, this workspace under Your computers (Give this device the workspace), then runs ::align share in the session."; given the workspace again, "Its machine, <device>, has this workspace again: to share it again, <name> runs ::align share in the session." (as the machine itself offers `::align share` then); signed out of Align, "To share it again now that <name> is back, <name> runs align login on that machine (it has signed out of Align) and gives it this workspace, then ::align share in the session." (`scripts/test-v2.mjs` "c12 member_removed (E2E-AGENT cycle 12, section 6; E2E-WEB cycle 13 W1): ..." and "c13 W1 (E2E-WEB cycle 13): ..."); and once their account is deleted (its devices gone, and no other account can share it), "Their account was deleted, so nothing can share it again." in place of any of those (`scripts/test-v2.mjs` "c13 C13-1 (E2E-WEB cycle 13): ..."); no directive is written
 
 #### Scenario: Wrong credential or origin
 
@@ -253,22 +258,22 @@ The server SHALL accept `POST /api/v2/workspaces/{ws}/sessions/{key}/stop` and `
 
 #### Scenario: Repeated stop
 
-- **WHEN** a session's agent is already stopped and an authorized person calls `.../stop` again
-- **THEN** a new `stop` directive with a higher `seq` is written and the response again has `agent_stopped` true
+- **WHEN** a session's agent is already stopped and another authorized person calls `.../stop` with a reason of their own (`scripts/test-agents-pages.mjs`, part "someone else was first")
+- **THEN** nothing is written, who stopped it and why stay as they were, and the response is HTTP 200 with the first stop's `directive_id`, `agent_stopped` true and `already`, that stop's `stop_status`; the Agents page says "<name> had already stopped <agent>. Your reason was not added."
 
-### Requirement: Stop status on the sessions page
+### Requirement: Stop status on the Agents page
 
-The server SHALL include, for every session returned by `GET /api/v2/workspaces/{ws}/sessions` (the caller's own sessions, and for workspace owners every session whose sharing is not stopped), `agent_stopped` and `stop_status`, which is null or `{ directive_id, kind, created_at, receipts: [{ state, at }] }` for the session's latest `stop` or `resume` directive, with the Sessions tab showing **Stop agent** or **Resume agent** and a status label derived from it: "Stop requested", "Stop sent, not yet received", "Stop received by the machine", "Local stop active", "Resume sent, not yet received" or "Resumed". The caller's own sessions SHALL also carry `ended_reason` (`device_signed_out`, `member_removed` or null); a session that ended because its device signed out or its person left the workspace SHALL never read "sent": its label is "Stopped; can't be resumed from here" when its agent was stopped, and none otherwise, and its state reads "ended: device signed out" or "ended: left the workspace".
+The server SHALL include, for every session returned by `GET /api/v2/workspaces/{ws}/sessions` (the caller's own sessions, and for workspace owners every session whose sharing is not stopped), `agent_stopped` and `stop_status`, which is null or `{ directive_id, kind, created_at, by: {id, name} or null, reason, receipts: [{ state, at }] }` for the session's latest `stop` or `resume` directive (`by` null for one from before Align kept it), with the Agents page showing **Stop agent** or **Resume agent** and a status label derived from it: "Stop requested", "Stop sent, not yet received", "Stop received by its computer", "Stopped: its next tool call is blocked", "Resume sent, not yet received" or "Resumed". The caller's own sessions SHALL also carry `ended_reason` (`device_signed_out`, `member_removed` or null); a session that ended because its device signed out or its person left the workspace SHALL never read "sent": its label is "Stopped; can't be resumed from here" when its agent was stopped, and none otherwise, and its state reads "ended: device signed out" or "ended: left the workspace".
 
 #### Scenario: Stop confirmed by the device
 
 - **WHEN** a session's latest directive is a `stop` and the device has posted `received` and `enforced` receipts for it
-- **THEN** `stop_status.kind` is `stop`, its `receipts` list both states, and the Sessions tab shows "Local stop active" next to **Resume agent**
+- **THEN** `stop_status.kind` is `stop`, its `receipts` list both states, and the Agents page shows "Stopped: its next tool call is blocked" next to **Resume agent**
 
 #### Scenario: Owner's view of everyone's sessions
 
-- **WHEN** a workspace owner opens the Sessions tab
-- **THEN** the card "Everyone's shared sessions (workspace owners)" lists every session in the workspace whose sharing is not stopped, with its owner's name, repository alias, harness, stop status and **Stop agent** or **Resume agent**, without titles or usage
+- **WHEN** a workspace owner opens the Agents page
+- **THEN** it lists every session in the workspace whose sharing is not stopped, with its person's name, folder, app, stop status and **Stop agent** or **Resume agent**, without titles or usage (`interface` "Agents page")
 
 ### Requirement: Device fetch of v2 directives by cursor
 
@@ -284,6 +289,13 @@ pass (`local-agent` "Directive intake and receipts"). It is not limited to the t
 again (after a logout, or replacing its live pairing) holds the sessions of its earlier device and must hear a stop
 made while that device held them. Another person's sessions and workspaces the device does not reach are never listed.
 
+A computer keeps its cursor and passes over any directive that is not above it, so every new directive SHALL have a
+`seq` above any the server gave before, also one it no longer knows because its database was restored from an older copy:
+the server's clock in milliseconds, or one above the last `seq` when that is higher. A directive SHALL keep its `seq`,
+and the cursor a device asks with SHALL change nothing on the server. The server does not know that it was restored, so
+it sends nothing by itself then: a hold or a stop of the copy that was lifted since shows on the web and does not block
+until a person lifts it and sets it again (`docs/OPERATIONS.md`, "What a restore does to people and computers").
+
 #### Scenario: A share stopped on the web is listed
 
 - **WHEN** a device shares a session and its owner presses Stop sharing on the web, and the device then fetches directives (against the real server and the CLI in `scripts/test-agent-live.mjs` "web stop-sharing (E2E-AGENT cycle 8) ...")
@@ -298,6 +310,26 @@ made while that device held them. Another person's sessions and workspaces the d
 
 - **WHEN** a device calls `GET /api/v2/directives` with no `cursor`
 - **THEN** the cursor is treated as 0 and the oldest 100 directives for its sessions are returned
+
+#### Scenario: A hold and a stop after a restore
+
+- **WHEN** two devices have had directives that a restored older copy of the database does not know, and a person then stops one agent and holds the goal of both (`scripts/test-access.mjs`, "after a restore from an older copy, a hold and a stop reach every computer that had later messages, once")
+- **THEN** each device's next fetch, with its old cursor, returns them once, also for a device that was closed meanwhile and after the server started once more
+
+#### Scenario: A hold and a stop that were lifted since the copy
+
+- **WHEN** a hold and a stop are in force when the copy is made and are lifted after it, the database is restored, and a person holds the goal, then releases and holds it, and resumes and stops the agent (`scripts/test-access.mjs`, "a hold and a stop that were lifted after the copy was made reach the computers when they are lifted and set again, ...")
+- **THEN** holding the held goal sends nothing, and the release, the hold, the resume and the stop after it reach every device
+
+#### Scenario: A cursor far above any number given
+
+- **WHEN** a device asks with a cursor 1,000,000 above the last `seq`, or with 999999999999999, and the database is restored from an older copy later (`scripts/test-access.mjs`, "the number a computer asks with changes nothing for the others, also not after a restore")
+- **THEN** it gets no directives, no number moves, and a hold after the restore reaches the devices of the other people
+
+#### Scenario: No repeat
+
+- **WHEN** devices fetch directives with no database restored, while the server starts again, a computer signs in again, several directives are written within one millisecond, or the server's clock is set back an hour (`scripts/test-access.mjs`, "in normal use no message is sent twice or changes its number, ..." and "message numbers go up within one millisecond, ...")
+- **THEN** each directive arrives once, in order, and keeps its `seq`
 
 #### Scenario: Invalid cursor
 
@@ -439,7 +471,7 @@ The server SHALL, when a session owner deletes a session's shared history, delet
 #### Scenario: Stop directive removed with the session
 
 - **WHEN** the owner deletes the history of a session whose only directive was a `stop`
-- **THEN** the `stop` directive, its target and its receipts no longer exist, and the Sessions tab no longer lists the session
+- **THEN** the `stop` directive, its target and its receipts no longer exist, and the Agents page no longer lists the session
 
 ### Requirement: Local agent applies each v2 directive once and in sequence order
 
@@ -878,7 +910,7 @@ allows the note at all is for the founder to ratify (below).
 #### Scenario: Steer becomes a replan
 
 - **WHEN** Dana answers Steer with the note "Keep the old cluster until I confirm the backup"
-- **THEN** one `replan` request exists with Dana as sender, that note and Lena's session as its only target; the session's device fetches one `request` directive whose `request.in_answer_to` is the question's id; no `answer` directive is written; Milo, a team lead who reads the request on the Requests tab, sees no field naming a question; and the developer's accept, decline and the auto-accept of drafting the plan behave as for any replan
+- **THEN** one `replan` request exists with Dana as sender, that note and Lena's session as its only target; the session's device fetches one `request` directive whose `request.in_answer_to` is the question's id; no `answer` directive is written; Milo, a team lead who reads the request on the goal page, sees no field naming a question; and the developer's accept, decline and the auto-accept of drafting the plan behave as for any replan
 
 #### Scenario: Two askers on one goal
 
@@ -1174,7 +1206,7 @@ Additions this spec makes beyond the rulings, each of which can be struck:
 
 ## Open questions
 
-- Waking idle agents is out of scope (Owner decision 2026-10-30 keeps it open): a stop or a new goal version takes effect only when the session's next hook starts a sync, so an idle agent learns nothing until someone uses it again, and the Sessions tab shows "Stop sent, not yet received" until then.
+- Waking idle agents is out of scope (Owner decision 2026-10-30 keeps it open): a stop or a new goal version takes effect only when the session's next hook starts a sync, so an idle agent learns nothing until someone uses it again, and the Agents page shows "Stop sent, not yet received" until then.
 
 ## Sources
 
@@ -1207,6 +1239,7 @@ Additions this spec makes beyond the rulings, each of which can be struck:
 - app/api/v2/workspaces/[ws]/alignments/[id]/[action]/route.ts
 - app/api/v2/workspaces/[ws]/goals/[goal]/change-requests/[id]/[action]/route.ts
 - app/app/w/[ws]/sessions/view.tsx
+- app/app/w/[ws]/sessions/agent-row.tsx
 - packages/align-agent/src/directives.ts
 - packages/align-agent/src/hot.ts
 - packages/align-agent/src/hooks/handlers.ts

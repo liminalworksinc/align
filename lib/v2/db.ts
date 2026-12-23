@@ -45,7 +45,7 @@ function lockDown(file: string) {
 const STABLE_SCHEMA_MAX = STABLE_SCHEMA_VERSION;
 /**
  * Default schema ceiling when ALIGN_SCHEMA_MAX is unset: hosted mode stops at STABLE_SCHEMA_VERSION (36);
- * local mode migrates through SCHEMA_VERSION (44) so Teammate Inbox works out of the box.
+ * local mode migrates through SCHEMA_VERSION (45) so teammate requests work out of the box.
  */
 export function defaultSchemaMax(env: NodeJS.ProcessEnv = process.env): number {
   return env.HOSTED === "1" ? STABLE_SCHEMA_MAX : SCHEMA_VERSION;
@@ -68,7 +68,11 @@ function startupSchemaMax(env: NodeJS.ProcessEnv = process.env): number {
 
 function supportedVersion(d: DatabaseSync, max: number): number {
   const { user_version: version } = d.prepare("PRAGMA user_version").get() as { user_version: number };
-  if (version > max || version < 0) throw new Error(`Align database schema ${version} is not supported by this startup (maximum ${max}); database was not downgraded`);
+  if (version > max || version < 0) {
+    // A start without the setting the last deploy had, or an older build than the one that wrote the data.
+    const next = version > SCHEMA_VERSION ? `. This build knows schemas up to ${SCHEMA_VERSION}. Start the build that wrote the data` : version > max ? `. Set ALIGN_SCHEMA_MAX=${version}. Every start needs it from now on` : "";
+    throw new Error(`Align database schema ${version} is not supported by this startup (maximum ${max}); database was not downgraded${next}`);
+  }
   return version;
 }
 

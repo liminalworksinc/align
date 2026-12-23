@@ -25,6 +25,8 @@
 //   workspaces delete <id> --purge --yes                          every row of it, now and for good
 //   retention run [--dry-run]                                     the retention schedule now (docs/RETENTION.md), or
 //                                                                 what it would do (scripts/retention.mjs is the same)
+//   backup <file>                                                 a copy of the database, made while the server runs, in a
+//                                                                 new file only its owner can read
 //   report [--since YYYY-MM-DD] [--json]                          funnel, time to first value, weekly active
 //                                                                 workspaces, retention, goal binding, LOIs (no content)
 //   events record loi_sent --workspace <id> [--note-ref <ref>]    an LOI sent to that workspace's organisation
@@ -32,7 +34,7 @@
 //                                                                 a signed LOI, only with the countersigned original in
 //                                                                 hand; never inferred from a form or a claim
 
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import {
   CODE_DAYS,
@@ -73,6 +75,7 @@ const USAGE = `Usage: node scripts/align-admin.mjs <command>   (or npm run admin
   workspaces delete <id> --yes            (soft: its owners can restore it for ${RESTORE_DAYS} days)
   workspaces delete <id> --purge --yes    (every row, now and for good)
   retention run [--dry-run]
+  backup <file>                           (a copy of the database, also while the server runs; never over a file)
   report [--since YYYY-MM-DD] [--json]
   events record loi_sent --workspace <id> [--note-ref <ref>]
   events record loi_signed --workspace <id> --verified-original [--note-ref <ref>]
@@ -95,6 +98,7 @@ const COMMANDS = new Map([
   ["workspaces list", { positionals: 2, values: [], switches: [] }],
   ["workspaces delete", { positionals: 3, values: [], switches: ["purge", "yes"] }],
   ["retention run", { positionals: 2, values: [], switches: ["dry-run"] }],
+  ["backup", { positionals: 2, values: [], switches: [] }],
   ["report", { positionals: 1, values: ["since"], switches: ["json"] }],
   ["events record", { positionals: 3, values: ["workspace", "note-ref"], switches: ["verified-original"] }],
 ]);
@@ -116,7 +120,7 @@ for (let i = 0; i < argv.length; i++) {
   else fail(`--${k} needs a value\n\n${USAGE}`, 2);
 }
 const [group, cmd, arg] = pos;
-const command = COMMANDS.get(group === "report" ? group : `${group} ${cmd}`);
+const command = COMMANDS.get(COMMANDS.has(group) ? group : `${group} ${cmd}`);
 if (!command) {
   if (opt.help && pos.length <= 1 && Object.keys(opt).length === 1 &&
       (!group || Array.from(COMMANDS.keys()).some((k) => k === group || k.startsWith(`${group} `)))) fail(USAGE, 0);
@@ -384,6 +388,31 @@ async function main() {
     if (!dryRun) finishExcerptCleanup();
     console.log(`${dryRun ? "Would" : "Did"} (as of ${now.toISOString()}): ${describeCounts(counts)}`);
     console.log(JSON.stringify({ now: now.toISOString(), dry_run: dryRun, ...counts }));
+    return;
+  }
+  if (group === "backup") {
+    const to = path.resolve(cmd);
+    const part = `${to}.part`; // the copy gets its name last, so one that is cut off is never taken for a backup
+    const taken = () => lstatSync(to, { throwIfNoEntry: false }) !== undefined; // by a file or a link
+    if (taken()) fail(`${to} is already there. A backup never writes over a file: give a new name.`);
+    try {
+      closeSync(openSync(part, "wx", 0o600)); // makes the file, or fails when there is one (or a link) already
+    } catch (e) {
+      fail(e.code === "EEXIST" ? `${part} is already there: another backup is running, or one was cut off. If none is running, delete that file. Or give a new name.` : `Can't make ${to} (${e.code}), so nothing was copied.`);
+    }
+    try {
+      rmSync(`${part}-journal`, { force: true }); // SQLite's, from a copy that was cut off
+      d.prepare("VACUUM INTO ?").run(part); // one moment of the database, its write-ahead log included, while others write
+      const copy = openSync(part, "r+");
+      fsyncSync(copy);
+      closeSync(copy);
+      if (taken()) throw new Error(`${to} is there now`);
+      renameSync(part, to);
+    } catch (e) {
+      for (const f of [part, `${part}-journal`]) rmSync(f, { force: true });
+      fail(`The backup failed, and its unfinished file was removed: ${e.message}`);
+    }
+    console.log(`Copied the database to ${to} (${(statSync(to).size / 1_000_000).toFixed(1)} MB, schema ${version}). It holds everything people stored here: keep it private, and keep it off this machine.`);
     return;
   }
   if (group === "report" && cmd === undefined) {

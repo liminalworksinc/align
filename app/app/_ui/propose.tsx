@@ -39,7 +39,7 @@ function deciderWords(d: { id: string; name: string }[] | null | undefined): str
   if (d === undefined) return "Reading who decides…";
   if (d === null) return "Align couldn't read who decides just now. They are named when it is sent.";
   if (!d.length) return "Nobody can decide it yet. It stays open until someone can, or until you withdraw it.";
-  return `${d.map((p) => p.name).join(" or ")}. You can't decide your own request.`;
+  return `${d.map((p) => p.name).join(" or ")}. You can't decide your own proposal.`;
 }
 
 /** The change the server takes, from the pick and its words (a measure's text and target); null when it would change
@@ -134,13 +134,13 @@ function Form({ ws, me, goals, openBy, start, onClose }: { ws: string; me?: stri
       <div className="flex flex-col gap-3 text-[15px]" data-propose="sent" tabIndex={-1} ref={(e) => e?.focus()}>
         <p className="font-semibold text-(--text-1)">Sent for approval.</p>
         <p className="text-(--text-2)">
-          {sent.cr.approvers.length ? `${sent.cr.approvers.map((p) => p.name).join(" or ")} can decide.` : "Align names who can decide on the request."} Nothing changes until they approve and someone
+          {sent.cr.approvers.length ? `${sent.cr.approvers.map((p) => p.name).join(" or ")} can decide.` : "Align names who can decide on the proposal."} Nothing changes until they approve and someone
           launches.
         </p>
-        {sent.linkError && <p className="text-(--st-retry)">The request was sent without its link: {sent.linkError} You can add it from the request.</p>}
+        {sent.linkError && <p className="text-(--st-retry)">The proposal was sent without its link: {sent.linkError} You can add it from the proposal.</p>}
         <div className="flex flex-wrap gap-3">
           <Link href={`/app/w/${ws}?review=${sent.cr.goal.id}.${sent.cr.id}`} className={outline} onClick={onClose}>
-            Open the request
+            Open the proposal
           </Link>
           <button type="button" className={outline} onClick={onClose}>
             Close
@@ -229,24 +229,24 @@ function Form({ ws, me, goals, openBy, start, onClose }: { ws: string; me?: stri
           <option value="">Choose a goal</option>
           {mine.map((x) => (
             <option key={x.id} value={x.id}>
-              {x.title} (v{x.version}){openBy?.has(x.id) ? " · your request is open" : ""}
+              {x.title} (v{x.version}){openBy?.has(x.id) ? " · your proposal is open" : ""}
             </option>
           ))}
         </SelectInput>
       </FormField>
       {openCr ? (
         <div className="flex flex-col gap-3 text-[15px]" data-propose="open" role="status">
-          <p className="font-semibold text-(--text-1)">You already have an open request on this goal.</p>
+          <p className="font-semibold text-(--text-1)">You already have an open proposal on this goal.</p>
           <p className="text-(--text-2)">
-            {openCr.state === "countered" ? "An approver suggested a change to it; accept it or withdraw it." : "It is waiting for a decision."} Align takes one open request per person and goal: open
-            yours to add to it or withdraw it, then ask again.
+            {openCr.state === "countered" ? "An approver suggested a change to it; accept it or withdraw it." : "It is waiting for a decision."} Align takes one open proposal per person and goal: open
+            yours to add to it or withdraw it, then propose again.
           </p>
           <div className="flex flex-wrap justify-end gap-3">
             <button type="button" className={outline} onClick={onClose}>
               Not now
             </button>
             <Link href={`/app/w/${ws}?review=${openCr.goal.id}.${openCr.id}`} className={filled} onClick={onClose} data-propose-open-request>
-              Open your request
+              Open your proposal
             </Link>
           </div>
         </div>
@@ -312,7 +312,7 @@ function Form({ ws, me, goals, openBy, start, onClose }: { ws: string; me?: stri
       <FormField label="Why" error={errors.why} count={{ value: why.length, max: WHY_MAX }}>
         <TextArea ref={whyRef} data-propose-field="why" value={why} onChange={(ev) => setWhy(ev.target.value)} placeholder="Say why this should change." />
       </FormField>
-      <FormField label="A link" optional error={errors.link} hint="A PR, a doc, a dashboard. Without one the request says it has no evidence.">
+      <FormField label="A link" optional error={errors.link} hint="A PR, a doc, a dashboard. Without one the proposal says it has no evidence.">
         <TextInput ref={linkRef} data-propose-field="link" type="url" inputMode="url" value={link} onChange={(ev) => setLink(ev.target.value)} placeholder="https://" />
       </FormField>
       <FormSummary
@@ -349,13 +349,13 @@ function goalHere(): string | undefined {
 }
 
 /** The shell's control and its drawer. Not shown to a viewer (the server refuses viewers' proposals), nor while the
- *  workspace has no goals (nothing to propose against; the empty Home leads with setting the first one). The goals are
- *  read once here and handed to the drawer. */
-export function ProposeControl({ ws, me, className }: { ws: string; me?: string; className?: string }) {
+ *  workspace has no goals (`noGoals`: nothing to propose against; the empty Home leads with setting the first one). The
+ *  goals are read each time the drawer opens: no page pays for them, and a proposal starts from the goal as it is now. */
+export function ProposeControl({ ws, me, noGoals, className }: { ws: string; me?: string; noGoals?: boolean; className?: string }) {
   const [open, setOpen] = useState<{ start?: string } | null>(null);
   // One function for the drawer's life, so nothing about closing changes while someone types (Mini 0, LIM-2472 66fdddad).
   const close = useCallback(() => setOpen(null), []);
-  const feed = useApi<{ goals: Goal[] }>(`/api/v2/workspaces/${ws}/goals`);
+  const feed = useApi<{ goals: Goal[] }>(open ? `/api/v2/workspaces/${ws}/goals` : null);
   // Read each time the drawer opens, so the form can say up front that a goal already has the person's open request.
   // Unread (failed or still reading): the form works as before and the server's refusal still says it.
   const crs = useApi<{ waiting_on_me: ChangeRequest[]; mine: ChangeRequest[]; others: ChangeRequest[] }>(open ? `/api/v2/workspaces/${ws}/change-requests` : null);
@@ -366,7 +366,7 @@ export function ProposeControl({ ws, me, className }: { ws: string; me?: string;
           .map((c) => [c.goal.id, c] as const),
       )
     : null;
-  if (feed.data && feed.data.goals.length === 0) return null;
+  if (noGoals && !open) return null;
   return (
     <>
       <button type="button" className={className ?? outline} onClick={() => setOpen({ start: goalHere() })} data-propose-open>

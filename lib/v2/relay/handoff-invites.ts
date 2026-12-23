@@ -1,6 +1,6 @@
 import { config } from "../../config";
 import { checkMemberCap } from "../creation";
-import { audit, get, run, tx } from "../db";
+import { all, audit, get, run, tx } from "../db";
 import type { DevicePrincipal, UserRef } from "../devices";
 import { V2Error, badRequest, conflict, forbidden, notFound } from "../errors";
 import { event } from "../events";
@@ -14,21 +14,26 @@ import { HANDOFF_MAX_MS } from "../v3-relay-retention.mts";
 import { memberPrincipal } from "../workspaces";
 import {
   HANDOFF_COLUMNS, MAX_PAYLOAD_BYTES, MAX_SUMMARY_CHARS, MIN_LIFETIME_MS, OPEN, OUTSTANDING_PER_SENDER,
-  PROPOSALS_PER_DAY, account, consumeSigned, device, ensureAccount, heldRefusal, issueGrant, itemOf, liveRule,
-  needLiveRelay, nextSeq, ref, revokeRuleRow, userRow, type Handoff,
+  PROPOSALS_PER_DAY, account, close, consumeSigned, device, ensureAccount, hasInvites, heldRefusal, issueGrant, itemOf, liveRule,
+  member, needLiveRelay, nextSeq, ref, revokeRuleRow, takingComputer, userRow, wrongState, type Handoff,
 } from "./shared";
 import { notifyRelayChange } from "./wakeup";
 
-// Zero-bytes-at-rest shareable links for a person (/app/h/<token>).
+// Shareable links for a person (/app/h/<token>). The server has no text of the request until the link is accepted.
 //
-// A sender creates a metadata-only invite (action, summary, SHA-256 digest, byte count, <=72h expiry; zero code bytes
-// stored on the server) bound 1:1 to a v2_invites row. When the invited recipient authenticates and consents in a
-// browser, one atomic SQLite transaction accepts the workspace invite, opts them into v3_relay_accounts, materializes
-// the v3_handoffs row, and issues the single-use v3_delivery_grants row bound to the exact payload_digest.
+// A sender creates a metadata-only invite (action, summary, SHA-256 digest, byte count, <=72h expiry) bound 1:1 to a
+// v2_invites row. When the invited recipient authenticates and consents in a browser, one atomic SQLite transaction
+// accepts the workspace invite, opts them into v3_relay_accounts, materializes the v3_handoffs row, and issues the
+// single-use v3_delivery_grants row bound to the exact payload_digest. The sender's computer then uploads the exact
+// bytes, and the server keeps them until a computer of the recipient collects them, or until the deadline.
 //
 // Every invite is made on the sender's computer and carries the sender's signed one-time approval. It names the
 // address, the workspace, the kind of request, the exact bytes and this request id. The approval on record is checked
 // again when the recipient accepts and when the bytes arrive.
+//
+// The sender hears how a link ended. A decline leaves a v3_handoffs row that is already denied, so it reaches the
+// sender's computer with its next poll, as any other answer does. A link the sender withdrew, or that an owner removed,
+// is gone from the sender's own list of links.
 
 const HANDOFF_INVITES_SCHEMA = 39;
 const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
@@ -61,6 +66,8 @@ export interface HandoffInvitePreview {
   created_at: number;
   state: HandoffInviteState;
   email_matches?: boolean;
+  /** Only for the person it is for: they are in the workspace already, so accepting does not make them join. */
+  member?: boolean;
 }
 
 interface JoinedInviteRow {
@@ -119,6 +126,32 @@ function lookupJoinedInvite(token: string): JoinedInviteRow | undefined {
      WHERE i.token_hash = ?`,
     sha256hex(token),
   );
+}
+
+/** The request a link turned into, as it starts: waiting for the recipient, with no bytes. */
+function materialize(row: JoinedInviteRow, recipientId: string, now: number): string {
+  const id = ref("ho");
+  run(
+    `INSERT INTO v3_handoffs(
+       id, ws_id, sender_id, recipient_id, sender_device_id, correlation_id,
+       action, summary, payload_digest, payload_bytes, reply_to, state,
+       sender_authority, sender_rule_id, seq, created_at, expires_at
+     ) VALUES(?,?,?,?,?,?,?,?,?,?,NULL,'pending_consent','once',NULL,?,?,?)`,
+    id,
+    row.ws_id,
+    row.sender_id,
+    recipientId,
+    row.sender_device_id,
+    row.correlation_id,
+    row.action,
+    row.summary,
+    row.payload_digest,
+    row.payload_bytes,
+    nextSeq(),
+    now,
+    row.expires_at,
+  );
+  return id;
 }
 
 function inviteState(row: JoinedInviteRow, now: number): HandoffInviteState {
@@ -301,6 +334,7 @@ export function previewHandoffInvite(token: string, viewer: Pick<UserRef, "id" |
   if (!row || row.ws_deleted_at !== null) throw notFound();
   const now = Date.now();
   const state = inviteState(row, now);
+  const forViewer = !!viewer && row.invited_email === viewer.email.toLowerCase();
   return {
     id: row.id,
     workspace_name: row.workspace_name,
@@ -312,8 +346,57 @@ export function previewHandoffInvite(token: string, viewer: Pick<UserRef, "id" |
     expires_at: row.expires_at,
     created_at: row.created_at,
     state,
-    ...(viewer ? { email_matches: row.invited_email === viewer.email.toLowerCase() } : {}),
+    ...(viewer ? { email_matches: forViewer } : {}),
+    ...(viewer && forViewer ? { member: !!memberPrincipal(row.ws_id, viewer.id).wsRole } : {}),
   };
+}
+
+/** Someone reading or ending their own links: a browser they are signed in to, or one of their paired computers. */
+type LinkOwner = { user: string; device?: DevicePrincipal };
+
+/** The links someone made in a workspace that nobody has answered yet, newest first. Never the link itself: only the
+ *  computer that made it has that. */
+export function openLinks(ws: string, sender: string, now: number) {
+  if (!hasInvites()) return [];
+  return all<{ id: string; correlation_id: string; email: string; action: RelayAction; summary: string; bytes: number; created_at: number; expires_at: number }>(
+    `SELECT hi.id, hi.correlation_id, i.email, hi.action, hi.summary, hi.payload_bytes AS bytes, hi.created_at, hi.expires_at
+     FROM v3_handoff_invites hi JOIN v2_invites i ON i.id = hi.invite_id
+     WHERE hi.ws_id = ? AND hi.sender_id = ? AND i.accepted_at IS NULL AND hi.expires_at > ? ORDER BY hi.created_at DESC, hi.id LIMIT ?`,
+    ws, sender, now, OUTSTANDING_PER_SENDER);
+}
+
+export function listHandoffInvites(by: LinkOwner, ws: string) {
+  needHandoffInvites();
+  if (by.device) device(by.device, ws); else member(ws, by.user);
+  return openLinks(ws, by.user, Date.now());
+}
+
+/**
+ * The sender takes a link back. An unanswered link stops working. One that was accepted already became a request, which
+ * is withdrawn while its text has not reached the other computer.
+ */
+export async function withdrawHandoffInvite(by: LinkOwner, ws: string, id: string) {
+  needHandoffInvites();
+  const sent = await tx(() => {
+    if (by.device) device(by.device, ws); else member(ws, by.user);
+    const now = Date.now();
+    const link = get<{ invite_id: string; correlation_id: string }>(
+      "SELECT invite_id, correlation_id FROM v3_handoff_invites WHERE id = ? AND ws_id = ? AND sender_id = ?", id, ws, by.user);
+    if (!link) throw notFound();
+    let recipient: string | null = null;
+    if (run("DELETE FROM v2_invites WHERE id = ? AND accepted_at IS NULL", link.invite_id) === 1) {
+      audit(ws, by.user, "invite.withdrawn", link.invite_id, nowIso());
+    } else {
+      const request = get<{ id: string; recipient_id: string }>(
+        "SELECT id, recipient_id FROM v3_handoffs WHERE ws_id = ? AND sender_id = ? AND correlation_id = ?", ws, by.user, link.correlation_id);
+      if (!request || close(request.id, "withdrawn", by.user, now) !== 1) throw wrongState();
+      recipient = request.recipient_id;
+    }
+    audit(ws, by.user, "handoff_invite.withdrawn", id, nowIso());
+    return { recipient };
+  });
+  notifyRelayChange({ workspaceId: ws, userIds: sent.recipient ? [by.user, sent.recipient] : [by.user] });
+  return { id, state: "withdrawn" as const };
 }
 
 export interface RespondHandoffInviteInput {
@@ -365,6 +448,8 @@ export async function respondHandoffInvite(
     if (input.decision === "decline") {
       const deleted = run("DELETE FROM v2_invites WHERE id = ? AND accepted_at IS NULL", row.invite_id);
       if (deleted !== 1) throw conflict("invite_used", "This handoff invite has already been used.");
+      // Only so that the sender's computer hears the answer: the words go with the link, and none are kept.
+      close(materialize({ ...row, summary: "" }, user.id, now), "denied", user.id, now);
       audit(row.ws_id, user.id, "handoff_invite.declined", row.id, nowIso());
       return { decision: "decline" as const, state: "declined" as const };
     }
@@ -428,27 +513,7 @@ export async function respondHandoffInvite(
 
     // 4. Materialize v3_handoffs in pending_consent (satisfying v3_handoffs_start trigger).
     const draftBranch = row.action === "change" ? (input.draftBranch ?? true) : false;
-    const handoffId = ref("ho");
-    run(
-      `INSERT INTO v3_handoffs(
-         id, ws_id, sender_id, recipient_id, sender_device_id, correlation_id,
-         action, summary, payload_digest, payload_bytes, reply_to, state,
-         sender_authority, sender_rule_id, seq, created_at, expires_at
-       ) VALUES(?,?,?,?,?,?,?,?,?,?,NULL,'pending_consent','once',NULL,?,?,?)`,
-      handoffId,
-      row.ws_id,
-      row.sender_id,
-      user.id,
-      row.sender_device_id,
-      row.correlation_id,
-      row.action,
-      row.summary,
-      row.payload_digest,
-      row.payload_bytes,
-      nextSeq(),
-      now,
-      row.expires_at,
-    );
+    const handoffId = materialize(row, user.id, now);
 
     // Optional standing receive rule if recipient explicitly selected "Always allow".
     let authority: "browser" | "rule" = "browser";
@@ -492,6 +557,10 @@ export async function respondHandoffInvite(
       payload_digest: row.payload_digest,
       payload_bytes: row.payload_bytes,
       expires_at: row.expires_at,
+      // For the page's next steps: whether this made the person join, which computer is missing, and who to name.
+      joined: !existingMember,
+      computer: takingComputer(row.ws_id, user.id),
+      sender_email: userRow(row.sender_id)?.email ?? null,
     };
   });
 

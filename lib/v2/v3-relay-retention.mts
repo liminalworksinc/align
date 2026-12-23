@@ -1,4 +1,5 @@
 import type { Sql } from "./core.mts";
+import { markStorageCleanup } from "./excerpt-retention.mts";
 
 export const RELAY_RETENTION_BATCH = 128;
 
@@ -31,7 +32,7 @@ export function closeLiveHandoffsFor(db: Sql, workspace: string, participant: st
       clearedPayload = true;
     }
   }
-  if (clearedPayload) markRelayPayloadCleanup(db);
+  if (clearedPayload) markStorageCleanup(db);
   db.run(`UPDATE v3_person_rules SET revoked_at=?, revoked_by=? WHERE ws_id=? AND (owner_id=? OR peer_id=?) AND revoked_at IS NULL`,
     now, actor, workspace, participant, participant);
   db.run("UPDATE v3_relay_accounts SET opted_in=0, revision=revision+1, updated_at=? WHERE ws_id=? AND user_id=?", now, workspace, participant);
@@ -62,7 +63,7 @@ export function closeLiveWorkspace(db: Sql, workspace: string, actor: string | n
   for (const h of open) {
     if (endHandoff(db, h.id, "withdrawn", actor, now) > 0 && h.state === "deliverable") clearedPayload = true;
   }
-  if (clearedPayload) markRelayPayloadCleanup(db);
+  if (clearedPayload) markStorageCleanup(db);
   db.run("UPDATE v3_person_rules SET revoked_at=?, revoked_by=? WHERE ws_id=? AND revoked_at IS NULL", now, actor, workspace);
   db.run("UPDATE v3_relay_accounts SET opted_in=0, revision=revision+1, updated_at=? WHERE ws_id=?", now, workspace);
   if (db.get("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='v3_handoff_invites'")) {
@@ -85,16 +86,6 @@ const HANDOFF_RECORD_MS = 30 * 24 * 60 * 60_000;
 const DECISION_RECORD_MS = 7 * 24 * 60 * 60_000;
 const KEY_REQUEST_RECORD_MS = 24 * 60 * 60_000;
 export const RELAY_RETENTION_MAX_BATCHES = 16;
-
-/**
- * Caller holds a write transaction. Mark the WAL cleanup table so after commit, `flushExcerptStorage` truncates
- * WAL frames that may still carry nulled relay payloads. No-op on older schemas without that table.
- */
-export function markRelayPayloadCleanup(db: Sql) {
-  if (!db.get("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='v2_excerpt_storage_cleanup'")) return;
-  db.run(`INSERT INTO v2_excerpt_storage_cleanup(id, generation) VALUES (1, randomblob(16))
-    ON CONFLICT(id) DO UPDATE SET generation = excluded.generation`);
-}
 
 /**
  * Caller holds a write transaction. A request past its deadline becomes `expired`, its grant is voided, and its bytes
@@ -121,7 +112,7 @@ export function expireLiveHandoffs(db: Sql, now: number, participant?: string) {
     }
     if (due.length < RELAY_RETENTION_BATCH) break;
   }
-  if (clearedPayload) markRelayPayloadCleanup(db);
+  if (clearedPayload) markStorageCleanup(db);
   return expired;
 }
 

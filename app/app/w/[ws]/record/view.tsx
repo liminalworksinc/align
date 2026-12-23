@@ -9,7 +9,7 @@ import type { Me } from "../../../_ui/server";
 export default function Record({ me, ws, goal, cr }: { me: Me; ws: string; goal?: string; cr?: string }) {
   return (
     <Shell me={me} ws={ws}>
-      <h1 className={`${PAGE_H1} mb-5`}>{cr ? "Review" : "Decision record"}</h1>
+      <h1 className={`${PAGE_H1} mb-5`}>{cr ? "Proposal" : "History"}</h1>
       <DecisionRecord ws={ws} me={me.id} goalId={goal} crId={cr} />
     </Shell>
   );

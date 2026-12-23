@@ -4,7 +4,7 @@ import { inWorkspace, requireUser } from "../../../_ui/server";
 import { NotInWorkspace } from "../../../_ui/missing";
 import Spend from "./view";
 
-export const metadata: Metadata = { title: "Usage by goal" };
+export const metadata: Metadata = { title: "Spend" };
 
 export default function Page({ params }: PageProps<"/app/w/[ws]/spend">) {
   return (

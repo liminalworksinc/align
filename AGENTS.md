@@ -14,20 +14,20 @@
 
 Requires Node.js 24 or later. Always run test suites from a git worktree (never the main checkout) and never use port `3100`:
 
-```sh
-npm run lint
-npx next typegen && npx tsc --noEmit
-npm run build
-npm test                                                  # runs scripts/test-all.sh (default port 3600)
-bash scripts/test-all.sh <port>                           # full gate on a chosen port (also uses <port>+1)
-npm run --prefix packages/align-agent test:confirm-helper # macOS Touch ID helper and agent confirmation tests
-node scripts/check-docs.mjs                               # verify markdown links, path hygiene and matching translations
-node scripts/check-gates.mjs                              # every scripts/test-* file runs in test-all.sh and app-tests.yml
-```
+| Command | What it does |
+| --- | --- |
+| `npm run lint` | ESLint |
+| `npx next typegen && npx tsc --noEmit` | Check the types |
+| `npm run build` | Build the web app |
+| `npm test` | Every check, through `scripts/test-all.sh` (default port 3600) |
+| `bash scripts/test-all.sh <port>` | The same on a port you choose (it also uses `<port>+1`) |
+| `npm run --prefix packages/align-agent test:confirm-helper` | macOS Touch ID helper and agent confirmation tests |
+| `node scripts/check-docs.mjs` | Check links, paths and matching translations in the documents |
+| `node scripts/check-gates.mjs` | Check that every `scripts/test-*` file runs in `test-all.sh` and `app-tests.yml` |
 
 ## Hard invariants
 
-- **Never mutate historical SQL migrations `1..44`** in `lib/v2/migrations/`. Always add a new numbered migration and update `SCHEMA_VERSION` in `lib/v2/core.mts`.
+- **Never mutate historical SQL migrations `1..45`** in `lib/v2/migrations/`. Always add a new numbered migration and update `SCHEMA_VERSION` in `lib/v2/core.mts`.
 - **Never commit secrets or local paths.** Keep `.env` files, keys, credentials, machine-local home directory paths, and local file-scheme URLs out of tracked files.
 - **No AI attribution or em dashes.** Do not include `Co-Authored-By`, AI tool names, or em dashes in commit messages, docs, or user-facing text.
 - **Next.js 16 conventions.** This repository uses Next.js 16 (`proxy.ts`, `cacheComponents`, Turbopack). Check `node_modules/next/dist/docs/` before relying on older Next.js patterns.

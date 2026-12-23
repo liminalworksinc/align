@@ -201,6 +201,19 @@ function madeUpSessions(t: TestEnv): void {
   }
 }
 
+test("the sample in the README is what the command prints for 24 made-up sessions", async () => {
+  const t = makeEnv();
+  try {
+    madeUpSessions(t);
+    const r = await runCli(t, ["audit"]);
+    assert.equal(r.code, 0, r.stderr);
+    const undated = (s: string) => s.replace(/\([A-Z][a-z]{2} .*?, \d{4}\)/, "(dates)").replace(/ on [A-Z][a-z]{2} \d+,/, " on a day,").replace(/\d{4}-\d\d-\d\d/, "date");
+    const readme = fs.readFileSync(path.join(PKG, "..", "..", "README.md"), "utf8");
+    const sample = /from 24 made-up sessions:\n\n```text\n([\s\S]*?)```/.exec(readme)?.[1];
+    assert.equal(sample && undated(sample), undated(r.stdout.split("\nThe lines above name")[0]), "README.md shows another text than the command prints for these sessions");
+  } finally { t.cleanup(); }
+});
+
 test("every command the report prints runs as printed, on a computer without the Align service", async () => {
   const t = makeEnv();
   try {

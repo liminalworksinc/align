@@ -12,11 +12,18 @@ import { personName } from "./retention-core.mts";
 import type { DevicePrincipal } from "./devices";
 import { count } from "./plural.mts";
 import type { GoalRow } from "./goals";
+import { isSample } from "./sample-data";
 
 // Monthly planning amounts at list price. No code in this module stops, holds or launches work.
 export const BUDGET_NOTE = "All amounts and forecasts are estimates at list price. Work continues when the budget is reached.";
 const currentMonth = (now = Date.now()) => new Date(now).toISOString().slice(0, 7);
-
+const monthBefore = (month: string) => {
+  const d = new Date(`${month}-01T00:00:00.000Z`);
+  d.setUTCMonth(d.getUTCMonth() - 1);
+  return d.toISOString().slice(0, 7);
+};
+/** How many days into a month its leads and owners are asked about a team that had a budget last month and has none now. */
+const NEW_MONTH_DAYS = 7;
 
 export function budgetTeams(pp: PolicyPrincipal) {
   need(pp, "spend.read");
@@ -48,7 +55,8 @@ interface BudgetRow {
 }
 const budgetOf = (ws: string, team: string, month: string) => get<BudgetRow>("SELECT * FROM v2_team_budgets WHERE ws_id = ? AND pod_id = ? AND month = ?", ws, team, month);
 
-export async function writeBudget(pp: PolicyPrincipal, team: string, month: string | null, body: Body | null) {
+/** `ifUndecided`: only the month's first decision, so an answer to Home's question never replaces one made meanwhile. */
+export async function writeBudget(pp: PolicyPrincipal, team: string, month: string | null, body: Body | null, ifUndecided = false) {
   teamOf(pp, team);
   need(pp, "team_budget.manage", { kind: "pod", podId: team });
   const m = spendMonth(month ?? currentMonth());
@@ -62,7 +70,10 @@ export async function writeBudget(pp: PolicyPrincipal, team: string, month: stri
     need(live, "team_budget.manage", { kind: "pod", podId: team });
     if (m.month < currentMonth()) throw conflict("month_closed", "This month has ended. Its budget cannot change.");
     const old = budgetOf(pp.wsId, team, m.month);
-    if (!body && !old) return;
+    if (ifUndecided) {
+      const last = get<{ actor_id: string }>("SELECT actor_id FROM v2_team_budget_history WHERE ws_id = ? AND pod_id = ? AND month = ? ORDER BY at DESC, rowid DESC LIMIT 1", pp.wsId, team, m.month);
+      if (last) throw conflict("budget_decided", `${last.actor_id === pp.userId ? "You" : memberName(last.actor_id)} already decided this month's budget. Read it before you change it.`);
+    } else if (!body && !old) return;
     const action = !body ? "removed" : old ? "changed" : "set";
     if (body) run(
       `INSERT INTO v2_team_budgets (ws_id, pod_id, month, amount_usd_micros, allowance_usd_micros, allowance_ceiling_usd_micros, updated_by, updated_at)
@@ -130,11 +141,70 @@ export function deviceBudgetStamps(dev: DevicePrincipal, now = Date.now()) {
     [currentMonth(now), ...workspaces, dev.user.id], now);
 }
 
-/** Repeated observations never change the first time; recorded on usage ingest and as fallback on budget burn reads. */
-function observeCrossings(ws: string, team: string, month: string, thresholds: number[], asOf: string, now: number) {
-  if (month !== currentMonth(now)) return;
-  for (const threshold of thresholds) run(`INSERT OR IGNORE INTO v2_budget_crossings
-    (ws_id, pod_id, month, threshold, observed_at, as_of) VALUES (?, ?, ?, ?, ?, ?)`, ws, team, month, threshold, new Date(now).toISOString(), asOf);
+/** The first and the last decision about the month's budget after `after`: an amount set, changed or removed, or a grant given. */
+const budgetDecisions = (ws: string, team: string, month: string, after: string) => get<{ first: string | null; last: string | null }>(
+  `SELECT MIN(at) AS first, MAX(at) AS last FROM (
+     SELECT at FROM v2_team_budget_history WHERE ws_id = ? AND pod_id = ? AND month = ? AND at > ?
+     UNION ALL SELECT updated_at FROM v2_budget_requests WHERE ws_id = ? AND pod_id = ? AND month = ? AND state = 'granted' AND updated_at > ?)`,
+  ws, team, month, after, ws, team, month, after,
+)!;
+
+/** The team's priced usage recorded since `since`: what a figure read at that moment did not count yet. */
+const spendSince = (ws: string, team: string, from: string, to: string, since: string) => get<{ priced: number }>(
+  `SELECT TOTAL(u.est_list_usd_micros) AS priced
+   FROM v2_usage u JOIN v2_epochs e ON e.ws_id = u.ws_id AND e.session_key = u.session_key AND e.epoch_id = u.epoch_id
+   LEFT JOIN v2_goals g ON g.ws_id = e.ws_id AND g.id = e.goal_id
+   WHERE u.ws_id = ? AND u.ts >= ? AND u.ts < ? AND u.received_at >= ?
+     AND (g.pod_id = ? OR e.goal_id IS NULL AND e.spend_team_id = ?)`, ws, from, to, since, team, team,
+)!.priced;
+
+/** Whether a record `c` of a reached threshold is shown: nothing decided about the budget after its figure still counts.
+ *  A grant that has run out by the given time no longer does, and leaves no more than there was before it. */
+const SHOWN = `(NOT EXISTS (SELECT 1 FROM v2_team_budget_history h WHERE h.ws_id = c.ws_id AND h.pod_id = c.pod_id AND h.month = c.month AND h.at > c.as_of) AND
+     NOT EXISTS (SELECT 1 FROM v2_budget_requests r WHERE r.ws_id = c.ws_id AND r.pod_id = c.pod_id AND r.month = c.month AND r.state = 'granted' AND r.updated_at > c.as_of AND r.expires_at > ?))`;
+const crossingRows = (ws: string, team: string, month: string, now: number) => all<{ threshold: number; observed_at: string; as_of: string; shown: number }>(
+  `SELECT c.threshold, c.observed_at, c.as_of, ${SHOWN} AS shown FROM v2_budget_crossings c WHERE c.ws_id = ? AND c.pod_id = ? AND c.month = ? ORDER BY c.threshold`,
+  new Date(now).toISOString(), ws, team, month);
+
+type Figures = { month: string; from: string; as_of: string; effective_budget_usd_micros: number | null; priced_spend_usd_micros: number; reached_thresholds: number[] };
+
+/**
+ * What these figures change in the team's records of reached thresholds. A record's `observed_at` is the time people and
+ * sessions are told it was reached, its `as_of` the first figure that showed it since the budget last changed.
+ *
+ * A budget that only moved never makes a record new. What a record last stood for is the spend at the first decision after
+ * its `as_of`: if that alone reaches the threshold of the budget as it is now, the record keeps its time. If it took work
+ * recorded since, the record gets a new one, so it is told once more.
+ */
+function crossingChanges(ws: string, team: string, b: Figures, now: number) {
+  if (b.month !== currentMonth(now)) return [];
+  const rows = crossingRows(ws, team, b.month, now);
+  if (!rows.length && !b.reached_thresholds.length) return [];
+  const decided = budgetDecisions(ws, team, b.month, "").last ?? "", asOf = b.as_of > decided ? b.as_of : decided;
+  const out: { threshold: number; observed_at: string | null; as_of: string }[] = [];
+  for (const threshold of [80, 100]) {
+    const row = rows.find((r) => r.threshold === threshold);
+    if (!b.reached_thresholds.includes(threshold)) {
+      // Still shown, but no longer true: the spend itself fell (a session's shared history was deleted). A record of a newer
+      // figure than this one stands.
+      if (row?.shown && b.effective_budget_usd_micros && row.as_of <= b.as_of) out.push({ threshold, observed_at: null, as_of: asOf });
+    } else if (!row || row.as_of < decided) {
+      const before = row && b.priced_spend_usd_micros - spendSince(ws, team, b.from, b.as_of, budgetDecisions(ws, team, b.month, row.as_of).first!);
+      const kept = !!row && before! * 100 >= b.effective_budget_usd_micros! * threshold;
+      out.push({ threshold, observed_at: kept ? row.observed_at : new Date(now).toISOString(), as_of: asOf });
+    }
+  }
+  return out;
+}
+
+/** Caller holds a write transaction. A new or renewed record also moves the change stamp (its trigger), a kept one does not. */
+function recordCrossings(ws: string, team: string, b: Figures, now: number) {
+  for (const c of crossingChanges(ws, team, b, now)) {
+    const key = [ws, team, b.month, c.threshold];
+    if (c.observed_at === null) run("DELETE FROM v2_budget_crossings WHERE ws_id = ? AND pod_id = ? AND month = ? AND threshold = ?", ...key);
+    else if (!run("UPDATE v2_budget_crossings SET as_of = ? WHERE ws_id = ? AND pod_id = ? AND month = ? AND threshold = ? AND observed_at = ?", c.as_of, ...key, c.observed_at))
+      run("INSERT OR REPLACE INTO v2_budget_crossings (ws_id, pod_id, month, threshold, observed_at, as_of) VALUES (?, ?, ?, ?, ?, ?)", ...key, c.observed_at, c.as_of);
+  }
 }
 
 /**
@@ -164,35 +234,54 @@ export function observeTeamCrossingsInTx(ws: string, teamIds: Iterable<string>, 
     if (effective <= 0) continue;
     const sums = teamSums(ws, teamId, m.from, asOfIso);
     if (sums.priced <= 0) continue;
-    const reached = [80, 100].filter((t) => sums.priced * 100 >= effective * t);
-    if (reached.length) observeCrossings(ws, teamId, month, reached, asOfIso, now);
+    recordCrossings(ws, teamId, { month, from: m.from, as_of: asOfIso, effective_budget_usd_micros: effective, priced_spend_usd_micros: sums.priced,
+      reached_thresholds: [80, 100].filter((t) => sums.priced * 100 >= effective * t) }, now);
   }
 }
 
+/** The thresholds reached now under the budget as it stands: none where the end of a grant leaves no amount at all. */
 export function homeBudgetCrossings(pp: PolicyPrincipal) {
   need(pp, "workspace.read");
+  const at = nowIso();
   return all<{ team_id: string; name: string; month: string; threshold: number; observed_at: string; as_of: string }>(
     `SELECT c.pod_id AS team_id, p.name, c.month, c.threshold, c.observed_at, c.as_of FROM v2_budget_crossings c
      JOIN v2_pods p ON p.ws_id = c.ws_id AND p.id = c.pod_id
      JOIN v2_team_budgets b ON b.ws_id = c.ws_id AND b.pod_id = c.pod_id AND b.month = c.month WHERE c.ws_id = ? AND c.month = ? AND
+     (b.amount_usd_micros > 0 OR EXISTS (SELECT 1 FROM v2_budget_requests r WHERE r.ws_id = c.ws_id AND r.pod_id = c.pod_id AND r.month = c.month AND r.state = 'granted' AND r.expires_at > ?)) AND
+     ${SHOWN} AND
      (? = 'owner' OR EXISTS (SELECT 1 FROM v2_pod_members pm WHERE pm.ws_id = c.ws_id AND pm.pod_id = c.pod_id AND pm.user_id = ? AND pm.role = 'lead'))
-     ORDER BY c.observed_at DESC, c.pod_id, c.threshold DESC LIMIT 100`, pp.wsId, currentMonth(), pp.wsRole, pp.userId,
+     ORDER BY c.observed_at DESC, c.pod_id, c.threshold DESC LIMIT 100`, pp.wsId, currentMonth(), at, at, pp.wsRole, pp.userId,
   ).map(({ team_id, name, ...c }) => ({ team: { id: team_id, name }, ...c }));
 }
 
+/** Teams this person can set a budget for, which had one last month and have no decision about this month yet: no budget
+ *  carries over by itself, so for the first days of the month Home asks. Setting one or choosing none answers for everyone. */
+export function homeMissingBudgets(pp: PolicyPrincipal, now = Date.now()) {
+  need(pp, "workspace.read");
+  if (new Date(now).getUTCDate() > NEW_MONTH_DAYS) return [];
+  const month = currentMonth(now), previous = monthBefore(month);
+  return all<{ id: string; name: string; amount_usd_micros: number; allowance_usd_micros: number | null }>(
+    `SELECT p.id, p.name, b.amount_usd_micros, b.allowance_usd_micros FROM v2_team_budgets b
+     JOIN v2_pods p ON p.ws_id = b.ws_id AND p.id = b.pod_id
+     WHERE b.ws_id = ? AND b.month = ? AND
+     NOT EXISTS (SELECT 1 FROM v2_team_budget_history h WHERE h.ws_id = b.ws_id AND h.pod_id = b.pod_id AND h.month = ?)
+     ORDER BY p.name, p.id`, pp.wsId, previous, month,
+  ).filter((t) => authorize(pp, "team_budget.manage", { kind: "pod", podId: t.id }).ok)
+    .map(({ id, name, ...b }) => ({ team: { id, name }, month, previous: { month: previous, ...b } }));
+}
+export type MissingBudget = ReturnType<typeof homeMissingBudgets>[number];
+
 export async function budgetBurn(pp: PolicyPrincipal, teamId: string, month?: string | null, now = Date.now()) {
   const figures = readBudgetBurn(memberPrincipal(pp.wsId, pp.userId), teamId, month, now);
-  if (figures.month !== currentMonth(now) || !figures.reached_thresholds.some((threshold) => !get(
-    "SELECT 1 FROM v2_budget_crossings WHERE ws_id = ? AND pod_id = ? AND month = ? AND threshold = ?",
-    pp.wsId, teamId, figures.month, threshold,
-  ))) return figures;
+  if (!crossingChanges(pp.wsId, teamId, figures, now).length) return figures;
   let started = false;
   try {
     return await tx(() => {
       started = true;
       const current = readBudgetBurn(memberPrincipal(pp.wsId, pp.userId), teamId, month, now);
-      observeCrossings(pp.wsId, teamId, current.month, current.reached_thresholds, current.as_of, now);
-      return { ...current, budget_stamp: current.history.length ? budgetStamp(pp.wsId, teamId, current.month, now) : null };
+      recordCrossings(pp.wsId, teamId, current, now);
+      return { ...current, crossings: reachedAt(pp.wsId, teamId, current.month, current.reached_thresholds, now),
+        budget_stamp: current.history.length ? budgetStamp(pp.wsId, teamId, current.month, now) : null };
     });
   } catch (error) {
     // A busy start must not fail the read. A later read can record this crossing.
@@ -200,6 +289,10 @@ export async function budgetBurn(pp: PolicyPrincipal, teamId: string, month?: st
     throw error;
   }
 }
+
+/** When each threshold reached now was recorded. A device tells its sessions once per recorded time. */
+const reachedAt = (ws: string, team: string, month: string, reached: number[], now: number) =>
+  crossingRows(ws, team, month, now).filter((r) => reached.includes(r.threshold)).map(({ threshold, observed_at }) => ({ threshold, observed_at }));
 
 function readBudgetBurn(pp: PolicyPrincipal, teamId: string, month: string | null | undefined, now: number) {
   need(pp, "spend.read");
@@ -238,6 +331,7 @@ function readBudgetBurn(pp: PolicyPrincipal, teamId: string, month: string | nul
   )!.incomplete;
   const attributionUnknown = rolledAttributionUnknown || earlierUsage;
   const e = budgetOf(pp.wsId, team.id, m.month);
+  const before = e ? undefined : budgetOf(pp.wsId, team.id, monthBefore(m.month));
   const usedAllowance = allowanceGranted(pp.wsId, team.id, m.month);
   const grants = all<{ approved_usd_micros: number; expires_at: string }>(
     "SELECT approved_usd_micros, expires_at FROM v2_budget_requests WHERE ws_id = ? AND pod_id = ? AND month = ? AND state = 'granted' AND expires_at > ? AND updated_at < ? ORDER BY expires_at", pp.wsId, team.id, m.month, now >= m.end ? m.from : new Date(now).toISOString(), m.to,
@@ -273,8 +367,10 @@ function readBudgetBurn(pp: PolicyPrincipal, teamId: string, month: string | nul
   const reached = effective !== null && effective > 0 && attributed ? [80, 100].filter((t) => sums.priced * 100 >= effective * t) : [];
   return {
     budget_stamp: history.length ? budgetStamp(pp.wsId, team.id, m.month, now) : null, reached_thresholds: reached,
+    crossings: reachedAt(pp.wsId, team.id, m.month, reached, now),
     team, team_member_count: get<{ n: number }>("SELECT COUNT(*) AS n FROM v2_pod_members WHERE ws_id = ? AND pod_id = ?", pp.wsId, team.id)!.n, month: m.month, from: m.from, to: m.to, as_of: new Date(asOf).toISOString(), note: BUDGET_NOTE,
     budget: e ? { amount_usd_micros: e.amount_usd_micros, allowance_usd_micros: e.allowance_usd_micros, allowance_ceiling_usd_micros: e.allowance_ceiling_usd_micros, updated_by: person(e.updated_by), updated_at: e.updated_at } : null,
+    previous_budget: before ? { month: monthBefore(m.month), amount_usd_micros: before.amount_usd_micros } : null,
     allowance_granted_usd_micros: usedAllowance,
     allowance_remaining_usd_micros: e?.allowance_ceiling_usd_micros == null ? null : Math.max(0, e.allowance_ceiling_usd_micros - usedAllowance),
     effective_budget_usd_micros: effective, priced_spend_usd_micros: sums.priced,
@@ -336,6 +432,11 @@ function stateSentence(r: RequestRow, reader: string, decisions: DecisionRow[], 
   }
 }
 
+export function canSeeBudgetRequest(pp: PolicyPrincipal, id: string): boolean {
+  const r = requestOf(pp.wsId, id);
+  return !!r && authorize(pp, "budget_request.read", objectOf(r)).ok;
+}
+
 function visibleRequest(pp: PolicyPrincipal, id: string) {
   const r = requestOf(pp.wsId, id);
   if (!r) throw notFound();
@@ -371,7 +472,7 @@ function requestView(pp: PolicyPrincipal, r: RequestRow, refs = requestRefs(pp, 
   return {
     id: r.id, team: refs.teams.get(r.pod_id)!, month: r.month, revision: r.revision, state, state_note: stateSentence(r, pp.userId, decisions, (id) => refs.person(id).name),
     requester: refs.person(r.requester_id), filed_from: r.filed_from,
-    filing_note: r.filed_from === "browser" ? `Filed in the browser by ${refs.person(r.requester_id).name}.` :
+    filing_note: isSample(r.id) ? "Sample: it came with this workspace." : r.filed_from === "browser" ? `Filed in the browser by ${refs.person(r.requester_id).name}.` :
       `${r.source_device_name ? `Filed from a terminal on the device ${r.source_device_name}.` : "Filed from a terminal on a device whose name was not recorded."} Align cannot tell whether ${refs.person(r.requester_id).name} or an agent on that device ran the command.`, amount_usd_micros: r.amount_usd_micros, reason: r.reason,
     goal: readable ? { id: goal.id, title: goal.title } : null, goal_hidden: !!r.goal_id && !readable,
     session_count: r.requested_session_count, session_keys: r.requester_id === pp.userId ? refs.sessions.filter((s) => s.request_id === r.id).map((s) => s.session_key) : [],
@@ -411,8 +512,6 @@ export function listBudgetRequests(pp: PolicyPrincipal, team?: string, month?: s
 export function homeBudgetRequests(pp: PolicyPrincipal) {
   need(pp, "workspace.read");
   const month = currentMonth();
-  const previous = new Date(`${month}-01T00:00:00.000Z`);
-  previous.setUTCMonth(previous.getUTCMonth() - 1);
   const rows = all<RequestRow>(
     `SELECT r.* FROM v2_budget_requests r
      LEFT JOIN v2_budget_request_decisions d ON d.request_id = r.id AND d.round = 1
@@ -421,7 +520,7 @@ export function homeBudgetRequests(pp: PolicyPrincipal) {
          ((r.second_look = 1 AND ? = 'owner' AND d.actor_id != ?) OR
           (r.second_look = 0 AND (? = 'owner' OR EXISTS (SELECT 1 FROM v2_pod_members pm
              WHERE pm.ws_id = r.ws_id AND pm.pod_id = r.pod_id AND pm.user_id = ? AND pm.role = 'lead'))))))
-     ORDER BY r.updated_at DESC, r.id DESC LIMIT 101`, pp.wsId, previous.toISOString().slice(0, 7), month,
+     ORDER BY r.updated_at DESC, r.id DESC LIMIT 101`, pp.wsId, monthBefore(month), month,
     pp.userId, month, pp.userId, pp.wsRole, pp.wsRole, pp.userId, pp.wsRole, pp.userId,
   );
   const page = requestViews(pp, rows.slice(0, 100));
@@ -468,6 +567,7 @@ export async function createBudgetRequest(pp: PolicyPrincipal, team: string, b: 
     for (const key of keys) run("INSERT INTO v2_budget_request_sessions (ws_id, request_id, session_key) VALUES (?, ?, ?)", pp.wsId, id, key);
     audit(pp.wsId, pp.userId, "budget_request.requested", id, at);
     if (granted) audit(pp.wsId, pp.userId, "budget_request.allowance_granted", id, at);
+    if (granted) observeTeamCrossingsInTx(pp.wsId, [team]);
   });
   return getBudgetRequest(memberPrincipal(pp.wsId, pp.userId), id);
 }
@@ -506,6 +606,7 @@ export async function actOnBudgetRequest(pp: PolicyPrincipal, id: string, action
       const next = action === "approve" ? "granted" : "declined";
       run("INSERT INTO v2_budget_request_decisions (ws_id, request_id, round, decision, actor_id, amount_usd_micros, expires_at, note, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", pp.wsId, id, r.second_look ? 2 : 1, next, pp.userId, amount, expiry, note, at);
       run("UPDATE v2_budget_requests SET state = ?, approved_usd_micros = ?, authority = ?, expires_at = ?, revision = revision + 1, updated_at = ? WHERE id = ?", next, amount, action === "approve" ? "approver" : null, expiry, at, id);
+      if (action === "approve") observeTeamCrossingsInTx(pp.wsId, [r.pod_id]);
       event = action === "approve" ? "approved" : "declined";
     } else {
       run("UPDATE v2_budget_requests SET state = ?, second_look = ?, revision = revision + 1, updated_at = ? WHERE id = ?", second ? "waiting" : "withdrawn", second ? 1 : r.second_look, at, id);

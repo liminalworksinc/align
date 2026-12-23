@@ -44,7 +44,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { MIGRATIONS } from "../lib/v2/migrations/index.mts";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const STORAGE_ONLY = process.argv.includes("--storage-only");
 const BUILD = !process.argv.includes("--no-build");
@@ -144,6 +144,267 @@ function hosted(method, p, { body, cookie, headers = {} } = {}) {
   });
 }
 
+// -- cards for shared links: what a chat or social app shows when someone pastes a link to Align --
+/** The pages anyone can open signed out (/app then sends them on to the sign-in page). */
+const PUBLIC_PAGES = ["/", "/app", "/app/sign-in", "/app/request-access", "/trust", "/privacy"];
+const CARD_BOT = "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)";
+/** Other apps that make a card, by what they call themselves. Next has none of these on its own list (next.config.ts htmlLimitedBots). */
+const OTHER_CARD_BOTS = {
+  Notion: "Mozilla/5.0 (compatible; NotionEmbedder/1.0)",
+  Iframely: "Iframely/1.3.1 (+https://iframely.com/docs/about)",
+  Embedly: "Mozilla/5.0 (compatible; Embedly/0.2; +http://support.embed.ly/)",
+  Mastodon: "Mastodon/4.3.0 (http.rb/5.2.0; +https://mastodon.example/)",
+  Bluesky: "Mozilla/5.0 (compatible; Bluesky Cardyb/1.1; +mailto:support@bsky.app)",
+  Mattermost: "Mattermost-Bot/1.1",
+  Zulip: "Mozilla/5.0 (compatible; ZulipURLPreview/9.0; +https://zulip.example)",
+  Matrix: "Synapse (bot; +https://github.com/matrix-org/synapse)",
+};
+/** A page's title and named tags as such an app reads them: from the <head> alone, with no JavaScript. */
+function linkCard(html) {
+  const head = html.slice(0, Math.max(0, html.indexOf("</head>")));
+  const plain = (v) => v.replace(/&#x27;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  const card = { title: plain(/<title>([^<]*)<\/title>/.exec(head)?.[1] ?? "") };
+  for (const [, attrs] of head.matchAll(/<meta ([^>]*)>/g)) {
+    const at = Object.fromEntries([...attrs.matchAll(/([a-z]+)="([^"]*)"/g)].map((m) => [m[1], plain(m[2])]));
+    if (at.property ?? at.name) card[at.property ?? at.name] = at.content;
+  }
+  return card;
+}
+/** Every public page has a card: its own title, a description and the one picture, at this server's own address.
+ *  `get(path, headers)` resolves to {status, text, headers}. */
+async function checkCards(mode, origin, get) {
+  const cards = {};
+  for (const p of PUBLIC_PAGES) cards[p] = linkCard((await get(p, { "user-agent": CARD_BOT })).text);
+  const wrong = Object.entries(cards).filter(([, c]) => !(
+    / · Align$|^Align · /.test(c.title) && c["og:title"] === c.title && c["twitter:title"] === c.title &&
+    c.description?.length > 40 && c["og:description"] === c.description && c["og:site_name"] === "Align" &&
+    c["og:image"]?.startsWith(`${origin}/_next/static/media/`) && c["twitter:image"] === c["og:image"] && c["twitter:card"] === "summary_large_image" &&
+    c["og:image:width"] === "1200" && c["og:image:height"] === "630" && c["og:image:alt"]
+  ));
+  const picture = cards["/"]["og:image"] ? await get(new URL(cards["/"]["og:image"]).pathname, {}) : null;
+  const type = picture && (typeof picture.headers.get === "function" ? picture.headers.get("content-type") : picture.headers["content-type"]);
+  check(
+    `${mode}: a link to any public page (${PUBLIC_PAGES.join(", ")}) has a card: the page's title, a description and one picture, all at this server's own address, and the picture is served to people who are not signed in`,
+    wrong.length === 0 && picture?.status === 200 && type === "image/png",
+    `${JSON.stringify(wrong)} picture=${picture?.status} ${type}`,
+  );
+  const missing = [];
+  for (const [app, agent] of Object.entries(OTHER_CARD_BOTS))
+    if (JSON.stringify(linkCard((await get("/trust", { "user-agent": agent })).text)) !== JSON.stringify(cards["/trust"])) missing.push(app);
+  check(`${mode}: a link pasted in ${Object.keys(OTHER_CARD_BOTS).join(", ")} gets the same card as in Slack: the tags are in the page's head there too`, missing.length === 0, `no card in ${missing.join(", ")}`);
+}
+/** "Try the preview" brings the preview out from under the page's sticky header at any width: a header of two or three rows
+ *  covers it. `link` is one that only this visitor's header has, so the right header is measured. */
+async function checkLandingHeader(who, page, url, link) {
+  const covered = [];
+  await page.goto(url, { waitUntil: "networkidle0" });
+  for (const width of [320, 360, 390, 430, 640, 700, 768, 1024, 1280]) {
+    await page.setViewport({ width, height: 844 });
+    const { header, preview } = await page.evaluate(async () => {
+      scrollTo(0, 0);
+      document.querySelector("main a[href='#demo']").click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return { header: document.querySelector("header").getBoundingClientRect().bottom, preview: document.querySelector("#demo").getBoundingClientRect().top };
+    });
+    if (preview < header) covered.push(`${width}px: ${Math.round(header - preview)}px of it`);
+  }
+  const says = await page.$eval("header", (el) => el.innerText.replace(/\s+/g, " "));
+  check(`landing page (Chrome), ${who}: from 320 to 1280 pixels wide, Try the preview lands with no part of the preview under the page's header`, covered.length === 0 && says.includes(link), `${covered.join("; ")} header: ${says}`);
+}
+/** The preview on the landing page behaves as Align does: launching needs an approval, a hold ends only when someone
+ *  releases it, and each sample agent shows its version. Pressed and read as a visitor would. */
+async function checkLandingPreview(page) {
+  const fresh = () => page.goto(`${BASE}/`, { waitUntil: "networkidle0" });
+  const step = (id) => page.click(`[data-demo-tab=${id}]`);
+  const press = async (action) => (await page.click(`[data-demo-action=${action}]`), read());
+  const read = () =>
+    page.evaluate(() => {
+      const at = (sel) => document.querySelector(`[data-landing-demo] ${sel}`);
+      const button = (action) => at(`[data-demo-action=${action}]`);
+      const limits = [...document.querySelectorAll("main p, main li")].filter((e) => e.textContent.includes("Push the pen-test window past May"));
+      return {
+        launch: button("launch") && `${button("launch").textContent}${button("launch").getAttribute("aria-disabled") === "true" ? " [off]" : ""}`,
+        hold: button("hold")?.textContent,
+        agents: [...document.querySelectorAll("[data-demo-session]")].map((e) => e.innerText.split(/\s*\n\s*/).join(", ")).join("; "),
+        record: at("[data-demo-record]")?.textContent,
+        told: at("[data-demo-told]")?.innerText ?? "",
+        said: at("[data-demo-said]")?.textContent,
+        limits: limits.length > 0 && limits.every((e) => e.textContent.trim() === "Must not: Push the pen-test window past May"),
+      };
+    });
+  const both = (state) => ["Claude Code", "Codex"].map((app) => `${app}, ${state}`).join("; ");
+  const V1 = both("Version 1, In the agent's context"), V2 = both("Version 2, In the agent's context");
+  const V1_HELD = both("Version 1, Next edit blocked"), V2_HELD = both("Version 2, Next edit blocked");
+
+  await fresh();
+  await step("launch");
+  const unapproved = await read();
+  const pressed = await press("launch");
+  check(
+    "landing preview (Chrome): a change nobody approved can't be launched: the button is off and says to approve first, and pressing it changes nothing",
+    unapproved.launch === "Approve first, then launch [off]" && JSON.stringify(pressed) === JSON.stringify(unapproved) && unapproved.agents === V1,
+    `${JSON.stringify(unapproved)} -> ${JSON.stringify(pressed)}`,
+  );
+
+  const holds = [await press("hold"), await press("launch")]; // held; then the button for a change nobody approved
+  await step("approve");
+  holds.push(await press("approve"));
+  await step("launch");
+  holds.push(await press("launch"), await press("launch")); // launches the approved change; then the button that already launched it
+  const freed = await press("hold");
+  check(
+    "landing preview (Chrome): only Release the hold ends a hold: approving, launching, and pressing the launched button again all leave both agents blocked",
+    holds.map((h) => h.agents).join(" | ") === [V1_HELD, V1_HELD, V1_HELD, V2_HELD, V2_HELD].join(" | ") && holds.every((h) => !h.hold || h.hold === "Release the hold") && freed.agents === V2 && freed.hold === "Hold the goal",
+    JSON.stringify([...holds, freed]),
+  );
+
+  await fresh();
+  const start = await read();
+  const approved = await press("approve");
+  await step("launch");
+  const launched = await press("launch");
+  const held = await press("hold");
+  const steps = [start, approved, launched, held, await press("hold")];
+  check(
+    "landing preview (Chrome): both sample agents show their version: approving changes nothing for them, launching moves them to version 2, holding blocks their next edit; a screen reader is told each result, and the record says who decided what",
+    steps.map((x) => x.agents).join(" | ") === [V1, V1, V2, V2_HELD, V2].join(" | ") &&
+      steps.map((x) => x.said).join(" | ") ===
+        ["", "Approved, not launched. Both agents keep version 1.", "Version 2 launched. Both agents get it at their next prompt or tool call.", "Goal on hold. The next edit is blocked for both agents.", "Hold released. Both agents can edit again, on version 2."].join(" | ") &&
+      steps.slice(0, 3).map((x) => x.record).join(" | ") === "No decision yet. | Approved by you. Not launched. | Approved by you, then launched by you as version 2.",
+    JSON.stringify(steps),
+  );
+
+  // The words the preview shows an agent being told are the agent's own: a change there has to reach this page too.
+  const agent = "packages/align-agent/src";
+  const { renderDelta, holdReason, limitsSeen, measuresSeen } = await import(pathToFileURL(path.join(ROOT, agent, "shared/envelope.ts")).href);
+  const tellUser = /const TELL_USER = "([^"]+)"/.exec(readFileSync(path.join(ROOT, agent, "hooks/handlers.ts"), "utf8"))?.[1];
+  const measures = [["Open high-severity findings", "0"], ["Review signed off", "end of quarter"], ["Pen test window booked", "end of April"]].map(([text, target]) => ({ text, target }));
+  const before = { id: "g", title: "Pass the security review", version: 1, status: "active", measures: measures.slice(0, 2), limits: [{ type: "must_not", text: "Push the pen-test window past May" }] };
+  const note = renderDelta("updated", { ...before, version: 2, measures }, { title: before.title, limits: limitsSeen(before), measures: measuresSeen(before) });
+  const refusal = `${holdReason({ holds: [{ goal_id: "g", goal_title: "Pass the security review", by: "Security lead", reason: null }] })} ${tellUser}`;
+  check(
+    "landing preview (Chrome): the note for version 2 and the refusal under a hold are word for word what the align agent gives a session, and the goal's limit always reads \"Must not: ...\", never as something to do",
+    !!tellUser && launched.told.endsWith(note) && held.told.endsWith(refusal) && steps.every((x) => x.limits),
+    JSON.stringify({ note, refusal, launched: launched.told, held: held.told, limits: steps.map((x) => x.limits) }),
+  );
+  // When a version arrives is the agent's own table: both sample apps also take it in the middle of a turn, at the next
+  // tool call. A tool call refused under a hold carries no note, so a version launched then waits for the next prompt.
+  const { HOT_ADAPTERS } = await import(pathToFileURL(path.join(ROOT, agent, "adapters/hot.ts")).href);
+  check(
+    "landing preview (Chrome): a launched version is said to reach both sample agents at their next prompt or tool call, as the align agent delivers it to those two apps, and at their next prompt while the goal is on hold",
+    ["claude-code", "codex"].every((app) => HOT_ADAPTERS[app].capabilities.midTurnContextInject) &&
+      launched.told.startsWith("Added to each agent's context at its next prompt or tool call") &&
+      holds[3].said === "Version 2 launched. Both agents get it at their next prompt. The goal is still on hold, so their next edit is blocked.",
+    JSON.stringify({ told: launched.told, held: holds[3].said }),
+  );
+  // Both ways out of a hold: a release, or `align stop-sharing` at that computer (specs/align/local-agent.md "Stop sharing
+  // and delete history"). Stop sharing on the web is not one: the hold stays (packages/align-agent/test/findings11.test.ts).
+  const claims = await page.evaluate(() => [document.querySelector("[data-landing-demo]"), document.querySelector("[aria-label='What Align does and does not do']")].map((e) => (e?.innerText ?? "").replace(/\s+/g, " ")));
+  check(
+    "landing page (Chrome): the preview and the cards name both ways a hold ends, a release or align stop-sharing run at that computer; the cards also say that the goal is the plan, that its owner can save a version directly, and that the app decides when a version arrives",
+    claims[0].includes("until someone releases it or the person at that computer runs align stop-sharing.") &&
+      ["a goal, the plan your agents work from.", "at its next prompt or tool call, depending on the app.", "A goal's owner can also save a new version directly.",
+        "until an approver of the goal or a workspace owner releases it, or the person at that computer runs align stop-sharing."].every((t) => claims[1].includes(t)),
+    claims[1] || "no cards",
+  );
+
+  // As in the product: a request allowed once is delivered and changes nothing; only a standing permission can go with
+  // draft branches (lib/v2/relay/handoffs.ts gives a one-time answer draftBranch: false).
+  const answers = {};
+  const lost = []; // buttons pressed by keyboard that dropped it when they turned off
+  const byKey = async (action) => {
+    await page.focus(`[data-demo-action=${action}]`);
+    await page.keyboard.press("Enter");
+    // Two frames: Chrome takes the focus off a button that was disabled only when it next draws the page.
+    const at = await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(document.activeElement?.getAttribute("data-demo-action"))))));
+    if (at !== action) lost.push(`${action}: ${at ?? "nowhere"}`);
+    return read();
+  };
+  // A button that is off is aria-disabled, so a press still reaches it, and only its own code can make that do nothing.
+  const undone = [];
+  const pressOff = async (action) => {
+    const before = await read();
+    const after = await press(action);
+    if (JSON.stringify(after) !== JSON.stringify(before)) undone.push(`${action}: ${before.said} (${before.agents}) -> ${after.said} (${after.agents})`);
+  };
+  for (const action of ["allow-once", "always-allow", "decline"]) {
+    await fresh();
+    await step("inbox");
+    const { said } = await byKey(action);
+    answers[action] = { said, shown: await page.$eval("[data-demo-inbox-state]", (el) => el.innerText) };
+    for (const again of ["allow-once", "always-allow", "decline"]) await pressOff(again);
+  }
+  check(
+    "landing preview (Chrome): a teammate's edit request allowed once is delivered and changes no files, only a standing permission mentions a draft branch, and each answer is said to a screen reader",
+    answers["allow-once"].said?.startsWith("Allowed once.") && answers["always-allow"].said?.startsWith("Always allowed.") && answers.decline.said?.startsWith("Declined.") &&
+      /changes none of your files/.test(answers["allow-once"].shown) && Object.entries(answers).every(([a, { shown }]) => /draft branch/.test(shown) === (a === "always-allow")),
+    JSON.stringify(answers),
+  );
+  await fresh();
+  await byKey("approve");
+  await step("launch");
+  await byKey("launch");
+  check(
+    "landing preview (Chrome): the keyboard stays on the button it pressed, though that button then turns off: Approve, Launch and each answer to the request",
+    lost.length === 0 && answers.decline.said?.startsWith("Declined."),
+    `the keyboard went to: ${lost.join("; ")}`,
+  );
+  await step("approve");
+  await pressOff("approve");
+  check(
+    "landing preview (Chrome): a button that is off does nothing when pressed: Approve after the launch, and every answer once the request has one",
+    undone.length === 0,
+    undone.join("; "),
+  );
+
+  // On a phone the agents are below the buttons, so each press brings what it did onto the screen, under the header.
+  const offScreen = [];
+  const walk = async (width, height, taps) => {
+    await page.setViewport({ width, height, isMobile: true, hasTouch: true });
+    await fresh();
+    for (const [target, ...wanted] of taps) {
+      const at = (name) => (/^[a-z-]+$/.test(name) ? `[data-demo-action=${name}]` : name);
+      await page.tap(at(target));
+      const cut = await page.evaluate(async (sels) => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const top = document.querySelector("header").getBoundingClientRect().bottom;
+        return sels.filter((sel) => {
+          const boxes = [...document.querySelectorAll(sel)].map((e) => e.getBoundingClientRect());
+          return !boxes.length || boxes.some((r) => r.top < top || r.bottom > innerHeight);
+        });
+      }, wanted.map(at));
+      if (cut.length) offScreen.push(`${width}x${height}, after ${target}: ${cut.join(" ")}`);
+    }
+  };
+  const agents = ["[data-demo-session]", "[data-demo-told]"];
+  await walk(390, 844, [
+    ["main a[href='#demo']", "approve"],
+    ["approve", ...agents, "next-launch"],
+    ["next-launch", "launch", "hold"],
+    ["launch", ...agents, "hold"],
+    ["hold", ...agents, "hold"],
+    ["hold", ...agents, "next-inbox"],
+    ["next-inbox", "allow-once"],
+    ["allow-once", "[data-demo-inbox-state]"],
+  ]);
+  await walk(375, 667, [["approve", ...agents, "next-launch"], ["next-launch", "launch", "hold"], ["launch", ...agents, "hold"], ["hold", ...agents]]);
+  await page.setViewport({ width: 1280, height: 900 });
+  check(
+    "landing preview (Chrome): on a phone, each press shows what it did without scrolling: both agents and what they were told, or what happens to the request, with the next button to press still on the screen",
+    offScreen.length === 0,
+    offScreen.join("; "),
+  );
+}
+/** The sign-in and request-access pages say what Align is above the form, and where to see it work and read its code below it. */
+function checkDoor(mode, signIn, signInWith, request) {
+  const said = (html, form) => new RegExp(`For engineering teams that run several coding agents at once\\. [\\s\\S]*?stop an agent before its next edit\\.[\\s\\S]*${form}[\\s\\S]*href="/"[^>]*>See how Align works<[\\s\\S]*href="https://github\\.com/liminalworksinc/align"[^>]*>Source code on GitHub<`).test(html);
+  check(
+    `${mode}: the sign-in and request-access pages say what Align does and for whom above the form, and link to the preview at / and to the source code below it`,
+    said(signIn.text, signInWith) && said(request.text, "Send request"),
+    `${said(signIn.text, signInWith)} ${said(request.text, "Send request")}`,
+  );
+}
+
 /** A request with exactly these headers (fetch() won't send a forged Host; node:http will). */
 function rawGet(p, headers) {
   return new Promise((resolve, reject) => {
@@ -239,7 +500,7 @@ async function getSharedBrowser() {
   sharedBrowser = await puppeteer.launch({
     executablePath: CHROME,
     headless: true,
-    args: ["--no-first-run", "--no-default-browser-check"],
+    args: ["--no-first-run", "--no-default-browser-check", `--host-resolver-rules=MAP ${HOSTED_HOST}:80 127.0.0.1:${PORT}`],
   });
   sharedBrowser.on("disconnected", () => {
     sharedBrowser = null;
@@ -280,6 +541,241 @@ process.on("exit", () => {
       process.kill(-server.pid, "SIGTERM");
     } catch {}
 });
+
+/** The public site (site/): its preview keeps the product's rules and words, what it says about each app and release
+ *  matches the code, and the page fits a phone and stays light. */
+async function publicSiteChecks(browser, url) {
+  const { holdReason, renderDelta } = await import("../packages/align-agent/src/shared/envelope.ts");
+  const { HOT_ADAPTERS } = await import("../packages/align-agent/src/adapters/hot.ts");
+  const page = await browser.newPage();
+  const errors = [];
+  let bytes = 0;
+  page.on("pageerror", (e) => errors.push(String(e)));
+  page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  page.on("requestfailed", (r) => r.failure()?.errorText !== "net::ERR_ABORTED" && errors.push(`failed ${r.url()}`));
+  // Counted at the start: a picture still loading when the tab leaves its page may never be reported as ended.
+  const size = (file) => statSync(fileURLToPath(file), { throwIfNoEntry: false })?.size ?? 0;
+  page.on("request", (r) => (bytes += r.url().startsWith("file:") ? size(r.url()) : r.url().startsWith("data:") ? 0 : Infinity));
+  const screen = (width, height) => page.setViewport({ width, height });
+  const open = async (address) => {
+    await page.goto("about:blank"); // so an address that differs only after the # is loaded again
+    await page.goto(address, { waitUntil: "load" });
+  };
+  const press = (n) => page.click(`.demo-steps button:nth-child(${n})`);
+  const agents = () =>
+    page.$$eval("[data-agent]", (cards) => {
+      const said = (card, part) => card.querySelector(`[data-agent-${part}]`).textContent;
+      return cards.map((c) => `${said(c, "version")}, ${said(c, "verdict")}: ${said(c, "says")}`);
+    });
+  const status = () => page.$eval("[data-demo-status]", (el) => el.textContent);
+  const both = (list, start) => list.length === 2 && list.every((card) => card.startsWith(start));
+  /** The elements whose text takes more than one line. */
+  const split = (selector) =>
+    page.$$eval(selector, (all) =>
+      all.flatMap((el) => {
+        const line = document.createRange();
+        line.selectNodeContents(el);
+        return line.getClientRects().length > 1 ? [`"${el.textContent}" splits`] : [];
+      }),
+    );
+  // Boxes and lines of text (a line can run past its own box) that end outside a screen `width` pixels wide.
+  const pastTheEdge = (width) => {
+    const out = [];
+    const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) {
+      const node = walk.currentNode;
+      const el = node instanceof Element ? node : node.parentElement;
+      if (el.closest(".skip-link, .sr-only")) continue;
+      const line = document.createRange();
+      line.selectNodeContents(node);
+      const r = (node === el ? el : line).getBoundingClientRect();
+      if (r.width > 0 && (r.left < -1 || r.right > width + 1)) out.push(`${width}px ${el.tagName}.${el.className} ends at ${Math.round(r.right)}`);
+    }
+    return out;
+  };
+
+  try {
+    // Less motion asked for, so the page jumps to an address: a click during a smooth scroll lands on another button.
+    await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+    await screen(390, 844);
+    await page.goto(`${url}#demo`, { waitUntil: "load" });
+    const limit = { id: "lim_1", type: "must_not", text: "include customer email addresses in the export", source: null };
+    const sent = renderDelta("updated", { id: "g", title: "Ship CSV export", version: 2, status: "active", measures: [], limits: [limit] }, { title: "Ship CSV export", limits: [], measures: [] });
+    const refused = holdReason({ holds: [{ by: "Dana Lee", goal_title: "Ship CSV export" }] });
+    const words = (card) => card.slice(card.indexOf(": ") + 2);
+    const wrong = [];
+    const after = async (what, n, ok) => {
+      if (n) await press(n);
+      const now = await agents();
+      if (!ok(now, await status())) wrong.push(`${what}: ${now.join(" | ")} (${await status()})`);
+    };
+    await after("at the start", 0, (now) => both(now, "Version 1, Allowed"));
+    await after("sent with no approval", 2, (now, said) => both(now, "Version 1, Allowed") && said.startsWith("Not sent: this change is waiting for approval"));
+    await after("approved", 1, (now) => both(now, "Version 1, Allowed"));
+    await after("sent", 2, (now) => both(now, "Version 2, Allowed") && now.every((card) => sent.startsWith(words(card))));
+    await after("held", 3, (now) => both(now, "Version 2, Blocked") && now.every((card) => words(card) === refused));
+    await after("sent again while held", 2, (now) => both(now, "Version 2, Blocked"));
+    await after("approved again while held", 1, (now) => both(now, "Version 2, Blocked"));
+    await after("released", 3, (now) => both(now, "Version 2, Allowed"));
+    await page.click("[data-demo-action=reset]");
+    await after("held first", 3, (now) => both(now, "Version 1, Blocked"));
+    await after("held, sent with no approval", 2, (now) => both(now, "Version 1, Blocked"));
+    await after("held, approved", 1, (now) => both(now, "Version 1, Blocked"));
+    await after("held, sent", 2, (now) => both(now, "Version 1, Blocked"));
+    await after("held first, released", 3, (now) => {
+      const messages = now.map((card) => words(card).split("\n"));
+      return both(now, "Version 2, Allowed") && messages.every(([plan, release]) => sent.startsWith(plan) && release?.startsWith("[Align] Dana Lee released the hold"));
+    });
+    check(
+      "public site (Chrome): the preview sends nothing before an approval, an approval changes nothing for the agents, sending moves both to version 2, a hold blocks both and only its release ends it, a version sent during a hold arrives when it ends, all in the words a session gets",
+      wrong.length === 0 && errors.length === 0,
+      `${wrong.join("; ")} ${errors.join(" | ")}`,
+    );
+
+    // From the address in the first button: three presses, and the first agent's refusal is on the screen under them.
+    await open(`${url}#demo`);
+    const before = await page.evaluate(() => scrollY);
+    for (const n of [1, 2, 3]) await press(n);
+    const seen = await page.evaluate(() => {
+      const box = (sel) => document.querySelector(sel).getBoundingClientRect();
+      return { y: scrollY, steps: box(".demo-steps").bottom, top: box("[data-agent-says]").top, bottom: box("[data-agent-says]").bottom, verdict: document.querySelector("[data-agent-verdict]").textContent };
+    });
+    const cut = [];
+    for (const width of [360, 375, 390]) {
+      await screen(width, 740);
+      for (const tab of ["homebrew", "cli", "studio"]) {
+        await page.click(`[data-install-tab=${tab}]`);
+        cut.push(...(await page.evaluate(pastTheEdge, width)));
+      }
+    }
+    check(
+      "public site (Chrome): at 360, 375 and 390 pixels nothing is cut off, with any install command shown, and on a 390x844 phone the third press shows the refusal under the buttons without scrolling",
+      cut.length === 0 && seen.verdict === "Blocked" && seen.y === before && seen.top >= seen.steps && seen.bottom <= 844,
+      `${JSON.stringify(seen)} before=${before} ${cut.slice(0, 5).join("; ")}`,
+    );
+
+    // With the browser's own bars showing, a phone has less room than that.
+    const short = [];
+    for (const [width, height] of [[390, 664], [375, 667], [360, 640]]) {
+      await screen(width, height);
+      await open(`${url}#demo`);
+      const found = await split("[data-agent-verdict]");
+      for (const n of [1, 2, 3]) await press(n);
+      found.push(...(await split("[data-agent-verdict]")));
+      found.push(
+        ...(await page.evaluate(() => {
+          const header = document.querySelector(".site-header").getBoundingClientRect().bottom;
+          const parts = [".demo-steps button:nth-child(3)", "[data-demo-status]", "[data-agent-verdict]", "[data-agent-says]"];
+          return parts.flatMap((sel) => {
+            const r = document.querySelector(sel).getBoundingClientRect();
+            return r.top < header || r.bottom > innerHeight ? [`${sel} at ${Math.round(r.top)} to ${Math.round(r.bottom)}`] : [];
+          });
+        })),
+      );
+      short.push(...found.map((what) => `${width}x${height} ${what}`));
+    }
+    check(
+      "public site (Chrome): on 390x664, 375x667 and 360x640 phones the third press brings the refusal onto the screen and keeps its button there, and Allowed and Blocked each take one line",
+      short.length === 0,
+      short.join("; "),
+    );
+
+    // By keyboard: the steps in order, and the focus stays on the button pressed.
+    await open(`${url}#demo`);
+    await page.focus(".demo-steps button");
+    const keys = [];
+    for (const key of ["Enter", "Space", "Enter"]) {
+      if (keys.length) await page.keyboard.press("Tab");
+      await page.keyboard.press(key);
+      keys.push(
+        await page.evaluate(() => {
+          const css = getComputedStyle(document.activeElement);
+          return {
+            at: [...document.querySelectorAll(".demo-steps button")].indexOf(document.activeElement),
+            ring: css.outlineStyle === "solid" && css.outlineWidth === "2px",
+            still: css.transitionDuration === "0s" && getComputedStyle(document.documentElement).scrollBehavior === "auto",
+          };
+        }),
+      );
+    }
+    const held = await agents();
+    const role = await page.$eval("[data-demo-status]", (el) => el.getAttribute("role"));
+    check(
+      "public site (Chrome): the preview works by keyboard: Tab goes through the steps in order, a press keeps the focus and its outline, a screen reader hears the result, and nothing moves for someone who asked for less motion",
+      keys.every((k, n) => k.at === n && k.ring && k.still) && both(held, "Version 2, Blocked") && role === "status" && (await status()).startsWith("On hold"),
+      `${JSON.stringify(keys)} ${held.join(" | ")} role=${role} ${await status()}`,
+    );
+
+    // On a wide screen the audit card is already beside the button that leads to it.
+    await screen(1440, 900);
+    await open(url);
+    const card = () => page.$eval("#audit", (el) => ({ edge: getComputedStyle(el).borderTopColor, y: scrollY }));
+    const unlit = await card();
+    await page.click('.hero-actions a[href="#audit"]');
+    const lit = await card();
+    check(
+      "public site (Chrome): on a wide screen, Try it on your own logs lights the edge of the card beside it, and the page stays where it is",
+      lit.edge !== unlit.edge && lit.y === unlit.y,
+      `${JSON.stringify(unlit)} -> ${JSON.stringify(lit)}`,
+    );
+
+    // What the page says of each app and of the release, against the code.
+    const rows = await page.$$eval(".apps tbody tr", (list) => list.map((tr) => [...tr.cells].map((cell) => cell.textContent)));
+    const untrue = rows.flatMap(([name, said]) => {
+      const can = Object.values(HOT_ADAPTERS).find((app) => app.displayName === name)?.capabilities;
+      const when = !can ? null : can.midTurnContextInject ? "at the next prompt, or at the next tool call" : can.postToolContextInject ? "after the next tool call" : "at the next prompt";
+      return when && said.includes(when) ? [] : [`${name} should say ${when}: ${said}`];
+    });
+    const installs = readFileSync(path.join(ROOT, "scripts/install.sh"), "utf8").match(/^PINNED_RELEASE_VERSION="([^"]+)"/m)?.[1];
+    for (const text of [await page.content(), readFileSync(path.join(ROOT, "docs/roadmap/README.md"), "utf8")])
+      for (const [version] of text.matchAll(/\b\d+\.\d+\.\d+\b/g)) if (version !== installs) untrue.push(`names ${version}; the installer gives ${installs}`);
+    check(
+      "public site: it says when a new version reaches each of the five apps as their adapters do, and names no release but the one its install command gives (a new release: read those sentences again)",
+      rows.length === 5 && untrue.length === 0,
+      untrue.join("; "),
+    );
+
+    bytes = 0;
+    await open(url);
+    for (const section of await page.$$("section")) await section.evaluate((el) => el.scrollIntoView());
+    await page.waitForFunction(() => [...document.images].every((img) => !img.checkVisibility() || img.complete));
+    check(
+      "public site (Chrome): the whole page, read to the end, loads under 300 KB, all of it from the site itself, with no errors",
+      bytes > 0 && bytes < 300_000 && errors.length === 0,
+      `${bytes} bytes ${errors.join(" | ")}`,
+    );
+
+    // The synthetic test the page links to. Its fonts come from the web, which this check leaves alone.
+    await page.setOfflineMode(true);
+    const loose = [];
+    for (const width of [360, 390]) {
+      await screen(width, 740);
+      await open(new URL("evidence/index.html", url).href);
+      loose.push(...(await page.evaluate(pastTheEdge, width)), ...(await split(".chip")));
+      loose.push(
+        ...(await page.evaluate(() => {
+          const found = [];
+          for (const button of document.querySelectorAll(".btn + .btn")) {
+            const [a, b] = [button.previousElementSibling, button].map((el) => el.getBoundingClientRect());
+            if (b.left - a.right < 4 && b.top - a.bottom < 4) found.push(`"${button.textContent}" touches the button before it`);
+          }
+          const { scrollBehavior } = getComputedStyle(document.documentElement);
+          if (scrollBehavior !== "auto" || document.getAnimations().length) found.push(`it moves: ${scrollBehavior}, ${document.getAnimations().length} animations`);
+          return found;
+        })),
+      );
+    }
+    check(
+      "public site (Chrome): the synthetic test page fits a 360 and a 390 pixel phone, its labels and buttons keep whole and apart, and nothing moves for someone who asked for less motion",
+      loose.length === 0,
+      loose.slice(0, 6).join("; "),
+    );
+  } catch (e) {
+    check("public site (Chrome): the checks ran to the end", false, `${e.stack ?? e} ${errors.join(" | ")}`);
+  } finally {
+    await page.close();
+  }
+}
 
 // ---- v2 routes on disk (for the always-on walk) ----
 function v2Routes() {
@@ -810,11 +1306,14 @@ if (!existsSync(path.join(ROOT, ".next/BUILD_ID"))) {
       && /workspace owner configures/.test(page) && /seven days/.test(page))
       && !/`[a-z_]+_deleted`/.test(retentionWords));
 
-  const pack = ["privacy-policy.md", "dpa.md", "subprocessors.md", "security-overview.md", "questionnaire.md"].map((f) => readFileSync(path.join(ROOT, "docs/trust", f), "utf8")).join("\n");
+  const { TRUST_FILL } = await import(pathToFileURL(path.join(ROOT, "lib/trust/entity.ts")).href);
+  const trustPack = ["privacy-policy.md", "dpa.md", "subprocessors.md", "security-overview.md", "questionnaire.md"].map((f) => readFileSync(path.join(ROOT, "docs/trust", f), "utf8"));
   check(
-    "trust: the privacy policy and DPA open with 'Draft for counsel review'; the pack and the /trust page use legal-entity and contact substitutions with no postal-address placeholder, and no PRESEED marker is left in docs/trust or SECURITY.md (every package is merged and its claims checked)",
+    "trust: the privacy policy and DPA open with 'Draft for counsel review'; every document and SECURITY.md name the company and the address the app shows, with no bracketed placeholder and no postal address, and no PRESEED marker is left in docs/trust or SECURITY.md (every package is merged and its claims checked)",
     legal.every((t) => t.split("\n").slice(0, 4).join(" ").includes("Draft for counsel review")) &&
-      ["[LEGAL ENTITY]", "[PRIVACY CONTACT EMAIL]"].every((t) => pack.includes(t)) && !pack.includes("[ADDRESS]") &&
+      trustPack.every((t) => t.includes(TRUST_FILL["[LEGAL ENTITY]"]) && t.includes(`](mailto:${TRUST_FILL["[PRIVACY CONTACT EMAIL]"]})`)) &&
+      readFileSync(path.join(ROOT, "SECURITY.md"), "utf8").includes(TRUST_FILL["[SECURITY CONTACT EMAIL]"]) &&
+      !/\[[A-Z][A-Z ]{3,}\]|Inc\.\./.test(trustPack.join("\n")) &&
       !readFileSync(path.join(ROOT, "app/trust/page.tsx"), "utf8").includes("[ADDRESS]") &&
       !/PRESEED-\d/.test(readdirSync(path.join(ROOT, "docs/trust")).map((f) => readFileSync(path.join(ROOT, "docs/trust", f), "utf8")).join("\n") + readFileSync(path.join(ROOT, "SECURITY.md"), "utf8")) &&
       existsSync(path.join(ROOT, "SECURITY.md")),
@@ -891,6 +1390,18 @@ try {
     "local: the sign-in and request-access pages link to /privacy and /trust",
     [lSignIn, lRequest].every((r) => r.status === 200 && r.text.includes('href="/privacy"') && r.text.includes('href="/trust"')),
     `${lSignIn.status} ${lRequest.status}`,
+  );
+  checkDoor("local", lSignIn, "Send code", lRequest);
+  await checkCards("local", BASE, (p, headers) => call("anon", "GET", p, { headers }));
+  // The summary at the top of /trust repeats the documents under it, so each fact is also looked for in its source.
+  const inShort = /data-trust-summary[\s\S]*?<\/ul>/.exec(lTrust.text)?.[0] ?? "";
+  const trustSource = ["security-overview.md", "questionnaire.md"].map((f) => readFileSync(path.join(ROOT, "docs/trust", f), "utf8")).join("\n");
+  check(
+    "local: /trust opens with \"Draft, under review.\" and at most five lines, above the documents: what a shared session sends by default, what stays on the computer, where hosted Align runs, the reports it does not have, and who to write to; each fact is still in the documents",
+    /Draft, under review\./.test(inShort) && (inShort.match(/<li/g) ?? []).length <= 5 && lTrust.text.indexOf("data-trust-summary") < lTrust.text.indexOf('id="security"') &&
+      [/Sent from a shared session by default:<\/strong> metadata, meaning the coding app, model,/, /prompts, replies, tool output, code and file contents/, /one Fly\.io server in San Jose, California/, /SOC 2 report, an ISO 27001 certification or an independent penetration test/, /href="mailto:[^"]+@/].every((t) => t.test(inShort)) &&
+      [/San Jose, California/, /No SOC 2 report and no ISO 27001 certification/, /No independent penetration test/, /By default, transcript text and code stay on the machine/].every((t) => t.test(trustSource)),
+    inShort.slice(0, 900),
   );
   const rebound = await Promise.all(["/", "/app", "/privacy", "/api/v2/me", "/api/v2/auth/get-session"].map((p) => rawGet(p, { host: "evil.example" })));
   const reboundPort = await rawGet("/app", { host: `evil.example:${PORT}` });
@@ -1207,10 +1718,10 @@ try {
     "v2_excerpt_share_ids", "v2_excerpt_storage_cleanup", "v2_transfer_grants", "v2_agent_questions", "v2_model_check_blocks",
     "ba_user", "ba_passkey",
   ];
-  // Local mode (Mode L) defaults to SCHEMA_VERSION (44) so Teammate Inbox works out of the box; hosted mode
+  // Local mode (Mode L) defaults to SCHEMA_VERSION (45) so teammate requests work out of the box; hosted mode
   // remains pinned at STABLE_SCHEMA_VERSION (36) unless ALIGN_SCHEMA_MAX is set explicitly.
-  check(`storage: WAL, migrated to local schema ceiling (user_version ${pragmas.uv} = ${SCHEMA_VERSION}; lib/v2/core.mts SCHEMA_VERSION ${SCHEMA_VERSION} = 44), v2 tables and Better Auth tables, limits on goals and goal versions`,
-    SCHEMA_VERSION === 44 && pragmas.jm === "wal" && pragmas.uv === SCHEMA_VERSION &&
+  check(`storage: WAL, migrated to local schema ceiling (user_version ${pragmas.uv} = ${SCHEMA_VERSION}; lib/v2/core.mts SCHEMA_VERSION ${SCHEMA_VERSION} = 45), v2 tables and Better Auth tables, limits on goals and goal versions`,
+    SCHEMA_VERSION === 45 && pragmas.jm === "wal" && pragmas.uv === SCHEMA_VERSION &&
     requiredTables.every((table) => pragmas.tables.includes(table)) && limitCols.every(Boolean), `${JSON.stringify(pragmas)} ${limitCols}`);
   const launchCols = withDb((d) => [["v2_change_requests", ["launch", "approved_json", "launch_by", "launch_at"]], ["v2_change_request_revisions", ["condition", "acknowledged_by", "acknowledged_at"]]].every(([t, cols]) => cols.every((c) => d.prepare(`PRAGMA table_info(${t})`).all().some((x) => x.name === c))));
   const budgetIndexes = withDb((d) => [
@@ -1554,12 +2065,57 @@ try {
     `${unaName} ${badReplaces.status} ${badReplaces.text}`,
   );
   check("device: after approval (a recent sign-in), token -> 200 dv_ id, alnd_ access (3600 s), alnr_ refresh, user", approve.status === 200 && tok.status === 200 && /^dv_/.test(tok.json.device_id) && /^alnd_/.test(tok.json.access_token) && tok.json.expires_in === 3600 && /^alnr_/.test(tok.json.refresh_token) && tok.json.user.id === U1.id, tok.text);
-  withDb((d) => d.prepare("UPDATE v2_device_requests SET last_poll_at = NULL WHERE user_code = ?").run(auth1.json.user_code));
-  const tokAgain = await poll(auth1.json.device_code);
-  check("device: the device code is spent after one success (second token -> 400 expired_token)", tokAgain.status === 400 && tokAgain.json.error === "expired_token", tokAgain.text);
   const stored = withDb((d) => d.prepare("SELECT token_hash FROM v2_device_tokens WHERE device_id = ?").all(tok.json.device_id).map((r) => r.token_hash));
   check("device: tokens are stored only as SHA-256 hashes", stored.length === 2 && stored.includes(sha256hex(tok.json.access_token)) && !stored.some((h) => h.includes(tok.json.access_token)), stored.join(","));
-  const D1 = { ...k1, who: "U1", user: U1, id: tok.json.device_id, access: tok.json.access_token, refresh: tok.json.refresh_token };
+  // An answer can be lost on its way (a timeout, a dropped connection): while nobody has used it, the same code may ask
+  // again. Codes written straight into the database, so none counts toward the pairing limit.
+  const pollNow = (code) => {
+    withDb((d) => d.prepare("UPDATE v2_device_requests SET last_poll_at = NULL WHERE device_code_hash = ?").run(sha256hex(code)));
+    return poll(code);
+  };
+  const lostCode = (name, n, pub = newDeviceKeys().pub) => {
+    const code = randomBytes(32).toString("base64url");
+    const at = new Date().toISOString();
+    withDb((d) =>
+      d
+        .prepare("INSERT INTO v2_device_requests (id, device_code_hash, user_code, device_name, public_key, created_at, expires_at, interval_s, state, user_id, ws_ids_json, approved_name) VALUES (?, ?, ?, ?, ?, ?, ?, 5, 'approved', ?, ?, ?)")
+        .run(`dr_lost${n}`, sha256hex(code), `LOST-${n}`, name, pub, at, new Date(Date.now() + 600_000).toISOString(), U1.id, JSON.stringify([A]), name),
+    );
+    return code;
+  };
+  const meOf = (t) => call("U1", "GET", "/api/v2/me", { bearer: t.json?.access_token });
+  const again1 = await pollNow(auth1.json.device_code);
+  const againSoon = await poll(auth1.json.device_code);
+  const again2 = await pollNow(auth1.json.device_code);
+  const lostMe = [await meOf(tok), await meOf(again1)];
+  const againRows = withDb((d) => ({
+    devices: d.prepare("SELECT count(*) AS n FROM v2_devices WHERE user_id = ? AND name = ? AND revoked_at IS NULL").get(U1.id, "Una's MacBook").n,
+    audit: d.prepare("SELECT actor_id FROM v2_audit WHERE action = 'device.pairing_retried' AND object_id = ?").all(tok.json.device_id),
+    paired: d.prepare("SELECT count(*) AS n FROM v2_audit WHERE action = 'device.paired' AND object_id = ?").get(tok.json.device_id).n,
+  }));
+  check(
+    "device: a poll whose answer was lost asks again with the same code, twice in a row: the same device and person with a new pair each time, the pairs that never arrived are dead, one device, and each retry writes a device.pairing_retried audit row (sooner than the interval -> slow_down)",
+    again1.status === 200 && again2.status === 200 && again1.json.device_id === tok.json.device_id && again2.json.device_id === tok.json.device_id && again2.json.user.id === U1.id &&
+      new Set([tok, again1, again2].flatMap((r) => [r.json.access_token, r.json.refresh_token])).size === 6 && againSoon.json.error === "slow_down" &&
+      lostMe.every((r) => r.status === 401) && againRows.devices === 1 && againRows.paired === 1 && againRows.audit.length === 2 && againRows.audit.every((r) => r.actor_id === null),
+    `${again1.text} ${again2.text} ${againSoon.text} ${lostMe.map((r) => r.status)} ${JSON.stringify(againRows)}`,
+  );
+  const againMe = await meOf(again2);
+  const tokAgain = await pollNow(auth1.json.device_code);
+  check("device: the device code is spent once its answer has been used (the next poll -> 400 expired_token, and the sign-in goes on working)", againMe.status === 200 && tokAgain.status === 400 && tokAgain.json.error === "expired_token" && (await meOf(again2)).status === 200, `${againMe.status} ${tokAgain.text}`);
+  const goneCode = lostCode("Gone Mac", 1), goneTok = await poll(goneCode);
+  withDb((d) => d.prepare("UPDATE v2_devices SET revoked_at = ?, revoked_reason = 'revoked_on_web' WHERE id = ?").run(new Date().toISOString(), goneTok.json?.device_id ?? ""));
+  const goneAgain = await pollNow(goneCode);
+  const lateCode = lostCode("Late Mac", 2), lateTok = await poll(lateCode);
+  withDb((d) => d.prepare("UPDATE v2_device_requests SET expires_at = ? WHERE id = 'dr_lost2'").run(new Date(Date.now() - 1000).toISOString()));
+  const lateAgain = await pollNow(lateCode);
+  check(
+    "device: a spent code whose device was revoked, or whose 10 minutes are over, is not answered again (400 expired_token)",
+    goneTok.status === 200 && lateTok.status === 200 && goneAgain.json?.error === "expired_token" && lateAgain.json?.error === "expired_token",
+    `${goneTok.status} ${lateTok.status} ${goneAgain.text} ${lateAgain.text}`,
+  );
+  withDb((d) => d.prepare("DELETE FROM v2_devices WHERE id IN (?, ?)").run(goneTok.json?.device_id ?? "", lateTok.json?.device_id ?? ""));
+  const D1 = { ...k1, who: "U1", user: U1, id: again2.json?.device_id, access: again2.json?.access_token, refresh: again2.json?.refresh_token };
 
 
   const kExp = newDeviceKeys();
@@ -1782,23 +2338,24 @@ try {
   const refreshOf = (dev, id, token, ts = new Date().toISOString()) => call("D", "POST", "/api/v2/device/refresh", { body: { device_id: id, refresh_token: token, ts, sig: refreshSig(dev, id, token, ts) } });
   const revokedOf = (id) => withDb((d) => d.prepare("SELECT revoked_at, revoked_reason FROM v2_devices WHERE id = ?").get(id));
   const rr1 = await refreshOf(DR, DR.id, DR.refresh, ts3);
-  // A retry of the latest rotation within 30 s, signed anew (a later ts), while its new pair is unused (the answer was
-  // lost): a fresh pair, the unused one is gone, the device stays paired and the retry is audited. A second retry of
-  // the same token revokes.
-  const rrRetry = await refreshOf(DR, DR.id, DR.refresh, new Date(Date.parse(ts3) + 1000).toISOString());
+  // A retry of the latest rotation, signed anew (a later ts), while its new pair is unused (the answer was lost): a
+  // fresh pair, the unused one is gone, the device stays paired and the retry is audited. When that answer is lost too,
+  // the next retry is let through the same way.
+  const rrRetry1 = await refreshOf(DR, DR.id, DR.refresh, new Date(Date.parse(ts3) + 1000).toISOString());
+  const rrRetry = await refreshOf(DR, DR.id, DR.refresh, new Date(Date.parse(ts3) + 2000).toISOString());
   const lostAccess = await call("U1", "GET", "/api/v2/me", { bearer: rr1.json?.access_token });
-  const lostRefresh = await refreshOf(DR, DR.id, rr1.json?.refresh_token ?? "");
+  const lostAccess2 = await call("U1", "GET", "/api/v2/me", { bearer: rrRetry1.json?.access_token });
   const retriedRow = revokedOf(DR.id);
   const retryAudit = withDb((d) => d.prepare("SELECT actor_id FROM v2_audit WHERE action = 'device.refresh_retried' AND object_id = ?").all(DR.id));
   const retryWorks = await call("U1", "GET", "/api/v2/me", { bearer: rrRetry.json?.access_token });
   check(
-    "refresh (LIM-2441 H7a): retrying the latest rotation within 30 s while its new pair is unused gets a fresh pair (the unused access and refresh tokens are dead, the refresh one without revoking), the device stays paired and one device.refresh_retried audit row is written",
-    rr1.status === 200 && rrRetry.status === 200 && rrRetry.json?.refresh_token !== rr1.json?.refresh_token && retryWorks.status === 200 &&
-      lostAccess.status === 401 && lostRefresh.status === 401 && lostRefresh.json?.reason === undefined && !retriedRow.revoked_at && retryAudit.length === 1 && retryAudit[0].actor_id === null,
-    `${rr1.status} ${rrRetry.status} ${retryWorks.status} ${lostAccess.status} ${lostRefresh.text} ${JSON.stringify(retriedRow)} ${JSON.stringify(retryAudit)}`,
+    "refresh (LIM-2441 H7a): retrying the latest rotation while its new pair is unused gets a fresh pair, twice in a row when that answer is lost too (the unused access tokens are dead), the device stays paired and each retry writes a device.refresh_retried audit row",
+    rr1.status === 200 && rrRetry1.status === 200 && rrRetry.status === 200 && new Set([rr1, rrRetry1, rrRetry].map((r) => r.json?.refresh_token)).size === 3 && retryWorks.status === 200 &&
+      lostAccess.status === 401 && lostAccess2.status === 401 && !retriedRow.revoked_at && retryAudit.length === 2 && retryAudit.every((r) => r.actor_id === null),
+    `${rr1.status} ${rrRetry1.status} ${rrRetry.status} ${retryWorks.status} ${lostAccess.status} ${lostAccess2.status} ${JSON.stringify(retriedRow)} ${JSON.stringify(retryAudit)}`,
   );
-  // Outside the grace, reuse still revokes: a retry 31 s after the rotation, and the replay of a token whose new pair
-  // was already used. Each on its own device written straight into the database (the pairing limit is spent here).
+  // Time alone changes nothing: a computer closed on the lost answer tries again a day later. Each on its own device
+  // written straight into the database (the pairing limit is spent here).
   const keyedDevice = (name) => {
     const keys = newDeviceKeys();
     const id = `dv_${randomBytes(15).toString("hex").slice(0, 24).replace(/[01089]/g, "a")}`;
@@ -1810,15 +2367,33 @@ try {
     });
     return { ...keys, id, refresh };
   };
+  /** As if the device's latest rotation had happened `ms` earlier. */
+  const rotatedEarlier = (dev, ms) =>
+    withDb((d) => {
+      const row = d.prepare("SELECT rotated_at, rotated_ts FROM v2_device_tokens WHERE token_hash = ?").get(sha256hex(dev.refresh));
+      const back = new Date(Date.parse(row.rotated_at) - ms).toISOString();
+      d.prepare("UPDATE v2_device_tokens SET created_at = ? WHERE device_id = ? AND created_at = ?").run(back, dev.id, row.rotated_at);
+      d.prepare("UPDATE v2_device_tokens SET rotated_at = ?, rotated_ts = ? WHERE token_hash = ?").run(back, new Date(Date.parse(row.rotated_ts) - ms).toISOString(), sha256hex(dev.refresh));
+    });
   const DL1 = keyedDevice("late retry");
   const late1 = await refreshOf(DL1, DL1.id, DL1.refresh);
-  withDb((d) => {
-    const row = d.prepare("SELECT rotated_at FROM v2_device_tokens WHERE token_hash = ?").get(sha256hex(DL1.refresh));
-    const back = new Date(Date.parse(row.rotated_at) - 31_000).toISOString();
-    d.prepare("UPDATE v2_device_tokens SET created_at = ? WHERE device_id = ? AND created_at = ?").run(back, DL1.id, row.rotated_at);
-    d.prepare("UPDATE v2_device_tokens SET rotated_at = ? WHERE token_hash = ?").run(back, sha256hex(DL1.refresh));
-  });
+  rotatedEarlier(DL1, 86_400_000);
   const lateRetry = await refreshOf(DL1, DL1.id, DL1.refresh);
+  const lateRow = revokedOf(DL1.id);
+  const lateWorks = await call("U1", "GET", "/api/v2/me", { bearer: lateRetry.json?.access_token });
+  const lateNext = await refreshOf(DL1, DL1.id, lateRetry.json?.refresh_token ?? "");
+  // Its own refresh token past its time: refused, and nothing is revoked for it.
+  const DX = keyedDevice("expired token");
+  const exp1 = await refreshOf(DX, DX.id, DX.refresh);
+  withDb((d) => d.prepare("UPDATE v2_device_tokens SET expires_at = ? WHERE token_hash = ?").run(new Date(Date.now() - 1000).toISOString(), sha256hex(DX.refresh)));
+  const expRetry = await refreshOf(DX, DX.id, DX.refresh);
+  const expWorks = await call("U1", "GET", "/api/v2/me", { bearer: exp1.json?.access_token });
+  // The pair a retry replaced: its device never got it, so whoever presents its refresh token holds a copy.
+  const DC = keyedDevice("copied answer");
+  const copy1 = await refreshOf(DC, DC.id, DC.refresh);
+  const copyRetry = await refreshOf(DC, DC.id, DC.refresh, new Date(Date.now() + 1000).toISOString());
+  const copyUse = await refreshOf(DC, DC.id, copy1.json?.refresh_token ?? "", new Date(Date.now() + 2000).toISOString());
+  const copyAccess = await call("U1", "GET", "/api/v2/me", { bearer: copyRetry.json?.access_token });
   const DU = keyedDevice("used pair");
   const used1 = await refreshOf(DU, DU.id, DU.refresh);
   const used2 = await refreshOf(DU, DU.id, used1.json?.refresh_token ?? "");
@@ -1847,10 +2422,50 @@ try {
     `${byte1.status} ${byte2.text} ${byteAccess.status} ${old1.status} ${oldRetry.text} ${acc1.status} ${accUse.status} ${accRetry.text} ${JSON.stringify([revokedOf(DB.id), revokedOf(DO.id), revokedOf(DA.id)])}`,
   );
   check(
-    "refresh (LIM-2441 H7a): outside the grace, reuse still revokes the device (401 invalid_grant, revoked_reason refresh_reuse): a retry 31 s after the rotation, and a replay of a token whose new pair was already used",
-    late1.status === 200 && lateRetry.status === 401 && lateRetry.json?.error === "invalid_grant" && revokedOf(DL1.id)?.revoked_reason === "refresh_reuse" &&
-      used1.status === 200 && used2.status === 200 && usedReplay.status === 401 && usedReplay.json?.error === "invalid_grant" && revokedOf(DU.id)?.revoked_reason === "refresh_reuse",
-    `${late1.status} ${lateRetry.text} ${JSON.stringify(revokedOf(DL1.id))} ${used1.status} ${used2.status} ${usedReplay.text} ${JSON.stringify(revokedOf(DU.id))}`,
+    "refresh (LIM-2441 H7a): a retry a day after the rotation is let through while its new pair is unused (that computer was closed on the lost answer), and its pair refreshes on; one whose own token has expired gets 401 without revoking",
+    late1.status === 200 && lateRetry.status === 200 && !lateRow?.revoked_at && lateWorks.status === 200 && lateNext.status === 200 &&
+      exp1.status === 200 && expRetry.status === 401 && expRetry.json?.reason === undefined && expWorks.status === 200 && !revokedOf(DX.id)?.revoked_at,
+    `${late1.status} ${lateRetry.status} ${JSON.stringify(lateRow)} ${lateWorks.status} ${lateNext.status} ${exp1.status} ${expRetry.text} ${expWorks.status} ${JSON.stringify(revokedOf(DX.id))}`,
+  );
+  check(
+    "refresh (LIM-2441 H7a): any other reuse still revokes the device (401 invalid_grant, revoked_reason refresh_reuse): a token whose new pair was already used, and the refresh token of a pair that a retry replaced",
+    used1.status === 200 && used2.status === 200 && usedReplay.status === 401 && usedReplay.json?.error === "invalid_grant" && revokedOf(DU.id)?.revoked_reason === "refresh_reuse" &&
+      copy1.status === 200 && copyRetry.status === 200 && copyUse.status === 401 && copyAccess.status === 401 && revokedOf(DC.id)?.revoked_reason === "refresh_reuse",
+    `${used1.status} ${used2.status} ${usedReplay.text} ${JSON.stringify(revokedOf(DU.id))} ${copy1.status} ${copyRetry.status} ${copyUse.text} ${copyAccess.status} ${JSON.stringify(revokedOf(DC.id))}`,
+  );
+  // The same rules for a retry's own request and for a pairing answer that never arrived.
+  const DK = keyedDevice("replayed retry");
+  await refreshOf(DK, DK.id, DK.refresh);
+  const tsK = new Date(Date.now() + 1000).toISOString();
+  const [kept1, kept2] = [await refreshOf(DK, DK.id, DK.refresh, tsK), await refreshOf(DK, DK.id, DK.refresh, tsK)];
+  const DP = newDeviceKeys();
+  const pairCode = lostCode("Copied Mac", 3, DP.pub);
+  const [pair1, pair2] = [await poll(pairCode), await pollNow(pairCode)];
+  const pairUse = await refreshOf(DP, pair1.json?.device_id ?? "", pair1.json?.refresh_token ?? "");
+  const pairAccess = await call("U1", "GET", "/api/v2/me", { bearer: pair2.json?.access_token });
+  check(
+    "refresh: a retry that was let through is not let through again byte for byte, and the refresh token of a pairing answer that never arrived is nobody's to use: each revokes the device (401 invalid_grant, revoked_reason refresh_reuse)",
+    kept1.status === 200 && kept2.status === 401 && kept2.json?.error === "invalid_grant" && revokedOf(DK.id)?.revoked_reason === "refresh_reuse" &&
+      pair1.status === 200 && pair2.status === 200 && pairUse.status === 401 && pairAccess.status === 401 && revokedOf(pair1.json?.device_id ?? "")?.revoked_reason === "refresh_reuse",
+    `${kept1.status} ${kept2.text} ${JSON.stringify(revokedOf(DK.id))} ${pair1.status} ${pair2.status} ${pairUse.text} ${pairAccess.status}`,
+  );
+  // The server's clock was set back an hour after the rotation: the retry's pair is still the newer one, and so is the
+  // next retry's.
+  const DBack = keyedDevice("clock set back");
+  await refreshOf(DBack, DBack.id, DBack.refresh);
+  const rotatedAt = () => withDb((d) => d.prepare("SELECT rotated_at FROM v2_device_tokens WHERE token_hash = ?").get(sha256hex(DBack.refresh))).rotated_at;
+  const hourOn = new Date(Date.parse(rotatedAt()) + 3_600_000).toISOString();
+  withDb((d) => {
+    d.prepare("UPDATE v2_device_tokens SET created_at = ? WHERE device_id = ? AND created_at = ?").run(hourOn, DBack.id, rotatedAt());
+    d.prepare("UPDATE v2_device_tokens SET rotated_at = ? WHERE token_hash = ?").run(hourOn, sha256hex(DBack.refresh));
+  });
+  const back1 = await refreshOf(DBack, DBack.id, DBack.refresh, new Date(Date.now() + 1000).toISOString());
+  const at1 = rotatedAt();
+  const back2 = await refreshOf(DBack, DBack.id, DBack.refresh, new Date(Date.now() + 2000).toISOString());
+  check(
+    "refresh: retries go on being let through after the server's clock was set back, each pair's time later than that of the one it replaces",
+    back1.status === 200 && back2.status === 200 && at1 > hourOn && rotatedAt() > at1 && !revokedOf(DBack.id)?.revoked_at,
+    `${back1.text.slice(0, 80)} ${back2.text.slice(0, 80)} ${hourOn} ${at1} ${rotatedAt()}`,
   );
   const rrReuse = await refreshOf(DR, DR.id, DR.refresh, ts3);
   const afterReuse = await call("U1", "GET", "/api/v2/me", { bearer: rrRetry.json?.access_token });
@@ -1860,7 +2475,7 @@ try {
   const badSigRevoked = await call("D", "POST", "/api/v2/device/refresh", { body: { device_id: DR.id, refresh_token: rrRetry.json?.refresh_token, ts: ts4, sig: refreshSig(D1, DR.id, rrRetry.json?.refresh_token ?? "", ts4) } });
   const unknownDevice = await call("D", "POST", "/api/v2/device/refresh", { body: { device_id: "dv_aaaaaaaaaaaaaaaaaaaaaaaa", refresh_token: DR.refresh, ts: ts4, sig: refreshSig(DR, "dv_aaaaaaaaaaaaaaaaaaaaaaaa", DR.refresh, ts4) } });
   check(
-    "refresh: reusing an old refresh token revokes the device (its second retry within the grace; new access 401, new refresh 401, revoked_reason refresh_reuse); a correctly signed refresh of the revoked device says why (reason refresh_reuse), a badly signed one says nothing more, and an unknown device (only deleting an account deletes devices) gets reason unknown_device",
+    "refresh: reusing an old refresh token revokes the device (once the pair that replaced it is in use; new access 401, new refresh 401, revoked_reason refresh_reuse); a correctly signed refresh of the revoked device says why (reason refresh_reuse), a badly signed one says nothing more, and an unknown device (only deleting an account deletes devices) gets reason unknown_device",
     rrRetry.status === 200 && rrReuse.status === 401 && afterReuse.status === 401 && newRefreshDead.status === 401 && drRow.revoked_at && drRow.revoked_reason === "refresh_reuse" &&
       newRefreshDead.json?.error === "invalid_grant" && newRefreshDead.json?.reason === "refresh_reuse" &&
       badSigRevoked.status === 401 && badSigRevoked.json?.reason === undefined && unknownDevice.status === 401 && unknownDevice.json?.error === "invalid_grant" && unknownDevice.json?.reason === "unknown_device",
@@ -2110,7 +2725,7 @@ try {
         const records = parseCsv(csv.text);
         const data = records.slice(5), total = data.at(-1);
         const report = (await call(u.who, "GET", `/api/v2/workspaces/${A}/spend?by=team&from=2024-02-01T00:00:00.000Z&to=2024-03-01T00:00:00.000Z`, { cookie: u.cookie })).json;
-        const expected = [...report.rows.map((row) => [row.label, sums(row)]), ["Not bound to a goal", sums(report.unallocated)], ["Total", sums(report.total)]];
+        const expected = [...report.rows.map((row) => [row.label, sums(row)]), ["Work with no goal", sums(report.unallocated)], ["Total", sums(report.total)]];
         const matches = expected.every(([label, values]) => {
           const row = data.find((r) => r[1] === label);
           return row && nums(row).every((n, i) => n === values[i]);
@@ -2127,7 +2742,7 @@ try {
       }
       const ownerCsv = parseCsv((await csvOf(U1)).text).slice(5);
       check("spend export: UTC start included, next month excluded, leap-day end included; raw and rolled-up unpriced requests count",
-        ownerCsv.at(-1)[2] === "12" && ownerCsv.at(-1)[4] === "4" && ownerCsv.find((r) => r[1] === "Not bound to a goal")[2] === "4", JSON.stringify(ownerCsv));
+        ownerCsv.at(-1)[2] === "12" && ownerCsv.at(-1)[4] === "4" && ownerCsv.find((r) => r[1] === "Work with no goal")[2] === "4", JSON.stringify(ownerCsv));
       for (const name of ['=1+1,\n"quoted"', "+SUM(1,2)", "-1+2", "@SUM(A1:A2)", "\t=1+1", "\r=1+1", 'Finance, "East"\n東京']) {
         withDb((d) => d.prepare("UPDATE v2_pods SET name = ? WHERE id = ?").run(name, P1));
         const csv = await csvOf(U2);
@@ -2148,7 +2763,7 @@ try {
         const csv = await csvOf(U4, `month=${month}`);
         const data = parseCsv(csv.text).slice(5);
         check(`spend export: empty ${month} has only the table's zero unallocated and total rows`,
-          csv.status === 200 && data.map((r) => r[1]).join("|") === "Not bound to a goal|Total" && data.every((r) => r[0] === month && nums(r).every((n) => n === 0n)), csv.text);
+          csv.status === 200 && data.map((r) => r[1]).join("|") === "Work with no goal|Total" && data.every((r) => r[0] === month && nums(r).every((n) => n === 0n)), csv.text);
       }
       const invalid = ["", "month=", "month=2024-2", "month=2024-00", "month=2024-13", "month=0000-01", "month=2024-02-01", "month=2024-02T00:00:00Z", "month=2024-02&month=2024-03", "month=%3D1%2B1", "month=2024-02%0D%0AX-Test:yes"];
       const invalidResults = await Promise.all(invalid.map((q) => csvOf(U4, q)));
@@ -2174,6 +2789,8 @@ try {
           await cdp.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: downloads, ...(ctxId ? { browserContextId: ctxId } : {}) });
           await page.setViewport({ width: 1280, height: 900 });
           await page.goto(`${BASE}/app/w/${A}/spend`, { waitUntil: "networkidle0" });
+          await page.waitForSelector("[data-spend-facts]");
+          await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Download a month by team")?.click());
           await page.waitForSelector('input[aria-label="Export month (UTC)"]');
           const current = await page.$eval('[data-spend-export] input[type="month"]', (e) => e.value);
           await page.screenshot({ path: path.join(ROOT, ".next/spend-export-desktop.png"), fullPage: true });
@@ -3018,7 +3635,9 @@ try {
   );
   // U1, the workspace owner, is the requester: not an approver, but in the launch set.
   const launchViewer = await crAct(U4, GL.id, cr1.json.id, "launch", {});
-  const launch1 = await crAct(U1, GL.id, cr1.json.id, "launch", {});
+  // Accepted on a condition nobody confirmed: the launcher says it is met, or launches with it open and says so.
+  const launchBlind = await crAct(U1, GL.id, cr1.json.id, "launch", {});
+  const launch1 = await crAct(U1, GL.id, cr1.json.id, "launch", { condition_open: true });
   const dirsAfterLaunch = await dirs(D3, cursor3);
   const glV2 = withDb((d) => d.prepare("SELECT version, created_by FROM v2_goal_versions WHERE goal_id = ? ORDER BY version DESC LIMIT 1").get(GL.id));
   const gvCr = goalVersionsFor(dirsAfterLaunch, GL.id);
@@ -3029,8 +3648,8 @@ try {
   const launchAgain = await crAct(U2, GL.id, cr1.json.id, "launch", {});
   const notYetAfter = await crAct(U2, GL.id, cr1.json.id, "not_yet", {});
   check(
-    "launch (D1): a viewer -> 403 read_only; the workspace owner (the requester, not an approver) launches -> launch launched, version 2, launch_decided_by them; the goal is at version 2 authored by the approver; audit change_request.launched and goal.versioned by the launcher",
-    launchViewer.status === 403 && launchViewer.json?.error === "read_only" && launch1.status === 200 && launch1.json.state === "approved" && launch1.json.launch === "launched" && launch1.json.version === 2 && launch1.json.launch_decided_by?.id === U1.id && glV2.version === 2 && glV2.created_by === U2.id &&
+    "launch (D1): a viewer -> 403 read_only; the workspace owner (the requester, not an approver) launches: 409 condition_open while the condition stands open and they say nothing about it, then with condition_open -> launch launched, version 2, launch_decided_by them; the goal is at version 2 authored by the approver; audit change_request.launched and goal.versioned by the launcher",
+    launchViewer.status === 403 && launchViewer.json?.error === "read_only" && launchBlind.status === 409 && launchBlind.json?.error === "condition_open" && launch1.status === 200 && launch1.json.state === "approved" && launch1.json.condition?.open_at_launch === true && auditOf("change_request.launched_with_condition_open", cr1.json.id).join() === U1.id && launch1.json.launch === "launched" && launch1.json.version === 2 && launch1.json.launch_decided_by?.id === U1.id && glV2.version === 2 && glV2.created_by === U2.id &&
       auditOf("change_request.launched", cr1.json.id).join() === U1.id && auditOf("goal.versioned", GL.id).includes(U1.id),
     `${launch1.text.slice(0, 300)} ${JSON.stringify(glV2)}`,
   );
@@ -3480,7 +4099,7 @@ try {
     "launch (D1): the requester outside the launch set (a member who is neither an approver of their own request nor a workspace owner) -> 403 not_a_launcher; launching A -> version 3, and B becomes superseded before launch (approval kept, audit change_request.superseded by the launcher); launching B -> 409 wrong_state naming the requester; its decision record says it never reached agents",
     launchBbyReq.status === 403 && launchBbyReq.json?.error === "not_a_launcher" && launchBbyReq.json.message === "Only someone who can approve for this goal, or a workspace owner, can launch it." && launchA.json?.launch === "launched" && launchA.json.version === 3 &&
       bSuperseded.json?.state === "superseded" && bSuperseded.json.launch === "superseded" && bSuperseded.json.approved_by?.id === U3.id && bSuperseded.json.version === null && bSuperseded.json.can.launch === false && auditOf("change_request.superseded", crB.json?.id).join() === U3.id &&
-      launchB.status === 409 && launchB.json?.error === "wrong_state" && launchB.json.message === `This change was superseded before launch. ${U2.name} can propose it again.` &&
+      launchB.status === 409 && launchB.json?.error === "wrong_state" && launchB.json.message === `This proposal went out of date before launch. ${U2.name} can propose it again.` &&
       bRecord.sc?.decided === true && bRecord.sc.record?.state === "superseded" && bRecord.sc.record.launch === "superseded" && bRecord.sc.record.resulting_version === null && /superseded before launch: it never reached agents/.test(bRecord.text),
     `${launchBbyReq.text} ${launchA.text.slice(0, 200)} ${bSuperseded.json?.state}/${bSuperseded.json?.launch} ${launchB.text} ${bRecord.text.slice(0, 300)}`,
   );
@@ -3892,15 +4511,13 @@ try {
       await pressIn(choice, "Turn off");
       const offAgain = await saidIn(choice, "Derived findings: off");
       uiSteps.push(uiConsent());
-      const asked = [];
-      const accept = (dialog) => { asked.push(dialog.message()); void dialog.accept(); };
-      page.on("dialog", accept);
       await page.goto(`${BASE}/app/w/${A}/sessions`, { waitUntil: "networkidle0" });
       const offered = await saidIn("main", "Share file names");
       await pressIn("main", "Share file names");
+      const asked = await page.$$eval("[data-confirm]", (e) => e.map((x) => x.textContent));
+      await pressIn("[data-confirm]", "Share file names");
       const sharing = await saidIn("main", "Stop sharing file names");
       uiSteps.push(uiConsent());
-      page.off("dialog", accept);
       const uiGone = await call("U5", "DELETE", `/api/v2/workspaces/${A}/sessions/${uiKey}`, { cookie: U5.cookie });
       check(
         "ui (Chrome, LIM-2529): the link the CLI prints opens Devices, where the person turns derived findings on and off for that device; on Sessions, Share file names says what goes and to whom before it turns names on for that one session",
@@ -4047,8 +4664,8 @@ try {
       await page.waitForFunction(() => document.body.innerText.includes("No device is waiting for that code"), { timeout: 15000 }).catch(() => undefined);
       const w1c8Page = await page.evaluate(() => ({ text: document.querySelector("main")?.innerText ?? "", buttons: [...document.querySelectorAll("main button")].map((b) => b.textContent), boxes: document.querySelectorAll('main input[type="checkbox"]').length }));
       check(
-        "W1 (ui, E2E-WEB cycle 8): Approve on a code approved in another tab says \"No device is waiting for that code. Check it, or run align login again.\" and the device's panel goes: no device name, no \"Asked ...\", no workspace boxes, no Approve or Deny",
-        w1c8Other.status === 200 && w1c8Page.text.includes("No device is waiting for that code. Check it, or run align login again.") && !w1c8Page.text.includes("U5's tabbed laptop") && !/Asked \d+/.test(w1c8Page.text) &&
+        "W1 (ui, E2E-WEB cycle 8): Approve on a code approved in another tab says \"No device is waiting for that code. Check it, or run align login --server '<this server>' again.\" and the device's panel goes: no device name, no \"Asked ...\", no workspace boxes, no Approve or Deny",
+        w1c8Other.status === 200 && w1c8Page.text.includes(`No device is waiting for that code. Check it, or run align login --server '${BASE}' again.`) && !w1c8Page.text.includes("U5's tabbed laptop") && !/Asked \d+/.test(w1c8Page.text) &&
           w1c8Page.boxes === 0 && !w1c8Page.buttons.includes("Approve") && !w1c8Page.buttons.includes("Deny"),
         `${w1c8Other.status} ${JSON.stringify(w1c8Page)}`,
       );
@@ -4199,11 +4816,15 @@ try {
       const w5Put = await put(D5, w5Key, { repo_alias: "W5 next action" });
       await epoch(D5, w5Key, { epoch_id: epochId(), goal_id: null, starts_at: T0, origin: "folder_rule" });
       await epoch(D5, w5Key, { epoch_id: epochId(), goal_id: null, starts_at: T0, origin: "hand" });
-      page.on("dialog", (dl) => void dl.accept());
+      /** Press a session's button, then the same one in the question the page asks. */
+      const pressTwice = async (text, label) => {
+        await page.evaluate((t, l) => [...document.querySelectorAll("main li")].find((li) => li.innerText.includes(t))?.querySelectorAll("button").forEach((b) => b.textContent === l && b.click()), text, label);
+        await page.evaluate((l) => [...document.querySelectorAll("[data-confirm] button")].find((b) => b.textContent === l)?.click(), label);
+      };
       await page.goto(`${BASE}/app/w/${A}/sessions`, { waitUntil: "networkidle0" });
       await page.waitForFunction(() => document.body.innerText.includes("Z3 history"), { timeout: 15000 }).catch(() => undefined);
       const z3Gone = await call("U5", "DELETE", `/api/v2/workspaces/${A}/sessions/${z3Key}`, { cookie: U5.cookie });
-      await page.evaluate(() => [...document.querySelectorAll("main li")].find((li) => li.innerText.includes("Z3 history"))?.querySelectorAll("button").forEach((b) => b.textContent === "Delete shared history" && b.click()));
+      await pressTwice("Z3 history", "Delete shared history");
       await page.waitForFunction(() => !document.body.innerText.includes("Z3 history"), { timeout: 15000 }).catch(() => undefined);
       const z3Text = await page.evaluate(() => document.querySelector("main")?.innerText ?? "");
       check(
@@ -4213,17 +4834,17 @@ try {
       );
       // W5 (E2E-WEB cycle 7): the note is about that delete only: the next action (Stop sharing on another row) clears it.
       const w5Before = await page.evaluate(() => [...document.querySelectorAll("main li")].find((li) => li.innerText.includes("W5 next action"))?.innerText ?? "");
-      await page.evaluate(() => [...document.querySelectorAll("main li")].find((li) => li.innerText.includes("W5 next action"))?.querySelectorAll("button").forEach((b) => b.textContent === "Stop sharing" && b.click()));
+      await pressTwice("W5 next action", "Stop sharing");
       await page.waitForFunction(() => [...document.querySelectorAll("main li")].find((li) => li.innerText.includes("W5 next action"))?.innerText.includes("not shared"), { timeout: 15000 }).catch(() => undefined);
       const w5Text = await page.evaluate(() => document.querySelector("main")?.innerText ?? "");
       const w5Row = await page.evaluate(() => [...document.querySelectorAll("main li")].find((li) => li.innerText.includes("W5 next action"))?.innerText ?? "");
       check(
-        "W5 (ui): after \"That session's shared history was already deleted …\", the next action on the Sessions tab (Stop sharing on another row, which succeeds) clears the note",
+        "W5 (ui): after \"That session's shared history was already deleted …\", the next action on the Agents page (Stop sharing on another row, which succeeds) clears the note",
         w5Put.status === 200 && w5Row.includes("not shared") && !w5Text.includes("That session's shared history was already deleted"),
         w5Text.slice(0, 600),
       );
-      check("LIM-2521 (ui): Stop sharing retains the most recent origin as Last binding",
-        w5Before.includes("Shared by hand") && w5Row.includes("Last binding: Shared by hand"),
+      check("LIM-2521 (ui): after Stop sharing the row still says how its last goal was chosen",
+        w5Before.includes("How it was chosen: Shared by hand") && w5Row.includes("How its last goal was chosen: Shared by hand"),
         `${w5Before} | ${w5Row}`);
     } finally {
       await browser.close();
@@ -4272,8 +4893,8 @@ try {
   );
   const allAudit = withDb((d) => d.prepare("SELECT ws_id, actor_id, action FROM v2_audit WHERE ws_id = ? OR action LIKE 'device.%' OR action LIKE 'team.%'").all(A));
   check(
-    "audit: team actions are written as team.*; a person revoking a device is its actor; only refresh-token reuse and a refresh retry have no actor",
-    allAudit.some((r) => r.action === "team.member_set" && r.actor_id === U2.id) && allAudit.some((r) => r.action === "team.member_removed") && allAudit.some((r) => r.action === "device.revoked" && r.actor_id === U3.id) && allAudit.filter((r) => r.actor_id === null).length >= 1 && allAudit.filter((r) => r.actor_id === null).every((r) => r.action === "device.revoked" || r.action === "device.refresh_retried"),
+    "audit: team actions are written as team.*; a person revoking a device is its actor; only refresh-token reuse and an answer asked for again have no actor",
+    allAudit.some((r) => r.action === "team.member_set" && r.actor_id === U2.id) && allAudit.some((r) => r.action === "team.member_removed") && allAudit.some((r) => r.action === "device.revoked" && r.actor_id === U3.id) && allAudit.filter((r) => r.actor_id === null).length >= 1 && allAudit.filter((r) => r.actor_id === null).every((r) => ["device.revoked", "device.refresh_retried", "device.pairing_retried"].includes(r.action)),
     JSON.stringify(allAudit.filter((r) => r.actor_id === null)),
   );
 
@@ -4583,11 +5204,11 @@ try {
     // machine stands (lib/v2/share-again.mts), in the third person to an owner.
     const BACK_GIVE = (who) =>
       who === "you"
-        ? "To share it again now that you are back, give its machine, Cato's laptop, this workspace on your Devices page (Give this device the workspace), then run ::align share in the session."
-        : `To share it again now that ${who} is back, ${who} gives its machine, Cato's laptop, this workspace on their Devices page (Give this device the workspace), then runs ::align share in the session.`;
+        ? "To share it again now that you are back, give its machine, Cato's laptop, this workspace under Your computers (Give this device the workspace), then run ::align share in the session."
+        : `To share it again now that ${who} is back, ${who} gives its machine, Cato's laptop, this workspace under Your computers (Give this device the workspace), then runs ::align share in the session.`;
     const BACK_HAS = (who) => `Its machine, Cato's laptop, has this workspace again: to share it again, ${who === "you" ? "run" : `${who} runs`} ::align share in the session.`;
     check(
-      "c12 member_removed (E2E-AGENT cycle 12, section 6; E2E-WEB cycle 13 W1): Stop or Resume on a session that ended when its person left, once they are back, says what shares it again now in the Sessions tab's words for where its machine stands: still paired without the workspace, \"To share it again now that <name> is back, <name> gives its machine, Cato's laptop, this workspace on their Devices page (Give this device the workspace), then runs ::align share in the session. Then Stop and Resume here reach it.\", and once the machine has it again \"Its machine, Cato's laptop, has this workspace again: to share it again, <name> runs ::align share in the session. …\"; word for word the tab's sentence to the person themself (\"you\"); never align stop-sharing; no directive",
+      "c12 member_removed (E2E-AGENT cycle 12, section 6; E2E-WEB cycle 13 W1): Stop or Resume on a session that ended when its person left, once they are back, says what shares it again now in the Sessions tab's words for where its machine stands: still paired without the workspace, \"To share it again now that <name> is back, <name> gives its machine, Cato's laptop, this workspace under Your computers (Give this device the workspace), then runs ::align share in the session. Then Stop and Resume here reach it.\", and once the machine has it again \"Its machine, Cato's laptop, has this workspace again: to share it again, <name> runs ::align share in the session. …\"; word for word the tab's sentence to the person themself (\"you\"); never align stop-sharing; no directive",
       [backNoMachine, backNoMachineOwn, backMachine, backMachineOwn].every((r) => r.status === 409 && r.json?.error === "member_removed" && !/stop-sharing/.test(r.json.message)) &&
         backNoMachine.json.message === `${BACK_LEAD(CM.name)} ${BACK_GIVE(CM.name)} ${BACK_THEN}` &&
         backNoMachineOwn.json.message === `${BACK_LEAD("you")} ${BACK_GIVE("you")} ${BACK_THEN}` &&
@@ -4652,6 +5273,7 @@ try {
         const rmG = await ca(CO, "DELETE", `/members/${CM.id}`);
         const stopResp = page.waitForResponse((r) => r.url().endsWith(`/sessions/${SG}/stop`) && r.request().method() === "POST");
         await page.evaluate((k) => [...document.querySelectorAll(`[data-session-row="${k}"] button`)].find((b) => b.textContent === "Stop agent")?.click(), SG);
+        await page.evaluate((k) => document.querySelector(`[data-session-row="${k}"] [data-stop-form] button[type="submit"]`)?.click(), SG);
         const stopStatus = (await stopResp).status();
         await page.waitForFunction((k) => !document.querySelector(`[data-session-row="${k}"]`), { timeout: 15000 }, SH).catch(() => undefined);
         const w2 = await page.evaluate((k) => {
@@ -4666,7 +5288,7 @@ try {
           };
         }, SG);
         check(
-          "c13 W2 (ui, E2E-WEB cycle 13): on an owner's Sessions page opened before a member was removed, Stop agent on that person's row is refused 409 member_removed; the page reloads (their other ended row leaves the list), and the refusal is shown at the row pressed, focused, as the only alert, and that row no longer offers Stop agent or Resume agent",
+          "c13 W2 (ui, E2E-WEB cycle 13): on an owner's Agents page opened before a member was removed, Stop agent on that person's row is refused 409 member_removed; the page reloads (their other ended row leaves the list), and the refusal is shown at the row pressed, focused, as the only alert, and that row no longer offers Stop agent or Resume agent",
           rmG.status === 204 && rowsBefore.includes(SG) && rowsBefore.includes(SH) && stopStatus === 409 &&
             w2.rows.includes(SG) && !w2.rows.includes(SH) && w2.alert.startsWith(`This session's sharing ended when ${CM.name} left this workspace`) && w2.focused && w2.alerts === 1 &&
             !w2.buttons.includes("Stop agent") && !w2.buttons.includes("Resume agent") && errors.length === 0,
@@ -4713,9 +5335,9 @@ try {
         const INVIS = "​⁠";
         const btnIn = (root, label) => page.evaluate((r, l) => [...document.querySelectorAll(`${r} button`)].find((b) => b.textContent?.trim() === l)?.click(), root, label);
         await page.goto(`${BASE}/app/w/${CW}/goals`, { waitUntil: "networkidle0" });
-        await page.waitForSelector('input[aria-label="Measure 1"]', { timeout: 15000 });
-        await page.type("main form input:not([aria-label])", "C14 form goal");
-        await page.type('input[aria-label="Measure 1"]', INVIS);
+        await page.waitForSelector('#new-goal input[name="measure"]', { timeout: 15000 });
+        await page.type("#new-goal form input", "C14 form goal");
+        await page.type('#new-goal input[name="measure"]', INVIS);
         await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Create goal")?.click());
         await page.waitForFunction(() => document.body.innerText.includes("C14 form goal") || /text is required/.test(document.body.innerText), { timeout: 15000 }).catch(() => undefined);
         await sleep(300);
@@ -4966,9 +5588,12 @@ try {
         `${wide.join(" | ")} ${errors.join(" | ")}`,
       );
       await page.goto(`${BASE}/app/w/${A}/people`, { waitUntil: "networkidle0" });
-      const restrictions = await page.waitForSelector('input[name="restrict-tier-2"]');
+      const openRules = () => page.$eval("details[data-sharing-rules]", (d) => { d.open = true; });
+      await page.waitForSelector("details[data-sharing-rules]");
+      await openRules();
+      const restrictions = await page.waitForSelector('input[name="restrict-tier-2"]', { visible: true });
       await restrictions.click();
-      await page.waitForFunction(() => [...document.querySelectorAll("label")].some((l) => l.innerText === "Block Derived results" && l.querySelector("input")?.checked));
+      await page.waitForFunction(() => [...document.querySelectorAll("label")].some((l) => l.innerText === "Block Results" && l.querySelector("input")?.checked));
       const phoneRestrictions = await page.evaluate(() => document.scrollingElement.scrollWidth <= innerWidth);
       const setTier = async (tier, checked) => {
         const selector = `input[name="restrict-tier-${tier}"]`;
@@ -4980,12 +5605,13 @@ try {
       };
       for (const tier of [1, 3, 4]) await setTier(tier, true);
       await page.reload({ waitUntil: "networkidle0" });
+      await openRules();
       const savedTiers = await page.$$eval('input[name^="restrict-tier-"]:checked', (inputs) => inputs.map((input) => input.name));
       for (const tier of [1, 3, 4]) await setTier(tier, false);
       check("LIM-2526 (390 px): all four independent settings survive reload",
         savedTiers.join() === "restrict-tier-1,restrict-tier-2,restrict-tier-3,restrict-tier-4", savedTiers);
       await page.click('input[name="restrict-tier-2"]');
-      await page.waitForFunction(() => [...document.querySelectorAll("label")].some((l) => l.innerText === "Block Derived results" && l.querySelector("input:not(:checked)")));
+      await page.waitForFunction(() => [...document.querySelectorAll("label")].some((l) => l.innerText === "Block Results" && l.querySelector("input:not(:checked)")));
       check("LIM-2526 (Chrome 390px): a workspace owner can toggle sharing restrictions without horizontal scrolling", phoneRestrictions, page.url());
       const modelLabel = 'Block Model-based goal suggestions';
       await page.click('input[name="restrict-tier-3"]');
@@ -5018,6 +5644,8 @@ try {
       await page.waitForFunction((input, button) => !document.querySelector(input)?.disabled && document.querySelector(button)?.disabled, {}, field, save);
       const replacementAddress = "https://replacement.example.test/v1/systemone";
       await call("U1", "PATCH", servicePath, { cookie: U1.cookie, body: { decision_service_url: replacementAddress } });
+      // The line that says it was saved is at the top of a phone's window, where the box above may be by now.
+      await page.locator('[aria-label="Dismiss this message"]').click();
       await Promise.all([
         page.waitForResponse((r) => r.url() === BASE + servicePath && r.request().method() === "GET"),
         page.locator('input[name="restrict-tier-3"]').click(),
@@ -5026,6 +5654,7 @@ try {
       const renderedAfterReload = await page.$eval(field, (input) => input.value);
       const renderedSaved = await page.$eval(save, (button) => button.disabled);
       await page.reload({ waitUntil: "networkidle0" });
+      await openRules();
       await page.waitForSelector(field);
       const renderedAfterNavigation = await page.$eval(field, (input) => input.value);
       check("LIM-2527 (Chrome 390px): the address field follows the saved setting after refresh and reload",
@@ -5043,7 +5672,7 @@ try {
         await page.goto(`${BASE}/app/w/${A}/sessions`, { waitUntil: "networkidle0" });
         await page.waitForSelector(`[data-session-row="${S2a}"]`);
         const sessionText = await page.evaluate((key) => ({
-          mine: document.querySelector("[data-surface='sessions'] ul")?.innerText,
+          mine: document.querySelector('ul[aria-label="Agents heard from in the last day"]')?.innerText,
           other: document.querySelector(`[data-session-row="${key}"]`)?.innerText,
           fits: document.scrollingElement.scrollWidth <= innerWidth,
         }), S2a);
@@ -5054,11 +5683,11 @@ try {
         for (const summary of await page.$$("td details summary")) await summary.click();
         const splitText = await page.evaluate(() => ({
           text: [...document.querySelectorAll("td details[open] dl")].map((d) => d.innerText).join("\n"),
-          privateSplit: [...document.querySelectorAll("td")].some((td) => td.innerText.startsWith("Private goals") && td.querySelector("details")),
+          privateSplit: [...document.querySelectorAll("td")].some((td) => td.innerText.startsWith("Goals you can't see") && td.querySelector("details")),
           fits: document.scrollingElement.scrollWidth <= innerWidth,
         }));
         await page.screenshot({ path: path.join(onDir, `spend-origin-${width}.png`), fullPage: true });
-        check(`LIM-2521 (Chrome ${width}px): Sessions shows binding origins and Spend expands readable goal rows without sideways scrolling`,
+        check(`LIM-2521 (Chrome ${width}px): the Agents page shows how each goal was chosen and Spend expands readable goal rows without sideways scrolling`,
           sessionText.fits && sessionText.mine?.includes("Suggested by a model") && sessionText.other?.includes("Suggested by an agent") &&
             initiallyClosed && splitText.fits && /Suggested by a model\s+1 request · \$/.test(splitText.text) && !splitText.privateSplit && errors.length === 0,
           `${JSON.stringify(sessionText)} ${JSON.stringify(splitText)} ${errors.join(" | ")}`);
@@ -5066,7 +5695,7 @@ try {
           const costs = await page.evaluate((title) => {
             const row = [...document.querySelectorAll("tbody tr")].find((tr) => tr.firstElementChild?.firstElementChild?.textContent === title);
             return {
-              total: row?.querySelector('[data-label="Estimated list cost"]')?.innerText,
+              total: row?.querySelector('[data-label="Cost at list price"]')?.innerText,
               parts: [...(row?.querySelectorAll("details[open] dd") ?? [])].map((dd) => dd.innerText.split(" · ")[1]).sort(),
             };
           }, G1.title);
@@ -5074,7 +5703,7 @@ try {
             costs.total === "$0.04" && costs.parts.join() === "$0.01,$0.03", JSON.stringify(costs));
           const unknown = await page.evaluate((title) => {
             const row = [...document.querySelectorAll("tbody tr")].find((tr) => tr.firstElementChild?.firstElementChild?.textContent === title);
-            return { total: row?.querySelector('[data-label="Estimated list cost"]')?.innerText, part: row?.querySelector("details[open] dd")?.innerText };
+            return { total: row?.querySelector('[data-label="Cost at list price"]')?.innerText, part: row?.querySelector("details[open] dd")?.innerText };
           }, unpricedGoal.title);
           check("Spend shows unknown for both a fully unpriced goal row and its sharing source",
             unpricedUpload.json?.accepted === 1 && /^Unknown\s+1 unpriced$/.test(unknown.total ?? "") &&
@@ -5173,10 +5802,13 @@ try {
       const homeReads = await readsOf(`/app/w/${A}`);
       const appsReads = await readsOf(`/app/w/${A}/apps`);
       const nOf = (xs, re) => xs.filter((x) => re.test(x)).length;
+      // Once the page goes live it reads its views one more time (app/app/_ui/live.ts), sooner or later than the 3 s.
+      const live = homeReads.findIndex((x) => x.endsWith("/stream"));
+      const [onLoad, onceLive] = live < 0 ? [homeReads, []] : [homeReads.slice(0, live), homeReads.slice(live)];
       check(
-        "ui (Chrome, main #44, LIM-2472): over 3 s after load, for a person whose app Align has seen (so first run stops checking), the Home reads .../home twice (Home and its Needs list) and .../apps once (first run), and the Apps tab reads .../apps once",
-        nOf(homeReads, /\/home$/) === 2 && nOf(homeReads, /\/apps$/) === 1 && nOf(appsReads, /\/apps$/) === 1,
-        JSON.stringify({ homeReads, appsReads }),
+        "ui (Chrome, main #44, LIM-2472): over 3 s after load, for a person whose app Align has seen (so first run stops checking), the Home reads .../home twice (Home and its Needs list), each at most once more when the page goes live, and .../apps once (first run), and the Apps tab reads .../apps once",
+        nOf(onLoad, /\/home$/) === 2 && nOf(onceLive, /\/home$/) <= 2 && nOf(homeReads, /\/apps$/) === 1 && nOf(appsReads, /\/apps$/) === 1,
+        JSON.stringify({ onLoad: nOf(onLoad, /\/home$/), onceLive: nOf(onceLive, /\/home$/), homeReads, appsReads }),
       );
       const parentNow = (await call("U1", "GET", `/api/v2/workspaces/${A}/goals/${GT.id}`, { cookie: U1.cookie })).json?.goal;
       const bump = await call("U1", "POST", `/api/v2/workspaces/${A}/goals/${GT.id}/versions`, { cookie: U1.cookie, body: { version: parentNow?.version, title: `${parentNow?.title} (reworded)` } });
@@ -5343,15 +5975,18 @@ try {
   );
 
   // -- passkeys (API): list, prompt, recent sign-in for adding and deleting, Better Auth's own management routes off --
+  const W9 = await call("U9", "POST", "/api/v2/workspaces", { cookie: S9.cookie, body: { name: "Sol's workspace" } });
   const S9stale = { ...S9, cookie: await signIn9() };
   ageSession(S9stale.cookie, 20);
-  const pkList = await call("U9", "GET", "/api/v2/account/passkeys", { cookie: S9.cookie });
+  // The prompt waits for a second sign-in or a shared session (port:first-steps): this is one after they had a workspace.
+  const S9again = await signIn9();
+  const pkList = await call("U9", "GET", "/api/v2/account/passkeys", { cookie: S9again });
   // The prompt shows only on the passkey host (Mode L: localhost); at 127.0.0.1, where a passkey can't work, it never does.
-  const atLocalhost = (p) => rawGet(p, { host: `localhost:${PORT}`, cookie: S9.cookie });
+  const atLocalhost = (p) => rawGet(p, { host: `localhost:${PORT}`, cookie: S9again });
   const promptPage = await atLocalhost("/app");
-  const promptLoopIp = await call("U9", "GET", "/app", { cookie: S9.cookie });
+  const promptLoopIp = await call("U9", "GET", "/app", { cookie: S9again });
   const dismiss = await call("U9", "DELETE", "/api/v2/account/passkey-prompt", { cookie: S9.cookie });
-  const pkList2 = await call("U9", "GET", "/api/v2/account/passkeys", { cookie: S9.cookie });
+  const pkList2 = await call("U9", "GET", "/api/v2/account/passkeys", { cookie: S9again });
   const promptPage2 = await atLocalhost("/app");
   check(
     "passkeys: GET /api/v2/account/passkeys -> {passkeys: [], prompt: true} and /app at localhost shows the add-a-passkey prompt (never at 127.0.0.1, where passkeys can't work: U1); Not now (DELETE /api/v2/account/passkey-prompt -> 204) is remembered: prompt false, no prompt on /app",
@@ -5386,7 +6021,6 @@ try {
   check("passkeys: Better Auth's own session-revocation and passkey list, rename and delete routes are off (404); Align's are under /api/v2/account", offPaths.every((r) => r.status === 404), offPaths.map((r) => r.status).join(","));
 
   // -- sign out everywhere --
-  const W9 = await call("U9", "POST", "/api/v2/workspaces", { cookie: S9.cookie, body: { name: "Sol's workspace" } });
   const D9 = insertDevice(S9.id, "Sol's laptop");
   const S9b = await signIn9();
   withDb((d) =>
@@ -5472,7 +6106,7 @@ try {
       await page.waitForFunction(
         (id) => {
           const t = document.querySelector(`[data-review="${id}"]`)?.innerText ?? "";
-          return t.includes("This is a sample change request.") && t.includes("Pen test window booked") && /Waits on you/.test(t);
+          return t.includes("This is a sample proposal.") && t.includes("Pen test window booked") && /Waits on you/.test(t);
         },
         { timeout: 15000 },
         sampleCr,
@@ -5530,7 +6164,7 @@ try {
       await page.waitForFunction(() => document.body.innerText.includes("Launched by you") && document.body.innerText.includes("Launched v2"), { timeout: 15000 });
       const sampleGoal = new URL(page.url()).searchParams.get("review")?.split(".")[0];
       await page.goto(`${sampleUrl}/goals/${sampleGoal}`, { waitUntil: "networkidle0" });
-      await page.waitForFunction(() => document.body.innerText.includes("Change requests") && document.body.innerText.includes("Launched v2") && document.body.innerText.includes("version 2"), { timeout: 15000 });
+      await page.waitForFunction(() => document.body.innerText.includes("Proposals") && document.body.innerText.includes("Launched v2") && document.body.innerText.includes("version 2"), { timeout: 15000 });
       const ownGoalText = await page.evaluate(() => document.body.innerText);
       check("ui (Chrome): first run offers the Northstar sample; its request is approved and launched from the Requests tab; the owner's goal page lists it (\"Launched v2\", \"Launched by you\", \"Self-reported\") without its own Full change form (the rail's Propose a change is on every page)", !ownGoalText.includes("Full change form") && ownGoalText.includes("Launched v2") && ownGoalText.includes("Launched by you") && ownGoalText.includes("Self-reported") && /Waiting on me 1/.test(requestsText), `${requestsText.slice(0, 200)} | ${ownGoalText.slice(0, 400)}`);
       await page.goto(`${BASE}/app`, { waitUntil: "networkidle0" });
@@ -5544,28 +6178,27 @@ try {
       const newWsH1 = await page.$eval("h1[data-home-count]", (e) => e.textContent);
       await Promise.all([page.waitForNavigation({ waitUntil: "networkidle0" }), page.evaluate(() => document.querySelector('[data-first-run="empty"] a[data-first-goal]')?.click())]);
       check("ui (Chrome, LIM-2472 round 2): a new workspace opens on its Home (\"No goals here yet\"); its first-run card's \"Set the first goal\" opens the Goals tab at /app/w/<ws>/goals?first=1", newWsH1 === "No goals here yet" && new URL(page.url()).pathname === `${new URL(wsUrl).pathname}/goals` && new URL(page.url()).searchParams.get("first") === "1", `${newWsH1} ${page.url()}`);
-      await page.waitForFunction(() => document.body.innerText.includes("New goal") && document.body.innerText.includes("Level"), { timeout: 15000 });
-      await page.type('main form input:not([aria-label])', "Browser goal");
-      await page.type('input[aria-label="Measure 1"]', "Browser measure");
+      await page.waitForFunction(() => document.body.innerText.includes("New goal") && document.body.innerText.includes("Who approves changes to it"), { timeout: 15000 });
+      await page.type("#new-goal form input", "Browser goal");
+      await page.type('#new-goal input[name="measure"]', "Browser measure");
       await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Create goal")?.click());
       await page.waitForFunction(() => document.body.innerText.includes("Browser goal") && document.body.innerText.includes("Browser measure"), { timeout: 15000 });
       await page.goto(`${wsUrl}/spend`, { waitUntil: "networkidle0" });
-      // The header row is uppercase in CSS and innerText applies that, so read the cell's textContent.
-      await page.waitForFunction(() => [...document.querySelectorAll("thead th")].some((th) => th.textContent === "Estimated list cost") && document.body.innerText.includes("Total"), { timeout: 15000 });
+      await page.waitForFunction(() => document.querySelector("main h1")?.textContent === "Spend" && document.body.innerText.includes("No spend in the last 30 days") && document.body.innerText.includes("See all time"), { timeout: 15000 });
       const spendText = await page.evaluate(() => document.body.innerText);
       await page.goto(`${wsUrl}/people`, { waitUntil: "networkidle0" });
       await page.waitForFunction(() => ["Invite someone", "Teams", "No teams yet.", "Leave workspace", "Create team"].every((x) => document.body.innerText.includes(x)), { timeout: 15000 });
       const peopleText = await page.evaluate(() => document.body.innerText);
       for (const t of ["sessions", "alignments", "requests"]) {
         await page.goto(`${wsUrl}/${t}`, { waitUntil: "networkidle0" });
-        await page.waitForFunction((x) => document.body.innerText.includes(x), { timeout: 15000 }, t === "sessions" ? "Shared sessions" : t === "requests" ? "No change requests yet" : "Waiting on you");
+        await page.waitForFunction((x) => document.body.innerText.includes(x), { timeout: 15000 }, t === "sessions" ? "No agent shares with this workspace yet" : t === "requests" ? "No proposals yet" : "Waiting on you");
       }
       await page.goto(`${wsUrl}/apps`, { waitUntil: "networkidle0" });
       await page.waitForFunction(() => document.body.innerText.includes("No AI apps are connected to this workspace.") && document.body.innerText.includes("/api/mcp"), { timeout: 15000 });
       await page.goto(`${BASE}/app/devices`, { waitUntil: "networkidle0" });
       await page.waitForFunction(() => document.body.innerText.includes("Your devices"), { timeout: 15000 });
       const allText = spendText + peopleText + (await page.evaluate(() => document.body.innerText));
-      check("ui (Chrome): test sign-up, create a workspace and a goal (an owner is offered the Level choice), then spend, people (teams, leave), sessions, alignments, apps and devices render without page errors", errors.length === 0 && /estimate/i.test(spendText), errors.join(" | "));
+      check("ui (Chrome): test sign-up, create a workspace and a goal (the form asks who approves changes to it), then spend, people (teams, leave), sessions, alignments, apps and devices render without page errors", errors.length === 0 && /estimate/i.test(spendText), errors.join(" | "));
       check("ui (Chrome): the People and Spend tabs say team, never pod", !/\bpods?\b/i.test(peopleText + spendText), "pod found");
       check("ui (Chrome): no em dashes in rendered copy", !allText.includes("\u2014"), "em dash found");
 
@@ -5575,7 +6208,6 @@ try {
       const pk = await pctx.newPage();
       const pkErrors = [];
       pk.on("pageerror", (e) => pkErrors.push(e.message));
-      pk.on("dialog", (d) => void d.accept());
       const pkNavs = [];
       pk.on("framenavigated", (f) => f === pk.mainFrame() && pkNavs.push(f.url()));
       const cdp = await pk.createCDPSession();
@@ -5604,6 +6236,11 @@ try {
       await pk.type('#test-idp input[type="password"]', "browser-pass-2");
       await Promise.all([pk.waitForNavigation({ waitUntil: "networkidle0" }), pk.evaluate(() => document.querySelector("#test-idp button[type=submit]")?.click())]);
       await pk.waitForFunction(() => document.body.innerText.includes("No workspaces yet"), { timeout: 15000 });
+      const firstRunText = await pkText();
+      // Past the first run: here, a workspace they were in before this sign-in.
+      await call("PK", "POST", "/api/v2/workspaces", { cookie: await pkCookie(), body: { name: "Pat's first workspace" } });
+      withDb((d) => d.prepare("UPDATE v2_members SET created_at = ? WHERE user_id = ?").run(new Date(Date.now() - 3_600_000).toISOString(), pkUser()));
+      await pk.goto(`${LB}/app`, { waitUntil: "networkidle0" });
       const promptText = await pkText();
       await pkClick("Add a passkey", "#passkey-prompt a");
       await pk.waitForFunction(() => document.body.innerText.includes("No passkeys yet.") && [...document.querySelectorAll("button")].some((b) => b.textContent === "Add a passkey"), { timeout: 15000 });
@@ -5615,8 +6252,8 @@ try {
       const pkRow = withDb((d) => d.prepare("SELECT id, name FROM ba_passkey WHERE userId = ?").all(pkUser()));
       const pkAdded = withDb((d) => d.prepare("SELECT ws_id, actor_id FROM v2_audit WHERE action = 'passkey.added' AND object_id = ?").get(pkRow[0]?.id));
       check(
-        "ui (Chrome): after sign-in without a passkey /app shows the add-a-passkey prompt; it leads to /app/account (no prompt there), where Add a passkey registers a discoverable credential for rp localhost labelled with the email, lists it by name (\"not used yet\") and audits passkey.added with no workspace",
-        promptText.includes("Add a passkey to sign in with your fingerprint, face or device PIN instead of an email code.") && accountNoPrompt &&
+        "passkey prompt (ui): /app shows none at a first sign-in, and shows it to a person without a passkey who is past their first run; it leads to /app/account (no prompt there), where Add a passkey registers a discoverable credential for rp localhost labelled with the email, lists it by name (\"not used yet\") and audits passkey.added with no workspace",
+        !firstRunText.includes("Add a passkey to sign in") && promptText.includes("Add a passkey to sign in with your fingerprint, face or device PIN instead of an email code.") && accountNoPrompt &&
           creds.length === 1 && creds[0].rpId === "localhost" && creds[0].isResidentCredential && creds[0].userName === "pk@example.test" &&
           pkRow.length === 1 && pkRow[0].name === "MacBook passkey" && pkAdded?.ws_id === null && pkAdded?.actor_id === pkUser(),
         `${accountNoPrompt} ${JSON.stringify(creds.map((c) => [c.rpId, c.userName]))} ${JSON.stringify(pkRow)} ${JSON.stringify(pkAdded)}`,
@@ -5680,6 +6317,7 @@ try {
       await pkClick("Save");
       await pk.waitForFunction(() => document.body.innerText.includes("Work laptop") && !document.body.innerText.includes("MacBook passkey"), { timeout: 15000 });
       await pkClick("Delete");
+      await pkClick("Delete", "[data-confirm] button");
       await pk.waitForFunction(() => document.body.innerText.includes("No passkeys yet."), { timeout: 15000 });
       const pkGone = withDb((d) => ({
         rows: d.prepare("SELECT COUNT(*) AS n FROM ba_passkey WHERE userId = ?").get(pkUser()).n,
@@ -5709,6 +6347,7 @@ try {
       const pkInvisPatches = pkPatches.length;
       if (pkInvisRows.length) {
         await pkClick("Delete");
+        await pkClick("Delete", "[data-confirm] button");
         await pk.waitForFunction(() => document.body.innerText.includes("No passkeys yet."), { timeout: 15000 }).catch(() => undefined);
       }
       pkFailPatch = true;
@@ -5728,11 +6367,13 @@ try {
       );
       if (pkFailRows.length) {
         await pkClick("Delete");
+        await pkClick("Delete", "[data-confirm] button");
         await pk.waitForFunction(() => document.body.innerText.includes("No passkeys yet."), { timeout: 15000 }).catch(() => undefined);
       }
       // Sign out everywhere, also unpairing devices.
       await pk.evaluate(() => document.querySelector('input[name="devices"]')?.click());
-      await Promise.all([pk.waitForNavigation({ waitUntil: "networkidle0" }), pkClick("Sign out everywhere")]);
+      await pkClick("Sign out everywhere");
+      await Promise.all([pk.waitForNavigation({ waitUntil: "networkidle0" }), pkClick("Sign out everywhere", "[data-confirm] button")]);
       const soeUi = withDb((d) => ({
         sessions: d.prepare("SELECT COUNT(*) AS n FROM ba_session WHERE userId = ?").get(pkUser()).n,
         devices: d.prepare("SELECT COUNT(*) AS n FROM v2_devices WHERE user_id = ? AND revoked_reason = 'signed_out_everywhere'").get(pkUser()).n,
@@ -6047,13 +6688,13 @@ try {
         const form = await pc.evaluate(() => {
           const details = [...document.querySelectorAll("details")].filter((d) => d.querySelector("summary")?.innerText === "Examples and file paths");
           details.at(-1).open = true;
-          const anchor = [...details.at(-1).querySelectorAll("label")].find((l) => l.innerText.startsWith("File path anchors")).querySelector("textarea");
+          const anchor = [...details.at(-1).querySelectorAll("label")].find((l) => l.innerText.startsWith("File paths")).querySelector("textarea");
           anchor.dataset.anchorTest = "yes";
           return { labels: details.at(-1).innerText, fits: document.scrollingElement.scrollWidth <= innerWidth };
         });
         await pc.type("textarea[data-anchor-test]", "/private");
         await click(pc, `Save version ${gbVersion + 1}`);
-        await pc.waitForFunction(() => document.body.innerText.includes("Use up to five repo-relative patterns in File path anchors"));
+        await pc.waitForFunction(() => document.body.innerText.includes("Use up to five repo-relative patterns in File paths"));
         const retained = await pc.$eval("textarea[data-anchor-test]", (field) => field.value);
         await pc.$eval("textarea[data-anchor-test]", (field) => field.setSelectionRange(0, field.value.length));
         await pc.type("textarea[data-anchor-test]", "services/invoices/**");
@@ -6865,7 +7506,7 @@ try {
         await page.setCookie(...KV.cookie.split("; ").map((c) => ({ name: c.slice(0, c.indexOf("=")), value: c.slice(c.indexOf("=") + 1), url: BASE })));
         await page.setViewport({ width: 390, height: 844 });
         await page.goto(`${BASE}/app/w/${AK}/sessions/excerpts`, { waitUntil: "networkidle0" });
-        await page.waitForFunction(() => [...document.querySelectorAll("button")].filter((b) => b.textContent === "Read excerpt").length === 3);
+        await page.waitForFunction(() => [...document.querySelectorAll("button")].filter((b) => b.textContent === "Read text").length === 3);
         await page.evaluate((purpose) => [...document.querySelectorAll("li")].find((li) => li.innerText.includes(purpose))
           .querySelector("button").click(), excerpt.purpose);
         await page.waitForFunction(() => document.body.innerText.includes("EXCERPT-CONTENT-CANARY"));
@@ -6880,14 +7521,14 @@ try {
           const row = [...document.querySelectorAll("li")].find((li) => li.innerText.includes(purpose));
           [...(row?.querySelectorAll("button") ?? [])].find((button) => button.textContent === name)?.click();
         }, excerpt.purpose, label);
-        await clickExcerpt("Close excerpt");
+        await clickExcerpt("Close text");
         revoked = await excerptWeb(KL, "DELETE", excerpt.id);
-        await clickExcerpt("Read excerpt");
-        const accessEnded = await page.waitForFunction(() => document.body.innerText.includes("Access to this excerpt ended."), { timeout: 3000 }).then(() => true, () => false);
+        await clickExcerpt("Read text");
+        const accessEnded = await page.waitForFunction(() => document.body.innerText.includes("Access to this text ended."), { timeout: 3000 }).then(() => true, () => false);
         const stale = await page.evaluate(() => ({
           text: document.body.innerText.includes("EXCERPT-CONTENT-CANARY"),
           width: document.scrollingElement.scrollWidth,
-          readButtons: [...document.querySelectorAll("button")].filter((b) => b.textContent === "Read excerpt").length,
+          readButtons: [...document.querySelectorAll("button")].filter((b) => b.textContent === "Read text").length,
         }));
         check("LIM-2528 (Chrome 390px): a stale listing and its text disappear when access has ended",
           accessEnded && !stale.text && stale.width <= 390 && stale.readButtons === 2, JSON.stringify(stale));
@@ -7050,7 +7691,7 @@ try {
   check("LIM-2526: limit examples and repo-relative anchors survive a read and invalid paths name the field people see",
     GW.limits[0].path_anchors?.join() === "services/billing/**" && GW.limits[0].example_crossing === "I will alter the invoice route."
       && GW.limits[0].example_within === "I will leave the invoice route alone."
-      && invalidAnchor.status === 400 && invalidAnchor.json?.message?.includes("File path anchors"),
+      && invalidAnchor.status === 400 && invalidAnchor.json?.message?.includes("File paths"),
     invalidAnchor.text);
   const sig = await postNamed(DKL, AK, kSA.epoch, [
     { session_key: kSA.key, kind: "edit", at: sigAt, repo_id: "a".repeat(32), path_hash: "2".repeat(32), path: "src/sso.ts" },
@@ -7126,8 +7767,8 @@ try {
       await page.waitForFunction(() => document.querySelector("#goal-activity")?.textContent.includes("src/sso.ts"), { timeout: 15000 });
       const cardText = await page.evaluate(() => document.querySelector("#goal-activity")?.innerText ?? "");
       check(
-        "ui (Chrome): the goal page's Agent activity card shows sessions by harness, reported activity, the files and the reader's own sessions, and says counts come from bindings",
-        cardText.includes("Counts come from bindings, not from what agents wrote") && /Sessions\s+2 \(1 Claude Code, 1 Codex\)/.test(cardText) && /Reported activity, last 90 min\s+1/.test(cardText) && cardText.includes("src/login.ts") && cardText.includes("Your sessions") && errors.length === 0,
+        "ui (Chrome): the goal page's Agent activity card shows sessions by harness, reported activity, the files and the reader's own sessions, and says what the counts come from",
+        cardText.includes("Counts come from the goal each agent counts toward, not from what agents wrote") && /Agents\s+2 \(1 Claude Code, 1 Codex\)/.test(cardText) && /Reported activity, last 90 min\s+1/.test(cardText) && cardText.includes("src/login.ts") && cardText.includes("Your agents") && errors.length === 0,
         `${cardText} ${errors.join(" | ")}`,
       );
       const actClasses = await page.$$eval("#goal-activity [data-evidence-class]", (els) => els.map((e) => e.getAttribute("data-evidence-class")));
@@ -7139,8 +7780,8 @@ try {
         JSON.stringify(actLabels),
       );
       check(
-        "ui (Chrome, LIM-2455 §E2): the Agent activity card carries exactly one evidence class, \"Agent reported\", and names the files as reported (\"Files these sessions reported working on\"), never \"Files agents are working on\"",
-        JSON.stringify(actClasses) === '["agent_reported"]' && cardText.includes("Agent reported") && !cardText.includes("agent reported") && cardText.includes("Files these sessions reported working on") && !cardText.includes("Files agents are working on"),
+        "ui (Chrome, LIM-2455 §E2): the Agent activity card carries exactly one evidence class, \"Agent reported\", and names the files as reported (\"Files these agents reported working on\"), never \"Files agents are working on\"",
+        JSON.stringify(actClasses) === '["agent_reported"]' && cardText.includes("Agent reported") && !cardText.includes("agent reported") && cardText.includes("Files these agents reported working on") && !cardText.includes("Files agents are working on"),
         `${JSON.stringify(actClasses)} ${cardText.slice(0, 300)}`,
       );
       await page.goto(`${BASE}/app/w/${AK}/sessions`, { waitUntil: "networkidle0" });
@@ -7148,7 +7789,7 @@ try {
       const stopRows = await page.evaluate(() =>
         [...document.querySelectorAll("main li")]
           .filter((li) => /Resume sent|Resumed|Stop sent|Stop received|Local stop|Stop requested/.test(li.innerText))
-          .map((li) => ({ text: li.innerText.slice(0, 120), classes: [...li.querySelectorAll("[data-evidence-class]")].map((e) => e.getAttribute("data-evidence-class")) })),
+          .map((li) => ({ text: li.innerText.slice(0, 400), classes: [...li.querySelectorAll("[data-evidence-class]")].map((e) => e.getAttribute("data-evidence-class")) })),
       );
       check(
         "ui (Chrome, LIM-2455 §E2): on the Sessions tab a stop or resume status carries exactly one evidence class: \"Resume sent, not yet received\" is not observed (no receipt from the machine yet)",
@@ -7487,7 +8128,7 @@ try {
         });
         await page.setCookie({ name: n3, value: v3.join("="), url: BASE });
         const before = eventsIn("value_card_viewed").length;
-        // A short window, so the card starts below the fold: since LIM-2513 the goal page puts Change requests (and this
+        // A short window, so the card starts below the fold: since LIM-2513 the goal page puts Proposals (and this
         // card) right after the plan, above the agents and the forms, so at 900 tall it can open already in view.
         const vp0 = page.viewport();
         await page.setViewport({ ...vp0, height: 420 });
@@ -7509,19 +8150,19 @@ try {
         }
         check(
           "ui (Chrome): an approved request's card shows the accepted change, the approver, 1 of 1 shared session with the new version in context, the measured spans and the reports of others; below the fold or glanced at for 300 ms it records nothing, its top in view for a second records value_card_viewed once",
-          card.top > card.vh && /What this decision gave you/i.test(card.text) && /Who approved/i.test(card.text) && /1 of 1 shared session has it in context/.test(card.text) && /Proposal to approval/.test(card.text) && /What others said/i.test(card.text) && /Vic Two/.test(card.text) &&
+          card.top > card.vh && /What this decision gave you/i.test(card.text) && /Who approved/i.test(card.text) && /1 of 1 shared agent has it in context/.test(card.text) && /Proposal to approval/.test(card.text) && /What others said/i.test(card.text) && /Vic Two/.test(card.text) &&
             belowFold === before && seenAfter === before + 1 && errors.length === 0,
           `${JSON.stringify({ top: card.top, vh: card.vh, before, belowFold, seenAfter })} ${card.text.slice(0, 300)} ${errors.join(" | ")}`,
         );
         await page.setViewport(vp0);
-        // LIM-2513: the goal page reads plan, decisions, agents, then the forms: Change requests (with this card) comes
+        // LIM-2513: the goal page reads plan, decisions, agents, then the forms: Proposals (with this card) comes
         // before Agent activity, Agents on this goal and the New version form.
         const order = await page.evaluate((id) => {
           const y = (sel) => { const el = document.querySelector(sel); return el ? el.getBoundingClientRect().top + window.scrollY : null; };
           return { cr: y("#change-requests"), card: y(`[data-value-card="${id}"]`), activity: y("#goal-activity"), form: y("#new-version") };
         }, crP.json?.id);
         check(
-          "ui (Chrome, LIM-2513): the goal page puts Change requests and its \"What this decision gave you\" card above Agent activity and the New version form",
+          "ui (Chrome, LIM-2513): the goal page puts Proposals and its \"What this decision gave you\" card above Agent activity and the New version form",
           order.cr !== null && order.card !== null && order.activity !== null && order.cr < order.card && order.card < order.activity && (order.form === null || order.activity < order.form),
           JSON.stringify(order),
         );
@@ -7536,8 +8177,8 @@ try {
           return { text: row?.innerText ?? "", classes: [...(row?.querySelectorAll("[data-evidence-class]") ?? [])].map((e) => e.getAttribute("data-evidence-class")), apps: [...(row?.querySelectorAll("[data-value-app]") ?? [])].map((e) => e.getAttribute("data-value-app")) };
         });
         check(
-          "ui (Chrome, main #56): the launched request's value card has a \"Connected AI apps\" row with one evidence class (delivery receipt) naming the app Align sent version 2 (to the approver, who connected it: \"Claude Code (connected by you): Align sent it version 2 on <time>\"), not the app sent only version 1, and saying Align can't see what the app does next",
-          /Connected AI apps/i.test(appsRow.text) && JSON.stringify(appsRow.classes) === '["delivery_receipt"]' && JSON.stringify(appsRow.apps) === '["gr_VALUEVALUEVALUE4"]' && /Claude Code \(connected by you\): Align sent it version 2 on \S/.test(appsRow.text) && !/Codex/.test(appsRow.text) && /can.t see what the app does next/.test(appsRow.text),
+          "ui (Chrome, main #56): the launched request's value card has an \"Apps\" row with one evidence class (delivery receipt) naming the app Align sent version 2 (to the approver, who connected it: \"Claude Code (connected by you): Align sent it version 2 on <time>\"), not the app sent only version 1, and saying Align can't see what the app does next",
+          /^Apps/i.test(appsRow.text.trim()) && JSON.stringify(appsRow.classes) === '["delivery_receipt"]' && JSON.stringify(appsRow.apps) === '["gr_VALUEVALUEVALUE4"]' && /Claude Code \(connected by you\): Align sent it version 2 on \S/.test(appsRow.text) && !/Codex/.test(appsRow.text) && /can.t see what the app does next/.test(appsRow.text),
           JSON.stringify(appsRow),
         );
         // LIM-2513 (one evidence wording; Mini 0's check of PR 86): while Align has sent the launched version to an app,
@@ -7631,6 +8272,8 @@ try {
           const v1Feed = (await call("V1", "GET", `/api/v2/workspaces/${W}/goals/${GL2.id}`, { cookie: V1.cookie })).json?.goal?.version;
           await btn("Launch v2");
           await page.waitForFunction(() => [...document.querySelectorAll("button")].some((b) => b.textContent === "Confirm: Launch v2"), { timeout: 15000 });
+          // Nobody confirmed the condition: the launcher ticks that they launch with it still open.
+          await page.evaluate(() => [...document.querySelectorAll("[data-open-condition] input[type=checkbox]")].at(-1)?.click());
           await btn("Confirm: Launch v2");
           // The settled state, not the first frame that says launched: "Launched by you", the goal's own "version 2" pill,
           // and no "Loading…" (a reload in flight) anywhere on the page.
@@ -7645,8 +8288,8 @@ try {
           const afterLaunch = await textOf();
           const v2Feed = (await call("V1", "GET", `/api/v2/workspaces/${W}/goals/${GL2.id}`, { cookie: V1.cookie })).json?.goal?.version;
           check(
-            "ui (Chrome): Not yet keeps 'Approved, not yet launched' and says 'Not launched yet: you decided not yet' (the goal stays at version 1); Launch v2 makes it 'Launched v2', launched by you, and the goal is at version 2",
-            afterNotYet.includes("Approved, not yet launched") && !afterNotYet.split("\n").some((l) => l === "Not yet") && v1Feed === 1 && /Launched by you/.test(afterLaunch) && !afterLaunch.includes("Approved, not yet launched") && v2Feed === 2 && errors.length === 0,
+            "ui (Chrome): Not yet makes it 'Approved, launch put off' and says 'Not launched yet: you decided not yet' (the goal stays at version 1); Launch v2, with the tick that its condition is still open, makes it 'Launched v2', launched by you, and the goal is at version 2",
+            afterNotYet.includes("Approved, launch put off") && !afterNotYet.split("\n").some((l) => l === "Not yet") && v1Feed === 1 && /Launched by you/.test(afterLaunch) && !/Approved, (not yet launched|launch put off)/.test(afterLaunch) && v2Feed === 2 && errors.length === 0,
             `${afterNotYet.slice(0, 400)} | ${afterLaunch.slice(0, 400)} | ${v1Feed} ${v2Feed} ${errors.join(" | ")}`,
           );
           const req = await browser.newPage();
@@ -7657,12 +8300,12 @@ try {
           await req.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Confirm the condition is met")?.click());
           await req.waitForFunction(() => [...document.querySelectorAll("button")].some((b) => b.textContent === "Confirm: Confirm the condition is met"), { timeout: 15000 });
           await req.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Confirm: Confirm the condition is met")?.click());
-          await req.waitForFunction(() => document.body.innerText.includes("Acknowledged by you"), { timeout: 15000 });
+          await req.waitForFunction(() => document.body.innerText.includes("Launched with this condition still open, then confirmed by you"), { timeout: 15000 });
           const ackText = await req.evaluate(() => document.body.innerText);
           const ackRow = withDb((d) => d.prepare("SELECT acknowledged_by FROM v2_change_request_revisions WHERE change_request_id = ? AND revision = 2").get(crL.json?.id));
           check(
-            "ui (Chrome): the requester's Confirm the condition is met acknowledges it after the launch: the record reads 'Acknowledged by you' beside 'Launched v2', stored with their id; no verified wording",
-            ackText.includes("Acknowledged by you") && ackText.includes("Launched v2") && !ackText.includes("Not confirmed yet") && ackRow?.acknowledged_by === V2.id && !/verified/i.test(ackText.replaceAll("none verified", "")),
+            "ui (Chrome): the requester's Confirm the condition is met confirms it after the launch: the record reads 'Launched with this condition still open, then confirmed by you' beside 'Launched v2', stored with their id; no verified wording",
+            ackText.includes("then confirmed by you") && ackText.includes("Launched v2") && !ackText.includes("Not confirmed yet") && ackRow?.acknowledged_by === V2.id && !/verified/i.test(ackText.replaceAll("none verified", "")),
             ackText.slice(0, 600),
           );
           await req.close();
@@ -7788,8 +8431,8 @@ try {
         const still = await read(cr1.id);
         check(
           "ui (Chrome, decide): choosing Accept if… reveals only its two inputs (the condition and a note to the requester) and moves focus to the condition; reviewing with them empty moves focus to an alert and sends nothing",
-          f1.tag === "TEXTAREA" && /^Accept if \(Drew Requester acknowledges this\)/.test(f1.label) && shown.labels.length === 2 && /^Note to Drew Requester/.test(shown.labels[1]) && shown.pressed === "true" &&
-            fErr.role === "alert" && /Write the condition Drew Requester acknowledges\./.test(fErr.text) && still.json?.state === "pending" && still.json.revision === 1,
+          f1.tag === "TEXTAREA" && /^Accept if \(Drew Requester confirms this\)/.test(f1.label) && shown.labels.length === 2 && /^Note to Drew Requester/.test(shown.labels[1]) && shown.pressed === "true" &&
+            fErr.role === "alert" && /Write the condition Drew Requester confirms\./.test(fErr.text) && still.json?.state === "pending" && still.json.revision === 1,
           `${JSON.stringify(f1)} ${JSON.stringify(shown)} ${JSON.stringify(fErr)} ${still.json?.state}`,
         );
         const COND = `Roll back if errors rise ${randomBytes(3).toString("hex")}`;
@@ -7806,7 +8449,7 @@ try {
         const noWrite = (await read(cr1.id)).json;
         check(
           "ui (Chrome, decide): Review this decision moves focus to the confirmation heading, shows the condition and that Align re-reads before sending; Back keeps what was typed; nothing is sent before Confirm",
-          fC.tag === "H3" && /^Accept if…: Cut checkout latency/.test(fC.text) && conf.includes(COND) && /Align reads the request again before sending/.test(conf) && kept[0] === COND && noWrite?.revision === 1 && noWrite.state === "pending",
+          fC.tag === "H3" && /^Accept if…: Cut checkout latency/.test(fC.text) && conf.includes(COND) && /Align reads the proposal again before sending/.test(conf) && kept[0] === COND && noWrite?.revision === 1 && noWrite.state === "pending",
           `${JSON.stringify(fC)} ${conf.slice(0, 700)} ${JSON.stringify(kept)}`,
         );
         await press(po, cr1.id, "Review this decision");
@@ -7816,7 +8459,7 @@ try {
           .waitForFunction(
             (sel, cond) => {
               const t = document.querySelector(sel)?.innerText ?? "";
-              return /Recorded: you accepted it if Drew Requester acknowledges your condition/.test(t) && t.includes(`Accept if: ${cond}`) && t.includes("Not confirmed yet");
+              return /Recorded: you accepted it if Drew Requester confirms your condition/.test(t) && t.includes(`Accept if: ${cond}`) && t.includes("Not confirmed yet");
             },
             { timeout: 15000 },
             card(cr1.id),
@@ -7870,9 +8513,9 @@ try {
         const recText = await po.$eval(card(cr1.id), (e) => e.innerText);
         const lateAccept = await da(DR, "POST", `${crs}/${cr1.id}/accept_counter`, { revision: 2 });
         check(
-          "ui (Chrome, decide, #49): the approver declines the countered request with a typed reason (focus on \"Why you're declining\"; confirmation says goal stays at version 1); it is rejected by them with that reason, the record says \"Recorded: you declined this request\" and \"Declined by you\" (never \"rejected\"), and late accept_counter gets 409 wrong_state",
+          "ui (Chrome, decide, #49): the approver declines the countered request with a typed reason (focus on \"Why you're declining\"; confirmation says goal stays at version 1); it is rejected by them with that reason, the record says \"Recorded: you declined this proposal\" and \"Declined by you\" (never \"rejected\"), and late accept_counter gets 409 wrong_state",
           fD.tag === "TEXTAREA" && /^Why you're declining/.test(fD.label) && !/rejected/i.test(confD + recText) && /The goal stays at version 1\./.test(confD) &&
-            declined?.state === "rejected" && declined.rejected_by?.id === DO.id && declined.rejection_reason === "We will revisit after the freeze" && /Recorded: you declined this request/.test(recText) && /Declined by you/.test(recText) &&
+            declined?.state === "rejected" && declined.rejected_by?.id === DO.id && declined.rejection_reason === "We will revisit after the freeze" && /Recorded: you declined this proposal/.test(recText) && /Declined by you/.test(recText) &&
             lateAccept.status === 409 && lateAccept.json?.error === "wrong_state",
           `${JSON.stringify(fD)} ${confD.slice(0, 300)} ${JSON.stringify(declined)?.slice(0, 300)} ${recText.slice(0, 300)} ${lateAccept.text}`,
         );
@@ -7900,8 +8543,8 @@ try {
         const after2 = (await read(cr2.id)).json;
         const rejectedRows = withDb((d) => d.prepare("SELECT COUNT(*) AS n FROM v2_audit WHERE action = 'change_request.rejected' AND object_id = ?").get(cr2.id).n);
         check(
-          "ui (Chrome 390x844, decide): approved now and proposed stack and the confirmation fits with no sideways scroll; a request withdrawn after it was opened is read again before sending: nothing is recorded (still withdrawn, no rejection audited) and a focused alert says, in the server's words for that state (W2), \"Not recorded. This request was withdrawn by Drew Requester, so nothing changes. Nothing was sent.\"",
-          stacked && phoneWide && fS.role === "alert" && /^Not recorded\. This request was withdrawn by Drew Requester, so nothing changes\. Nothing was sent\. Read it again and decide again\./.test(fS.text) && after2?.state === "withdrawn" && rejectedRows === 0 && errors.length === 0,
+          "ui (Chrome 390x844, decide): approved now and proposed stack and the confirmation fits with no sideways scroll; a request withdrawn after it was opened is read again before sending: nothing is recorded (still withdrawn, no rejection audited) and a focused alert says, in the server's words for that state (W2), \"Not recorded. This proposal was withdrawn by Drew Requester, so nothing changes. Nothing was sent.\"",
+          stacked && phoneWide && fS.role === "alert" && /^Not recorded\. This proposal was withdrawn by Drew Requester, so nothing changes\. Nothing was sent\. Read it again and decide again\./.test(fS.text) && after2?.state === "withdrawn" && rejectedRows === 0 && errors.length === 0,
           `${stacked} ${phoneWide} ${JSON.stringify(fS)} ${after2?.state} ${rejectedRows} ${errors.join(" | ")}`,
         );
 
@@ -8100,6 +8743,286 @@ try {
     } else check("ui (Chrome) available for the first-run card", false, `no Chrome at ${CHROME}`);
   }
   // ==== end port:first-run ====
+
+  // ==== port:first-steps ====
+  // From a goal to an agent that has it: the next step after a first goal, on the goal's card and on Home, follows what
+  // Align knows (no computer; one without this workspace; one with it; a shared session) and, in the sample, the change
+  // that waits. Around it: the login lines, the link from align login, the passkey prompt, the sign-in page and a local
+  // install's invite card. NO owns NW and then has the sample too; NT owns one workspace.
+  {
+    const nUsers = {};
+    for (const [who, name] of [
+      ["NO", "Nell Owner"],
+      ["NT", "Nico Two"],
+    ])
+      nUsers[who] = await signUp(who, name, `${who.toLowerCase()}@first-steps.example.test`);
+    const { NO, NT } = nUsers;
+    const made = async (u, name) => (await call(u.who, "POST", "/api/v2/workspaces", { cookie: u.cookie, body: { name } })).json?.id;
+    // The add-a-passkey prompt, as the API reports it and as the pages at localhost show it.
+    const prompted = async (u, cookie = u.cookie) => [
+      (await call(u.who, "GET", "/api/v2/account/passkeys", { cookie })).json?.prompt,
+      (await rawGet("/app", { host: `localhost:${PORT}`, cookie })).text.includes("Add a passkey to sign in with your fingerprint"),
+    ];
+    const promptNew = await prompted(NO);
+    const NW = await made(NO, "Nell's bakery");
+    await made(NT, "Nico's studio");
+    const promptMade = await prompted(NO);
+    const ntAgain = cookieOf((await call("NT", "POST", "/api/v2/auth/sign-in/email", { headers: { origin: BASE }, body: { email: NT.email, password: "pw-NT-123456" } })).setCookies);
+    const promptAgain = await prompted(NT, ntAgain);
+
+    const give = (dev, w) => withDb((d) => d.prepare("INSERT INTO v2_device_grants (device_id, ws_id) VALUES (?, ?)").run(dev.id, w));
+    const share = async (dev, w, native, goalId) => {
+      const key = sessionKey(dev, w, "claude-code", native);
+      const at = new Date().toISOString();
+      await call("NO", "PUT", `/api/v2/workspaces/${w}/sessions/${key}`, { bearer: dev.access, body: { harness: "claude-code", repo_key: repoKey(dev, w, "/src/shop"), started_at: at, title: null } });
+      await call("NO", "POST", `/api/v2/workspaces/${w}/sessions/${key}/epochs`, { bearer: dev.access, body: { epoch_id: epochId(), goal_id: goalId, starts_at: at, cause: "manual", root_turn: null } });
+      return key;
+    };
+
+    if (existsSync(CHROME)) {
+      const { SAMPLE_UPDATE_NOTE, NORTHSTAR_SECURITY_GOAL } = await import(pathToFileURL(path.join(ROOT, "lib/v2/sample-data.ts")).href);
+      const browser = await openBrowserSession();
+      try {
+        const errors = [];
+        const pageAs = async (u) => {
+          const page = await (await browser.createBrowserContext()).newPage();
+          page.on("pageerror", (e) => errors.push(e.message));
+          await page.setViewport({ width: 1280, height: 900 });
+          if (u) await page.setCookie(...u.cookie.split("; ").map((c) => ({ name: c.slice(0, c.indexOf("=")), value: c.slice(c.indexOf("=") + 1), url: BASE })));
+          return page;
+        };
+        const mainText = (page) => page.evaluate(() => (document.querySelector("main")?.innerText ?? "").replace(/\s+/g, " "));
+        /** Presses the button or link whose name matches once it is there; without one the check after it fails. */
+        const press = (page, label, root = "body") =>
+          page
+            .waitForFunction(
+              (r, l) => {
+                const hit = [...(document.querySelector(r)?.querySelectorAll("button, a") ?? [])].find((b) => !b.disabled && new RegExp(l).test(b.textContent.trim()));
+                hit?.click();
+                return !!hit;
+              },
+              { timeout: 15000 },
+              root,
+              label.source,
+            )
+            .catch(() => undefined);
+        const pn = await pageAs(NO);
+
+        // -- the login lines --
+        const login = `align login --server '${BASE}'`;
+        await pn.goto(`${BASE}/app`, { waitUntil: "networkidle0" });
+        const listText = await mainText(pn);
+        await pn.goto(`${BASE}/app/devices`, { waitUntil: "networkidle0" });
+        const devicesText = await mainText(pn);
+        await pn.goto(`${BASE}/app/device?code=BCDF-GHJK`, { waitUntil: "networkidle0" });
+        const noneWaits = await pn.waitForSelector('main [role="alert"]', { timeout: 15000 }).then((e) => e.evaluate((x) => x.innerText)).catch(() => "");
+        check(
+          "login lines (ui): the workspace list, an empty Devices page and the device page for a code nobody waits for name this server in the command that pairs a computer, never a bare align login (it goes to the hosted sandbox, or to the server the computer used last)",
+          [listText, devicesText].every((t) => t.includes(login) && !/align login(?! --server)/.test(t)) && noneWaits === `No device is waiting for that code. Check it, or run ${login} again.`,
+          `${listText.slice(0, 500)} | ${devicesText.slice(0, 300)} | ${noneWaits}`,
+        );
+
+        // -- the next step after a goal --
+        const step = async (kind, page = pn) => {
+          await page.waitForSelector(`[data-share-step="${kind}"]`, { timeout: 15000 }).catch(() => undefined);
+          return page.evaluate(() => {
+            const s = document.querySelector("[data-share-step]");
+            const box = s?.querySelector("[data-first-run-line]");
+            return s ? { kind: s.getAttribute("data-share-step"), line: box?.textContent ?? null, hidden: box ? box.scrollHeight - box.clientHeight : null, text: s.innerText.replace(/\s+/g, " "), devices: !!s.querySelector('a[href="/app/devices"]') } : null;
+          });
+        };
+        await pn.goto(`${BASE}/app/w/${NW}/goals?first=1`, { waitUntil: "networkidle0" });
+        await pn.waitForFunction(() => document.body.innerText.includes("New goal"), { timeout: 15000 });
+        await pn.type("main form input:not([aria-label])", "Sell $5 loaves");
+        await pn.type('#new-goal input[name="measure"]', "Loaves sold");
+        await press(pn, /^Create goal$/);
+        const onCard = await step("first");
+        await pn.evaluate(() => {
+          navigator.clipboard.writeText = async (text) => void (window.__copied = text);
+        });
+        await press(pn, /^Copy$/, "[data-goal-created]");
+        const copied = await pn.evaluate(() => window.__copied ?? null);
+        await pn.goto(`${BASE}/app/w/${NW}`, { waitUntil: "networkidle0" });
+        const onHome = await step("first");
+        await press(pn, /^Connect another AI app$/);
+        const other = await pn.$eval('[data-first-run-path="connect"]', (e) => e.innerText).catch(() => "");
+        // The same Home on a phone, of a server on another computer: only the address the card is given is made up.
+        const ph = await pageAs(NO);
+        await ph.setViewport({ width: 320, height: 800 });
+        await ph.setRequestInterception(true);
+        ph.on("request", (r) => void (r.url().endsWith(`/workspaces/${NW}/apps`) ? r.respond({ contentType: "application/json", body: JSON.stringify({ url: "https://align.example.test/api/mcp", apps: [] }) }) : r.continue()));
+        await ph.goto(`${BASE}/app/w/${NW}`, { waitUntil: "networkidle0" });
+        const hosted = await step("first", ph);
+        await pn.evaluate(() => void (window.__sameLoad = true));
+        const laptop = { ...newDeviceKeys(), ...insertDevice(NO.id, "Nell's laptop") };
+        const elsewhere = await step("needs-workspace");
+        give(laptop, NW);
+        const paired = await step("paired");
+        const hostedPaired = await step("paired", ph);
+        await ph.close();
+        const loaves = (await call("NO", "GET", `/api/v2/workspaces/${NW}/goals`, { cookie: NO.cookie })).json?.goals?.[0];
+        await share(laptop, NW, "bakery", loaves?.id);
+        // A share is two requests, the session and then its goal, so Home may first name the session alone.
+        await pn.waitForFunction(() => /Its agent has version/.test(document.querySelector("[data-first-run-session]")?.innerText ?? ""), { timeout: 15000 }).catch(() => undefined);
+        const after = await pn.evaluate(() => ({ now: document.querySelector("[data-first-run-session]")?.innerText.replace(/\s+/g, " ") ?? null, card: !!document.querySelector("[data-first-run]"), sameLoad: window.__sameLoad === true }));
+        const PATHS = 'PATH="$PATH:$HOME/.local/bin"';
+        const toward = "align share --dir --workspace 'Nell'\\''s bakery' --goal 'Sell $5 loaves'";
+        const first = `${PATHS} && ${login} && align install && ${toward}`;
+        check(
+          "next step after a goal (ui): a workspace's first goal and Home both show one command, ready to paste (this server, the workspace, the goal, quoted for a shell), and Copy takes it; the second way, for other AI apps, says what to do when the terminal doesn't find claude",
+          onCard?.line === first && copied === first && onHome?.line === first && onHome.text.includes("It opens with “Sell $5 loaves”") && /claude mcp add/.test(other) && other.includes("“command not found: claude”"),
+          `${JSON.stringify(onCard)?.slice(0, 500)} copied=${copied} ${JSON.stringify(onHome)?.slice(0, 300)} | ${other.slice(0, 300)}`,
+        );
+        const elsewhereWords = "On another computer, connect that one first: the Apps tab has the command.";
+        check(
+          "next step after a goal (ui): the command of a server on another computer also installs align where it is missing, and the card then says that it needs Node 24 or later; how to connect another computer is said there and not on a local install, which no other computer reaches; at 320 px the whole command shows; the question about commits is one the terminal may ask",
+          !!hosted?.line?.includes("npm install --global") && hosted.text.includes("It needs Node 24 or later, and installs the align command if this computer doesn't have it.") && hosted.hidden === 0 &&
+            !onHome?.line?.includes("npm install") && !onHome?.text.includes("Node 24") && !!hostedPaired?.text.includes(elsewhereWords) && !hostedPaired.text.includes("Node 24") && !paired?.text.includes("On another computer") &&
+            !!onHome?.text.includes("Answer y. It may also ask about recording commits: either answer is fine."),
+          `hidden at 320 px: ${hosted?.hidden} | ${JSON.stringify(hosted)?.slice(0, 1500)} | ${JSON.stringify(hostedPaired)?.slice(0, 900)} | ${JSON.stringify(paired)?.slice(0, 900)}`,
+        );
+        check(
+          "next step after a goal (ui): without a reload Home then follows the person's computer and sessions: a paired computer that lacks the workspace is named with a link to give it, one that has it gets the share alone (pairing it again would end its sharing), and a shared session takes the card's place, named with its computer, its goal and the version its agent has",
+          elsewhere?.text.includes("Nell's laptop is connected to Align but can't use this workspace yet.") && elsewhere.devices && elsewhere.line === `${PATHS} && ${toward}` &&
+            paired?.text.includes("Nell's laptop is connected, and no session is shared here yet.") && paired.line === `${PATHS} && ${toward}` &&
+            after.now === "Shared now: Claude Code session on Nell's laptop, toward “Sell $5 loaves”. Its agent has version 1, the newest." && !after.card && after.sameLoad,
+          `${JSON.stringify(elsewhere)?.slice(0, 500)} ${JSON.stringify(paired)?.slice(0, 400)} ${JSON.stringify(after)}`,
+        );
+        const promptShared = await prompted(NO);
+        check(
+          "passkey prompt: it waits until the person is past their first run: none at a first sign-in, also once that made a workspace; a shared session brings it, and so does the next sign-in (GET /api/v2/account/passkeys and /app at localhost)",
+          JSON.stringify([promptNew, promptMade, promptShared, promptAgain]) === "[[false,false],[false,false],[true,true],[true,true]]",
+          JSON.stringify({ promptNew, promptMade, promptShared, promptAgain }),
+        );
+
+        // -- the sample's one lesson: a change people approve reaches a running session --
+        const SW = (await call("NO", "POST", "/api/v2/workspaces/sample", { cookie: NO.cookie, body: {} })).json?.id;
+        give(laptop, SW);
+        const sampleGoals = (await call("NO", "GET", `/api/v2/workspaces/${SW}/goals`, { cookie: NO.cookie })).json?.goals ?? [];
+        const security = sampleGoals.find((g) => g.title === NORTHSTAR_SECURITY_GOAL.title);
+        await pn.goto(`${BASE}/app/w/${SW}`, { waitUntil: "networkidle0" });
+        // The card's last step is about the goal that is chosen: one change waits, on the security goal.
+        const LAST = "Approve and launch the change that waits below: the running session gets the new version.";
+        const onSecurity = await step("paired");
+        await pn.select('[data-share-step] select', sampleGoals.find((g) => g.id !== security?.id)?.id ?? "");
+        const onOther = await step("paired");
+        const running = await share(laptop, SW, "sample", security?.id);
+        const sampleSays = (state) =>
+          pn
+            .waitForSelector(`[data-sample-next="${state}"]`, { timeout: 15000 })
+            .then(() => pn.$eval("[data-sample-next]", (e) => e.innerText.replace(/\s+/g, " ")))
+            .catch(() => null);
+        const waits = await sampleSays("waiting");
+        await press(pn, /^Review$/, '[data-needs="list"]');
+        for (const label of [/^Approve and launch$/, /^Review this decision$/, /^Confirm/]) await press(pn, label);
+        const launched = await sampleSays("launched");
+        const receipts = [];
+        // The newest version reaches the session. The page's live updates start a moment after its own reads, sooner than
+        // a person types in the session.
+        const arrives = async (session) => {
+          await pn.waitForSelector('[data-live-status="live"]', { timeout: 15000 }).catch(() => undefined);
+          const sent = (await call("NO", "GET", "/api/v2/directives", { bearer: laptop.access })).json?.directives?.filter((d) => d.kind === "goal_version").at(-1)?.id;
+          for (const state of ["received", "applied"]) receipts.push((await call("NO", "POST", `/api/v2/directives/${sent}/receipts`, { bearer: laptop.access, body: { session_key: session, state, at: new Date().toISOString() } })).status);
+        };
+        await arrives(running);
+        const reached = await sampleSays("reached");
+        check(
+          "sample (ui): with a session shared toward the sample's goal, its Home names the presses that approve the change that waits and quotes the line the session gets; those presses, in that order, launch it; Home then says to ask the session, and once its agent has the new version, that it has it",
+          !!waits?.includes(`press Review on “${NORTHSTAR_SECURITY_GOAL.title}”, then Approve and launch, Review this decision and Confirm.`) && waits.includes(SAMPLE_UPDATE_NOTE) &&
+            !!launched?.includes("The goal is at version 2 now.") && launched.includes(SAMPLE_UPDATE_NOTE) && receipts.join() === "200,200" && !!reached?.startsWith("The running session has the new plan") && errors.length === 0 &&
+            !!onSecurity?.text.includes(LAST) && !!onOther && !onOther.text.includes(LAST),
+          `${waits} | ${launched} | ${receipts} | ${reached} | ${errors.join(" | ")} | ${JSON.stringify(onSecurity)} ${JSON.stringify(onOther)}`,
+        );
+        // The other order: the change is launched, then a session starts with it. Nothing reached that one while it ran,
+        // and no change waits, so Home leads to an edit of the goal; doing what it says is what brings it a new version.
+        const later = await share(laptop, SW, "later", security?.id);
+        const newest = await sampleSays("newest");
+        const edit = await pn.$eval("[data-sample-next] a", (a) => a.getAttribute("href")).catch(() => null);
+        const noQuote = await pn.$("[data-sample-next] code").then((e) => !e);
+        await pn.goto(`${BASE}${edit}`, { waitUntil: "networkidle0" });
+        await pn.type('#new-version input[aria-label="Measure 1"]', " (counted weekly)").catch(() => undefined);
+        await press(pn, /^Save version 3$/);
+        await pn.waitForFunction(() => /version 3/.test(document.querySelector("main")?.innerText ?? ""), { timeout: 15000 }).catch(() => undefined);
+        await pn.goto(`${BASE}/app/w/${SW}`, { waitUntil: "networkidle0" });
+        const saved = await sampleSays("launched");
+        await arrives(later);
+        const laterReached = await sampleSays("reached");
+        check(
+          "sample (ui): for a session that started after the change was launched, Home says that it opened with version 2, the newest, never that the running session got it; it leads to the goal's edit form, quotes no line it can't know, and after that edit says to ask the session and then that it has the new version",
+          !!newest?.includes(`This session opened with version 2, the newest. Open ${NORTHSTAR_SECURITY_GOAL.title}, change a measure and press Save version 3.`) && noQuote && edit === `/app/w/${SW}/goals/${security?.id}#new-version` &&
+            !!saved?.includes("The goal is at version 3 now.") && !saved.includes("[Align]") && !!laterReached?.startsWith("The running session has the new plan"),
+          `${newest} | ${edit} ${noQuote} | ${saved} | ${receipts} | ${laterReached}`,
+        );
+
+        // -- the link align login prints --
+        const only = insertPairing("Nico's laptop");
+        const several = insertPairing("Nell's desktop");
+        const pairing = (code) => withDb((d) => d.prepare("SELECT state FROM v2_device_requests WHERE user_code = ?").get(code)?.state);
+        const linked = async (page, code) => {
+          await page.goto(`${BASE}/app/device?code=${code}`, { waitUntil: "networkidle0" });
+          await page.waitForSelector('main input[type="checkbox"]', { timeout: 15000 }).catch(() => undefined);
+          return page.evaluate(() => ({ text: document.querySelector("main")?.innerText ?? "", ticks: [...document.querySelectorAll('main input[type="checkbox"]')].map((b) => b.checked).join(), approve: [...document.querySelectorAll("main button")].some((b) => b.textContent === "Approve" && !b.disabled) }));
+        };
+        const pt = await pageAs(NT);
+        const one = await linked(pt, only.userCode);
+        const two = await linked(pn, several.userCode);
+        const undecided = [pairing(only.userCode), pairing(several.userCode)].join();
+        if (one.approve) await press(pt, /^Approve$/, "main");
+        await pt.waitForFunction(() => /Nico's laptop is connected/.test(document.body.innerText), { timeout: 15000 }).catch(() => undefined);
+        check(
+          "device page (ui): a code in the link is looked up as the page opens: the device shows without a press, a person's only workspace is ticked and none of two is; nothing is approved until Approve, one press here",
+          one.text.includes("Nico's laptop") && one.ticks === "true" && one.approve && two.text.includes("Nell's desktop") && two.ticks === "false,false" && !two.approve && undecided === "pending,pending" && pairing(only.userCode) === "approved",
+          `${JSON.stringify(one)} ${JSON.stringify(two)} ${undecided} ${pairing(only.userCode)}`,
+        );
+
+        // -- the sign-in page at 127.0.0.1 --
+        const pa = await pageAs(null);
+        await pa.goto(`${BASE}/app/sign-in?next=%2Fapp%2Fdevices&email=nell%40example.test&code=123456`, { waitUntil: "networkidle0" });
+        const elsewhereLink = await pa.evaluate(() => {
+          const a = [...document.querySelectorAll("main a, a")].find((x) => x.href.startsWith("http://localhost:"));
+          return a ? { href: a.href, afterForm: !!(document.querySelector("#email-code").compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING), says: a.parentElement.textContent } : null;
+        });
+        check(
+          "sign-in page (ui): at 127.0.0.1 the note about passkeys stands after the form, says that signing in at localhost is separate, and its link takes the email, the code and where to go next along",
+          elsewhereLink?.afterForm === true && elsewhereLink.href === `http://localhost:${PORT}/app/sign-in?next=%2Fapp%2Fdevices&email=nell%40example.test&code=123456` && elsewhereLink.says.includes("You would sign in there separately."),
+          JSON.stringify(elsewhereLink),
+        );
+
+        // -- an invite link opened signed out --
+        await pa.goto(`${BASE}/app/invite/not-a-real-token-0123456789`, { waitUntil: "networkidle0" });
+        const invitedPage = { url: pa.url(), says: await mainText(pa) };
+        await pa.goto(`${BASE}/app/sign-in`, { waitUntil: "networkidle0" });
+        const plainPage = await mainText(pa);
+        check(
+          "sign-in page (ui): someone who opens an invite link signed out reads that it is an invite and which address to sign in with, and comes back to the invite afterwards; the plain page doesn't say so",
+          invitedPage.url.endsWith("/app/sign-in?next=%2Fapp%2Finvite%2Fnot-a-real-token-0123456789") &&
+            invitedPage.says.includes("This link is an invite to a workspace on Align. Sign in with the email address the invite was made for.") &&
+            !invitedPage.says.includes("Sign in as yourself") && !plainPage.includes("invite") && plainPage.includes("Sign in as yourself"),
+          JSON.stringify([invitedPage, plainPage.slice(0, 200)]),
+        );
+
+        // -- inviting from a local install --
+        await pn.goto(`${BASE}/app/w/${NW}/people`, { waitUntil: "networkidle0" });
+        const card = await pn.$eval("[data-invite-local]", (e) => ({ text: e.innerText, href: e.querySelector("a")?.href })).catch(() => null);
+        await pn.type('main input[type="email"]', "friend@example.test");
+        await press(pn, /^Create invite link$/);
+        await pn.waitForFunction(() => document.body.innerText.includes("/app/invite/"), { timeout: 15000 }).catch(() => undefined);
+        const invited = await mainText(pn);
+        check(
+          "invite card (ui): on a local install it says that nobody can open the link on another computer, and links to the README's \"With your team\"; the link made is called one that opens only on this computer, never one to send",
+          !!card?.text.includes("This Align runs only on this computer, so nobody can open an invite link on another one.") && card.href === "https://github.com/liminalworksinc/align#with-your-team" && /^### With your team$/m.test(readFileSync(path.join(ROOT, "README.md"), "utf8")) &&
+            invited.includes("This link opens only on this computer. It works once, for that email address, for 7 days:") && !invited.includes("Send this link to them yourself"),
+          `${JSON.stringify(card)} ${invited.slice(0, 600)}`,
+        );
+        check("first steps (ui): no page error", errors.length === 0, errors.slice(0, 3).join(" | "));
+      } catch (e) {
+        check("first steps (ui) run", false, e?.stack ?? e);
+      } finally {
+        await browser.close();
+      }
+    } else check("ui (Chrome) available for the first steps", false, `no Chrome at ${CHROME}`);
+  }
+  // ==== end port:first-steps ====
 
   // ==== req:requests ====
   // Requests and goal holds (REQ-001), on a workspace of their own: QO owns it; team Core has a lead (QL) and a member
@@ -8340,7 +9263,7 @@ try {
     const hStale = await put(QL, { reason: "Pause for the incident" });
     ageSession(QL.cookie, 0);
     const hBefore = (await qDirs(DQM)).next_cursor;
-    const QREASON = `Pause for the incident REQ-REASON-${randomBytes(3).toString("hex")}`;
+    const QREASON = `Pause for the incident REQ-REASON-${randomBytes(3).toString("hex")}.`;
     const h1 = await put(QL, { reason: QREASON });
     const h2 = await put(QL, { reason: "again" });
     const hDirs = (await qDirs(DQM, hBefore)).directives;
@@ -8417,16 +9340,16 @@ try {
           JSON.stringify(ui.answers),
         );
         check(
-          "ui (Chrome): the goal page shows the hold banner with who (\"You paused them\" to the person who did, c9 W3) and why, and the Agents on this goal card: Release, Send a request (Replan, Checkpoint, Switch goal), and each request with its sender, quoted note and per-session pills (declined, accepted by the developer)",
-          /All agents on this goal are on hold/.test(ui.banner) && ui.banner.includes("You paused them") && !ui.banner.includes("Quill Lead") && ui.banner.includes(QREASON) && /Agents on this goal/.test(ui.card) && /Release/.test(ui.card) && /Send a request/.test(ui.card) &&
+          "ui (Chrome): the goal page shows the hold banner with who (\"You put its agents on hold\" to the person who did, c9 W3), why and Release, and the Agents on this goal card: Send a request (Replan, Checkpoint, Switch goal), and each request with its sender, quoted note and per-session pills (declined, accepted by the developer)",
+          /^On hold\. You put its agents on hold, /.test(ui.banner) && !ui.banner.includes("Quill Lead") && ui.banner.includes(QREASON) && /\nRelease\n/.test(ui.banner) && /Agents on this goal/.test(ui.card) && /Send a request/.test(ui.card) &&
             JSON.stringify(ui.radios) === JSON.stringify(["replan", "checkpoint", "switch_goal"]) && /Checkpoint/.test(ui.cp) && ui.cp.includes(QNOTE) && /declined/.test(ui.cp) && /accepted by the developer/.test(ui.cp) && errors.length === 0,
           `${JSON.stringify(ui).slice(0, 600)} ${errors.join(" | ")}`,
         );
         check(
-          "c13 recent sign-in (E2E-AGENT cycle 13, section 5): beside Release the goal page says before the press that releasing needs a sign-in from the last 15 minutes, and that with an older one Align asks to sign in again and comes back here to press Release again (holding says the same beside its button)",
+          "c13 recent sign-in (E2E-AGENT cycle 13, section 5): beside Release the goal page says before the press that releasing needs a sign-in from the last 15 minutes, and that with an older one Align asks to sign in again and brings the person back (holding says the same beside its button)",
           (await page.evaluate(() => document.querySelector("[data-hold-hint]")?.innerText ?? "")) ===
-            "Releasing needs a sign-in from the last 15 minutes: with an older one, Align asks you to sign in again and brings you back here to press Release again.",
-          await page.evaluate(() => document.querySelector("#agents-on-goal")?.innerText ?? ""),
+            "Release needs a sign-in from the last 15 minutes. With an older one Align asks you to sign in again and brings you back here.",
+          ui.banner,
         );
         await page.click('input[name="request-type"][value="replan"]');
         await page.type("#send-request textarea", "From the browser");
@@ -8441,7 +9364,8 @@ try {
         await page.goto(`${BASE}/app/w/${QW}/sessions`, { waitUntil: "networkidle0" });
         await page.waitForSelector("[data-hold-banner]", { timeout: 15000 });
         const sBanner = await page.$eval("[data-hold-banner]", (el) => el.innerText);
-        check("ui (Chrome): the Goals tab marks the held goal; the Sessions tab shows the hold banner naming the goal", sBanner.includes('"Ship the scheduler"') && errors.length === 0, `${sBanner} ${errors.join(" | ")}`);
+        check("ui (Chrome): a hold's reason that already ends with a full stop is followed by no second one in the banner", [ui.banner, sBanner].every((b) => b.includes(`Reason: ${QREASON}`) && !b.includes(`${QREASON}.`)), `${ui.banner} | ${sBanner}`);
+        check("ui (Chrome): the Goals tab marks the held goal; the Agents page shows the hold banner naming the goal", sBanner.includes("On hold: “Ship the scheduler”.") && errors.length === 0, `${sBanner} ${errors.join(" | ")}`);
       } catch (e) {
         check("ui (Chrome) requests and holds run", false, e?.stack ?? e);
       } finally {
@@ -8802,13 +9726,13 @@ try {
         await filterTo(pl, "Waiting on others");
         await pl.waitForFunction(() => [...document.querySelectorAll('[data-needs="list"] li')].some((e) => e.innerText.includes("Needs an update")), { timeout: 15000 }).catch(() => undefined);
         const lOthers = await needRows(pl);
-        // The ask's words moved off Home: its row opens the Asks tab, which quotes them.
+        // The row quotes the ask, and opens the Asks tab, which quotes it too.
         await pl.goto(`${BASE}/app/w/${HW}/asks`, { waitUntil: "networkidle0" });
         await pl.waitForFunction(() => document.body.innerText.includes("“Home: write the runbook”"), { timeout: 15000 }).catch(() => undefined);
         const lAsks = await pl.evaluate(() => document.body.innerText);
         check(
-          "ui (Chrome, LIM-2472): the lead's Home lists the ask waiting on them (a Team ask row, \"Compliance asked Core\", opening the Asks tab, which quotes the text) and, under the Waiting on others filter, the change request needing an update from Hedy Member; with no app of their own, the compact first-run panel",
-          lRows.some((r) => /Team ask/.test(r.text) && /Compliance asked Core/.test(r.text) && r.href === `/app/w/${HW}/asks`) && lAsks.includes("“Home: write the runbook”") &&
+          "ui (Chrome, LIM-2472): the lead's Home lists the ask waiting on them (an Ask row, \"Compliance asked Core\" with the ask's own words, opening the Asks tab) and, under the Waiting on others filter, the change request needing an update from Hedy Member; with no app of their own, the compact first-run panel",
+          lRows.some((r) => /^Ask\n/i.test(r.text) && /Compliance asked Core/.test(r.text) && r.text.includes("“Home: write the runbook”") && r.href === `/app/w/${HW}/asks`) && lAsks.includes("“Home: write the runbook”") &&
             lOthers.some((r) => /Ship the audit log \(v2\)/.test(r.text) && /Needs an update/.test(r.text) && /Waiting on Hedy Member/.test(r.text)) && lFirst.kind === "compact" && /Connect your agent/.test(lFirst.text) && errors.length === 0,
           `${JSON.stringify(lRows)} | ${JSON.stringify(lOthers)} | ${JSON.stringify(lFirst)} ${errors.join(" | ")}`,
         );
@@ -8861,7 +9785,7 @@ try {
         await page.waitForFunction(() => [...document.querySelectorAll('[data-needs="list"] li')].some((e) => e.innerText.includes("Approved, not yet launched")), { timeout: 15000 });
         const hx = await page.$$eval('[data-needs="list"] li', (els) => els.map((e) => e.innerText).find((t) => t.includes("Approved, not yet launched")) ?? "");
         const hxPage = await page.evaluate(() => document.body.innerText);
-        check("ui (Chrome, LIM-2472): the launcher's Home lists the approved change as \"Approved, not yet launched\", approved by them, with Launch v2 as its action; nothing says what agents are on", /Hedy Member's request, approved by you/.test(hx) && /Launch v2/.test(hx) && !/agents are still on/.test(hxPage), hx.slice(0, 400));
+        check("ui (Chrome, LIM-2472): the launcher's Home lists the approved change as \"Approved, not yet launched\", approved by them, with Launch v2 as its action; nothing says what agents are on", /Hedy Member's proposal, approved by you/.test(hx) && /Launch v2/.test(hx) && !/agents are still on/.test(hxPage), hx.slice(0, 400));
       } catch (e) {
         check("ui (Chrome) home launch run", false, e?.stack ?? e);
       } finally {
@@ -8911,7 +9835,7 @@ try {
         const dvGoal = await page.evaluate((id) => document.querySelector(`[data-cr="${id}"]`)?.innerText ?? "", crD.json?.id);
         check(
           "ui (Chrome, main #53, LIM-2472): the requester's unseen decline returns under Needs you; its review names the decider, reason and next step, and its goal page retains the reason; it fits 390 px",
-          inNeeds && dv.status === "declined" && /Declined/.test(dv.text) && /Declined by Hank Other: “Home: not this quarter”/.test(dv.text) && /Hank Other declined your request/.test(dvReview) && /Home: not this quarter/.test(dvReview) && /A declined request is closed/.test(dvReview) && /Open the goal to propose again/.test(dvReview) && /Home: not this quarter/.test(dvGoal) && dv.sw <= dv.W && errors.length === 0,
+          inNeeds && dv.status === "declined" && /Declined/.test(dv.text) && /Declined by Hank Other: “Home: not this quarter”/.test(dv.text) && /Hank Other declined your proposal/.test(dvReview) && /Home: not this quarter/.test(dvReview) && /A declined proposal is closed/.test(dvReview) && /Propose again/.test(dvReview) && /Home: not this quarter/.test(dvGoal) && dv.sw <= dv.W && errors.length === 0,
           `${inNeeds} ${JSON.stringify(dv)} | ${dvReview.slice(0, 300).replace(/\n/g, " / ")} | ${dvGoal.slice(0, 600).replace(/\n/g, " / ")} ${errors.join(" | ")}`,
         );
         // LIM-2472 60253f95 (founder ruling on Mini S3's delta audit): in the review drawer the decline reason shows to the
@@ -8982,9 +9906,9 @@ try {
         // PR 68 item 13 (founder review of e780d842): Drop this goal → Confirm drops it (next version, status dropped) and the
         // confirmation goes away at once, with no second Confirm on the replaced version and no reload needed.
         const GD = (await ha(HO, "POST", "/goals", { title: "Hana's goal to drop", visibility: "workspace", measures: [{ text: "Kept on drop", target: "1" }] })).json;
-        // LIM-2513 journey pass: the goal page leads with what the goal is. Under the title the owner's one action is Edit
-        // this goal (it moves to the New version form and focuses its first field); with no shared session on the goal
-        // the hold controls are folded; Drop this goal sits at the foot of the New version form, after Save.
+        // LIM-2513 journey pass: the goal page leads with what the goal is. Under the title are the owner's two actions:
+        // Edit this goal (it moves to the New version form and focuses its first field) and Hold (its form opens there);
+        // Drop this goal sits at the foot of the New version form, after Save.
         {
           const pg = await browser.newPage();
           await pg.setViewport({ width: 1440, height: 900 });
@@ -9000,11 +9924,9 @@ try {
             const drop = buttons.find((b) => b.textContent?.trim() === "Drop this goal");
             const save = buttons.find((b) => /^Save version \d+$/.test(b.textContent?.trim() ?? ""));
             const aboveMeasures = buttons.filter((b) => before(b) && !!h1 && !!(h1.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)).map((b) => b.textContent?.trim());
-            const folded = document.querySelector("#agents-on-goal [data-hold-folded]");
             return {
               aboveMeasures,
               dropInForm: !!drop && !!drop.closest("#new-version") && !!save && !!(save.compareDocumentPosition(drop) & Node.DOCUMENT_POSITION_FOLLOWING),
-              folded: !!folded && !folded.hasAttribute("open") && /Hold agents on this goal/.test(folded.querySelector("summary")?.textContent ?? ""),
               editFirst: !!edit,
             };
           });
@@ -9013,8 +9935,8 @@ try {
           const focusIn = await pg.evaluate(() => !!document.activeElement?.closest("#new-version") && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName ?? ""));
           await pg.close();
           check(
-            "ui (Chrome, LIM-2513): the owner's goal page leads with the goal: under the title the only action is Edit this goal, which focuses the New version form; with no shared session the hold controls are folded under \"Hold agents on this goal\"; Drop this goal is in the New version form after Save",
-            lay.editFirst && JSON.stringify(lay.aboveMeasures) === '["Edit this goal"]' && lay.folded && lay.dropInForm && focusIn,
+            "ui (Chrome, LIM-2513): the owner's goal page leads with the goal: under the title are Edit this goal, which focuses the New version form, and Hold; Drop this goal is in the New version form after Save",
+            lay.editFirst && JSON.stringify(lay.aboveMeasures) === '["Edit this goal","Hold"]' && lay.dropInForm && focusIn,
             JSON.stringify({ ...lay, focusIn }),
           );
         }
@@ -9642,10 +10564,71 @@ try {
         const rowAfter = await pC.evaluate(rowText, cr2.json?.id);
         const presenceB = await pB.$eval(`[data-presence="${LMG?.id}"] [data-presence-sentence]`, (el) => el.textContent).catch(() => null);
         check(
-          "live (web): an approval shows in the other windows within about a second: the decision page's lane map moves from Waiting for a decision to Approved, lights it and draws the line it came along; the request's row in the owner's other Home window moves from deciding to launching; the requester's Home says \"1 agent session is working toward this goal now (yours)\" on their goal; the Homes say Live",
-          cr2.status === 201 && ap2.status === 200 && liveAll.every(Boolean) && !!deciding && arrivedA !== null && arrivedA < 2000 && !!drawn && !!rowBefore && seenC !== null && seenC < 2000 && rowAfter !== rowBefore && presenceB === "1 agent session is working toward this goal now (yours)",
+          "live (web): an approval shows in the other windows within about a second: the decision page's lane map moves from Waiting for a decision to Approved, lights it and draws the line it came along; the request's row in the owner's other Home window moves from deciding to launching; the requester's Home says \"1 agent is working toward this goal now (yours)\" on their goal; the Homes say Live",
+          cr2.status === 201 && ap2.status === 200 && liveAll.every(Boolean) && !!deciding && arrivedA !== null && arrivedA < 2000 && !!drawn && !!rowBefore && seenC !== null && seenC < 2000 && rowAfter !== rowBefore && presenceB === "1 agent is working toward this goal now (yours)",
           `${cr2.status} ${ap2.status} live=${liveAll} deciding=${!!deciding} A=${arrivedA} drawn=${!!drawn} C=${seenC} [${rowBefore?.slice(0, 80)}] -> [${rowAfter?.slice(0, 80)}] presence=${presenceB}`,
         );
+
+        // -- which version the sessions have, while a new one arrives: Home, the goal page, its agents card, the person's
+        //    own sessions. Leo's session was bound at version 1; its computer answers, then its agent has it. The goal
+        //    keeps its title (later checks wait for it), and its page gets a window of its own: a tab behind another one
+        //    draws nothing, so waiting on it would only time out. --
+        {
+          const planOf = (pg) => pg.$eval(`[data-presence="${LMG?.id}"] [data-presence-plan]`, (el) => el.textContent).catch(() => null);
+          const shows = (pg, text) => pg.waitForFunction((g, t) => document.querySelector(`[data-presence="${g}"] [data-presence-plan]`)?.textContent === t, { timeout: 5000 }, LMG?.id, text).then(() => true).catch(() => false);
+          const first = await planOf(pB);
+          const cG = await browser.createBrowserContext();
+          const pG = await cG.newPage();
+          await pG.setCookie(...asCookies(LM));
+          await pG.setViewport({ width: 1440, height: 900 });
+          await pG.goto(`${BASE}/app/w/${LW}/goals/${LMG?.id}`, { waitUntil: "networkidle0" });
+          const sLia = await stream(LO);
+          const goalFirst = await shows(pG, "It has version 1");
+          const saved = await la(LM, "POST", `/goals/${LMG?.id}/versions`, { version: 1, limits: [{ type: "must", text: "Exports first.", source: { kind: "manual", title: "", date: "2026-12-22" } }] });
+          const [homeBehind, goalBehind] = await Promise.all([pB, pG].map((pg) => shows(pg, "1 still has version 1 and gets version 2 at its next prompt or tool call")));
+          const card = () =>
+            pG.evaluate(() => {
+              const el = document.querySelector("[data-goal-versions]");
+              return el ? { now: el.dataset.goalVersions, sum: el.querySelector("[data-goal-versions-sum]").textContent.trim(), rows: [...el.querySelectorAll("[data-session-version]")].map((r) => [r.dataset.sessionVersion, r.dataset.reach, r.innerText.replace(/\s+/g, " ")]) } : null;
+            });
+          const until = async (ok) => {
+            for (let i = 0; i < 50; i++) {
+              const c = await card();
+              if (c && ok(c)) return c;
+              await sleep(100);
+            }
+            return card();
+          };
+          const sent = await until((c) => c.now === "2" && c.rows[0]?.[1] === "sent");
+          const newest = (await call("LM", "GET", "/api/v2/directives", { bearer: LMd.access })).json?.directives?.filter((x) => x.kind === "goal_version").at(-1)?.id;
+          const receipt = (state) => call("LM", "POST", `/api/v2/directives/${newest}/receipts`, { bearer: LMd.access, body: { session_key: key, state, at: new Date().toISOString() } });
+          const r1 = await receipt("received");
+          const onComputer = await until((c) => c.rows[0]?.[1] === "received");
+          const mineRow = async () => (await la(LM, "GET", "/sessions")).json?.mine?.find((x) => x.session_key === key)?.plan;
+          const mine1 = await mineRow();
+          const r2 = await receipt("applied");
+          const [homeHas, goalHas] = await Promise.all([pB, pG].map((pg) => shows(pg, "It has version 2")));
+          const inContext = await until((c) => c.rows[0]?.[1] === "in_context");
+          const mine2 = await mineRow();
+          await pG.goto(`${BASE}/app/w/${LW}/sessions`, { waitUntil: "networkidle0" });
+          const own = await pG.$eval("[data-session-plan]", (el) => [el.dataset.sessionPlan, el.textContent.trim()]).catch(() => null);
+          await cG.close();
+          // Lia owns the workspace: she reads the counts and, on the goal's card, each session's version, never Leo's title.
+          const oPlan = sLia.events.map(pOf).filter(Boolean).map((x) => x.plan);
+          sLia.close();
+          const liaSees = (await la(LO, "GET", `/goals/${LMG?.id}/requests`)).json?.sessions?.find((x) => x.session_key === key);
+          check(
+            "which work is still on the old version (web): when a goal gets a new version, Home and the goal page say its session still has the old one and gets the new one at its next prompt or tool call, within moments and without a reload, and the Agents on this goal card lists it as sent, then on its computer, then in the agent's context as its receipts arrive; the person's own Sessions tab says the same; the workspace owner sees the version and no title",
+            first === "It has version 1" && goalFirst && saved.status === 201 && homeBehind && goalBehind &&
+              sent?.sum === "0 of 1 session Align heard from in the last 15 minutes. To stop work on an older version now, press Hold at the top of this page." && sent.rows[0][0] === "1" && sent.rows[0][2].includes("Version 2 is sent; its computer has not confirmed it yet.") && sent.rows[0][2].includes("Not observed") &&
+              r1.status === 200 && onComputer?.rows[0]?.[0] === "1" && onComputer.rows[0][2].includes("Version 2 is on its computer; the agent gets it at its next prompt or tool call.") && onComputer.rows[0][2].includes("Receipt") && mine1?.version === 1 && mine1?.reach === "received" &&
+              r2.status === 200 && homeHas && goalHas && inContext?.rows[0]?.[0] === "2" && inContext.sum === "1 of 1 session Align heard from in the last 15 minutes." && mine2?.version === 2 && mine2?.reach === "in_context" &&
+              own?.[0] === "in_context" && own[1] === "Has version 2 of this goal, the newest." &&
+              oPlan.some((x) => x?.version === 2 && x.have === 0 && x.older?.[0]?.version === 1 && x.older[0].sessions === 1) && oPlan.some((x) => x?.version === 2 && x.have === 1 && x.older?.length === 0) &&
+              liaSees?.version === 2 && liaSees.reach === "in_context" && liaSees.heard === true && !liaSees.title,
+            `first=${first} goal=${goalFirst} saved=${saved.status} behind=${homeBehind}/${goalBehind} sent=${JSON.stringify(sent)} r=${r1.status}/${r2.status} computer=${JSON.stringify(onComputer)} mine=${JSON.stringify([mine1, mine2])} has=${homeHas}/${goalHas} context=${JSON.stringify(inContext)} own=${JSON.stringify(own)} owner=${JSON.stringify(oPlan.slice(-3))} lia=${JSON.stringify(liaSees)?.slice(0, 200)}`,
+          );
+        }
 
         // ==== live:surfaces (LIM-2516) ====
         // The goal page, the Requests tab, the Asks tab and Home's Needs list while someone else changes the workspace.
@@ -9705,7 +10688,7 @@ try {
           await pB.waitForFunction((t) => document.querySelector("h1")?.textContent === t, { timeout: 15000 }, LMG?.title);
           const bannerFirst = !!(await pB.$("[data-hold-banner]"));
           const held = await la(LO, "PUT", `/goals/${LMG?.id}/hold`, { reason: "Live: held from another window" });
-          const bannerOn = await ok(pB.waitForFunction(() => document.querySelector("[data-hold-banner]")?.textContent.includes("held from another window"), { timeout: 8000 }));
+          const bannerOn = await ok(pB.waitForFunction(() => ((t) => t?.includes("put its agents on hold") && t.includes("Reason: Live: held from another window"))(document.querySelector("[data-hold-banner]")?.textContent), { timeout: 8000 }));
           const released = await la(LO, "DELETE", `/goals/${LMG?.id}/hold`);
           const bannerOff = await ok(pB.waitForFunction(() => !document.querySelector("[data-hold-banner]"), { timeout: 8000 }));
           check(
@@ -9775,8 +10758,8 @@ try {
           await pick("Waiting on me");
           const left3 = await ok(pC.waitForFunction((gone3, here4) => !document.querySelector(`[data-row="${gone3}"]`) && !!document.querySelector(`[data-row="${here4}"]`), { timeout: 5000 }, cr3.json?.id, cr4.json?.id));
           check(
-            "live surfaces (LIM-2516, Requests): nothing is marked on the first read. A request withdrawn in another window stays in view under Waiting on me, in its new state, marked \"Changed just now\" and said once (\"1 request changed just now.\"); a request sent meanwhile arrives marked \"New\" (\"1 new decision waits on you.\") and the filter stays put; each mark lasts about 8 seconds on its own clock; the withdrawn row leaves once the filter is changed",
-            cr3.status === 201 && liveC && firstMarks === 0 && /Waiting on me/.test(captionFirst ?? "") && fine(wd3) && marked3 && /Withdrawn/i.test(row3 ?? "") && /Changed just now/i.test(row3 ?? "") && said3 === "1 request changed just now." && fade === "al-fresh" &&
+            "live surfaces (LIM-2516, Requests): nothing is marked on the first read. A request withdrawn in another window stays in view under Waiting on me, in its new state, marked \"Changed just now\" and said once (\"1 proposal changed just now.\"); a request sent meanwhile arrives marked \"New\" (\"1 new decision waits on you.\") and the filter stays put; each mark lasts about 8 seconds on its own clock; the withdrawn row leaves once the filter is changed",
+            cr3.status === 201 && liveC && firstMarks === 0 && /Waiting on me/.test(captionFirst ?? "") && fine(wd3) && marked3 && /Withdrawn/i.test(row3 ?? "") && /Changed just now/i.test(row3 ?? "") && said3 === "1 proposal changed just now." && fade === "al-fresh" &&
               cr4.status === 201 && marked4 && said4 === "1 new decision waits on you." && /Waiting on me/.test(captionHeld ?? "") && gone && about8(marks?.lasted?.[cr3.json?.id]) && about8(marks?.lasted?.[cr4.json?.id]) && kept3 && left3,
             `${cr3.status} live=${liveC} first=${firstMarks} [${captionFirst}] ${wd3.status} marked3=${marked3} row3=[${row3?.replace(/\n/g, " | ").slice(0, 200)}] said3=${said3} fade=${fade} ${cr4.status} marked4=${marked4} said4=${said4} held=[${captionHeld}] gone=${gone} marks=${JSON.stringify(marks)} kept3=${kept3} left3=${left3}`,
           );
@@ -9922,6 +10905,34 @@ try {
             refused && streamsRefused > 0 && offBefore === false && offSeen && offMarks === 0,
             `refused=${refused} streams=${streamsRefused} before=${offBefore} seen=${offSeen} marks=${offMarks}`,
           );
+
+          // -- a change made after a page's own reads and before its stream opens --
+          const cE = await browser.createBrowserContext();
+          const pE = await cE.newPage();
+          await pE.setCookie(...asCookies(LO));
+          await pE.setViewport({ width: 1440, height: 900 });
+          // A page that is still loading something keeps its stream waiting: here a small read every 100 ms, until told.
+          await pE.evaluateOnNewDocument(() => {
+            window.__busy = setInterval(() => void fetch("/api/v2/health"), 100);
+          });
+          let opened = 0;
+          pE.on("request", (r) => {
+            if (new URL(r.url()).pathname.endsWith("/stream")) opened++;
+          });
+          await pE.goto(`${BASE}/app/w/${LW}`, { waitUntil: "domcontentloaded" });
+          await pE.waitForSelector("[data-needs] li", { timeout: 15000 });
+          const cr6 = await propose(G2, "Measure the live floor, early edition", "Home: sent while the page was loading");
+          const openedBefore = opened;
+          const seenBefore = await pE.evaluate(needRow, cr6.json?.id);
+          await pE.evaluate(() => clearInterval(window.__busy));
+          const earlySeen = await ok(pE.waitForFunction(needRow, { timeout: 15000 }, cr6.json?.id));
+          const wd6 = await crDo(LM, G2, cr6.json?.id, "withdraw", { revision: 1 });
+          await cE.close();
+          check(
+            "live (ui): a change request sent after a Home was read and before its stream opened shows there by itself once the stream is open",
+            cr6.status === 201 && openedBefore === 0 && seenBefore === false && earlySeen && fine(wd6),
+            `${cr6.status} streams=${openedBefore} before=${seenBefore} seen=${earlySeen} ${wd6.status}`,
+          );
         }
         // ==== end live:surfaces ====
       } finally {
@@ -9992,7 +11003,7 @@ try {
     const burns = await Promise.all([SO, SM, SV].map((u) => req(u, "GET", env)));
     check("team budgets: team burn includes readable, private and no-goal work, with no named goal/session/person spend; viewer sees the same totals", burns.every((r) => r.status === 200 && r.json.estimated_spend_usd_micros === 40_000_000 && r.json.remaining_usd_micros === 60_000_000 && r.json.no_goal.share_percent === 25 && r.json.forecast_usd_micros >= 40_000_000 && !r.text.includes(hidden.id) && !r.text.includes(privateTitle) && !r.text.includes(own.key)), burns[0].text);
     const privateBudget = await req(SX, "GET", env), privateCsv = await req(SX, "GET", `/spend/export?month=${m}`);
-    check("budgets and spend export: readable goal-bound team spend matches the on-screen report while home-team spend stays unallocated", privateBudget.status === 404 && privateCsv.text.includes('"Build","1","20.000000"') && privateCsv.text.includes('"Private goals","1","10.000000"') && privateCsv.text.includes('"Not bound to a goal","1","10.000000"') && !privateCsv.text.includes("Build: spend in no goal") && !privateCsv.text.includes("Private teams"), privateCsv.text);
+    check("budgets and spend export: readable goal-bound team spend matches the on-screen report while home-team spend stays unallocated", privateBudget.status === 404 && privateCsv.text.includes('"Build","1","20.000000"') && privateCsv.text.includes(`"Goals you can't see","1","10.000000"`) && privateCsv.text.includes('"Work with no goal","1","10.000000"') && !privateCsv.text.includes("Build: spend in no goal") && !privateCsv.text.includes("Private teams"), privateCsv.text);
     await req(SO, "DELETE", `/teams/${T}/members/${SM.id}`);
     const afterLeave = await req(SO, "GET", env);
     await req(SO, "POST", `/teams/${T}/members`, { user_id: SM.id, role: "member" });
@@ -10154,8 +11165,12 @@ try {
         const fill = (p, selector, value) => p.$eval(selector, (e, v) => { e.value = v; e.dispatchEvent(new Event("input", { bubbles: true })); }, String(value));
         const text = (p, selector = "main") => p.$eval(selector, (e) => e.textContent);
         const link = (r) => `/app/w/${W}/spend?team=${r.team.id}&month=${r.month}&request=${r.id}`;
+        /** Setting a budget, asking for more and choosing the team that pays each sit behind a button of the section. */
+        const press = async (p, label) => (await p.waitForFunction((t) => [...document.querySelectorAll("main button")].find((b) => b.textContent === t && !b.disabled), { timeout: 15000 }, label)).asElement().click();
+        const section = "[data-team-spending]";
         const pL = await as(SL), pM = await as(SM), pO = await as(SO2), pV = await as(SV);
         await open(pL, `/app/w/${W}/spend?team=${T}`);
+        await press(pL, "Set budget");
         await pL.waitForSelector("[data-budget-form]");
         await fill(pL, '[data-budget-form] [name="amount"]', "");
         await pL.click('[data-budget-form] button[type="submit"]');
@@ -10165,12 +11180,14 @@ try {
         await fill(pL, '[data-budget-form] [name="allowance"]', 5);
         await fill(pL, '[data-budget-form] [name="ceiling"]', 10);
         await pL.click('[data-budget-form] button[type="submit"]');
-        await pL.waitForSelector("[data-budget-request-form]");
-        await pL.waitForFunction(() => document.querySelector('[data-budget-form] [role="status"]')?.textContent.includes("Budget saved."));
+        const saved = (word) => pL.waitForFunction((sel, w) => [...document.querySelectorAll(`${sel} [data-notice="done"]`)].some((e) => e.textContent.includes(w)), { timeout: 15000 }, section, word);
+        await saved("Budget saved.");
+        const formGone = !(await pL.$("[data-budget-form]"));
         await pL.reload({ waitUntil: "networkidle0" });
-        await pL.waitForFunction(() => document.querySelector('[data-budget-form] [role="status"]')?.textContent.includes("Budget saved."));
-        check("budget screens: saving a budget leaves a confirmation after reload", await pL.$eval('[data-budget-form] [role="status"]', (e) => e.textContent.includes("Budget saved.")));
+        await saved("Budget saved.");
+        check("budget screens: saving a budget closes its form and leaves a confirmation, also after reload", formGone);
 
+        await press(pL, "Download a month by team");
         const months = () => pL.$$eval('input[type="month"]', (els) => els.map((e) => ({ label: e.closest("label")?.textContent, value: e.value })));
         const initialMonths = await months();
         const monthControl = (label) => pL.$(`input[type="month"][aria-labelledby]`).then(async () => {
@@ -10186,24 +11203,30 @@ try {
         await budgetMonth.evaluate((e) => { const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set; set.call(e, "2024-03"); e.dispatchEvent(new Event("input", { bubbles: true })); e.dispatchEvent(new Event("change", { bubbles: true })); });
         const afterBudget = await months();
         check("budget screens: changing the budget month preserves the CSV month", afterBudget[0].value === "2024-02" && afterBudget[1].value === "2024-03", JSON.stringify(afterBudget));
-        await open(pL, `/app/w/${W}/spend?team=${T}`); await pL.waitForSelector("[data-budget-request-form]");
+        await open(pL, `/app/w/${W}/spend?team=${T}`); await pL.waitForSelector("[data-burn]");
         const uiBudget = (await req(SO, "GET", env)).json;
         check("budget screens: lead sets base, per-request allowance and monthly ceiling with named fields, bounds and remaining allowance", uiBudget.budget.amount_usd_micros === 100_000_000 && uiBudget.budget.allowance_ceiling_usd_micros === 10_000_000 && (await text(pL, "[data-burn]")).includes("At least") && (await text(pL, "[data-burn]")).includes("At most"), await text(pL, "[data-team-spending]"));
-        const noGoalRisk = "Spend in no goal may come from fewer than three people this month, so it can reveal one person's spend.";
-        const noGoalFigure = await pL.$eval("[data-burn]", (el) => [...el.querySelectorAll("div")].find((row) => row.querySelector("dt")?.textContent === "Spend in no goal, estimate")?.querySelector("dd")?.textContent ?? "");
+        const noGoalRisk = "Spend with no goal may come from fewer than three people this month, so it can reveal one person's spend.";
+        const noGoalFigure = await pL.$eval("[data-burn]", (el) => [...el.querySelectorAll("div")].find((row) => row.querySelector("dt")?.textContent === "Spent on work with no goal")?.querySelector("dd")?.textContent ?? "");
         check("budget screens: a larger team warns beside no-goal spend from fewer than three people without showing the count", uiBudget.team_member_count >= 3 && uiBudget.no_goal.few_contributors === true && !("contributor_count" in uiBudget.no_goal) && noGoalFigure.includes(noGoalRisk) && !/contributor|1 person/.test(noGoalFigure) && !(await text(pL, "[data-team-spending]")).includes("Team totals can reveal one person's spend when the team has fewer than three members."), noGoalFigure);
         await open(pM, `/app/w/${W}/spend?team=${T}`);
-        await pM.waitForSelector('select[name="team_id"]');
-        await pM.select('select[name="team_id"]', solo);
-        await pM.$eval('select[name="team_id"]', (e) => e.closest("form").querySelector("button").click());
-        await pM.waitForFunction(() => document.querySelector("main")?.textContent.includes("Your home team is Solo"));
-        check("budget screens: a person with several teams changes only their home team for future spending periods", (await req(SM, "GET", "/spend/home-team")).json.team.id === solo && (await req(SO, "GET", env)).json.priced_spend_usd_micros === 40_000_000);
-        await pM.select('select[name="team_id"]', T);
-        await pM.$eval('select[name="team_id"]', (e) => e.closest("form").querySelector("button").click());
-        await pM.waitForFunction(() => document.querySelector("main")?.textContent.includes("Your home team is Build"));
+        const paidBy = async (team, name) => {
+          await press(pM, "Change the team that pays");
+          await pM.waitForSelector('select[name="team_id"]');
+          await pM.select('select[name="team_id"]', team);
+          await pM.$eval('select[name="team_id"]', (e) => e.closest("form").querySelector("button").click());
+          await pM.waitForFunction((n) => !document.querySelector('select[name="team_id"]') && document.querySelector("main")?.textContent.includes(`Team that pays for work with no goal: ${n}`), { timeout: 15000 }, name);
+        };
+        await paidBy(solo, "Solo");
+        check("budget screens: a person with several teams changes only the team that pays for their own work with no goal, from now on", (await req(SM, "GET", "/spend/home-team")).json.team.id === solo && (await req(SO, "GET", env)).json.priced_spend_usd_micros === 40_000_000);
+        await paidBy(T, "Build");
         await pM.reload({ waitUntil: "networkidle0" });
-        await pM.waitForFunction(() => document.querySelector("main")?.textContent.includes("Home team saved."));
-        check("budget screens: home-team confirmation survives reload and names the saved outcome", (await text(pM)).includes("Home team saved. This choice applies to future spending periods."));
+        const paySaved = "Saved. Build pays for your work with no goal that starts from now on.";
+        const payKept = await pM.waitForFunction((t) => document.querySelector("main")?.textContent.includes(t), { timeout: 15000 }, paySaved).then(() => true, () => false);
+        check("budget screens: the team that pays survives reload with what was saved", payKept, await text(pM, section));
+        await press(pM, "Ask for more");
+        await pM.waitForSelector(`[data-budget-request-form] input[value="${own.key}"]`); // the form reads its choices when it opens
+        await pM.waitForSelector(`[data-budget-request-form] option[value="${hidden.id}"]`);
         await fill(pM, '[data-budget-request-form] [name="amount"]', 20);
         await fill(pM, '[data-budget-request-form] [name="reason"]', "Browser budget request");
         await pM.select('[data-budget-request-form] [name="goal"]', hidden.id);
@@ -10212,7 +11235,7 @@ try {
         await pM.waitForFunction(() => document.querySelector("[data-budget-request-form]")?.textContent.includes("Recorded."));
         check("budget screens: a successful request clears required draft fields", await pM.$eval('[data-budget-request-form]', (f) => f.elements.amount.value === "" && f.elements.reason.value === ""));
         const browserRequest = (await req(SM, "GET", "/budget-requests")).json.mine.find((r) => r.reason === "Browser budget request");
-        check("budget screens: member requests with a readable goal and their own session; home-team rule is visible", (await req(SM, "GET", "/budget-requests")).json.mine.filter((r) => r.reason === "Browser budget request").length === 1 && browserRequest?.state === "waiting" && browserRequest.session_count === 1 && browserRequest.goal.id === hidden.id && (await text(pM)).includes("home team's budget recorded when its spending period opened"), JSON.stringify(browserRequest));
+        check("budget screens: member requests with a readable goal and their own session; the rule for work with no goal is visible", (await req(SM, "GET", "/budget-requests")).json.mine.filter((r) => r.reason === "Browser budget request").length === 1 && browserRequest?.state === "waiting" && browserRequest.session_count === 1 && browserRequest.goal.id === hidden.id && (await text(pM)).includes("Work with no goal is paid by the team its person had chosen when that work started."), JSON.stringify(browserRequest));
         await open(pM, link(browserRequest)); await pM.waitForSelector("[data-budget-request]");
         await pM.waitForFunction(() => document.querySelector("[data-budget-request]")?.textContent.includes("Withdraw budget request"));
         check("budget screens: requester can withdraw but is never offered self-approval or self-decline", !(await pM.$("[data-budget-approve]")) && !(await pM.$("[data-budget-decline]")), await text(pM, "[data-budget-request]"));
@@ -10234,12 +11257,13 @@ try {
         await pO.waitForFunction(() => document.querySelector("[data-budget-request]")?.textContent.includes("This request was granted by an approver."));
         const recordText = await text(pO, "[data-budget-request]");
         check("budget screens: second owner approves an amount and expiry with note; both decisions and authority survive; hidden goal and sessions stay unnamed", recordText.includes("declined this request as an approver") && recordText.includes("granted this request as an approver") && recordText.includes("Finish this part") && !recordText.includes(privateTitle) && !recordText.includes(own.key) && !(await pO.$(`[data-budget-request] a[href*="${hidden.id}"]`)), recordText);
+        await press(pO, "Change budget");
         await pO.waitForSelector("[data-budget-form]");
         const phone = await pO.evaluate(() => ({ overflow: document.documentElement.scrollWidth > innerWidth, short: [...document.querySelectorAll("[data-team-spending] button, [data-team-spending] select, [data-team-spending] input:not([type=checkbox])")].filter((e) => e.getBoundingClientRect().height < 44).length }));
         await pO.screenshot({ path: path.join(ROOT, ".next/spend-budgets-phone.png"), fullPage: true });
         check("budget screens: budget, requests and decisions fit 390 pixels with 44-pixel controls", !phone.overflow && phone.short === 0, JSON.stringify(phone));
         await open(pV, link(browserRequest)); await pV.waitForSelector("[data-budget-decisions]");
-        check("budget screens: viewers read records and estimates without management, request or decision forms", !(await pV.$("[data-budget-form]")) && !(await pV.$("[data-budget-request-form]")) && !(await pV.$("[data-budget-approve]")) && !(await pV.$("[data-budget-decline]")), await text(pV, "[data-team-spending]"));
+        check("budget screens: viewers read records and estimates without management, request or decision forms", !(await pV.$$eval("main button", (all) => all.some((b) => ["Set budget", "Change budget", "Ask for more"].includes(b.textContent)))) && !(await pV.$("[data-budget-approve]")) && !(await pV.$("[data-budget-decline]")), await text(pV, "[data-team-spending]"));
         check("budget screens: team picker contains only teams whose budget the viewer may read", await pV.$$eval("select", (els) => { const e = els.find((s) => [...(s.labels ?? [])].some((l) => l.textContent.includes("Budget team"))); return !!e && [...e.options].map((o) => o.textContent).includes("Build") && ![...e.options].some((o) => o.textContent === "Other"); }));
         await req(SO, "POST", `/teams/${T2}/members`, { user_id: SV.id, role: "member" });
         await open(pV, `/app/w/${W}/spend?team=${T2}`);
@@ -10266,7 +11290,16 @@ try {
         await pO.$eval("[data-since]", (section) => [...section.querySelectorAll("button")].find((b) => b.textContent.startsWith("Show all"))?.click());
         await pO.waitForFunction(() => document.querySelector('[data-since]')?.textContent.includes("reached 100%"));
         check("budget screens: reload keeps the same crossing comparison and Needs count", (await text(pO, "[data-since]")).includes("reached 80%") && await pO.$eval("[data-home-count]", (e) => e.getAttribute("data-home-count")) === headingCross);
+        // A first visit: this person has opened Spend in this browser, never Home.
+        const over = (await req(SL, "GET", env)).json, dollars = (micros) => `$${(micros / 1e6).toFixed(2)}`;
+        const overWords = `Build used at least ${dollars(over.estimated_spend_usd_micros)} of ${dollars(over.effective_budget_usd_micros)} (${Math.floor(over.estimated_spend_usd_micros * 100 / over.effective_budget_usd_micros)}%) of its team budget for `;
+        await open(pL, `/app/w/${W}`);
+        await pL.waitForFunction((words) => document.querySelector("[data-budget-lines]")?.textContent.includes(words), {}, overWords);
+        await open(pM, `/app/w/${W}`); await pM.waitForSelector('[data-live-status="live"]');
+        check("budget screens: a first visit to Home shows the amounts of a team at or over 80 percent, to its leads and owners only", (await text(pL, "[data-since]")).includes("From your next visit on this device") && await pL.$$eval("[data-budget-line]", (els) => els.length) === 1 && await pL.$eval("[data-budget-line] a", (e) => e.getAttribute("href")) === `/app/w/${W}/spend?team=${T}&month=${m}` && await pL.evaluate(() => document.documentElement.scrollWidth <= innerWidth) && !(await pM.$("[data-budget-lines]")), await text(pL));
         await req(SL, "PUT", env, { amount_usd: 100, allowance_usd: 5, allowance_ceiling_usd: 10 });
+        await Promise.all([pL, pO].map((p) => p.waitForFunction(() => !document.querySelector("[data-budget-lines]") && !document.querySelector("[data-since]").textContent.includes("reached 80%"))));
+        check("budget screens: a raised budget takes the line and the notice off an open Home", (await req(SO, "GET", "/home")).json.budget_crossings.every((c) => c.team.id !== T));
         const smallBudget = await req(SO, "PUT", `/teams/${T2}/budget`, { amount_usd: 1 });
         await pV.reload({ waitUntil: "networkidle0" });
         await pV.waitForFunction(() => document.querySelector("[data-team-spending]")?.textContent.includes("Team totals can reveal one person's spend when the team has fewer than three members."));
@@ -10280,12 +11313,54 @@ try {
         await open(pO, `/app/w/${W}/requests`); await pO.waitForSelector(`a[href*="request=${homeRequest.id}"]`);
         check("budget screens: Requests links to the same Spend record", await pO.$eval(`a[href*="request=${homeRequest.id}"]`, (e, expected) => e.getAttribute("href") === expected, link(homeRequest)));
         check("budget screens: request lists name the filing source", (await text(pO, "main")).includes(homeRequest.filing_note));
-        await open(pL, `/app/w/${W}/spend?team=${T}`); await pL.waitForSelector("[data-budget-form]");
-        await pL.$eval("[data-budget-form]", (f) => [...f.querySelectorAll("button")].find((b) => b.textContent === "Remove budget").click());
-        await pL.waitForFunction(() => document.querySelector("[data-budget-form]")?.textContent.includes("Budget removed."));
+        await open(pL, `/app/w/${W}/spend?team=${T}`);
+        await press(pL, "Change budget");
+        await press(pL, "Remove budget");
+        await saved("Budget removed.");
         await pL.reload({ waitUntil: "networkidle0" });
-        await pL.waitForFunction(() => document.querySelector("[data-budget-form]")?.textContent.includes("Budget removed."));
-        check("budget screens: removing a budget leaves the removal confirmation after reload", (await req(SO, "GET", env)).json.budget === null && (await text(pL, "[data-budget-form]")).includes("Budget removed."));
+        await saved("Budget removed.");
+        check("budget screens: removing a budget leaves the removal confirmation after reload", (await req(SO, "GET", env)).json.budget === null);
+        // The first days of a month come once a month, so this page is told of them: Home's real answer, plus the rows the
+        // server adds then for three teams. The person's answers go to the real server.
+        const monthWord = (month) => new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "long" }).format(new Date(`${month}-01T00:00:00Z`));
+        const lastMonth = new Date(Date.UTC(Number(m.slice(0, 4)), Number(m.slice(5)) - 2, 1)).toISOString().slice(0, 7), newTeams = {};
+        for (const name of ["Docs", "Design", "Ops"]) newTeams[name] = (await req(SO, "POST", "/teams", { name })).json.id;
+        const monthBudget = async (name) => (await req(SO, "GET", `/teams/${newTeams[name]}/budget`)).json;
+        const pN = await as(SO);
+        await pN.setRequestInterception(true);
+        pN.on("request", async (r) => {
+          if (new URL(r.url()).pathname !== `/api/v2/workspaces/${W}/home`) return void r.continue();
+          const missing_budgets = [];
+          // Ops stays, as on a page that has not heard of a colleague's answer yet.
+          for (const [name, id] of Object.entries(newTeams)) if (name === "Ops" || !(await monthBudget(name)).history.length) missing_budgets.push({ team: { id, name }, month: m, previous: { month: lastMonth, amount_usd_micros: 25_500_000, allowance_usd_micros: name === "Design" ? 1_000_000 : null } });
+          // Docs is also named as over 80%, by a list read before its amounts, which say otherwise.
+          const budget_crossings = [{ team: { id: newTeams.Docs, name: "Docs" }, month: m, threshold: 80, observed_at: new Date().toISOString(), as_of: new Date().toISOString() }];
+          await r.respond({ status: 200, contentType: "application/json", body: JSON.stringify({ ...(await req(SO, "GET", "/home")).json, missing_budgets, budget_crossings }) });
+        });
+        const answerMonth = (name, label) => pN.$eval(`[data-month-budget="${newTeams[name]}"]`, (e, l) => [...e.querySelectorAll("button")].find((b) => b.textContent === l).click(), label);
+        const needsSay = (words) => pN.waitForFunction((w) => document.querySelector("[data-needs]")?.textContent.includes(w), {}, words);
+        const homeCount = () => pN.$eval("[data-home-count]", (e) => Number(e.getAttribute("data-home-count")));
+        await open(pN, `/app/w/${W}`);
+        await pN.waitForFunction(() => document.querySelectorAll("[data-month-budget]").length === 3);
+        await pN.waitForFunction(() => document.querySelector("[data-budget-lines]") && !document.querySelector("[data-budget-line]"));
+        check("budget screens: a team back under 80 percent leaves no empty box on Home", await pN.$eval("[data-budget-lines]", (e) => e.getBoundingClientRect().height) === 0);
+        const names = await pN.$$eval("[data-month-budget] button", (els) => els.map((b) => ({ name: b.getAttribute("aria-label") ?? b.textContent, shown: b.textContent })));
+        check("budget screens: the buttons of several new-month rows have names that tell the teams apart", names.length === 6 && new Set(names.map((n) => n.name)).size === 6 && names.every((n) => n.name.startsWith(n.shown)) &&
+          ["Docs", "Design", "Ops"].every((team) => names.filter((n) => n.name.endsWith(` for ${team}`)).length === 2), JSON.stringify(names));
+        const askedText = await text(pN, "[data-needs]"), askedCount = await homeCount();
+        const askedFits = await pN.evaluate(() => document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll("[data-month-budget] button")].every((b) => b.getBoundingClientRect().height >= 44));
+        await answerMonth("Docs", `Set $25.50 for ${monthWord(m)}`);
+        await needsSay(`You set Docs's budget for ${monthWord(m)} to $25.50.`);
+        await answerMonth("Design", `No budget in ${monthWord(m)}`);
+        await needsSay(`You chose no budget for Design in ${monthWord(m)}.`);
+        await pN.waitForFunction((n) => Number(document.querySelector("[data-home-count]").getAttribute("data-home-count")) === n, {}, askedCount - 2);
+        await req(SO2, "PUT", `/teams/${newTeams.Ops}/budget`, { amount_usd: 3 });
+        await answerMonth("Ops", `Set $25.50 for ${monthWord(m)}`);
+        await needsSay("already decided this month's budget. Read it before you change it.");
+        const [docsMonth, designMonth, opsMonth] = [await monthBudget("Docs"), await monthBudget("Design"), await monthBudget("Ops")];
+        check("budget screens: a new month's row sets last month's amount or records no budget, once", ["Docs", "Design", "Ops"].every((name) => askedText.includes(`${name} has no budget for ${monthWord(m)}. ${monthWord(lastMonth)}'s was $25.50.`)) && askedText.includes(`${monthWord(lastMonth)}'s allowance is not copied`) && askedFits &&
+          docsMonth.budget.amount_usd_micros === 25_500_000 && docsMonth.history.map((h) => `${h.action} ${h.actor.id}`).join() === `set ${SO.id}` && designMonth.budget === null && designMonth.history.map((h) => `${h.action} ${h.actor.id}`).join() === `removed ${SO.id}` &&
+          opsMonth.budget.amount_usd_micros === 3_000_000 && opsMonth.history.length === 1, JSON.stringify([askedText, docsMonth.history, designMonth.history, opsMonth.history]));
         await pO.setRequestInterception(true);
         pO.on("request", (r) => r.url().endsWith(`/api/v2/workspaces/${W}/change-requests`) ? r.respond({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "server_error", message: "Could not read requests." }) }) : r.continue());
         await open(pO, `/app/w/${W}`);
@@ -10723,8 +11798,10 @@ try {
         const page = await pageAs(AX);
         await page.goto(`${BASE}/app/w/${AW}/goals`, { waitUntil: "networkidle0" });
         await page.waitForFunction(() => document.body.innerText.includes("New goal"), { timeout: 15000 });
-        const hint = await page.evaluate(() => document.body.innerText);
+        // The text of a closed More isn't rendered, so the hint is read from the document.
+        const hint = await page.evaluate(() => document.querySelector("#new-goal")?.textContent ?? "");
         await page.type('main form input[required][maxlength="300"]', "Browser target goal");
+        await page.click("#new-goal details[data-more] summary");
         await page.type('input[aria-label="Target share of agent time"]', "3");
         await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Create goal")?.click());
         await page.waitForFunction(() => document.body.innerText.includes("Browser target goal") && document.body.innerText.includes("target 3%"), { timeout: 15000 });
@@ -10736,19 +11813,19 @@ try {
         );
         const sp = await pageAs(AO);
         await sp.goto(`${BASE}/app/w/${AW}/spend`, { waitUntil: "networkidle0" });
-        await sp.waitForFunction(() => document.body.innerText.includes("Agent time against targets") && document.body.innerText.includes("Steering is on"), { timeout: 15000 });
+        await sp.waitForFunction(() => document.body.innerText.includes("Agent time against targets") && document.body.innerText.includes("Reminders to agents are on."), { timeout: 15000 });
         const spendText = await sp.evaluate(() => document.body.innerText);
-        await sp.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Turn steering off")?.click());
-        await sp.waitForFunction(() => document.body.innerText.includes("Steering is off"), { timeout: 15000 });
+        await sp.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Turn reminders off")?.click());
+        await sp.waitForFunction(() => document.body.innerText.includes("Reminders to agents are off."), { timeout: 15000 });
         check(
-          "ui (Chrome): the Spend tab shows agent time against targets (share, target, points over or under, the unnamed private row, no person) and the owner turns steering off",
+          "ui (Chrome): the Spend tab shows agent time against targets (share, target, points over or under, the unnamed private row, no person) and the owner turns reminders to agents off",
           /Ship the importer \(v2\)/.test(spendText) && /60% of agent time · target 30%/.test(spendText) && /30 points over/.test(spendText) && /Goals you can't see/.test(spendText) && !spendText.includes(ACANARY) && !spendText.includes("Ari Member") && (await aa(AO, "GET", "")).json?.workspace.steering === "off",
           spendText.slice(0, 600),
         );
         const memberSpend = await pageAs(AM);
         await memberSpend.goto(`${BASE}/app/w/${AW}/spend`, { waitUntil: "networkidle0" });
-        await memberSpend.waitForFunction(() => document.body.innerText.includes("Steering is off"), { timeout: 15000 });
-        const noSwitch = await memberSpend.evaluate(() => ![...document.querySelectorAll("button")].some((b) => /Turn steering/.test(b.textContent || "")));
+        await memberSpend.waitForFunction(() => document.body.innerText.includes("Reminders to agents are off."), { timeout: 15000 });
+        const noSwitch = await memberSpend.evaluate(() => ![...document.querySelectorAll("button")].some((b) => /Turn reminders/.test(b.textContent || "")));
         const ap = await pageAs(AX);
         await ap.goto(`${BASE}/app/w/${AW}/alignments`, { waitUntil: "networkidle0" });
         await ap.waitForFunction(() => document.body.innerText.includes("Target changes") && document.body.innerText.includes("Propose new targets"), { timeout: 15000 });
@@ -10756,11 +11833,13 @@ try {
         await ap.evaluate(() => [...document.querySelectorAll("button")].find((b) => /^Propose 1 change/.test(b.textContent || ""))?.click());
         await ap.waitForFunction(() => document.body.innerText.includes("3% → 4%") && document.body.innerText.includes("waiting for launch"), { timeout: 15000 });
         await ap.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Launch")?.click());
+        await ap.waitForSelector("[data-target-confirm]", { timeout: 15000 });
+        await ap.evaluate(() => [...document.querySelectorAll("[data-target-confirm] button")].find((b) => b.textContent === "Confirm: launch")?.click());
         // The launcher reads "Launched by you", never their own name (c9 W3).
         await ap.waitForFunction(() => /Launched by you, /.test(document.body.innerText), { timeout: 15000 });
         const browserGoal = (await aa(AX, "GET", "/goals")).json?.goals.find((g) => g.title === "Browser target goal");
         check(
-          "ui (Chrome): a member sees no steering switch; on the Alignments page a proposal on your own goal is approved by asking and waits for launch; Launch gives the goal its new target (4%) and the card says \"Launched by you\" (c9 W3)",
+          "ui (Chrome): a member sees no switch for reminders; on the Alignments page a proposal on your own goal is approved by asking and waits for launch; Launch gives the goal its new target (4%) and the card says \"Launched by you\" (c9 W3)",
           noSwitch && browserGoal?.target_share === 4 && browserGoal.version === 2,
           JSON.stringify(browserGoal),
         );
@@ -11044,9 +12123,9 @@ try {
         const rebased = await cardText(pB, crN?.id);
         const crNRebased = (await fa(FB, "GET", `${fcrs(GCI.id)}/${crN?.id}`)).json;
         check(
-          "B19 and U5: a behind request says the goal moved on to version <n>; Update to version <n> rebases it and says \"Recorded: you updated your request to version <n>. It waits for approval again.\"",
+          "B19 and U5: a behind request says the goal moved on to version <n>; Update to version <n> rebases it and says \"Recorded: you updated your proposal to version <n>. It waits for approval again.\"",
           behindText.includes(`The goal moved on to version ${gciNow?.version + 1} since this was asked against version ${gciNow?.version}.`) &&
-            rebased.includes(`Recorded: you updated your request to version ${gciNow?.version + 1}. It waits for approval again.`) && crNRebased?.base_version === gciNow?.version + 1 && crNRebased.revision === 2,
+            rebased.includes(`Recorded: you updated your proposal to version ${gciNow?.version + 1}. It waits for approval again.`) && crNRebased?.base_version === gciNow?.version + 1 && crNRebased.revision === 2,
           `${behindText.slice(0, 200)} || ${rebased.slice(0, 300)} ${crNRebased?.base_version} ${crNRebased?.revision}`,
         );
         // B9: approved, then not yet: the workspace owner (a launcher) has it waiting on them on both pages.
@@ -11081,8 +12160,8 @@ try {
           `${ctr.status} ${ownNote.slice(0, 400)}`,
         );
         check(
-          "B13: a declined request's \"Accept if…\" condition reads \"Never confirmed: the request was declined\", not \"Not confirmed yet\"",
-          rej.status === 200 && declinedCard.includes("Accept if: Finance agrees") && declinedCard.includes("Never confirmed: the request was declined") && !declinedCard.includes("Not confirmed yet"),
+          "B13: a declined request's \"Accept if…\" condition reads \"Never confirmed: the proposal was declined\", not \"Not confirmed yet\"",
+          rej.status === 200 && declinedCard.includes("Accept if: Finance agrees") && declinedCard.includes("Never confirmed: the proposal was declined") && !declinedCard.includes("Not confirmed yet"),
           declinedCard.slice(0, 400),
         );
         // B4 and B14 on the launched target change: the goal owner who approved and launched it is "you" in every line.
@@ -11145,8 +12224,8 @@ try {
         const sampleReq = await text(pS);
         const sampleSummary = await text(pS, "[data-desk-summary]");
         check(
-          "B12 (LIM-2472): in the Northstar sample the Requests tab says one decision waits on the person and its row says it is their own request on their own goal (\"your request, on your own goal\", so Decision beside it reads right, LIM-2513), never \"You have not proposed a change\" or \"No change requests yet\"",
-          sample.status === 201 && /^1 decision waiting on you\./.test(sampleSummary) && /your request, on your own goal/.test(sampleReq) && !sampleReq.includes("You have not proposed a change") && !sampleReq.includes("No change requests yet"),
+          "B12 (LIM-2472): in the Northstar sample the Requests tab says one decision waits on the person and its row says it is their own proposal on their own goal (\"your proposal, on your own goal\", so Decision beside it reads right, LIM-2513), never \"You have not proposed a change\" or \"No proposals yet\"",
+          sample.status === 201 && /^1 decision waiting on you\./.test(sampleSummary) && /your proposal, on your own goal/.test(sampleReq) && !sampleReq.includes("You have not proposed a change") && !sampleReq.includes("No proposals yet"),
           sampleReq.slice(0, 400),
         );
         // U9: restoring says connected apps don't come back.
@@ -11485,7 +12564,7 @@ try {
     check(
       "C2 N1: the requester's rebase refused for a dependency an approver's counter added says whose suggestion added it (\"…can't see a goal that Kim Lead's suggestion added as a dependency…\"), never \"you added\", and names neither the goal nor who can't see it",
       bumpCI.status === 201 && rebR.status === 409 && rebR.json?.error === "dependency_not_visible" &&
-        rebR.json?.message === `Someone who decides on this goal can't see a goal that ${KA.name}'s suggestion added as a dependency, so they couldn't see what they approve. Withdraw this request and propose the change again without it, or ask that goal's owner to share it with them first.` &&
+        rebR.json?.message === `Someone who decides on this goal can't see a goal that ${KA.name}'s suggestion added as a dependency, so they couldn't see what they approve. Withdraw this proposal and propose the change again without it, or ask that goal's owner to share it with them first.` &&
         !/you added/.test(rebR.text) && !rebR.text.includes(KHW.title) && !rebR.text.includes(KC.name),
       `${bumpCI.status} ${rebR.status} ${rebR.text}`,
     );
@@ -11505,9 +12584,9 @@ try {
     const apLHidden = await kAct(KC, KCI5.id, crH?.id, "approve_and_launch", { revision: 1 });
     const hAfter = await kRead(KA, KCI5.id, crH?.id);
     check(
-      "C3: approve and approve and launch by an approver (KC) who can't read a dependency the request adds (the approval set changed after it was added) -> 409 dependency_not_visible \"This request adds a dependency on a goal you can't see, so you can't approve what it asks. Ask Kai Member to withdraw it, or to rebase it without that dependency.\", naming no goal; the request stays pending and the goal at version 1",
+      "C3: approve and approve and launch by an approver (KC) who can't read a dependency the request adds (the approval set changed after it was added) -> 409 dependency_not_visible \"This proposal adds a dependency on a goal you can't see, so you can't approve what it asks. Ask Kai Member to withdraw it, or to rebase it without that dependency.\", naming no goal; the request stays pending and the goal at version 1",
       apHidden.status === 409 && apHidden.json?.error === "dependency_not_visible" &&
-        apHidden.json?.message === `This request adds a dependency on a goal you can't see, so you can't approve what it asks. Ask ${KB.name} to withdraw it, or to rebase it without that dependency.` &&
+        apHidden.json?.message === `This proposal adds a dependency on a goal you can't see, so you can't approve what it asks. Ask ${KB.name} to withdraw it, or to rebase it without that dependency.` &&
         apLHidden.status === 409 && apLHidden.json?.error === "dependency_not_visible" && apLHidden.json?.message === apHidden.json?.message &&
         ![apHidden.text, apLHidden.text].some((t) => t.includes(KHW.title) || t.includes(KHW.id)) && hAfter?.state === "pending" && hAfter.goal.version === 1,
       `${apHidden.status} ${apHidden.text} ${apLHidden.status} ${apLHidden.text} ${hAfter?.state} ${hAfter?.goal?.version}`,
@@ -11603,7 +12682,7 @@ try {
     const lr1Done = await kAct(KA, KL1.id, lr1.json?.id, "approve_and_launch", { revision: 1 });
     const lr2AsKA = await kRead(KA, KL2.id, lr2.json?.id);
     const lr2AsKB = await kRead(KB, KL2.id, lr2.json?.id);
-    const LOOP_APPROVE = `A goal this request adds as a dependency has since come to depend on this goal, so approving it would make a loop. Someone who decides on this goal can suggest a change without that dependency or decline it, and ${KB.name} can withdraw it.`;
+    const LOOP_APPROVE = `A goal this proposal adds as a dependency has since come to depend on this goal, so approving it would make a loop. Someone who decides on this goal can suggest a change without that dependency or decline it, and ${KB.name} can withdraw it.`;
     check(
       "C5-1: both requests are created (neither goal depends on the other yet); once the first launches, the second reads can.approve and can.approve_and_launch false (counter and reject still true) and dependency_loop = the refusal, naming no goal, for every reader; its deciders are waited on to suggest a change or decline it (waiting_on_me true for KA, false for the requester)",
       lr1.status === 201 && lr2.status === 201 && lr1Done.status === 200 && lr1Done.json?.launch === "launched" &&
@@ -11642,7 +12721,7 @@ try {
     const lr3L = await kAct(KA, KL3.id, lr3.json?.id, "launch", { revision: 1 });
     const lr4AsKA = await kRead(KA, KL4.id, lr4.json?.id);
     const lr4L = await kAct(KA, KL4.id, lr4.json?.id, "launch", { revision: 1 });
-    const LOOP_LAUNCH = `A goal this change adds as a dependency has since come to depend on this goal, so launching it would make a loop. It can launch once that loop is gone; a newer version of this goal supersedes it, and ${KB.name} can propose the change again without that dependency.`;
+    const LOOP_LAUNCH = `A goal this change adds as a dependency has since come to depend on this goal, so launching it would make a loop. It can launch once that loop is gone; a newer version of this goal puts it out of date, and ${KB.name} can propose the change again without that dependency.`;
     const kaHome4 = (await ka(KA, "GET", "/home")).json?.change_requests;
     const kbHome4 = (await ka(KB, "GET", "/home")).json?.change_requests;
     const kaGroups4 = (await ka(KA, "GET", "/change-requests")).json;
@@ -11687,9 +12766,9 @@ try {
     const lr9Done = await kAct(KA, KL9.id, lr9.json?.id, "approve_and_launch", { revision: 1 });
     const lr10Empty = await kAct(KA, KL10.id, lr10.json?.id, "counter", { revision: 1, changes: { depends_on: [] }, note: "Without the loop" });
     check(
-      "C7-2: a counter that changes nothing (the request's only change was a dependency that now loops, dropped) is 409 no_change saying what to do: \"This suggestion changes nothing on the goal, so there is nothing to suggest. Change a field to suggest something else, or decline the request.\"",
+      "C7-2: a counter that changes nothing (the request's only change was a dependency that now loops, dropped) is 409 no_change saying what to do: \"This suggestion changes nothing on the goal, so there is nothing to suggest. Change a field to suggest something else, or decline the proposal.\"",
       lr9.status === 201 && lr10.status === 201 && lr9Done.status === 200 && lr10Empty.status === 409 && lr10Empty.json?.error === "no_change" &&
-        lr10Empty.json?.message === "This suggestion changes nothing on the goal, so there is nothing to suggest. Change a field to suggest something else, or decline the request.",
+        lr10Empty.json?.message === "This suggestion changes nothing on the goal, so there is nothing to suggest. Change a field to suggest something else, or decline the proposal.",
       `${lr9.status} ${lr10.status} ${lr9Done.status} ${lr10Empty.status} ${lr10Empty.text.slice(0, 300)}`,
     );
     /** How many goals the counter form on `crId` should count as hidden from someone who decides: those KA can see that
@@ -11863,9 +12942,9 @@ try {
           };
         }, lr6Card);
         check(
-          "C6-1 (ui): a pending request that would now close a loop offers its decider Suggest a change and Decline but not Accept if… (refused 409 cycle); Suggest a change leaves the looping dependency unticked and unoffered and says \"The request's dependency on “Loop five” is left out: it already depends on this goal, so keeping it would make a loop.\"",
+          "C6-1 (ui): a pending request that would now close a loop offers its decider Suggest a change and Decline but not Accept if… (refused 409 cycle); Suggest a change leaves the looping dependency unticked and unoffered and says \"The proposal's dependency on “Loop five” is left out: it already depends on this goal, so keeping it would make a loop.\"",
           JSON.stringify(lr6Choices) === JSON.stringify(["Suggest a change", "Decline"]) &&
-            lr6Form.dropped === `The request's dependency on “${KL5.title}” is left out: it already depends on this goal, so keeping it would make a loop.` &&
+            lr6Form.dropped === `The proposal's dependency on “${KL5.title}” is left out: it already depends on this goal, so keeping it would make a loop.` &&
             !lr6Form.boxes.some((b) => b.label === KL5.title),
           `${JSON.stringify(lr6Choices)} ${JSON.stringify(lr6Form).slice(0, 600)}`,
         );
@@ -11875,7 +12954,7 @@ try {
         const lr6NotOffered = await pL.evaluate((sel) => document.querySelector(sel)?.querySelector("[data-deps-not-offered]")?.textContent?.replace(/\s+/g, " ").trim() ?? "", lr6Card);
         const lr6WantNotOffered = lr6Hidden === 0 ? "" : `${lr6Hidden === 1 ? "1 goal you can see isn't offered" : `${lr6Hidden} goals you can see aren't offered`}: ${KB.name} or someone who decides on this goal can't see ${lr6Hidden === 1 ? "it" : "them"}.`;
         check(
-          "C7-1 (ui): the counter form of a request that would close a loop explains the dropped dependency once (\"The request's dependency on “Loop five” is left out …\") and never also counts it as \"N goals you can see aren't offered: … can't see it\" (only goals left out because someone who decides can't see them are counted there)",
+          "C7-1 (ui): the counter form of a request that would close a loop explains the dropped dependency once (\"The proposal's dependency on “Loop five” is left out …\") and never also counts it as \"N goals you can see aren't offered: … can't see it\" (only goals left out because someone who decides can't see them are counted there)",
           !!lr6Form.dropped && lr6NotOffered === lr6WantNotOffered,
           `hidden=${lr6Hidden} shown=${JSON.stringify(lr6NotOffered)} want=${JSON.stringify(lr6WantNotOffered)}`,
         );
@@ -11904,8 +12983,8 @@ try {
         }, lr10Card);
         const lr10Hidden = await kHiddenFromDeciders(KL10.id, lr10.json?.id, []);
         check(
-          "C7-2 (ui): when the looping dependency was the request's only change, Suggest a change says \"Without its dependency on “Solo nine”, this request changes nothing, so there is nothing left to suggest. To close it, choose Decline above (or <requester> can withdraw it); …\", Review this decision stays disabled with a note written (no confirmation of an empty change), Decline is offered, and the dropped dependency is not counted as hidden",
-          lr10Form.left.startsWith(`Without its dependency on “${KL9.title}”, this request changes nothing, so there is nothing left to suggest. To close it, choose Decline above (or ${KB.name} can withdraw it)`) &&
+          "C7-2 (ui): when the looping dependency was the request's only change, Suggest a change says \"Without its dependency on “Solo nine”, this proposal changes nothing, so there is nothing left to suggest. To close it, choose Decline above (or <requester> can withdraw it); …\", Review this decision stays disabled with a note written (no confirmation of an empty change), Decline is offered, and the dropped dependency is not counted as hidden",
+          lr10Form.left.startsWith(`Without its dependency on “${KL9.title}”, this proposal changes nothing, so there is nothing left to suggest. To close it, choose Decline above (or ${KB.name} can withdraw it)`) &&
             lr10Form.review === "disabled" && lr10Form.choices.includes("Decline") && (lr10Hidden > 0 || lr10Form.notOffered === ""),
           `${JSON.stringify(lr10Form)} hidden=${lr10Hidden}`,
         );
@@ -12012,8 +13091,8 @@ try {
         const openLine = await pB.evaluate(() => document.querySelector("[data-my-open-request]")?.textContent ?? "");
         const formOffered = await pB.evaluate(() => [...document.querySelectorAll("#change-requests button")].some((b) => b.textContent?.trim() === "Full change form"));
         check(
-          "PR 68 item 1 (ui): with the person's own request on a goal still open (countered), the goal page says \"You already have an open request on this goal\" before any form and offers no Full change form",
-          /^You already have an open request on this goal, below\./.test(openLine) && !formOffered,
+          "PR 68 item 1 (ui): with the person's own request on a goal still open (countered), the goal page says \"You already have an open proposal on this goal\" before any form and offers no Full change form",
+          /^You already have an open proposal on this goal, below\./.test(openLine) && !formOffered,
           `${openLine} formOffered=${formOffered}`,
         );
         const n1Now = await kRead(KB, KCI3.id, crN1?.id);
@@ -12091,11 +13170,11 @@ try {
         );
         const vAfter = await kRead(KA, KCI9?.id, crV?.id);
         check(
-          "C4-1 (ui): a refused Approve closes the Confirm panel and reloads the card: \"Not recorded. This request adds a dependency on a goal you can't see, …\", no Confirm panel, no Approve or Approve and launch, and \"You can't approve this. …\" naming no goal; nothing recorded",
+          "C4-1 (ui): a refused Approve closes the Confirm panel and reloads the card: \"Not recorded. This proposal adds a dependency on a goal you can't see, …\", no Confirm panel, no Approve or Approve and launch, and \"You can't approve this. …\" naming no goal; nothing recorded",
           [200, 201].includes(kcHw.status) && !!crV?.id && confirmOpen && kcOut.status === 204 && v.notice === "refused" &&
-            v.text.includes("Not recorded. This request adds a dependency on a goal you can't see, so you can't approve what it asks.") && !v.confirm &&
+            v.text.includes("Not recorded. This proposal adds a dependency on a goal you can't see, so you can't approve what it asks.") && !v.confirm &&
             !v.decisions.includes("Approve") && !v.decisions.includes("Approve only") && !v.decisions.includes("Approve and launch") && v.decisions.includes("Suggest a change") &&
-            v.why.startsWith("You can't approve this. This request adds a dependency on a goal you can't see") && !v.text.includes(KHW.title) && vAfter?.state === "pending",
+            v.why.startsWith("You can't approve this. This proposal adds a dependency on a goal you can't see") && !v.text.includes(KHW.title) && vAfter?.state === "pending",
           `${kcHw.status} ${crV?.id} ${confirmOpen} ${kcOut.status} ${JSON.stringify(v).slice(0, 900)} ${vAfter?.state}`,
         );
 
@@ -12330,9 +13409,9 @@ try {
         // so it is still paired but lacks the workspace: the Devices page gives it back (never align login).
         const xdLaptop = `${XD.name}'s laptop`;
         check(
-          "S1, W7 (ui): back in the workspace, the removed member's Sessions tab reads \"ended: left the workspace\"; its machine is paired but lacks the workspace, so the note says to give it this workspace on the Devices page (a link), then ::align share, never align login",
+          "S1, W7 (ui): back in the workspace, the removed member's Sessions tab reads \"ended: left the workspace\"; its machine is paired but lacks the workspace, so the note says to give it this workspace under Your computers (a link), then ::align share, never align login",
           dText.includes("ended: left the workspace") && /Sharing ended when you left this workspace \(or were removed from it\)/.test(dText) &&
-            dText.includes(`To share it again now that you are back, give its machine, ${xdLaptop}, this workspace on your Devices page (Give this device the workspace), then run ::align share in the session.`) &&
+            dText.includes(`To share it again now that you are back, give its machine, ${xdLaptop}, this workspace under Your computers (Give this device the workspace), then run ::align share in the session.`) &&
             !dText.includes("align login") && (await pD.evaluate(() => [...document.querySelectorAll("main a")].some((a) => a.getAttribute("href") === "/app/devices"))),
           dText.slice(0, 900),
         );
@@ -12341,8 +13420,8 @@ try {
         await open(pD, `/app/w/${XW}/sessions`);
         const dGiven = await pD.evaluate(() => document.body.innerText);
         check(
-          "W7 (ui): once the machine that shared it has the workspace again, the member_removed note says \"Its machine, <name>, has this workspace again: to share it again, run ::align share in the session.\" (no align login, no Devices page)",
-          xdGive.status === 200 && dGiven.includes(`Its machine, ${xdLaptop}, has this workspace again: to share it again, run ::align share in the session.`) && !dGiven.includes("align login") && !dGiven.includes("on your Devices page"),
+          "W7 (ui): once the machine that shared it has the workspace again, the member_removed note says \"Its machine, <name>, has this workspace again: to share it again, run ::align share in the session.\" (no align login, no Your computers)",
+          xdGive.status === 200 && dGiven.includes(`Its machine, ${xdLaptop}, has this workspace again: to share it again, run ::align share in the session.`) && !dGiven.includes("align login") && !dGiven.includes("Give this device the workspace"),
           `${xdGive.status} ${xdGive.text.slice(0, 200)} ${dGiven.slice(0, 900)}`,
         );
         // C11-2 and W4 (E2E-WEB cycle 11): every page that shows a device name, with names that can't break: a name stored
@@ -12407,7 +13486,7 @@ try {
         await open(pWideA, `/app/device?code=${prDup.userCode}`);
         await pWideA.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Look up")?.click());
         await pWideA.waitForFunction(() => document.querySelectorAll('main input[type="checkbox"]').length > 0, { timeout: 15000 }).catch(() => undefined);
-        await pWideA.evaluate(() => document.querySelector('main input[type="checkbox"]')?.click());
+        await pWideA.evaluate(() => document.querySelector('main input[type="checkbox"]:not(:checked)')?.click()); // their only one is ticked already
         await pWideA.waitForFunction(() => [...document.querySelectorAll("button")].some((b) => b.textContent === "Approve" && !b.disabled), { timeout: 15000 }).catch(() => undefined);
         await pWideA.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Approve")?.click());
         await pWideA.waitForFunction(() => document.body.innerText.includes("is connected as"), { timeout: 15000 }).catch(() => undefined);
@@ -12434,11 +13513,11 @@ try {
         );
         // W8: the person stops the ended session for good from the web (it was API-only): confirmed, it reads "not shared",
         // has no ended_reason, and is never shared again.
-        pD.on("dialog", (dl) => void dl.accept());
         const w8Before = await pD.evaluate(() =>
-          [...(document.querySelector("main li")?.querySelectorAll("button") ?? [])].map((b) => b.textContent?.trim()).join("|"),
+          [...(document.querySelector("[data-session-row]")?.querySelectorAll("button") ?? [])].map((b) => b.textContent?.trim()).join("|"),
         );
-        await pD.evaluate(() => [...document.querySelectorAll("main li button")].find((b) => b.textContent?.trim() === "Stop sharing for good")?.click());
+        await press(pD, "[data-session-row]", "Stop sharing for good");
+        await press(pD, "[data-session-row] [data-confirm]", "Stop sharing for good");
         await pD.waitForFunction(() => !document.body.innerText.includes("ended: left the workspace"), { timeout: 15000 }).catch(() => undefined);
         const w8After = await pD.evaluate(() => document.querySelector("main")?.innerText ?? "");
         const w8Row = withDb((db) => db.prepare("SELECT state, ended_reason FROM v2_sessions WHERE ws_id = ? AND session_key = ?").get(XW, xKeys.XD.key));
@@ -12467,6 +13546,8 @@ try {
         await pS.waitForNetworkIdle({ idleTime: 300, timeout: 15000, concurrency: 1 }).catch(() => undefined);
         const afterApprove = await textOf(pS, rlSel);
         await press(pS, rlSel, "Launch");
+        await pS.waitForSelector(`${rlSel} [data-target-confirm]`, { timeout: 15000 }).catch(() => undefined);
+        await press(pS, rlSel, "Confirm: launch");
         await pS.waitForFunction((s) => /Recorded: you launched/.test(document.querySelector(s)?.innerText ?? ""), { timeout: 15000 }, rlSel).catch(() => undefined);
         await pS.waitForNetworkIdle({ idleTime: 300, timeout: 15000, concurrency: 1 }).catch(() => undefined);
         const afterLaunchRl = await textOf(pS, rlSel);
@@ -12474,32 +13555,26 @@ try {
         check(
           "W2 (ui): approving and launching new targets on the Alignments tab each leave a \"Recorded: …\" line, as change-request decisions do (\"Recorded: you approved revision 1. Every goal in it is approved; …\", \"Recorded: you launched the new targets. …\")",
           rl.status === 201 && afterApprove.includes("Recorded: you approved revision 1. Every goal in it is approved; agents keep the old targets until someone launches it.") &&
-            afterLaunchRl.includes("Recorded: you launched the new targets. Agents on these goals hear them at their next turn.") && gs1After?.target_share === 18,
+            afterLaunchRl.includes("Recorded: you launched the new targets. Agents on these goals have them at their next prompt or tool call.") && gs1After?.target_share === 18,
           `${rl.status} ${afterApprove.slice(0, 400)} || ${afterLaunchRl.slice(0, 400)} ${gs1After?.target_share}`,
         );
 
-        // W3 (ui): the owner's Everyone list tells XS's two sessions in one repository apart.
+        // W3 (ui): the owner's Agents page tells XS's two sessions in one repository apart.
         await open(pO, `/app/w/${XW}/sessions`);
         const evRows = await pO.evaluate(() => [...document.querySelectorAll("li")].filter((li) => li.innerText.includes("acme/xs")).map((li) => li.innerText));
         check(
-          "W3 (ui): each row of the owner's Everyone list shows when the session started and the last 6 characters of its key, so two of one person's sessions in one repository differ",
+          "W3 (ui): each row of the owner's Agents page shows when the session started and the last 6 characters of its key, so two of one person's sessions in one repository differ",
           evRows.length === 2 && evRows[0] !== evRows[1] && [w3a.key, w3b.key].every((k) => evRows.some((t) => t.includes(`…${k.slice(-6)}`))) && evRows.every((t) => /started /.test(t)),
           JSON.stringify(evRows),
         );
 
         // C3-4: a launch from the goal page reloads "Agents on this goal" in place: exactly one card at every moment (keyed by
         // the goal's version, a launch made a second card beside the first, with the New version form sharing its key),
-        // never a "Loading…" on the page, and the hold reason typed into it stays.
+        // never a "Loading…" on the page, and the hold reason typed under the title stays.
         await open(pO, `/app/w/${XW}/goals/${GL?.id}`);
         await pO.waitForFunction(() => !!document.querySelector("#agents-on-goal") && [...document.querySelectorAll("button")].some((b) => b.textContent === "Launch v2"), { timeout: 15000 }).catch(() => undefined);
-        // With no shared session on the goal the hold controls are folded (LIM-2513): open them as a person would.
-        const holdFolded = await pO.$("#agents-on-goal [data-hold-folded]:not([open]) summary");
-        if (holdFolded) await holdFolded.click();
-        await pO.evaluate(() => {
-          const f = [...document.querySelectorAll("#agents-on-goal label")].find((x) => x.querySelector("span")?.textContent?.trim() === "Reason (optional, shown to the developers)")?.querySelector("input");
-          f?.setAttribute("data-typing", "1");
-        });
-        await pO.type("#agents-on-goal [data-typing]", "Keep this reason");
+        await press(pO, "#hold", "Hold");
+        await pO.type("#hold [data-hold-form] input", "Keep this reason");
         await pO.evaluate(() => {
           window.__agentsGone = 0;
           new MutationObserver(() => {
@@ -12515,11 +13590,11 @@ try {
         const c34 = await pO.evaluate(() => ({
           gone: window.__agentsGone,
           cards: document.querySelectorAll("#agents-on-goal").length,
-          reason: document.querySelector("#agents-on-goal [data-typing]")?.value ?? null,
+          reason: document.querySelector("#hold [data-hold-form] input")?.value ?? null,
           pills: document.querySelector("h1")?.nextElementSibling?.textContent ?? "",
         }));
         check(
-          "C3-4 (ui): launching version 2 from the goal page reloads \"Agents on this goal\" in place: one card at every moment (never none, never a second one), no \"Loading…\", and the hold reason typed into it stays",
+          "C3-4 (ui): launching version 2 from the goal page reloads \"Agents on this goal\" in place: one card at every moment (never none, never a second one), no \"Loading…\", and the hold reason typed under the title stays",
           /version 2/.test(c34.pills) && c34.gone === 0 && c34.cards === 1 && c34.reason === "Keep this reason",
           JSON.stringify(c34),
         );
@@ -12548,11 +13623,11 @@ try {
         await press(pA, rSel, "Update to version 3");
         await pA.waitForFunction((s) => [...document.querySelectorAll(`${s} button`)].some((b) => b.textContent?.trim() === "Confirm: Update to version 3"), { timeout: 15000 }, rSel).catch(() => undefined);
         await press(pA, rSel, "Confirm: Update to version 3");
-        await pA.waitForFunction((s) => /Not recorded\. This request was countered/.test(document.querySelector(s)?.innerText ?? ""), { timeout: 15000 }, rSel).catch(() => undefined);
+        await pA.waitForFunction((s) => /Not recorded\. This proposal was countered/.test(document.querySelector(s)?.innerText ?? ""), { timeout: 15000 }, rSel).catch(() => undefined);
         const w6Text = await textOf(pA, rSel);
         check(
-          "W6 (ui): Update to version n on a request countered meanwhile (another tab) reads \"Not recorded. This request was countered by <approver>; review the counter.\" (wrong_state in the app's words, naming who countered it), never \"This request is countered\"",
-          ctrR.status === 200 && w6Text.includes(`Not recorded. This request was countered by ${XO.name}; review the counter.`) && !w6Text.includes("This request is countered"),
+          "W6 (ui): Update to version n on a request countered meanwhile (another tab) reads \"Not recorded. This proposal was countered by <approver>; review the counter.\" (wrong_state in the app's words, naming who countered it), never \"This proposal is countered\"",
+          ctrR.status === 200 && w6Text.includes(`Not recorded. This proposal was countered by ${XO.name}; review the counter.`) && !w6Text.includes("This proposal is countered"),
           `${ctrR.status} ${ctrR.text.slice(0, 200)} ${w6Text.slice(0, 600)}`,
         );
 
@@ -12747,7 +13822,7 @@ try {
     const zAct = (u, g, id, action, body = {}) => za(u, "POST", `${zcrs(g)}/${id}/${action}`, body);
     const zRead = (u, g, id) => za(u, "GET", `${zcrs(g)}/${id}`).then((r) => r.json);
     const zPropose = (g, changes) => za(ZB, "POST", zcrs(g.id), { base_version: 1, changes, reason: "Cycle 8" }).then((r) => r.json);
-    const DECLINED = `This request was declined by ${ZA.name}, so nothing changes.`;
+    const DECLINED = `This proposal was declined by ${ZA.name}, so nothing changes.`;
 
     // -- C8-1: evidence on a request decided meanwhile is refused in the app's words, as every other action is --
     const [GE1, GE2, GE3] = [await zGoal("Evidence declined"), await zGoal("Evidence withdrawn"), await zGoal("Evidence approved")];
@@ -12757,8 +13832,8 @@ try {
     const [ev1, ev2, ev3] = [await lateEv(GE1, e1, 1), await lateEv(GE2, e2, 2), await lateEv(GE3, e3, 3)];
     const lateRows = withDb((d) => d.prepare("SELECT COUNT(*) AS n FROM v2_change_request_evidence WHERE url LIKE 'https://docs.example.com/c8-%'").get().n);
     check(
-      "C8-1: adding evidence to a request declined, withdrawn or approved meanwhile is 409 wrong_state in the app's words, as every other action on a change request: \"This request was declined by <approver>, so nothing changes.\", to its requester \"You withdrew this request, so nothing changes.\" (c9 W3), \"This request was already approved by <approver>.\" (c9 W6: no \"reload\"; never \"This request is rejected\"); nothing is added",
-      decided.every((r) => r.status === 200) && [ev1, ev2, ev3].every((r) => r.status === 409 && r.json?.error === "wrong_state") && ev1.json.message === DECLINED && ev2.json.message === "You withdrew this request, so nothing changes." && ev3.json.message === `This request was already approved by ${ZA.name}.` && lateRows === 0,
+      "C8-1: adding evidence to a request declined, withdrawn or approved meanwhile is 409 wrong_state in the app's words, as every other action on a change request: \"This proposal was declined by <approver>, so nothing changes.\", to its requester \"You withdrew this proposal, so nothing changes.\" (c9 W3), \"This proposal was already approved by <approver>.\" (c9 W6: no \"reload\"; never \"This proposal is rejected\"); nothing is added",
+      decided.every((r) => r.status === 200) && [ev1, ev2, ev3].every((r) => r.status === 409 && r.json?.error === "wrong_state") && ev1.json.message === DECLINED && ev2.json.message === "You withdrew this proposal, so nothing changes." && ev3.json.message === `This proposal was already approved by ${ZA.name}.` && lateRows === 0,
       `${decided.map((r) => r.status)} ${[ev1, ev2, ev3].map((r) => `${r.status} ${r.text}`).join(" | ")} ${lateRows}`,
     );
     // The sweep: no refusal of a change request, alignment, target change or ask builds its own "This request is <state>".
@@ -12781,7 +13856,7 @@ try {
     // -- W2: the request's read carries the server's own words for its state --
     const e1Read = await zRead(ZB, GE1.id, e1?.id);
     const e2Read = await zRead(ZA, GE2.id, e2?.id);
-    check("W2: a request's read has state_note, the wrong_state words for its state (\"This request was declined by Zoe Approver, so nothing changes.\"; withdrawn: \"… withdrawn by Zak Asker …\")", e1Read?.state === "rejected" && e1Read.state_note === DECLINED && e2Read?.state_note === `This request was withdrawn by ${ZB.name}, so nothing changes.`, `${e1Read?.state_note} | ${e2Read?.state_note}`);
+    check("W2: a request's read has state_note, the wrong_state words for its state (\"This proposal was declined by Zoe Approver, so nothing changes.\"; withdrawn: \"… withdrawn by Zak Asker …\")", e1Read?.state === "rejected" && e1Read.state_note === DECLINED && e2Read?.state_note === `This proposal was withdrawn by ${ZB.name}, so nothing changes.`, `${e1Read?.state_note} | ${e2Read?.state_note}`);
 
     // -- C8-2: a counter on a request behind its goal is compared with the request's base, and the refusal says so --
     const GB = await zGoal("Behind goal");
@@ -12791,9 +13866,9 @@ try {
     const bReadReq = (await za(ZB, "GET", `/goals/${GB.id}?counter=${b1?.id}`)).json;
     const bBack = await zAct(ZA, GB.id, b1?.id, "counter", { revision: 1, changes: { title: "Behind goal", measures: [] }, note: "Back to the old name" });
     check(
-      "C8-2: GET ?counter= gives the approver counter_base, the request's base version (version 1: title \"Behind goal\", no measures) though the goal is at version 2 (null for the requester); a counter that sets the title back and removes the version-2 measure is 409 no_change naming that version: \"This suggestion changes nothing on version 1, the version this request was made against (the goal is now at version 2), …\"",
+      "C8-2: GET ?counter= gives the approver counter_base, the request's base version (version 1: title \"Behind goal\", no measures) though the goal is at version 2 (null for the requester); a counter that sets the title back and removes the version-2 measure is 409 no_change naming that version: \"This suggestion changes nothing on version 1, the version this proposal was made against (the goal is now at version 2), …\"",
       bV2.status === 201 && bRead?.goal?.version === 2 && bRead.counter_base?.title === "Behind goal" && JSON.stringify(bRead.counter_base.measures) === "[]" && bRead.counter_base.status === "active" && bReadReq?.counter_base === null &&
-        bBack.status === 409 && bBack.json?.error === "no_change" && bBack.json.message === "This suggestion changes nothing on version 1, the version this request was made against (the goal is now at version 2), so there is nothing to suggest. Change a field to suggest something else, or decline the request.",
+        bBack.status === 409 && bBack.json?.error === "no_change" && bBack.json.message === "This suggestion changes nothing on version 1, the version this proposal was made against (the goal is now at version 2), so there is nothing to suggest. Change a field to suggest something else, or decline the proposal.",
       `${bV2.status} ${JSON.stringify(bRead?.counter_base)} ${JSON.stringify(bReadReq?.counter_base)} ${bBack.status} ${bBack.text}`,
     );
 
@@ -12807,9 +13882,9 @@ try {
     const nIf = await zAct(ZA, GN2.id, n2?.id, "counter", { revision: 1, changes: { title: "Norm two, renamed" }, note: "If", condition: "Docs first" });
     const bSame = await zAct(ZA, GB.id, b1?.id, "counter", { revision: 1, changes: { title: "Behind goal renamed" }, note: "The same thing" });
     check(
-      "W4: a counter whose changes are the request's own, with no condition, is 409 no_change \"That's what the request already asks for: approve it instead.\" and nothing is recorded (on a request behind its goal: \"… approve it once Zak Asker updates it to version 2.\"); with a condition (Accept if…) it is countered",
-      nSame.status === 409 && nSame.json?.error === "no_change" && nSame.json.message === "That's what the request already asks for: approve it instead." && nAfter?.state === "pending" && nAfter.revision === 1 &&
-        nIf.status === 200 && nIf.json?.state === "countered" && bSame.status === 409 && bSame.json?.message === `That's what the request already asks for: approve it once ${ZB.name} updates it to version 2.`,
+      "W4: a counter whose changes are the request's own, with no condition, is 409 no_change \"That's what the proposal already asks for: approve it instead.\" and nothing is recorded (on a request behind its goal: \"… approve it once Zak Asker updates it to version 2.\"); with a condition (Accept if…) it is countered",
+      nSame.status === 409 && nSame.json?.error === "no_change" && nSame.json.message === "That's what the proposal already asks for: approve it instead." && nAfter?.state === "pending" && nAfter.revision === 1 &&
+        nIf.status === 200 && nIf.json?.state === "countered" && bSame.status === 409 && bSame.json?.message === `That's what the proposal already asks for: approve it once ${ZB.name} updates it to version 2.`,
       `${nSame.status} ${nSame.text} ${nAfter?.state} ${nIf.status} ${bSame.status} ${bSame.text}`,
     );
 
@@ -12832,7 +13907,7 @@ try {
       mcpAll.slice(0, 900),
     );
     // A count followed by a fixed plural noun, without count() (lib/v2/plural.mts), in any MCP or server message.
-    const VERBS = new Set(["is", "was", "has", "does", "needs", "counts", "contributes", "stays", "updates", "yours", "runs", "gives", "starts"]);
+    const VERBS = new Set(["is", "was", "has", "does", "needs", "counts", "contributes", "stays", "updates", "yours", "runs", "gives", "starts", "goes"]);
     const PLURAL_OK = [
       ["lib/v2/validate.ts", "${k} items are too long"], // k is a field name
       ["lib/v2/goals.ts", "anchors.${k} items are too long"], // k is a field name
@@ -12841,6 +13916,8 @@ try {
       ["lib/v2/metrics-core.mts", "${a.codes_from_requests} from requests"], // "<n> (codes) from requests"
       ["lib/mcp/register.ts", "${s.window.days} days"], // the 30-day snapshot window
       ["lib/v2/db.ts", "${MIGRATIONS.length} migrations"], // a startup invariant, never one
+      ["lib/v2/record.ts", "${whose(r.requester_id, row.actor_id)} new targets"], // a person's
+      ["lib/v2/record.ts", "${person()} shared sessions"], // a person's
     ];
     const plurals = [];
     for (const dir of ["lib/mcp", "lib/v2"])
@@ -12926,8 +14003,8 @@ try {
           return { view: card?.getAttribute("data-cr-view"), notice: card?.querySelector("[data-notice]")?.getAttribute("data-notice") ?? null, text: card?.innerText ?? "", buttons: [...(card?.querySelectorAll("button") ?? [])].map((b) => b.textContent?.trim()) };
         }, e4Card);
         check(
-          "C8-1 (ui): Add link on a request declined in another tab reads \"Not recorded. This request was declined by Zoe Approver, so nothing changes.\" (a focused refusal, never \"This request is rejected\") and the card reloads as the declined record (\"Declined by Zoe Approver\", no Withdraw)",
-          e4No.status === 200 && e4Ui.view === "record" && e4Ui.notice === "refused" && e4Ui.text.includes(`Not recorded. ${DECLINED}`) && e4Ui.text.includes(`Declined by ${ZA.name}`) && !e4Ui.buttons.includes("Withdraw") && !/rejected|This request is/i.test(e4Ui.text),
+          "C8-1 (ui): Add link on a request declined in another tab reads \"Not recorded. This proposal was declined by Zoe Approver, so nothing changes.\" (a focused refusal, never \"This proposal is rejected\") and the card reloads as the declined record (\"Declined by Zoe Approver\", no Withdraw)",
+          e4No.status === 200 && e4Ui.view === "record" && e4Ui.notice === "refused" && e4Ui.text.includes(`Not recorded. ${DECLINED}`) && e4Ui.text.includes(`Declined by ${ZA.name}`) && !e4Ui.buttons.includes("Withdraw") && !/rejected|This proposal is/i.test(e4Ui.text),
           JSON.stringify(e4Ui).slice(0, 700),
         );
 
@@ -12945,7 +14022,7 @@ try {
         const w2Text = await textOf(pB, w2Card);
         const w2After = await zRead(ZA, GW2.id, w2?.id);
         check(
-          "W2 (ui): confirming Withdraw on a request declined meanwhile sends nothing and reads \"Not recorded. This request was declined by Zoe Approver, so nothing changes. Nothing was sent. …\", the server's words, and the record says \"declined\" and \"Declined by Zoe Approver\", never \"rejected\"",
+          "W2 (ui): confirming Withdraw on a request declined meanwhile sends nothing and reads \"Not recorded. This proposal was declined by Zoe Approver, so nothing changes. Nothing was sent. …\", the server's words, and the record says \"declined\" and \"Declined by Zoe Approver\", never \"rejected\"",
           w2No.status === 200 && w2After?.state === "rejected" && w2Text.includes(`Not recorded. ${DECLINED} Nothing was sent. Read it again and decide again.`) && w2Text.includes(`Declined by ${ZA.name}`) && !/rejected/i.test(w2Text),
           w2Text.slice(0, 700),
         );
@@ -12968,15 +14045,15 @@ try {
         const bRemovedForm = await textOf(pA, bForm);
         await typeIn(pA, bForm, "Goal", "Behind goal, retitled");
         const bChanged = await reviewState(pA, bCard);
-        const SAME_BASE_BEHIND = "This suggestion is the same as the request's base, version 1 (the goal is now at version 2); change a field to suggest something.";
+        const SAME_BASE_BEHIND = "This suggestion is the same as version 1, the version the proposal was made against (the goal is now at version 2); change a field to suggest something.";
         check(
-          "C8-2 (ui): on a request behind its goal, Suggest a change compares with the request's base version as the server does: with the title set back and the version-2 measure removed, Review this decision stays disabled, saying \"This suggestion is the same as the request's base, version 1 (the goal is now at version 2); change a field to suggest something.\"; a real change enables it",
+          "C8-2 (ui): on a request behind its goal, Suggest a change compares with the request's base version as the server does: with the title set back and the version-2 measure removed, Review this decision stays disabled, saying \"This suggestion is the same as version 1, the version the proposal was made against (the goal is now at version 2); change a field to suggest something.\"; a real change enables it",
           bTitleBack.review === "disabled" && bTitleBack.reason === SAME_BASE_BEHIND && !bRemovedForm.includes("Added in v2") && bRemoved.review === "disabled" && bRemoved.reason === SAME_BASE_BEHIND && bChanged.review === "enabled" && bChanged.reason === "",
           JSON.stringify({ bTitleBack, bRemoved, bChanged }),
         );
         check(
-          "W4 (ui): Suggest a change on a behind request opens with Review this decision disabled and \"That's what the request already asks for: approve it once Zak Asker updates it to version 2.\"",
-          bOpen.review === "disabled" && bOpen.reason === `That's what the request already asks for: approve it once ${ZB.name} updates it to version 2.`,
+          "W4 (ui): Suggest a change on a behind request opens with Review this decision disabled and \"That's what the proposal already asks for: approve it once Zak Asker updates it to version 2.\"",
+          bOpen.review === "disabled" && bOpen.reason === `That's what the proposal already asks for: approve it once ${ZB.name} updates it to version 2.`,
           JSON.stringify(bOpen),
         );
 
@@ -12997,13 +14074,13 @@ try {
         await typeIn(pA, nForm, "Goal", "Norm 3");
         const nChanged = await reviewState(pA, nCard);
         check(
-          "W4 (ui): Suggest a change opens with the request's own fields and, with a note but no condition, keeps Review this decision disabled next to \"That's what the request already asks for: approve it instead.\"; writing an Accept if… condition enables it",
-          nOpen.review === "disabled" && nOpen.reason === "That's what the request already asks for: approve it instead." && nIfUi.review === "enabled" && nIfUi.reason === "",
+          "W4 (ui): Suggest a change opens with the request's own fields and, with a note but no condition, keeps Review this decision disabled next to \"That's what the proposal already asks for: approve it instead.\"; writing an Accept if… condition enables it",
+          nOpen.review === "disabled" && nOpen.reason === "That's what the proposal already asks for: approve it instead." && nIfUi.review === "enabled" && nIfUi.reason === "",
           JSON.stringify({ nOpen, nIfUi }),
         );
         check(
-          "W3 (ui): setting an ordinary request's field back to its base value disables Review this decision with the reason \"This suggestion is the same as the request's base; change a field to suggest something.\"; changing it enables Review and the reason goes",
-          nBase.review === "disabled" && nBase.reason === "This suggestion is the same as the request's base; change a field to suggest something." && nChanged.review === "enabled" && nChanged.reason === "",
+          "W3 (ui): setting an ordinary request's field back to its base value disables Review this decision with the reason \"This suggestion is the same as the version the proposal was made against; change a field to suggest something.\"; changing it enables Review and the reason goes",
+          nBase.review === "disabled" && nBase.reason === "This suggestion is the same as the version the proposal was made against; change a field to suggest something." && nChanged.review === "enabled" && nChanged.reason === "",
           JSON.stringify({ nBase, nChanged }),
         );
         check("c8 web fix (ui): no page error", errors.length === 0, errors.slice(0, 3).join(" | "));
@@ -13046,7 +14123,7 @@ try {
     const qRead = (u, g, id) => qa(u, "GET", `${qcrs(g)}/${id}`).then((r) => r.json);
     const qPropose = (g, changes) => qa(QB, "POST", qcrs(g.id), { base_version: 1, changes, reason: "Cycle 9" }).then((r) => r.json);
     const qLink = (g, cr, n, revision) => qa(QB, "POST", `${qcrs(g.id)}/${cr?.id}/evidence`, { kind: "doc", url: `https://docs.example.com/c9-${n}`, label: `Link ${n}`, ...(revision ? { revision } : {}) });
-    const DECLINED = `This request was declined by ${QA.name}, so nothing changes.`;
+    const DECLINED = `This proposal was declined by ${QA.name}, so nothing changes.`;
 
     // -- W1: removing your own link from a request declined meanwhile is refused in the words adding one gets (C8-1) --
     const GR1 = await qGoal("Remove after decline");
@@ -13056,7 +14133,7 @@ try {
     const r1Remove = await qa(QB, "DELETE", `${qcrs(GR1.id)}/${r1?.id}/evidence/${r1Link.json?.evidence?.id}`);
     const r1Left = withDb((d) => d.prepare("SELECT COUNT(*) AS n FROM v2_change_request_evidence WHERE change_request_id = ?").get(r1?.id).n);
     check(
-      "c9 W1: removing your own link from a request declined meanwhile is 409 evidence_frozen in the words every refusal of the request gives, \"This request was declined by <approver>, so nothing changes.\" (never \"This link is kept as it was: its revision was superseded or the request was decided\"); the link stays",
+      "c9 W1: removing your own link from a request declined meanwhile is 409 evidence_frozen in the words every refusal of the request gives, \"This proposal was declined by <approver>, so nothing changes.\" (never \"This link is kept as it was: its revision was superseded or the request was decided\"); the link stays",
       r1Link.status === 201 && r1No.status === 200 && r1Remove.status === 409 && r1Remove.json?.error === "evidence_frozen" && r1Remove.json.message === DECLINED && r1Left === 1,
       `${r1Link.status} ${r1No.status} ${r1Remove.status} ${r1Remove.text} ${r1Left}`,
     );
@@ -13067,8 +14144,8 @@ try {
     const r2Ctr = await qAct(QA, GR2.id, r2?.id, "counter", { revision: 1, changes: { title: "Remove after counter, countered" }, note: "Shorter" });
     const r2Remove = await qa(QB, "DELETE", `${qcrs(GR2.id)}/${r2?.id}/evidence/${r2Link.json?.evidence?.id}`);
     check(
-      "c9 W1: removing a link frozen by a counter is 409 evidence_frozen \"This link is on revision 1, and the request has moved on to revision 2, so the link is kept as it was.\"",
-      r2Ctr.status === 200 && r2Remove.status === 409 && r2Remove.json?.error === "evidence_frozen" && r2Remove.json.message === "This link is on revision 1, and the request has moved on to revision 2, so the link is kept as it was.",
+      "c9 W1: removing a link frozen by a counter is 409 evidence_frozen \"This link is on revision 1, and the proposal has moved on to revision 2, so the link is kept as it was.\"",
+      r2Ctr.status === 200 && r2Remove.status === 409 && r2Remove.json?.error === "evidence_frozen" && r2Remove.json.message === "This link is on revision 1, and the proposal has moved on to revision 2, so the link is kept as it was.",
       `${r2Ctr.status} ${r2Remove.status} ${r2Remove.text}`,
     );
 
@@ -13077,8 +14154,8 @@ try {
     const r2Dup1 = await qLink(GR2, r2, 4, 2);
     const r2Dup2 = await qLink(GR2, r2, 4, 2);
     check(
-      "c9 W6: a link sent for revision 1 of a request countered meanwhile is 409 stale_revision \"This request changed after you read it: Quinn Approver countered it, and it is now at revision 2. Add the link again if it supports that revision.\" (never \"…; reload and try again\"); the same link twice is 409 duplicate_evidence \"This link is already on revision 2, so it isn't added twice.\"",
-      r2Stale.status === 409 && r2Stale.json?.error === "stale_revision" && r2Stale.json.message === `This request changed after you read it: ${QA.name} countered it, and it is now at revision 2. Add the link again if it supports that revision.` &&
+      "c9 W6: a link sent for revision 1 of a request countered meanwhile is 409 stale_revision \"This proposal changed after you read it: Quinn Approver countered it, and it is now at revision 2. Add the link again if it supports that revision.\" (never \"…; reload and try again\"); the same link twice is 409 duplicate_evidence \"This link is already on revision 2, so it isn't added twice.\"",
+      r2Stale.status === 409 && r2Stale.json?.error === "stale_revision" && r2Stale.json.message === `This proposal changed after you read it: ${QA.name} countered it, and it is now at revision 2. Add the link again if it supports that revision.` &&
         r2Dup1.status === 201 && r2Dup2.status === 409 && r2Dup2.json?.error === "duplicate_evidence" && r2Dup2.json.message === "This link is already on revision 2, so it isn't added twice.",
       `${r2Stale.status} ${r2Stale.text} | ${r2Dup1.status} | ${r2Dup2.status} ${r2Dup2.text}`,
     );
@@ -13095,10 +14172,10 @@ try {
     const r3Again = await qAct(QB, GR3.id, r3?.id, "withdraw");
     const r3ToApprover = await qAct(QA, GR3.id, r3?.id, "reject", { reason: "Late" });
     check(
-      "c9 W3: to the person who did it a change request's refusal says \"you\": the approver who countered it hears \"You countered this request; it waits on Quentin Asker to accept it.\" (never \"…countered by Quinn Approver; review the counter.\"), the one who declined it \"You declined this request, so nothing changes.\" (its state_note too), its requester \"You withdrew this request, so nothing changes.\"; anyone else still hears the name",
-      r2ApproveSelf.status === 409 && r2ApproveSelf.json?.message === `You countered this request; it waits on ${QB.name} to accept it.` && r2Note === r2ApproveSelf.json.message &&
-        r1DeclineSelf.status === 409 && r1DeclineSelf.json?.message === "You declined this request, so nothing changes." && r1NoteA === "You declined this request, so nothing changes." && r1NoteB === DECLINED &&
-        r3Again.status === 409 && r3Again.json?.message === "You withdrew this request, so nothing changes." && r3ToApprover.status === 409 && r3ToApprover.json?.message === `This request was withdrawn by ${QB.name}, so nothing changes.`,
+      "c9 W3: to the person who did it a change request's refusal says \"you\": the approver who countered it hears \"You countered this proposal; it waits on Quentin Asker to accept it.\" (never \"…countered by Quinn Approver; review the counter.\"), the one who declined it \"You declined this proposal, so nothing changes.\" (its state_note too), its requester \"You withdrew this proposal, so nothing changes.\"; anyone else still hears the name",
+      r2ApproveSelf.status === 409 && r2ApproveSelf.json?.message === `You countered this proposal; it waits on ${QB.name} to accept it.` && r2Note === r2ApproveSelf.json.message &&
+        r1DeclineSelf.status === 409 && r1DeclineSelf.json?.message === "You declined this proposal, so nothing changes." && r1NoteA === "You declined this proposal, so nothing changes." && r1NoteB === DECLINED &&
+        r3Again.status === 409 && r3Again.json?.message === "You withdrew this proposal, so nothing changes." && r3ToApprover.status === 409 && r3ToApprover.json?.message === `This proposal was withdrawn by ${QB.name}, so nothing changes.`,
       `${r2ApproveSelf.text} | ${r2Note} | ${r1DeclineSelf.text} | ${r1NoteA} | ${r1NoteB} | ${r3Again.text} | ${r3ToApprover.text}`,
     );
     // Target changes and alignments say it the same way.
@@ -13234,7 +14311,7 @@ try {
         await pB.waitForFunction((c) => document.querySelector(c)?.getAttribute("data-cr-view") === "record" && !!document.querySelector(`${c} [data-notice]`), { timeout: 15000 }, u1Card).catch(() => undefined);
         const u1Ui = await cardState(pB, u1Card);
         check(
-          "c9 W1 (ui): Remove on your own link of a request declined in another tab reads, focused, \"Not recorded. This request was declined by Quinn Approver, so nothing changes.\" (never the raw \"This link is kept as it was…\") and the card reloads as the declined record (\"Declined by Quinn Approver\", no Withdraw, no Remove)",
+          "c9 W1 (ui): Remove on your own link of a request declined in another tab reads, focused, \"Not recorded. This proposal was declined by Quinn Approver, so nothing changes.\" (never the raw \"This link is kept as it was…\") and the card reloads as the declined record (\"Declined by Quinn Approver\", no Withdraw, no Remove)",
           u1Link.status === 201 && u1No.status === 200 && u1Ui.view === "record" && u1Ui.notice === "refused" && u1Ui.focused && u1Ui.text.includes(`Not recorded. ${DECLINED}`) && u1Ui.text.includes(`Declined by ${QA.name}`) && !u1Ui.buttons.includes("Withdraw") && !u1Ui.buttons.includes("Remove") && !/kept as it was/.test(u1Ui.text),
           JSON.stringify(u1Ui).slice(0, 700),
         );
@@ -13253,8 +14330,8 @@ try {
         await pB.waitForNetworkIdle({ idleTime: 300, timeout: 15000, concurrency: 1 }).catch(() => undefined);
         const u2Ui = await cardState(pB, u2Card);
         check(
-          "c9 W6 (ui): Add link on a request countered in another tab reads \"Not recorded. This request changed after you read it: Quinn Approver countered it, and it is now at revision 2. Add the link again if it supports that revision.\" on the reloaded card (now offering Accept the change), never \"…; reload and try again\"",
-          u2Ctr.status === 200 && u2Ui.notice === "refused" && u2Ui.noticeText === `Not recorded. This request changed after you read it: ${QA.name} countered it, and it is now at revision 2. Add the link again if it supports that revision.` && u2Ui.text.includes("Accept the change"),
+          "c9 W6 (ui): Add link on a request countered in another tab reads \"Not recorded. This proposal changed after you read it: Quinn Approver countered it, and it is now at revision 2. Add the link again if it supports that revision.\" on the reloaded card (now offering Accept the change), never \"…; reload and try again\"",
+          u2Ctr.status === 200 && u2Ui.notice === "refused" && u2Ui.noticeText === `Not recorded. This proposal changed after you read it: ${QA.name} countered it, and it is now at revision 2. Add the link again if it supports that revision.` && u2Ui.text.includes("Accept the change"),
           JSON.stringify(u2Ui).slice(0, 700),
         );
 
@@ -13300,9 +14377,9 @@ try {
         // W2 (ui): the Home's first-run card lists what an agent reads in the app's words.
         const pO = await as(QO);
         await open(pO, `/app/w/${QW}`);
-        // QW has goals, so the panel is compact: the read list is behind "Connect an agent".
+        // QW has goals, so the panel is compact: the read list is behind "Connect another AI app".
         await pO.waitForSelector('[data-first-run="compact"]', { timeout: 15000 }).catch(() => undefined);
-        await press(pO, "[data-first-run]", "Connect an agent");
+        await press(pO, "[data-first-run]", "Connect another AI app");
         await pO.waitForSelector('[data-tool="align_get_decision_record"]', { timeout: 15000 }).catch(() => undefined);
         const readLine = await textOf(pO, '[data-tool="align_get_decision_record"]');
         const homeText = await textOf(pO, "main");
@@ -13755,11 +14832,11 @@ try {
     const w3Still = [JSON.stringify(sAlNow(w3Al)), JSON.stringify(sCrNow(w3Cr)), JSON.stringify(sRlNow(w3Rl)), JSON.stringify(sCrNow(w3Launch))];
     const w3Then = [await sAlAct(SO, w3Al, "reject", { revision: 1 }), await sCrAct(SO, w3Cr, "reject", { revision: 1, reason: "No" }), await sRlAct(SO, w3Rl, "reject", { revision: 1, reason: "No" })];
     check(
-      "c11 W3 (E2E-WEB cycle 11): an alignment, change request or target change decision sent for a revision it never reached is 400 unknown_revision \"This request has no revision <n>: it is at revision 1, so nothing was recorded. Read it again and decide again.\" (\"This proposal …\" for a target change), never the stale \"changed after you read it\"; a change request's or target change's revision that isn't a whole number is 400 in the same words as an alignment's (W1); nothing changes, and the same decision with the current revision is then recorded",
+      "c11 W3 (E2E-WEB cycle 11): an alignment, change request or target change decision sent for a revision it never reached is 400 unknown_revision \"This request has no revision <n>: it is at revision 1, so nothing was recorded. Read it again and decide again.\" (\"This proposal …\" for a change request and a target change), never the stale \"changed after you read it\"; a change request's or target change's revision that isn't a whole number is 400 in the same words as an alignment's (W1); nothing changes, and the same decision with the current revision is then recorded",
       future(w3Out.alApprove, "request", 2, 1) && future(w3Out.alReject, "request", 5, 1) && future(w3Out.alWithdraw, "request", 9, 1) &&
-        future(w3Out.crApprove, "request", 2, 1) && future(w3Out.crReject, "request", 3, 1) && future(w3Out.crWithdraw, "request", 4, 1) &&
+        future(w3Out.crApprove, "proposal", 2, 1) && future(w3Out.crReject, "proposal", 3, 1) && future(w3Out.crWithdraw, "proposal", 4, 1) &&
         future(w3Out.rlApprove, "proposal", 2, 1) && future(w3Out.rlReject, "proposal", 3, 1) && future(w3Out.rlWithdraw, "proposal", 4, 1) &&
-        future(w3NotYet, "request", 2, 1) && w3Bad.every((r) => r.status === 400 && r.json?.message === NO_REV) &&
+        future(w3NotYet, "proposal", 2, 1) && w3Bad.every((r) => r.status === 400 && r.json?.message === NO_REV) &&
         JSON.stringify(w3Still) === JSON.stringify([JSON.stringify({ state: "pending", revision: 1 }), JSON.stringify({ state: "pending", revision: 1, launch: null }), JSON.stringify({ state: "pending", revision: 1, launch: null, launch_by: null }), JSON.stringify({ state: "approved", revision: 1, launch: "pending" })]) &&
         w3Then.every((r) => r.status === 200 && r.json?.state === "rejected"),
       `${Object.entries(w3Out).map(([k, r]) => `${k}=${r.status} ${r.json?.error} ${r.json?.message}`).join(" | ")} || ${w3NotYet.text} || ${w3Bad.map((r) => r.text).join(" | ")} || ${w3Still.join(" ")} || ${w3Then.map((r) => `${r.status} ${r.json?.state}`).join(" ")}`,
@@ -13872,7 +14949,7 @@ try {
     const c2Out = [];
     for (const action of ["approve", "counter", "accept_counter", "reject", "withdraw", "revoke"]) c2Out.push(["alignment", action, "request", await ta(TO, "POST", `/alignments/${c2Al?.id}/${action}`, c2Bodies.al)]);
     for (const action of ["approve", "approve_and_launch", "launch", "not_yet", "reject", "counter", "accept_counter", "acknowledge", "withdraw", "rebase"])
-      c2Out.push(["change request", action, "request", await ta(TO, "POST", `/goals/${c2Cr.g?.id}/change-requests/${c2Cr.cr?.id}/${action}`, c2Bodies.cr)]);
+      c2Out.push(["change request", action, "proposal", await ta(TO, "POST", `/goals/${c2Cr.g?.id}/change-requests/${c2Cr.cr?.id}/${action}`, c2Bodies.cr)]);
     for (const action of ["approve", "approve_and_launch", "launch", "not_yet", "counter", "accept_counter", "reject", "withdraw"]) c2Out.push(["target change", action, "proposal", await ta(TO, "POST", `/reallocations/${c2Rl?.id}/${action}`, c2Bodies.rl)]);
     const c2Wrong = c2Out.filter(([, , what, r]) => !(r.status === 400 && r.json?.error === "unknown_revision" && r.json.message === FUTURE12(what)));
     check(
@@ -14123,9 +15200,9 @@ try {
     const d1 = await decide(FO, cr1, "approve_and_launch", { revision: 1 });
     results.push(["approve_and_launch", d1]);
     check(
-      "laneb foresight: Approve and launch previewed: \"3 agent sessions switch to version 2\", the goal moves from version 1 to 2 with a before and after, 1 dependent goal sees version 2, recorded as approved and launched; events held back, not written",
+      "laneb foresight: Approve and launch previewed: \"3 agents switch to version 2\", the goal moves from version 1 to 2 with a before and after, 1 dependent goal sees version 2, recorded as approved and launched; events held back, not written",
       d1.preview.status === 200 && d1.preview.json?.quiet === false &&
-        d1.preview.json.lines.some((l) => l.kind === "agents" && l.text === `3 agent sessions switch to version 2 of “${FG?.title}”`) &&
+        d1.preview.json.lines.some((l) => l.kind === "agents" && l.text === `3 agents switch to version 2 of “${FG?.title}”`) &&
         d1.preview.json.lines.some((l) => l.kind === "goal" && l.compare?.before?.title === FG?.title && l.compare?.after?.title === "Cut onboarding to one day, with a buddy") &&
         d1.preview.json.lines.some((l) => l.kind === "dependents" && l.text === "1 dependent goal sees version 2" && l.detail?.join() === `“${FDep?.title}”`) &&
         d1.preview.json.lines.some((l) => l.kind === "record" && l.text === "Recorded as approved and launched as version 2") &&
@@ -14148,8 +15225,8 @@ try {
     const d3 = await decide(FO, cr2, "launch", {});
     results.push(["launch", d3]);
     check(
-      "laneb foresight: Launch previewed: \"3 agent sessions switch to version 3\" and \"Recorded as approved and launched as version 3\"",
-      d3.preview.status === 200 && d3.preview.json?.lines.some((l) => l.text === `3 agent sessions switch to version 3 of “Cut onboarding to one day, with a buddy”`) && d3.preview.json.lines.some((l) => l.text === "Recorded as approved and launched as version 3") && d3.real.status === 200,
+      "laneb foresight: Launch previewed: \"3 agents switch to version 3\" and \"Recorded as approved and launched as version 3\"",
+      d3.preview.status === 200 && d3.preview.json?.lines.some((l) => l.text === `3 agents switch to version 3 of “Cut onboarding to one day, with a buddy”`) && d3.preview.json.lines.some((l) => l.text === "Recorded as approved and launched as version 3") && d3.real.status === 200,
       `${d3.preview.text.slice(0, 600)} | ${d3.real.status}`,
     );
 
@@ -14263,7 +15340,7 @@ try {
         const agentsText = () => pg.evaluate(() => document.querySelector('[data-foresight-line="agents"]')?.textContent?.trim() ?? null);
         const agentsSay = (n, more = "true") =>
           pg
-            .waitForFunction(`new RegExp("^${n} agent sessions switch").test(document.querySelector('[data-foresight-line="agents"]')?.textContent?.trim() ?? "") && (${more})`, { timeout: 30000 })
+            .waitForFunction(`new RegExp("^${n} agents switch").test(document.querySelector('[data-foresight-line="agents"]')?.textContent?.trim() ?? "") && (${more})`, { timeout: 30000 })
             .then(() => agentsText())
             .catch(() => null);
         const setVisibility = (state) =>
@@ -14336,18 +15413,18 @@ try {
       }
       const ok = (s) => [200, 201].includes(s);
       check(
-        "laneb foresight (LIM-2514, Chrome 1440): with Approve and launch's confirmation open, a fourth session joining the goal makes the forecast read again by itself: \"4 agent sessions switch…\", an \"Updated\" note and the changed line marked, never blanking to \"Working out…\"",
-        wd6.status === 200 && /^3 agent sessions switch/.test(out.first ?? "") && out.updatedBefore === false && out.live && ok(out.bind4) && /^4 agent sessions switch/.test(out.second ?? "") && /^Updated/.test(out.updated ?? "") && out.marked?.includes("agents") && out.blanked === false,
+        "laneb foresight (LIM-2514, Chrome 1440): with Approve and launch's confirmation open, a fourth session joining the goal makes the forecast read again by itself: \"4 agents switch…\", an \"Updated\" note and the changed line marked, never blanking to \"Working out…\"",
+        wd6.status === 200 && /^3 agents switch/.test(out.first ?? "") && out.updatedBefore === false && out.live && ok(out.bind4) && /^4 agents switch/.test(out.second ?? "") && /^Updated/.test(out.updated ?? "") && out.marked?.includes("agents") && out.blanked === false,
         JSON.stringify({ wd6: wd6.status, first: out.first, live: out.live, bind4: out.bind4, second: out.second, updated: out.updated, marked: out.marked, blanked: out.blanked, error: out.error }),
       );
       check(
         "laneb foresight (LIM-2514 audit M3, Chrome 1440): while the tab is hidden a fifth session joining sends no preview, the 4-session forecast stays and the panel notes the move; back in view it reads once and says 5",
-        ok(out.bind5) && out.waiting && out.sentWhileHidden === 0 && /^4 agent sessions switch/.test(out.keptHidden ?? "") && /^5 agent sessions switch/.test(out.third ?? "") && out.waitingGone,
+        ok(out.bind5) && out.waiting && out.sentWhileHidden === 0 && /^4 agents switch/.test(out.keptHidden ?? "") && /^5 agents switch/.test(out.third ?? "") && out.waitingGone,
         JSON.stringify({ bind5: out.bind5, waiting: out.waiting, sentWhileHidden: out.sentWhileHidden, keptHidden: out.keptHidden, third: out.third, waitingGone: out.waitingGone, error: out.error }),
       );
       check(
         "laneb foresight (LIM-2514, Chrome 1440): a failed re-read keeps the 5-session forecast, says it couldn't be updated and offers Try again, which brings 6",
-        ok(out.bind6) && out.dropped === true && out.retryShown && /^5 agent sessions switch/.test(out.kept ?? "") && /Couldn.t update this forecast/.test(out.stale ?? "") && /^6 agent sessions switch/.test(out.fourth ?? "") && out.retryGone,
+        ok(out.bind6) && out.dropped === true && out.retryShown && /^5 agents switch/.test(out.kept ?? "") && /Couldn.t update this forecast/.test(out.stale ?? "") && /^6 agents switch/.test(out.fourth ?? "") && out.retryGone,
         JSON.stringify({ bind6: out.bind6, dropped: out.dropped, retryShown: out.retryShown, kept: out.kept, stale: out.stale, fourth: out.fourth, retryGone: out.retryGone, error: out.error }),
       );
       check(
@@ -14615,12 +15692,12 @@ try {
           `${d1.replace(/\n/g, " / ")} | ${d2.replace(/\n/g, " / ")}`,
         );
 
-        // Sessions tab (works but confusing): a stopped session says sharing stopped, never "Counting under: no goal".
+        // Agents page (works but confusing): a session no longer shared says so, never "Goal: No goal".
         await open(pL, `/app/w/${LW}/sessions`);
         const sessText = await pL.evaluate(() => document.body.innerText);
         check(
-          "A1-cross (ui, works but confusing): the Sessions tab says a stopped session's \"Sharing stopped <time>, so nothing more counts\", and \"Counting under\" only for sessions still shared",
-          /Sharing stopped .+, so nothing more counts\./.test(sessText) && (sessText.match(/Counting under:/g) ?? []).length === Object.keys(L).length - 1,
+          "A1-cross (ui, works but confusing): the Agents page says of a session no longer shared \"Sharing stopped <time>, so nothing more counts\", and \"Goal: ...\" only for sessions still shared",
+          /Sharing stopped .+, so nothing more counts\./.test(sessText) && (sessText.match(/^Goal: /gm) ?? []).length === Object.keys(L).length - 1,
           sessText.slice(0, 1200),
         );
 
@@ -14629,8 +15706,8 @@ try {
         await pL.waitForSelector("#goal-activity", { timeout: 15000 }).catch(() => undefined);
         const actText = await textOf(pL, "#goal-activity");
         check(
-          "A1-cross (ui, works but confusing): with only files whose paths aren't shared, Agent activity says \"These sessions reported working on 2 files whose paths aren't shared.\" and no empty \"Files these sessions reported working on\" heading",
-          actText.includes("These sessions reported working on 2 files whose paths aren't shared.") && !actText.includes("Files these sessions reported working on"),
+          "A1-cross (ui, works but confusing): with only files whose paths aren't shared, Agent activity says \"These agents reported working on 2 files whose paths aren't shared.\" and no empty \"Files these agents reported working on\" heading",
+          actText.includes("These agents reported working on 2 files whose paths aren't shared.") && !actText.includes("Files these agents reported working on"),
           actText,
         );
         check("a1 web fix (ui): no page error", errors.length === 0, errors.slice(0, 3).join(" | "));
@@ -14712,6 +15789,1159 @@ try {
     );
   }
   // ==== end fix:a1-web ====
+
+  // ==== fix:web-plan ====
+  // The one screen (Home, Review, Approve and launch, and the agents getting the version) and what a person meets around
+  // it: target changes, "Since you last looked", the decision page, versions, the goal form, People, History and the
+  // sample. On workspaces of their own. PO owns the workspace; PL leads team Checkout and owns its goal PG; PM is in the
+  // team with two agents on it; PC proposes changes; PV is a viewer.
+  {
+    const pUsers = {};
+    for (const [who, name] of [["PO", "Olive Owner"], ["PL", "Levi Lead"], ["PM", "Mona Maker"], ["PC", "Cole Colleague"], ["PV", "Vito Viewer"]])
+      pUsers[who] = await signUp(who, name, `${who.toLowerCase()}@webplan.example.test`);
+    const { PO, PL, PM, PC, PV } = pUsers;
+    const PW = (await call("PO", "POST", "/api/v2/workspaces", { cookie: PO.cookie, body: { name: "Plan pages workspace" } })).json?.id;
+    const pa = (u, method, p, body, ws = PW) => call(u.who, method, `/api/v2/workspaces/${ws}${p}`, { cookie: u.cookie, ...(body !== undefined ? { body } : {}) });
+    for (const [u, role] of [[PL, "member"], [PM, "member"], [PC, "member"], [PV, "viewer"]]) {
+      const i = await pa(PO, "POST", "/invites", { email: u.email, role });
+      await call(u.who, "POST", `/api/v2/invites/${i.json?.token}/accept`, { cookie: u.cookie, body: {} });
+    }
+    const PT = (await pa(PO, "POST", "/teams", { name: "Checkout" })).json?.id;
+    await pa(PO, "POST", `/teams/${PT}/members`, { user_id: PL.id, role: "lead" });
+    await pa(PO, "POST", `/teams/${PT}/members`, { user_id: PM.id, role: "member" });
+    const measures = [{ text: "Checkout p95", target: "2 s" }, { text: "Failed checkouts per 1,000 orders", target: "5" }];
+    const PG = (await pa(PL, "POST", "/goals", { title: "Checkout finishes fast", visibility: "workspace", team_id: PT, measures })).json;
+    const PS = (await pa(PO, "POST", "/goals", { title: "Ship the new storage layer", visibility: "workspace" })).json;
+    const goalNow = async (id) => (await pa(PO, "GET", `/goals/${id}`)).json?.goal;
+    const pDev = insertDevice(PM.id, "Mona's laptop");
+    withDb((d) => d.prepare("INSERT INTO v2_device_grants (device_id, ws_id) VALUES (?, ?)").run(pDev.id, PW));
+    const PD = { ...newDeviceKeys(), who: "PM", user: PM, id: pDev.id, access: pDev.access };
+    const pStart = new Date(Date.now() - 50 * 60_000).toISOString();
+    const pShare = async (harness, repo, goal = PG?.id, start = pStart) => {
+      const key = sessionKey(PD, PW, harness, `plan-${repo}`);
+      const e = epochId();
+      await call("PM", "PUT", `/api/v2/workspaces/${PW}/sessions/${key}`, { bearer: PD.access, body: { harness, repo_key: repoKey(PD, PW, `/src/${repo}`), repo_alias: repo, started_at: start } });
+      const r = await call("PM", "POST", `/api/v2/workspaces/${PW}/sessions/${key}/epochs`, { bearer: PD.access, body: { epoch_id: e, goal_id: goal, starts_at: start, root_turn: null, cause: "manual" } });
+      return { key, ok: r.status === 200 };
+    };
+    const k1 = await pShare("claude-code", "checkout-web");
+    const k2 = await pShare("codex", "payments-api");
+    /** Change the first measure's target, as PC, on the goal as it is now. */
+    const propose = async (target, reason, extra = {}) => {
+      const g = await goalNow(PG?.id);
+      return (await pa(PC, "POST", `/goals/${PG?.id}/change-requests`, { base_version: g.version, changes: { measures: g.measures.map((m, i) => ({ id: m.id, text: m.text, target: i ? m.target : target })), ...extra }, reason })).json;
+    };
+    const crUrl = (cr) => `/goals/${PG?.id}/change-requests/${cr?.id}`;
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    /** The sentences of History's rows, or of "Since you last looked", as they read. */
+    const sentences = (rows) => (rows ?? []).map((r) => r.say.map((x) => (typeof x === "string" ? x : x.text)).join("").replace(/[\u2068\u2069]/g, ""));
+    /** Everything Mona's computer has been sent, oldest first. */
+    const toComputer = async () => {
+      const all = [];
+      for (let cursor = "0"; ; ) {
+        const r = (await call("PM", "GET", `/api/v2/directives?cursor=${cursor}`, { bearer: PD.access })).json;
+        if (!r?.directives?.length) return all;
+        all.push(...r.directives);
+        cursor = r.next_cursor;
+      }
+    };
+    const cr1 = await propose("1.8 s", "Two more card networks are in, so the old target is too low.");
+    const said = await pa(PL, "POST", `${crUrl(cr1)}/counter`, { revision: 1, changes: cr1?.changes, note: "Yes, once legal agrees.", condition: "Legal signs off in writing" });
+    const kept = await pa(PC, "POST", `${crUrl(cr1)}/accept_counter`, { revision: 2 });
+    check(
+      "web-plan setup: Checkout's goal (owner Levi) with two of Mona's agents on it, and Cole's change to it, accepted by Levi if \"Legal signs off in writing\", which nobody has confirmed",
+      !!PG?.id && !!PS?.id && k1.ok && k2.ok && said.status < 300 && kept.status < 300,
+      `${said.status} ${kept.status} ${kept.text.slice(0, 200)}`,
+    );
+
+    // -- finding 13, on the server: a launch with an open condition says so --
+    const refused = await pa(PL, "POST", `${crUrl(cr1)}/approve_and_launch`, { revision: 2 });
+    const stillThere = await pa(PL, "GET", crUrl(cr1));
+    check(
+      "web-plan 13: approve and launch is refused with 409 condition_open while the condition stands open and the launcher says nothing about it; nothing is launched",
+      refused.status === 409 && refused.json?.error === "condition_open" && refused.json.message.includes("Legal signs off in writing") && stillThere.json?.state === "pending",
+      `${refused.status} ${refused.text.slice(0, 200)} ${stillThere.json?.state}`,
+    );
+
+    if (!existsSync(CHROME)) check("ui (Chrome) available for the web-plan checks", false, `no Chrome at ${CHROME}`);
+    else {
+      const browser = await openBrowserSession();
+      const errors = [];
+      const streaming = new Set();
+      const as = async (u, width = 1440, height = 900, lastVisit = null) => {
+        const ctx = await browser.createBrowserContext();
+        const pg = await ctx.newPage();
+        await pg.setViewport({ width, height });
+        pg.on("pageerror", (e) => errors.push(`${u.who}: ${e}`));
+        pg.on("response", (r) => { if (/\/stream(\?|$)/.test(r.url()) && r.ok()) streaming.add(pg); });
+        if (lastVisit) await pg.evaluateOnNewDocument((k, at) => { if (!localStorage.getItem(k)) localStorage.setItem(k, at); }, `align.lastVisit:${PW}:${u.id}`, lastVisit);
+        await pg.setCookie(...u.cookie.split("; ").map((c) => ({ name: c.slice(0, c.indexOf("=")), value: c.slice(c.indexOf("=") + 1), url: BASE })));
+        return pg;
+      };
+      const open = (pg, p) => (streaming.delete(pg), pg.goto(`${BASE}${p}`, { waitUntil: "networkidle0" }));
+      /** From here on the page hears what others do: its stream opens a moment after its own reads (live.ts). */
+      const hears = async (pg) => { for (let i = 0; i < 75 && !streaming.has(pg); i++) await sleep(200); };
+      const textOf = (pg, sel = "main") => pg.$eval(sel, (e) => e.innerText).catch(() => "");
+      /** Press the first visible control whose words start so. */
+      const press = (pg, words, within = "main") =>
+        pg.evaluate((w, s) => {
+          const b = [...(document.querySelector(s) ?? document.body).querySelectorAll("button, a, summary")].find((x) => x.textContent.trim().startsWith(w) && x.getBoundingClientRect().height > 0 && !x.disabled);
+          b?.scrollIntoView({ block: "center" });
+          b?.click();
+          return !!b;
+        }, words, within);
+      const until = (pg, fn, ...args) => pg.waitForFunction(fn, { timeout: 12000 }, ...args).then(() => true, () => false);
+      const sees = (pg, re, sel = "main") => until(pg, (src, s) => new RegExp(src).test(document.querySelector(s)?.innerText ?? ""), re.source, sel);
+      const focusIn = (pg, sel) => pg.evaluate((s) => !!document.activeElement && document.activeElement !== document.body && !!document.activeElement.closest(s), sel);
+      const wide = (pg) => pg.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      /** Opens a proposal's review, presses Approve and launch and stops at the confirm step. */
+      const toConfirm = async (pg, ws, goalId, id) => {
+        await open(pg, `/app/w/${ws}?review=${goalId}.${id}`);
+        await pg.waitForSelector("[role=dialog] [data-decision]", { timeout: 15000 });
+        await press(pg, "Approve and launch", "[role=dialog]");
+        await until(pg, () => [...document.querySelectorAll("[role=dialog] button")].some((b) => /^Review this decision/i.test(b.textContent.trim())));
+        await pg.evaluate(() => [...document.querySelectorAll("[role=dialog] button")].find((b) => /^Review this decision/i.test(b.textContent.trim()))?.click());
+        await pg.waitForSelector("[data-confirm]", { timeout: 15000 });
+      };
+      const confirmNow = (pg) => pg.evaluate(() => [...document.querySelectorAll("[data-confirm] button")].find((b) => /^Confirm/.test(b.textContent.trim()))?.click());
+      const topic = async (name, run) => {
+        try {
+          await run();
+        } catch (e) {
+          check(`web-plan ${name}: the check itself ran`, false, e?.stack ?? e);
+        }
+      };
+
+      await topic("section F and finding 13", async () => {
+        const p = await as(PL, 390, 844);
+        await toConfirm(p, PW, PG?.id, cr1?.id);
+        await until(p, () => !!document.querySelector("[data-foresight-agents]"));
+        const confirm = await textOf(p, "[data-confirm]");
+        check(
+          "web-plan F (ui, 390): the confirm step names the agents that will get the version by person, app and folder (\"Mona Maker's Claude Code in checkout-web\", \"Mona Maker's Codex in payments-api\")",
+          /Mona Maker's Claude Code in checkout-web/.test(confirm) && /Mona Maker's Codex in payments-api/.test(confirm),
+          confirm.slice(0, 700),
+        );
+        const boxes = await p.$$eval("[data-open-condition] input[type=checkbox]", (els) => els.map((e) => [e.checked, e.closest("label")?.innerText ?? ""]));
+        await confirmNow(p);
+        await until(p, () => !!document.querySelector("[data-confirm] [role=alert]"));
+        // On a phone the sentence that says why nothing happened has to be on the screen, not above the fold.
+        const why = await p.evaluate(() => {
+          const a = [...document.querySelectorAll("[data-confirm] [role=alert]")].at(-1);
+          const r = a?.getBoundingClientRect();
+          return a ? { text: a.innerText, seen: r.top >= 0 && r.bottom <= window.innerHeight } : null;
+        });
+        const before = (await pa(PL, "GET", crUrl(cr1))).json;
+        await p.evaluate(() => [...document.querySelectorAll("[data-open-condition] input[type=checkbox]")].at(-1)?.click());
+        const answered = await until(p, () => !document.querySelector("[data-confirm] [role=alert]"));
+        check(
+          "web-plan 13 (ui, 390): the open condition stands in the confirm step with a box to tick for it and another for launching with it open, none ticked; Confirm without a tick launches nothing and says why, on the screen, until a box is ticked",
+          answered && boxes.length === 2 && boxes.every(([on]) => !on) && /Legal signs off in writing/.test(boxes[0][1]) && /still open/.test(boxes[1][1]) && !!why?.seen && /[Tt]ick/.test(why.text) && before?.state === "pending",
+          JSON.stringify({ boxes, why, state: before?.state, answered }),
+        );
+        await confirmNow(p);
+        await until(p, () => !!document.querySelector("[data-launch-reach]"));
+        await sees(p, /checkout-web has it at its next/, "[data-launch-reach]");
+        const next = await textOf(p, "[data-launch-reach]");
+        const dirs = (await call("PM", "GET", "/api/v2/directives?cursor=0", { bearer: PD.access })).json?.directives ?? [];
+        const dir = dirs.find((d) => d.kind === "goal_version" && d.goal?.version === 2 && d.session_keys?.includes(k1.key));
+        await call("PM", "POST", `/api/v2/directives/${dir?.id}/receipts`, { bearer: PD.access, body: { session_key: k1.key, state: "applied", at: new Date().toISOString() } });
+        await sees(p, /checkout-web has version 2/, "[data-launch-reach]");
+        const then = await textOf(p, "[data-launch-reach]");
+        const drawer = await p.$("[role=dialog]");
+        check(
+          "web-plan F (ui, 390): after Confirm the drawer stays and says what happens next, live from the receipts: \"Version 2 is launched.\", each agent \"has it at its next prompt or tool call\", then \"Mona Maker's Claude Code in checkout-web has version 2\" once its computer reported it, while the other still waits",
+          /Version 2 is launched\./.test(next) && /Mona Maker's Claude Code in checkout-web has it at its next prompt or tool call/.test(next) && !/has version 2/.test(next) &&
+            /Mona Maker's Claude Code in checkout-web has version 2/.test(then) && /Mona Maker's Codex in payments-api has it at its next prompt or tool call/.test(then) && !!drawer,
+          `${next.replace(/\n/g, " / ")} || ${then.replace(/\n/g, " / ")}`,
+        );
+        const after = (await pa(PL, "GET", crUrl(cr1))).json;
+        const row = ((await pa(PO, "GET", "/audit?limit=20")).json?.audit ?? []).find((r) => r.action === "change_request.launched_with_condition_open");
+        check(
+          "web-plan 13: the record keeps both, that it was launched and that the condition was still open: the request's `condition.open_at_launch`, the audit row by Levi, and the drawer's own line",
+          after?.launch === "launched" && after.condition?.open_at_launch === true && !after.condition.acknowledged_by && row?.actor?.id === PL.id && /still open/.test(await textOf(p, "[role=dialog]")),
+          JSON.stringify({ launch: after?.launch, condition: after?.condition, row: row?.say }),
+        );
+        await p.close();
+        const again = await propose("1.7 s", "Legal answered at once.");
+        await pa(PL, "POST", `${crUrl(again)}/counter`, { revision: 1, changes: again?.changes, note: "Fine, if legal agrees again.", condition: "Legal signs off on the lower target" });
+        await pa(PC, "POST", `${crUrl(again)}/accept_counter`, { revision: 2 });
+        const met = await pa(PL, "POST", `${crUrl(again)}/approve_and_launch`, { revision: 2, condition_met: true });
+        const kept = (await pa(PC, "GET", crUrl(again))).json;
+        check(
+          "web-plan 13: launching with the condition ticked (`condition_met`) records who confirmed it and when, and it does not count as launched with the condition open",
+          met.status === 200 && kept?.launch === "launched" && kept.condition?.acknowledged_by?.id === PL.id && !!kept.condition.acknowledged_at && kept.condition.open_at_launch === false,
+          `${met.status} ${met.text.slice(0, 160)} ${JSON.stringify(kept?.condition)}`,
+        );
+      });
+
+      await topic("findings 6 and 17", async () => {
+        const v = await pa(PC, "GET", `/goals/${PG?.id}/versions?from=2&to=3`);
+        const t = (side) => v.json?.[side]?.measures?.[0]?.target;
+        const p = await as(PC, 390, 844);
+        await open(p, `/app/w/${PW}/dependencies?goal=${PG?.id}`);
+        await until(p, () => !!document.querySelector("[data-versions-compare]"));
+        const seen = await textOf(p, "[data-versions-compare]");
+        check(
+          "web-plan 6: comparing version 2 with version 3 shows the measure whose target changed, 1.8 s before and 1.7 s after (GET …/versions?from=2&to=3, and the page at 390)",
+          v.status === 200 && t("before") === "1.8 s" && t("after") === "1.7 s" && /1\.8 s/.test(seen) && /1\.7 s/.test(seen) && !/No differences|Nothing (changed|differs)/i.test(seen),
+          `${v.status} ${t("before")} ${t("after")} | ${seen.slice(0, 400)}`,
+        );
+        await p.close();
+      });
+
+      await topic("findings 11 and 16", async () => {
+        const p = await as(PV, 390, 844);
+        await open(p, `/app/w/${PW}/decisions/${PG?.id}/${cr1?.id}`);
+        await until(p, () => !!document.querySelector("[data-agents]:not([data-agents=reading])"));
+        const agents = await textOf(p, "[data-agents]");
+        check(
+          "web-plan 11 (ui): the decision page counts the shared agents on the goal for every reader, a viewer included: \"2 shared agents counted toward this goal in the last 14 days (1 Claude Code, 1 Codex)\", never that there is none",
+          /2 shared agents counted toward this goal in the last 14 days \(1 Claude Code, 1 Codex\)/.test(agents),
+          (agents || (await textOf(p))).slice(0, 500),
+        );
+        // The box with who decides had no text at 390 (only a drawing that is hidden there).
+        const decides = await p.evaluate(() => {
+          const label = [...document.querySelectorAll("main *")].find((x) => !x.children.length && /^who decides$/i.test(x.textContent.trim()));
+          const box = label?.closest("section");
+          return box?.innerText.replace(/\n+/g, " / ") ?? "";
+        });
+        check("web-plan 16 (ui, 390): \"Who decides\" on a phone names who proposed and who decides, in words", /Cole Colleague/.test(decides) && /Levi Lead/.test(decides) && (await wide(p)) <= 0, decides.slice(0, 400));
+        await p.close();
+      });
+
+      let realloc = null;
+      await topic("findings 3 and 7", async () => {
+        const cr2 = await propose("1.5 s", "Mobile is still slow.");
+        await pa(PL, "POST", `${crUrl(cr2)}/approve`, { revision: 1 });
+        realloc = (await pa(PL, "POST", "/reallocations", { targets: [{ goal_id: PG?.id, target_share: 30 }, { goal_id: PS?.id, target_share: 40 }], note: "More for checkout." })).json;
+        const preview = await pa(PO, "POST", `/reallocations/${realloc?.id}/preview`, { action: "approve_and_launch", revision: 1 });
+        const lines = (preview.json?.lines ?? []).map((l) => l.text).join(" | ");
+        const p = await as(PO);
+        await open(p, `/app/w/${PW}`);
+        await sees(p, /agent time/);
+        const row = await p.evaluate(() => [...document.querySelectorAll('[data-needs="list"] li')].map((e) => ({ text: e.innerText.replace(/\n+/g, " / "), href: e.querySelector("a")?.getAttribute("href") ?? "" })).find((r) => /agent time/.test(r.text)));
+        check(
+          "web-plan 3 (ui): a target change that waits on a person is a row on their Home, with the targets it asks for, and opens on Alignments",
+          !!row && /Checkout finishes fast/.test(row.text) && /30%/.test(row.text) && row.href.includes(`/app/w/${PW}/alignments#target-change-${realloc?.id}`),
+          JSON.stringify(row ?? (await textOf(p)).slice(0, 500)),
+        );
+        await open(p, `/app/w/${PW}/alignments`);
+        await sees(p, /More for checkout\./);
+        await press(p, "Approve and launch");
+        await sees(p, /goes out of date/, "[data-target-confirm]");
+        const confirm = await textOf(p, "[data-target-confirm]");
+        const names = /Cole Colleague's approved proposal on “Checkout finishes fast” goes out of date/;
+        check(
+          "web-plan 7: before a target change launches, its confirm step names each approved proposal it puts out of date and whose it is (the preview on the server and the page say the same)",
+          preview.status === 200 && names.test(lines) && names.test(confirm) && (await pa(PC, "GET", crUrl(cr2))).json?.state === "approved",
+          `${preview.status} ${lines} || ${confirm.slice(0, 500)}`,
+        );
+        await press(p, "Confirm", "[data-target-confirm]");
+        await sees(p, /Recorded: you/);
+        const now = (await pa(PC, "GET", crUrl(cr2))).json;
+        const c = await as(PC);
+        await open(c, `/app/w/${PW}`);
+        await sees(c, /Propose again/);
+        const told = await c.evaluate(() => [...document.querySelectorAll('[data-needs="list"] li')].map((e) => e.innerText.replace(/\n+/g, " / ")).find((t) => /Propose again/.test(t)) ?? "");
+        check(
+          "web-plan 7: the author of the proposal that went out of date finds it on their Home, with who launched what and \"Propose again\"; the proposal still says who approved it",
+          now?.state === "superseded" && now.approved_by?.id === PL.id && /Out of date/i.test(told) && /Olive Owner/.test(told) && /target/.test(told),
+          `${now?.state} ${told || (await textOf(c)).slice(0, 500)}`,
+        );
+        await press(c, "Propose again");
+        await c.waitForSelector("[data-propose-change=again]", { timeout: 15000 }).catch(() => undefined);
+        await sleep(300);
+        const form = await c.evaluate(() => [...document.querySelectorAll("[data-propose-change] input, [data-propose-change] textarea")].map((e) => e.value));
+        check(
+          "web-plan (ui): \"Propose again\" opens the change form with the old proposal's values and reason in it, and the focus goes there",
+          form.includes("1.5 s") && form.includes("Mobile is still slow.") && (await focusIn(c, "[data-propose-change]")),
+          `${c.url()} ${JSON.stringify(form)} ${await c.evaluate(() => document.activeElement?.tagName)}`,
+        );
+        await p.close();
+        await c.close();
+      });
+
+      await topic("finding 4", async () => {
+        const since = new Date().toISOString();
+        await sleep(20);
+        await pa(PL, "PUT", `/goals/${PG?.id}/hold`, { reason: "The payment provider is down." });
+        await pa(PL, "DELETE", `/goals/${PG?.id}/hold`);
+        await pa(PL, "POST", "/asks", { team_id: PT, text: "Keep the old checkout until March.", source: { kind: "manual", date: "2026-12-01" } });
+        const quiet = (await pa(PL, "POST", "/goals", { title: "Quiet reorganisation", visibility: "private" })).json;
+        const mine = await pa(PM, "GET", `/since?at=${encodeURIComponent(since)}`);
+        const told = (mine.json?.events ?? []).map((e) => `${e.actor?.name} ${(e.say ?? []).map((x) => (typeof x === "string" ? x : x.text)).join("")}`).join(" | ");
+        const p = await as(PM, 1440, 900, since);
+        await open(p, `/app/w/${PW}`);
+        await until(p, () => !/reading/.test(document.querySelector("[data-since]")?.getAttribute("data-since") ?? "reading"));
+        const seen = (await textOf(p, "[data-since]")).replace(/\n+/g, " ");
+        check(
+          "web-plan 4: \"Since you last looked\" lists a colleague's hold, its release and an ask of the team (GET …/since and Home); it never says that nothing changed, and never names a private goal of theirs",
+          mine.status === 200 && /Levi Lead put the agents on Checkout finishes fast on hold/.test(told.replace(/[“”]/g, "")) && /took the hold off|released|no longer on hold/i.test(told) && /asked/.test(told) && /on hold/.test(seen) && !/Nothing (has )?changed/i.test(seen) &&
+            !!quiet?.id && !mine.text.includes("Quiet reorganisation") && !mine.text.includes(quiet.id) && !seen.includes("Quiet reorganisation"),
+          `${mine.status} ${told} || ${seen.slice(0, 600)}`,
+        );
+        const covers = await textOf(p, "[data-since-covers]");
+        check(
+          "web-plan 4 (ui): the list says what it covers",
+          covers === "This covers what other people did on goals you can see: versions, proposals, target changes, holds, alignments and asks, and budgets you may see. Of agents that were stopped or resumed, it shows only yours.",
+          covers,
+        );
+        await p.close();
+      });
+
+      await topic("a goal on hold", async () => {
+        const held = await propose("1.45 s", "One more step down.");
+        await pa(PL, "PUT", `/goals/${PG?.id}/hold`, { reason: "The payment provider is down." });
+        const p = await as(PL);
+        await toConfirm(p, PW, PG?.id, held?.id);
+        await sees(p, /on hold/, "[data-confirm]");
+        const confirm = await textOf(p, "[data-confirm]");
+        await confirmNow(p);
+        await sees(p, /on hold/, "[data-launch-reach]");
+        const reach = await textOf(p, "[data-launch-reach]");
+        const across = await p.$eval("[data-launch-reach]", (e) => e.getBoundingClientRect().width / e.closest("[role=dialog]").getBoundingClientRect().width).catch(() => 0);
+        await pa(PL, "DELETE", `/goals/${PG?.id}/hold`);
+        check(
+          "web-plan F (ui, 1440): launching on a goal that is on hold says, before and after, that its agents get the version and wait until someone releases them; what happens next stands across the drawer",
+          /Checkout finishes fast.? is on hold: its agents get the new version and wait until someone releases them/.test(confirm) && /This goal is on hold: its agents get version \d+ and wait until someone releases them\./.test(reach) && across > 0.85,
+          `${confirm.slice(0, 500)} || ${reach} || ${across}`,
+        );
+        await open(p, `/app/w/${PW}/record?goal=${PG?.id}`);
+        await sees(p, /launched/);
+        const says = await p.$$eval("main [data-say]", (els) => els.map((e) => e.innerText));
+        const place = (re) => says.findIndex((t) => re.test(t));
+        check("web-plan 20 (ui): newest first, a launch stands above the approval of the same moment", place(/launched/) >= 0 && place(/launched/) < place(/approved/), says.slice(0, 8).join(" / "));
+        await p.close();
+      });
+
+      await topic("finding 21", async () => {
+        const p = await as(PO);
+        const asked = [];
+        p.on("request", (r) => /\/goals\/[^/?]+\/requests/.test(r.url()) && asked.push(r.url().replace(BASE, "")));
+        await open(p, `/app/w/${PW}`);
+        await sees(p, /need/);
+        check("web-plan 21 (ui): Home reads what needs this person over all goals with one call, never one call for each goal", asked.length === 0 && (await p.$("[data-needs-partial]")) === null, asked.join(" "));
+        await p.close();
+      });
+
+      await topic("two states", async () => {
+        const cr4 = await propose("1.4 s", "A stretch target.");
+        await pa(PL, "POST", `${crUrl(cr4)}/approve`, { revision: 1 });
+        const card = (await pa(PL, "POST", "/goals", { title: "The card form loads in under one second on a mid-range phone", visibility: "workspace", team_id: PT })).json;
+        await pa(PC, "POST", `/goals/${card?.id}/change-requests`, { base_version: 1, changes: { title: "The card form loads in under one second on any phone" }, reason: "Old phones are a third of our orders." });
+        const p = await as(PL, 1024);
+        await open(p, `/app/w/${PW}`);
+        await p.waitForSelector('[data-live-status="live"]', { timeout: 15000 }).catch(() => undefined);
+        const state = async () => p.evaluate((id) => [...document.querySelectorAll('[data-needs="list"] li')].find((e) => [...e.querySelectorAll("a")].some((a) => a.getAttribute("href")?.includes(id)))?.innerText.split("\n")[0] ?? "", cr4?.id);
+        // The goal's line under Goals says it too, from a read of its own, a moment before or after.
+        await sees(p, /Approved, not yet launched/, '[data-needs="list"]');
+        const first = await state();
+        // At 1024 the kind and a long button stood beside the title and cut it after a few words. At 1440 there is room for
+        // all of it on one line.
+        const titles = await p.$$eval('[data-needs="list"] li a, [data-needs="list"] li p', (els) => els.filter((e) => /^(Checkout finishes fast|The card form loads .+ phone)$/.test(e.innerText)).map((e) => ({ title: e.innerText, cut: e.scrollWidth > e.clientWidth + 1 || e.scrollHeight > e.clientHeight + 2 })));
+        const later = await pa(PL, "POST", `${crUrl(cr4)}/not_yet`, { revision: 1 });
+        await sees(p, /launch put off/, '[data-needs="list"]');
+        const second = await state();
+        check("web-plan (ui): an approved proposal nobody decided to launch and one whose launch someone put off have different words on Home (\"Approved, not yet launched\", \"Approved, launch put off\")", /^Approved, not yet launched/i.test(first) && /^Approved, launch put off/i.test(second), `${first} | ${second} ${later.status} ${later.text.slice(0, 160)}`);
+        check("web-plan (ui, 1024): no title on Home's list is cut", titles.length >= 2 && titles.every((t) => !t.cut), JSON.stringify(titles));
+        await p.setViewport({ width: 1440, height: 900 });
+        const off = await p.$$eval('[data-needs="list"] li', (els) => els.map((li) => {
+          const mid = (e) => { const r = e.getBoundingClientRect(); return r.top + r.height / 2; };
+          return Math.round(Math.abs(mid(li) - mid([...li.querySelectorAll("a, button")].at(-1))));
+        }));
+        check("web-plan (ui, 1440): a row of Home's list is one line, its button beside its title", off.length > 0 && off.every((d) => d <= 3), JSON.stringify(off));
+        await p.close();
+      });
+
+      await topic("right-to-left and long names", async () => {
+        const arabic = "تقليل وقت الدفع في التطبيق";
+        const long = `Kundenzufriedenheitsverbesserung${"undprozessoptimierung".repeat(6)}`;
+        const ga = (await pa(PO, "POST", "/goals", { title: arabic, visibility: "workspace", measures: [{ text: "وقت الدفع", target: "أقل من 2 ث" }] })).json;
+        await pa(PO, "POST", "/goals", { title: long, visibility: "workspace" });
+        const PX = await signUp("PX", "Hubert Blaine Wolfeschlegelsteinhausenbergerdorff the Elder of Philadelphia and Other Places", "px@webplan.example.test");
+        const ix = await pa(PO, "POST", "/invites", { email: PX.email, role: "member" });
+        await call("PX", "POST", `/api/v2/invites/${ix.json?.token}/accept`, { cookie: PX.cookie, body: {} });
+        const p = await as(PO, 390, 844);
+        await open(p, `/app/w/${PW}/goals/${ga?.id}`);
+        const dir = await p.evaluate(() => getComputedStyle(document.querySelector("main h1")).direction);
+        const bdi = await p.$$eval("#goal-measures bdi", (els) => els.map((e) => getComputedStyle(e).direction));
+        await open(p, `/app/w/${PW}/record`);
+        await sees(p, /Kundenzufriedenheit/);
+        const over = await wide(p);
+        check("web-plan (ui): a goal's Arabic title and measure read right to left on its page", dir === "rtl" && bdi.length === 2 && bdi.every((d) => d === "rtl"), JSON.stringify({ dir, bdi }));
+        check("web-plan (ui, 390): History with a goal's 158-letter name and a member's 92-letter one does not scroll sideways", over <= 0 && /Hubert Blaine/.test(await textOf(p)), `${over} px`);
+        await p.close();
+      });
+
+      await topic("finding 20", async () => {
+        for (let i = 0; i < 25; i++) await pa(PO, "POST", "/asks", { team_id: PT, text: `Ask number ${i}`, source: { kind: "manual", date: "2026-12-01" } });
+        const p = await as(PO);
+        await open(p, `/app/w/${PW}/record`);
+        await sees(p, /asked/);
+        const rows = () => p.$$eval("main [data-say]", (els) => els.map((e) => ({ text: e.innerText, links: e.querySelectorAll("a").length })));
+        const first = await rows();
+        await press(p, "Show 50 older events");
+        await until(p, (n) => document.querySelectorAll("main [data-say]").length > n, first.length);
+        for (let i = 0; i < 6 && (await press(p, "Show 50 older events")); i++) await sleep(700);
+        const all = await rows();
+        const words = all.map((r) => r.text).join("\n");
+        const codes = words.replace(/\S+@\S+/g, "").match(/\b[a-z]+(_[a-z]+)*\.[a-z_]+\b|\b(cr|g|al|ar|pod|ws|ask|inv|dir|u|br|bh)_[a-z2-7]{10,}/g);
+        check(
+          "web-plan 20 (ui): History says each event as a sentence with names and links, 50 at a time, with no code names and no raw ids",
+          first.length <= 50 && first.length >= 40 && all.length > first.length && !codes && all.filter((r) => r.links > 0).length > all.length / 2 && /approved Cole Colleague's proposal on Checkout finishes fast/.test(words) && /put the agents on .?Checkout finishes fast.? on hold/.test(words),
+          `${first.length} then ${all.length}; codes ${JSON.stringify(codes?.slice(0, 5))}; ${words.slice(0, 700).replace(/\n/g, " / ")}`,
+        );
+        await p.close();
+      });
+
+      await topic("finding 24", async () => {
+        const old = (await pa(PO, "POST", "/teams", { name: "Old mobile" })).json?.id;
+        await pa(PO, "POST", `/teams/${old}/members`, { user_id: PM.id, role: "lead" });
+        const og = (await pa(PM, "POST", "/goals", { title: "Ship the old app one last time", visibility: "team", team_id: old })).json;
+        const denied = await pa(PM, "PATCH", `/teams/${old}`, { name: "Mine" });
+        const p = await as(PO);
+        await open(p, `/app/w/${PW}/people`);
+        const heads = await p.$$eval("main h2, main summary", (els) => els.filter((e) => e.getBoundingClientRect().height > 0).map((e) => e.innerText.split("\n")[0]));
+        const place = (re) => heads.findIndex((h) => re.test(h));
+        const folded = await p.$eval("details[data-sharing-rules]", (e) => !e.open).catch(() => null);
+        check(
+          "web-plan 24, first-run 17 (ui): People reads Members, Invite someone, Teams, and below them what sharing is allowed, folded",
+          place(/^Members/) === 0 && place(/^Invite someone/) === 1 && place(/^Teams/) === 2 && folded === true && place(/shar/i) > 2,
+          JSON.stringify(heads),
+        );
+        const type = async (sel, v) => {
+          const h = await p.$(sel);
+          await h?.evaluate((e) => (e.focus(), e.select()));
+          await h?.type(v);
+          await p.keyboard.press("Enter");
+        };
+        const note = () => p.evaluate(() => { const n = document.querySelector("main [data-notice=done]"); return n ? { text: n.innerText, focus: document.activeElement === n } : null; });
+        await p.evaluate(() => [...document.querySelectorAll("main button")].find((b) => /^Rename Old mobile/.test(b.getAttribute("aria-label") ?? ""))?.click());
+        await p.waitForSelector(`[data-team-rename="${old}"] input`, { timeout: 5000 }).catch(() => undefined);
+        await type(`[data-team-rename="${old}"] input`, "Old mobile app");
+        await sees(p, /called Old mobile app now/);
+        const renamed = await note();
+        await until(p, () => !!document.querySelector('main button[aria-label^="Archive Old mobile app"]'));
+        await p.evaluate(() => [...document.querySelectorAll("main button")].find((b) => /^Archive Old mobile app/.test(b.getAttribute("aria-label") ?? ""))?.click());
+        await p.waitForSelector(`[data-team-archive="${old}"]`, { timeout: 5000 }).catch(() => undefined);
+        await press(p, "Archive Old mobile app", `[data-team-archive="${old}"]`);
+        await sees(p, /is archived\. Its goals stay/);
+        const archived = await note();
+        const read = await pa(PM, "GET", `/goals/${og?.id}`);
+        const fresh = await pa(PM, "POST", "/goals", { title: "Another one", team_id: old });
+        await p.evaluate(() => { const d = document.querySelector("[data-archived-teams]"); if (d) d.open = true; });
+        await press(p, "Bring back");
+        await sees(p, /Old mobile app is back/);
+        const back = (await pa(PO, "GET", "")).json?.teams?.some((t) => t.id === old && t.name === "Old mobile app");
+        check(
+          "web-plan 24 (ui): an owner renames a team, archives it and brings it back, each said in place and in focus; its goal stays readable while it is archived, and no new goal can be set for it (409 team_archived); a team's lead who doesn't own the workspace may not rename it (403)",
+          denied.status === 403 && renamed?.focus === true && /called Old mobile app now; before, Old mobile/.test(renamed.text) && archived?.focus === true && read.status === 200 && fresh.status === 409 && fresh.json?.error === "team_archived" && back === true,
+          JSON.stringify({ denied: denied.status, renamed, archived, read: read.status, fresh: fresh.json?.error, back }),
+        );
+        await type("form[data-workspace-name] input", "Plan pages, renamed");
+        await sees(p, /Before, this workspace was called Plan pages workspace/);
+        const inMenu = await until(p, () => [...document.querySelectorAll("aside option:checked, aside select option:checked")].some((o) => o.textContent.includes("Plan pages, renamed")) || /Plan pages, renamed/.test(document.querySelector("aside")?.innerText ?? ""));
+        check("web-plan 24 (ui): an owner renames the workspace, and the menu shows the new name at once", inMenu, (await textOf(p, "aside")).slice(0, 200));
+        await p.close();
+      });
+
+      // -- cases that are easy to miss: something deleted, closed, stopped, taken back or half filled in --
+
+      await topic("which agent was stopped", async () => {
+        const a = await pShare("claude-code", "stopped-first", PS?.id);
+        const b = await pShare("codex", "stopped-next", PS?.id);
+        const from = new Date().toISOString();
+        await sleep(20);
+        for (const s of [a, b]) {
+          await pa(PO, "POST", `/sessions/${s.key}/stop`, {});
+          await sleep(20);
+        }
+        const stops = async () => sentences((await pa(PO, "GET", "/audit?limit=20")).json?.audit).filter((t) => /^stopped/.test(t)).slice(0, 2);
+        const both = await stops();
+        const gone = await pa(PM, "DELETE", `/sessions/${a.key}`);
+        const after = await stops();
+        const mine = sentences((await pa(PM, "GET", `/since?at=${encodeURIComponent(from)}`)).json?.events).filter((t) => /^stopped/.test(t));
+        // As rows were before each kept the id of its stop.
+        withDb((d) => d.prepare("UPDATE v2_audit SET object_id = NULL WHERE ws_id = ? AND action = 'session.agent_stopped'").run(PW));
+        const old = await stops();
+        const next = "stopped Mona Maker's Codex in stopped-next";
+        check(
+          "web-plan: once the shared history of a stopped agent is deleted, its stop names no agent; it never takes the name of the agent stopped after it, in History, on Home, or for a stop recorded before its id was kept",
+          gone.status < 300 && same(both, [next, "stopped Mona Maker's Claude Code in stopped-first"]) && same(after, [next, "stopped an agent"]) && same(old, after) && same(mine, ["stopped your Codex in stopped-next"]),
+          JSON.stringify({ gone: gone.status, both, after, old, mine }),
+        );
+      });
+
+      await topic("a goal closed while on hold", async () => {
+        const g = (await pa(PL, "POST", "/goals", { title: "Gift cards work again", visibility: "workspace", team_id: PT })).json?.id;
+        const from = new Date().toISOString();
+        await sleep(20);
+        await pa(PL, "PUT", `/goals/${g}/hold`, { reason: "Legal reads the terms first." });
+        await sleep(20);
+        const closed = await pa(PL, "POST", `/goals/${g}/versions`, { base_version: 1, status: "dropped" });
+        const home = sentences((await pa(PM, "GET", `/since?at=${encodeURIComponent(from)}`)).json?.events).filter((t) => /Gift cards/.test(t));
+        const history = sentences((await pa(PO, "GET", "/audit?limit=20")).json?.audit).filter((t) => /Gift cards/.test(t));
+        check(
+          "web-plan: closing a goal that is on hold is told as closing it, on Home (\"dropped Gift cards work again, so its hold ended\") and in History, never as a version someone saved",
+          closed.status < 300 && same(home, ["dropped Gift cards work again, so its hold ended", "put the agents on Gift cards work again on hold"]) && history.includes("dropped Gift cards work again") && !history.some((t) => /saved/.test(t)),
+          JSON.stringify({ closed: closed.status, home, history }),
+        );
+      });
+
+      await topic("a name written right to left", async () => {
+        const PA = await signUp("PA", "ليلى حداد", "pa@webplan.example.test");
+        const i = await pa(PO, "POST", "/invites", { email: PA.email, role: "member", team_id: PT, team_role: "member" });
+        await call("PA", "POST", `/api/v2/invites/${i.json?.token}/accept`, { cookie: PA.cookie, body: {} });
+        const g = (await pa(PL, "POST", "/goals", { title: "Receipts by email", visibility: "workspace", team_id: PT })).json?.id;
+        const cr = (await pa(PA, "POST", `/goals/${g}/change-requests`, { base_version: 1, changes: { title: "Receipts by email in one minute" }, reason: "People wait for them." })).json;
+        await pa(PA, "POST", "/asks", { team_id: PT, text: "Show the receipt on the page too.", source: { kind: "manual", date: "2026-12-01" } });
+        /** These words of the first element that holds them all, in the order they stand on the screen. */
+        const drawn = (pg, sel, words) =>
+          pg.evaluate((s, list) => {
+            const e = [...document.querySelectorAll(s)].find((x) => list.every((w) => x.textContent.includes(w)));
+            if (!e) return [];
+            const at = list.map((w) => {
+              const walk = document.createTreeWalker(e, NodeFilter.SHOW_TEXT);
+              for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+                const k = n.data.indexOf(w);
+                if (k < 0) continue;
+                const r = document.createRange();
+                r.setStart(n, k);
+                r.setEnd(n, k + w.length);
+                const b = r.getBoundingClientRect();
+                return { w, x: b.left, y: b.top };
+              }
+              return { w, x: NaN, y: NaN };
+            });
+            return at.sort((p, q) => (Math.abs(p.y - q.y) > 8 ? p.y - q.y : p.x - q.x)).map((p) => p.w);
+          }, sel, words);
+        const l = await as(PL);
+        await open(l, `/app/w/${PW}`);
+        await sees(l, /ليلى/);
+        const row = ["Renames it", "ليلى حداد", "proposal"];
+        const ask = ["ليلى حداد", "asked", "Checkout"];
+        const onHome = [await drawn(l, '[data-needs="list"] li p', row), await drawn(l, '[data-needs="list"] li a', ask)];
+        await l.close();
+        await pa(PL, "POST", `/goals/${g}/change-requests/${cr?.id}/approve`, { revision: 1 });
+        const p = await as(PO);
+        await open(p, `/app/w/${PW}/record`);
+        await sees(p, /ليلى/);
+        const told = ["approved", "ليلى حداد", "proposal", "Receipts by email"];
+        const inHistory = await drawn(p, "main [data-say]", told);
+        await p.close();
+        check(
+          "web-plan (ui): a name written right to left stands in its place in an English sentence and turns nothing around it, in History (\"approved <name>'s proposal on Receipts by email\") and in Home's rows (\"<name> asked Checkout\")",
+          same(inHistory, told) && same(onHome, [row, ask]),
+          JSON.stringify({ inHistory, onHome }),
+        );
+      });
+
+      await topic("propose again", async () => {
+        const g = (await pa(PL, "POST", "/goals", { title: "Search stays fast", visibility: "workspace", team_id: PT, measures: [{ text: "Searches under one second", target: "90%" }, { text: "Errors per day", target: "under 5" }, { text: "Old dashboard switched off", target: "March" }] })).json?.id;
+        const [a, b, c] = (await goalNow(g))?.measures ?? [];
+        const cr = (await pa(PC, "POST", `/goals/${g}/change-requests`, { base_version: 1, changes: { measures: [{ ...a, target: "95%" }, b, { ...c, target: "April" }] }, reason: "We can do better on speed." })).json;
+        await pa(PL, "POST", `/goals/${g}/change-requests/${cr?.id}/approve`, { revision: 1 });
+        // Meanwhile the goal's owner tightens another measure and takes the third off.
+        await pa(PL, "POST", `/goals/${g}/versions`, { base_version: 1, measures: [a, { ...b, target: "under 2" }] });
+        const p = await as(PC);
+        await open(p, `/app/w/${PW}/goals/${g}?again=${cr?.id}#change-requests`);
+        await p.waitForSelector("[data-propose-change=again]", { timeout: 15000 });
+        const note = await textOf(p, "[data-propose-again-from]");
+        await press(p, "Send for approval", "[data-propose-change]");
+        await sees(p, /Sent for approval|Waiting for approval/, "#change-requests");
+        await sleep(300);
+        const at = await p.evaluate(() => (document.activeElement === document.body ? "" : document.activeElement?.innerText ?? ""));
+        await p.close();
+        const sent = ((await pa(PL, "GET", `/goals/${g}/change-requests`)).json?.change_requests ?? []).find((r) => r.state === "pending")?.changes?.measures?.map((m) => `${m.text}: ${m.target}`);
+        check(
+          "web-plan (ui): \"Propose again\" makes the proposal's own changes on the goal as it is now: what others changed since stays, and what the goal no longer has is left out and said to be",
+          same(sent, ["Searches under one second: 95%", "Errors per day: under 2"]) && /“Old dashboard switched off” is no longer on this goal, so your change to it is left out\./.test(note),
+          JSON.stringify({ sent, note }),
+        );
+        check("web-plan (ui): after a proposal is sent, its own card says so and takes the focus", /^Sent for approval\. Nothing changes until/.test(at), JSON.stringify(at));
+        const { changesOnto } = await import("../lib/v2/change-words.mts");
+        const m = (id, target) => ({ id, text: `Measure ${id}`, target });
+        const now = { title: "Now", measures: [m("a", "1"), m("b", "9"), m("d", "4")], limits: [{ id: "l", type: "deadline", text: "June" }], depends_on: ["g1", "g3"] };
+        const got = changesOnto({
+          before: { title: "Was", measures: [m("a", "1"), m("b", "2"), m("c", "3")], limits: [{ id: "l", type: "deadline", text: "May" }], depends_on: ["g1", "g2"] },
+          after: { title: "Asked", measures: [m("a", "5"), m("b", "2"), m("e", "6")], limits: [{ id: "l", type: "deadline", text: "May" }, { id: "n", type: "other", text: "Two people" }], depends_on: ["g2", "g4"] },
+        }, now);
+        check(
+          "web-plan: a proposal's changes made again on today's goal, field by field: its own target, added measure, removed measure, added limit and dependencies are in it; a target, a limit and a dependency others changed since stay theirs",
+          got.changes.title === "Asked" && same(got.changes.measures, [m("a", "5"), m("b", "9"), m("d", "4"), m("e", "6")]) && same(got.changes.limits.map((l) => l.text), ["June", "Two people"]) && same(got.changes.depends_on, ["g3", "g4"]) && got.gone.length === 0,
+          JSON.stringify(got),
+        );
+      });
+
+      await topic("what a launch puts out of date", async () => {
+        const g = (await pa(PL, "POST", "/goals", { title: "Refunds in one day", visibility: "workspace", team_id: PT })).json?.id;
+        const PZ = await signUp("PZ", "Zoe Gone", "pz@webplan.example.test");
+        const i = await pa(PO, "POST", "/invites", { email: PZ.email, role: "member" });
+        await call("PZ", "POST", `/api/v2/invites/${i.json?.token}/accept`, { cookie: PZ.cookie, body: {} });
+        const z = (await pa(PZ, "POST", `/goals/${g}/change-requests`, { base_version: 1, changes: { title: "Refunds in two days" }, reason: "One day is too short." })).json;
+        await pa(PL, "POST", `/goals/${g}/change-requests/${z?.id}/approve`, { revision: 1 });
+        const left = await pa(PO, "DELETE", `/members/${PZ.id}`);
+        const t = (await pa(PC, "POST", "/reallocations", { targets: [{ goal_id: g, target_share: 25 }, { goal_id: PS?.id, target_share: 20 }], note: "Refunds need the time." })).json;
+        const m = (await pa(PM, "POST", `/goals/${g}/change-requests`, { base_version: 1, changes: { title: "Refunds in one hour" }, reason: "People wait." })).json;
+        const preview = await pa(PL, "POST", `/goals/${g}/change-requests/${m?.id}/preview`, { action: "approve_and_launch", revision: 1 });
+        const lines = (preview.json?.lines ?? []).filter((l) => l.kind === "requests").map((l) => l.text).sort();
+        check(
+          "web-plan: the confirm step names each target change it puts out of date with its goals and why it was asked for, and says that a person \"is told\" only when they can still read it here: not of someone who left the workspace",
+          left.status < 300 && same(lines, [
+            "Cole Colleague's open target change for “Refunds in one day” and “Ship the new storage layer” goes out of date: “Refunds need the time.” Cole Colleague is told.",
+            "Zoe Gone's approved proposal on “Refunds in one day” goes out of date: “One day is too short.”",
+          ]),
+          JSON.stringify({ left: left.status, lines }),
+        );
+        await pa(PL, "POST", `/goals/${g}/change-requests/${m?.id}/approve_and_launch`, { revision: 1 });
+        const p = await as(PC);
+        const row = () => p.evaluate(() => [...document.querySelectorAll('[data-needs="list"] li')].map((e) => e.innerText.replace(/\n+/g, " / ")).find((x) => /arget change out of date/i.test(x)) ?? "");
+        await open(p, `/app/w/${PW}`);
+        await sees(p, /need/);
+        const told = await row();
+        await press(p, "See the target change", '[data-needs="list"]');
+        await until(p, () => location.pathname.endsWith("/alignments"));
+        const there = p.url();
+        await sees(p, /never reached agents/);
+        const card = await textOf(p, `#target-change-${t?.id}`);
+        await open(p, `/app/w/${PW}`);
+        await sees(p, /need/);
+        const after = await row();
+        await p.close();
+        check(
+          "web-plan (ui): the author of that target change finds it on their Home, with who launched what first, until they have opened it on Alignments, where its card says the same",
+          /^Target change out of date/.test(told) && /Levi Lead launched a proposal on “Refunds in one hour” first, as version 2\. Your target change never reached agents\./.test(told) && there.endsWith(`#target-change-${t?.id}`) && /Levi Lead launched a proposal/.test(card) && after === "",
+          JSON.stringify({ told, there, card: card.slice(0, 400), after }),
+        );
+      });
+
+      await topic("agents that don't have the version yet", async () => {
+        const g = (await pa(PL, "POST", "/goals", { title: "Invoices are right the first time", visibility: "workspace", team_id: PT })).json?.id;
+        const now = new Date().toISOString();
+        const web = await pShare("claude-code", "invoices-web", g, now);
+        await pShare("codex", "invoices-api", g, now);
+        const db = await pShare("claude-code", "invoices-db", g, now);
+        for (const n of [1, 2, 3, 4]) await pShare("codex", `invoices-older-${n}`, g, new Date(Date.now() - 90 * 60_000).toISOString());
+        await pa(PO, "POST", `/sessions/${db.key}/stop`, {});
+        const cr = (await pa(PC, "POST", `/goals/${g}/change-requests`, { base_version: 1, changes: { title: "Invoices are right, always" }, reason: "Every correction costs a call." })).json;
+        const p = await as(PL);
+        await toConfirm(p, PW, g, cr?.id);
+        await until(p, () => !!document.querySelector("[data-foresight-agents]"));
+        const confirm = await textOf(p, "[data-confirm]");
+        await confirmNow(p);
+        await sees(p, /invoices-db/, "[data-launch-reach]");
+        await hears(p);
+        const dir = (await toComputer()).find((d) => d.kind === "goal_version" && d.goal?.id === g && d.goal.version === 2 && d.session_keys?.includes(web.key));
+        await call("PM", "POST", `/api/v2/directives/${dir?.id}/receipts`, { bearer: PD.access, body: { session_key: web.key, state: "received", at: new Date().toISOString() } });
+        const lines = () => p.$$eval("[data-launch-reach] li", (els) => els.map((e) => e.innerText));
+        await until(p, () => [...document.querySelectorAll("[data-launch-reach] li")].some((e) => /invoices-web has it at its next prompt or tool call$/.test(e.innerText)));
+        const said = await lines();
+        await p.close();
+        const order = (words) => ["invoices-web", "invoices-api", "invoices-db"].sort((x, y) => words.indexOf(x) - words.indexOf(y));
+        check(
+          "web-plan F (ui): after a launch, the drawer says of an agent whose computer has not confirmed the version that it has not, and of a stopped one that it waits until someone resumes it, not that it has the version at its next prompt; the agents stand in the order the confirm step named them, and past five the rest is a number",
+          same(said.slice(0, 3).sort(), [
+            "Mona Maker's Claude Code in invoices-db is stopped. It gets version 2 and waits until someone resumes it.",
+            "Mona Maker's Claude Code in invoices-web has it at its next prompt or tool call",
+            "Mona Maker's Codex in invoices-api has it at its next prompt or tool call. Its computer has not confirmed it yet.",
+          ]) && same(order(confirm), order(said.join(" "))) && said.length === 6 && said.slice(3, 5).every((t) => /in invoices-older-\d has it at its next prompt/.test(t)) && said[5] === "And 2 more have not confirmed it yet",
+          JSON.stringify({ said, confirm: confirm.slice(0, 500) }),
+        );
+      });
+
+      await topic("an agent's answer", async () => {
+        const from = new Date().toISOString();
+        await sleep(20);
+        const asked = await pa(PO, "POST", `/goals/${PG?.id}/requests`, { type: "checkpoint", note: "Where are you?" });
+        const dir = (await toComputer()).findLast((d) => d.session_keys?.includes(k1.key));
+        for (const state of ["received", "declined"])
+          await call("PM", "POST", `/api/v2/directives/${dir?.id}/receipts`, { bearer: PD.access, body: { session_key: k1.key, state, at: new Date().toISOString(), ...(state === "declined" ? { reason: "Busy with a release." } : {}) } });
+        const read = async (u) => sentences((await pa(u, "GET", `/since?at=${encodeURIComponent(from)}`)).json?.events).filter((t) => /^declined/.test(t));
+        const [owner, lead, other] = [await read(PO), await read(PL), await read(PC)];
+        const line = "declined Olive Owner's request to the agents on Checkout finishes fast";
+        check(
+          "web-plan 4: that an agent declined a request is told to the person who asked and to the goal's approver, who see its answer on the goal, and to nobody else",
+          asked.status < 300 && same(owner, ["declined your request to the agents on Checkout finishes fast"]) && same(lead, [line]) && other.length === 0,
+          JSON.stringify({ asked: asked.status, dir: dir?.kind, owner, lead, other }),
+        );
+      });
+
+      await topic("an expectation that isn't finished", async () => {
+        const g = (await pa(PL, "POST", "/goals", { title: "Sign-up takes one minute", visibility: "workspace", team_id: PT, measures: [{ text: "Sign-ups under one minute", target: "80%" }] })).json?.id;
+        const changes = { title: "Sign-up takes half a minute" };
+        const cr = (await pa(PC, "POST", `/goals/${g}/change-requests`, { base_version: 1, changes, reason: "People leave after thirty seconds." })).json;
+        const at = `/goals/${g}/change-requests/${cr?.id}`;
+        await pa(PL, "POST", `${at}/counter`, { revision: 1, changes, note: "Yes, once support agrees.", condition: "Support agrees" });
+        await pa(PC, "POST", `${at}/accept_counter`, { revision: 2 });
+        await pa(PL, "POST", `${at}/approve`, { revision: 2 });
+        const p = await as(PL);
+        await open(p, `/app/w/${PW}?review=${g}.${cr?.id}`);
+        await p.waitForSelector("[role=dialog] [data-decision]", { timeout: 15000 });
+        await press(p, "Launch", "[role=dialog]");
+        await p.waitForSelector("[data-confirm] [data-expectation-fields]", { timeout: 15000 });
+        await p.evaluate(() => document.querySelector("[data-confirm] [data-expectation-fields] summary")?.click());
+        await (await p.$("[data-confirm] [data-expectation-fields] input:not([type=date])"))?.type("90%");
+        const where = [];
+        for (const [width, height] of [[1440, 900], [390, 640]]) {
+          await p.setViewport({ width, height });
+          await confirmNow(p);
+          await until(p, () => !!document.querySelector("[data-confirm] [role=alert]"));
+          where.push(
+            await p.evaluate(() => {
+              const e = document.activeElement;
+              const words = [...document.querySelectorAll("[data-confirm] [role=alert]")];
+              const r = words[0]?.getBoundingClientRect();
+              const inView = !!r && !!e?.closest("label")?.contains(words[0]) && words[0].contains(document.elementFromPoint(r.left + 4, r.top + r.height / 2));
+              const why = (e?.getAttribute("aria-describedby") ?? "").split(" ").map((id) => document.getElementById(id)?.innerText ?? "").join(" ");
+              return { field: e?.closest("[data-expectation-fields]") ? e.closest("label")?.innerText.split("\n")[0] : null, invalid: e?.getAttribute("aria-invalid"), why, said: words.map((w) => w.innerText), inView };
+            }),
+          );
+        }
+        await p.close();
+        check(
+          "web-plan 13 (ui): with a condition open and an expectation half filled in, Confirm says what the expectation lacks at the field it is about, in view on a wide screen and on a phone, and puts the focus there; not in the condition's box",
+          where.every((x) => x.field === "Measure" && x.invalid === "true" && same(x.said, ["Choose a measure for your expectation."]) && x.why === x.said[0] && x.inView),
+          JSON.stringify(where),
+        );
+      });
+
+      await topic("someone else launches first", async () => {
+        const g = (await pa(PL, "POST", "/goals", { title: "Tickets answered in an hour", visibility: "workspace", team_id: PT })).json?.id;
+        const cr = (await pa(PC, "POST", `/goals/${g}/change-requests`, { base_version: 1, changes: { title: "Tickets answered in half an hour" }, reason: "Two more people joined support." })).json;
+        await pa(PO, "POST", `/teams/${PT}/members`, { user_id: PM.id, role: "lead" });
+        const narrow = await as(PL, 320, 640);
+        await toConfirm(narrow, PW, g, cr?.id);
+        const button = await narrow.evaluate(() => {
+          const e = [...document.querySelectorAll("[data-confirm] button")].find((x) => x.textContent.trim() === "Confirm: Approve and launch");
+          return e && [e.scrollWidth, e.clientWidth];
+        });
+        await narrow.close();
+        check(`web-plan (ui, 320): the words "Confirm: Approve and launch" stay inside their button`, !!button && button[0] <= button[1], JSON.stringify(button));
+        const p = await as(PL);
+        await toConfirm(p, PW, g, cr?.id);
+        await hears(p);
+        const other = await pa(PM, "POST", `/goals/${g}/change-requests/${cr?.id}/approve_and_launch`, { revision: 1 });
+        await until(p, () => !document.querySelector("[data-confirm]"));
+        await sees(p, /Mona Maker/, "[role=dialog]");
+        await sleep(300);
+        const said = await p.evaluate(() => (document.activeElement === document.body ? "" : document.activeElement?.innerText ?? ""));
+        await p.keyboard.press("Escape");
+        await until(p, () => !document.querySelector("[role=dialog]"));
+        await sleep(300);
+        const back = await p.evaluate(() => (document.activeElement === document.body ? "" : `${document.activeElement?.tagName} ${document.activeElement?.innerText?.slice(0, 60)}`));
+        await p.close();
+        await pa(PO, "POST", `/teams/${PT}/members`, { user_id: PM.id, role: "member" });
+        check(
+          "web-plan (ui): when somebody else launches the proposal a person is about to confirm, the drawer says who did and that nothing was sent, in focus; closing it leaves the focus on the page, not nowhere",
+          other.status === 200 && said === "Not recorded. Mona Maker launched it meanwhile, as version 2. Nothing was sent." && back !== "",
+          JSON.stringify({ other: other.status, said, back }),
+        );
+      });
+
+      await topic("a target change taken back meanwhile", async () => {
+        const t = (await pa(PC, "POST", "/reallocations", { targets: [{ goal_id: PS?.id, target_share: 35 }], note: "Storage first." })).json;
+        const p = await as(PO);
+        await open(p, `/app/w/${PW}/alignments`);
+        await sees(p, /Storage first\./);
+        await press(p, "Approve and launch", `#target-change-${t?.id}`);
+        await p.waitForSelector("[data-target-confirm]", { timeout: 15000 });
+        await hears(p);
+        await pa(PC, "POST", `/reallocations/${t?.id}/withdraw`, { revision: 1 });
+        await until(p, () => !document.querySelector("[data-target-confirm]"));
+        await sees(p, /meanwhile/);
+        const said = await p.evaluate(() => (document.activeElement === document.body ? "" : document.activeElement?.innerText ?? ""));
+        await p.close();
+        check("web-plan (ui): a target change that its author withdraws while someone is confirming it says so where the step was, in focus", said === "Cole Colleague withdrew this target change meanwhile. Nothing was sent.", JSON.stringify(said));
+      });
+
+      await topic("a team's questions by keyboard", async () => {
+        const id = (await pa(PO, "POST", "/teams", { name: "Kiosk" })).json?.id;
+        const p = await as(PO);
+        await open(p, `/app/w/${PW}/people`);
+        const ask = async (word, panel) => {
+          await p.evaluate((w, t) => {
+            const b = [...document.querySelectorAll(`[data-team="${t}"] button`)].find((x) => (x.getAttribute("aria-label") ?? "").startsWith(`${w} `));
+            b?.focus();
+            b?.click();
+          }, word, id);
+          await p.waitForSelector(panel, { timeout: 5000 });
+          return focusIn(p, panel);
+        };
+        const escape = async (panel) => {
+          await p.keyboard.press("Escape");
+          await until(p, (s) => !document.querySelector(s), panel);
+          return p.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? "");
+        };
+        const archive = [await ask("Archive", "[data-team-archive]"), await escape("[data-team-archive]").catch(() => "")];
+        await open(p, `/app/w/${PW}/people`);
+        const rename = [await ask("Rename", "[data-team-rename]"), await escape("[data-team-rename]").catch(() => "")];
+        await open(p, `/app/w/${PW}/people`);
+        await ask("Rename", "[data-team-rename]");
+        await pa(PO, "PATCH", `/teams/${id}`, { name: "Kiosk and shop" }); // from another window, meanwhile
+        await p.$eval("[data-team-rename] input", (e) => e.select());
+        await p.keyboard.type("Shops");
+        await p.keyboard.press("Enter");
+        await sees(p, /called Shops now/);
+        const said = await p.evaluate(() => (document.activeElement === document.body ? "" : document.activeElement?.innerText ?? ""));
+        const name = (await pa(PO, "GET", "")).json?.workspace?.name;
+        await pa(PO, "PATCH", "", { name: "Plan pages, twice" }); // another owner had the same idea a moment before
+        await p.$eval("form[data-workspace-name] input", (e) => (e.focus(), e.select()));
+        await p.keyboard.type("Plan pages, twice");
+        await p.keyboard.press("Enter");
+        const already = await sees(p, /This workspace is already called Plan pages, twice\./);
+        const renames = (await pa(PO, "GET", "/audit?limit=2")).json?.audit?.map((r) => r.action);
+        await pa(PO, "PATCH", "", { name });
+        await p.close();
+        check(
+          "web-plan 24 (ui): a team's Archive and Rename questions take the focus, Escape closes them and gives it back to the button; what a rename says was the name before is the one it replaced, not the one this page last read, and a name somebody else had just given is no rename",
+          same(archive, [true, "Archive Kiosk"]) && same(rename, [true, "Rename Kiosk"]) && said === "Saved. This team is called Shops now; before, Kiosk and shop." && already && same(renames, ["workspace.renamed", "team.renamed"]),
+          JSON.stringify({ archive, rename, said, already, renames }),
+        );
+      });
+
+      await topic("a team name used twice", async () => {
+        const ask = (team) => pa(PO, "POST", "/asks", { team, text: "Can you take the returns desk?", source: { kind: "manual", date: "2026-12-01" } });
+        const old = (await pa(PO, "POST", "/teams", { name: "Returns" })).json?.id;
+        await pa(PO, "PATCH", `/teams/${old}`, { archived: true });
+        const only = await ask("Returns");
+        const now = (await pa(PO, "POST", "/teams", { name: "Returns" })).json?.id;
+        const both = await ask("returns");
+        check(
+          "web-plan 24: an ask that names a team goes to the team that is open when an archived one has the same name; when only the archived one has it, it is refused with what anyone can do about it",
+          only.status === 409 && only.json?.error === "team_archived" && only.json.message === "This team is archived. Choose another team. A workspace owner can bring it back on the People page." && both.status < 300 && both.json?.team?.id === now,
+          `${only.status} ${only.text.slice(0, 200)} | ${both.status} ${both.text.slice(0, 300)}`,
+        );
+      });
+
+      await topic("History: who and what", async () => {
+        const kinds = (rows) => [...new Set((rows ?? []).map((r) => r.kind))].sort();
+        const few = await pa(PO, "GET", "/audit?limit=3");
+        const launches = await pa(PO, "GET", "/audit?limit=200&kind=launch");
+        const cole = await pa(PO, "GET", `/audit?limit=200&actor=${PC.id}`);
+        const wrong = await pa(PO, "GET", "/audit?kind=nonsense");
+        check(
+          "web-plan 20: History's first page says who and which kinds the whole record holds, however few rows it has; `actor` and `kind` narrow it on the server, and a kind Align doesn't have is refused",
+          few.json?.audit?.length === 3 && ["launch", "budget", "proposal", "goal", "access", "session"].filter((k) => k !== "budget").every((k) => few.json.holds?.kinds?.includes(k)) && few.json.holds.actors.some((a) => a?.id === PC.id) &&
+            launches.json?.audit?.length > 2 && same(kinds(launches.json.audit), ["launch"]) && cole.json?.audit?.length > 2 && cole.json.audit.every((r) => r.actor?.id === PC.id) && wrong.status === 400,
+          JSON.stringify({ few: few.json?.audit?.length, holds: few.json?.holds, launches: kinds(launches.json?.audit), cole: cole.json?.audit?.length, wrong: wrong.status }),
+        );
+        const p = await as(PO);
+        await open(p, `/app/w/${PW}/record`);
+        await p.waitForSelector("main [data-say]", { timeout: 15000 });
+        const choices = await p.$$eval("main select", (els) => els.map((e) => [...e.options].map((o) => o.text)));
+        const rows = () => p.$$eval("main [data-say]", (els) => els.map((e) => e.innerText));
+        const first = await rows();
+        await p.select("main label:nth-of-type(2) select", "launch").catch(() => undefined);
+        await until(p, () => { const r = [...document.querySelectorAll("main [data-say]")]; return r.length > 0 && r.every((e) => /launch/.test(e.innerText)); });
+        const narrowed = await rows();
+        check(
+          "web-plan 20 (ui): the page offers every person and kind in the record before older events are read, and choosing \"Launches\" shows the launches, also those further back than the first 50 events",
+          (choices[0] ?? []).includes("Cole Colleague") && (choices[1] ?? []).includes("Launches") && (choices[1] ?? []).includes("Conditions") && narrowed.length > first.filter((t) => /launch/.test(t)).length && narrowed.every((t) => /launch/.test(t)),
+          JSON.stringify({ choices, narrowed: narrowed.length, first: first.filter((t) => /launch/.test(t)).length }),
+        );
+        await open(p, `/app/w/${PW}/record`);
+        await p.waitForSelector("main [data-say]", { timeout: 15000 });
+        let down = true;
+        await p.setRequestInterception(true);
+        p.on("request", (r) => (down && /\/audit\?.*cursor=/.test(r.url()) ? r.respond({ status: 500, contentType: "application/json", body: '{"error":"internal","message":"Something went wrong."}' }) : r.continue()));
+        const had = (await rows()).length;
+        const older = () => p.evaluate(() => { const b = [...document.querySelectorAll("main button")].find((x) => /older events/.test(x.innerText)); b?.focus(); b?.click(); });
+        await older();
+        await sees(p, /didn.t load/);
+        const failed = await p.evaluate(() => ({ focus: document.activeElement?.innerText ?? "", why: document.getElementById(document.activeElement?.getAttribute("aria-describedby") ?? "")?.innerText ?? "" }));
+        const kept = (await rows()).length;
+        down = false;
+        await older();
+        await until(p, (n) => document.querySelectorAll("main [data-say]").length > n, kept);
+        const more = (await rows()).length;
+        await p.close();
+        check(
+          "web-plan 20 (ui): when the next 50 events don't come, the button that asked says so and keeps the focus, what was read stays, and pressing it again reads them",
+          kept === had && failed.focus === "Show 50 older events" && failed.why === "The older events didn't load. Try again." && more > kept,
+          JSON.stringify({ had, kept, failed, more }),
+        );
+      });
+
+      await topic("every action has a sentence", async () => {
+        const read = ["lib/v2", "app/api"].flatMap((d) => readdirSync(path.join(ROOT, d), { recursive: true }).filter((f) => /\.m?ts$/.test(f)).map((f) => readFileSync(path.join(ROOT, d, f), "utf8")));
+        const calls = read.flatMap((s) => [...s.matchAll(/(?:\baudit\(|INSERT INTO v2_audit)[^;]*/g)].map((m) => m[0]));
+        const written = calls.flatMap((c) => [...c.matchAll(/["']([a-z_]+\.[a-z_]+)["']/g)].map((m) => m[1]));
+        // The names put together as they are recorded, by what they are put together from.
+        const built = {
+          "team_budget.${action}": ["set", "changed", "removed"].map((x) => `team_budget.${x}`),
+          "budget_request.${event}": ["approved", "declined", "second_look", "withdrawn"].map((x) => `budget_request.${x}`),
+          "data_sharing.tier_${tier}_blocked": [1, 2, 3, 4].map((n) => `data_sharing.tier_${n}_blocked`),
+          "data_sharing.tier_${tier}_unblocked": [1, 2, 3, 4].map((n) => `data_sharing.tier_${n}_unblocked`),
+          'data_sharing.${choice}_${enabled ? "on" : "off"}': ["results", "excerpts"].flatMap((x) => [`data_sharing.${x}_on`, `data_sharing.${x}_off`]),
+        };
+        const patterns = [...new Set(calls.flatMap((c) => [...c.matchAll(/`([a-z_]+\.[^`]+)`/g)].map((m) => m[1])))];
+        const asks = ["accepted", "declined", "done", "reopened", "withdrawn", "mentioned"].map((x) => `ask.${x}`);
+        const actions = [...new Set([...written, ...Object.values(built).flat(), ...asks])];
+        const WW = (await call("PO", "POST", "/api/v2/workspaces", { cookie: PO.cookie, body: { name: "Words workspace" } })).json?.id;
+        withDb((d) => { for (const a of actions) d.prepare("INSERT INTO v2_audit (ws_id, actor_id, action, object_id, at) VALUES (?, ?, ?, NULL, ?)").run(WW, PO.id, a, new Date().toISOString()); });
+        const rows = (await pa(PO, "GET", "/audit?limit=200", undefined, WW)).json?.audit ?? [];
+        const wordless = rows.filter((r, i) => !r.say?.length || /has no words for/.test(sentences(rows)[i])).map((r) => r.action);
+        check(
+          "web-plan 20: every action the code records has a sentence in History",
+          actions.length > 90 && rows.length >= actions.length && wordless.length === 0 && patterns.every((x) => x in built),
+          JSON.stringify({ actions: actions.length, rows: rows.length, wordless, unknown: patterns.filter((x) => !(x in built)) }),
+        );
+      });
+
+      await topic("a target with no words", async () => {
+        const TW = (await call("PL", "POST", "/api/v2/workspaces", { cookie: PL.cookie, body: { name: "Targets workspace" } })).json?.id;
+        const p = await as(PL);
+        await open(p, `/app/w/${TW}/goals`);
+        await p.waitForSelector("#new-goal input[name=target]", { timeout: 15000 });
+        const open_ = await textOf(p, "#new-goal");
+        await p.evaluate(() => document.querySelector("details[data-more] summary")?.click());
+        await p.select("#new-goal select[name=visibility]", "private");
+        const onlyMe = await textOf(p, "#new-goal");
+        await p.select("#new-goal select[name=visibility]", "workspace");
+        check(
+          "web-plan (ui): the goal form says who can propose a change as it is, \"Members who can see it can propose a change.\", and for a goal only its owner sees, \"Nobody else sees this goal.\"",
+          /Members who can see it can propose a change\./.test(open_) && /Nobody else sees this goal\./.test(onlyMe) && !/can propose a change/.test(onlyMe),
+          `${open_.match(/Who approves[\s\S]{0,240}/)?.[0].replace(/\n+/g, " / ")} || ${onlyMe.match(/Who approves[\s\S]{0,240}/)?.[0].replace(/\n+/g, " / ")}`,
+        );
+        await p.type("#new-goal input[maxlength='300']", "Payments finish in two seconds");
+        await p.type("#new-goal input[name=target]", "95%");
+        await press(p, "Create goal", "#new-goal");
+        await sees(p, /Say what you will measure/, "#new-goal");
+        await until(p, () => document.activeElement?.getAttribute("name") === "measure"); // it moves in the next frame
+        const at = await p.evaluate(() => ({ focus: document.activeElement?.getAttribute("name"), why: (document.activeElement?.getAttribute("aria-describedby") ?? "").split(" ").map((id) => document.getElementById(id)?.innerText ?? "").join(" "), target: document.querySelector("#new-goal input[name=target]")?.value }));
+        const none = (await pa(PL, "GET", "/goals", undefined, TW)).json?.goals?.length;
+        if (at.focus === "measure") {
+          await p.keyboard.type("Payments that finish in time");
+          await press(p, "Create goal", "#new-goal");
+          await until(p, () => !document.querySelector("#new-goal input[name=target]")?.value);
+          await sleep(300);
+        }
+        const made = (await pa(PL, "GET", "/goals", undefined, TW)).json?.goals?.[0];
+        await p.close();
+        check(
+          "web-plan (ui): a target typed without what it measures is not dropped: the goal form stops, says so at the empty field and puts the focus there; with the words filled in, both are saved",
+          none === 0 && at.focus === "measure" && /Say what you will measure\. You gave it a target\./.test(at.why) && at.target === "95%" && made?.measures?.[0]?.text === "Payments that finish in time" && made.measures[0].target === "95%",
+          JSON.stringify({ none, at, made: made?.measures }),
+        );
+      });
+
+      await topic("the goal form", async () => {
+        const GW = (await call("PO", "POST", "/api/v2/workspaces", { cookie: PO.cookie, body: { name: "Goal form workspace" } })).json?.id;
+        const p = await as(PO);
+        await open(p, `/app/w/${GW}/goals`);
+        await p.waitForSelector("#new-goal", { timeout: 15000 }).catch(() => undefined);
+        const intro = await textOf(p, "#new-goal");
+        const closed = await p.$eval("details[data-more]", (e) => !e.open).catch(() => null);
+        const shown = await p.$$eval("#new-goal input, #new-goal select, #new-goal textarea", (els) => els.filter((e) => e.checkVisibility({ contentVisibilityAuto: true }) && e.getBoundingClientRect().height > 0).length);
+        check(
+          "web-plan, first-run 6 (ui): the goal form opens with what a goal is for and a worked example, and asks for the goal, one measure with its target and who approves; the rest is under More, closed",
+          /A goal is the outcome your team agreed on/.test(intro) && /For example/.test(intro) && /What done looks like/.test(intro) && /Who approves changes to it/.test(intro) && closed === true && shown === 4,
+          `${shown} fields; ${intro.slice(0, 400).replace(/\n/g, " / ")}`,
+        );
+        await press(p, "Use this example", "#new-goal");
+        const more = () => p.evaluate(() => document.querySelector("details[data-more] summary")?.click());
+        await more();
+        await p.select("details[data-more] select[name=visibility]", "private").catch(() => undefined);
+        const repo = await p.evaluateHandle(() => [...document.querySelectorAll("details[data-more] label")].find((l) => /[Rr]epositor/.test(l.innerText))?.querySelector("input, textarea") ?? null);
+        await repo.asElement()?.type("checkout-web");
+        const code = /only for goals with code/i.test(await textOf(p, "details[data-more]")) || /only.{0,40}code/i.test(await textOf(p, "details[data-more]"));
+        await more();
+        const holds = await textOf(p, "[data-more-holds]");
+        await more();
+        const values = await p.$$eval("details[data-more] input, details[data-more] textarea, details[data-more] select", (els) => els.map((e) => e.value));
+        await more();
+        await press(p, "Create goal", "#new-goal");
+        await sees(p, /Cut checkout errors in half/);
+        await sleep(400);
+        const made = ((await pa(PO, "GET", "/goals", undefined, GW)).json?.goals ?? [])[0];
+        check(
+          "web-plan, first-run 6 (ui): the example fills the form; what is typed under More stays when More is closed and opened, the closed line says what it holds, and the goal is created with all of it",
+          values.includes("private") && values.includes("checkout-web") && /Filled in: .*repositories and folders/.test(holds) && code && made?.title === "Cut checkout errors in half before the January launch" && made.visibility === "private" &&
+            made.measures?.[0]?.target === "under 5" && JSON.stringify(made.anchors).includes("checkout-web"),
+          JSON.stringify({ holds, code, values, made: made && { title: made.title, visibility: made.visibility, measures: made.measures, anchors: made.anchors } }),
+        );
+        await p.close();
+      });
+
+      // Our own first steps (set a goal, invite a colleague) used to end in a goal the colleague's agents could not work
+      // toward, with no way to change that.
+      await topic("a goal without a team", async () => {
+        const made = async (name) => (await call("PO", "POST", "/api/v2/workspaces", { cookie: PO.cookie, body: { name } })).json?.id;
+        const TW = await made("Two people workspace");
+        const t = (u, method, path, body) => pa(u, method, path, body, TW);
+        const alone = await as(PO);
+        await open(alone, `/app/w/${TW}/goals`);
+        await alone.waitForSelector("#new-goal", { timeout: 15000 }).catch(() => undefined);
+        const byOneself = await alone.$("[data-in-no-team]");
+        const inv = await t(PO, "POST", "/invites", { email: PM.email, role: "member" });
+        await call("PM", "POST", `/api/v2/invites/${inv.json?.token}/accept`, { cookie: PM.cookie, body: {} });
+        withDb((d) => d.prepare("INSERT INTO v2_device_grants (device_id, ws_id) VALUES (?, ?)").run(pDev.id, TW));
+        const goal = (await t(PO, "POST", "/goals", { title: "Refunds settle within a day", visibility: "workspace" })).json;
+        const goalIs = async (u = PO, id = goal?.id) => (await t(u, "GET", `/goals/${id}`)).json?.goal;
+        const key = sessionKey(PD, TW, "claude-code", "two-people");
+        await call("PM", "PUT", `/api/v2/workspaces/${TW}/sessions/${key}`, { bearer: PD.access, body: { harness: "claude-code", repo_key: repoKey(PD, TW, "/src/refunds"), repo_alias: "refunds", started_at: pStart } });
+        const share = () => call("PM", "POST", `/api/v2/workspaces/${TW}/sessions/${key}/epochs`, { bearer: PD.access, body: { epoch_id: epochId(), goal_id: goal?.id, starts_at: new Date().toISOString(), root_turn: null, cause: "manual" } });
+        const before = await share();
+        await open(alone, `/app/w/${TW}/goals`);
+        await alone.waitForSelector("[data-in-no-team]", { timeout: 15000 }).catch(() => undefined);
+        const inForm = await textOf(alone, "[data-in-no-team]");
+        const mona = await as(PM);
+        await open(mona, `/app/w/${TW}/goals/${goal?.id}`);
+        await mona.waitForSelector("[data-who-can-work]", { timeout: 15000 }).catch(() => undefined);
+        const toMona = await textOf(mona, "[data-who-can-work]");
+        await open(alone, `/app/w/${TW}/goals/${goal?.id}`);
+        await alone.waitForSelector("[data-who-can-work]", { timeout: 15000 }).catch(() => undefined);
+        const noTeam = await textOf(alone, "[data-who-can-work]");
+        check(
+          "web-plan, two people (ui): alone in a workspace nothing is said about teams; with a second person the goal form and the page of a goal without a team say that only the owner's agents can work toward it without asking, and what to do; the colleague's session is refused",
+          !byOneself && /^You are in no team, so only your own agents could work toward this goal without asking you\. To work on it together, first create a team on People\./.test(inForm) && before.status === 403 && before.json?.error === "alignment_required" &&
+            /^This goal has no team, so only .?Olive Owner.?'s own agents can work toward it without asking\. Ask .?Olive Owner.? to give it a team you are in\./.test(toMona) && /so only your own agents can work toward it without asking you\. To give it one, first join a team or create one on People\./.test(noTeam),
+          JSON.stringify({ byOneself: !!byOneself, inForm, before: [before.status, before.json?.error], toMona, noTeam }),
+        );
+
+        await open(alone, `/app/w/${TW}/people`);
+        await sees(alone, /Create team/);
+        const ticked = await alone.$eval("input[name=lead]", (e) => e.checked).catch(() => null);
+        await alone.evaluate(() => [...document.querySelectorAll("main label")].find((l) => l.innerText.startsWith("New team"))?.parentElement.querySelector("input")?.focus());
+        await alone.keyboard.type("Payments");
+        await press(alone, "Create team");
+        await sees(alone, /you: lead/);
+        const team = (await t(PO, "GET", "")).json?.teams?.[0];
+        await t(PO, "POST", `/teams/${team?.id}/members`, { user_id: PM.id, role: "member" });
+        const stranger = (await t(PM, "POST", "/goals", { title: "Mona's own goal", visibility: "workspace" })).json;
+        const other = (await t(PO, "POST", "/teams", { name: "Nobody yet" })).json;
+        const company = (await t(PO, "POST", "/goals", { title: "A company goal", level: "company", visibility: "workspace" })).json;
+        const give = (u, id, team_id) => t(u, "POST", `/goals/${id}/team`, { team_id });
+        const no = [await give(PM, goal?.id, team?.id), await give(PM, stranger?.id, other?.id), await give(PO, company?.id, team?.id), await give(PO, goal?.id, "pod_none"), await t(PO, "POST", "/teams", { name: "x", lead: "yes" })];
+        const strange = await call("PO", "POST", `/api/v2/workspaces/${TW}/goals/${goal?.id}/team`, { cookie: PO.cookie, body: { team_id: team?.id }, headers: { origin: "https://elsewhere.example" } });
+        const untouched = await goalIs();
+        await open(alone, `/app/w/${TW}/goals/${goal?.id}`);
+        await alone.waitForSelector("[data-who-can-work] button", { timeout: 15000 }).catch(() => undefined);
+        await press(alone, "Give it to Payments", "[data-who-can-work]");
+        await alone.waitForSelector("[data-who-can-work] [data-confirm]", { timeout: 5000 }).catch(() => undefined);
+        const asked = await textOf(alone, "[data-who-can-work] [data-confirm]");
+        const still = await goalIs();
+        await press(alone, "Give it to Payments", "[data-confirm]");
+        await until(alone, () => !document.querySelector("[data-who-can-work]"));
+        const gone = !(await alone.$("[data-who-can-work]"));
+        const now = await goalIs();
+        const again = await give(PO, goal?.id, team?.id);
+        const after = await share();
+        await open(mona, `/app/w/${TW}/goals/${goal?.id}`);
+        await sees(mona, /Refunds settle within a day/);
+        const quiet = !(await mona.$("[data-who-can-work]"));
+        const told = (await t(PM, "GET", `/since?at=${encodeURIComponent(pStart)}`)).json?.events?.map((e) => e.say.map((x) => (typeof x === "string" ? x : x.text)).join("")) ?? [];
+        check(
+          "web-plan, two people: who makes a team leads it unless they untick it; POST …/goals/{goal}/team refuses a person who does not own the goal (403 not_goal_owner), a team they are not in (403 not_in_team), a company goal (409 company_goal), an unknown team (404), another site (403) and a second team (409 has_team), and changes nothing then",
+          ticked === true && team?.name === "Payments" && team.members.length === 1 && team.members[0].id === PO.id && team.members[0].role === "lead" && (await t(PO, "GET", "")).json?.teams?.find((x) => x.id === other?.id)?.members.length === 0 &&
+            JSON.stringify(no.map((r) => [r.status, r.json?.error])) === JSON.stringify([[403, "not_goal_owner"], [403, "not_in_team"], [409, "company_goal"], [404, "not_found"], [400, "bad_request"]]) &&
+            strange.status === 403 && untouched?.team === null && again.status === 409 && again.json?.error === "has_team",
+          JSON.stringify({ ticked, team, no: no.map((r) => [r.status, r.json?.error]), strange: strange.status, untouched: untouched?.team, again: [again.status, again.json?.error] }),
+        );
+        check(
+          "web-plan, two people (ui): the owner gives the goal their team from its page, after a question that names who can then work toward it, who approves, the spend and that it stays so; the version stays the same, the colleague's session counts toward it at once, their page says nothing more about it, and Home tells them",
+          /you and 1 other\) can then work toward it without asking/.test(asked) && /its leads can approve changes/.test(asked) && /counts as the team's spend/.test(asked) && /You can't take the team away again\./.test(asked) && still?.team === null && gone &&
+            now?.team?.name === "Payments" && now.version === 1 && after.status === 200 && quiet && told.some((x) => /^gave .?Refunds settle within a day.? to the team Payments$/.test(x)),
+          JSON.stringify({ asked, still: still?.team, gone, now: now && [now.team, now.version], after: [after.status, after.text.slice(0, 160)], quiet, told }),
+        );
+
+        // The team is there first, and the workspace's owner is not in it.
+        const JW = await made("Team first workspace");
+        const search = (await pa(PO, "POST", "/teams", { name: "Search" }, JW)).json?.id;
+        await open(alone, `/app/w/${JW}/goals`);
+        await alone.waitForSelector("[data-in-no-team] button", { timeout: 15000 }).catch(() => undefined);
+        await press(alone, "Join Search as lead", "[data-in-no-team]");
+        await until(alone, (id) => !document.querySelector("[data-in-no-team]") && document.querySelector("#new-goal select[name=approver]")?.value === id, search);
+        const chosen = await alone.$eval("#new-goal select[name=approver]", (e) => [e.value, e.selectedOptions[0].textContent]).catch(() => null);
+        await press(alone, "Use this example", "#new-goal");
+        await press(alone, "Create goal", "#new-goal");
+        await sees(alone, /Goal created/);
+        const theirs = (await pa(PO, "GET", "/goals", undefined, JW)).json?.goals?.[0];
+        check(
+          "web-plan, two people (ui): a workspace owner in no team joins one as its lead inside the goal form, which then sets the goal for that team",
+          chosen?.[0] === search && chosen[1] === "You, for the team Search" && theirs?.team?.id === search,
+          JSON.stringify({ chosen, team: theirs?.team }),
+        );
+        await alone.close();
+        await mona.close();
+      });
+
+      await topic("Apps", async () => {
+        const p = await as(PO);
+        await open(p, `/app/w/${PW}/apps`);
+        await sees(p, /Keys for builds/);
+        // Three columns left two of them nearly empty beside the long connect panel.
+        const cols = await p.evaluate(() => new Set([...document.querySelectorAll('[data-surface="apps"] section')].filter((s) => !s.parentElement.closest("section") && s.getBoundingClientRect().width > 0).map((s) => Math.round(s.getBoundingClientRect().left))).size);
+        check("web-plan (ui, 1440): the Apps page has two columns at most, and calls the CI credentials \"Keys for builds\"", cols >= 1 && cols <= 2 && /Keys for builds/.test(await textOf(p)), `${cols} columns`);
+        await p.close();
+      });
+
+      await topic("finding 22", async () => {
+        const SW = (await call("PC", "POST", "/api/v2/workspaces/sample", { cookie: PC.cookie, body: {} })).json?.id;
+        const ps = (method, path, body) => pa(PC, method, path, body, SW);
+        const sessions = (await ps("GET", "/sessions")).json;
+        const all = sessions?.all ?? [];
+        const spend = await ps("GET", `/spend?by=goal&from=${encodeURIComponent(new Date(Date.now() - 7 * 86_400_000).toISOString())}`);
+        const home = (await ps("GET", "/home")).json;
+        const budget = home?.budget_requests?.mine?.[0];
+        const crs = (await ps("GET", "/change-requests")).json;
+        const cr = crs?.waiting_on_me?.[0];
+        const stop = await ps("POST", `/sessions/${all[0]?.session_key}/stop`, {});
+        const onGoal = (await ps("GET", `/goals/${cr?.goal.id}/activity`)).json;
+        const shares = ((await ps("GET", "/goals")).json?.goals ?? []).filter((g) => g.allocation?.share_7d).map((g) => g.title);
+        const log = (await ps("GET", "/audit?order=oldest&limit=100")).json?.audit ?? [];
+        const made = log.filter((r) => r.action === "goal.created");
+        const after = log.filter((r) => /^(alignment|change_request|budget)/.test(r.action));
+        check(
+          "web-plan 22: a sample agent's usage is nobody's share of agent time (GET …/goals, which Home and reminders to agents read), and the sample's record starts with its goals, then what was done with them",
+          shares.length === 0 && made.length === 3 && after.length > 3 && made.every((g) => after.every((r) => g.at < r.at)),
+          JSON.stringify({ shares, log: log.map((r) => `${r.at.slice(17)} ${r.action}`) }),
+        );
+        const own = insertDevice(PC.id, "Cole's laptop");
+        withDb((d) => d.prepare("INSERT INTO v2_device_grants (device_id, ws_id) VALUES (?, ?)").run(own.id, SW));
+        const pose = await call("PC", "PUT", `/api/v2/workspaces/${SW}/sessions/sample_${"a".repeat(36)}`, { bearer: own.access, body: { harness: "codex", repo_key: "r".repeat(43), started_at: new Date().toISOString() } });
+        check(
+          "web-plan 22: the sample workspace comes with two sample agents, their spend and one waiting budget request, each marked as a sample in words; they are nobody's own session, a stop is refused with \"This is a sample: no agent runs behind it.\", no device can share a session under a sample's key, and a goal's activity counts none (\"samples\": 1, sessions 0)",
+          onGoal?.samples === 1 && onGoal.sessions === 0 && onGoal.active_now === 0 && onGoal.last_activity_at === null && onGoal.evidence_class === "not_observed" && all.length === 2 && all.every((s) => / \(sample\)$/.test(s.repo_alias)) && sessions.mine.length === 0 && spend.status === 200 && /"est_list_usd_micros":[1-9]/.test(spend.text) && budget?.state === "waiting" && /^This is a sample/.test(budget.reason) && /^Sample/.test(budget.filing_note) &&
+            stop.status === 409 && stop.json?.message === "This is a sample: no agent runs behind it." && pose.status === 400,
+          JSON.stringify({ sessions: all.map((s) => s.repo_alias), mine: sessions?.mine?.length, spend: spend.status, budget: budget && [budget.state, budget.filing_note], stop: [stop.status, stop.json?.message ?? stop.text.slice(0, 120)], pose: [pose.status, pose.text.slice(0, 120)], onGoal }),
+        );
+        const p = await as(PC);
+        await open(p, `/app/w/${SW}`);
+        await sees(p, /Needs you|needs you|need you/);
+        await press(p, "Waiting on others", '[data-needs="list"]');
+        await until(p, () => !!document.querySelector('[data-needs="list"] [data-sample]'));
+        const tagged = await p.evaluate(() => document.querySelector('[data-needs="list"] [data-sample]')?.closest("li")?.innerText.replace(/\n+/g, " / ") ?? "");
+        await toConfirm(p, SW, cr?.goal.id, cr?.id);
+        await sees(p, /sample agent/, "[data-confirm]");
+        const confirm = await textOf(p, "[data-confirm]");
+        await confirmNow(p);
+        await sees(p, /no agent runs behind it/, "[data-launch-reach]");
+        const reach = await textOf(p, "[data-launch-reach]");
+        const sent = withDb((d) => d.prepare("SELECT COUNT(*) AS n FROM v2_directive_targets WHERE ws_id = ?").get(SW)).n;
+        check(
+          "web-plan 22 (ui): the sample's budget request carries \"Sample\" beside its kind on Home; launching the sample's proposal says that no agent runs behind the sample agent, before and after, and sends it nothing",
+          /Budget request \/ Sample/i.test(tagged) && /1 sample agent on .+ gets nothing: no agent runs behind it/.test(confirm) && /This is a sample: no agent runs behind it\./.test(reach) && !/has it at its next/.test(reach) && sent === 0,
+          `${tagged} || ${confirm.slice(0, 400)} || ${reach} || ${sent}`,
+        );
+        await open(p, `/app/w/${SW}/sessions`);
+        await sees(p, /Sample agent/);
+        const rows = await p.evaluate(() => [...document.querySelectorAll("[data-session-row]")].map((e) => ({ text: e.innerText.replace(/\n+/g, " / "), buttons: e.querySelectorAll("button").length })));
+        const holdable = (await ps("GET", "/holds")).json?.goals;
+        check(
+          "web-plan 22 (ui): on the Agents page each sample agent is \"Sample agent\" with \"This is a sample: no agent runs behind it.\" and no button, never a person's own, and a goal's hold counts none",
+          rows.length === 2 && rows.every((r) => /^Sample agent \//.test(r.text) && r.text.includes("This is a sample: no agent runs behind it.") && !/its computer|newest\. Version/.test(r.text) && r.buttons === 0) && (holdable ?? []).every((g) => g.agents.total === 0),
+          JSON.stringify({ rows, holdable }),
+        );
+        await p.close();
+      });
+
+      check("web-plan (ui): no page error", errors.length === 0, errors.slice(0, 4).join(" | "));
+      await browser.close();
+    }
+  }
+  // ==== end fix:web-plan ====
 
   // LIM-2520: launch expectations and readings follow the request and goal visibility.
   try {
@@ -14896,7 +17126,7 @@ try {
         await page.waitForSelector('[role=dialog] [data-foresight="approve_and_launch"][aria-busy="false"]');
         const drawerFieldsOkay = await fill('[role=dialog] [data-expectation-fields]', "No failed checks", secondDue, "");
         await page.setViewport({ width: 390, height: 600 });
-        const confirmButton = '[role=dialog] [data-confirm="approve_and_launch"] > div:last-child > button:first-child';
+        const confirmButton = '[role=dialog] [data-confirm="approve_and_launch"] > div:last-child > div:last-child > button:first-child';
         const confirmLaunch = page.locator(confirmButton).setTimeout(15000);
         const confirmation = await confirmLaunch.waitHandle();
         await confirmation.scrollIntoView();
@@ -14955,13 +17185,13 @@ try {
         await page.goto(app + g, { waitUntil: "domcontentloaded" });
         const readingBox = `[data-measure-readings="${measure}"]`;
         await page.waitForSelector(readingBox);
-        const empty = await page.$eval(readingBox, (e) => e.innerText.includes("No reading yet") && !e.querySelector("[data-reading-history]"));
-        await click(`${readingBox} button`, "Add reading");
+        const empty = await page.$eval(readingBox, (e) => e.innerText.includes("No value yet") && !e.querySelector("[data-reading-history]"));
+        await click(`${readingBox} button`, "Add a value");
         const readingValue = "3.5";
         await page.type(`${readingBox} input`, readingValue);
-        await click(`${readingBox} button`, "Save reading");
+        await click(`${readingBox} button`, "Save value");
         await page.waitForFunction((sel, value) => document.querySelector(sel)?.innerText.includes(`${value}, self-reported by you`), { timeout: 15000 }, readingBox, readingValue);
-        await click(`${readingBox} button`, "Reading history");
+        await click(`${readingBox} button`, "Earlier values");
         await page.waitForSelector(`${readingBox} [data-reading-history] li`);
         const readingUI = await page.$eval(readingBox, (e) => ({
           fits: document.scrollingElement.scrollWidth <= 390,
@@ -15393,25 +17623,26 @@ try {
       await page.setCookie(...owner.cookie.split("; ").map((c) => ({ name: c.slice(0, c.indexOf("=")), value: c.slice(c.indexOf("=") + 1), url: BASE })));
       const measureLabel = 'input[aria-label="Measure 1"]';
       const labelMessage = (selector) => page.$eval(selector, (input) => ({
-        value: input.value, error: document.getElementById(input.getAttribute("aria-describedby"))?.textContent,
+        value: input.value, error: (input.getAttribute("aria-describedby") ?? "").split(" ").map((id) => document.getElementById(id)?.textContent ?? "").join(" "),
         fits: document.scrollingElement.scrollWidth <= innerWidth,
       }));
       const clickButton = (label) => page.evaluate((word) =>
         [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === word)?.click(), label);
       const repoInput = 'input[maxlength="201"]';
       await page.goto(`${BASE}/app/w/${W}/goals`, { waitUntil: "networkidle0" });
-      await page.type("main form input:not([aria-label])", "Configured source needs a label");
+      await page.type("#new-goal form input", "Configured source needs a label");
+      await page.click("#new-goal details[data-more] summary");
       const sourceSelect = await page.waitForSelector('select:has(option[value="ci"])');
       await sourceSelect.select("ci");
       await page.type(repoInput, "team/release");
       await page.type('input[maxlength="180"]', "main");
       await page.type('input[maxlength="120"]', "Release checks");
       await clickButton("Create goal");
-      const newLabel = await labelMessage(measureLabel);
+      const newLabel = await labelMessage('#new-goal input[name="measure"]');
       const repoKept = await page.$eval(repoInput, (input) => input.value).catch(() => null);
       const blankGoal = withDb((d) => d.prepare("SELECT id FROM v2_goals WHERE ws_id = ? AND title = ?").get(W, "Configured source needs a label"));
       check("LIM-2524 (Chrome 390px): create shows the measure label error and keeps the configured source",
-        newLabel.error?.includes("Measure 1") && !newLabel.value && newLabel.fits && repoKept === "team/release" && !blankGoal, JSON.stringify(newLabel));
+        newLabel.error?.includes("Say what you will measure") && !newLabel.value && newLabel.fits && repoKept === "team/release" && !blankGoal, JSON.stringify(newLabel));
 
       await page.goto(`${BASE}/app/w/${W}${g}`, { waitUntil: "networkidle0" });
       const editLabel = `#new-version ${measureLabel}`;
@@ -15428,7 +17659,7 @@ try {
       const surfaces = [
         [g, "[data-measure-readings]", ["reported with a CI credential", "stale", "reported from Reporting laptop", preciseValue]],
         ["/spend", "[data-outcome-periods]", ["Spend during the period", "Unknown", "$1.20", "14"]],
-        ["/apps", "body", ["CI reading credentials", "Create CI credential"]],
+        ["/apps", "body", ["Keys for builds", "Create a key"]],
       ];
       for (const [suffix, selector, words] of surfaces) {
         await page.goto(`${BASE}/app/w/${W}${suffix}`, { waitUntil: "domcontentloaded" });
@@ -15863,7 +18094,7 @@ try {
           await page.waitForSelector(`[data-goal-review-question="${g.id}"]`, { visible: true });
           const words = await text(review);
           check(`LIM-2525 (${width}px): Home opens a readable review with questions, a scoped aggregate and goal action links`,
-            await fits() && words.includes("About 23.1% of recorded usage") && words.includes("Reading unknown") &&
+            await fits() && words.includes("About 23.1% of recorded usage") && words.includes("No value yet for") &&
             words.includes("Propose a change") && words.includes("Save a new version") && words.includes("Hold agents") &&
             words.includes("Drop this goal") && !words.includes(hiddenText), words);
           await page.screenshot({ path: path.join(tmpRoot, `goal-list-review-${width}.png`), fullPage: true });
@@ -15874,7 +18105,7 @@ try {
         const reviewWords = await text(review);
         check("LIM-2525 (390px): the review uses the source labels and shows an expired CI reading as stale",
           reviewWords.includes("self-reported") && reviewWords.includes("reported with a CI credential") &&
-          reviewWords.includes("reported from a machine") && reviewWords.includes("is stale") &&
+          reviewWords.includes("reported from a machine") && reviewWords.includes("older than its owner wants") &&
           !reviewWords.includes("private-review-repository-canary") && !reviewWords.includes(findingId), reviewWords);
         check("LIM-2525 (390px): the unanswered outcome uses a readable date and keeps the UTC calendar day",
           reviewWords.includes(`was due ${dateLabel} and has no answer`) && !reviewWords.includes(today), reviewWords);
@@ -15885,7 +18116,7 @@ try {
         await openReview();
         for (const [label, dest, control] of [
           ["Save a new version", "#new-version", "#new-version input"],
-          ["Hold agents", "#agents-on-goal", "#agents-on-goal button"],
+          ["Hold agents", "#hold", "#hold button"],
           ["Open measures", "#goal-measures", "#goal-measures button"],
         ]) {
           await click(`[data-goal-review-question="${g.id}"] a`, label);
@@ -15896,7 +18127,7 @@ try {
           check(`LIM-2525 (390px): ${label} brings its control into view after loading`, !!inView && await fits(), page.url());
           await openReview();
         }
-        await click(`[data-goal-review-question="${g.id}"] a`, "Open decision record");
+        await click(`[data-goal-review-question="${g.id}"] a`, "Open the proposal");
         await page.waitForFunction((id) => location.pathname.endsWith("/" + id), {}, unanswered.id);
         check("LIM-2525 (390px): the expectation links to its decision record", await fits() && page.url().endsWith(unanswered.id));
         await openReview();
@@ -15933,17 +18164,18 @@ try {
         check("LIM-2525 (390px): marking a deferred review complete records the date and removes the review actions",
           await fits() && !reviewedWords.includes("Mark reviewed") && !reviewedWords.includes("Remind me in a week"));
         await signIn(member);
-        await page.goto(`${app}/sessions`, { waitUntil: "domcontentloaded" });
-        await click("summary", "Earlier bindings");
-        const history = await text("details[open]:has(> summary)");
-        check("LIM-2525 (390px): a session owner can expand dates, known origins and redacted earlier bindings",
-          await fits() && history.includes("Folder rule") && history.includes("Origin unknown") && history.includes("Started") &&
+        await page.goto(`${app}/sessions?older=1`, { waitUntil: "domcontentloaded" });
+        await click("summary", "Details and what you share");
+        await click("summary", "Earlier goals");
+        const history = await text("details[open] details[open]");
+        check("LIM-2525 (390px): a session owner can expand dates, how each earlier goal was chosen, and a goal they can't see",
+          await fits() && history.includes("Folder rule") && history.includes("Not recorded") && history.includes("Started") &&
           history.includes("Ended") && !history.includes(hiddenText), history);
 
         await signIn(other);
         await page.goto(`${BASE}/app/w/${privacyWs}/goals/${targetGoal}#change-requests`, { waitUntil: "domcontentloaded" });
         // The request list scrolls to the hash after it loads. Wait before clicking the form button.
-        await page.waitForFunction(() => document.querySelector("#change-requests")?.innerText.includes("No change requests yet."),
+        await page.waitForFunction(() => document.querySelector("#change-requests")?.innerText.includes("No proposals yet."),
           { timeout: 15000 });
         const fullForm = (await find("#change-requests button", "Full change form")).asElement();
         await fullForm.evaluate((button) => button.scrollIntoView({ block: "center" }));
@@ -15970,10 +18202,10 @@ try {
         await page.goto(`${BASE}/app/w/${privacyWs}/goals/${targetGoal}`, { waitUntil: "domcontentloaded" });
         await page.waitForSelector("#goal-measures", { visible: true });
         const launchedMeasures = await text("#goal-measures");
-        check("LIM-2525 (390px): the proposal makes launch timing clear and Add reading becomes available on the live goal after launch",
+        check("LIM-2525 (390px): the proposal makes launch timing clear and Add a value becomes available on the live goal after launch",
           guidance.includes("New measures become available after launch.") && !guidance.includes("after saving") &&
           !noMeasure.includes("Release checks completed") && launch?.status === 200 &&
-          launchedMeasures.includes("Release checks completed") && launchedMeasures.includes("Add reading") && await fits(),
+          launchedMeasures.includes("Release checks completed") && launchedMeasures.includes("Add a value") && await fits(),
           `${guidance} | ${pending.text} | ${launch?.text} | ${launchedMeasures}`);
         check("LIM-2525 (390px): review and goal actions stay on the local server", external.length === 0 && errors.length === 0,
           JSON.stringify({ external, errors }));
@@ -16022,7 +18254,7 @@ try {
     check("LIM-2525: review setup and browser flow", false, e.stack ?? String(e));
   }
 
-  // -- v3/v4 UI browser smoke: landing (/), Teammate Inbox (/app/inbox), and handoff invite (/app/h/<token>) --
+  // -- v3/v4 UI browser smoke: landing (/), Teammate requests (/app/inbox), and handoff invite (/app/h/<token>) --
   if (existsSync(CHROME)) {
     const browser = await openBrowserSession();
     try {
@@ -16040,7 +18272,7 @@ try {
       );
 
       // Tabs by keyboard: one tab stop per set; the arrow keys, Home and End move and select, wrapping at the ends, and
-      // the panel is named by its tab. The public site (site/) carries the same preview and an install switcher.
+      // the panel is named by its tab. The public site (site/) has an install switcher.
       const tabKeys = async (list) => {
         const now = () =>
           page.evaluate((sel) => {
@@ -16065,13 +18297,19 @@ try {
       const demoSaid = await page.$eval("[data-demo-said]", (el) => el.textContent);
       await pressDemo("next-launch");
       const demoFocus = await page.evaluate(() => document.activeElement?.getAttribute("data-demo-tab"));
-      await page.goto(pathToFileURL(path.join(ROOT, "site/index.html")).href, { waitUntil: "domcontentloaded" });
-      const siteTabs = [await tabKeys(".install-tabs"), await tabKeys(".step-tabs")];
+      await checkLandingPreview(page).catch((e) => check("landing preview (Chrome): every step can be pressed", false, e.stack));
+      const member = await browser.createBrowserContext(); // signed in, the header's last button is wider
+      await member.setCookie(...U1.cookie.split("; ").map((c) => ({ name: c.slice(0, c.indexOf("=")), value: c.slice(c.indexOf("=") + 1), domain: "127.0.0.1", path: "/" })));
+      await checkLandingHeader("signed in", await member.newPage(), `${BASE}/`, "Open your workspaces");
+      const siteUrl = pathToFileURL(path.join(ROOT, "site/index.html")).href;
+      await page.goto(siteUrl, { waitUntil: "domcontentloaded" });
+      const siteTabs = await tabKeys(".install-tabs");
       check(
-        "tabs (Chrome): on the landing preview, the public site's preview and its install switcher, the arrow keys, Home and End move between tabs and select them, with one tab stop per set and a panel named by its tab; the landing preview says a decision to a screen reader, and its Next button leaves the keyboard on the step it opens",
-        landingTabs.ok && siteTabs.every((t) => t.ok) && demoSaid === "Approved rev 1 by you (not launched)" && demoFocus === "launch",
-        `${landingTabs.seen} ${siteTabs.map((t) => t.seen).join(" ")} said=${demoSaid} focus=${demoFocus}`,
+        "tabs (Chrome): on the landing preview and the public site's install switcher, the arrow keys, Home and End move between tabs and select them, with one tab stop per set and a panel named by its tab; the landing preview says a decision to a screen reader, and its Next button leaves the keyboard on the step it opens",
+        landingTabs.ok && siteTabs.ok && demoSaid === "Approved, not launched. Both agents keep version 1." && demoFocus === "launch",
+        `${landingTabs.seen} ${siteTabs.seen} said=${demoSaid} focus=${demoFocus}`,
       );
+      await publicSiteChecks(browser, siteUrl);
 
       const handoffRes = await page.goto(`${BASE}/app/h/nonexistent-token`, { waitUntil: "networkidle0" });
       await page.waitForFunction(() => document.body.innerText.includes("This handoff link is not valid"), { timeout: 10000 });
@@ -16084,11 +18322,11 @@ try {
 
       await page.setCookie(...U1.cookie.split("; ").map((c) => ({ name: c.slice(0, c.indexOf("=")), value: c.slice(c.indexOf("=") + 1), url: BASE })));
       const inboxRes = await page.goto(`${BASE}/app/inbox`, { waitUntil: "networkidle0" });
-      await page.waitForFunction(() => document.body.innerText.includes("Teammate inbox"), { timeout: 10000 });
+      await page.waitForFunction(() => document.body.innerText.includes("Teammate requests"), { timeout: 10000 });
       const inboxText = await page.evaluate(() => document.body.innerText);
       check(
-        "v3/v4 UI smoke (Chrome): /app/inbox renders Teammate inbox for a signed-in member with zero page errors",
-        inboxRes?.status() === 200 && inboxText.includes("Teammate inbox") && errors.length === 0,
+        "v3/v4 UI smoke (Chrome): /app/inbox renders Teammate requests for a signed-in member with zero page errors",
+        inboxRes?.status() === 200 && inboxText.includes("Teammate requests") && errors.length === 0,
         `${inboxRes?.status()} ${errors.join(" | ")}`,
       );
 
@@ -16113,6 +18351,21 @@ try {
         "page titles (Chrome): every page's title says which page it is (\"Goals · Align\"), no two workspace pages share one, and none names a goal",
         named.every(([p, t]) => (p === "/" ? /^Align · ./.test(t) : /^.+ · Align$/.test(t))) && new Set(named.filter(([p]) => p.startsWith("/app/w/")).map(([, t]) => t)).size === 14 && !!titled?.title && !named.some(([, t]) => t.includes(titled.title)),
         `${titled?.title} ${JSON.stringify(titles)}`,
+      );
+      // Nor does the card a chat app makes from a link to any of them, whoever fetches it: someone signed in, or the app's own bot.
+      const names = withDb((d) => [
+        d.prepare("SELECT name FROM v2_workspaces WHERE id = ?").get(A)?.name,
+        ...d.prepare("SELECT title FROM v2_goals WHERE ws_id = ?").all(A).map((g) => g.title),
+        ...d.prepare("SELECT u.name, u.email FROM v2_members m JOIN ba_user u ON u.id = m.user_id WHERE m.ws_id = ?").all(A).flatMap((u) => [u.name, u.email]),
+      ]).filter(Boolean);
+      const cards = [];
+      for (const p of [...Object.keys(titles), "/app/invite/nonexistent-token"])
+        for (const cookie of [undefined, U1.cookie]) cards.push({ p, signedIn: !!cookie, card: linkCard((await call(cookie ? "U1" : "anon", "GET", p, { cookie, headers: { "user-agent": CARD_BOT } })).text) });
+      const badCards = cards.filter(({ card }) => !card["og:title"] || !card["og:image"] || names.some((n) => JSON.stringify(card).includes(n)));
+      check(
+        "cards for shared links: every page has one, signed in or out, and none names a goal, a person or a workspace",
+        names.length >= 4 && names.includes(titled?.title) && badCards.length === 0,
+        `${names.length} names ${JSON.stringify(badCards).slice(0, 1200)}`,
       );
     } finally {
       await browser.close();
@@ -16712,10 +18965,9 @@ try {
         const page = await browser.newPage();
         const errors = [];
         page.on("pageerror", (e) => errors.push(e.message));
-        page.on("dialog", (d) => void d.accept());
         await asUser(page, r1);
         await page.setViewport({ width: 390, height: 844 });
-        await page.goto(`${BASE}/app/w/${W1}/spend`, { waitUntil: "networkidle0" });
+        await page.goto(`${BASE}/app/w/${W1}/spend?period=all`, { waitUntil: "networkidle0" });
         await page.waitForSelector("td details summary");
         for (const summary of await page.$$("td details summary")) await summary.click();
         const rolledOrigins = await page.evaluate(() => ({
@@ -16770,17 +19022,23 @@ try {
         const s7Left = q1("SELECT COUNT(*) AS n FROM v2_sessions WHERE ws_id = ? AND session_key = ?", W8, S7.key).n;
         check("ui (Chrome): People's Remove opens a panel with \"Also delete their shared sessions in this workspace now\"; ticked, the member and their sessions go", s7Left === 0 && S7.accepted === 1, `${s7Left}`);
         ageSession(r1.cookie, 20);
-        await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Delete workspace")?.click());
+        /** Press Delete workspace and wait until the page asks. */
+        const askDelete = async () => {
+          const find = (sel) => page.waitForFunction((s) => [...document.querySelectorAll(s)].find(
+            (b) => b.textContent === "Delete workspace" && b.getClientRects().length && !b.disabled,
+          ), { timeout: 15000 }, sel);
+          await (await find("button")).asElement().click();
+          return (await find("[data-confirm] button")).asElement();
+        };
+        await (await askDelete()).click();
         await page.waitForFunction(() => document.body.innerText.includes("Sign in again to delete this workspace. This needs a sign-in from the last 15 minutes."), { timeout: 15000 });
         const staleDeleteUi = !q1("SELECT deleted_at FROM v2_workspaces WHERE id = ?", W8)?.deleted_at;
         const deleteBack = await signInAgainTo(r1, `/app/w/${W8}/people`);
         check("ui (Chrome): Delete workspace with an old sign-in shows \"Sign in again to delete this workspace.\" and deletes nothing; Sign in again comes back to People", staleDeleteUi && deleteBack, page.url());
-        const deleteButton = await page.waitForFunction(() => [...document.querySelectorAll("button")].find(
-          (b) => b.textContent === "Delete workspace" && b.getClientRects().length && !b.disabled,
-        ), { timeout: 15000 });
+        const deleteButton = await askDelete();
         const [deleteResponse] = await Promise.all([
           page.waitForResponse((r) => r.request().method() === "DELETE" && r.url() === `${BASE}/api/v2/workspaces/${W8}`, { timeout: 15000 }),
-          deleteButton.asElement().click(),
+          deleteButton.click(),
         ]);
         await page.waitForFunction(() => location.pathname === "/app" && document.body.innerText.includes("Deleted workspaces"), { timeout: 15000 });
         check("ui (Chrome): People's Delete workspace (confirmed) deletes it and the workspace shows under Deleted workspaces",
@@ -16792,7 +19050,6 @@ try {
         const pctx = await browser.createBrowserContext();
         const pk = await pctx.newPage();
         pk.on("pageerror", (e) => errors.push(e.message));
-        pk.on("dialog", (d) => void d.accept());
         const cdp = await pk.createCDPSession();
         await cdp.send("WebAuthn.enable");
         await cdp.send("WebAuthn.addVirtualAuthenticator", {
@@ -17308,7 +19565,30 @@ try {
         q("SELECT COUNT(*) AS n FROM v2_events WHERE actor = ?", eventActor(secretE, e1.id))[0].n > 0 && !q("SELECT 1 AS x FROM ba_user WHERE id = ?", e2.id).length,
       `${e2Before} ${delE2.status} ${delE2.text} ${totalBefore}`,
     );
+    // Deleted rows also leave the freed pages and the write-ahead log. A connection that holds the log open delays it.
+    const inFiles = (...values) => values.filter((v) => [dbFile, `${dbFile}-wal`].some((f) => existsSync(f) && readFileSync(f).includes(v)));
+    const leftInFiles = async (...values) => {
+      for (let i = 0; i < 100 && inFiles(...values).length; i++) await sleep(100);
+      return inFiles(...values);
+    };
+    const personLeft = await leftInFiles(e2.email, e2.id, "Edgar Quillfeather", "Edgar's Thistle laptop");
+    const S4 = await shareS(DE1, "e1-c", null, 1, "damson-repo");
+    const historyBefore = inFiles(S4.key, "damson-repo").length;
+    const delS4 = await ws(e1, "DELETE", W, `/sessions/${S4.key}`);
+    const historyLeft = await leftInFiles(S4.key, "damson-repo");
+    check(
+      "deleted data leaves the database files: after a person deletes their account no byte of the database or its log holds their email, id, name or device name, and after a session's shared history is deleted none holds its key or repository alias",
+      personLeft.length === 0 && S4.ok && historyBefore === 2 && delS4.status === 204 && historyLeft.length === 0,
+      `${personLeft.length} left of the person, ${historyBefore} ${delS4.status} ${historyLeft.length} left of the session`,
+    );
+    const quietBefore = inFiles("Quiet Kestrel Workspace").length;
     const purge = admin(["workspaces", "delete", WQ, "--purge", "--yes"], evEnv);
+    const quietLeft = await leftInFiles("Quiet Kestrel Workspace", WQ);
+    check(
+      "deleted data leaves the database files: after a workspace is purged no byte of the database or its log holds its name or id",
+      quietBefore === 1 && purge.status === 0 && quietLeft.length === 0,
+      `${quietBefore} ${purge.status} ${purge.err} ${quietLeft.length}`,
+    );
     const rekeyed = q("SELECT ws_id FROM v2_events WHERE name = 'workspace_created' AND ws_id LIKE 'wsx_%'");
     const repAfter = JSON.parse(admin(["report", "--json"], evEnv).out || "null");
     check(
@@ -17465,12 +19745,12 @@ try {
     hTrustPages[0].status === 200 && hTrustPages[0].text.includes("Our two roles") && hTrustPages[1].status === 200 && hTrustPages[1].text.includes("Subprocessors"),
     hTrustPages.map((r) => r.status).join(" "),
   );
-  // The legal entity ends with its own full stop: a template's "[LEGAL ENTITY]." reads "Liminal Works, Inc." once,
-  // never "Inc.." (founder ruling, Nov 10). Read as text: HTML comments and tags out.
+  // The legal entity ends with its own full stop, so a sentence that ends with it reads "Liminal Works, Inc." once, never
+  // "Inc.." (founder ruling, Nov 10). Read as text: HTML comments and tags out.
   const trustText = hTrustPages.map((r) => r.text.replace(/<script[\s\S]*?<\/script>/g, "").replace(/<!--[\s\S]*?-->/g, "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " "));
   check(
-    "hosted: /privacy and /trust name \"Liminal Works, Inc.\" and never print \"Inc..\" (the filled entity's full stop stands for the sentence's own)",
-    trustText.every((t) => t.includes("Liminal Works, Inc.") && !/Inc\.\s*\./.test(t)),
+    "hosted: /privacy and /trust name \"Liminal Works, Inc.\" and never print \"Inc..\" or a bracketed placeholder",
+    trustText.every((t) => t.includes("Liminal Works, Inc.") && !/Inc\.\s*\.|\[[A-Z][A-Z ]{3,}\]/.test(t)),
     trustText.map((t) => [...t.matchAll(/.{0,40}Inc\.\s*\..{0,20}/g)].map((m) => m[0]).join(" | ")).join(" || "),
   );
   const hMe = await hosted("GET", "/api/v2/me");
@@ -17502,6 +19782,18 @@ try {
   check("hosted: v2 routes are served (/api/v2/me 401, /app/sign-in 200, Better Auth answers)", hMe.status === 401 && hSignIn.status === 200 && hSession.status === 200, `${hMe.status} ${hSignIn.status} ${hSession.status}`);
   check("hosted: the sign-in page offers Google and GitHub, never the test sign-in; without email settings, no email code", hSignIn.text.includes("Continue with Google") && hSignIn.text.includes("Continue with GitHub") && !hSignIn.text.includes("Test sign-in") && !hSignIn.text.includes("Send code"), "");
   check("hosted: the sign-in page links to /privacy and /trust", hSignIn.text.includes('href="/privacy"') && hSignIn.text.includes('href="/trust"'), "");
+  checkDoor("hosted", hSignIn, "Continue with GitHub", await hosted("GET", "/app/request-access"));
+  await checkCards("hosted", `https://${HOSTED_HOST}`, (p, headers) => hosted("GET", p, { headers }));
+  if (existsSync(CHROME)) {
+    const browser = await openBrowserSession();
+    try {
+      const page = await browser.newPage(); // signed out, a hosted server's header has Request access too
+      await page.setExtraHTTPHeaders({ "x-forwarded-proto": "https", "fly-client-ip": "198.51.100.7" });
+      await checkLandingHeader("hosted, signed out", page, `http://${HOSTED_HOST}/`, "Request access");
+    } finally {
+      await browser.close();
+    }
+  } else check("landing page (Chrome), hosted, signed out", false, `Chrome not found: ${CHROME}`);
   dbFile = path.join(hostedDir, "v2", "align.sqlite");
   const hNoEmail = await hosted("POST", SEND, { body: { email: "x@example.test", type: "sign-in" }, headers: { origin: `https://${HOSTED_HOST}` } });
   check("hosted: without the email settings a request to send a code is refused (404) and nothing is sent", hNoEmail.status === 404 && !existsSync(path.join(hostedDir, "v2", "sign-in.txt")), `${hNoEmail.status}`);
@@ -17609,6 +19901,9 @@ try {
   const invIn = await hCodeSignIn("invitee@example.test", mailCode("invitee@example.test"));
   const invAccept = await hosted("POST", `/api/v2/invites/${eInv.json?.token}/accept`, { body: {}, cookie: hCookie(invIn), headers: hOrigin });
   check("hosted email: an address with a pending invite gets an account from its code, then accepts the invite", eWs.status === 201 && eInv.status === 201 && invIn.status === 200 && invAccept.status === 200 && invAccept.json?.role === "member", `${eWs.status} ${eInv.status} ${invIn.status} ${invIn.text} ${invAccept.status} ${invAccept.text}`);
+  // A hosted invite link opens anywhere, so the card says to send it (port:first-steps has a local install's words).
+  const hPeople = await hosted("GET", `/app/w/${eWs.json?.id}/people`, { cookie: OPS.cookie });
+  check("hosted: the People page is not told that this Align runs only on one computer", hPeople.status === 200 && hPeople.text.includes('\\"local\\":false'), `${hPeople.status} ${/.{40}\\"local\\".{10}/.exec(hPeople.text)?.[0]}`);
   const mailsBefore = mails.length;
   const failSend = await hSend("fail@example.test");
   await sleep(300);
@@ -17956,11 +20251,17 @@ try {
   const v1Clear = readdirSync(gateDir, { recursive: true }).filter((f) => statSync(path.join(gateDir, f)).isFile()).some((f) => readFileSync(path.join(gateDir, f)).includes(v1Unused));
   check("gate (LIM-2473): an imported code is in no file of the data directory in clear; only its HMAC is stored", !v1Clear);
   const v1SignIn = await hosted("GET", "/app/sign-in");
+  const invitedSignIn = await hosted("GET", "/app/sign-in?next=%2Fapp%2Finvite%2Fnot-a-real-token-0123456789");
   const v1Field = await hosted("GET", "/app", { cookie: BOB.cookie });
   check(
     "gate (LIM-2473): the sign-in page says \"Have a creation code? Sign in first, then enter it to create a workspace.\"; the code field says \"Use the code you were given.\" and has no alc_ placeholder",
     v1SignIn.text.includes("Have a creation code? Sign in first, then enter it to create a workspace.") && v1Field.text.includes('name="creation_code"') && v1Field.text.includes("Use the code you were given.") && !v1Field.text.includes('placeholder="alc_'),
     `${v1SignIn.status} ${v1Field.status}`,
+  );
+  check(
+    "gate: someone sent to the sign-in page by an invite link reads which address to sign in with, and nothing about creation codes or requesting access",
+    v1SignIn.text.includes("/app/request-access") && invitedSignIn.status === 200 && invitedSignIn.text.includes("Sign in with the email address the invite was made for.") && !invitedSignIn.text.includes("creation code") && !invitedSignIn.text.includes("/app/request-access"),
+    `${invitedSignIn.status}`,
   );
   // LIM-2480: no prior invite/account; import is the only way this tester qualifies for email sign-in.
   const boundAddress = ["imported-tester", "example.test"].join("@");

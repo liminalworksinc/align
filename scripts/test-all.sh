@@ -44,6 +44,7 @@ step lint npm run lint
 step typecheck bash -c 'npx next typegen && npx tsc --noEmit && echo "tsc clean"'
 step syntax bash -c 'for f in scripts/*.mjs packages/align-connect/*.mjs; do node --check "$f" || exit 1; done; for f in scripts/*.sh; do bash -n "$f" || exit 1; done; echo "node --check and bash -n clean"'
 step check-docs node scripts/check-docs.mjs
+step check-docs-test node scripts/test-check-docs.mjs
 step check-gates node scripts/check-gates.mjs
 step stage-pages node scripts/stage-pages.mjs --out "$LOGDIR/pages-check"
 
@@ -71,12 +72,17 @@ step questions node --test --test-reporter=tap scripts/test-questions.mjs
 # and restore drill over every schema step from 36 (no server).
 step live-relay-schema node --test --test-reporter=tap scripts/test-v3-live-relay-schema.mjs
 step migration-drill node --test --test-reporter=tap scripts/test-migration-upgrade.mjs
+# `npm run quickstart` with a stand-in for Next.js: when it builds, and what it starts.
+step quickstart node --test --test-reporter=tap scripts/test-quickstart.mjs
 # The curl installer, end to end in temporary folders (downloads the agent's build packages).
 step test-install bash scripts/test-install.sh
 
 # ---- servers: each test starts its own production servers on <port> ----
 # The v2 server (docs/v2/WIRE.md): Mode L sign-in and local owner, the edge, Mode L with the test identity provider, hosted.
 step test-v2 node scripts/test-v2.mjs "$PORT"
+# The Agents, goal hold and Spend pages in Chrome: finishing after a new sign-in, who stopped an agent and why, pages that
+# follow a change, and the first screen of Spend (reuses the build).
+step agents-pages node scripts/test-agents-pages.mjs "$PORT" --no-build
 # Connected AI apps: the OAuth server and the MCP endpoint, Mode L and hosted (reuses the build test-v2 made).
 step test-oauth node scripts/test-oauth.mjs "$PORT" --no-build
 # The live relay between two people's computers, on a production server (reuses the build; picks its own port).
@@ -84,7 +90,7 @@ step live-relay node --test --test-reporter=tap scripts/test-v3-live-relay.mjs
 # The same relay with nothing stubbed between the two computers: each person signs in with the real `align login` and
 # each computer runs the agent's own relay client over HTTP (reuses the build; picks its own port).
 step live-relay-agents node --test --test-reporter=tap scripts/test-v3-live-relay-agents.mjs
-# Zero-bytes-at-rest shareable links for a person (/app/h/<token>) (reuses the build; picks its own port).
+# Shareable links for a person (/app/h/<token>), the pages in Chrome too (reuses the build; picks its own port).
 step handoff-invites node --test --test-reporter=tap scripts/test-v3-handoff-invites.mjs
 # The real align CLI and hooks (packages/align-agent) against a real Mode L server: limits, accepted asks, the asks feed,
 # the drift notice, share --past, requests and goal holds (reuses the build test-v2 made; builds the agent's dist/).
@@ -106,7 +112,7 @@ else skip test-image "no running Docker daemon"
 fi
 
 # ---- one node:test-style total (so `npm test` reports an exact count to tools that read it, e.g. litai) ----
-# Each static step counts as one test, and so do the steps without a count of their own; paste-lines, test-admin, invite-races, server-load, budgets, transfer-routes, test-v2, test-oauth, test-agent-live and align-agent contribute their
+# Each static step counts as one test, and so do the steps without a count of their own; paste-lines, test-admin, invite-races, server-load, budgets, transfer-routes, test-v2, agents-pages, test-oauth, test-agent-live and align-agent contribute their
 # own counts from their logs.
 TOTAL_PASS=0; TOTAL_FAIL=0
 for s in lint typecheck syntax check-docs check-gates stage-pages; do
@@ -118,7 +124,9 @@ count() { # count <log> <regex with two groups: passed, failed>
   TOTAL_PASS=$((TOTAL_PASS + $(sed -E "s/$2/\1/" <<<"$line"))); TOTAL_FAIL=$((TOTAL_FAIL + $(sed -E "s/$2/\2/" <<<"$line")))
 }
 count "$LOGDIR/test-v2.log" '^([0-9]+) passed, ([0-9]+) failed$'
+count "$LOGDIR/agents-pages.log" '^test-agents-pages: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/test-oauth.log" '^test-oauth: ([0-9]+) passed, ([0-9]+) failed$'
+count "$LOGDIR/check-docs-test.log" '^test-check-docs: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/paste-lines.log" '^test-paste-lines: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/test-admin.log" '^test-admin: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/goal-registry.log" '^test-goal-registry: ([0-9]+) passed, ([0-9]+) failed$'
@@ -128,7 +136,7 @@ count "$LOGDIR/server-load.log" '^test-server-load: ([0-9]+) passed, ([0-9]+) fa
 count "$LOGDIR/invite-races.log" '^test-invite-races: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/test-install.log" '^Summary: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/test-agent-live.log" '^([0-9]+) passed, ([0-9]+) failed$'
-for s in decision-inbox health access questions mcp-authority stamps live-relay-schema migration-drill live-relay live-relay-agents handoff-invites; do # node:test steps report "# pass N" and "# fail N"
+for s in decision-inbox quickstart health access questions mcp-authority stamps live-relay-schema migration-drill live-relay live-relay-agents handoff-invites; do # node:test steps report "# pass N" and "# fail N"
   TAP_PASS="$(sed -nE 's/^# pass ([0-9]+)$/\1/p' "$LOGDIR/$s.log" 2>/dev/null)"
   TAP_FAIL="$(sed -nE 's/^# fail ([0-9]+)$/\1/p' "$LOGDIR/$s.log" 2>/dev/null)"
   if [[ -n "$TAP_PASS" && -n "$TAP_FAIL" ]]; then

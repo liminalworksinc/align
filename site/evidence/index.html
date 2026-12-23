@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Align: agent activity is not verified execution</title>
-<meta name="description" content="Same task, two agent sessions. Align records what each one actually did, in order, and keeps missing evidence visibly missing. A synthetic fixture run through Align's real local ledger.">
+<meta name="description" content="The same task as two scripted sessions. Align's local log keeps each event in order and shows what is missing. A synthetic test: no coding agent was launched and no model was called.">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
@@ -122,7 +122,7 @@ section.first .legend { margin-top:.6rem; }
 .ctl { display:grid; grid-template-columns:1.05fr 1fr; gap:1.4rem; max-width:80rem; margin:1.8rem auto 0; width:100%; }
 .card { border:1px solid var(--line); border-radius:1rem; background:var(--panel); padding:1.4rem 1.6rem; }
 .card h3 { margin:.2rem 0 .7rem; font-size:1.6rem; font-weight:600; }
-.chip { font-family:"Space Mono",monospace; font-size:.7rem; border:1px solid var(--line); border-radius:99rem; padding:.2rem .65rem; margin-right:.4rem; color:var(--dim); }
+.chip { display:inline-block; font-family:"Space Mono",monospace; font-size:.7rem; border:1px solid var(--line); border-radius:99rem; padding:.2rem .65rem; margin:0 .4rem .4rem 0; color:var(--dim); white-space:nowrap; }
 .diff { background:var(--deep); border:1px solid var(--line); border-radius:.7rem; padding:.8rem 1rem; margin:.9rem 0; font-size:1rem; }
 .diff div { display:flex; justify-content:space-between; padding:.2rem 0; } .diff .add { color:var(--green); } .diff .not { color:var(--violet); font-family:"Space Mono",monospace; font-size:.86rem; }
 .btn { display:inline-block; font-weight:600; font-size:1.05rem; border-radius:.6rem; padding:.7rem 1.2rem; text-decoration:none; }
@@ -149,18 +149,24 @@ section.first .legend { margin-top:.6rem; }
   section.first { padding-top:4.5rem; }
   h1, h2.screen, section.first h1 { font-size:2.3rem !important; white-space:normal !important; }
   .top { position:static; flex-wrap:wrap; gap:.6rem; margin-bottom:1rem; }
+  .tags { display:flex; flex-wrap:wrap; gap:.45rem; } .tags span { margin-left:0; }
   .tracks, .two, .loop, .ctl, .cwrap, .span { grid-template-columns:1fr; }
   .arr, .fork, .dash, .nav, .hint { display:none; }
   .hand { flex-direction:column; align-items:flex-start; }
   pre { min-height:0; font-size:.72rem; } .chat { min-height:0; }
+  .btn, .btn.sec { margin:0 .6rem .6rem 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior:auto; scroll-snap-type:none; }
+  .node, .out, .chat > div { opacity:1; animation:none; }
 }
 </style></head><body>
 <div class="nav" id="nav" aria-hidden="true"></div><div class="hint" aria-hidden="true">→ NEXT</div>
 
 <main>
 <section class="first">
-  <div class="top"><a class="brand" href="../" style="color:inherit;text-decoration:none">Align<small>Local-first control plane</small></a>
-    <div class="tags"><span class="p">Synthetic fixture</span><span id="stamp"></span><span>No model calls</span></div></div>
+  <div class="top"><a class="brand" href="../" style="color:inherit;text-decoration:none">Align</a>
+    <div class="tags"><span class="p">Synthetic test</span><span id="stamp"></span><span>No model calls</span></div></div>
   <h1>Agent activity is not<br><em>verified execution.</em></h1>
   <div class="obj"><div class="k">Same objective · same acceptance criteria</div>
     <div class="q">&ldquo;Inspect dependencies and propose a plan before editing.&rdquo;</div>
@@ -200,7 +206,7 @@ section.first .legend { margin-top:.6rem; }
 </section>
 
 <section>
-  <div class="top" style="justify-content:flex-end"><div class="tags"><span>From the public demo · fictional sample company</span><span>open source</span></div></div>
+  <div class="top" style="justify-content:flex-end"><div class="tags"><span>Sample data · fictional company</span><span>open source</span></div></div>
   <h2 class="screen" style="font-size:3.4rem">Before the work: <em>a person approves the plan.</em></h2>
   <div class="ctl">
     <div class="card">
@@ -210,29 +216,29 @@ section.first .legend { margin-top:.6rem; }
       <span class="btn pri">Approve proposal</span><span class="btn sec">Request changes</span>
     </div>
     <div class="card">
-      <div class="k">After approval · illustrative monitor · Claude Code hook</div><h3>Hooks deliver the plan and enforce holds</h3>
-      <div class="mon">$ PreToolUse check · offline 24 ms<br>Active plan: Pass the security review (v1)<br><span class="lim">Limit: push the pen-test window past May</span><br><span class="ok">Status: allow · no unlaunched changes injected</span><br>Delivery: received (v1) · 0 prompts proxied</div>
+      <div class="k">After approval · illustrative monitor · Claude Code hook</div><h3>Hooks deliver the plan, and a hold blocks tools</h3>
+      <div class="mon">$ check before a tool call<br>Active plan: Pass the security review (v1)<br><span class="lim">Must not: push the pen-test window past May</span><br><span class="ok">Status: allow · no unlaunched changes injected</span><br>Delivery: received (v1) · 0 prompts proxied</div>
       <p style="color:var(--dim);font-size:.95rem;margin:.9rem 0 0">Supported hooks give the agent the approved plan and its limits, and block tools while a goal is on hold or stopped. They do not block a tool call for breaking a goal's limit, and they do not prove an agent fulfilled the plan; that is what the evidence is for. In this local-hook setup, prompts and model traffic go directly from the developer's machine to their model provider. Optional sharing features add other data flows.</p>
     </div>
   </div>
   <div class="hand">
     <p>This half is the shipped product: versioned goals, an approval record, and opt-in local hooks across Claude Code, Codex, Cursor, Gemini CLI and Antigravity. The screens before this one are the other half: the evidence of what agents then did.</p>
-    <a class="btn pri" href="../#demo">Open the interactive product demo →</a>
+    <a class="btn pri" href="../#demo">Open the interactive preview →</a>
   </div>
 </section>
 
 <section>
-  <h2 class="screen" style="font-size:3.4rem;white-space:nowrap">Evidence &rarr; human judgment &rarr; <em>reusable intervention</em></h2>
+  <h2 class="screen" style="font-size:3.4rem">Evidence &rarr; human judgment &rarr; <em>reusable intervention</em></h2>
   <div class="loop">
     <div class="st"><div class="k">01</div><b>Evidence</b><p>Supported reads, edits and commands, in order, with recorded status and exit code where available. Missing evidence stays visibly missing; it is not proof an action never happened.</p><span class="pill">Works today</span></div>
     <div class="arr">&rarr;</div>
-    <div class="st"><div class="k">02</div><b>Human judgment</b><p>A person reads the evidence and names the pattern: &ldquo;edited before inspecting, no test.&rdquo; They can already approve a limit, have hooks give it to every connected agent, and put the goal on hold.</p><span class="pill">Approve + hold today</span></div>
+    <div class="st"><div class="k">02</div><b>Human judgment</b><p>A person reads the evidence and names the pattern: &ldquo;edited before inspecting, no test.&rdquo; They can already approve a limit, have hooks give it to the sessions shared toward the goal, and put the goal on hold.</p><span class="pill">Approve + hold today</span></div>
     <div class="arr">&rarr;</div>
     <div class="st next"><div class="k">03</div><b>Reusable intervention</b><p>Align proposes the rule from the observed pattern. A person approves it. It applies to every future session.</p><span class="pill p">Roadmap · not built</span></div>
   </div>
   <div class="span">
     <div class="k">Built to span agents</div>
-    <div class="hs">Claude Code<i>·</i>Codex<i>·</i>Cursor<i>·</i>Gemini CLI<i>·</i>Antigravity<i>·</i>OpenCode<div class="k" style="margin-top:.25rem">adapters in the repo · today's run used Claude Code</div></div>
+    <div class="hs">Claude Code<i>·</i>Codex<i>·</i>Cursor<i>·</i>Gemini CLI<i>·</i>Antigravity<i>·</i>OpenCode<div class="k" style="margin-top:.25rem">adapters in the repo · this run launched no agent; its events use Claude Code's format</div></div>
     <div class="k">Where it sits</div>
     <div class="pos">Orchestration coordinates. Observability shows. Evaluation measures. <b>Align connects intent, evidence, human judgment and the correction.</b></div>
   </div>
@@ -244,15 +250,15 @@ section.first .legend { margin-top:.6rem; }
   <div class="ctl">
     <div class="card">
       <div class="k">Install · macOS · Node.js 24+ · MIT licence</div><h3>Three commands</h3>
-      <div class="diff mono" style="font-size:1rem;line-height:1.9">$ brew install liminalworksinc/tap/align<br>$ align install<br>$ align supervise install</div>
-      <p style="color:var(--dim);font-size:.95rem;margin:.2rem 0 1rem">The first installs the CLI. The second adds hooks for Claude Code and Codex. The third starts the local ledger and registers it with your agent as the <span class="mono">align-supervise</span> tool. Then ask your agent what a session actually did.</p>
-      <a class="btn pri" href="https://github.com/liminalworksinc/align#readme" target="_blank" rel="noopener">Read the README ↗</a><a class="btn sec" href="../#demo">Interactive product demo</a>
+      <div class="diff mono" style="font-size:1rem;line-height:1.9">$ brew install liminalworksinc/tap/align<br>$ align install<br>$ align supervise install --start</div>
+      <p style="color:var(--dim);font-size:.95rem;margin:.2rem 0 1rem">The first installs the CLI. The second adds hooks to the coding apps it finds: Claude Code, Codex, Cursor, Gemini CLI and Antigravity, and a plugin to OpenCode. The third starts the local ledger and registers it with Claude Code, Codex and Antigravity as the <span class="mono">align-supervise</span> tool. Then ask your agent what a session actually did.</p>
+      <a class="btn pri" href="https://github.com/liminalworksinc/align#readme" target="_blank" rel="noopener">Read the README ↗</a><a class="btn sec" href="../#demo">Interactive preview</a>
     </div>
     <div class="card">
       <div class="k">What you get</div><h3>Today, and next</h3>
       <p style="margin:.2rem 0 .7rem"><span class="pill">Works today</span></p>
-      <p style="color:var(--dim);font-size:1rem;margin:0 0 1rem">A local execution ledger and session briefs. Versioned goals a person approves. Opt-in hooks that give agents the approved goal and its limits, and block tools while a goal is on hold. <code>align audit</code>, which reads your own recent sessions and returns one change to try. Nothing proxies your prompts.</p>
-      <p style="margin:.2rem 0 .7rem"><span class="pill p">In build · not released</span></p>
+      <p style="color:var(--dim);font-size:1rem;margin:0 0 1rem">A local execution ledger and session briefs. Versioned goals a person approves. Opt-in hooks that give agents the approved goal and its limits, and block tools while a goal is on hold. <code>align audit</code>, which reads your own recent sessions and returns one change to try. By default, nothing proxies your prompts.</p>
+      <p style="margin:.2rem 0 .7rem"><span class="pill p">Not released yet</span></p>
       <p style="color:var(--dim);font-size:1rem;margin:0">An audit that reads those runs against a goal you state. Align proposing a reusable rule from the patterns it observes.</p>
     </div>
   </div>

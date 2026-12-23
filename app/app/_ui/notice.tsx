@@ -27,11 +27,12 @@ export function useNotice(id: string): [Notice | null, (n: Notice | null) => voi
   return [notice, set];
 }
 
-/** A decision's outcome. "Not recorded" ones are alerts and take focus, so a keyboard or screen reader user hears why. */
+/** A decision's outcome. "Not recorded" ones are alerts and take focus, so a keyboard or screen reader user hears why. A
+ *  recorded one takes it when the pressed button went away and left the focus nowhere. */
 export function NoticeBox({ notice }: { notice: Notice }) {
   const ref = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
-    if (notice.kind !== "done") ref.current?.focus();
+    if (notice.kind !== "done" || document.activeElement === document.body) ref.current?.focus();
   }, [notice]);
   return (
     <div

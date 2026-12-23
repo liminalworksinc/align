@@ -61,14 +61,14 @@ export default function Excerpts({ me, ws }: { me: Me; ws: string }) {
   }, [opened, reload]);
 
   return (
-    <Shell me={me} ws={ws} tab="Sessions">
-      <Link href={`/app/w/${ws}/sessions`} className="mb-3 inline-block text-(--accent-text) underline">Back to sessions</Link>
-      <h1 className={`${PAGE_H1} mb-2`}>Shared excerpts</h1>
-      <p className="mb-4 text-[15px] text-(--text-2)">To share part of a session, run <code>align excerpt</code> on the machine that shared it.</p>
+    <Shell me={me} ws={ws} tab="Agents">
+      <Link href={`/app/w/${ws}/sessions`} className="mb-3 inline-block text-(--accent-text) underline">Back to Agents</Link>
+      <h1 className={`${PAGE_H1} mb-2`}>Shared text</h1>
+      <p className="mb-4 text-[15px] text-(--text-2)">Pieces of a session that a person chose to share, with the people they named. To share part of a session, run <code>align excerpt</code> on the machine that shared it.</p>
       {data.loading && <Loading />}
       <Err>{data.error ?? action.error}</Err>
-      {accessEnded && <p role="status" className="my-3 text-[14px] text-(--text-2)">Access to this excerpt ended.</p>}
-      {rows?.length === 0 && <Note>No active excerpts shared by or with you.</Note>}
+      {accessEnded && <p role="status" className="my-3 text-[14px] text-(--text-2)">Access to this text ended.</p>}
+      {rows?.length === 0 && <Note>No text is shared by you or with you now.</Note>}
       <ul className="min-w-0 divide-y divide-(--line)">
         {rows?.map((row) => (
           <li key={row.id} className="min-w-0 py-4 [overflow-wrap:anywhere]">
@@ -80,14 +80,14 @@ export default function Excerpts({ me, ws }: { me: Me; ws: string }) {
               <Btn kind="secondary" disabled={action.busy} onClick={() => {
                 if (opened?.id === row.id) setOpened(null);
                 else requestExcerpt(row.id);
-              }}>{opened?.id === row.id ? "Close excerpt" : "Read excerpt"}</Btn>
+              }}>{opened?.id === row.id ? "Close text" : "Read text"}</Btn>
               {row.can_revoke && <Btn kind="danger" disabled={action.busy} onClick={() => setRevoking(row.id)}>Revoke access</Btn>}
             </div>
             {revoking === row.id && (
               <div className="my-3">
-                <p className="mb-2 text-[14px] text-(--text-2)">Remove this excerpt for everyone?</p>
+                <p className="mb-2 text-[14px] text-(--text-2)">Remove this text for everyone?</p>
                 <div className="flex flex-wrap gap-2">
-                  <Btn kind="danger" disabled={action.busy} onClick={() => requestExcerpt(row.id, true)}>Remove excerpt</Btn>
+                  <Btn kind="danger" disabled={action.busy} onClick={() => requestExcerpt(row.id, true)}>Remove text</Btn>
                   <Btn kind="secondary" disabled={action.busy} onClick={() => setRevoking(null)}>Cancel</Btn>
                 </div>
               </div>

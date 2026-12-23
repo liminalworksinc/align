@@ -2,7 +2,7 @@ import { all, audit, get, run, tx } from "./db";
 import { badRequest, conflict, forbidden, notFound } from "./errors";
 import { newId, nowIso } from "./ids";
 import { effectiveSet, launchSet } from "./approval";
-import { assertTargetsFit, contentOf, goalObj, goalRow, visibleGoal, writeGoalVersion } from "./goals";
+import { assertTargetsFit, contentOf, goalObj, goalRow, versionOrigin, visibleGoal, writeGoalVersion } from "./goals";
 import { canReadGoal, type PolicyPrincipal } from "./policy";
 import { memberName, nameTo } from "./workspaces";
 import { assertRevisionReached, optStr, revisionRead, type Body } from "./validate";
@@ -214,11 +214,18 @@ function stateRefusal(r: Row, reader: string): string {
       if (r.requester_id === reader) return "You withdrew this proposal, so nothing changes.";
       return `This proposal was withdrawn by ${memberName(r.requester_id)}, so nothing changes.`;
     case "superseded":
-      return "This proposal was superseded: one of its goals got a newer version or was closed first, so nothing changes.";
+      return "This proposal is out of date: one of its goals got a newer version or was closed first, so nothing changes.";
   }
 }
 
 export async function actOnReallocation(pp: PolicyPrincipal, id: string, action: ReallocationAction, b: Body) {
+  await tx(reallocationDecision(pp, id, action, b));
+  return view(pp, rowOf(pp.wsId, id)!);
+}
+
+/** One decision on a target change: the checks that need no transaction, then the body tx() runs. The preview
+ *  (lib/v2/foresight.ts) runs the same body and rolls it back, as it does for a change request. */
+export function reallocationDecision(pp: PolicyPrincipal, id: string, action: ReallocationAction, b: Body): () => void {
   visible(pp, id);
   if (pp.wsRole === "viewer") throw forbidden("read_only", "Viewers can look but not change anything.");
   const me = pp.userId;
@@ -227,7 +234,7 @@ export async function actOnReallocation(pp: PolicyPrincipal, id: string, action:
   // never reached was never read, so it is 400, not a stale refusal (c11 W3). Both are checked before the rest of the
   // body, as on alignments and change requests (E2E-WEB cycle 12 C12-2).
   const sent = revisionRead(b, true);
-  await tx(() => {
+  return () => {
     const r = rowOf(pp.wsId, id)!; // read inside the transaction
     assertRevisionReached("proposal", sent, r.revision);
     // A counter's targets: reading checks each goal's visibility and can throw 404.
@@ -347,8 +354,7 @@ export async function actOnReallocation(pp: PolicyPrincipal, id: string, action:
         audit(r.ws_id, me, "reallocation.withdrawn", r.id, at);
         break;
     }
-  });
-  return view(pp, rowOf(pp.wsId, id)!);
+  };
 }
 
 /** Inside writeGoalVersion's tx: every open (pending or countered) or approved-unlaunched proposal whose current
@@ -432,6 +438,9 @@ function view(pp: PolicyPrincipal, r: Row) {
     rejected_by: r.state === "rejected" ? person(r.decided_by) : null,
     rejection_reason: r.state === "rejected" ? r.decision_note : null,
     waiting_on_me: can.approve || can.accept_counter || (can.launch && r.launch === "pending"),
+    /** Out of date (state superseded): the version of one of its goals that came first, who made it and how, and the
+     *  goal; null when the reader can't read that goal, and in every other state. */
+    out_of_date: r.state === "superseded" ? outOfDate(r, targets.flatMap((t) => t.goal ?? [])) : null,
     can,
     created_at: r.created_at,
     updated_at: r.updated_at,
@@ -440,6 +449,18 @@ function view(pp: PolicyPrincipal, r: Row) {
 }
 
 export type ReallocationView = ReturnType<typeof view>;
+
+/** What put a target change out of date, from the goals in it the reader can read: the version saved in the moment it
+ *  went out of date (supersedeReallocations). */
+function outOfDate(r: Row, seen: { id: string; title: string }[]) {
+  const v = get<{ goal_id: string; version: number; status: string; created_by: string; created_at: string }>(
+    "SELECT goal_id, version, status, created_by, created_at FROM v2_goal_versions WHERE ws_id = ? AND created_at = ? AND goal_id IN (SELECT value FROM json_each(?)) ORDER BY rowid LIMIT 1",
+    r.ws_id,
+    r.updated_at,
+    JSON.stringify(seen.map((g) => g.id)),
+  );
+  return v ? { goal: seen.find((g) => g.id === v.goal_id)!, ...versionOrigin(r.ws_id, v.goal_id, v) } : null;
+}
 
 export function getReallocation(pp: PolicyPrincipal, id: string): ReallocationView {
   return view(pp, visible(pp, id));
@@ -455,6 +476,29 @@ export function listReallocations(pp: PolicyPrincipal) {
     mine: views.filter((v) => !v.waiting_on_me && v.requester.id === pp.userId),
     others: views.filter((v) => !v.waiting_on_me && v.requester.id !== pp.userId),
   };
+}
+
+/** The reader's own proposals that someone else's change to one of their goals put out of date, for Home to tell them,
+ *  unless they proposed new targets for one of those goals since. */
+export function outdatedReallocations(pp: PolicyPrincipal): ReallocationView[] {
+  const mine = all<Row>("SELECT * FROM v2_reallocations WHERE ws_id = ? AND requester_id = ? ORDER BY updated_at DESC, id LIMIT 200", pp.wsId, pp.userId).map((r) => ({ r, on: targetsOf(r.id, r.revision).map((t) => t.goal_id) }));
+  return mine
+    .filter(({ r, on }) => r.state === "superseded" && on.some((g) => readable(pp, r.ws_id, g)) && !mine.some((m) => m.r.created_at > r.updated_at && m.on.some((g) => on.includes(g))))
+    .map(({ r }) => view(pp, r))
+    .filter((v) => v.out_of_date?.by.id !== pp.userId);
+}
+
+/** The open and the approved but unlaunched proposals the reader can read, for Home (lib/v2/home.ts), each with who could
+ *  launch it (in every goal's launch set; empty when the reader can't read every goal in it). */
+export function openReallocations(pp: PolicyPrincipal): { view: ReallocationView; launchers: { id: string; name: string }[] }[] {
+  return all<Row>("SELECT * FROM v2_reallocations WHERE ws_id = ? AND (state IN ('pending','countered') OR (state = 'approved' AND launch IN ('pending','not_yet'))) ORDER BY updated_at DESC, id", pp.wsId)
+    .filter((r) => goalsOf(r.id).some((g) => readable(pp, r.ws_id, g)))
+    .map((r) => {
+      const v = view(pp, r);
+      if (r.state !== "approved" || v.targets.some((t) => !t.goal)) return { view: v, launchers: [] };
+      const sets = targetsOf(r.id, r.revision).map((t) => new Set(launchSet(goalRow(r.ws_id, t.goal_id)!, r.requester_id)));
+      return { view: v, launchers: [...sets[0]].filter((u) => sets.every((s) => s.has(u))).map((id) => ({ id, name: memberName(id) })) };
+    });
 }
 
 export function assertReallocationAction(a: string): ReallocationAction {

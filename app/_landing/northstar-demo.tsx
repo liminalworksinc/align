@@ -1,33 +1,55 @@
 "use client";
 import { useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import {
-  NORTHSTAR_COMPANY_GOAL,
-  NORTHSTAR_PREVIEW_INBOX,
-  NORTHSTAR_PRODUCT_GOAL,
-  NORTHSTAR_PROPOSED_MEASURE,
-  NORTHSTAR_SECURITY_GOAL,
-  SAMPLE_NAME,
-} from "@/lib/v2/sample-data";
+import { NORTHSTAR_PREVIEW_INBOX, NORTHSTAR_PROPOSED_MEASURE, NORTHSTAR_SECURITY_GOAL, SAMPLE_NAME, SAMPLE_UPDATE_NOTE } from "@/lib/v2/sample-data";
 
 type DemoStep = "approve" | "launch" | "inbox";
 type ProposalStage = "pending" | "approved" | "launched";
-type InboxState = "waiting" | "landed" | "always" | "declined" | "undone";
+type InboxState = "waiting" | "once" | "always" | "declined";
 
 const STEP_LIST: { id: DemoStep; num: string; label: string }[] = [
-  { id: "approve", num: "1", label: "Approve proposal" },
-  { id: "launch", num: "2", label: "Launch v2 or hold" },
-  { id: "inbox", num: "3", label: "Teammate inbox" },
+  { id: "approve", num: "1", label: "Approve the change" },
+  { id: "launch", num: "2", label: "Launch or hold" },
+  { id: "inbox", num: "3", label: "Teammate requests" },
 ];
 
+const GOAL = NORTHSTAR_SECURITY_GOAL;
+const REQUEST = NORTHSTAR_PREVIEW_INBOX;
+/** The two sample sessions, both already working on the goal. */
+const SESSIONS = ["Claude Code", "Codex"];
+/** Word for word what the align agent gives a session (packages/align-agent/src/shared/envelope.ts renderDelta and
+ *  holdReason, hooks/handlers.ts TELL_USER). scripts/test-v2.mjs compares them. */
+const HOLD_REFUSAL = `Align: ${GOAL.approver} paused all agents on goal "${GOAL.title}". Work resumes when they release it. Your changes so far stay in place. Tell the user and wait for instructions.`;
+
 type Tone = "pending" | "approved" | "launched" | "declined" | "receipt" | "neutral";
-const INBOX_WORD: Record<InboxState, string> = {
-  waiting: "Waiting for Touch ID",
-  landed: "Landed on draft branch",
-  always: "Always allow (draft branches)",
-  declined: "Declined · 0 bytes uploaded",
-  undone: "Rolled back via align undo",
+const PROPOSAL: Record<ProposalStage, { tone: Tone; word: string; record: string }> = {
+  pending: { tone: "pending", word: "Waiting for approval", record: "No decision yet." },
+  approved: { tone: "approved", word: "Approved, not launched", record: "Approved by you. Not launched." },
+  launched: { tone: "launched", word: "Version 2 launched", record: "Approved by you, then launched by you as version 2." },
 };
-const INBOX_TONE: Record<InboxState, Tone> = { waiting: "pending", landed: "approved", always: "launched", declined: "declined", undone: "neutral" };
+/** What each answer to a teammate's request does, as the page Teammate requests and `align drafts` do it. */
+const INBOX: Record<InboxState, { tone: Tone; word: string; now: string; draft?: string }> = {
+  waiting: {
+    tone: "pending",
+    word: "Waiting for you",
+    now: `Until you allow it, none of its contents leave ${REQUEST.sender}'s computer. You see who sent it, what kind it is, its size and a short summary.`,
+  },
+  once: {
+    tone: "approved",
+    word: "Allowed once",
+    now: `${REQUEST.sender}'s computer sends this one request to yours. It lands in your inbox and changes none of your files.`,
+  },
+  always: {
+    tone: "launched",
+    word: "Always allowed",
+    now: `This request and later edit requests from ${REQUEST.sender} arrive without asking you, until you remove the permission.`,
+    draft: `If you also turn on draft branches for ${REQUEST.sender}, each edit can be drafted on a new branch such as ${REQUEST.draftBranch}. Your working files are not touched.`,
+  },
+  declined: {
+    tone: "declined",
+    word: "Declined",
+    now: `The request is closed. None of its contents left ${REQUEST.sender}'s computer.`,
+  },
+};
 
 function StatusPill({ tone, children }: { tone: Tone; children: ReactNode }) {
   const styles = {
@@ -45,24 +67,42 @@ function StatusPill({ tone, children }: { tone: Tone; children: ReactNode }) {
   );
 }
 
+// A button that can't be pressed now is aria-disabled, not disabled: disabling the one just pressed would drop the
+// keyboard off it. So each press below checks for itself whether it applies.
 const primaryBtn =
-  "inline-flex min-h-[38px] items-center justify-center rounded-(--radius-s) border border-(--accent) bg-(--accent) px-3.5 py-1.5 text-[14px] font-medium text-(--text-on-accent) transition-[background-color,border-color,opacity] hover:border-(--accent-hover) hover:bg-(--accent-hover) disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-[44px]";
+  "inline-flex min-h-[38px] items-center justify-center rounded-(--radius-s) border border-(--accent) bg-(--accent) px-3.5 py-1.5 text-[14px] font-medium text-(--text-on-accent) transition-[background-color,border-color,opacity] hover:border-(--accent-hover) hover:bg-(--accent-hover) aria-disabled:cursor-not-allowed aria-disabled:opacity-50 max-sm:min-h-[44px]";
 const secondaryBtn =
-  "inline-flex min-h-[38px] items-center justify-center rounded-(--radius-s) border border-(--edge) bg-(--bg-raised) px-3.5 py-1.5 text-[14px] font-medium text-(--text-1) transition-[background-color,border-color,opacity] hover:bg-(--bg-overlay) disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-[44px]";
+  "inline-flex min-h-[38px] items-center justify-center rounded-(--radius-s) border border-(--edge) bg-(--bg-raised) px-3.5 py-1.5 text-[14px] font-medium text-(--text-1) transition-[background-color,border-color,opacity] hover:bg-(--bg-overlay) aria-disabled:cursor-not-allowed aria-disabled:opacity-50 max-sm:min-h-[44px]";
 const dangerBtn =
-  "inline-flex min-h-[38px] items-center justify-center rounded-(--radius-s) border border-(--st-declined) bg-(--st-declined-soft) px-3.5 py-1.5 text-[14px] font-medium text-(--st-declined) transition-[background-color,border-color,opacity] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-[44px]";
+  "inline-flex min-h-[38px] items-center justify-center rounded-(--radius-s) border border-(--st-declined) bg-(--st-declined-soft) px-3.5 py-1.5 text-[14px] font-medium text-(--st-declined) transition-[background-color,border-color,opacity] hover:opacity-90 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 max-sm:min-h-[44px]";
+
+const textBtn = "text-[13px] font-medium text-(--text-2) underline underline-offset-2 hover:text-(--text-1)";
+
+/** The goal's limit, always with the words that make it a limit: without them it reads as something to do. */
+function MustNot({ className }: { className: string }) {
+  return (
+    <p className={className}>
+      <span className="font-medium text-(--st-pending)">Must not:</span> <span className="text-(--text-2)">{GOAL.limit.text}</span>
+    </p>
+  );
+}
 
 export function NorthstarDemo({ footer }: { footer: ReactNode }) {
   const [step, setStep] = useState<DemoStep>("approve");
+  // Two separate facts, as in the app: how far the change got, and whether the goal is on hold. Only an approved change
+  // launches, and only Release the hold ends a hold.
   const [proposal, setProposal] = useState<ProposalStage>("pending");
   const [held, setHeld] = useState(false);
   const [inbox, setInbox] = useState<InboxState>("waiting");
+  /** What the last button did, said once to a screen reader: words and colours change all over the panel. */
+  const [said, setSaid] = useState("");
 
   const tabs = useRef(new Map<DemoStep, HTMLButtonElement>());
-  /** Show a step and put the keyboard on its tab: from the arrow keys, and from a Next button that leaves with its step. */
+  /** Show a step and put the keyboard on its tab: from the arrow keys, and from a Next button that leaves with its step.
+   *  Steps 1 and 2 share a panel, so the page stays where it is and, on a phone, the next button comes up under the thumb. */
   const goTo = (id: DemoStep) => {
     setStep(id);
-    tabs.current.get(id)?.focus();
+    tabs.current.get(id)?.focus({ preventScroll: id !== "inbox" });
   };
   // One tab stop; the arrow keys, Home and End move between the steps and show them (the ARIA tabs pattern).
   const onTabKey = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -74,70 +114,78 @@ export function NorthstarDemo({ footer }: { footer: ReactNode }) {
     goTo(STEP_LIST[to].id);
   };
 
-  const sessionVersion = proposal === "launched" ? "v2" : "v1";
-  const record = held
-    ? "Goal held by you (agents paused fail-closed)"
-    : proposal === "launched"
-      ? "Approved rev 1 -> Launched v2 by you"
-      : proposal === "approved"
-        ? "Approved rev 1 by you (not launched)"
-        : "Waiting for Security lead review";
-  const receiptState = held ? "enforced" : proposal === "launched" ? "applied" : "received";
+  const version = proposal === "launched" ? 2 : 1;
 
-  const approveProposal = () => {
+  /** The box that shows what a press did. On a phone it lies below the screen, so the page moves just far enough to show it. */
+  const result = useRef<HTMLDivElement>(null);
+  const showResult = () => requestAnimationFrame(() => result.current?.scrollIntoView({ block: "nearest" }));
+
+  const approve = () => {
+    if (proposal !== "pending") return;
     setProposal("approved");
+    setSaid("Approved, not launched. Both agents keep version 1.");
+    showResult();
   };
-
-  const launchV2 = () => {
+  const launch = () => {
+    if (proposal !== "approved") return;
     setProposal("launched");
+    // A refused tool call carries no note, so during a hold the version waits for the next prompt.
+    setSaid(
+      held
+        ? "Version 2 launched. Both agents get it at their next prompt. The goal is still on hold, so their next edit is blocked."
+        : "Version 2 launched. Both agents get it at their next prompt or tool call.",
+    );
+    showResult();
+  };
+  const hold = () => {
+    setHeld(true);
+    setSaid("Goal on hold. The next edit is blocked for both agents.");
+    showResult();
+  };
+  const release = () => {
     setHeld(false);
-    setStep("launch");
+    setSaid(`Hold released. Both agents can edit again, on version ${version}.`);
+    showResult();
   };
-
-  const toggleHold = () => {
-    setHeld((h) => !h);
-    setStep("launch");
+  const answer = (to: InboxState) => {
+    if (inbox !== "waiting") return;
+    setInbox(to);
+    setSaid(`${INBOX[to].word}. ${INBOX[to].now}`);
+    showResult();
   };
-
   const reset = () => {
     setStep("approve");
     setProposal("pending");
     setHeld(false);
     setInbox("waiting");
+    setSaid("Preview reset. Both agents have version 1.");
   };
 
   return (
     <section
       id="demo"
       aria-label="Interactive Northstar preview"
-      className="scroll-mt-20 rounded-(--radius-l) border border-(--line-strong) bg-(--bg-panel) p-5 max-sm:p-4"
+      className="scroll-mt-20 rounded-(--radius-l) border border-(--line-strong) bg-(--bg-panel) p-5 max-sm:scroll-mt-28 max-sm:p-4"
       data-landing-demo
     >
-      {/* Demo top bar */}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-(--line) pb-4">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <span className="al-lbl">Interactive preview</span>
             <StatusPill tone="neutral">Fictional: {SAMPLE_NAME}</StatusPill>
-            <StatusPill tone="receipt">Zero login · Client-side</StatusPill>
           </div>
-          <h2 className="mt-1.5 text-[20px] font-semibold text-(--text-1)">
-            Try the full control loop in under 15 seconds
-          </h2>
+          <h2 className="mt-1.5 text-[20px] font-semibold text-(--text-1)">Approve a change, launch it, then stop an agent</h2>
         </div>
-        <button type="button" onClick={reset} className="text-[13px] font-medium text-(--text-2) underline underline-offset-2 hover:text-(--text-1)">
+        <button type="button" onClick={reset} className={textBtn}>
           Reset preview
         </button>
       </div>
 
-      {/* 3-step segmented switcher */}
-      <div role="tablist" aria-label="Preview steps" onKeyDown={onTabKey} className="mb-5 grid gap-2 sm:grid-cols-3">
+      <div role="tablist" aria-label="Preview steps" onKeyDown={onTabKey} className="mb-5 grid grid-cols-3 gap-2 max-[359px]:grid-cols-1">
         {STEP_LIST.map((item) => {
           const active = step === item.id;
-          const completed =
-            (item.id === "approve" && proposal !== "pending") ||
-            (item.id === "launch" && (proposal === "launched" || held)) ||
-            (item.id === "inbox" && inbox !== "waiting");
+          const done =
+            (item.id === "approve" && proposal !== "pending") || (item.id === "launch" && proposal === "launched") || (item.id === "inbox" && inbox !== "waiting");
           return (
             <button
               key={item.id}
@@ -153,370 +201,223 @@ export function NorthstarDemo({ footer }: { footer: ReactNode }) {
               tabIndex={active ? 0 : -1}
               onClick={() => setStep(item.id)}
               data-demo-tab={item.id}
-              className={`flex min-h-[44px] items-center justify-between gap-2 rounded-(--radius-s) border px-3 py-2 text-left text-[14px] transition-[background-color,border-color,color] ${
+              className={`relative flex min-h-[44px] items-center justify-between gap-2 rounded-(--radius-s) border px-3 py-2 text-left text-[14px] transition-[background-color,border-color,color] max-sm:items-start max-sm:px-2 max-sm:text-[13px] ${
                 active
                   ? "border-(--accent-text) bg-(--accent-soft) font-medium text-(--text-1)"
                   : "border-(--line) bg-(--bg-inset) text-(--text-2) hover:border-(--line-strong) hover:text-(--text-1)"
               }`}
             >
-              <span className="flex items-center gap-2">
+              <span className="flex min-w-0 items-center gap-2 max-sm:flex-col max-sm:items-start max-sm:gap-1">
                 <span
                   className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono text-[11px] ${
-                    active
-                      ? "bg-(--accent) text-(--text-on-accent)"
-                      : completed
-                        ? "tint-approved text-(--st-approved)"
-                        : "bg-(--bg-raised) text-(--text-3)"
+                    active ? "bg-(--accent) text-(--text-on-accent)" : done ? "tint-approved text-(--st-approved)" : "bg-(--bg-raised) text-(--text-3)"
                   }`}
                 >
-                  {completed && !active ? "ok" : item.num}
+                  {item.num}
                 </span>
                 <span>{item.label}</span>
               </span>
-              {completed && (
-                <span className="font-mono text-[11px] text-(--st-approved)">done</span>
-              )}
+              {done && <span className="whitespace-nowrap font-mono text-[11px] text-(--st-approved) max-sm:absolute max-sm:top-2.5 max-sm:right-2">done</span>}
             </button>
           );
         })}
       </div>
 
-      {/* What just happened, said once to a screen reader: the buttons change words and colours all over the pane. */}
       <p role="status" className="sr-only" data-demo-said>
-        {step === "inbox" ? INBOX_WORD[inbox] : record}
+        {said}
       </p>
 
-      {/* Main interactive split pane */}
       <div role="tabpanel" id="demo-panel" aria-labelledby={`demo-tab-${step}`}>
-      {step !== "inbox" ? (
-        <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]">
-          {/* Left: Goal proposal & launch / hold controls */}
-          <div className="flex min-w-0 flex-col gap-3 rounded-(--radius-m) border border-(--line) bg-(--bg-raised) p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <p className="al-lbl">{NORTHSTAR_SECURITY_GOAL.team} team goal</p>
-                <h3 className="mt-0.5 text-[18px] font-semibold text-(--text-1)">{NORTHSTAR_SECURITY_GOAL.title}</h3>
+        {step !== "inbox" ? (
+          <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]">
+            {/* The goal, the proposed change and what the reader can do. The agents' panel follows right after the buttons,
+                so on a phone what a button did shows just below it. */}
+            <div className="flex min-w-0 flex-col gap-3 rounded-(--radius-m) border border-(--line) bg-(--bg-raised) p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="al-lbl">The plan: a {GOAL.team} team goal</p>
+                  <h3 className="mt-0.5 text-[18px] font-semibold text-(--text-1)">{GOAL.title}</h3>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  <StatusPill tone={PROPOSAL[proposal].tone}>{PROPOSAL[proposal].word}</StatusPill>
+                  {held && <StatusPill tone="declined">On hold</StatusPill>}
+                </div>
               </div>
-              {held ? (
-                <StatusPill tone="declined">Goal held (fail-closed)</StatusPill>
-              ) : proposal === "pending" ? (
-                <StatusPill tone="pending">Pending approval</StatusPill>
-              ) : proposal === "approved" ? (
-                <StatusPill tone="approved">Approved, not yet launched</StatusPill>
+
+              <div className="rounded-(--radius-s) border border-(--line) bg-(--bg-inset) p-3 text-[13px]">
+                <p className="al-lbl mb-2">Proposed change: version 1 to version 2</p>
+                <ul className="flex flex-col gap-1.5 text-(--text-2)">
+                  {GOAL.measures.map((m) => (
+                    <li key={m.text} className="flex flex-wrap justify-between gap-2">
+                      <span>{m.text}</span>
+                      <span className="font-mono text-[12px] text-(--text-3)">{m.target}</span>
+                    </li>
+                  ))}
+                  <li className="flex flex-wrap justify-between gap-2 rounded-[6px] border border-(--st-approved)/40 tint-approved px-2 py-1 text-(--text-1)">
+                    <span>+ {NORTHSTAR_PROPOSED_MEASURE.text}</span>
+                    <span className="font-mono text-[12px] text-(--st-approved)">{NORTHSTAR_PROPOSED_MEASURE.target}</span>
+                  </li>
+                </ul>
+                <MustNot className="mt-2.5 border-t border-(--line) pt-2 text-[12px]" />
+              </div>
+
+              <p className="font-mono text-[12px] text-(--text-3)">
+                Decision record: <span className="text-(--text-2)" data-demo-record>{PROPOSAL[proposal].record}</span>
+              </p>
+
+              {step === "approve" ? (
+                <>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button type="button" className={primaryBtn} aria-disabled={proposal !== "pending"} onClick={approve} data-demo-action="approve">
+                      {proposal === "pending" ? "Approve the change" : "Approved"}
+                    </button>
+                    {proposal !== "pending" && (
+                      <button type="button" className={secondaryBtn} onClick={() => goTo("launch")} data-demo-action="next-launch">
+                        Next: launch or hold
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[13px] text-(--text-3)">
+                    {proposal === "pending"
+                      ? `You are the ${GOAL.approver}, who approves changes to this goal. Approving records your decision and sends nothing to the agents.`
+                      : proposal === "approved"
+                        ? "Approving sent nothing: both agents keep version 1 until you launch version 2."
+                        : "You approved this change, then launched it. Both agents have version 2."}
+                  </p>
+                </>
               ) : (
-                <StatusPill tone="launched">Launched v2</StatusPill>
+                <>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button type="button" className={primaryBtn} aria-disabled={proposal !== "approved"} onClick={launch} data-demo-action="launch">
+                      {proposal === "pending" ? "Approve first, then launch" : proposal === "approved" ? "Launch version 2" : "Version 2 launched"}
+                    </button>
+                    <button type="button" className={held ? secondaryBtn : dangerBtn} onClick={held ? release : hold} data-demo-action="hold">
+                      {held ? "Release the hold" : "Hold the goal"}
+                    </button>
+                    <button type="button" className={secondaryBtn} onClick={() => goTo("inbox")} data-demo-action="next-inbox">
+                      Next: teammate requests
+                    </button>
+                  </div>
+                  <p className="text-[13px] text-(--text-3)">
+                    {proposal === "pending" && (
+                      <>
+                        Nobody has approved version 2 yet, so it can&apos;t be launched.{" "}
+                        <button type="button" onClick={() => goTo("approve")} className={textBtn} data-demo-action="back-approve">
+                          Approve it in step 1
+                        </button>
+                        .{" "}
+                      </>
+                    )}
+                    {held
+                      ? "Both agents are blocked until you press Release the hold. Launching does not release it."
+                      : proposal === "launched"
+                        ? "Both agents have version 2. Now hold the goal to see what happens to their next edit."
+                        : "Holding the goal blocks each agent's next edit."}
+                  </p>
+                </>
               )}
             </div>
 
-            <p className="text-[13px] text-(--text-3)">
-              Contributes to <span className="text-(--text-2)">{NORTHSTAR_COMPANY_GOAL.title}</span> · Blocks{" "}
-              <span className="text-(--text-2)">{NORTHSTAR_PRODUCT_GOAL.title}</span>
-            </p>
-
-            {/* Current measures + proposed diff */}
-            <div className="rounded-(--radius-s) border border-(--line) bg-(--bg-inset) p-3 text-[13px]">
-              <p className="al-lbl mb-2">Proposed diff (rev 1 -&gt; v2)</p>
-              <ul className="flex flex-col gap-1.5 text-(--text-2)">
-                {NORTHSTAR_SECURITY_GOAL.measures.map((m) => (
-                  <li key={m.text} className="flex flex-wrap justify-between gap-2">
-                    <span>{m.text}</span>
-                    <span className="font-mono text-[12px] text-(--text-3)">{m.target}</span>
+            <div className="flex min-w-0 flex-col gap-3 rounded-(--radius-m) border border-(--line) bg-(--bg-inset) p-4 text-[13px]">
+              <p className="al-lbl">Two agents already working on this goal</p>
+              <ul className="flex flex-col gap-2">
+                {SESSIONS.map((app) => (
+                  <li
+                    key={app}
+                    data-demo-session={app}
+                    data-version={version}
+                    data-blocked={held}
+                    className={`flex flex-wrap items-center gap-1.5 rounded-(--radius-s) border bg-(--bg-panel) px-3 py-2 ${held ? "border-(--st-declined)/50" : "border-(--line-strong)"}`}
+                  >
+                    <span className="text-[14px] font-medium text-(--text-1) sm:mr-auto">{app}</span>
+                    <StatusPill tone={version === 2 ? "launched" : "neutral"}>Version {version}</StatusPill>
+                    <StatusPill tone={held ? "declined" : "receipt"}>{held ? "Next edit blocked" : "In the agent's context"}</StatusPill>
                   </li>
                 ))}
-                <li className="flex flex-wrap justify-between gap-2 rounded-[6px] border border-(--st-approved)/40 tint-approved px-2 py-1 text-(--text-1)">
-                  <span>+ {NORTHSTAR_PROPOSED_MEASURE.text}</span>
-                  <span className="font-mono text-[12px] text-(--st-approved)">{NORTHSTAR_PROPOSED_MEASURE.target}</span>
-                </li>
               </ul>
-              <div className="mt-2.5 border-t border-(--line) pt-2 text-[12px] text-(--text-3)">
-                <span className="font-mono uppercase text-(--st-pending)">Must not:</span>{" "}
-                <span className="text-(--text-2)">{NORTHSTAR_SECURITY_GOAL.limit.text}</span>{" "}
-                <span>({NORTHSTAR_SECURITY_GOAL.limit.sourceTitle})</span>
-              </div>
-            </div>
 
-            {/* Step controls */}
-            {step === "approve" ? (
-              <div className="flex flex-col gap-2.5">
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    className={primaryBtn}
-                    disabled={proposal !== "pending"}
-                    onClick={approveProposal}
-                    data-demo-action="approve"
-                  >
-                    {proposal === "pending" ? "Approve proposal" : "Approved (rev 1)"}
-                  </button>
-                  {proposal !== "pending" && (
-                    <button type="button" className={secondaryBtn} onClick={() => goTo("launch")} data-demo-action="next-launch">
-                      Next: Launch v2 or hold -&gt;
-                    </button>
-                  )}
-                </div>
-                {proposal === "approved" && (
-                  <p className="rounded-(--radius-s) border border-(--st-approved)/40 tint-approved px-3 py-2 text-[13px] text-(--text-1)" data-demo-status="approved-not-launched">
-                    Recorded: <strong className="font-semibold">Approved, not yet launched.</strong> Running sessions on the right stay on <code className="font-mono">v1</code> until you explicitly launch <code className="font-mono">v2</code>.
-                  </p>
-                )}
-                {proposal === "pending" && (
-                  <p className="text-[13px] text-(--text-3)">
-                    Approver set: <span className="text-(--text-2)">{NORTHSTAR_SECURITY_GOAL.approver}</span>. Click <strong className="font-medium text-(--text-2)">Approve proposal</strong> to see why approving never silently mutates running agents.
-                  </p>
-                )}
-              </div>
-            ) : (
-              <div className="flex flex-col gap-2.5">
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    className={primaryBtn}
-                    disabled={proposal === "launched" && !held}
-                    onClick={launchV2}
-                    data-demo-action="launch"
-                  >
-                    {proposal === "launched" ? "v2 launched to sessions" : "Launch v2"}
-                  </button>
-                  <button
-                    type="button"
-                    className={held ? secondaryBtn : dangerBtn}
-                    onClick={toggleHold}
-                    data-demo-action="hold"
-                  >
-                    {held ? "Release hold" : "Hold goal"}
-                  </button>
-                  <button type="button" className={secondaryBtn} onClick={() => goTo("inbox")} data-demo-action="next-inbox">
-                    Next: Teammate inbox -&gt;
-                  </button>
-                </div>
-                <p className="text-[13px] text-(--text-3)">
-                  {held
-                    ? "Hold active: every local PreToolUse hook bound to this goal fails closed offline until an owner releases the hold."
-                    : proposal === "launched"
-                      ? "Version 2 is live: the local hook injected the goal delta on the next turn and recorded an applied delivery receipt."
-                      : "Click Launch v2 to push the approved change to running agents, or toggle Hold goal to test fail-closed tool blocking."}
+              <div
+                ref={result}
+                data-demo-told
+                className={`scroll-mt-20 scroll-mb-4 rounded-(--radius-s) border p-3 leading-relaxed ${
+                  held
+                    ? "border-(--st-declined)/50 bg-(--st-declined-soft) text-(--text-1)"
+                    : version === 2
+                      ? "border-(--st-launched)/50 bg-(--st-launched-soft) text-(--text-1)"
+                      : "border-(--line-strong) bg-(--bg-panel) text-(--text-2)"
+                }`}
+              >
+                <p className="mb-1.5 font-medium text-(--text-1)">
+                  {held ? "What each agent gets instead of its next edit" : version === 2 ? "Added to each agent's context at its next prompt or tool call" : "What each agent was told when it started"}
                 </p>
+                {held ? (
+                  <p className="font-mono text-[12px]">{HOLD_REFUSAL}</p>
+                ) : version === 2 ? (
+                  <p className="font-mono text-[12px]">{SAMPLE_UPDATE_NOTE}</p>
+                ) : (
+                  <>
+                    <p>
+                      {GOAL.title}, version 1. Measures: {GOAL.measures.map((m) => `${m.text} (${m.target})`).join(", ")}.
+                    </p>
+                    <MustNot className="mt-1" />
+                  </>
+                )}
               </div>
-            )}
 
-            {/* Compact decision record strip */}
-            <div className="mt-auto border-t border-(--line) pt-2.5 font-mono text-[12px] text-(--text-3)">
-              <span>Decision record: </span>
-              <span className="text-(--text-2)">{record}</span>
+              <p className="mt-auto border-t border-(--line) pt-2.5 text-[12px] text-(--text-3)">
+                The plan and its limits reach an agent as context and block nothing. A hold blocks its tools, once its computer has synced, until someone releases it or the person at that computer runs <code className="font-mono whitespace-nowrap">align stop-sharing</code>.
+              </p>
             </div>
           </div>
-
-          {/* Right: Live local coding agent hook pane */}
-          <div className="flex min-w-0 flex-col gap-3 rounded-(--radius-m) border border-(--line) bg-(--bg-inset) p-4 font-mono text-[13px]">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-(--line) pb-2.5">
-              <div className="flex items-center gap-2">
-                <span
-                  className={`inline-block h-2.5 w-2.5 rounded-full ${
-                    held ? "bg-(--st-declined)" : proposal === "launched" ? "bg-(--st-launched)" : "bg-(--st-approved)"
-                  }`}
-                />
-                <span className="font-medium text-(--text-1)">Claude Code · local hook</span>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <StatusPill tone={proposal === "launched" ? "launched" : "neutral"}>Plan: {sessionVersion}</StatusPill>
-                <StatusPill tone={held ? "declined" : "receipt"}>Receipt: {receiptState}</StatusPill>
-              </div>
-            </div>
-
-            {held ? (
-              <div className="flex flex-col gap-2.5" data-demo-hook="denied">
-                <p className="text-(--text-3)">$ Edit src/signup/regulated-gate.ts</p>
-                <div className="rounded-(--radius-s) border border-(--st-declined)/50 bg-(--st-declined-soft) p-3 text-[12px] leading-relaxed text-(--text-1)">
-                  <p className="font-semibold text-(--st-declined)">PreToolUse DENIED (fail-closed, 38 ms offline)</p>
-                  <p className="mt-1 text-(--text-2)">
-                    {`{"hookSpecificOutput":{"permissionDecision":"deny","reason":"Goal held: Pass the security review"}}`}
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 text-[12px] text-(--text-3)">
-                  <span>Delivery:</span>
-                  <span className="text-(--ev-receipt)">sent -&gt; received -&gt; enforced</span>
-                </div>
-              </div>
-            ) : proposal === "launched" ? (
-              <div className="flex flex-col gap-2.5" data-demo-hook="launched-v2">
-                <p className="text-(--text-3)">$ PreToolUse check · offline &lt; 300 ms</p>
-                <div className="rounded-(--radius-s) border border-(--st-launched)/50 bg-(--st-launched-soft) p-3 text-[12px] leading-relaxed text-(--text-1)">
-                  <p className="font-semibold text-(--st-launched)">&lt;align-goal-delta version=&quot;v1 -&gt; v2&quot;&gt;</p>
-                  <p className="mt-1 text-(--text-2)">Goal: {NORTHSTAR_SECURITY_GOAL.title}</p>
-                  <p className="text-(--st-approved)">+ Measure: {NORTHSTAR_PROPOSED_MEASURE.text} ({NORTHSTAR_PROPOSED_MEASURE.target})</p>
-                  <p className="text-(--st-pending)">Limit (must not): {NORTHSTAR_SECURITY_GOAL.limit.text}</p>
-                  <p className="font-semibold text-(--st-launched)">&lt;/align-goal-delta&gt;</p>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 text-[12px] text-(--text-3)">
-                  <span>Delivery:</span>
-                  <span className="text-(--ev-receipt)">sent -&gt; received -&gt; applied (v2)</span>
-                </div>
-              </div>
-            ) : (
-              <div className="flex flex-col gap-2.5" data-demo-hook="stay-v1">
-                <p className="text-(--text-3)">$ PreToolUse check · offline 24 ms</p>
-                <div className="rounded-(--radius-s) border border-(--line-strong) bg-(--bg-panel) p-3 text-[12px] leading-relaxed text-(--text-2)">
-                  <p className="text-(--text-1)">Active plan: {NORTHSTAR_SECURITY_GOAL.title} (v1)</p>
-                  <p className="mt-1">Measures: Open high-severity findings (0), Review signed off (end of quarter)</p>
-                  <p className="mt-1 text-(--st-pending)">Limit: {NORTHSTAR_SECURITY_GOAL.limit.text}</p>
-                  <p className="mt-2 text-(--st-approved)">
-                    {proposal === "approved"
-                      ? "Status: v2 is approved, not launched. Session stays safely on v1."
-                      : "Status: PreToolUse allow · No unlaunched changes injected."}
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 text-[12px] text-(--text-3)">
-                  <span>Delivery:</span>
-                  <span className="text-(--text-2)">received (v1) · 0 prompts proxied</span>
-                </div>
-              </div>
-            )}
-
-            <p className="mt-auto border-t border-(--line) pt-2.5 font-sans text-[12px] text-(--text-3)">
-              Hooks read local cached state only. Prompts stay directly between your machine and your BYOK provider (OpenAI, Anthropic, or local OpenAI-compatible).
-            </p>
-          </div>
-        </div>
-      ) : (
-        /* Step 3: Interactive Teammate Inbox & Touch ID draft-branch preview */
-        <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]" data-demo-inbox>
-          <div className="flex min-w-0 flex-col gap-3 rounded-(--radius-m) border border-(--line) bg-(--bg-raised) p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <p className="al-lbl">Teammate inbox · Incoming {NORTHSTAR_PREVIEW_INBOX.action}</p>
-                <h3 className="mt-0.5 text-[18px] font-semibold text-(--text-1)">{NORTHSTAR_PREVIEW_INBOX.summary}</h3>
-              </div>
-              <StatusPill tone={INBOX_TONE[inbox]}>{INBOX_WORD[inbox]}</StatusPill>
-            </div>
-
-            <div className="rounded-(--radius-s) border border-(--line) bg-(--bg-inset) p-3 text-[13px]">
-              <dl className="grid gap-1.5 sm:grid-cols-2">
+        ) : (
+          <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]" data-demo-inbox>
+            <div className="flex min-w-0 flex-col gap-3 rounded-(--radius-m) border border-(--line) bg-(--bg-raised) p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <dt className="font-mono text-[11px] uppercase text-(--text-3)">From</dt>
-                  <dd className="text-(--text-1)">{NORTHSTAR_PREVIEW_INBOX.sender} ({NORTHSTAR_PREVIEW_INBOX.team})</dd>
+                  <p className="al-lbl">{REQUEST.action} from a teammate</p>
+                  <h3 className="mt-0.5 text-[18px] font-semibold text-(--text-1)">{REQUEST.summary}</h3>
+                </div>
+                <StatusPill tone={INBOX[inbox].tone}>{INBOX[inbox].word}</StatusPill>
+              </div>
+
+              <dl className="grid gap-1.5 rounded-(--radius-s) border border-(--line) bg-(--bg-inset) p-3 text-[13px] sm:grid-cols-2">
+                <div>
+                  <dt className="text-(--text-3)">From</dt>
+                  <dd className="text-(--text-1)">
+                    {REQUEST.sender} ({REQUEST.team})
+                  </dd>
                 </div>
                 <div>
-                  <dt className="font-mono text-[11px] uppercase text-(--text-3)">Repository</dt>
-                  <dd className="font-mono text-[12px] text-(--text-1)">{NORTHSTAR_PREVIEW_INBOX.repo}</dd>
-                </div>
-                <div>
-                  <dt className="font-mono text-[11px] uppercase text-(--text-3)">Payload metadata</dt>
-                  <dd className="text-(--text-2)">{NORTHSTAR_PREVIEW_INBOX.bytesLabel} · {NORTHSTAR_PREVIEW_INBOX.redactedLabel}</dd>
-                </div>
-                <div>
-                  <dt className="font-mono text-[11px] uppercase text-(--text-3)">SHA-256 binding</dt>
-                  <dd className="font-mono text-[12px] text-(--text-2)">{NORTHSTAR_PREVIEW_INBOX.payloadDigest}</dd>
+                  <dt className="text-(--text-3)">Size</dt>
+                  <dd className="text-(--text-1)">{REQUEST.bytesLabel}</dd>
                 </div>
               </dl>
-              <div className="mt-2.5 border-t border-(--line) pt-2 font-mono text-[12px] text-(--text-3)">
-                Files: {NORTHSTAR_PREVIEW_INBOX.files.join(", ")}
-              </div>
-            </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                className={primaryBtn}
-                disabled={inbox === "landed"}
-                onClick={() => setInbox("landed")}
-                data-demo-action="touch-id-land"
-              >
-                Confirm with Touch ID &amp; land draft branch
-              </button>
-              <button
-                type="button"
-                className={secondaryBtn}
-                disabled={inbox === "always"}
-                onClick={() => setInbox("always")}
-                data-demo-action="always-allow"
-              >
-                Always allow (draft branches)
-              </button>
-              {inbox === "landed" || inbox === "always" ? (
-                <button
-                  type="button"
-                  className={secondaryBtn}
-                  onClick={() => setInbox("undone")}
-                  data-demo-action="undo"
-                >
-                  Preview {NORTHSTAR_PREVIEW_INBOX.undoCommand}
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="button" className={primaryBtn} aria-disabled={inbox !== "waiting"} onClick={() => answer("once")} data-demo-action="allow-once">
+                  Allow once
                 </button>
-              ) : (
-                <button
-                  type="button"
-                  className={dangerBtn}
-                  disabled={inbox === "declined"}
-                  onClick={() => setInbox("declined")}
-                  data-demo-action="decline"
-                >
+                <button type="button" className={secondaryBtn} aria-disabled={inbox !== "waiting"} onClick={() => answer("always")} data-demo-action="always-allow">
+                  Always allow edit requests
+                </button>
+                <button type="button" className={dangerBtn} aria-disabled={inbox !== "waiting"} onClick={() => answer("declined")} data-demo-action="decline">
                   Decline
                 </button>
-              )}
-            </div>
-          </div>
-
-          <div className="flex min-w-0 flex-col gap-3 rounded-(--radius-m) border border-(--line) bg-(--bg-inset) p-4 font-mono text-[13px]">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-(--line) pb-2.5">
-              <span className="font-medium text-(--text-1)">Local machine · patch_worktree (zero Docker)</span>
-              <StatusPill tone={inbox === "declined" ? "declined" : inbox === "waiting" ? "neutral" : "receipt"}>
-                Working tree: untouched
-              </StatusPill>
+              </div>
             </div>
 
-            {inbox === "waiting" && (
-              <div className="flex flex-col gap-2 text-[12px] text-(--text-2)">
-                <p className="text-(--text-1)">Zero source bytes on server before consent.</p>
-                <p>1. {NORTHSTAR_PREVIEW_INBOX.sender} confirmed locally (macOS Touch ID or Linux TTY) and shared metadata only.</p>
-                <p>2. Click <span className="text-(--text-1)">Confirm with Touch ID &amp; land draft branch</span> to issue a single-use SHA-256 grant and land onto <span className="text-(--st-launched)">{NORTHSTAR_PREVIEW_INBOX.draftBranch}</span>.</p>
-              </div>
-            )}
-
-            {(inbox === "landed" || inbox === "always") && (
-              <div className="flex flex-col gap-2 text-[12px]" data-demo-inbox-state={inbox}>
-                <div className="rounded-(--radius-s) border border-(--st-approved)/50 tint-approved p-3 text-(--text-1)">
-                  <p className="font-semibold text-(--st-approved)">Touch ID verified (Secure Enclave P-256)</p>
-                  <p className="mt-1 text-(--text-2)">Key: {NORTHSTAR_PREVIEW_INBOX.keyFingerprint}</p>
-                  <p className="text-(--text-2)">Draft branch: {NORTHSTAR_PREVIEW_INBOX.draftBranch}</p>
-                  <p className="text-(--text-2)">Working files modified: 0 (isolated ref only)</p>
-                  {inbox === "always" && (
-                    <p className="mt-1 text-(--st-launched)">Standing rule saved: Maya Chen -&gt; draft branches only.</p>
-                  )}
-                </div>
-                <p className="text-(--text-3)">
-                  Receipt recorded: <span className="text-(--ev-receipt)">align sent {NORTHSTAR_PREVIEW_INBOX.shortDigest}</span> · Inspect with <span className="text-(--text-2)">align drafts</span> or revert with <span className="text-(--text-2)">{NORTHSTAR_PREVIEW_INBOX.undoCommand}</span>.
-                </p>
-              </div>
-            )}
-
-            {inbox === "declined" && (
-              <div className="rounded-(--radius-s) border border-(--st-declined)/50 bg-(--st-declined-soft) p-3 text-[12px] text-(--text-1)" data-demo-inbox-state="declined">
-                <p className="font-semibold text-(--st-declined)">Request declined</p>
-                <p className="mt-1 text-(--text-2)">No delivery grant was issued. 0 source bytes left {NORTHSTAR_PREVIEW_INBOX.sender}&apos;s machine.</p>
-              </div>
-            )}
-
-            {inbox === "undone" && (
-              <div className="rounded-(--radius-s) border border-(--line-strong) bg-(--bg-panel) p-3 text-[12px] text-(--text-1)" data-demo-inbox-state="undone">
-                <p className="font-semibold text-(--text-1)">$ {NORTHSTAR_PREVIEW_INBOX.undoCommand}</p>
-                <p className="mt-1 text-(--st-approved)">Removed draft ref {NORTHSTAR_PREVIEW_INBOX.draftBranch}. Repository state restored cleanly.</p>
-              </div>
-            )}
-
-            <p className="mt-auto border-t border-(--line) pt-2.5 font-sans text-[12px] text-(--text-3)">
-              Incoming edits land via zero-Docker <code className="font-mono">patch_worktree</code> onto isolated <code className="font-mono">align/*</code> draft branches. Your working tree is never touched without explicit apply.
-            </p>
+            <div ref={result} className="flex min-w-0 scroll-mt-20 scroll-mb-4 flex-col gap-3 rounded-(--radius-m) border border-(--line) bg-(--bg-inset) p-4 text-[13px]" data-demo-inbox-state={inbox}>
+              <p className="al-lbl">What happens to it</p>
+              <p className="text-[14px] text-(--text-1)">{INBOX[inbox].now}</p>
+              {INBOX[inbox].draft && <p className="text-[14px] text-(--text-2)">{INBOX[inbox].draft}</p>}
+            </div>
           </div>
-        </div>
-      )}
-
+        )}
       </div>
 
-      {/* Mode-aware footer */}
       <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-(--line) pt-4">
         {footer}
-        <span className="font-mono text-[11px] uppercase tracking-[0.08em] text-(--text-3)">
-          Zero external requests · MIT local core
-        </span>
+        <span className="text-[13px] text-(--text-3)">Sample data. Nothing you press here is sent anywhere.</span>
       </div>
     </section>
   );

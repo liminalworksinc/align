@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Disposable schema 36 -> 37 -> 38 -> 39 -> 40 -> 41 -> 42 -> 43, then the local default (44), with a WAL-aware backup before each step and a cold restore from each.
+// Disposable schema 36 -> 37 -> 38 -> 39 -> 40 -> 41 -> 42 -> 43, then the local default (45), with a WAL-aware backup before each step and a cold restore from each.
 // No server, account, or hosted volume. Each step is the production migrate() under an explicit ALIGN_SCHEMA_MAX.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -20,7 +20,7 @@ const MID_40 = 40; // the hosted ceiling (fly.toml)
 const MID_41 = 41;
 const MID_42 = 42;
 const TARGET = 43;
-const LATEST = 44; // the local default
+const LATEST = 45; // the local default
 const RELAY_TABLES = ["v3_relay_requests", "v3_relay_sessions", "v3_standing_rules", "v3_transfer_grants"];
 const LIVE_TABLES = ["v3_approval_key_requests", "v3_approval_keys", "v3_delivery_grants", "v3_handoffs", "v3_person_rules",
   "v3_relay_accounts", "v3_relay_decisions", "v3_relay_seq"];
@@ -35,6 +35,8 @@ const SINCE_39 = new Set([...M39_ALTERED_LEGACY, "v2_stamps", M42_TRIGGER, "v2_d
 // Migration 44 drops the send windows and turns sharing choices off.
 const M44_REMOVED = new Set(["v2_model_send_windows"]);
 const M44_CLEARED = new Set(["v2_device_result_consent", "v2_device_excerpt_consent", "v2_devices"]);
+// Migration 45 adds a column to the teams; every team stays, and none is archived.
+const M45_ALTERED = "v2_pods";
 
 const hook = registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -104,6 +106,7 @@ function seed36(db) {
     INSERT INTO ba_session VALUES ('session_fixture','2001-01-02','2001-01-01');
     INSERT INTO v2_workspaces(id,name,created_by,created_at) VALUES ('ws_upgrade','Fixture workspace','owner','2001-01-01');
     INSERT INTO v2_members(ws_id,user_id,role,created_at) VALUES ('ws_upgrade','owner','owner','2001-01-01'), ('ws_upgrade','peer','member','2001-01-01');
+    INSERT INTO v2_pods(id,ws_id,name,created_at) VALUES ('team_fixture','ws_upgrade','Fixture team','2001-01-01');
     INSERT INTO v2_devices(id,user_id,name,public_key,created_at) VALUES ('device_fixture','owner','Fixture device','fixture-key','2001-01-01');
     INSERT INTO v2_device_grants VALUES ('device_fixture','ws_upgrade');
     INSERT INTO v2_device_result_consent VALUES ('device_fixture','2001-01-01');
@@ -295,7 +298,7 @@ test("populated v36 upgrades 36 -> 37 -> 38 -> 39 -> 40 -> 41 -> 42: additive, r
     verifyUpgrade(TARGET);
     closeAppDb();
 
-    // Restore the backup taken before 37: schema 36 again; local mode default (ALIGN_SCHEMA_MAX and ALIGN_V3_RELAY unset) upgrades 36 -> 44 directly.
+    // Restore the backup taken before 37: schema 36 again; local mode default (ALIGN_SCHEMA_MAX and ALIGN_V3_RELAY unset) upgrades 36 -> 45 directly.
     // Migration 44 turns off every choice an agent could have made for a person, and keeps everything else.
     const restored36 = await restore(backup36, join(dir, "restored36"), SOURCE);
     const cold36 = new DatabaseSync(restored36, { readOnly: true });
@@ -320,10 +323,11 @@ test("populated v36 upgrades 36 -> 37 -> 38 -> 39 -> 40 -> 41 -> 42: additive, r
     migrate();
     const localDefaultDb = openDb().domain;
     verifyDb(localDefaultDb, LATEST);
-    const tables = rows => rows.filter(row => row.type !== "trigger" && !M44_REMOVED.has(row.tbl_name));
+    const tables = rows => rows.filter(row => row.type !== "trigger" && !M44_REMOVED.has(row.tbl_name) && row.tbl_name !== M45_ALTERED);
     assert.deepEqual(tables(legacySchema(localDefaultDb, new Set([...SINCE_39, "v2_transfer_grants"]))), tables(schemaUnchanged));
-    assert.deepEqual(snapshot(localDefaultDb, new Set([...SINCE_39, ...M44_CLEARED, "v2_transfer_grants"])),
-      beforeUnchanged.filter(([name]) => !M44_REMOVED.has(name) && !M44_CLEARED.has(name)));
+    assert.deepEqual(snapshot(localDefaultDb, new Set([...SINCE_39, ...M44_CLEARED, "v2_transfer_grants", M45_ALTERED])),
+      beforeUnchanged.filter(([name]) => !M44_REMOVED.has(name) && !M44_CLEARED.has(name) && name !== M45_ALTERED));
+    assert.deepEqual(query(localDefaultDb, "SELECT * FROM v2_pods"), [{ ...JSON.parse(beforeAll.find(([name]) => name === M45_ALTERED)[1][0]), archived_at: null }]);
     assert.deepEqual(query(localDefaultDb, "SELECT name FROM sqlite_schema WHERE name GLOB 'v2_decision_dispatch_*' OR name = 'v2_model_send_windows'"), []);
     assert.deepEqual(query(localDefaultDb, "SELECT * FROM v2_device_result_consent"), []);
     assert.deepEqual(query(localDefaultDb, "SELECT enabled, revision FROM v2_device_excerpt_consent"), [{ enabled: 0, revision: 4 }]);
@@ -589,7 +593,23 @@ test("a schema 40 database with sessions and events upgrades to 42 with every ro
 
     // A build or a ceiling that stops at 40 refuses the newer file and leaves it alone.
     process.env.ALIGN_SCHEMA_MAX = String(MID_40);
-    assert.throws(() => migrate(), /schema 42 is not supported by this startup \(maximum 40\); database was not downgraded/);
+    // The error names the setting that every start needs once the schema step was taken, also with the setting left out.
+    const missing = "Align database schema 42 is not supported by this startup (maximum 40); database was not downgraded. Set ALIGN_SCHEMA_MAX=42. Every start needs it from now on";
+    assert.throws(() => migrate(), { message: missing });
+    const hosted = process.env.HOSTED;
+    process.env.HOSTED = "1";
+    delete process.env.ALIGN_SCHEMA_MAX;
+    assert.throws(() => migrate(), { message: missing.replace("maximum 40", `maximum ${STABLE_SCHEMA_VERSION}`) });
+    if (hosted === undefined) delete process.env.HOSTED; else process.env.HOSTED = hosted;
+    // Data from a newer build: no setting of this one helps, so it names none.
+    const newer = new DatabaseSync(file);
+    newer.exec(`PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
+    newer.close();
+    process.env.ALIGN_SCHEMA_MAX = String(SCHEMA_VERSION);
+    assert.throws(() => migrate(), { message: `Align database schema ${SCHEMA_VERSION + 1} is not supported by this startup (maximum ${SCHEMA_VERSION}); database was not downgraded. This build knows schemas up to ${SCHEMA_VERSION}. Start the build that wrote the data` });
+    const put = new DatabaseSync(file);
+    put.exec("PRAGMA user_version = 42");
+    put.close();
     const untouched = new DatabaseSync(file, { readOnly: true });
     try { verifyDb(untouched, MID_42); } finally { untouched.close(); }
 

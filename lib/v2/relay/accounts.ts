@@ -130,7 +130,7 @@ function pendingKeyRequest(user: string, input: unknown, now: number) {
   return { request: r, deviceName: d.name };
 }
 
-/** What the confirm page shows: the computer, the key, its assurance when non-default, and whether it replaces one. */
+/** What the confirm page shows: the computer, the key, how its owner approves with it, and whether it replaces one. */
 export function lookupApprovalKeyRequest(user: string, input: unknown) {
   needLiveRelay();
   const now = Date.now();
@@ -139,9 +139,6 @@ export function lookupApprovalKeyRequest(user: string, input: unknown) {
   const keyAlg: ApprovalKeyAlg = request.key_alg ?? "ecdsa-p256";
   const assurance: ApprovalAssurance = request.assurance ?? "touch-id";
   const replaces = current && current.key_id !== request.key_id ? current.key_id : null;
-  if (keyAlg === "ecdsa-p256" && assurance === "touch-id") {
-    return { device_name: deviceName, key_id: request.key_id, replaces, expires_at: request.expires_at };
-  }
   return {
     device_name: deviceName, key_id: request.key_id, key_alg: keyAlg, assurance, replaces, expires_at: request.expires_at,
   };

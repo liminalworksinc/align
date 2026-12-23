@@ -1,9 +1,8 @@
-// The terminal lines the Apps tab shows (app/app/w/[ws]/apps/view.tsx). A person pastes them into a shell, so nothing
-// that comes from the request (the MCP URL, built from the Host header) may reach the shell as code: the URL is checked
-// and single-quoted, and no workspace, team or company name goes into either line. The lines only add Align as an MCP
-// server; they write no hooks, no settings file and no AGENTS.md rule (goal context inside sessions comes from the
-// align CLI, `align install`). scripts/test-paste-lines.mjs runs them in sh, bash and zsh with hostile URLs.
-// No imports, so Node runs this file as is in that test.
+// The terminal lines the web app shows for a person to paste (the Apps tab, Home's first-run card, the Goals tab, the
+// devices pages). What comes from a request or a person never reaches the shell as code: the server's address (built
+// from the Host header) is checked, and it and every workspace and goal name are single-quoted (shq). The MCP lines only
+// add Align as an MCP server; hooks come from the align CLI (`align install`). scripts/test-paste-lines.mjs runs the
+// lines in sh, bash and zsh with hostile addresses and names. No imports, so Node runs this file as is in that test.
 
 /** POSIX single quotes: nothing inside is expanded (no $, `, \, ! or newline handling) in sh, bash or zsh. */
 export function shq(v: string): string {
@@ -59,7 +58,8 @@ export function geminiCliLine(url: string): string | null {
   return u ? `gemini mcp add --transport http align ${shq(u)}` : null;
 }
 
-/** OpenCode: install local plugin + MCP via align CLI and pair with this server. */
+/** OpenCode: install local plugin + MCP via align CLI and pair with this server. Its sessions cannot be shared yet, so
+ *  no goal, hold or stop reaches them. */
 export function opencodeLine(url: string): string | null {
   const u = safeMcpUrl(url);
   if (!u) return null;
@@ -152,9 +152,9 @@ const DEFAULT_METERING: Record<string, MeteringFidelity> = {
 };
 
 const ENFORCEMENT_LABELS: Record<EnforcementTier, { label: string; tone: "green" | "amber" | "neutral"; canHardStop: boolean }> = {
-  hard_fail_closed: { label: "Tool gate active", tone: "green", canHardStop: true },
-  advisory_hooks: { label: "Context only", tone: "amber", canHardStop: false },
-  mcp_read_only: { label: "Read-only MCP", tone: "neutral", canHardStop: false },
+  hard_fail_closed: { label: "Align can stop this agent", tone: "green", canHardStop: true },
+  advisory_hooks: { label: "Align can't stop this app", tone: "amber", canHardStop: false },
+  mcp_read_only: { label: "Align can't stop this app", tone: "neutral", canHardStop: false },
 };
 
 function normalizeHarness(harness: string): string {
@@ -200,9 +200,7 @@ export function resolveSessionHonesty(input: SessionCapabilityInput): SessionHon
   const spendUnmeteredLocally = meteringFidelity === "partial_unmetered" || meteringFidelity === "none";
   const hostedToolCaveat =
     enforcementTier === "hard_fail_closed" && bypassesPreTool.length > 0
-      ? harness === "codex"
-        ? `Codex hosted tools (${bypassesPreTool.join(", ")}) run outside PreToolUse hooks.`
-        : `Hosted tools (${bypassesPreTool.join(", ")}) run outside PreToolUse hooks.`
+      ? `A stop or a hold can't block ${HARNESS_LABELS[harness] ?? "this app"}'s own hosted tools (${bypassesPreTool.join(", ")}).`
       : null;
 
   return {
@@ -212,7 +210,7 @@ export function resolveSessionHonesty(input: SessionCapabilityInput): SessionHon
     enforcementTone: tierMeta ? tierMeta.tone : "neutral",
     meteringFidelity,
     spendUnmeteredLocally,
-    meteringLabel: spendUnmeteredLocally ? "Spend not metered locally" : null,
+    meteringLabel: spendUnmeteredLocally ? `No cost data from ${HARNESS_LABELS[harness] ?? "this app"}` : null,
     bypassesPreTool,
     hostedToolCaveat,
     canHardStop: tierMeta ? tierMeta.canHardStop : true,
@@ -227,16 +225,13 @@ export function mergeSessionLists<T extends { session_key: string }>(mine: reado
   return [...byKey.values()];
 }
 
-/** Truthful footnote for Spend and Home whenever any workspace session is unmetered locally, else null. */
+/** Footnote for Spend and Home when an app of a workspace session gives Align no token counts, else null. */
 export function unmeteredSessionsNote(sessions: readonly SessionCapabilityInput[]): string | null {
   const unmetered = sessions.map((s) => resolveSessionHonesty(s)).filter((h) => h.spendUnmeteredLocally);
   if (unmetered.length === 0) return null;
   const labels = [...new Set(unmetered.map((h) => HARNESS_LABELS[h.harness] ?? (h.harness || "coding app")))];
   const n = unmetered.length;
-  if (labels.length === 1) {
-    return `Spend totals exclude ${n === 1 ? `1 ${labels[0]} session` : `${n} ${labels[0]} sessions`} (spend not metered locally).`;
-  }
-  return `Spend totals exclude ${n === 1 ? "1 session" : `${n} sessions`} whose spend is not metered locally (${labels.join(", ")}).`;
+  return `These costs leave out ${n} ${labels.length === 1 ? `${labels[0]} ` : ""}${n === 1 ? "session" : "sessions"}: Align gets no cost data from ${labels.join(", ")}.`;
 }
 
 /** A published align CLI release (LIM-2504): its version and the sha256 of its tarball, from the release workflow's
@@ -256,8 +251,6 @@ export const AGENT_RELEASE: AgentRelease | null = {
 };
 
 export const AGENT_REPO = "https://github.com/liminalworksinc/align";
-/** Where an installed `align` signs in by default (packages/align-agent/src/context.ts HOSTED_SERVER). */
-export const HOSTED_ORIGIN = "https://align-pg-draft.fly.dev";
 
 const VERSION = /^\d+\.\d+\.\d+$/;
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -271,24 +264,63 @@ export function agentTarball(r: AgentRelease | null): { file: string; url: strin
 
 /** Where the line installs `align`: the person's own home folder, so no administrator rights or sudo are needed (a
  *  plain `npm install -g` writes to Node's global folder, which the official installer leaves owned by root: EACCES,
- *  first-time tester report). The hooks `align install` writes don't depend on it: they run the copy it makes in
- *  ~/.align/bin/current by absolute path (packages/align-agent/src/install.ts). */
-export const AGENT_PREFIX = '"$HOME/.local"';
-const ALIGN_BIN = '"$HOME/.local/bin/align"';
+ *  first-time tester report). The curl installer puts it there too (scripts/install.sh). The hooks `align install`
+ *  writes don't depend on it: they run the copy it makes in ~/.align/bin/current by absolute path
+ *  (packages/align-agent/src/install.ts). */
+const AGENT_PREFIX = '"$HOME/.local"';
+/** `align` is then found in this terminal also where PATH does not have that folder. One already on PATH comes first. */
+const FIND_ALIGN = 'PATH="$PATH:$HOME/.local/bin"';
 
-/**
- * The Apps tab's align CLI line, or null: no release set (or one that isn't well formed), or a URL Align couldn't
- * have made. Fetch the pinned tarball, check its sha256 (shasum stops the line on a mismatch, before npm runs),
- * install that file into ~/.local, add the hooks, pair: a plain `align login` on the hosted server,
- * `--server '<origin>'` (from the checked MCP URL, single-quoted) elsewhere. `align` is called by its full path, so
- * the line works whether or not ~/.local/bin is on PATH.
- */
+/** Installs the pinned CLI, only when this computer has no `align`: npm refuses to replace the one the curl installer
+ *  made (EEXIST). In a folder of its own, since the terminal may stand in the person's project: fetch the tarball, check
+ *  its sha256 (the line stops on a mismatch, before npm runs), install that file. */
+function installIfMissing(release: AgentRelease | null): string | null {
+  const t = agentTarball(release);
+  if (!t || !release) return null;
+  const verify = `echo '${release.sha256}  ${t.file}' | { if command -v sha256sum >/dev/null 2>&1; then sha256sum -c -; else shasum -a 256 -c -; fi; }`;
+  return `{ command -v align >/dev/null 2>&1 || ( cd "$(mktemp -d)" && curl -fsSLO ${t.url} && ${verify} && npm install --global --prefix ${AGENT_PREFIX} ./${t.file} ); }`;
+}
+
+/** Pairs this computer with the server at `origin`. Always by address: a bare `align login` goes to the server this
+ *  computer used last, or to the hosted one. Null for an address Align couldn't have made. */
+export function loginLine(origin: string): string | null {
+  return safeMcpUrl(`${origin}/api/mcp`) ? `align login --server ${shq(origin)}` : null;
+}
+
+/** The Apps tab's align CLI line: install `align` if it is missing, add the hooks, pair with this server. Null without a
+ *  release (or with one that isn't well formed), or for an address Align couldn't have made. */
 export function agentInstallLine(url: string, release: AgentRelease | null = AGENT_RELEASE): string | null {
   const u = safeMcpUrl(url);
-  const t = agentTarball(release);
-  if (!u || !t || !release) return null;
+  const install = installIfMissing(release);
+  return u && install ? `${FIND_ALIGN} && ${install} && align install && ${loginLine(u.slice(0, -"/api/mcp".length))}` : null;
+}
+
+/** How a workspace or a goal is named on the command line: by its name, or by its id where the name would be read as
+ *  something else: another one has it too, it starts with "-" (an option), it is "none" (no goal), or it holds a line
+ *  break or a tab, which a terminal acts on when it is pasted. */
+export function nameOrId(it: { id: string; name: string }, all: readonly { name: string }[]): string {
+  const same = (name: string) => name.toLowerCase() === it.name.toLowerCase();
+  const plain = it.name === it.name.trim() && /^[^-\p{C}\p{Zl}\p{Zp}][^\p{C}\p{Zl}\p{Zp}]*$/u.test(it.name) && !same("none");
+  return plain && all.filter((o) => same(o.name)).length <= 1 ? it.name : it.id;
+}
+
+const share = (workspace: string, goal: string) => `align share --dir --workspace ${shq(workspace)} --goal ${shq(goal)}`;
+
+/** Shares the folder the terminal stands in toward a goal, from a computer that is paired. No --yes: `align` prints the
+ *  folder and what it would send, and asks. */
+export function shareLine(workspace: string, goal: string): string {
+  return `${FIND_ALIGN} && ${share(workspace, goal)}`;
+}
+
+/** Whether the server at `url` runs on the computer that opens it: no other computer reaches it there. */
+export const onThisComputer = (url: string): boolean => /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(url);
+
+/** The same from a computer that is not paired yet, in one line: pair it with this server, add the hooks, share the
+ *  folder. A server on this computer came with `align`; for any other the line installs it first if it is missing. */
+export function firstShareLine(url: string, workspace: string, goal: string, release: AgentRelease | null = AGENT_RELEASE): string | null {
+  const u = safeMcpUrl(url);
+  if (!u) return null;
   const origin = u.slice(0, -"/api/mcp".length);
-  const login = `${ALIGN_BIN} install && ${ALIGN_BIN} login${origin === HOSTED_ORIGIN ? "" : ` --server ${shq(origin)}`}`;
-  const verify = `echo '${release.sha256}  ${t.file}' | { if command -v sha256sum >/dev/null 2>&1; then sha256sum -c -; else shasum -a 256 -c -; fi; }`;
-  return `curl -fsSLO ${t.url} && ${verify} && npm install --global --prefix ${AGENT_PREFIX} ./${t.file} && ${login}`;
+  const install = onThisComputer(origin) ? null : installIfMissing(release);
+  return `${FIND_ALIGN} && ${install ? `${install} && ` : ""}${loginLine(origin)} && align install && ${share(workspace, goal)}`;
 }

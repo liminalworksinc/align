@@ -4,13 +4,16 @@ import { useRef, useState, type ReactNode } from "react";
 import { EmptyState, EvidenceLabel, Panel, ReviewActions, ReviewBody, StatusPill, type EvidenceKind } from "../../../../../_ui/ds";
 import { useGoalTitles } from "../../../../../_ui/goal-titles";
 import { Shell, useApi, when } from "../../../../../_ui/kit";
-import { useLiveReload } from "../../../../../_ui/live";
+import { GoalPresenceLine } from "../../../../../_ui/home/presence";
+import { byApp, samplesLine, type Activity } from "../../../../../_ui/activity";
+import { useLive, useLiveReload } from "../../../../../_ui/live";
 import type { Me } from "../../../../../_ui/server";
 import type { ChangeRequest } from "../../../../../_ui/types";
 import { actsFor, notYours, QuietLink, type Act } from "../../../../../_ui/b/act";
 import { crStatus, nameList, versions, waitsOn } from "../../../../../_ui/b/model";
 import { WhoDecidesMap } from "../../../../../_ui/b/who-decides";
 import { appStatusWords, type EvidenceClass } from "@/lib/v2/home-core.mts";
+import { count } from "@/lib/v2/plural.mts";
 
 interface HomeApp {
   id: string;
@@ -64,25 +67,44 @@ function DecisionFacts({ cr, me }: { cr: ChangeRequest; me: string }) {
   );
 }
 
-function ConnectedApps({ ws, apps }: { ws: string; apps: { everyone: boolean; items: HomeApp[] } | null | undefined }) {
-  if (apps === undefined) return null;
-  if (apps === null)
-    return <p className="text-[13px] text-(--text-2)">Align couldn&apos;t read the connected apps just now, so whether any agent read the goals is unknown.</p>;
-  if (!apps.items.length)
-    return (
-      <div className="flex flex-col gap-1.5" data-agents="none">
-        <EvidenceLabel kind="unobserved" detail="no app connected" />
+/** The agents on this goal, both ways Align knows them: the shared sessions that count toward it, and the connected apps
+ *  that read goals. The live line is about the sessions heard from in the last minutes and members alone get it, so the
+ *  count of the last days, which every reader gets, stands under it, and only that count says there are none. */
+function AgentsOnGoal({ ws, goal, apps }: { ws: string; goal: string; apps: { everyone: boolean; items: HomeApp[] } | null | undefined }) {
+  const { presence } = useLive(ws);
+  const activity = useApi<Activity>(`/api/v2/workspaces/${ws}/goals/${goal}/activity`);
+  useLiveReload(ws, ["sessions"], activity.reload);
+  const here = presence?.find((p) => p.goal_id === goal) ?? null;
+  const a = activity.data;
+  const known = a ? (a.sessions ? "sessions" : "none") : "unknown";
+  return (
+    <div className="flex flex-col gap-2" data-agents={known}>
+      {here && <GoalPresenceLine p={here} />}
+      {!!a?.sessions && (
         <p className="text-[13px] text-(--text-2)">
-          {apps.everyone ? "No AI app is connected to this workspace" : "You haven't connected an AI app here"}, so Align has observed no agent reading this goal.{" "}
+          {count(a.sessions, "shared agent")} counted toward this goal in the last {a.window_days} days ({byApp(a)}).{a.last_activity_at ? ` The last one was heard from ${when(a.last_activity_at)}.` : ""}
+        </p>
+      )}
+      {a && !a.sessions && (
+        <p className="text-[13px] text-(--text-2)">
+          No shared agent counted toward this goal in the last {a.window_days} days.{" "}
           <Link href={`/app/w/${ws}/apps`} className="text-(--accent-text) underline underline-offset-4">
             Connect an agent
           </Link>
         </p>
-      </div>
-    );
+      )}
+      {!!a?.samples && <p className="text-[13px] text-(--text-2)">{samplesLine(a.samples)}</p>}
+      {!a && activity.error && <p className="text-[13px] text-(--text-2)">Align couldn&apos;t read the agents on this goal just now.</p>}
+      {apps === null && <p className="text-[13px] text-(--text-2)">Align couldn&apos;t read the connected apps just now, so whether one read this goal is unknown.</p>}
+      {apps && (apps.items.length ? <AppList apps={apps.items} /> : <p className="text-[13px] text-(--text-3)">{apps.everyone ? "No AI app is connected to this workspace." : "You haven't connected an AI app here."}</p>)}
+    </div>
+  );
+}
+
+function AppList({ apps }: { apps: HomeApp[] }) {
   return (
-    <ul className="flex flex-col gap-2" data-agents="list">
-      {apps.items.map((a) => (
+    <ul className="mt-1 flex flex-col gap-2" data-agent-apps>
+      {apps.map((a) => (
         <li key={a.id} className="flex flex-col gap-1">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-[14px] font-medium text-(--text-1)">{a.name}</span>
@@ -95,7 +117,7 @@ function ConnectedApps({ ws, apps }: { ws: string; apps: { everyone: boolean; it
   );
 }
 
-// Single change-request decision view built on canonical Shell, ds/lane-map.tsx (via WhoDecidesMap), ReviewBody, and ReviewActions.
+// One proposal's page, built on canonical Shell, ds/lane-map.tsx (via WhoDecidesMap), ReviewBody, and ReviewActions.
 export default function DecisionPage({ me, ws, goal, id }: { me: Me; ws: string; goal: string; id: string }) {
   const d = useApi<ChangeRequest>(`/api/v2/workspaces/${ws}/goals/${goal}/change-requests/${id}`);
   const home = useApi<{ apps: { everyone: boolean; items: HomeApp[] } | null }>(`/api/v2/workspaces/${ws}/home`);
@@ -117,10 +139,10 @@ export default function DecisionPage({ me, ws, goal, id }: { me: Me; ws: string;
 
   return (
     <Shell me={me} ws={ws} tab="Proposals">
-      {!cr && d.loading && <p className="text-[14px] text-(--text-2)">Reading the change request…</p>}
+      {!cr && d.loading && <p className="text-[14px] text-(--text-2)">Reading the proposal…</p>}
       {!cr && d.error && (
         <EmptyState
-          title="This change request doesn't exist or you can't see it"
+          title="This proposal doesn't exist or you can't see it"
           body="It may be on a goal you can't read, or the link is wrong."
           action={<QuietLink href={`${base}/requests`}>Back to proposals</QuietLink>}
         />
@@ -130,9 +152,9 @@ export default function DecisionPage({ me, ws, goal, id }: { me: Me; ws: string;
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0">
               <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-(--text-3)">
-                {cr.requester.id === me.id ? "Your" : `${cr.requester.name}'s`} change request · revision {cr.revision}
+                {cr.requester.id === me.id ? "Your" : `${cr.requester.name}'s`} proposal · revision {cr.revision}
               </p>
-              <h1 tabIndex={-1} className="text-[24px] font-semibold tracking-[-0.01em] text-(--text-1) focus:outline-none">
+              <h1 dir="auto" tabIndex={-1} className="text-[24px] font-semibold tracking-[-0.01em] text-(--text-1) focus:outline-none">
                 {cr.goal.title}
               </h1>
             </div>
@@ -160,23 +182,23 @@ export default function DecisionPage({ me, ws, goal, id }: { me: Me; ws: string;
             />
           </div>
 
-          <Panel eyebrow="Who decides" title="Where this request is">
+          <Panel eyebrow="Who decides" title="Where this proposal is">
             <WhoDecidesMap cr={cr} me={me.id} onAct={open} picked={picked} />
           </Panel>
 
           <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,380px)]">
-            <Panel eyebrow="Review" title="The request, its change and its evidence">
+            <Panel eyebrow="Proposal" title="What was asked, the change and its evidence">
               <ReviewBody ws={ws} cr={cr} me={me.id} titleOf={(gid) => titles.get(gid) ?? "a goal"} onDone={d.reload} />
             </Panel>
             <div className="flex min-w-0 flex-col gap-5">
               <Panel eyebrow="Facts" title="State, people and versions">
                 <DecisionFacts cr={cr} me={me.id} />
               </Panel>
-              <Panel eyebrow="Agents" title="What Align observed">
-                <ConnectedApps ws={ws} apps={apps} />
+              <Panel eyebrow="Agents" title="Agents on this goal">
+                <AgentsOnGoal ws={ws} goal={cr.goal.id} apps={apps} />
               </Panel>
               <div className="flex flex-wrap gap-2">
-                <QuietLink href={`${base}/record?cr=${cr.id}`}>Decision record</QuietLink>
+                <QuietLink href={`${base}/record?cr=${cr.id}`}>History</QuietLink>
                 <QuietLink href={`${base}/work?goal=${cr.goal.id}`}>Work and evidence</QuietLink>
                 <QuietLink href={`${base}/dependencies`}>Goal dependencies</QuietLink>
                 <Link href={`${base}/requests`} className="inline-flex min-h-[36px] items-center px-2 text-[13px] text-(--text-2) hover:text-(--text-1) max-sm:min-h-[44px]">

@@ -85,8 +85,8 @@ function checkFields(b: Body): Pick<Limit, "path_anchors" | "example_crossing" |
     if (!Array.isArray(b.path_anchors) || b.path_anchors.length > 5
       || b.path_anchors.some((x) => typeof x !== "string" || x.length > 160 || !x.split("/").every(
         (part: string) => part !== "." && part !== ".." && part.length > 0 && !/[\\:\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(part) && (part === "**" || !part.includes("**")),
-      ))) throw badRequest("Use up to five repo-relative patterns in File path anchors, one per line.");
-    if (b.path_anchors.length && b.type === "must") throw badRequest("Use File path anchors on a Must not or Out of scope limit.");
+      ))) throw badRequest("Use up to five repo-relative patterns in File paths, one per line.");
+    if (b.path_anchors.length && b.type === "must") throw badRequest("Use File paths on a Must not or Out of scope limit.");
     if (b.path_anchors.length) fields.path_anchors = [...new Set<string>(b.path_anchors)];
   }
   for (const [key, label] of [["example_crossing", "Example that crosses the limit"], ["example_within", "Example within the limit"]] as const) {

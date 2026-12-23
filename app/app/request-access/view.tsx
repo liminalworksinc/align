@@ -1,4 +1,5 @@
 "use client";
+import { AboutAlign, AboutLinks } from "@/app/_landing/about";
 import { PAGE_H1 } from "@/app/app/_ui/page-title";
 import Link from "next/link";
 import { useState } from "react";
@@ -75,6 +76,7 @@ export default function RequestAccess({
           </>
         ) : (
           <form id="request-access" onSubmit={submit}>
+            <AboutAlign />
             <p className="mb-5 text-[16px] text-(--text-2)">
               Align is opening to a few teams at a time, and we set up each one with them. Tell us a little about yours and we&apos;ll reply by email, usually within a day.
             </p>
@@ -139,6 +141,7 @@ export default function RequestAccess({
             </p>
           </form>
         )}
+        <AboutLinks />
         <TrustLinks />
       </div>
     </main>

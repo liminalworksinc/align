@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Suspense } from "react";
+import { config } from "@/lib/config";
 import { inWorkspace, requireUser } from "../../../_ui/server";
 import { NotInWorkspace } from "../../../_ui/missing";
 import People from "./view";
@@ -18,5 +19,5 @@ async function Inner({ params }: { params: PageProps<"/app/w/[ws]/people">["para
   const { ws } = await params;
   const me = await requireUser(`/app/w/${ws}/people`);
   if (!(await inWorkspace(me, ws))) return <NotInWorkspace me={me} />;
-  return <People me={me} ws={ws} />;
+  return <People me={me} ws={ws} local={!config().hosted} />;
 }

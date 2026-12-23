@@ -3,7 +3,7 @@ import { badRequest, conflict, forbidden, notFound } from "./errors";
 import { newId, nowIso } from "./ids";
 import { effectiveSet } from "./approval";
 import { goalCore, goalObj, goalRow, parentIds, reviewParents, visibleGoal, type GoalRow } from "./goals";
-import { canBind, canReadGoal, type PolicyPrincipal } from "./policy";
+import { authorize, canBind, canReadGoal, type PolicyPrincipal } from "./policy";
 import { closeSessionQuestions } from "./questions-store";
 import { writeDirective } from "./directives";
 import { holdNewlyBound } from "./requests";
@@ -275,6 +275,12 @@ function visibleAlignment(pp: PolicyPrincipal, id: string): AlignmentRow {
   if (!a) throw notFound();
   need(pp, "alignment.read", { kind: "alignment", involved: involved(a) });
   return a;
+}
+
+/** Whether the reader is in this alignment (its requester or someone it needs). */
+export function canSeeAlignment(pp: PolicyPrincipal, id: string): boolean {
+  const a = alignmentRow(pp.wsId, id);
+  return !!a && authorize(pp, "alignment.read", { kind: "alignment", involved: involved(a) }).ok;
 }
 
 /** Who closed an alignment, from its audit row (the alignment keeps only revoked_by), or null. */

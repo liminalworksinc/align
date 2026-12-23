@@ -1,10 +1,17 @@
 "use client";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { cloneElement, isValidElement, useCallback, useEffect, useId, useRef, useState, type ReactNode, type Ref } from "react";
+import { ActionStatus, keepPlace, pressed } from "./action-status";
 import { ThemeSettingCompact } from "./ds";
+import { LiveMark } from "./home/presence";
+import { useLive } from "./live";
+import { useMenuCounts } from "./menu-counts";
 import { ProposeControl } from "./propose";
-import { resolveWorkspaceNav, WorkspaceSubNav, type RailPillar } from "./workspace-subnav";
+import { setSignedOut, SignedOut, useSignedOut } from "./signed-out";
+import { useWishReturn } from "./wish";
+import { ERROR_RETRY } from "./words";
+import { MenuCount, resolveWorkspaceNav, WorkspaceSubNav, type MenuCounts, type RailPillar } from "./workspace-subnav";
 
 // Shared client pieces for the goal sessions web app: the API helper, a data hook, layout and form controls.
 
@@ -81,13 +88,14 @@ async function apiCall<T>(path: string, init?: { method?: string; body?: unknown
   } finally {
     apiActivity.inApiFetch--;
   }
-  const res = await pending;
+  // The browser's own words for no answer ("Failed to fetch") say nothing to a person.
+  const res = await pending.catch(() => {
+    throw new Error("Align could not be reached. Try again.");
+  });
+  if (res.ok || res.status === 401) setSignedOut(!res.ok);
   if (res.status === 204) return undefined as T;
   const data = (await res.json().catch(() => ({}))) as { error?: string; message?: string; code?: string };
   if (!res.ok) {
-    if (res.status === 401 && typeof window !== "undefined") {
-      go(`/app/sign-in?next=${encodeURIComponent(window.location.pathname + window.location.search)}`);
-    }
     throw new ApiError(res.status, data.error ?? data.code ?? "error", data.message ?? `Something went wrong (${res.status}).`);
   }
   return data as T;
@@ -115,13 +123,14 @@ export function useApi<T>(path: string | null) {
       (data) => live && setState({ path, data, error: null, status: null, loading: false }),
       (e: Error) =>
         live &&
-        setState((s) => ({
-          path,
-          data: s.path === path ? s.data : null,
-          error: e.message,
-          status: e instanceof ApiError ? e.status : null,
-          loading: false,
-        })),
+        setState((s) => {
+          const status = e instanceof ApiError ? e.status : null;
+          const data = s.path === path ? s.data : null;
+          // Signed out: what was read stays, and the page's frame says why nothing new comes.
+          if (status === 401 && data) return s;
+          // With no answer there is no status; the other try is the button beside it (ReadErr).
+          return { path, data, error: status === null ? "Align could not be reached." : e.message, status, loading: false };
+        }),
     );
     return () => {
       live = false;
@@ -138,21 +147,33 @@ export function useApi<T>(path: string | null) {
 }
 
 /** Run an action, keep its error for display, reload afterwards. A 403 reauth_required (the action needs a sign-in from
- *  the last 15 minutes) is kept as `reauth` instead, with its message, so the page can show <SignInAgain>. */
+ *  the last 15 minutes) is kept as `reauth` instead, with its message, so the page can show <SignInAgain>. What it did
+ *  is shown and read out, and the keyboard keeps its place (action-status.tsx): `said` is the line to show (a function of
+ *  the answer, or null for none; left out, "Done: <the button's words>."). `keep` (wish.ts) is for an action that is kept
+ *  through a sign-in: when it has ended, the page goes to the sign-in page. Without it the page stays, with what was
+ *  typed, and its frame offers the sign-in. `next`: a selector of what takes the button's place for the keyboard. */
 export function useAction() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reauth, setReauth] = useState<string | null>(null);
-  const run = useCallback(async (fn: () => Promise<unknown>, after?: () => void) => {
+  const run = useCallback(async <T,>(fn: () => Promise<T>, after?: () => void, { said, keep, next }: { said?: string | null | ((answer: T) => string); keep?: () => void; next?: string } = {}) => {
+    const ended = pressed();
     setBusy(true);
     setError(null);
+    setReauth(null);
     try {
-      await fn();
+      const answer = await fn();
       after?.();
+      ended(true, typeof said === "function" ? said(answer) : said, next);
       return true;
     } catch (e) {
+      if (keep && e instanceof ApiError && e.status === 401) {
+        keep();
+        go(`/app/sign-in?next=${encodeURIComponent(window.location.pathname + window.location.search)}`);
+      }
       if (e instanceof ApiError && e.code === "reauth_required") setReauth(e.message);
       else setError((e as Error).message);
+      ended(false);
       return false;
     } finally {
       setBusy(false);
@@ -169,19 +190,39 @@ export interface WsSummary {
   teams: { id: string; name: string; role: "lead" | "member" }[];
 }
 
-/** The 4 daily-loop workspace pillars. Sub-views for each pillar render in WorkspaceSubNav above <main>. */
-function dailyLoopItems(ws: string): { pillar: RailPillar; href: string; label: string; prefetch?: false }[] {
-  return [
-    { pillar: "inbox", href: `/app/inbox?workspace_id=${ws}`, label: "Inbox", prefetch: false },
-    { pillar: "agents", href: `/app/w/${ws}/sessions`, label: "Live Agents" },
-    { pillar: "plan", href: `/app/w/${ws}`, label: "Plan" },
-    { pillar: "spend", href: `/app/w/${ws}/spend`, label: "Spend & Audit" },
-  ];
-}
+/** The menu's three parts. The tabs of each are in WorkspaceSubNav, above <main>. */
+const menuItems = (ws: string): { pillar: RailPillar; href: string; label: string }[] => [
+  { pillar: "home", href: `/app/w/${ws}`, label: "Home" },
+  { pillar: "agents", href: `/app/w/${ws}/sessions`, label: "Agents" },
+  { pillar: "spend", href: `/app/w/${ws}/spend`, label: "Spend" },
+];
 
+const LEFT_KEY = "align.signed-out";
+/** The person signed out on purpose: this tab and this browser's other ones leave the page. */
+export function leave() {
+  try {
+    localStorage.setItem(LEFT_KEY, String(Date.now()));
+  } catch {}
+  go("/app/sign-in");
+}
 async function signOut() {
   await fetch("/api/v2/auth/sign-out", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }).catch(() => undefined);
-  go("/app/sign-in");
+  leave();
+}
+
+/** On a page that doesn't update by itself just now, except Home, whose header says it. It comes and goes by itself, so it
+ *  sits in the page's top margin, where it moves nothing a person is about to press. */
+function NotLive({ ws }: { ws: string }) {
+  const { status } = useLive(ws);
+  const out = useSignedOut();
+  if (out || (status !== "off" && status !== "reconnecting")) return null;
+  return (
+    <p className="relative h-0">
+      <span className="absolute right-0 bottom-0.5 leading-none">
+        <LiveMark status={status} />
+      </span>
+    </p>
+  );
 }
 
 /** The "add a passkey" prompt under the top bar, for a person with no passkey who has not said "Not now". */
@@ -236,15 +277,19 @@ function WsSwitch({ ws, list }: { ws?: string; list: WsSummary[] }) {
 function NavBody({
   ws,
   pillar,
+  activeTab,
   list,
   me,
   current,
+  counts,
 }: {
   ws?: string;
   pillar: RailPillar | null;
+  activeTab?: string;
   list: WsSummary[] | null;
   me: { id?: string; name: string; email: string };
   current?: WsSummary;
+  counts: MenuCounts | null;
 }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
@@ -256,17 +301,10 @@ function NavBody({
       )}
       {ws && (
         <nav aria-label="Primary" className="flex flex-col gap-0.5">
-          <p className="px-2.5 pb-0.5 font-mono text-[11px] uppercase tracking-[0.1em] text-(--text-3)">Daily loop</p>
-          {dailyLoopItems(ws).map((item) => (
-            <Link
-              key={item.pillar}
-              href={item.href}
-              prefetch={item.prefetch}
-              data-rail={item.pillar}
-              aria-current={pillar === item.pillar ? "page" : undefined}
-              className={navLink(pillar === item.pillar)}
-            >
+          {menuItems(ws).map((item) => (
+            <Link key={item.pillar} href={item.href} data-rail={item.pillar} aria-current={pillar === item.pillar ? "page" : undefined} className={navLink(pillar === item.pillar)}>
               {item.label}
+              {item.pillar === "home" && <MenuCount n={counts?.needs} more={counts?.partial} what={counts?.needs === 1 ? "thing needs you" : "things need you"} />}
             </Link>
           ))}
         </nav>
@@ -276,6 +314,7 @@ function NavBody({
         <ProposeControl
           ws={ws}
           me={me.id}
+          noGoals={counts?.noGoals}
           className="inline-flex min-h-[36px] w-full items-center justify-center rounded-(--radius-s) border border-(--line-strong) px-3 text-[14px] font-medium text-(--text-1) hover:bg-(--bg-raised) max-lg:min-h-[44px]"
         />
       )}
@@ -285,13 +324,16 @@ function NavBody({
             People
           </Link>
         ) : (
-          <Link href="/app/inbox" prefetch={false} aria-current={pillar === "inbox" ? "page" : undefined} className={navLink(pillar === "inbox")}>
-            Teammate inbox
-          </Link>
+          // Under Agents in a workspace; here they have no other way in.
+          <>
+            <Link href="/app/inbox" prefetch={false} aria-current={activeTab === "Teammate requests" ? "page" : undefined} className={navLink(activeTab === "Teammate requests")}>
+              Teammate requests
+            </Link>
+            <Link href="/app/devices" aria-current={activeTab === "Your computers" ? "page" : undefined} className={navLink(activeTab === "Your computers")}>
+              Your computers
+            </Link>
+          </>
         )}
-        <Link href="/app/devices" aria-current={pillar === "computers" ? "page" : undefined} className={navLink(pillar === "computers")}>
-          Your computers
-        </Link>
         <Link href="/app/account" aria-current={pillar === "account" ? "page" : undefined} className={navLink(pillar === "account")}>
           Account
         </Link>
@@ -309,14 +351,26 @@ function NavBody({
   );
 }
 
-/** Page frame (LIM-2472 concept A): a dense left rail at 1024px and up (workspace switcher, 4-item daily loop,
+/** Page frame (LIM-2472 concept A): a dense left rail at 1024px and up (workspace switcher, Home, Agents and Spend,
  *  compact footer); below that a top bar with a Menu button that opens the same navigation as a sheet.
- *  Every bar wraps and a word longer than its line breaks, so no /app page scrolls sideways at 390 or 320. */
-export function Shell({ me, ws, tab, children }: { me: { id?: string; name: string; email: string; passkeyPrompt?: boolean }; ws?: string; tab?: string; children: ReactNode }) {
+ *  Every bar wraps and a word longer than its line breaks, so no /app page scrolls sideways at 390 or 320.
+ *  Your computers and Teammate requests live outside /app/w/<ws>: opened from a workspace, their address names it and the
+ *  frame keeps its menu. */
+export function Shell({ me, ws: page, tab, children }: { me: { id?: string; name: string; email: string; signedInAt?: string; passkeyPrompt?: boolean }; ws?: string; tab?: string; children: ReactNode }) {
+  useWishReturn(me, go);
   const pathname = usePathname();
   const { pillar, activeTab } = resolveWorkspaceNav(tab, pathname);
   const list = useApi<{ workspaces: WsSummary[] }>("/api/v2/workspaces");
+  const named = useSearchParams().get("workspace_id");
+  const from = named && /^ws_[A-Za-z0-9_-]{1,90}$/.test(named) && (!list.data || list.data.workspaces.some((w) => w.id === named)) ? named : undefined;
+  const ws = page ?? from;
   const current = list.data?.workspaces.find((w) => w.id === ws);
+  const counts = useMenuCounts(ws, me.id);
+  useEffect(() => {
+    const on = (e: StorageEvent) => e.key === LEFT_KEY && go("/app/sign-in");
+    window.addEventListener("storage", on);
+    return () => window.removeEventListener("storage", on);
+  }, []);
   const [menu, setMenu] = useState(false);
   const menuBtn = useRef<HTMLButtonElement>(null);
   const sheet = useRef<HTMLDivElement>(null);
@@ -334,13 +388,20 @@ export function Shell({ me, ws, tab, children }: { me: { id?: string; name: stri
   }, [menu]);
   return (
     <div className="min-h-screen bg-(--bg-page) text-(--text-1) lg:flex">
+      <a
+        href="#content"
+        className="sr-only rounded-(--radius-s) border border-(--line-strong) bg-(--bg-overlay) px-4 py-3 text-[15px] font-medium text-(--text-1) focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[80] focus:outline-2 focus:outline-offset-2 focus:outline-(--focus)"
+      >
+        Skip to the page
+      </a>
       <aside className="sticky top-0 hidden h-screen w-[232px] shrink-0 flex-col gap-5 overflow-y-auto border-r border-(--line) bg-(--bg-inset) px-3 py-4 lg:flex">
         <Link href="/app" className="px-2 font-display text-[26px] leading-none text-(--text-1)">
           Align
         </Link>
-        <NavBody ws={ws} pillar={pillar} list={list.data?.workspaces ?? null} me={me} current={current} />
+        <NavBody ws={ws} pillar={pillar} activeTab={activeTab} list={list.data?.workspaces ?? null} me={me} current={current} counts={counts} />
       </aside>
       <div className="min-w-0 flex-1">
+        <SignedOut me={me} check={list.reload} />
         <header className="flex items-center gap-3 border-b border-(--line) bg-(--bg-inset) px-4 py-2 lg:hidden">
           <Link href="/app" className="font-display text-[24px] leading-none text-(--text-1)">
             Align
@@ -368,13 +429,17 @@ export function Shell({ me, ws, tab, children }: { me: { id?: string; name: stri
             className="flex flex-col border-b border-(--line) bg-(--bg-inset) px-3 py-3 lg:hidden"
             data-menu-sheet
           >
-            <NavBody ws={ws} pillar={pillar} list={list.data?.workspaces ?? null} me={me} current={current} />
+            <NavBody ws={ws} pillar={pillar} activeTab={activeTab} list={list.data?.workspaces ?? null} me={me} current={current} counts={counts} />
           </div>
         )}
         {me.passkeyPrompt && <PasskeyPrompt />}
-        {ws && <WorkspaceSubNav ws={ws} pillar={pillar} activeTab={activeTab} isOwner={current?.role === "owner"} />}
-        <main className="mx-auto max-w-[1280px] px-6 py-5 [overflow-wrap:anywhere] max-sm:px-4 max-sm:py-4">{children}</main>
+        {ws && <WorkspaceSubNav ws={ws} pillar={pillar} activeTab={activeTab} isOwner={current?.role === "owner"} counts={counts} />}
+        <main id="content" tabIndex={-1} className="mx-auto max-w-[1280px] px-6 py-5 outline-none [overflow-wrap:anywhere] max-sm:px-4 max-sm:py-4 lg:pb-32">
+          {ws && tab !== "Home" && <NotLive ws={ws} />}
+          {children}
+        </main>
       </div>
+      <ActionStatus />
     </div>
   );
 }
@@ -386,19 +451,29 @@ export async function signInAgain(next: string, email: string) {
 }
 
 /** The recent-sign-in prompt (device approval, app consent, and any action answered 403 reauth_required): sign out,
- *  then sign in again and come back to `next`. */
-export function SignInAgain({ me, next, children }: { me: { email: string }; next: string; children: ReactNode }) {
+ *  then sign in again and come back to `next`. `keep` runs first, to keep what the person asked for (wish.ts). */
+export function SignInAgain({ me, next, children, keep, cancel }: { me: { email: string }; next: string; children: ReactNode; keep?: () => void; cancel?: () => void }) {
   const [busy, setBusy] = useState(false);
   const again = async () => {
     setBusy(true);
+    keep?.();
     await signInAgain(next, me.email);
   };
   return (
     <Card>
-      <p className="mb-3 text-[16px] text-zinc-800">{children}</p>
-      <Btn onClick={() => void again()} disabled={busy}>
-        Sign in again
-      </Btn>
+      <p role="alert" tabIndex={-1} data-notice="sign-in" className="mb-3 rounded-(--radius-s) text-[16px] text-zinc-800 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-(--focus)">
+        {children}
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <Btn onClick={() => void again()} disabled={busy}>
+          Sign in again
+        </Btn>
+        {cancel && (
+          <Btn kind="secondary" onClick={cancel}>
+            Cancel
+          </Btn>
+        )}
+      </div>
     </Card>
   );
 }
@@ -429,6 +504,8 @@ export function Btn({
   disabled,
   type = "button",
   expanded,
+  label,
+  describedBy,
   ref,
 }: {
   children: ReactNode;
@@ -438,6 +515,9 @@ export function Btn({
   type?: "button" | "submit";
   /** For a button that shows or hides something: whether it is showing (aria-expanded). */
   expanded?: boolean;
+  /** Its accessible name where several buttons share their words ("Hold: <goal>"): it starts with the words shown. */
+  label?: string;
+  describedBy?: string;
   /** For a page that moves focus to the button (the change request's "Review this decision"). */
   ref?: Ref<HTMLButtonElement>;
 }) {
@@ -454,6 +534,8 @@ export function Btn({
       onClick={onClick}
       disabled={disabled}
       aria-expanded={expanded}
+      aria-label={label}
+      aria-describedby={describedBy}
       className={`max-w-full rounded-[10px] border px-3.5 py-2 text-[15px] font-medium transition-[color,background-color,border-color,opacity] [overflow-wrap:normal] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--focus) disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-[44px] ${k}`}
     >
       {children}
@@ -517,6 +599,27 @@ export function Err({ children }: { children: ReactNode }) {
     <p role="alert" className="my-2 text-[15px] font-medium text-(--st-declined)">
       {children}
     </p>
+  );
+}
+
+/** A read (useApi) that failed: what the server said, or `children` for it, and another try where one can help. */
+export function ReadErr({ read, children }: { read: { error: string | null; status: number | null; reload: () => void }; children?: ReactNode }) {
+  if (!read.error) return null;
+  return (
+    <div className="mb-3 flex flex-wrap items-center gap-x-3">
+      <Err>{children || read.error}</Err>
+      {read.status !== 403 && read.status !== 404 && (
+        <Btn
+          kind="secondary"
+          onClick={() => {
+            keepPlace();
+            read.reload();
+          }}
+        >
+          {ERROR_RETRY}
+        </Btn>
+      )}
+    </div>
   );
 }
 

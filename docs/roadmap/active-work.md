@@ -157,6 +157,8 @@ release-visible outcome to `CHANGELOG.md`; Git preserves prior queue states.
   - [x] Implement schemas 24-25, routes, Spend/Requests/Sessions/Home screens, `align budget` / `align budget request`, and 80/100 percent local hook notes.
   - [ ] Verify quiet-host serial hook latency and listener-dependent server/browser/live-agent checks.
 
+<a id="adopt-002-native-literate-ai-rewrite"></a>
+
 ### [x] ADOPT-002: Native Literate AI rewrite (superseded / retired)
 
 - **Priority:** P1 (retired)
@@ -190,6 +192,8 @@ release-visible outcome to `CHANGELOG.md`; Git preserves prior queue states.
   - [x] Port observation commands, installer lifecycle, local MCP registration, guardrails, steering, pause/resume, wake transports, custom adapters, passthrough/OTLP ingestion, and portable service fixtures.
   - [x] Verify on macOS (full application gate passed 2,831 checks on Node 24; offline packed CLI verified).
   - [ ] Rerun and confirm the Linux CI app gate.
+
+<a id="align-005-rehearse-pilot-1-coordination-without-activating-it"></a>
 
 ### [ ] ALIGN-005: Rehearse Pilot 1 coordination without activating it
 

@@ -55,6 +55,10 @@ const SUM_COLUMNS = `COUNT(*) AS requests, TOTAL(u.input) AS input, TOTAL(u.outp
             TOTAL(u.est_list_usd_micros) AS est_list_usd_micros,
             SUM(CASE WHEN u.est_list_usd_micros IS NULL THEN 1 ELSE 0 END) AS unpriced_requests`;
 
+/** [from, to), either of them open when null, in the form that lets SQLite go straight to those rows in v2_usage_ws_ts:
+ *  with "? IS NULL OR" it first walks the index of every usage row in the workspace, for one day as for all time. */
+export const IN_RANGE = "u.ts >= COALESCE(?, '') AND u.ts < COALESCE(?, '~')";
+
 export function spend(pp: PolicyPrincipal, by: SpendBy, from: string | null, to: string | null) {
   need(pp, "spend.read");
   if (from && to && from >= to) throw badRequest("from must be before to");
@@ -64,12 +68,10 @@ export function spend(pp: PolicyPrincipal, by: SpendBy, from: string | null, to:
      FROM v2_usage u
      JOIN v2_epochs e ON e.ws_id = u.ws_id AND e.session_key = u.session_key AND e.epoch_id = u.epoch_id
      JOIN v2_sessions s ON s.ws_id = u.ws_id AND s.session_key = u.session_key
-     WHERE u.ws_id = ? AND (? IS NULL OR u.ts >= ?) AND (? IS NULL OR u.ts < ?)
+     WHERE u.ws_id = ? AND ${IN_RANGE}
      GROUP BY e.goal_id, u.session_key, u.basis, ${originColumn}`,
     pp.wsId,
     from,
-    from,
-    to,
     to,
   );
   const rolled = all<Agg>(
@@ -121,7 +123,7 @@ export function spend(pp: PolicyPrincipal, by: SpendBy, from: string | null, to:
       continue;
     }
     if (!visible || !g) {
-      add(bucket("private", "private", "Private goals"), r);
+      add(bucket("private", "private", "Goals you can't see"), r);
       continue;
     }
     if (by === "goal") {
@@ -164,8 +166,8 @@ export function noGoalTeamTotals(ws: string, from: string | null, to: string | n
     `SELECT e.spend_team_id AS team_id, u.basis, ${SUM_COLUMNS}
      FROM v2_usage u JOIN v2_epochs e ON e.ws_id = u.ws_id AND e.session_key = u.session_key AND e.epoch_id = u.epoch_id
      WHERE u.ws_id = ? AND e.goal_id IS NULL AND e.spend_team_id IS NOT NULL
-       AND (? IS NULL OR e.spend_team_id = ?) AND (? IS NULL OR u.ts >= ?) AND (? IS NULL OR u.ts < ?)
-     GROUP BY e.spend_team_id, u.basis`, ws, team, team, from, from, to, to,
+       AND (? IS NULL OR e.spend_team_id = ?) AND ${IN_RANGE}
+     GROUP BY e.spend_team_id, u.basis`, ws, team, team, from, to,
   );
   const rolled = all<TeamAgg>(
     `SELECT pod_id AS team_id, basis, ${NUMS.map((k) => `TOTAL(${k}) AS ${k}`).join(", ")}

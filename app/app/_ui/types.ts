@@ -1,5 +1,6 @@
 // Response shapes the web app reads (see lib/v2/*). Kept here so client components import no server code.
 import type { EpochOrigin } from "@/lib/v2/epoch-origin.mts";
+import type { SessionPlan } from "@/lib/v2/plan-reach";
 
 /** One limit of a goal version (lib/v2/goal-limits.ts). */
 export interface Limit {
@@ -41,6 +42,8 @@ export interface WsDetail {
   can_review_goals: boolean;
   members: { id: string; name: string; email: string; role: "owner" | "member" | "viewer" }[];
   teams: { id: string; name: string; my_role: "lead" | "member" | null; members: { id: string; name: string; role: "lead" | "member" }[] }[];
+  /** For owners: the teams they archived. null when this server can't archive teams yet. */
+  archived_teams: { id: string; name: string; archived_at: string }[] | null;
 }
 
 export interface GoalLabel {
@@ -54,6 +57,9 @@ export interface StopStatus {
   directive_id: string;
   kind: "stop" | "resume";
   created_at: string;
+  /** Who pressed Stop or Resume, and the reason a stop was given; null where Align did not record it. */
+  by: { id: string; name: string } | null;
+  reason: string | null;
   receipts: { state: "received" | "applied" | "enforced"; at: string }[];
 }
 
@@ -73,7 +79,10 @@ export interface MySession {
   ended_reason: "device_signed_out" | "member_removed" | null;
   /** The machine that shared it: its name, whether it signed out of Align, and whether it has this workspace now (W7). */
   device: { id: string; name: string; signed_out: boolean; has_workspace: boolean } | null;
-  current_epoch: { epoch_id: string; goal_id: string | null; starts_at: string; goal: GoalLabel | null; origin: EpochOrigin | null } | null;
+  current_epoch: { epoch_id: string; goal_id: string | null; goal_version_at_start: number | null; starts_at: string; goal: GoalLabel | null; origin: EpochOrigin | null } | null;
+  /** Which version of its goal its agent has in context, and how far the goal's version now got (lib/v2/plan-reach.ts);
+   *  null with no goal, or one this person can't see. */
+  plan: SessionPlan | null;
   last_epoch: { origin: EpochOrigin | null } | null;
   earlier_bindings: { goal: GoalLabel | null; origin: EpochOrigin | null; starts_at: string; ends_at: string }[];
   governing_goal: GoalLabel | null;
@@ -189,7 +198,10 @@ export interface ChangeRequest {
   launch: "pending" | "not_yet" | "launched" | "superseded" | null;
   launch_decided_by: { id: string; name: string } | null;
   launch_decided_at: string | null;
-  condition: { revision: number; text: string; acknowledged_by: { id: string; name: string } | null; acknowledged_at: string | null } | null;
+  /** The latest counter's "Accept if…": who confirmed it is met, and whether it was launched while nobody had. */
+  condition: { revision: number; text: string; acknowledged_by: { id: string; name: string } | null; acknowledged_at: string | null; open_at_launch: boolean } | null;
+  /** State superseded: the version of the goal that came first, who made it and how; null when Align can't tell. */
+  out_of_date: { by: { id: string; name: string }; at: string; version: number; how: "closed" | "proposal" | "targets" | "edit"; status: string } | null;
   expectation: import("@/lib/v2/expectations").ExpectationView | null;
   launch_measures: Goal["measures"];
   evidence_count: number;
@@ -253,6 +265,8 @@ export interface Reallocation {
   rejected_by: { id: string; name: string } | null;
   rejection_reason: string | null;
   waiting_on_me: boolean;
+  /** Out of date: what came first, and on which goal; null when the reader can't see that goal. */
+  out_of_date: (NonNullable<ChangeRequest["out_of_date"]> & { goal: { id: string; title: string } }) | null;
   can: Record<"approve" | "approve_and_launch" | "launch" | "not_yet" | "counter" | "accept_counter" | "reject" | "withdraw", boolean>;
   created_at: string;
   updated_at: string;

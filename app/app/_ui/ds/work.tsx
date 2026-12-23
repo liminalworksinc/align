@@ -12,7 +12,7 @@ import { useRead } from "./read";
 import { useLive, useLiveReload } from "../live";
 import { GoalPresenceLine } from "../home/presence";
 import { StatusPill } from "./status-pill";
-import { when } from "@/lib/v2/when.mts";
+import { ago, when } from "@/lib/v2/when.mts";
 
 // Work (LIM-2472; round 2, founder ruling eaa5cf92: evidence serves a decision). Opened from a decision or a goal, never
 // browsed as a feed: /work?goal=<g>&cr=<id> puts the decision at the top, then its evidence, what Align sent, the
@@ -30,11 +30,6 @@ import { when } from "@/lib/v2/when.mts";
 
 const HARNESS = { "claude-code": "Claude Code", codex: "Codex" } as const;
 const at = when;
-/** "12 min ago", "3 h ago", else the date: how long since something was reported, never "now". */
-const ago = (iso: string) => {
-  const m = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
-  return m < 1 ? "under a minute ago" : m < 60 ? `${m} min ago` : m < 48 * 60 ? `${Math.round(m / 60)} h ago` : at(iso);
-};
 const LINK = "max-sm:inline-flex max-sm:min-h-[44px] max-sm:items-center text-(--accent-text) underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--focus)";
 
 interface Activity {
@@ -77,7 +72,7 @@ function SessionsPanel({ ws, goal }: { ws: string; goal: Goal }) {
   useLiveReload(ws, ["sessions", "presence"], useCallback(() => (ra(), rs()), [ra, rs]));
   const presence = useLive(ws).presence?.find((p) => p.goal_id === goal.id);
   return (
-    <Panel eyebrow="Sessions" title="Shared toward this goal" actions={<Link href={`/app/w/${ws}/sessions`} className={`${LINK} text-[14px]`}>Sessions</Link>}>
+    <Panel eyebrow="Agents" title="Agents that count toward this goal" actions={<Link href={`/app/w/${ws}/sessions`} className={`${LINK} text-[14px]`}>Agents</Link>}>
       {a.loading && <p className="text-[14px] text-(--text-2)">Loading…</p>}
       {a.status !== 0 && <p className="text-[14px] text-(--text-2)">{a.message}</p>}
       {presence && <GoalPresenceLine p={presence} />}
@@ -85,10 +80,10 @@ function SessionsPanel({ ws, goal }: { ws: string; goal: Goal }) {
         <div className="flex flex-col gap-3">
           <p className="flex flex-wrap items-center gap-2 text-[13px] text-(--text-2)">
             <EvidenceLabel kind={EV[d.evidence_class]} size="s" detail="align CLI" />
-            Last {d.window_days} days, from bindings and usage times, never from what agents wrote.
+            Last {d.window_days} days, from the goal each agent counts toward and its usage times, never from what agents wrote.
           </p>
           <dl className="grid grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-[14px]">
-            <Row label="Sessions">
+            <Row label="Agents">
               <span className="font-mono tabular-nums">{d.sessions}</span>
               {d.sessions > 0 && (
                 <span className="text-(--text-2)">
@@ -109,7 +104,7 @@ function SessionsPanel({ ws, goal }: { ws: string; goal: Goal }) {
           </dl>
           {d.detail && d.detail.files.length > 0 && (
             <div>
-              <p className="text-[13px] text-(--text-3)">Files these sessions reported working on</p>
+              <p className="text-[13px] text-(--text-3)">Files these agents reported working on</p>
               <ul className="mt-1 flex flex-col gap-0.5 font-mono text-[12.5px] text-(--text-1)">
                 {d.detail.files.map((f) => (
                   <li key={f} className="[overflow-wrap:anywhere]">
@@ -120,12 +115,12 @@ function SessionsPanel({ ws, goal }: { ws: string; goal: Goal }) {
               {d.detail.files_hidden > 0 && <p className="text-[13px] text-(--text-3)">and {d.detail.files_hidden} more whose paths aren&apos;t shared</p>}
             </div>
           )}
-          {d.sessions === 0 && <EmptyState title="No shared sessions on this goal" body={`Nobody shared a session toward it in the last ${d.window_days} days, so Align has nothing to report here.`} />}
+          {d.sessions === 0 && <EmptyState title="No shared agents on this goal" body={`Nobody shared an agent toward it in the last ${d.window_days} days, so Align has nothing to report here.`} />}
         </div>
       )}
       {mine.length > 0 && (
         <div className="mt-4 border-t border-(--line) pt-3">
-          <p className="mb-2 text-[13px] font-medium text-(--text-2)">Your sessions bound to it</p>
+          <p className="mb-2 text-[13px] font-medium text-(--text-2)">Your agents that count toward it</p>
           <ul className="flex flex-col gap-2">
             {mine.map((x) => (
               <li key={x.session_key} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-(--radius-s) border border-(--line) bg-(--bg-raised) px-3 py-2 text-[14px]">
@@ -134,7 +129,7 @@ function SessionsPanel({ ws, goal }: { ws: string; goal: Goal }) {
                 <span className="text-(--text-3)">· {x.state === "shared" ? "shared" : x.state}</span>
                 {x.agent_stopped && <span className="text-(--st-declined)">· stop requested</span>}
                 {(x.current_epoch as { goal_version_at_start?: number | null } | null)?.goal_version_at_start ? (
-                  <span className="text-[13px] text-(--text-2)">bound when the goal was at v{(x.current_epoch as { goal_version_at_start?: number }).goal_version_at_start}</span>
+                  <span className="text-[13px] text-(--text-2)">counts since the goal was at v{(x.current_epoch as { goal_version_at_start?: number }).goal_version_at_start}</span>
                 ) : null}
                 <span className="text-[13px] text-(--text-3)">since {at(x.started_at)}</span>
               </li>
@@ -205,7 +200,7 @@ function LaunchRows({ ws, goal }: { ws: string; goal: Goal }) {
   if (!cr)
     return (
       <Row label="Launched">
-        <span className="text-(--text-2)">Nothing launched through a change request yet</span>
+        <span className="text-(--text-2)">No proposal has launched here yet</span>
       </Row>
     );
   return (
@@ -226,6 +221,7 @@ function LaunchRows({ ws, goal }: { ws: string; goal: Goal }) {
 
 function AppsPanel({ ws, goal }: { ws: string; goal: Goal }) {
   const apps = useRead<{ apps: App[] }>(`/api/v2/workspaces/${ws}/apps`);
+  useLiveReload(ws, ["home"], apps.reload); // Home lists the apps too, with when each last read the goals
   const list = apps.data?.apps ?? [];
   // The apps read is everyone's for a workspace owner and the reader's own for anyone else, without saying which: the
   // role decides how an empty list is worded. Until the role is known (read failed or still out), the sentence names no
@@ -289,6 +285,7 @@ const newest = (a: ChangeRequest, b: ChangeRequest) => b.updated_at.localeCompar
 /** No goal named: a plain index. Work is opened from a decision or a goal, never browsed as a feed. */
 function WorkIndex({ ws }: { ws: string }) {
   const feed = useRead<{ goals: Goal[] }>(`/api/v2/workspaces/${ws}/goals`);
+  useLiveReload(ws, ["goals"], feed.reload);
   const goals = (feed.data?.goals ?? []).filter((g) => g.status === "active").concat((feed.data?.goals ?? []).filter((g) => g.status !== "active"));
   return (
     <div data-surface="work" data-work-mode="index" className="flex min-w-0 flex-col gap-3">
@@ -374,7 +371,7 @@ export function WorkPanels({ ws, goalId, crId, me = "" }: { ws: string; goalId?:
                     {/* No reported time is an absence, not an agent's report: said in words, with no Agent reported label. */}
                     {goal.allocation.share_7d > 0 ? <span className="tabular-nums">{goal.allocation.share_7d}% of reported agent time, 7 days</span> : <span className="text-(--text-2)">None reported in the last 7 days</span>}
                     {goal.allocation.target_share !== null && <span className="text-(--text-2)"> (target {goal.allocation.target_share}%)</span>}
-                    {goal.allocation.held && <span className="text-(--st-pending)"> · held</span>}
+                    {goal.allocation.held && <span className="text-(--st-pending)"> · on hold</span>}
                   </Row>
                   {goal.allocation.share_7d > 0 && (
                     // The label under the row at full width, so the narrow value column never wraps it.

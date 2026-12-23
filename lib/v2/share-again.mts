@@ -11,7 +11,7 @@ export interface ShareAgainDevice {
 }
 
 /** One part of the sentence: words, the machine's name (`device`, which the Sessions tab wraps anywhere) or the words
- *  the Sessions tab links to the Devices page (`devices_page`). */
+ *  the Agents page links to Your computers (`devices_page`). */
 export type ShareAgainPart = string | { device: string } | { devices_page: string };
 
 /** The sentence as plain text. */
@@ -32,8 +32,8 @@ export function shareAgainWords(d: ShareAgainDevice | null, who: string | null):
     return [
       `${back}${you ? "give" : `${who} gives`} its machine, `,
       { device: d.name },
-      `, this workspace on ${you ? "your" : "their"} `,
-      { devices_page: "Devices page" },
+      ", this workspace under ",
+      { devices_page: "Your computers" },
       ` (Give this device the workspace), then ${you ? "run" : "runs"} ::align share in the session.`,
     ];
   }

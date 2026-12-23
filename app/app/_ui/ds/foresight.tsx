@@ -39,6 +39,7 @@ interface Line {
   text: string;
   compare?: { before: ChangeFields; after: ChangeFields; before_label: string; after_label: string; hidden: { before: number; after: number } };
   detail?: string[];
+  agents?: { names: string[]; more: number };
 }
 interface Foresight {
   quiet: boolean;
@@ -64,7 +65,7 @@ function placesOf(lines: Line[]): string[] {
   return lines.map((l) => `${l.kind}-${(seen[l.kind] = (seen[l.kind] ?? -1) + 1)}`);
 }
 /** Everything a line shows, opened or not: its text, the before and after behind it, and its detail. */
-const whole = (l: Line) => JSON.stringify([l.text, l.compare ?? null, l.detail ?? null]);
+const whole = (l: Line) => JSON.stringify([l.text, l.compare ?? null, l.detail ?? null, l.agents ?? null]);
 
 /** The places whose line is new or reads differently in `next`, and whether the two forecasts differ at all. */
 function diff(prev: Foresight, next: Foresight): { changed: Set<string>; differs: boolean } {
@@ -223,9 +224,7 @@ export function ForesightPanel({ ws, path, choice, body }: { ws: string; path: s
         </p>
       )}
       {now && !ended && (
-        // On a phone the confirmation is a sheet that doesn't scroll: the lines scroll here, so an opened compare never
-        // pushes the other lines or the Confirm button off the screen.
-        <ul data-foresight-lines className="flex min-w-0 flex-col gap-1 max-sm:max-h-[36dvh] max-sm:overflow-y-auto max-sm:overscroll-contain">
+        <ul data-foresight-lines className="flex min-w-0 flex-col gap-1">
           {now.f.quiet && (
             <li data-foresight-line="quiet" className="pl-[18px] text-[14px] text-(--text-1)">
               Nothing changes for agents or spend.
@@ -256,6 +255,17 @@ export function ForesightPanel({ ws, path, choice, body }: { ws: string; path: s
                   <span className="min-w-0">{l.text}</span>
                   {changed && <ChangedTag />}
                 </span>
+              )}
+              {!!l.agents?.names.length && (
+                <ul data-foresight-agents aria-label="The agents that get it" className="mt-0.5 flex min-w-0 flex-col gap-0.5 pl-[18px] text-[13px] text-(--text-2)">
+                  {/* Two sessions of one person in one folder read alike, so the place is part of the key. */}
+                  {l.agents.names.map((name, i) => (
+                    <li key={`${i}:${name}`} className="min-w-0 [overflow-wrap:anywhere]">
+                      {name[0]!.toUpperCase() + name.slice(1)}
+                    </li>
+                  ))}
+                  {l.agents.more > 0 && <li>And {l.agents.more} more</li>}
+                </ul>
               )}
             </li>
           ))}

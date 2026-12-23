@@ -8,7 +8,7 @@ import type { Me } from "../../../_ui/server";
 import { BudgetRequestsTab } from "../spend/budgets";
 import { ReviewDrawer, useReview } from "../review-drawer";
 
-// The workspace Requests tab: the decision desk (every change request this person can read, by what it needs from them).
+// The workspace's Proposals: the decision desk (every change request this person can read, by what it needs from them).
 // A row opens the same review drawer Home uses (?review=<goal>.<id>, with &choice=<choice> from a row's action button).
 export default function Requests({ me, ws }: { me: Me; ws: string }) {
   const [review, setReview] = useReview();
@@ -26,7 +26,8 @@ export default function Requests({ me, ws }: { me: Me; ws: string }) {
   useLiveReload(ws, ["changes", "home"], changedLive);
   return (
     <Shell me={me} ws={ws} tab="Proposals">
-      <h1 className={`${PAGE_H1} mb-5`}>Goal proposals</h1>
+      <h1 tabIndex={-1} className={`${PAGE_H1} mb-2`}>Proposals</h1>
+      <p className="mb-5 max-w-prose text-[15px] text-(--text-2)">A proposal asks to change a goal. Nothing reaches an agent until someone who decides on the goal approves it and it is launched.</p>
       <Desk ws={ws} me={me.id} selectedId={review?.id ?? null} reloadToken={reloadToken} liveToken={liveToken} />
       <BudgetRequestsTab ws={ws} reloadToken={reloadToken} />
       {/* The drawers break words only where needed, so a short label ("Close", "Esc") never splits at 320. */}

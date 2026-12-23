@@ -1,18 +1,23 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import type { GoalPresence, LiveStatus } from "../live";
+import { planSentence, yourAgents } from "@/lib/v2/plan-words.mts";
+import { count } from "@/lib/v2/plural.mts";
 
 // Live presence on a goal (LIM-2503): the shared sessions bound to it now, from lib/v2/live.ts presenceFor (sessions
-// Align heard from in the last 15 minutes). Founder ruling 2026-11-11: everyone's sessions only as counts ("3 agent
-// sessions are working toward this goal now · 1 paused"); the reader's OWN sessions in full, a dot each: filled once
+// Align heard from in the last 15 minutes). Founder ruling 2026-11-11: everyone's sessions only as counts ("3 agents
+// are working toward this goal now · 1 paused"); the reader's OWN sessions in full, a dot each: filled once
 // the session confirmed the newest directive Align sent it (a delivery receipt), hollow while it is sent and not
-// confirmed, two bars when paused. When a new directive reaches one of them its dot is ringed for a moment and the line
-// says what was sent, so a launch is seen arriving where it lands. Viewers get no presence (the server sends none).
+// confirmed, two bars when paused (stopped, or on hold once its computer confirmed the hold on this goal). When a new
+// directive reaches one of them its dot is ringed for a moment and the line says what was sent, so a launch is seen
+// arriving where it lands. After it, which version of the goal the sessions have ("2 have version 5 · 1 still has
+// version 4 and gets version 5 at its next prompt or tool call"), as counts too. Viewers get no presence (the server
+// sends none).
 
 const KIND: Record<string, string> = {
   goal_version: "the new goal version",
   binding_changed: "its new goal",
-  binding_suspended: "a binding change",
+  binding_suspended: "a change to its goal",
   stop: "Stop",
   resume: "Resume",
   request: "a request",
@@ -21,12 +26,16 @@ const KIND: Record<string, string> = {
 };
 const DELIVERY: Record<string, string> = { sent: "sent, not confirmed yet", received: "received", applied: "applied", enforced: "enforced" };
 
+/** Why a session isn't working: its computer confirmed the hold on its goal, or its agent was stopped or its sharing
+ *  paused. */
+const idle = (p: GoalPresence) => (p.on_hold ? "on hold" : "paused");
+
 export function presenceSentence(p: GoalPresence): string {
-  const s = (n: number) => (n === 1 ? "1 agent session" : `${n} agent sessions`);
+  const s = (n: number) => count(n, "agent");
   const yours = p.mine.length ? ` (${p.mine.length === p.working + p.paused ? (p.mine.length === 1 ? "yours" : "all yours") : `${p.mine.length} yours`})` : "";
-  if (p.working && p.paused) return `${s(p.working)} ${p.working === 1 ? "is" : "are"} working toward this goal now · ${p.paused} paused${yours}`;
+  if (p.working && p.paused) return `${s(p.working)} ${p.working === 1 ? "is" : "are"} working toward this goal now · ${p.paused} ${idle(p)}${yours}`;
   if (p.working) return `${s(p.working)} ${p.working === 1 ? "is" : "are"} working toward this goal now${yours}`;
-  return `${s(p.paused)} on this goal ${p.paused === 1 ? "is" : "are"} paused${yours}`;
+  return `${s(p.paused)} on this goal ${p.paused === 1 ? "is" : "are"} ${idle(p)}${yours}`;
 }
 
 /** What changed for the reader's own sessions on this goal since the last picture: a new directive reached some, or
@@ -48,12 +57,14 @@ function news(prev: GoalPresence | undefined, next: GoalPresence): { reached: Se
     if (s.state === "paused" && b.state === "working") paused++;
     if (s.state === "working" && b.state === "paused") resumed++;
   }
+  const yours = (n: number) => yourAgents(n, next.mine.length);
   const parts: string[] = [];
-  for (const [k, n] of kinds) parts.push(`Align sent ${KIND[k] ?? k} to ${n === 1 ? "1 session" : `${n} sessions`}`);
-  if (!kinds.size && reached.size) parts.push(`${reached.size === 1 ? "1 session" : `${reached.size} sessions`} confirmed what Align sent`);
-  if (paused) parts.push(`${paused} paused`);
-  if (resumed) parts.push(`${resumed} resumed`);
-  return { reached, line: parts.length ? `${parts.join(" · ")}.` : null };
+  for (const [k, n] of kinds) parts.push(`Align sent ${KIND[k] ?? k} to ${yours(n)}`);
+  if (!kinds.size && reached.size) parts.push(`${yours(reached.size)} received what Align sent`);
+  if (paused) parts.push(`${yours(paused)} ${next.on_hold ? (paused === 1 ? "is on hold" : "are on hold") : "paused"}`);
+  if (resumed) parts.push(`${yours(resumed)} resumed`);
+  const line = parts.join(" · ");
+  return { reached, line: line ? `${line[0].toUpperCase()}${line.slice(1)}.` : null };
 }
 
 export function GoalPresenceLine({ p }: { p: GoalPresence }) {
@@ -76,8 +87,9 @@ export function GoalPresenceLine({ p }: { p: GoalPresence }) {
         {p.mine.slice(0, 12).map((s) => {
           const confirmed = s.directive && s.directive.delivery !== "sent";
           const ring = flash.reached.has(s.id) ? " al-reach" : "";
+          const has = s.version === null ? "" : `; has version ${s.version}`;
           return s.state === "paused" ? (
-            <span key={`${s.id}:${flash.n}`} data-presence-dot="paused" title={`Paused${s.directive ? `; ${KIND[s.directive.kind] ?? s.directive.kind} ${DELIVERY[s.directive.delivery]}` : ""}`} className={`inline-flex h-2.5 w-2.5 items-center justify-center gap-[2px] rounded-full${ring}`}>
+            <span key={`${s.id}:${flash.n}`} data-presence-dot="paused" title={`${p.on_hold ? "On hold" : "Paused"}${has}${s.directive ? `; ${KIND[s.directive.kind] ?? s.directive.kind} ${DELIVERY[s.directive.delivery]}` : ""}`} className={`inline-flex h-2.5 w-2.5 items-center justify-center gap-[2px] rounded-full${ring}`}>
               <span className="h-2.5 w-[3px] rounded-[1px] bg-(--text-3)" />
               <span className="h-2.5 w-[3px] rounded-[1px] bg-(--text-3)" />
             </span>
@@ -85,7 +97,7 @@ export function GoalPresenceLine({ p }: { p: GoalPresence }) {
             <span
               key={`${s.id}:${flash.n}`}
               data-presence-dot={confirmed ? "confirmed" : "sent"}
-              title={s.directive ? `Working; ${KIND[s.directive.kind] ?? s.directive.kind} ${DELIVERY[s.directive.delivery]}` : "Working; nothing sent to it yet"}
+              title={`Working${has}; ${s.directive ? `${KIND[s.directive.kind] ?? s.directive.kind} ${DELIVERY[s.directive.delivery]}` : "nothing sent to it yet"}`}
               className={`inline-block h-2.5 w-2.5 rounded-full border-[1.5px] border-(--ev-receipt) ${confirmed || !s.directive ? "bg-(--ev-receipt)" : "bg-transparent"}${ring}`}
             />
           );
@@ -93,6 +105,9 @@ export function GoalPresenceLine({ p }: { p: GoalPresence }) {
         {p.mine.length > 12 && <span className="font-mono text-[11px] text-(--text-3)">+{p.mine.length - 12}</span>}
       </span>
       <span data-presence-sentence>{presenceSentence(p)}</span>
+      <span data-presence-plan={p.plan.have === p.working + p.paused ? "all" : "behind"} className={p.plan.have === p.working + p.paused ? "text-(--text-3)" : "text-(--st-pending)"}>
+        {planSentence(p.plan)}
+      </span>
       <span className="font-mono text-[11px] text-(--text-3)" aria-live="polite" data-presence-news>
         {flash.line}
       </span>
@@ -100,14 +115,14 @@ export function GoalPresenceLine({ p }: { p: GoalPresence }) {
   );
 }
 
-/** A small mark for the page header: whether this page updates by itself. */
+/** A small mark whether this page updates by itself: in Home's header, and in the frame of any page that doesn't. */
 export function LiveMark({ status }: { status: LiveStatus }) {
   const word = status === "live" ? "Live" : status === "reconnecting" ? "Reconnecting" : status === "connecting" ? "Connecting" : "Updates when you act or reload";
   const tip =
     status === "live"
       ? "Changes others make here show up within about a second."
       : status === "off"
-        ? "Live updates aren't reaching this tab, so it reads when you act or reload, and Since you last looked checks once a minute."
+        ? "Live updates aren't reaching this tab, so it reads when you act or reload."
         : "Live updates will resume in a moment.";
   return (
     <span className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.1em] text-(--text-3)" title={tip} data-live-status={status}>

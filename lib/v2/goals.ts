@@ -8,7 +8,7 @@ import { authorize, canBind, canReadGoal, type GoalObject, type PolicyPrincipal,
 import { goalVersionDirective } from "./directives";
 import { event } from "./events";
 import { limitsIn, limitsOf, type Limit } from "./goal-limits";
-import { memberName, memberPrincipal, need } from "./workspaces";
+import { memberName, memberPrincipal, need, openTeam } from "./workspaces";
 import { effectiveSet } from "./approval";
 import { personName } from "./retention";
 import { expireOpenRequests, releaseHold } from "./requests";
@@ -260,7 +260,7 @@ function measuresIn(v: unknown, prev: Measure[], ws: string, configurableGoal?: 
     const label = `Measure ${out.length + 1}`;
     const text = source ? str({ [label]: b.text }, label, 300) : str(b, "text", 300);
     if (JSON.stringify(source) !== JSON.stringify(before)) {
-      if (!configurableGoal) throw badRequest("Only the goal owner can change a reading source in the goal editor.");
+      if (!configurableGoal) throw badRequest("Only the goal's owner can change where a measure's value comes from, in the goal's form.");
       if (source?.kind === "command" && !commandReader(ws, source.device_id, configurableGoal))
         throw badRequest("Machine ID must belong to a paired machine whose operator can read this goal and submit readings.");
     }
@@ -517,7 +517,7 @@ export async function createGoal(pp: PolicyPrincipal, b: Body): Promise<Goal> {
     if (podId) throw badRequest("A company goal has no team");
     if (visibility !== "workspace") throw badRequest("A company goal is visible to the whole workspace");
   }
-  if (podId && !get("SELECT 1 AS x FROM v2_pods WHERE ws_id = ? AND id = ?", pp.wsId, podId)) throw notFound();
+  if (podId) openTeam(pp.wsId, podId);
   if (visibility === "pod" && !podId) throw badRequest("A team goal needs a team");
   need(pp, "goal.create", { kind: "goal_draft", podId });
   if (level === "company" && pp.wsRole !== "owner") throw forbidden("owner_only", "Only a workspace owner can create a company goal.");
@@ -532,6 +532,7 @@ export async function createGoal(pp: PolicyPrincipal, b: Body): Promise<Goal> {
   if (count >= 1000) throw conflict("too_many_goals", "This workspace has the maximum number of goals.");
   const id = await tx(() => {
     const actor = memberPrincipal(pp.wsId, pp.userId);
+    if (podId) openTeam(pp.wsId, podId);
     need(actor, "goal.create", { kind: "goal_draft", podId });
     if (level === "company" && actor.wsRole !== "owner") throw forbidden("owner_only", "Only a workspace owner can create a company goal.");
     const currentCount = get<{ n: number }>("SELECT COUNT(*) AS n FROM v2_goals WHERE ws_id = ?", pp.wsId)?.n ?? 0;
@@ -616,6 +617,22 @@ export function writeGoalVersion(g: GoalRow, content: GoalContent, actorId: stri
   return next;
 }
 
+export interface VersionOrigin {
+  by: { id: string; name: string };
+  at: string;
+  version: number;
+  how: "closed" | "proposal" | "targets" | "edit";
+  status: string;
+}
+/** Who made a version of a goal, and how: by closing it, launching a proposal or a target change, or saving it. */
+export function versionOrigin(wsId: string, goalId: string, v: { version: number; status: string; created_by: string; created_at: string }): VersionOrigin {
+  // A launched version's author is whoever approved it; the launch says who launched it.
+  const proposal = get<{ launch_by: string | null }>("SELECT launch_by FROM v2_change_requests WHERE ws_id = ? AND goal_id = ? AND version = ? AND launch = 'launched'", wsId, goalId, v.version);
+  const targets = proposal ? undefined : get<{ launch_by: string | null }>("SELECT launch_by FROM v2_reallocations WHERE ws_id = ? AND launch = 'launched' AND launch_at = ?", wsId, v.created_at);
+  const by = proposal?.launch_by ?? targets?.launch_by ?? v.created_by;
+  return { by: { id: by, name: memberName(by) }, at: v.created_at, version: v.version, how: v.status !== "active" ? "closed" : proposal ? "proposal" : targets ? "targets" : "edit", status: v.status };
+}
+
 /** A goal that is achieved or dropped takes no more change requests: every pending or countered one on it is
  *  superseded (lib/v2/changes.ts reads the result), audited with the person whose action changed the status. */
 function supersedeOpenRequests(wsId: string, goalId: string, actorId: string, at: string) {
@@ -650,6 +667,21 @@ export async function newGoalVersion(pp: PolicyPrincipal, goalId: string, b: Bod
     writeGoalVersion(g, next, pp.userId, nowIso());
   });
   return serializeGoal(pp, goalRow(pp.wsId, goalId)!);
+}
+
+/** Two stored versions of a goal, each with everything a version holds: what the Dependencies page compares. A
+ *  dependency the reader can't see is counted, never named, and where a measure's value comes from stays with those who
+ *  may edit the goal, as in the goal read. */
+export function compareVersions(pp: PolicyPrincipal, goalId: string, from: number, to: number) {
+  const g = visibleGoal(pp, goalId);
+  const side = (version: number) => {
+    const c = versionContentOf(pp.wsId, g.id, version);
+    if (!c) throw notFound();
+    const hidden = new Set(unreadableGoals(pp, c.depends_on));
+    return { hidden: hidden.size, content: { ...c, measures: c.measures.map(({ id, text, target }) => ({ id, text, target })), depends_on: c.depends_on.filter((d) => !hidden.has(d)) } };
+  };
+  const [before, after] = [side(from), side(to)];
+  return { before: before.content, after: after.content, hidden: { before: before.hidden, after: after.hidden } };
 }
 
 export function goalDetail(pp: PolicyPrincipal, goalId: string) {

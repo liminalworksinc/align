@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // Align local quickstart launcher (Node.js 24+, no packages needed to start it).
-// Ensures root dependencies and packages/align-agent/dist/cli.js are ready,
-// starts Align in local mode, waits for /api/v2/health, extracts the one-time
-// sign-in URL from <data>/v2/sign-in.txt, and opens the prefilled sign-in page.
+// Installs the web app's packages and builds it when needed, starts Align in
+// local mode, waits for /api/v2/health, extracts the one-time sign-in URL from
+// <data>/v2/sign-in.txt, and opens the prefilled sign-in page.
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,11 +18,20 @@ const MIN_NODE_MAJOR = 24;
 const DEFAULT_PORT = 3100;
 const DEFAULT_EMAIL = "owner@align.localhost";
 const HEALTH_TIMEOUT_MS = 90_000;
+/** How long the server gets to finish what it is doing once it is asked to stop. */
+const STOP_TIMEOUT_MS = 2_000;
 const SIGN_IN_NEXT = "/app?sample=1";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const AGENT_DIR = path.join(ROOT, "packages", "align-agent");
-const AGENT_CLI = path.join(AGENT_DIR, "dist", "cli.js");
+/** What the web app's build reads. */
+const BUILD_INPUTS = ["app", "lib", "public", "docs/trust", "docs/RETENTION.md", "instrumentation.ts", "next.config.ts", "package.json", "package-lock.json", "proxy.ts", "tsconfig.json"];
+/** Written after a build finishes: the fingerprint of the code it was made from. A build starts by clearing `.next`, so
+ *  one that was interrupted leaves none. */
+const BUILD_MARK = path.join(ROOT, ".next", "align-build");
+/** Next.js writes this at the end of a build and doesn't start without it; the installer removes it after an update. */
+const BUILD_ID = path.join(ROOT, ".next", "BUILD_ID");
+/** npm writes this list last, so without it an installation was cut short. */
+const INSTALLED = path.join(ROOT, "node_modules", ".package-lock.json");
 
 function printHelp() {
   console.log(`Align Quickstart - start Align locally and open a prefilled sign-in link.
@@ -33,8 +43,8 @@ Usage:
 Options:
   --port <port>   Port to bind on 127.0.0.1 (default: PORT env or ${DEFAULT_PORT})
   --email <addr>  Local owner email (default: ALIGN_LOCAL_OWNER_EMAIL or ${DEFAULT_EMAIL})
-  --prod          Run production server (next start) instead of next dev
   --no-open       Do not open the sign-in URL in a browser automatically
+  --dev           For contributors: run the development server, which shows your edits at once
   -h, --help      Show this help message and exit
 
 Environment overrides:
@@ -45,7 +55,7 @@ function parseArgs(argv) {
   let portRaw = process.env.PORT || String(DEFAULT_PORT);
   let email = (process.env.ALIGN_LOCAL_OWNER_EMAIL || DEFAULT_EMAIL).trim().toLowerCase();
   let noOpen = process.env.ALIGN_NO_BROWSER === "1";
-  let prod = false;
+  let dev = false;
   let help = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -54,8 +64,10 @@ function parseArgs(argv) {
       help = true;
     } else if (arg === "--no-open" || arg === "--no-browser") {
       noOpen = true;
+    } else if (arg === "--dev") {
+      dev = true;
     } else if (arg === "--prod") {
-      prod = true;
+      dev = false; // the default now, and still accepted
     } else if (arg === "--port") {
       if (i + 1 >= argv.length) {
         console.error("quickstart: missing value for --port");
@@ -87,7 +99,7 @@ function parseArgs(argv) {
     console.error(`quickstart: invalid email "${email}"`);
     process.exit(2);
   }
-  return { port, email, noOpen, prod, help };
+  return { port, email, noOpen, dev, help };
 }
 
 function checkNodeVersion() {
@@ -99,15 +111,17 @@ function checkNodeVersion() {
   }
 }
 
-function runSyncOrExit(cmd, args, cwd, label) {
+/** Run a command to its end, or stop here. `quiet`: its output is shown only when it fails. */
+function runSyncOrExit(cmd, args, label, { quiet = false } = {}) {
   console.log(`==> ${label}`);
-  const res = spawnSync(cmd, args, { cwd, stdio: "inherit" });
+  const res = spawnSync(cmd, args, { cwd: ROOT, stdio: quiet ? ["inherit", "pipe", "pipe"] : "inherit", maxBuffer: Infinity });
   if (res.error) {
     console.error(`quickstart: failed to run ${cmd}: ${res.error.message}`);
     process.exit(1);
   }
   if (res.status !== 0) {
-    console.error(`quickstart: ${label} failed with exit code ${res.status ?? 1}`);
+    if (quiet) process.stderr.write(Buffer.concat([res.stdout, res.stderr]));
+    console.error(`quickstart: ${cmd} ${args.join(" ")} failed with exit code ${res.status ?? 1}`);
     process.exit(res.status ?? 1);
   }
 }
@@ -116,24 +130,37 @@ function npmCommand() {
   return process.platform === "win32" ? "npm.cmd" : "npm";
 }
 
-function ensureBuilt(prod) {
-  const npm = npmCommand();
-  if (!existsSync(path.join(ROOT, "node_modules"))) {
-    runSyncOrExit(npm, ["ci"], ROOT, "Installing root dependencies (npm ci)");
-  }
-  if (!existsSync(AGENT_CLI)) {
-    if (!existsSync(path.join(AGENT_DIR, "node_modules"))) {
-      runSyncOrExit(npm, ["ci"], AGENT_DIR, "Installing align CLI dependencies");
+function ensureInstalled() {
+  if (existsSync(INSTALLED)) return;
+  runSyncOrExit(npmCommand(), ["ci"], "Installing the web app's packages (npm ci)");
+}
+
+/** A fingerprint of the files in BUILD_INPUTS: their names and contents. Hidden files (.DS_Store) are left out. */
+function codeFingerprint() {
+  const hash = createHash("sha256");
+  const add = (rel) => {
+    const file = path.join(ROOT, rel);
+    const st = statSync(file, { throwIfNoEntry: false });
+    if (st?.isDirectory()) {
+      for (const name of readdirSync(file).sort()) if (!name.startsWith(".")) add(path.join(rel, name));
+    } else if (st) {
+      hash.update(JSON.stringify([rel, createHash("sha256").update(readFileSync(file)).digest("hex")]));
     }
-    runSyncOrExit(npm, ["run", "build"], AGENT_DIR, "Building packages/align-agent/dist/cli.js");
-    if (!existsSync(AGENT_CLI)) {
-      console.error(`quickstart: expected ${AGENT_CLI} after build, but it was not found.`);
-      process.exit(1);
-    }
-  }
-  if (prod && !existsSync(path.join(ROOT, ".next", "BUILD_ID"))) {
-    runSyncOrExit(npm, ["run", "build"], ROOT, "Building Next.js production bundle (npm run build)");
-  }
+  };
+  for (const rel of BUILD_INPUTS) add(rel);
+  return hash.digest("hex");
+}
+
+/** The fingerprint of the code the build here was made from, or null without a finished build. */
+const builtFrom = () => (existsSync(BUILD_MARK) ? readFileSync(BUILD_MARK, "utf8") : null);
+
+/** Build the web app, unless the build here was made from this very code. */
+function ensureBuilt() {
+  const code = codeFingerprint();
+  if (existsSync(BUILD_ID) && builtFrom() === code) return;
+  rmSync(BUILD_MARK, { force: true });
+  runSyncOrExit(npmCommand(), ["run", "build"], "Building the web app. This takes about a minute, or a few on a busy computer, once after each install or update.", { quiet: true });
+  writeFileSync(BUILD_MARK, code);
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -167,6 +194,13 @@ function dataDirPath() {
   const configured = process.env.ALIGN_DATA_DIR;
   if (!configured) return path.join(ROOT, "data");
   return path.isAbsolute(configured) ? configured : path.resolve(ROOT, configured);
+}
+
+/** A server that was killed can't remove its pid file (lib/startup.ts). Left there, it would stop the next start once
+ *  another process has that number. */
+function removePidFile(pid) {
+  const file = path.join(dataDirPath(), ".pid");
+  if (existsSync(file) && readFileSync(file, "utf8").trim() === String(pid)) rmSync(file, { force: true });
 }
 
 function signInFilePath() {
@@ -269,15 +303,19 @@ function shouldAutoOpen(noOpen) {
   return Boolean(process.stdout.isTTY);
 }
 
-function printSummary({ base, port, signInUrl, opened, alreadyRunning }) {
+function printSummary({ base, signInUrl, opened, alreadyRunning, outdated }) {
   console.log("");
   console.log(alreadyRunning ? `Align is already running at ${base}` : `Align is running locally at ${base}`);
+  if (outdated) console.log("Align was updated after this one was started. To use the new version, press Ctrl+C where it runs, then start it again.");
   console.log("");
   console.log(`  Web app:      ${base}`);
   console.log(`  Sign-in URL:  ${signInUrl}`);
-  console.log(`  Pair CLI:     align login --server http://127.0.0.1:${port} && align install`);
-  console.log(`  Then share a folder's new sessions toward a goal, or your agent gets nothing from Align:`);
-  console.log(`                align goals && align share --dir --goal "<goal title>"`);
+  console.log("");
+  console.log("To connect your coding agents, in another terminal:");
+  console.log(`  align login --server ${base} && align install`);
+  console.log("Then, in a project's folder (until this is done, your agents get nothing from Align):");
+  console.log(`  align share --dir --workspace "<workspace>" --goal "<goal title>"`);
+  console.log("Once you are signed in, Home shows these lines filled in with your workspace and goal.");
   console.log("");
   if (opened) {
     console.log("Opened the prefilled sign-in link in your browser. Click Sign in to enter Align.");
@@ -298,14 +336,15 @@ async function main() {
   }
 
   checkNodeVersion();
-  ensureBuilt(opts.prod);
 
   const base = `http://127.0.0.1:${opts.port}`;
 
   if (await isAlignHealthy(base)) {
     const signInUrl = await resolveSignInUrl(base, opts.email, Date.now());
     const opened = shouldAutoOpen(opts.noOpen) ? openBrowser(signInUrl) : false;
-    printSummary({ base, port: opts.port, signInUrl, opened, alreadyRunning: true });
+    // The development server shows changed code by itself.
+    const outdated = !opts.dev && builtFrom() !== null && builtFrom() !== codeFingerprint();
+    printSummary({ base, signInUrl, opened, alreadyRunning: true, outdated });
     return;
   }
 
@@ -315,11 +354,14 @@ async function main() {
     process.exit(1);
   }
 
+  ensureInstalled();
+  if (!opts.dev) ensureBuilt();
+
   const nextBin = path.join(ROOT, "node_modules", ".bin", process.platform === "win32" ? "next.cmd" : "next");
-  const mode = opts.prod ? "start" : "dev";
+  const mode = opts.dev ? "dev" : "start";
   const bootStartMs = Date.now();
 
-  console.log(`==> Starting Align local server (${mode}) on ${base}`);
+  console.log(`==> Starting Align${opts.dev ? " (development server)" : ""} on ${base}`);
   const server = spawn(nextBin, [mode, "-H", "127.0.0.1", "-p", String(opts.port)], {
     cwd: ROOT,
     env: { ...process.env, PORT: String(opts.port) },
@@ -328,24 +370,35 @@ async function main() {
 
   let exited = false;
   let exitCode = 0;
-  server.on("exit", (code, signal) => {
-    exited = true;
-    exitCode = signal ? 1 : (code ?? 0);
+  const ended = new Promise((resolve) => {
+    server.on("exit", (code, signal) => {
+      exited = true;
+      exitCode = signal ? 1 : (code ?? 0);
+      if (signal) removePidFile(server.pid);
+      resolve();
+    });
   });
 
-  const forwardSignal = (sig) => {
-    if (!exited) {
-      try {
-        server.kill(sig);
-      } catch {}
-    }
+  // Next.js waits for every open connection before it ends, and an open workspace page keeps one for its live updates:
+  // the server gets a moment for the rest, then it is ended. The development server closes them itself.
+  let stopping = false;
+  const stop = (sig) => {
+    if (stopping || exited) return;
+    stopping = true;
+    server.kill(sig);
+    if (!opts.dev) setTimeout(() => server.kill("SIGKILL"), STOP_TIMEOUT_MS);
   };
-  process.on("SIGINT", () => forwardSignal("SIGINT"));
-  process.on("SIGTERM", () => forwardSignal("SIGTERM"));
+  // One Ctrl+C can arrive twice: from the terminal and from npm, which passes it on.
+  let asked = false;
+  for (const sig of ["SIGINT", "SIGTERM"])
+    process.on(sig, () => {
+      asked = true;
+      stop(sig);
+    });
 
   const deadline = Date.now() + HEALTH_TIMEOUT_MS;
   let ready = false;
-  while (Date.now() < deadline && !exited) {
+  while (Date.now() < deadline && !exited && !stopping) {
     if (await isAlignHealthy(base)) {
       ready = true;
       break;
@@ -353,23 +406,18 @@ async function main() {
     await sleep(500);
   }
 
-  if (!ready) {
-    if (!exited) {
-      console.error(`quickstart: Align did not become healthy at ${base}/api/v2/health within ${HEALTH_TIMEOUT_MS / 1000}s.`);
-      forwardSignal("SIGTERM");
-    }
-    process.exit(exitCode || 1);
+  if (!ready && !exited && !stopping) {
+    console.error(`quickstart: Align did not become healthy at ${base}/api/v2/health within ${HEALTH_TIMEOUT_MS / 1000}s.`);
+    stop("SIGTERM");
+  }
+  if (ready && !stopping) {
+    const signInUrl = await resolveSignInUrl(base, opts.email, bootStartMs);
+    const opened = shouldAutoOpen(opts.noOpen) ? openBrowser(signInUrl) : false;
+    printSummary({ base, signInUrl, opened, alreadyRunning: false });
   }
 
-  const signInUrl = await resolveSignInUrl(base, opts.email, bootStartMs);
-  const opened = shouldAutoOpen(opts.noOpen) ? openBrowser(signInUrl) : false;
-  printSummary({ base, port: opts.port, signInUrl, opened, alreadyRunning: false });
-
-  await new Promise((resolve) => {
-    if (exited) return resolve();
-    server.once("exit", resolve);
-  });
-  process.exit(exitCode);
+  await ended;
+  process.exit(asked ? 0 : exitCode || (ready ? 0 : 1));
 }
 
 main().catch((err) => {

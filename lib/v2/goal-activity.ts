@@ -4,6 +4,7 @@ import { visibleGoals, visibleGoal, type GoalRow } from "./goals";
 import { activityEvidence, type EvidenceClass } from "./home-core.mts";
 import { nowIso } from "./ids";
 import type { PolicyPrincipal } from "./policy";
+import { isSample } from "./sample-data";
 import { released } from "./transfer-release";
 
 // Agent activity toward a goal (PORT-003), over the last 14 days: derived from bindings (epochs), usage times and work
@@ -22,7 +23,9 @@ export type HarnessCounts = Record<CanonicalHarness, number>;
 export interface GoalActivity {
   /** Distinct sessions with an epoch bound to (or governed by) the goal that overlaps the window. */
   sessions: number;
-  /** Of those: shared, agent not stopped, and active (usage or epoch start) in the last 90 minutes. */
+  /** The sample workspace's agents on the goal. No agent runs behind them, so nothing else here counts them. */
+  samples: number;
+  /** Of the sessions: shared, agent not stopped, and active (usage or epoch start) in the last 90 minutes. */
   active_now: number;
   by_harness: HarnessCounts;
   /** The latest usage, epoch start or work signal on the goal, or null. */
@@ -151,7 +154,8 @@ function filesOf(rows: Touched[]): { files: string[]; files_hidden: number; file
 const windowStart = (now: number) => new Date(now - ACTIVITY_WINDOW_DAYS * DAY_MS).toISOString();
 
 function activityOf(pp: PolicyPrincipal, g: GoalRow, rows: GoalRows, now: number): GoalActivity {
-  const lines = rows.lines.get(g.id) ?? [];
+  const here = rows.lines.get(g.id) ?? [];
+  const lines = here.filter((s) => !isSample(s.session_key));
   const lastOf = rows.last.get(g.id) ?? new Map<string, string>();
   const by_harness: HarnessCounts = { "claude-code": 0, codex: 0, antigravity: 0, cursor: 0, "gemini-cli": 0, opencode: 0 };
   let active_now = 0;
@@ -165,9 +169,9 @@ function activityOf(pp: PolicyPrincipal, g: GoalRow, rows: GoalRows, now: number
     if (s.user_id === pp.userId) mine.push({ session_key: s.session_key, harness: s.harness, state: s.state, last_activity_at: last });
   }
   let last_activity_at = rows.signal.get(g.id) ?? null;
-  for (const t of lastOf.values()) last_activity_at = latest(last_activity_at, t);
+  for (const [key, t] of lastOf) if (!isSample(key)) last_activity_at = latest(last_activity_at, t);
   const detail = seesActivityDetail(pp, g) ? { ...filesOf(rows.touched.get(g.id) ?? []), mine } : null;
-  return { sessions: lines.length, active_now, by_harness, last_activity_at, evidence_class: activityEvidence({ sessions: lines.length, last_activity_at }), detail };
+  return { sessions: lines.length, samples: here.length - lines.length, active_now, by_harness, last_activity_at, evidence_class: activityEvidence({ sessions: lines.length, last_activity_at }), detail };
 }
 
 /** One goal's activity for a reader of the goal (404 V2Error when they can't read it). */

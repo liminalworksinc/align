@@ -25,7 +25,7 @@ export const CHECK = /^[^\p{C}\r\n]{1,120}$/u;
 
 export function parseMeasureSource(value: unknown): MeasureSource | undefined {
   if (value === null || value === undefined) return undefined;
-  if (typeof value !== "object" || Array.isArray(value)) throw badRequest("Choose a reading source.");
+  if (typeof value !== "object" || Array.isArray(value)) throw badRequest("Choose where the value comes from.");
   const b = value as Body;
   const days = b.stale_after_days;
   if (days !== undefined && (typeof days !== "number" || !Number.isInteger(days) || days < 1 || days > 366))
@@ -51,7 +51,7 @@ export function parseMeasureSource(value: unknown): MeasureSource | undefined {
       throw badRequest("Arguments must contain at most 20 entries, each up to 300 characters.");
     return { kind: "command", device_id: b.device_id, executable: b.executable, args: b.args, ...freshness };
   }
-  throw badRequest("Choose a reading source.");
+  throw badRequest("Choose where the value comes from.");
 }
 
 export function commandReader(ws: string, deviceId: string, goal: GoalObject) {

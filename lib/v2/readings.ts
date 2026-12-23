@@ -155,10 +155,10 @@ function decimalReading(value: unknown): string | null {
  *  says so, because the job that holds the secret is the team's and has to be given a new one. */
 export function requireReadingCredential(secret: string, ws: string) {
   const credential = readingCredential(secret);
-  if (!credential) throw new V2Error(401, "invalid_token", "Use an active CI reading credential.");
+  if (!credential) throw new V2Error(401, "invalid_token", "Use an active key for builds.");
   if (credential.ws_id !== ws || !get("SELECT 1 FROM v2_workspaces WHERE id = ? AND deleted_at IS NULL", ws)) throw notFound();
   if (!isOwnerNow(ws, credential.created_by)) {
-    throw new V2Error(403, "credential_inactive", "This CI reading credential stopped working because the person who created it is no longer an owner of the workspace. An owner can create a new one on the Apps page.");
+    throw new V2Error(403, "credential_inactive", "This key for builds stopped working because the person who created it is no longer an owner of the workspace. An owner can create a new one on the Apps page.");
   }
   return credential;
 }

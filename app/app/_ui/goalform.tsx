@@ -20,8 +20,10 @@ export const anchorsDraft = (g?: Goal): AnchorDraft => ({
   issues: g?.anchors.issues.join("\n") ?? "",
 });
 
-const missingMeasureLabel = (m: MeasureDraft) => !!m.source && isBlankText(m.text);
-export const hasUnlabelledSource = (measures: MeasureDraft[]) => measures.some(missingMeasureLabel);
+/** A target or a value source with no words for what it measures. */
+export const missingMeasureLabel = (m: MeasureDraft) => isBlankText(m.text) && (!!m.source || !isBlankText(m.target));
+/** Nothing was sent: the focus goes to the first field that says why. */
+export const focusFirstError = (form: HTMLFormElement) => requestAnimationFrame(() => form.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus());
 
 /** Blank optional rows are omitted. Keep an automated source attached to its measure for server validation. */
 export const measuresOut = (m: MeasureDraft[], configureSource = false) =>
@@ -30,25 +32,25 @@ export const measuresOut = (m: MeasureDraft[], configureSource = false) =>
   }));
 export const anchorsOut = (a: AnchorDraft) => ({ repos: listOf(a.repos), branch_patterns: listOf(a.branch_patterns), issues: listOf(a.issues) });
 
-/** `keepOne`: the New goal form never offers to remove its only measure row (founder ruling, PR 68 pass 1 item 19). */
-export function MeasuresEditor({ value, onChange, keepOne = false, configureSource = false, showLabelErrors = false, liveMeasures }: {
-  value: MeasureDraft[]; onChange: (v: MeasureDraft[]) => void; keepOne?: boolean; configureSource?: boolean; showLabelErrors?: boolean;
+/** `from`: the first measure to show. The New goal form asks for the first one itself and lists the others under More. */
+export function MeasuresEditor({ value, onChange, from = 0, configureSource = false, showLabelErrors = false, liveMeasures }: {
+  value: MeasureDraft[]; onChange: (v: MeasureDraft[]) => void; from?: number; configureSource?: boolean; showLabelErrors?: boolean;
   liveMeasures?: Goal["measures"];
 }) {
-  const removable = !keepOne || value.length > 1;
   const errorId = useId();
   return (
     <div className="mb-3">
-      <span className="mb-1 block text-[14px] text-(--text-2)">Measures</span>
-      {value.some((m) => !isBlankText(m.text) && (!m.id || (liveMeasures && !liveMeasures.some(({ id }) => id === m.id)))) && (
+      <span className="mb-1 block text-[14px] text-(--text-2)">{from ? "More measures" : "Measures"}</span>
+      {value.some((m, i) => i >= from && !isBlankText(m.text) && (!m.id || (liveMeasures && !liveMeasures.some(({ id }) => id === m.id)))) && (
         <p className="mb-2 text-[14px] text-(--text-2)">
           {liveMeasures ? "New measures become available after launch." :
-            "Reading unknown for new measures. Add a dated reading on the goal page after saving."}
+            "A new measure has no value yet. Add one on the goal's page after saving."}
         </p>
       )}
       {value.map((m, i) => {
+        if (i < from) return null;
         const label = `Measure ${i + 1}`;
-        const error = configureSource && showLabelErrors && missingMeasureLabel(m);
+        const error = showLabelErrors && missingMeasureLabel(m);
         return (
           // Below 640px (sm) the measure takes its own line and the target and Remove share the next, so the row fits a
           // 320px phone (the measure never collapses, nothing scrolls sideways).
@@ -59,30 +61,26 @@ export function MeasuresEditor({ value, onChange, keepOne = false, configureSour
               {error && <p id={`${errorId}-${i}`} role="alert" className="mt-1 text-[14px] text-red-700">Enter a label for {label}.</p>}
             </div>
             <Input aria-label={`Target ${i + 1}`} placeholder="Target (optional)" value={m.target} maxLength={100} onChange={(e) => onChange(value.map((x, j) => (j === i ? { ...x, target: e.target.value } : x)))} />
-            {removable ? (
-              <Btn kind="secondary" onClick={() => onChange(value.filter((_, j) => j !== i))}>
-                Remove
-              </Btn>
-            ) : (
-              <span aria-hidden />
-            )}
+            <Btn kind="secondary" onClick={() => onChange(value.filter((_, j) => j !== i))}>
+              Remove
+            </Btn>
             {configureSource && <MeasureSourceFields source={m.source} onChange={(source) => onChange(value.map((x, j) => j === i ? { ...x, source } : x))} />}
           </div>
         );
       })}
       {value.length < 10 && (
         <Btn kind="secondary" onClick={() => onChange([...value, { text: "", target: "" }])}>
-          Add a measure
+          {from ? "Add another measure" : "Add a measure"}
         </Btn>
       )}
     </div>
   );
 }
 
-function MeasureSourceFields({ source, onChange }: { source?: MeasureSource | null; onChange: (value: MeasureSource | null) => void }) {
+export function MeasureSourceFields({ source, onChange, label = "Where the value comes from" }: { source?: MeasureSource | null; onChange: (value: MeasureSource | null) => void; label?: string }) {
   return (
     <div className="col-span-full min-w-0">
-      <Field label="Reading source">
+      <Field label={label}>
         <Select value={source?.kind ?? "self"} onChange={(e) => {
           const kind = e.target.value;
           onChange(kind === "ci" ? { kind, repository: "", branch: "", check: "" }
@@ -94,7 +92,7 @@ function MeasureSourceFields({ source, onChange }: { source?: MeasureSource | nu
         </Select>
       </Field>
       {source && (
-        <Field label="Stale after (days, optional)">
+        <Field label="Too old after (days, optional)">
           <Input type="number" min={1} max={366} step={1} value={source.stale_after_days ?? ""}
             onChange={(e) => onChange({ ...source, stale_after_days: e.target.value === "" ? undefined : Number(e.target.value) })} />
         </Field>
@@ -124,12 +122,14 @@ function MeasureSourceFields({ source, onChange }: { source?: MeasureSource | nu
   );
 }
 
-export function AnchorsEditor({ value, onChange }: { value: AnchorDraft; onChange: (v: AnchorDraft) => void }) {
+/** Repositories and folders. `open`: shown opened, where the form around it is folded already. */
+export function AnchorsEditor({ value, onChange, open }: { value: AnchorDraft; onChange: (v: AnchorDraft) => void; open?: boolean }) {
   return (
-    <details className="mb-3">
-      <summary className="cursor-pointer text-[14px] text-(--text-2)">Anchors (matched on your machine only, to suggest this goal for a session)</summary>
+    <details className="mb-3" open={open}>
+      <summary className="cursor-pointer text-[14px] text-(--text-2) max-sm:min-h-[44px] max-sm:py-2">Repositories and folders (only for goals with code)</summary>
+      <p className="mt-1 text-[13px] text-(--text-3)">Matched on your own computer only, to suggest this goal for an agent that works there.</p>
       <div className="mt-2 grid gap-2 sm:grid-cols-3">
-        <Field label="Repos (one per line)">
+        <Field label="Repositories or folders (one per line)">
           <TextArea rows={3} value={value.repos} onChange={(e) => onChange({ ...value, repos: e.target.value })} />
         </Field>
         <Field label="Branch patterns">
@@ -155,7 +155,7 @@ export function TargetShareField({ value, onChange, taken }: { value: string; on
   return (
     <Field
       label="Target share of agent time (%)"
-      hint={`Optional. Other active goals you can see already take ${taken}%, so up to ${Math.max(0, 100 - taken)}% is left (goals you can't see count too). Steering compares this with the share shared agent sessions actually spend on the goal.`}
+      hint={`Optional. ${taken ? `Other active goals you can see already take ${taken}%, so up to ${Math.max(0, 100 - taken)}% is left (goals you can't see count too). ` : ""}Align compares this with the share of time your shared agents spend on the goal.`}
     >
       <Input type="number" min={0} max={100} step={1} inputMode="numeric" aria-label="Target share of agent time" value={value} onChange={(e) => onChange(e.target.value)} aria-invalid={value.trim() !== "" && (!Number.isInteger(n) || n < 0 || n > 100)} />
     </Field>

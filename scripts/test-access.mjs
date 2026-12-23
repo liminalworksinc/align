@@ -2,11 +2,13 @@
 // What ends when a person's access does, against the real migrations, Better Auth and the server's own code, in this
 // process (no build, no port): invites, device pairings, authorization codes and CI reading credentials after a removal,
 // a demotion, an account deletion and signing out everywhere; the Better Auth routes that are served; the shape of
-// display names; what a directive names to its reader; and that sharing choices and deleted findings do not come back. All accounts, devices and tokens are test data.
+// display names; what a directive names to its reader; that sharing choices and deleted findings do not come back; that
+// holds and stops reach every computer after the database is restored from an older copy; and what a server without its
+// data says. All accounts, devices and tokens are test data.
 // Usage: node --test scripts/test-access.mjs
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createRequire, registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -55,10 +57,14 @@ const activity = await import("../lib/v2/activity.ts");
 const sharing = await import("../lib/v2/data-sharing.ts");
 const devices = await import("../lib/v2/devices.ts");
 const directives = await import("../lib/v2/directives.ts");
+const directivesRoute = await import("../app/api/v2/directives/route.ts");
+const healthRoute = await import("../app/api/v2/health/route.ts");
+const { warnIfEmpty } = await import("../lib/v2/new-align.ts");
 const goals = await import("../lib/v2/goals.ts");
 const invites = await import("../lib/v2/invite-policy.ts");
 const oauth = await import("../lib/oauth/server.ts");
 const readings = await import("../lib/v2/readings.ts");
+const requests = await import("../lib/v2/requests.ts");
 const sources = await import("../lib/v2/measure-sources.ts");
 const sessions = await import("../lib/v2/sessions.ts");
 const { requestGrant } = await import("../lib/v2/transfer-requests.ts");
@@ -488,6 +494,268 @@ test("nothing is sent to a model until its author can decide, and only known rec
   assert.deepEqual((await suggest("answer", id, "google")).value.enabled, false);
   assert.deepEqual((await suggest("answer", id, "openai")).value.enabled, true);
   assert.deepEqual((await suggest("answer", id, "openai")).value.enabled, false);
+});
+
+// ---- message numbers after a restored database ----
+/** The server stops and starts again, as a new process; `down` runs in between. */
+async function restart(down = () => {}) {
+  globalThis.__alignV2Db?.domain.close();
+  globalThis.__alignV2Db?.auth.close();
+  down();
+  for (const k of ["__alignV2Db", "__alignV2Ready", "__alignV2Auth"]) delete globalThis[k];
+  await ready();
+}
+/** What the server printed while `fn` ran. */
+async function printed(fn) {
+  const lines = [];
+  const warn = console.warn;
+  console.warn = (...a) => lines.push(a.join(" "));
+  try {
+    await fn();
+  } finally {
+    console.warn = warn;
+  }
+  return lines;
+}
+/** A computer as every released command line behaves: it keeps the number of the last message it had, which only moves
+ *  forward, and passes over a message it knows by its id. `sync` returns the kinds it acted on. With `old` it is
+ *  `align login` once more on that computer: a new device to the server that replaces the old one, with the same
+ *  session, number and messages. */
+async function computer(who, w, goalId, old) {
+  const p = await startPairing();
+  await devices.decideRequest(who.id, p.user_code, "approve", [w]);
+  const { access_token } = await devices.token(p.device_code, old?.id);
+  const c = { number: 0, known: new Set(), again: 0, key: randomBytes(32).toString("base64url"), repo: randomBytes(32).toString("base64url"), ...old };
+  const dev = await devices.deviceFromAccessToken(access_token);
+  c.id = dev.deviceId;
+  if (old) await devices.revokeDevice(old.id, "logout", who.id, c.id);
+  await sessions.putSession(as(w, who), dev, c.key, { harness: "codex", repo_key: c.repo, started_at: new Date().toISOString() });
+  db.run("UPDATE v2_sessions SET governing_goal_id = ? WHERE ws_id = ? AND session_key = ?", goalId, w, c.key);
+  c.sync = async () => {
+    const res = await directivesRoute.GET(new Request(`${ORIGIN}/api/v2/directives?cursor=${c.number}`, { headers: { authorization: `Bearer ${access_token}` } }), { params: Promise.resolve({}) });
+    const body = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(body));
+    const fresh = body.directives.filter((d) => !c.known.has(d.id));
+    c.again += body.directives.length - fresh.length;
+    for (const d of fresh) c.known.add(d.id);
+    c.number = Math.max(c.number, Number(body.next_cursor));
+    return fresh.map((d) => d.kind);
+  };
+  return c;
+}
+/** An owner, a goal and two people's computers with a session on it. */
+async function heldGoal() {
+  const [owner, first, second] = [await person(), await person(), await person()];
+  const w = await workspace(owner);
+  for (const who of [first, second]) await join(w, owner, who, "member");
+  const goal = await goals.createGoal(as(w, owner), { title: "Cut over the ledger", visibility: "workspace" });
+  const x = { a: await computer(first, w, goal.id), b: await computer(second, w, goal.id) };
+  x.hold = () => requests.holdGoal(as(w, owner), goal.id, { reason: "Wrong migration" });
+  x.release = () => requests.releaseGoal(as(w, owner), goal.id);
+  x.stop = (c, stop = true) => sessions.setAgentStop(as(w, owner), c.key, stop);
+  x.signInAgain = (c) => computer(first, w, goal.id, c);
+  /** Both computers get `n` holds and releases. */
+  x.rounds = async (n) => {
+    for (let i = 0; i < n; i++) for (const [change, kind] of [[x.hold, "hold"], [x.release, "release"]]) {
+      await change();
+      assert.deepEqual([await x.a.sync(), await x.b.sync()], [[kind], [kind]]);
+    }
+  };
+  return x;
+}
+const numbers = () => db.all("SELECT id, seq FROM v2_directives ORDER BY seq");
+const copy = path.join(dir, "copy.sqlite");
+const keepCopy = () => {
+  rmSync(copy, { force: true });
+  db.run("VACUUM INTO ?", copy);
+};
+const putCopyBack = () => {
+  for (const f of ["", "-wal", "-shm"]) rmSync(db.dbFile() + f, { force: true });
+  copyFileSync(copy, db.dbFile());
+};
+
+test("after a restore from an older copy, a hold and a stop reach every computer that had later messages, once", async () => {
+  const x = await heldGoal();
+  await x.rounds(1);
+  keepCopy();
+  await x.rounds(3);
+  await restart(putCopyBack);
+  await x.stop(x.b);
+  await x.hold();
+  assert.deepEqual(await x.b.sync(), ["stop", "hold"]);
+  await restart();
+  await x.release();
+  await x.stop(x.b, false);
+  assert.deepEqual(await x.b.sync(), ["release", "resume"]);
+  assert.deepEqual(await x.a.sync(), ["hold", "release"], "this computer was closed since the restore");
+  assert.deepEqual([await x.a.sync(), await x.b.sync(), x.a.again, x.b.again], [[], [], 0, 0]);
+});
+
+test("a hold and a stop that were lifted after the copy was made reach the computers when they are lifted and set again, as OPERATIONS.md says", async () => {
+  const x = await heldGoal();
+  await x.hold();
+  await x.stop(x.b);
+  assert.deepEqual([await x.a.sync(), await x.b.sync()], [["hold"], ["hold", "stop"]]);
+  keepCopy();
+  await x.release();
+  await x.stop(x.b, false);
+  assert.deepEqual([await x.a.sync(), await x.b.sync()], [["release"], ["release", "resume"]]);
+  await restart(putCopyBack);
+  await x.hold();
+  assert.deepEqual([await x.a.sync(), await x.b.sync()], [[], []], "holding a held goal sends nothing");
+  await x.release();
+  await x.hold();
+  await x.stop(x.b, false);
+  await x.stop(x.b);
+  assert.deepEqual([await x.a.sync(), await x.b.sync()], [["release", "hold"], ["release", "hold", "resume", "stop"]]);
+});
+
+test("the number a computer asks with changes nothing for the others, also not after a restore", async () => {
+  const x = await heldGoal();
+  const { a: stranger } = await heldGoal(); // of another workspace on this server
+  await x.rounds(1);
+  keepCopy();
+  await restart();
+  const before = numbers();
+  for (const number of [before.at(-1).seq + 1_000_000, 999_999_999_999_999]) {
+    stranger.number = number;
+    assert.deepEqual(await stranger.sync(), []);
+  }
+  await x.rounds(1);
+  assert.deepEqual(numbers().slice(0, before.length), before);
+  await restart(putCopyBack);
+  await x.hold();
+  assert.deepEqual([await x.a.sync(), await x.b.sync()], [["hold"], ["hold"]]);
+});
+
+test("in normal use no message is sent twice or changes its number, also when the server starts again or a computer signs in again", async () => {
+  const x = await heldGoal();
+  for (let i = 0; i < 3; i++) {
+    await x.rounds(2);
+    await x.stop(x.b);
+    await x.hold(); // sent while the server is about to stop, and fetched after
+    const before = numbers();
+    await restart();
+    assert.deepEqual([await x.a.sync(), await x.b.sync()], [["hold"], ["stop", "hold"]]);
+    await x.release();
+    await x.stop(x.b, false);
+    x.a = await x.signInAgain(x.a);
+    assert.deepEqual([await x.a.sync(), await x.b.sync()], [["release"], ["release", "resume"]]);
+    assert.deepEqual([await x.a.sync(), await x.b.sync()], [[], []]);
+    assert.deepEqual(numbers().slice(0, before.length), before);
+  }
+  assert.deepEqual([x.a.again, x.b.again], [0, 0]);
+});
+
+test("message numbers go up within one millisecond, and when the server's clock is set back", async (t) => {
+  const x = await heldGoal();
+  await x.rounds(1);
+  const earlier = Date.now() - 3_600_000;
+  t.mock.method(Date, "now", () => earlier);
+  await x.rounds(2);
+  assert.ok(numbers().at(-1).seq > earlier + 3_000_000);
+});
+
+// ---- a server without its data ----
+/** Runs `fn` with these settings, on an empty data folder, and goes back to the test's own server. */
+async function onEmptyFolder(settings, fn) {
+  const folder = mkdtempSync(path.join(os.tmpdir(), "align-empty-"));
+  const all = { ...settings, ALIGN_DATA_DIR: folder };
+  const was = Object.fromEntries(Object.keys(all).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, all);
+  try {
+    await fn(folder);
+  } finally {
+    for (const [k, v] of Object.entries(was)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    await restart();
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+const hosted = { HOSTED: "1", ALIGN_SECRET: "t".repeat(40), BETTER_AUTH_SECRET: "b".repeat(40), ALIGN_PUBLIC_ORIGIN: "https://align.test", ALIGN_FIRST_OWNER_EMAIL: "", ALIGN_CREATION: "" };
+
+test("a hosted server with no account says so in its log and to the platform's own check, and tells strangers nothing new", async () => {
+  const who = await person();
+  const w = await workspace(who);
+  const dev = await pair(who, [w]);
+  await pair(who, [w]); // a computer that stays paired
+  const platform = [...readFileSync(path.join(ROOT, "fly.toml"), "utf8").matchAll(/Fly-Client-IP = "(.+)"/g)].map((m) => m[1]);
+  assert.equal(platform.length, 2, "both of fly.toml's checks");
+  const health = async (client) => (await healthRoute.GET(new Request("https://align.test/api/v2/health", { headers: client ? { "fly-client-ip": client } : {} }), { params: Promise.resolve({}) })).json();
+  const refresh = () => refusal(devices.refresh({ device_id: dev.deviceId, refresh_token: "alnr_x", ts: new Date().toISOString(), sig: "x" }));
+  await onEmptyFolder(hosted, async (folder) => {
+    await restart();
+    const said = async () => (await printed(warnIfEmpty)).join("\n");
+    const text = await said();
+    assert.match(text, /^WARNING: THIS IS A NEW, EMPTY ALIGN\. There is no account in .*align\.sqlite\.\n/);
+    assert.ok(text.includes(`stop it now and check which volume is mounted at ${folder}.`));
+    assert.match(text, /nobody can make the first workspace yet\. Set ALIGN_FIRST_OWNER_EMAIL .* or run: node scripts\/align-admin\.mjs codes create --email <address>$/);
+    process.env.ALIGN_FIRST_OWNER_EMAIL = "ops@example.test";
+    assert.match(await said(), /the address in ALIGN_FIRST_OWNER_EMAIL signs in first, at https:\/\/align\.test\/app\.$/);
+    assert.equal((await said()).includes("ops@example.test"), false);
+    for (const check of platform) assert.equal((await health(check)).empty, true);
+    // As a proxy writes them, with a port or as a list too.
+    for (const stranger of ["203.0.113.9", "2001:db8::1", "203.0.113.9:51422", "203.0.113.9, 10.0.0.4", "[2001:db8::1]", "unknown", undefined]) {
+      assert.deepEqual(Object.keys(await health(stranger)).sort(), ["commit", "liveStreams", "ok", "schemaVersion"], stranger);
+    }
+    // A computer signed in to the server that was here keeps its sign-in: its command line gives it up on a 401 only.
+    const r = await refresh();
+    assert.deepEqual([r.status, r.code, r.message], [503, "unavailable", "Try again later"]);
+  });
+  process.env.HOSTED = "1";
+  try {
+    assert.deepEqual(await printed(warnIfEmpty), []);
+    assert.equal("empty" in (await health(platform[0])), false);
+    db.run("DELETE FROM v2_device_grants WHERE device_id = ?", dev.deviceId);
+    db.run("DELETE FROM v2_devices WHERE id = ?", dev.deviceId);
+    assert.equal((await refresh()).status, 401, "with data here, an unknown computer is refused as before");
+  } finally {
+    delete process.env.HOSTED;
+  }
+});
+
+test("an operator who signs in to an empty hosted server to look signs no computer out, for a day or until one is paired there", async () => {
+  await onEmptyFolder({}, async () => {
+    await restart();
+    const operator = await person();
+    const refresh = async (hosted = "1") => {
+      process.env.HOSTED = hosted;
+      try {
+        return (await refusal(devices.refresh({ device_id: "dv_before", refresh_token: "alnr_x", ts: new Date().toISOString(), sig: "x" }))).status;
+      } finally {
+        delete process.env.HOSTED;
+      }
+    };
+    const signedUp = (ago) => db.run("UPDATE ba_user SET createdAt = ?", new Date(Date.now() - ago).toISOString());
+    assert.equal(await refresh(), 503);
+    assert.equal(await refresh(""), 401, "in local mode people delete data/ on purpose, and the computer says to sign in again");
+    signedUp(25 * 3_600_000);
+    assert.equal(await refresh(), 401);
+    signedUp(0);
+    assert.equal(await refresh(), 503);
+    await pair(operator, [await workspace(operator)]);
+    assert.equal(await refresh(), 401);
+  });
+});
+
+test("ALIGN_REQUIRE_DATA=1 starts on its data and on nothing else, and makes no database", async () => {
+  process.env.ALIGN_REQUIRE_DATA = "1";
+  try {
+    await person();
+    await restart();
+    await onEmptyFolder({}, () => restart()); // local mode ignores it, as docs/OPERATIONS.md says
+    await onEmptyFolder(hosted, async (folder) => {
+      const refused = { message: `ALIGN_REQUIRE_DATA=1, and there is no Align data in ${path.join(folder, "v2/align.sqlite")}, so the server did not start. Check which volume is mounted at ${folder}. For a new Align, start once without ALIGN_REQUIRE_DATA.` };
+      await assert.rejects(restart(), refused);
+      assert.equal(existsSync(path.join(folder, "v2")), false);
+      delete process.env.ALIGN_REQUIRE_DATA;
+      await restart(); // someone starts it without the setting once: now there is a database, and still no account
+      process.env.ALIGN_REQUIRE_DATA = "1";
+      await assert.rejects(restart(), refused);
+    });
+  } finally {
+    delete process.env.ALIGN_REQUIRE_DATA;
+  }
 });
 
 // ---- the client address ----

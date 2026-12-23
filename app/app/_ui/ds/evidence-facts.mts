@@ -42,9 +42,9 @@ function deliveryFacts(version: number, d: Delivery): Fact[] {
   const s = d.delivery;
   const apps = d.apps?.items.length ?? 0;
   if (s && s.received > 0)
-    out.push({ kind: "receipt", short: `v${version} · ${s.received} of ${s.sessions} received`, long: `Align sent v${version} to ${n(s.sessions, "session")}; ${s.received} sent a receipt for it.` });
+    out.push({ kind: "receipt", short: `v${version} · ${s.received} of ${s.sessions} received`, long: `Align sent v${version} to ${n(s.sessions, "agent")}; ${s.received} sent a receipt for it.` });
   if (s && s.sessions > 0 && s.received === 0)
-    out.push({ kind: "unobserved", short: `v${version} · 0 of ${s.sessions} received`, long: `Align sent v${version} to ${n(s.sessions, "session")}; none has sent a receipt yet.` });
+    out.push({ kind: "unobserved", short: `v${version} · 0 of ${s.sessions} received`, long: `Align sent v${version} to ${n(s.sessions, "agent")}; none has sent a receipt yet.` });
   if (apps > 0)
     out.push({
       kind: "receipt",
@@ -56,14 +56,14 @@ function deliveryFacts(version: number, d: Delivery): Fact[] {
   // A non-owner's apps are their own: an empty list says nothing about anyone else's apps.
   const everyone = !!d.apps?.everyone;
   if (noSession && apps === 0 && !everyone)
-    out.push({ kind: "unobserved", short: `v${version} · no session on this goal`, long: `No session was on this goal when v${version} was launched. None of your connected apps has been sent it yet; owners see everyone's.` });
+    out.push({ kind: "unobserved", short: `v${version} · no agent at launch`, long: `No agent was on this goal when v${version} was launched. None of your connected apps has been sent it yet; owners see everyone's.` });
   if (noSession && apps === 0 && everyone)
     out.push({
       kind: "unobserved",
-      short: `v${version} · no session or app yet`,
-      long: `No session was on this goal when v${version} was launched, and no connected app has been sent it in a goal read since.`,
+      short: `v${version} · no agent at launch`,
+      long: `No agent was on this goal when v${version} was launched, and no connected app has been sent it in a goal read since.`,
     });
-  if (noSession && apps > 0) out.push({ kind: "unobserved", short: `v${version} · no session on this goal`, long: `No session was on this goal when v${version} was launched.` });
+  if (noSession && apps > 0) out.push({ kind: "unobserved", short: `v${version} · no agent at launch`, long: `No agent was on this goal when v${version} was launched.` });
   return out;
 }
 
@@ -78,8 +78,8 @@ export function deliveryStatement(version: number, d: Delivery | null): string {
   const apps = d.apps?.items ?? [];
   const sessions =
     !s || s.sessions === 0
-      ? `No session was on this goal when v${version} was launched.`
-      : `Align sent v${version} to ${n(s.sessions, "session")}; ${s.received === 0 ? "none has" : s.received === s.sessions ? (s.sessions === 1 ? "it has" : "all have") : `${s.received} ${s.received === 1 ? "has" : "have"}`} sent a receipt${s.received === 0 ? " yet" : ""}.`;
+      ? `No agent was on this goal when v${version} was launched.`
+      : `Align sent v${version} to ${n(s.sessions, "agent")}; ${s.received === 0 ? "none has" : s.received === s.sessions ? (s.sessions === 1 ? "it has" : "all have") : `${s.received} ${s.received === 1 ? "has" : "have"}`} sent a receipt${s.received === 0 ? " yet" : ""}.`;
   const named = apps.map((a) => a.name).filter(Boolean) as string[];
   // Anyone but a workspace owner sees only their own apps, so the sentence says whose it is talking about.
   const mine = !d.apps?.everyone;

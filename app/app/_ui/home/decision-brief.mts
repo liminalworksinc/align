@@ -8,14 +8,11 @@ export function readableData<T>(read: { data: T | null; error: string | null }):
   return read.error === null ? read.data : null;
 }
 
-type InboxFeeds = Pick<NeedsInput, "crs" | "asks" | "alignments" | "apps" | "outcomes" | "budgets" | "requests">;
+type InboxFeeds = Pick<NeedsInput, "crs" | "asks" | "alignments" | "apps" | "outcomes" | "budgets">;
 
-/** A successful empty feed still counts. Failed per-goal reads also return
- * an empty array, so distinguish those from a workspace with no active goals. */
-export function hasReadableSource(input: InboxFeeds, failedGoals: number): boolean {
-  const { crs, asks, alignments, apps, outcomes, budgets, requests } = input;
-  if ([crs, asks, alignments, apps, outcomes, budgets].some(Array.isArray)) return true;
-  return Array.isArray(requests) && (requests.length > 0 || failedGoals === 0);
+/** Whether anything could be read at all. A successful empty feed counts. */
+export function hasReadableSource({ crs, asks, alignments, apps, outcomes, budgets }: InboxFeeds): boolean {
+  return [crs, asks, alignments, apps, outcomes, budgets].some(Array.isArray);
 }
 
 const day = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeZone: "UTC" });
@@ -124,6 +121,6 @@ export function restoreReviewFocus(
   const links = [...page.querySelectorAll<HTMLAnchorElement>("[data-needs] ol > li a[href]")];
   const target = reviewReturnTarget(links.filter((a) => a.getClientRects().length), review, snapshotKeys);
   const heading = page.getElementById("decision-inbox-title");
-  const fallback = heading?.getClientRects().length ? heading : page.querySelector<HTMLElement>("h1[data-home-count]");
+  const fallback = heading?.getClientRects().length ? heading : page.querySelector<HTMLElement>("h1[tabindex]");
   (target ?? fallback)?.focus();
 }

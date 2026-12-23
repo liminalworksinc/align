@@ -1,28 +1,53 @@
-// LIM-2472 concept B (decision desk): one row per change request, read from the server's own view of it (the
+// LIM-2472 concept B (decision desk): one row per proposal (a change request), read from the server's own view of it (the
 // change-requests feed, lib/v2/changes.ts). Every word here restates a field the server sent: its state, its launch
 // state, its `can` flags and who it waits on (changeWaits, lib/v2/home-core.mts). Nothing is inferred about agents.
 
 import type { StatusKind } from "../ds";
-import type { ChangeRequest } from "../types";
+import type { ChangeRequest, Reallocation } from "../types";
 import { changeWaits, type HomePerson } from "@/lib/v2/home-core.mts";
+import { inline, iso } from "@/lib/v2/text-core.mts";
 
 export type Phase = "on_me" | "on_others" | "decided";
 
 export const PHASE_WORDS: Record<Phase, string> = { on_me: "Waiting on me", on_others: "Waiting on others", decided: "Decided" };
 
-/** The state of a change request in the product's words, with the status shape that carries it. */
-export function crStatus(cr: ChangeRequest): { kind: StatusKind; label: string } {
+/** The state of a proposal in the product's words, with the status shape that carries it. Every page that shows a
+ *  proposal's state shows these. */
+export function crStatus(cr: Pick<ChangeRequest, "state" | "launch" | "behind" | "version" | "approved_by">): { kind: StatusKind; label: string } {
   if (cr.state === "pending") return cr.behind ? { kind: "pending", label: "Needs an update" } : { kind: "pending", label: "Waiting for approval" };
   if (cr.state === "countered") return { kind: "countered", label: "Change suggested" };
   if (cr.state === "approved") {
-    if (cr.launch === "launched") return { kind: "launched", label: `Launched as v${cr.version}` };
-    if (cr.launch === "not_yet") return { kind: "held", label: "Approved, not yet launched" };
-    if (cr.launch === "superseded") return { kind: "draft", label: "Superseded before launch" };
+    if (cr.launch === "launched") return { kind: "launched", label: `Launched v${cr.version}` };
+    if (cr.launch === "not_yet") return { kind: "held", label: PUT_OFF };
     return { kind: "approved", label: "Approved, not yet launched" };
   }
   if (cr.state === "rejected") return { kind: "declined", label: "Declined" };
   if (cr.state === "withdrawn") return { kind: "draft", label: "Withdrawn" };
-  return { kind: "draft", label: "Superseded" };
+  return { kind: "draft", label: cr.approved_by ? "Approved, then out of date" : "Out of date" };
+}
+/** Approved, and someone who may launch it chose "Not yet". */
+export const PUT_OFF = "Approved, launch put off";
+
+/** Why a proposal is out of date: who changed the goal first, and how. */
+export function outOfDateLine(cr: ChangeRequest, me: string): string {
+  const o = cr.out_of_date;
+  if (!o) return "The goal got a newer version first.";
+  const by = o.by.id === me ? "You" : iso(o.by.name);
+  if (o.how === "closed") return `${by} marked the goal ${o.status} first.`;
+  if (o.how === "proposal") return `${by} launched another proposal first, as version ${o.version}.`;
+  if (o.how === "targets") return `${by} launched a target change first, as version ${o.version}.`;
+  return `${by} saved version ${o.version} of the goal first.`;
+}
+
+/** The same for a target change, which names the goal: it may be about several. */
+export function targetsOutOfDateLine(o: Reallocation["out_of_date"], me: string): string {
+  if (!o) return "One of its goals got a newer version first.";
+  const by = o.by.id === me ? "You" : iso(o.by.name);
+  const goal = `“${iso(o.goal.title)}”`;
+  if (o.how === "closed") return `${by} marked ${goal} ${o.status} first.`;
+  if (o.how === "proposal") return `${by} launched a proposal on ${goal} first, as version ${o.version}.`;
+  if (o.how === "targets") return `${by} launched another target change first, as version ${o.version} of ${goal}.`;
+  return `${by} saved version ${o.version} of ${goal} first.`;
 }
 
 /** Open and waiting on someone: pending, countered, or approved with no launch yet. */
@@ -42,7 +67,7 @@ export function waitsOn(cr: ChangeRequest): { people: HomePerson[]; for: string 
   return { people: w.waiting_on, for: what };
 }
 
-export const nameList = (ps: HomePerson[], me: string) => (ps.length ? ps.map((p) => (p.id === me ? "you" : p.name)).join(", ") : "nobody yet");
+export const nameList = (ps: HomePerson[], me: string) => (ps.length ? ps.map((p) => (p.id === me ? "you" : iso(p.name))).join(", ") : "nobody yet");
 
 /** The proposed version: the goal's next version on the request's base. */
 export const proposedVersion = (cr: ChangeRequest) => cr.base_version + 1;
@@ -59,6 +84,7 @@ export function versions(cr: ChangeRequest): { launched: string; approved: strin
     return { launched, approved: `v${proposedVersion(cr)}, not launched`, approvedLine: `Approved v${proposedVersion(cr)}, not launched`, line: `Approved v${proposedVersion(cr)}` };
   if (cr.state === "pending" || cr.state === "countered")
     return { launched, approved: `not yet, asks for v${proposedVersion(cr)}`, approvedLine: `Not approved yet, asks for v${proposedVersion(cr)}`, line: `Asks for v${proposedVersion(cr)}` };
+  if (cr.state === "superseded" && cr.approved_by) return { launched, approved: "yes, then out of date", approvedLine: "Approved, then out of date", line: "Approved, never launched" };
   return { launched, approved: "none", approvedLine: "Not approved", line: "Not approved" };
 }
 
@@ -66,7 +92,7 @@ export function versions(cr: ChangeRequest): { launched: string; approved: strin
  *  two requests on one goal never read alike (founder ruling, PR 68 pass 1 item 9). */
 export function oneLine(cr: ChangeRequest): string {
   const { before, after } = cr.diff;
-  const q = (s: string) => `“${s.length > 48 ? `${s.slice(0, 47)}…` : s}”`;
+  const q = (s: string) => `“${inline(s, 48)}”`;
   const out: string[] = [];
   if (after.title !== undefined && after.title !== before.title) out.push(`Renames it ${q(after.title)}`);
   if (after.measures) {
@@ -74,7 +100,7 @@ export function oneLine(cr: ChangeRequest): string {
     for (const m of after.measures) {
       const was = b.find((x) => x.id === m.id);
       if (!was) out.push(`Adds measure ${q(m.text)}`);
-      else if (was.text === m.text && (was.target ?? null) !== (m.target ?? null)) out.push(`Target of ${q(m.text)}: ${was.target ?? "none"} → ${m.target ?? "none"}`);
+      else if (was.text === m.text && (was.target ?? null) !== (m.target ?? null)) out.push(`Target of ${q(m.text)}: ${iso(was.target ?? "none")} → ${iso(m.target ?? "none")}`);
       else if (was.text !== m.text) out.push(`Rewords measure ${q(was.text)}`);
     }
     for (const m of b) if (!after.measures.some((x) => x.id === m.id)) out.push(`Removes measure ${q(m.text)}`);
@@ -108,4 +134,6 @@ export const ago = (iso: string) => {
 };
 
 export const decisionHref = (ws: string, cr: { id: string; goal: { id: string } }) => `/app/w/${ws}/decisions/${cr.goal.id}/${cr.id}`;
+/** The goal page's change form, filled in from a closed proposal (_ui/propose-change.tsx). */
+export const proposeAgainHref = (ws: string, cr: { id: string; goal: { id: string } }) => `/app/w/${ws}/goals/${cr.goal.id}?again=${cr.id}#change-requests`;
 export const recordHref = (ws: string, cr: { id: string }) => `/app/w/${ws}/record?cr=${cr.id}`;
