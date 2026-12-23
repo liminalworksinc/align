@@ -12,8 +12,8 @@ const made: string[] = [];
  * A new temporary folder, removed with everything in it when this test process exits (a test may remove it sooner).
  * Test ledgers run to hundreds of megabytes, so folders left behind add up on a developer's disk run after run.
  */
-export function tmpDir(prefix = "align-local-test-"): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+export function tmpDir(prefix = "align-local-test-", parent = os.tmpdir()): string {
+  const dir = fs.mkdtempSync(path.join(parent, prefix));
   if (!made.length) {
     process.on("exit", () => {
       for (const d of made) {
@@ -27,6 +27,45 @@ export function tmpDir(prefix = "align-local-test-"): string {
   }
   made.push(dir);
   return dir;
+}
+
+/**
+ * A temporary folder for a test repository that must not count as a temp folder. Align lets a command write under /tmp
+ * whatever is locked, and Linux keeps os.tmpdir() there, so on such a machine the folder is made in /var/tmp.
+ */
+export function tmpRepoDir(prefix = "align-local-test-"): string {
+  const temp = fs.realpathSync(os.tmpdir());
+  return /^(\/private)?\/tmp(\/|$)/.test(temp) ? tmpDir(prefix, "/var/tmp") : tmpDir(prefix);
+}
+
+/** What the work in limitHere takes on a fast laptop, in milliseconds of processor time. */
+const FAST_MS = 8;
+let slowdown: number | undefined;
+/**
+ * A time limit written for a fast machine, stretched for a slower one: up to four times, by how long a fixed piece of
+ * text work takes here. Shared Linux machines differ threefold from one run to the next. On a
+ * fast machine the limit stays as written, so a reading that gets slower still fails there.
+ */
+export function limitHere(ms: number): number {
+  if (slowdown === undefined) {
+    const text = "git push origin x; rm config/a | cat ".repeat(20_000);
+    let best = Infinity;
+    for (let run = 0; run < 5; run++) {
+      const from = process.cpuUsage();
+      const words = new Map<string, number>();
+      let word = "";
+      for (let i = 0; i < text.length; i++) {
+        if (text[i] === " " || text[i] === ";") {
+          words.set(word, (words.get(word) ?? 0) + 1);
+          word = "";
+        } else word += text[i];
+      }
+      const used = process.cpuUsage(from);
+      best = Math.min(best, (used.user + used.system) / 1000);
+    }
+    slowdown = Math.min(4, Math.max(1, best / FAST_MS));
+  }
+  return ms * slowdown;
 }
 
 export function tmpHome(): string {
