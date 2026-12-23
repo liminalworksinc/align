@@ -71,7 +71,7 @@ export const HELP = `align ${VERSION}: Align local agent
   align permissions [--json]   list saved permissions for repositories and people
   align permissions remove <folder|person> | --person <name or email> | --all
                                end a saved permission (alias: align revoke)
-  align audit --spend [--window 7d] [--cold] [--json]
+  align audit --spend [--window 7d] [--cold] [--json] [--mission <mission id>]
                                what your agents spent, where, on which models, and what to change; reads local files only
   align audit [--last <n> | --days <n>] [--show-text] [--json]
                                read your own recent coding sessions on this machine and print what you keep
@@ -140,6 +140,45 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
   align supervise --help       local session briefs, spend and execution logs
   align focus list | set <focus key> <percent> | clear <focus key>
                                the share of agent spend you aim for per focus key; align audit --spend shows the drift
+  align mode [design-only|draft-only|gated|unrestricted|off|status] [--scope session|mission|repo] [--target <id>]
+             [--ttl 2h] [--allow-docs] [--no-protect-main] [--reason <text>] [--allow-software-key]
+                               lock what agents may do in this repository (every worktree), a mission or a session;
+                               anyone may tighten (an agent's lock ends within 24 hours); off, unrestricted or a looser
+                               mode needs a person and their approval key; status shows the locks here
+                               On Windows a lock needs --ttl (1h to 30d) and ends then; loosening one is refused there,
+                               and a send or push a gated lock holds for approval cannot be approved there yet
+                               Approve only what you started. An agent can run this command too.
+  align boundary list
+                               the boundaries every agent call is checked against; an agent sees how many terms, never the terms
+  align boundary add <kind> [--terms "a, b"] [--enforcement block|approve|observe] [--channels email,slack]
+             [--repos <folder>] [--missions <mission id>] [--surfaces external_send,commit,pr,docs] [--ttl 8h]
+             [--protected-branches release,prod] [--rm-allow node_modules,dist] [--soft-secrets block|approve|observe]
+                               hold sends or pushes for approval, or block listed terms, em dashes, secrets and local paths,
+                               or destructive commands; anyone may add one. For destructive commands, --protected-branches
+                               adds branches to the protected ones and --rm-allow names the only folders rm -rf may clear;
+                               for secrets, --soft-secrets sets how a random-looking string is handled
+                               On Windows a boundary needs --ttl (1h to 30d) and ends then; removing one is refused there,
+                               and a send it holds for approval cannot be approved there yet
+  align boundary remove <boundary id> [--allow-software-key]
+                               a person only, with their approval key
+                               Approve only what you started. An agent can run this command too.
+  align fleet call on|status
+  align fleet call off [--allow-software-key]
+                               On a Call: pause the sessions doing network-heavy work while you are on a call; off ends the
+                               call and resumes them (a person only, with their approval key)
+                               Approve only what you started. An agent can run this command too.
+  align fleet pause-all|status
+  align fleet resume-all [--allow-software-key]
+                               pause-all pauses coding sessions; align pause pauses Align's own review requests;
+                               resume-all needs a person and their approval key
+                               On Windows call on and pause-all are refused, because nothing could end them there yet
+                               Approve only what you started. An agent can run this command too.
+  align approve-action <held send id> [--allow-software-key]
+                               approve one held send (ea_...) so the agent can make the same call again, once (a person
+                               only, with their approval key)
+                               Approve only what you started. An agent can run this command too.
+  align deny-action <held send id>
+                               deny a held send; it does not run
 
 <session> is a local id, a native session id prefix, or "latest".`;
 

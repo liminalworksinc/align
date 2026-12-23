@@ -54,7 +54,7 @@ export interface DoctorOptions {
   socketPath?: string;
   /** Which platform's rules apply. Default process.platform. */
   platform?: NodeJS.Platform;
-  /** The win32 home verdict. Default platform/perms.ts inspectSupervisionHome with permsFor (reads only). */
+  /** The win32 home verdict. Default platform/perms.ts inspectSupervisionHome (reads only). */
   checkHome?: (home: string) => HomeCheck;
 }
 
@@ -142,6 +142,20 @@ export async function doctor(o: DoctorOptions = {}): Promise<Check[]> {
       if (!install) add("warn", "install", "no supervision install record; foreground supervision can still run");
       else for (const { name, file, present } of install) {
         add(present ? "ok" : "fail", name, present ? file : `${file} is missing or changed; review the supervision installation`);
+      }
+      if (install) {
+        // A reinstall writes the default tools even while the mission mode switch is on; say which registrations differ.
+        const { readMissionMode } = await import("../mission-mode.ts");
+        if (readMissionMode(alignHome)?.enabled) {
+          const { mcpProfileStatus } = await import("./unified.ts");
+          let off: { name: string }[] = [];
+          try {
+            off = mcpProfileStatus(alignHome, env, platform).registrations.filter((r) => r.profile === "default");
+          } catch {
+            /* a changed or unreadable registration is already reported by the checks above */
+          }
+          if (off.length) add("warn", "mission mode", `mission mode is on, but ${off.map((r) => r.name).join(", ")} ${off.length === 1 ? "offers" : "offer"} the default tools; run align mission enable to switch ${off.length === 1 ? "it" : "them"}`);
+        }
       }
     } catch (err) {
       add("fail", "install", (err as Error).message);

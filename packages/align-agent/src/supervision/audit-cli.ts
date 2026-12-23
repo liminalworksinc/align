@@ -1,6 +1,10 @@
-// `align audit [--window 7d] [--cold] [--json]`: what agents spent, where, on which models, what it bought and what to
-// change. Read-only: the ledger is opened read-only (never created or upgraded), transcripts are only read, nothing is
-// written, no program is started and nothing goes over the network.
+// `align audit [--window 7d] [--cold] [--json] [--mission <id>]`: what agents spent, where, on which models, what it
+// bought and what to change.
+// Read-only: the ledger is opened read-only (never created or upgraded), transcripts are only read, nothing is written,
+// no program is started and nothing goes over the network.
+//
+// --mission <id> counts only that mission's sessions (sessions.mission_id). A ledger from before missions has none, so
+// the id is checked against the missions table only when the ledger has it (hasTable and PRAGMA table_info, c.5).
 //
 // Default mode reads the ledger and then transcript data the background service has not recorded yet, newest file
 // first, until 12 s after the start. --cold reads every transcript in the window from its start (compressed Codex
@@ -15,7 +19,10 @@ import { commandHelp } from "../commands/common.ts";
 import { loadManifests } from "./adapters/manifest.ts";
 import { openDbReadOnly, type Db } from "./db/open.ts";
 import { inlineRunner, workerRunner, type ScanRunner } from "./engine/audit-scan.ts";
-import { AUDIT_DELTA_BUDGET_MS, renderAuditText, runAudit, type AuditStage } from "./engine/audit.ts";
+import {
+  AUDIT_DELTA_BUDGET_MS, auditMissionOf, renderAuditText, runAudit, type AuditStage,
+} from "./engine/audit.ts";
+import { MISSION_ID } from "./engine/missions.ts";
 import type { McIo } from "./mc-cli.ts";
 import { layout } from "./paths.ts";
 import { platformAdapter, type PlatformAdapter } from "./platform/os.ts";
@@ -48,7 +55,8 @@ export interface AuditCliDeps {
 /** Milliseconds between --cold progress lines on stderr. */
 export const AUDIT_PROGRESS_MS = 5_000;
 export const DEFAULT_AUDIT_WINDOW = "7d";
-
+/** What align audit --mission prints for an id the ledger does not hold (the same words as align handoff). */
+export const AUDIT_UNKNOWN_MISSION = "No mission with that id. Run align mission list.";
 const defaultIo: McIo = { out: (t) => process.stdout.write(t), err: (t) => process.stderr.write(t) };
 const shown = (s: string): string => s.replace(/[\p{Cc}\p{Cf}]/gu, "").slice(0, 40);
 
@@ -57,12 +65,13 @@ interface Parsed {
   cold: boolean;
   json: boolean;
   help: boolean;
+  mission: string | null;
 }
 
 class Usage extends Error {}
 
 function parse(argv: readonly string[]): Parsed {
-  const out: Parsed = { window: DEFAULT_AUDIT_WINDOW, cold: false, json: false, help: false };
+  const out: Parsed = { window: DEFAULT_AUDIT_WINDOW, cold: false, json: false, help: false, mission: null };
   const seen = new Set<string>();
   const once = (flag: string) => {
     if (seen.has(flag)) throw new Usage(`${flag} was given twice.`);
@@ -82,6 +91,12 @@ function parse(argv: readonly string[]): Parsed {
       const value = a === "--window" ? argv[++i] : a.slice("--window=".length);
       if (value === undefined || value === "" || value.startsWith("-")) throw new Usage("--window needs a value such as 24h, 7d or 90d.");
       out.window = value;
+    } else if (a === "--mission" || a.startsWith("--mission=")) {
+      once("--mission");
+      const value = a === "--mission" ? argv[++i] : a.slice("--mission=".length);
+      if (value === undefined || value === "" || value.startsWith("-")) throw new Usage("--mission needs a mission id, such as one align mission list shows.");
+      if (!MISSION_ID.test(value)) throw new Usage(`invalid mission id "${shown(value)}": a mission id is ms_ and 16 more characters (digits and the letters a to f), as align mission list shows them.`);
+      out.mission = value;
     } else if (a.startsWith("-")) throw new Usage(`unknown option ${shown(a.split("=")[0])}.`);
     else throw new Usage(`unexpected argument ${shown(a)}.`);
   }
@@ -110,7 +125,8 @@ export function coldRunner(io: McIo, opts: { threads?: number; workers?: (thread
 
 /**
  * Run `align audit <argv>`. Returns 0 with the report on stdout, 1 when the ledger is missing (default mode) or cannot
- * be read read-only, 2 on a usage error (an unknown option, or a window outside 1 minute to 365 days).
+ * be read read-only, 2 on a usage error (an unknown option, a window outside 1 minute to 365 days, a mission id that is
+ * not one, or a mission the ledger does not hold).
  */
 export async function auditCommand(argv: string[], env: NodeJS.ProcessEnv, deps: AuditCliDeps = {}): Promise<0 | 1 | 2> {
   const io = deps.io ?? defaultIo;
@@ -147,6 +163,12 @@ export async function auditCommand(argv: string[], env: NodeJS.ProcessEnv, deps:
   } else if (!opts.cold) {
     io.err(`No Align ledger yet at ${lay.db}. Start the Align background service with align supervise up (or align supervise install --start), or run align audit --cold to read transcripts directly.\n`);
     return 1;
+  }
+  // A mission lives in the ledger: without one (a --cold audit with no ledger) or without that mission, stop here.
+  if (opts.mission && !(db && auditMissionOf(db, opts.mission))) {
+    db?.close();
+    io.err(`${AUDIT_UNKNOWN_MISSION}\n`);
+    return 2;
   }
 
   try {
@@ -204,6 +226,7 @@ export async function auditCommand(argv: string[], env: NodeJS.ProcessEnv, deps:
       const report = await runAudit(
         {
           window: opts.window, cold: opts.cold, now, budgetMs: AUDIT_DELTA_BUDGET_MS, progress,
+          ...(opts.mission ? { mission: opts.mission } : {}),
           ...(opts.cold ? { sliceYield: true, stage: (next: AuditStage) => void (stage = next) } : {}),
         },
         {

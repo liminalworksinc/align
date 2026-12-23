@@ -28,6 +28,7 @@ import { bindConfirmation, confirmationCovers, type ApprovalMethod, type HumanAc
 import { APPROVED_TTL_MS, PENDING_TTL_MS } from "./mc-thresholds.ts";
 import { NOTIFY_BODY_MAX, ackNotifications, enqueueNotification, type CardSpec } from "./notify.ts";
 import type { OutboundCall, OutboundChannel } from "./outbound.ts";
+import { bytesShown } from "./send-screen.ts";
 import { maskUser, redactSecrets, stripUnsafeText } from "./text-checks.ts";
 
 // ---- Types (B2) ----------------------------------------------------------------------------------------------------
@@ -225,9 +226,6 @@ export function sendScreenOf(row: Pick<ActionRow, "preview">): string | null {
 function recipientShown(call: OutboundCall): string {
   return call.seal?.target ? `${call.recipient_or_target} (${call.seal.target})` : call.recipient_or_target;
 }
-
-/** A size in bytes, written out in full. */
-const bytesShown = (n: number): string => `${n.toLocaleString("en-US")} ${n === 1 ? "byte" : "bytes"}`;
 
 /** The subject with the names and sizes of the files the send reads: notices and the phone show no preview. */
 function subjectShown(call: OutboundCall, subject: string | null): string | null {

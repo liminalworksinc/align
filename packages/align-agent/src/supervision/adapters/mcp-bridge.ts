@@ -38,14 +38,25 @@ function privateConfig(file: string): boolean {
   return isPrivateFileStat(fs.lstatSync(file, { throwIfNoEntry: false }), process.platform);
 }
 
-/** Expose only the restricted MCP endpoint to local HTTP-only adapter clients. */
+/** The query that selects the mission profile on the bridge, as `align mission enable` writes it. */
+export const BRIDGE_MISSION_QUERY = "?profile=mission";
+
+/**
+ * Expose only the restricted MCP endpoint to local HTTP-only adapter clients: exactly /<token>/mcp, or
+ * /<token>/mcp?profile=mission for the mission tools. Anything else, another query included, is 404.
+ */
 export async function listenAdapterBridge(db: Db, home: string, bridge: AdapterBridge, ingestNote: IngestNote | null = null): Promise<http.Server> {
-  const expected = Buffer.from(bridgePath(bridge));
+  const accepted = [Buffer.from(bridgePath(bridge)), Buffer.from(bridgePath(bridge) + BRIDGE_MISSION_QUERY)];
+  // The two paths differ in length, so at most one can match; each compare is constant-time over the token.
+  const pathAccepted = (requested: Buffer): boolean => {
+    let ok = false;
+    for (const p of accepted) if (requested.length === p.length && timingSafeEqual(requested, p)) ok = true;
+    return ok;
+  };
   const host = "127.0.0.1:" + bridge.port;
   const server = http.createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, async (req, res) => {
     const requested = Buffer.from(req.url ?? "");
-    if (req.socket.remoteAddress !== "127.0.0.1" || req.headers.host !== host || req.headers.origin !== undefined
-      || requested.length !== expected.length || !timingSafeEqual(requested, expected)) {
+    if (req.socket.remoteAddress !== "127.0.0.1" || req.headers.host !== host || req.headers.origin !== undefined || !pathAccepted(requested)) {
       res.writeHead(404).end();
       return;
     }
@@ -54,7 +65,8 @@ export async function listenAdapterBridge(db: Db, home: string, bridge: AdapterB
         res.writeHead(403).end();
         return;
       }
-      await handleMcp(db, home, req, res, undefined, null, true, ingestNote);
+      // The URL carries the profile; the path itself was checked above. Still observation mode only.
+      await handleMcp(db, home, req, res, new URL(req.url ?? "/", "http://127.0.0.1"), null, true, ingestNote);
     } catch {
       if (!res.headersSent) res.writeHead(500);
       res.end();

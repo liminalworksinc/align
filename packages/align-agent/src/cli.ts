@@ -106,13 +106,14 @@ export async function main(argv: string[]): Promise<void> {
     if (code) process.exitCode = code;
     return;
   }
-  // Mission Control commands (align audit --spend, align focus) keep their state in the supervision directory and, like
-  // the v3 commands below, never create ALIGN_HOME. The registry module is tiny; each command loads on use.
+  // Mission Control commands (align audit, focus, mode, ...) keep their state in the
+  // supervision directory and, like the v3 commands below, never create ALIGN_HOME. The registry module is tiny; each
+  // command loads on use.
   const { MC_COMMANDS } = await import("./supervision/mc-cli.ts");
-  // Plain audit retains the session report. Spending filters select the local ledger.
-  const spendAudit = cmd === "audit" && rest.some((arg) => /^(?:--spend|--cold|--window(?:=.*)?)$/.test(arg));
+  // Plain audit retains the session report. Spending and mission filters select the local ledger.
+  const spendAudit = cmd === "audit" && rest.some((arg) => /^(?:--spend|--cold|--(?:window|mission)(?:=.*)?)$/.test(arg));
   if ((cmd !== "audit" && MC_COMMANDS.has(cmd)) || spendAudit) {
-    // mcMain gives the command the supervision environment, and the workspace home from this process's own.
+    // mcMain gives the command the supervision environment.
     const { mcMain } = await import("./supervision/mc-cli.ts");
     const code = await mcMain(cmd, spendAudit ? rest.filter((arg) => arg !== "--spend") : rest, process.env);
     if (code) process.exitCode = code;
@@ -122,8 +123,9 @@ export async function main(argv: string[]): Promise<void> {
   // directory, the one the local background service serves.
   if (cmd === "v3" || TOP_LEVEL_V3_COMMANDS.has(cmd)) {
     const { supervisionEnv } = await import("./supervision/cli.ts");
+    const supEnv = supervisionEnv(process.env);
     const { v3Command } = await import("./supervision/v3/cli.ts");
-    const code = await v3Command(cmd === "v3" ? rest : [cmd, ...rest], supervisionEnv(process.env), {
+    const code = await v3Command(cmd === "v3" ? rest : [cmd, ...rest], supEnv, {
       workspaceHome: resolvePaths(process.env).alignHome,
       personPresent: personPresent(),
     });

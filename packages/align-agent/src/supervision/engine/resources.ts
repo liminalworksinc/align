@@ -1,7 +1,7 @@
 // Resources guard (spec 5.6 items 1 and 2): frontier-model spend coming from temp folders in the last day, free disk
-// space, and, only when the disk is low, the regenerable cache folders in recently used repositories. A snapshot is
-// one row of audit_snapshots (window_key 'resources'); align audit reads the newest one, when there is one. align-d's
-// job that writes them has no switch yet, so it is off. Nothing here deletes anything or runs a program: the cache scan
+// space, and, only when the disk is low, the regenerable cache folders in recently used repositories. align-d writes
+// one snapshot every RESOURCES_INTERVAL_MS (window_key 'resources' in audit_snapshots); align audit, align clean
+// --preview and the MCP audit read the newest one. Nothing here deletes anything or runs a program: the cache scan
 // uses lstat and opendir only, never follows a symlink and never leaves the folder it scans.
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -416,7 +416,7 @@ export async function scanCaches(roots: readonly string[], opts: ScanCachesOptio
 /**
  * scanCaches with this platform's rules: roots compared by pa.pathKey (case-only spellings of one folder are one root
  * on darwin and win32), and the home folder (opts.home, default pa.homeDir()) and every folder above it never a root.
- * Every cache scan in Align (the align-d resources job, align audit) goes through here.
+ * Every cache scan in Align (the align-d resources job, align audit, align clean --preview) goes through here.
  */
 export function scanCachesOn(pa: PlatformAdapter, roots: readonly string[], opts: Omit<ScanCachesOptions, "pathApi" | "pathKey"> = {}): Promise<CacheScan> {
   return scanCaches(roots, { ...opts, pathApi: pa.pathApi, pathKey: pa.pathKey, home: opts.home ?? pa.homeDir() });
@@ -471,7 +471,7 @@ export function writeResourcesSnapshot(db: Db, snap: ResourcesSnapshot): string 
 // ---- reading a stored snapshot back --------------------------------------------------------------------------------
 //
 // A snapshot row is JSON in align.db, which any program running as the person can write. Its text reaches a terminal
-// (align audit), so it is rebuilt field by field: known keys only,
+// (align audit, align clean --preview) and a model (align_audit), so it is rebuilt field by field: known keys only,
 // numbers finite and not negative, booleans real booleans, kinds from the fixed list, labels through safeLabel again,
 // and paths, roots and model names with no control or invisible format characters (an entry that has them is dropped,
 // because a cleaned path would name a different folder).

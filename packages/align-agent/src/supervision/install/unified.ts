@@ -10,9 +10,10 @@ import { removeBlockRecord } from "../engine/block-record.ts";
 import { installService, launchdPlist, serviceFile, systemdUnit, UNIFIED_LABEL, uninstallService } from "./service.ts";
 import { withWakePath } from "../engine/wake.ts";
 import { detected, loadManifests, renderMcpEntry, type Manifest } from "../adapters/manifest.ts";
-import { bridgeFile, bridgeUrl, createAdapterBridge, readAdapterBridge, type AdapterBridge } from "../adapters/mcp-bridge.ts";
+import { BRIDGE_MISSION_QUERY, bridgeFile, bridgeUrl, createAdapterBridge, readAdapterBridge, type AdapterBridge } from "../adapters/mcp-bridge.ts";
 import { DEFAULT_PORT } from "../version.ts";
 import { ingressEnvironment, ingressOverridesFile, type IngressOptions } from "../ingress.ts";
+import { readMissionMode } from "../mission-mode.ts";
 import { ensureIpcSalt, probeIpc } from "../platform/ipc.ts";
 import { checkSupervisionHome, checkSupervisionHomePlace, permsFor, type HomeCheck, type RunSync } from "../platform/perms.ts";
 import { isPrivateDirStat, isPrivateFileStat } from "../platform/private-file.ts";
@@ -49,7 +50,12 @@ interface ManagedInstall {
   adapterBridgeSha?: string;
   ingressOverridesSha?: string;
   service: { file: string; sha256: string } | null;
+  /** "mission" while align mission enable has switched the MCP registrations to the mission profile (absent: default). */
+  mcpProfile?: "mission";
 }
+
+/** The MCP profile a registration asks align-d for: the mission profile or the default endpoint (null). */
+export type McpProfile = "mission" | null;
 
 interface ManagedAdapter {
   id: string;
@@ -74,37 +80,69 @@ function regular(file: string): Buffer | null {
   return fs.readFileSync(file);
 }
 
-function command(record: ManagedInstall, harness?: string): string[] {
-  return [record.cli, "supervise", "mcp-stdio", ...(harness ? ["--harness", harness] : []), "--home", record.home];
+const recordProfile = (record: ManagedInstall): McpProfile => (record.mcpProfile === "mission" ? "mission" : null);
+
+// `--profile mission` goes before `--home`: `align supervise mcp-stdio` takes --home only as its last two words.
+function command(record: ManagedInstall, harness?: string, profile: McpProfile = recordProfile(record)): string[] {
+  return [record.cli, "supervise", "mcp-stdio", ...(harness ? ["--harness", harness] : []), ...(profile === "mission" ? ["--profile", "mission"] : []), "--home", record.home];
 }
 
-function claudeEntry(record: ManagedInstall) {
-  return { type: "stdio", command: record.node, args: command(record, "claude-code") };
+function claudeEntry(record: ManagedInstall, profile: McpProfile = recordProfile(record)) {
+  return { type: "stdio", command: record.node, args: command(record, "claude-code", profile) };
 }
 
-function antigravityMcpEntry(record: ManagedInstall) {
-  return { command: record.node, args: command(record, "antigravity") };
+function antigravityMcpEntry(record: ManagedInstall, profile: McpProfile = recordProfile(record)) {
+  return { command: record.node, args: command(record, "antigravity", profile) };
 }
 
-function cursorMcpEntry(record: ManagedInstall) {
-  return { command: record.node, args: command(record, "cursor") };
+function cursorMcpEntry(record: ManagedInstall, profile: McpProfile = recordProfile(record)) {
+  return { command: record.node, args: command(record, "cursor", profile) };
 }
 
-function geminiCliMcpEntry(record: ManagedInstall) {
-  return { command: record.node, args: command(record, "gemini-cli") };
+function geminiCliMcpEntry(record: ManagedInstall, profile: McpProfile = recordProfile(record)) {
+  return { command: record.node, args: command(record, "gemini-cli", profile) };
 }
 
-function codexBlock(record: ManagedInstall): string {
-  return [BEGIN, "[mcp_servers." + NAME + "]", "command = " + JSON.stringify(record.node), "args = " + JSON.stringify(command(record, "codex")), END, ""].join("\n");
+function codexBlock(record: ManagedInstall, profile: McpProfile = recordProfile(record)): string {
+  return [BEGIN, "[mcp_servers." + NAME + "]", "command = " + JSON.stringify(record.node), "args = " + JSON.stringify(command(record, "codex", profile)), END, ""].join("\n");
+}
+
+/** Both shapes Align may have written for one registration: the default endpoint and the mission profile. */
+const PROFILES: readonly McpProfile[] = [null, "mission"];
+
+/** The private adapter bridge URL as installUnified writes it (bridgeUrl): loopback, a 64-hex token, /mcp. */
+const BRIDGE_URL = /^http:\/\/127\.0\.0\.1:\d{1,5}\/[0-9a-f]{64}\/mcp$/;
+
+function hasBridgeUrl(value: unknown): boolean {
+  if (typeof value === "string") return BRIDGE_URL.test(value);
+  if (Array.isArray(value)) return value.some(hasBridgeUrl);
+  return !!value && typeof value === "object" && Object.values(value).some(hasBridgeUrl);
 }
 
 /**
- * The stdio shim custom adapters start. It bakes layout(home).socket (the socket path on macOS and Linux, the salted pipe name on Windows). On Windows only, the shim first reads the
+ * A custom adapter's entry for one profile. The entry Align recorded at install is the default; for the mission
+ * profile every value that is exactly the bridge URL gets ?profile=mission (installUnified only accepts the URL as a
+ * complete value, exactBridgeReferences). A stdio adapter's entry is the same for both profiles: its shim carries it.
+ */
+function adapterEntryFor(entry: Record<string, unknown>, profile: McpProfile): Record<string, unknown> {
+  if (profile !== "mission") return entry;
+  const map = (value: unknown): unknown => {
+    if (typeof value === "string") return BRIDGE_URL.test(value) ? value + BRIDGE_MISSION_QUERY : value;
+    if (Array.isArray(value)) return value.map(map);
+    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, map(child)]));
+    return value;
+  };
+  return map(entry) as Record<string, unknown>;
+}
+
+/**
+ * The stdio shim custom adapters start; the mission profile is runStdio's 5th argument. It bakes layout(home).socket
+ * (the socket path on macOS and Linux, the salted pipe name on Windows). On Windows only, the shim first reads the
  * home's ipc-salt through ipcEndpoint, so its connection can check align-d's D40 proof (platform/ipc.ts); the macOS
  * and Linux text is unchanged.
  */
-function adapterShimText(home: string, platform: NodeJS.Platform = process.platform): string {
-  const call = "await runStdio(" + JSON.stringify(layout(home, platform).socket) + ");\n";
+function adapterShimText(home: string, profile: McpProfile, platform: NodeJS.Platform = process.platform): string {
+  const call = "await runStdio(" + JSON.stringify(layout(home, platform).socket) + (profile === "mission" ? ', false, process.cwd(), undefined, "mission"' : "") + ");\n";
   const salt = platform === "win32" ? 'import { ipcEndpoint } from "./supervision/platform/ipc.js";\nipcEndpoint(' + JSON.stringify(home) + ', "win32");\n' : "";
   return '#!/usr/bin/env node\nimport { runStdio } from "./supervision/mcp-stdio.js";\n' + salt + call;
 }
@@ -185,11 +223,12 @@ export function inspectUnified(home: string, env: NodeJS.ProcessEnv) {
   if (record.claude) {
     const file = paths.claudeJson;
     const doc = regular(file) ? readJsonObject(file) : {};
-    checks.push({ name: "claude", file, present: same(doc.mcpServers?.[NAME], claudeEntry(record)) });
+    checks.push({ name: "claude", file, present: PROFILES.some((profile) => same(doc.mcpServers?.[NAME], claudeEntry(record, profile))) });
   }
   if (record.codex) {
     const file = path.join(paths.codexHome, "config.toml");
-    checks.push({ name: "codex", file, present: !!regular(file)?.toString("utf8").includes(codexBlock(record).trimEnd()) });
+    const toml = regular(file)?.toString("utf8");
+    checks.push({ name: "codex", file, present: !!toml && PROFILES.some((profile) => toml.includes(codexBlock(record, profile).trimEnd())) });
   }
   if (record.antigravity) {
     const file = path.join(paths.geminiConfig, "hooks.json");
@@ -201,17 +240,17 @@ export function inspectUnified(home: string, env: NodeJS.ProcessEnv) {
   if (record.antigravityMcp) {
     const file = path.join(paths.geminiConfig, "mcp_config.json");
     const doc = jsonConfig(regular(file), file);
-    checks.push({ name: "antigravity MCP", file, present: same(doc.mcpServers?.[NAME], antigravityMcpEntry(record)) });
+    checks.push({ name: "antigravity MCP", file, present: PROFILES.some((profile) => same(doc.mcpServers?.[NAME], antigravityMcpEntry(record, profile))) });
   }
   if (record.cursorMcp) {
     const file = path.join(paths.cursorDir, "mcp.json");
     const doc = jsonConfig(regular(file), file);
-    checks.push({ name: "cursor MCP", file, present: same(doc.mcpServers?.[NAME], cursorMcpEntry(record)) });
+    checks.push({ name: "cursor MCP", file, present: PROFILES.some((profile) => same(doc.mcpServers?.[NAME], cursorMcpEntry(record, profile))) });
   }
   if (record.geminiCliMcp) {
     const file = paths.geminiSettings;
     const doc = jsonConfig(regular(file), file);
-    checks.push({ name: "gemini-cli MCP", file, present: same(doc.mcpServers?.[NAME], geminiCliMcpEntry(record)) });
+    checks.push({ name: "gemini-cli MCP", file, present: PROFILES.some((profile) => same(doc.mcpServers?.[NAME], geminiCliMcpEntry(record, profile))) });
   }
   if (record.opencode) {
     const file = path.join(paths.opencodeDir, "plugins", NAME + ".ts");
@@ -219,7 +258,7 @@ export function inspectUnified(home: string, env: NodeJS.ProcessEnv) {
   }
   for (const adapter of record.adapters ?? []) {
     const doc = jsonConfig(regular(adapter.file), adapter.file);
-    checks.push({ name: adapter.id, file: adapter.file, present: same(doc[adapter.key]?.[NAME], adapter.entry) });
+    checks.push({ name: adapter.id, file: adapter.file, present: PROFILES.some((profile) => same(doc[adapter.key]?.[NAME], adapterEntryFor(adapter.entry, profile))) });
   }
   if (record.adapterBridgeSha) {
     const file = bridgeFile(home);
@@ -238,6 +277,178 @@ export function inspectUnified(home: string, env: NodeJS.ProcessEnv) {
     checks.push({ name: "service", file: record.service.file, present: !!bytes && sha(bytes) === record.service.sha256 });
   }
   return checks;
+}
+
+/** What one managed MCP registration asks align-d for right now. */
+export type RegistrationProfile = "default" | "mission" | "changed" | "missing" | "unreadable";
+
+export interface McpRegistration {
+  /** "claude", "codex", "antigravity MCP", "cursor MCP", "gemini-cli MCP", or a custom adapter id. */
+  name: string;
+  file: string;
+  /**
+   * default or mission: the entry Align installed, in that profile. changed: the entry is there but is not one Align
+   * wrote. missing: the entry (or its file) is gone. unreadable: the file could not be read (error says why).
+   */
+  profile: RegistrationProfile;
+  error?: string;
+}
+
+/** One file a profile switch rewrites: its bytes when planned (they must still match when written) and after. */
+export interface ProfileWrite {
+  file: string;
+  before: Buffer;
+  after: Buffer;
+}
+
+export interface McpProfilePlan {
+  /** A managed install record exists (align supervise install). Without one there is nothing to switch. */
+  installed: boolean;
+  /** The profile the install record says the registrations were switched to. */
+  recorded: McpProfile;
+  registrations: McpRegistration[];
+  /** In order, the install record last. Empty when nothing needs to change (and always for mcpProfileStatus). */
+  writes: ProfileWrite[];
+}
+
+const profileLabel = (profile: McpProfile): RegistrationProfile => (profile === "mission" ? "mission" : "default");
+
+/**
+ * Read every MCP registration the install record lists and, when target is given, plan the rewrite to that profile.
+ * Only MCP registrations change: Claude Code, Codex, Antigravity, Cursor and Gemini CLI entries, HTTP adapter entries
+ * (bridge URL with or without ?profile=mission), the stdio adapter shim, and the record's mcpProfile. Hooks, the
+ * OpenCode plugin, the runtime and the service definition are never touched, and nothing is installed, started or
+ * stopped. A registration that is missing is reported and skipped; one that was changed after install, or cannot be
+ * read, stops the plan (an Error naming the file) so nothing is half switched.
+ */
+function profileScan(home: string, env: NodeJS.ProcessEnv, target: McpProfile | undefined, platform: NodeJS.Platform): McpProfilePlan {
+  const record = readManagedInstall(home);
+  if (!record) return { installed: false, recorded: null, registrations: [], writes: [] };
+  const p = harnessPaths(env);
+  const switching = target !== undefined;
+  const registrations: McpRegistration[] = [];
+  const docs = new Map<string, { file: string; before: Buffer; doc: Record<string, any>; changed: boolean }>();
+  const other: ProfileWrite[] = [];
+  type Reading = { state: RegistrationProfile; apply?: () => void };
+
+  const visit = (name: string, file: string, read: () => Reading) => {
+    let reading: Reading;
+    try {
+      reading = read();
+    } catch (error) {
+      if (switching) throw new Error(`Could not read the ${name} registration in ${file}: ${(error as Error).message}`);
+      registrations.push({ name, file, profile: "unreadable", error: (error as Error).message });
+      return;
+    }
+    registrations.push({ name, file, profile: reading.state });
+    if (!switching || reading.state === "missing" || reading.state === profileLabel(target)) return;
+    if (reading.state === "changed" || !reading.apply) {
+      throw new Error(`The ${name} registration in ${file} is not the one Align installed, so Align will not rewrite it.`);
+    }
+    reading.apply();
+  };
+  // Several registrations can share one file (a custom adapter may write into Claude Code's file), so each physical
+  // file is parsed once and written once.
+  const jsonDoc = (file: string) => {
+    const before = regular(file);
+    if (!before) return null;
+    const key = fs.realpathSync(file);
+    let doc = docs.get(key);
+    if (!doc) docs.set(key, (doc = { file, before, doc: jsonConfig(before, file), changed: false }));
+    return doc;
+  };
+  const jsonEntry = (file: string, key: string, entryFor: (profile: McpProfile) => unknown) => (): Reading => {
+    const doc = jsonDoc(file);
+    const box = doc?.doc[key];
+    const has = !!box && typeof box === "object" && !Array.isArray(box) && Object.hasOwn(box, NAME);
+    const state: RegistrationProfile = !has ? "missing" : same(box[NAME], entryFor(null)) ? "default" : same(box[NAME], entryFor("mission")) ? "mission" : "changed";
+    return { state, apply: () => {
+      box[NAME] = entryFor(target!);
+      doc!.changed = true;
+    } };
+  };
+
+  if (record.claude) visit("claude", p.claudeJson, jsonEntry(p.claudeJson, "mcpServers", (profile) => claudeEntry(record, profile)));
+  if (record.codex) {
+    const file = path.join(p.codexHome, "config.toml");
+    visit("codex", file, () => {
+      const before = regular(file);
+      const toml = before?.toString("utf8") ?? "";
+      const block = (profile: McpProfile) => codexBlock(record, profile).trimEnd();
+      const state: RegistrationProfile = toml.includes(block(null)) ? "default" : toml.includes(block("mission")) ? "mission" : toml.includes(BEGIN) ? "changed" : "missing";
+      const from = block(state === "mission" ? "mission" : null);
+      return { state, apply: () => other.push({ file, before: before!, after: Buffer.from(toml.replace(from, () => block(target!))) }) };
+    });
+  }
+  if (record.antigravityMcp) {
+    const file = path.join(p.geminiConfig, "mcp_config.json");
+    visit("antigravity MCP", file, jsonEntry(file, "mcpServers", (profile) => antigravityMcpEntry(record, profile)));
+  }
+  if (record.cursorMcp) {
+    const file = path.join(p.cursorDir, "mcp.json");
+    visit("cursor MCP", file, jsonEntry(file, "mcpServers", (profile) => cursorMcpEntry(record, profile)));
+  }
+  if (record.geminiCliMcp) visit("gemini-cli MCP", p.geminiSettings, jsonEntry(p.geminiSettings, "mcpServers", (profile) => geminiCliMcpEntry(record, profile)));
+
+  // stdio adapters all start the one shim in the runtime, so the shim decides their profile and is written once.
+  let shim: Reading | undefined;
+  const shimReading = (): Reading => {
+    if (shim) return shim;
+    const file = adapterShim(record);
+    const before = regular(file);
+    const text = before?.toString("utf8");
+    const state: RegistrationProfile = !before ? "missing"
+      : text === adapterShimText(home, null, platform) ? "default" : text === adapterShimText(home, "mission", platform) ? "mission" : "changed";
+    let written = false;
+    return (shim = { state, apply: () => {
+      if (written) return;
+      written = true;
+      other.push({ file, before: before!, after: Buffer.from(adapterShimText(home, target!, platform)) });
+    } });
+  };
+  for (const adapter of record.adapters ?? []) {
+    if (hasBridgeUrl(adapter.entry)) {
+      visit(adapter.id, adapter.file, jsonEntry(adapter.file, adapter.key, (profile) => adapterEntryFor(adapter.entry, profile)));
+    } else {
+      visit(adapter.id, adapter.file, () => {
+        const entry = jsonEntry(adapter.file, adapter.key, () => adapter.entry)();
+        return entry.state === "default" ? shimReading() : { state: entry.state };
+      });
+    }
+  }
+
+  const recorded = recordProfile(record);
+  if (!switching) return { installed: true, recorded, registrations, writes: [] };
+  const writes: ProfileWrite[] = [
+    ...[...docs.values()].filter((d) => d.changed).map((d) => ({ file: d.file, before: d.before, after: Buffer.from(jsonText(d.doc)) })),
+    ...other,
+  ];
+  const next: ManagedInstall = { ...record };
+  if (target === "mission") next.mcpProfile = "mission";
+  else delete next.mcpProfile;
+  const recordFile = statePath(home);
+  const before = regular(recordFile)!;
+  const after = Buffer.from(jsonText(next));
+  if (!before.equals(after)) writes.push({ file: recordFile, before, after });
+  return { installed: true, recorded, registrations, writes };
+}
+
+/**
+ * Each managed MCP registration and which profile it carries now. Reads only; an unreadable file is reported.
+ * `platform` (default this machine's) picks the stdio shim text compared against (adapterShimText).
+ */
+export function mcpProfileStatus(home: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): McpProfilePlan {
+  return profileScan(home, env, undefined, platform);
+}
+
+/**
+ * The files to rewrite so every managed MCP registration carries this profile (null: the default endpoint), with
+ * their current bytes. Reads only; the caller writes them in order, checks each file still has its planned bytes
+ * first, and restores every file if a write fails. This is the registrations-only path: installUnified refuses an
+ * existing install and always writes the runtime and the service definition.
+ */
+export function planMcpProfile(home: string, env: NodeJS.ProcessEnv, profile: McpProfile, platform: NodeJS.Platform = process.platform): McpProfilePlan {
+  return profileScan(home, env, profile, platform);
 }
 
 /**
@@ -478,7 +689,7 @@ export async function installUnified(home: string, env: NodeJS.ProcessEnv, dist:
       (next.adapters ??= []).push({ id: adapter.id, file: config.file, key: config.key, entry, createdContainer, createdFile: before === null, originalMode });
     }
     if (custom.length) {
-      writeAtomic(adapterShim(next), adapterShimText(home, platform), 0o700);
+      writeAtomic(adapterShim(next), adapterShimText(home, recordProfile(next), platform), 0o700);
     }
     if (adapterBridge) {
       const data = Buffer.from(jsonText(adapterBridge));
@@ -510,6 +721,13 @@ export async function installUnified(home: string, env: NodeJS.ProcessEnv, dist:
     throw error;
   }
   const lines = ["Installed local supervision. Workspace commands continue to use their existing install."];
+  // A new install always registers the default tools, even when the mission mode switch from an earlier install is
+  // still on: only align mission enable, run by a person, may turn the mission tools on (an agent could write the
+  // switch file itself). Say so, so the person can switch them back.
+  const registered = next.claude || next.codex || next.antigravityMcp || next.cursorMcp || next.geminiCliMcp || !!next.adapters?.length;
+  if (registered && readMissionMode(home)?.enabled) {
+    lines.push("Mission mode is on, but this install registered the default tools. Run align mission enable in your own terminal to switch the registrations to the mission tools.");
+  }
   if (opts.start && service.file) {
     if (sha(regular(service.file)!) !== next.service!.sha256) throw new Error("Service definition changed before activation.");
     lines.push(...installService(spec, { load: true, dryRun: false }, servicePortFor(platform, opts.os?.run, { env })).lines);
@@ -565,7 +783,8 @@ export async function uninstallUnified(home: string, env: NodeJS.ProcessEnv): Pr
   }
   const codex = path.join(p.codexHome, "config.toml");
   const toml = record.codex ? regular(codex)?.toString("utf8") : undefined;
-  const block = codexBlock(record);
+  const blocks = PROFILES.map((profile) => codexBlock(record, profile));
+  const block = blocks.find((b) => toml?.includes(b.trimEnd())) ?? blocks[0];
   if (toml?.includes(BEGIN) && !toml.includes(block.trimEnd())) throw new Error("Codex supervision block changed after install.");
   const plugin = path.join(p.opencodeDir, "plugins", NAME + ".ts");
   const pluginBytes = record.opencode ? regular(plugin) : null;
@@ -588,7 +807,7 @@ export async function uninstallUnified(home: string, env: NodeJS.ProcessEnv): Pr
     return update;
   };
   const claude = record.claude ? jsonUpdate(p.claudeJson) : undefined;
-  if (claude && same(claude.doc.mcpServers?.[NAME], claudeEntry(record))) {
+  if (claude && PROFILES.some((profile) => same(claude.doc.mcpServers?.[NAME], claudeEntry(record, profile)))) {
     delete claude.doc.mcpServers[NAME];
     if (record.claudeCreatedServers && !Object.keys(claude.doc.mcpServers).length) delete claude.doc.mcpServers;
     claude.changed = true;
@@ -601,21 +820,21 @@ export async function uninstallUnified(home: string, env: NodeJS.ProcessEnv): Pr
     gemini.created = record.antigravityCreated;
   }
   const geminiMcp = record.antigravityMcp ? jsonUpdate(path.join(p.geminiConfig, "mcp_config.json")) : undefined;
-  if (geminiMcp && same(geminiMcp.doc.mcpServers?.[NAME], antigravityMcpEntry(record))) {
+  if (geminiMcp && PROFILES.some((profile) => same(geminiMcp.doc.mcpServers?.[NAME], antigravityMcpEntry(record, profile)))) {
     delete geminiMcp.doc.mcpServers[NAME];
     if (record.antigravityMcpCreatedServers && !Object.keys(geminiMcp.doc.mcpServers).length) delete geminiMcp.doc.mcpServers;
     geminiMcp.changed = true;
     geminiMcp.created = record.antigravityMcpCreated;
   }
   const cursorMcp = record.cursorMcp ? jsonUpdate(path.join(p.cursorDir, "mcp.json")) : undefined;
-  if (cursorMcp && same(cursorMcp.doc.mcpServers?.[NAME], cursorMcpEntry(record))) {
+  if (cursorMcp && PROFILES.some((profile) => same(cursorMcp.doc.mcpServers?.[NAME], cursorMcpEntry(record, profile)))) {
     delete cursorMcp.doc.mcpServers[NAME];
     if (record.cursorMcpCreatedServers && !Object.keys(cursorMcp.doc.mcpServers).length) delete cursorMcp.doc.mcpServers;
     cursorMcp.changed = true;
     cursorMcp.created = record.cursorMcpCreated;
   }
   const geminiCliMcp = record.geminiCliMcp ? jsonUpdate(p.geminiSettings) : undefined;
-  if (geminiCliMcp && same(geminiCliMcp.doc.mcpServers?.[NAME], geminiCliMcpEntry(record))) {
+  if (geminiCliMcp && PROFILES.some((profile) => same(geminiCliMcp.doc.mcpServers?.[NAME], geminiCliMcpEntry(record, profile)))) {
     delete geminiCliMcp.doc.mcpServers[NAME];
     if (record.geminiCliMcpCreatedServers && !Object.keys(geminiCliMcp.doc.mcpServers).length) delete geminiCliMcp.doc.mcpServers;
     geminiCliMcp.changed = true;
@@ -626,7 +845,7 @@ export async function uninstallUnified(home: string, env: NodeJS.ProcessEnv): Pr
     if (!update) continue;
     update.created ||= adapter.createdFile;
     const container = update.doc[adapter.key];
-    if (container && same(container[NAME], adapter.entry)) {
+    if (container && PROFILES.some((profile) => same(container[NAME], adapterEntryFor(adapter.entry, profile)))) {
       delete container[NAME];
       if (adapter.createdContainer && !Object.keys(container).length) delete update.doc[adapter.key];
       update.changed = true;

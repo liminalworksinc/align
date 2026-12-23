@@ -21,10 +21,11 @@
 // Delivery rules (planDelivery, PLAN PR 5 task 1):
 //   - desktop: at most DESKTOP_MAX_PER_HOUR (30) medium and low rows sent per hour, beyond that suppressed
 //     (rate_limit); a high row is never counted against the cap or dropped by it;
-//   - while the caller says a call is on (DeliveryContext.onCall): desktop and terminal rows of medium and low severity
-//     are suppressed (on_a_call); high ones are held queued until the call ends, then delivered, and the badge counts
-//     them meanwhile. Slack rows still go;
-//   - while the caller says quiet hours are on (DeliveryContext.quietNow): desktop rows of medium and low severity are
+//   - On a Call, when a person turned the call on (engine/fleet.ts callHoldsAlerts): desktop and terminal rows of
+//     medium and low severity are suppressed (on_a_call); high ones are held queued until the call ends, then
+//     delivered, and the badge counts them meanwhile. Slack rows still go. A call an agent's shell turned on pauses
+//     sessions and changes no delivery;
+//   - quiet hours (fleet_state.quiet_hours_json, engine/fleet.ts): desktop rows of medium and low severity are
 //     suppressed (quiet_hours); high is never held back by quiet hours;
 //   - terminal means the status.json badge (B6): a terminal row counts as delivered once a badge that includes it is
 //     written (deliverTerminalRows);
@@ -40,6 +41,7 @@ import { writeFileAtomic } from "../../shared/fsx.ts";
 import { stmt, tx, type Db } from "../db/open.ts";
 import { layout } from "../paths.ts";
 import { isPrivateFileStat } from "../platform/private-file.ts";
+import { callHoldsAlerts, localMinutes, quietHoursActive, readQuietHours } from "./fleet.ts";
 import { PENDING_TTL_MS } from "./mc-thresholds.ts";
 import { maskUser, pathContext, redactSecrets, replaceEmDashes, stripUnsafeText, type PathContext } from "./text-checks.ts";
 
@@ -430,9 +432,9 @@ export function openAlerts(db: Db, now: number, limit: number): OpenAlert[] {
 
 /** What the drain loop knows at the moment it delivers. */
 export interface DeliveryContext {
-  /** A call the person turned on is on. A call an agent started holds nothing. */
+  /** A call the person turned on is on (engine/fleet.ts callHoldsAlerts). A call an agent started holds nothing. */
   onCall: boolean;
-  /** Quiet hours cover the local time now. */
+  /** Quiet hours cover the local time now (fleet_state.quiet_hours_json). */
   quietNow: boolean;
   /** Desktop rows of medium and low severity sent in the last hour (desktopSentLastHour). */
   desktopSentLastHour: number;
@@ -454,15 +456,15 @@ export function desktopSentLastHour(db: Db, now: number): number {
 }
 
 /**
- * The delivery context from the ledger at `now`: the desktop rows sent in the last hour. A call and quiet hours read as
- * off. Whether a
+ * The delivery context from the ledger at `now`: the call (readFleet), quiet hours (readQuietHours and
+ * quietHoursActive at `localMinute`, default localMinutes(now)) and the desktop rows sent in the last hour. Whether a
  * remote transport is configured and whether a desktop banner can be shown are the caller's to say (false and true
  * when not given). The drain reads it once per pass and adds one to desktopSentLastHour for each desktop row it sends.
  */
-export function deliveryContext(db: Db, now: number, opts: { remoteConfigured?: boolean; desktopAvailable?: boolean } = {}): DeliveryContext {
+export function deliveryContext(db: Db, now: number, opts: { remoteConfigured?: boolean; desktopAvailable?: boolean; localMinute?: number } = {}): DeliveryContext {
   return {
-    onCall: false,
-    quietNow: false,
+    onCall: callHoldsAlerts(db),
+    quietNow: quietHoursActive(readQuietHours(db), opts.localMinute ?? localMinutes(now)),
     desktopSentLastHour: desktopSentLastHour(db, now),
     remoteConfigured: opts.remoteConfigured === true,
     desktopAvailable: opts.desktopAvailable !== false,
@@ -471,8 +473,8 @@ export function deliveryContext(db: Db, now: number, opts: { remoteConfigured?: 
 
 /**
  * Deliver, hold or suppress one queued row (PLAN PR 5 task 1). Fields missing from `ctx` are read from the ledger at
- * `now` when the row's channel needs them (deliveryContext), except remoteConfigured, onCall and quietNow (false) and
- * desktopAvailable (true). In order:
+ * `now` when the row's channel needs them (deliveryContext), except remoteConfigured (false) and desktopAvailable
+ * (true). In order:
  *   - acknowledged already: suppress (acked);
  *   - slack: deliver when a transport is configured, else suppress (channel_off); a call or quiet hours never stop it;
  *   - teams, telegram, webhook: suppress (channel_off), no transport exists (D8);
@@ -481,7 +483,7 @@ export function deliveryContext(db: Db, now: number, opts: { remoteConfigured?: 
  *     (on_a_call); in quiet hours suppress medium and low (quiet_hours), never high; a high row is delivered now; a
  *     medium or low one is suppressed (rate_limit) once DESKTOP_MAX_PER_HOUR medium and low rows were sent in the
  *     last hour; else deliver.
- * "On a call" means a call the person turned on: a call an agent's shell started holds and
+ * "On a call" means a call the person turned on (callHoldsAlerts): a call an agent's shell started holds and
  * suppresses nothing. A held row stays queued; the drain asks again on its next pass and delivers it once the call
  * ends. The badge counts a held high row meanwhile (badgeCounts).
  */
@@ -490,17 +492,17 @@ export function planDelivery(
 ): DeliveryPlan {
   if (row.acked_at !== null && row.acked_at !== undefined) return suppress("acked");
   const high = row.severity === "high";
-  const onCall = ctx.onCall === true;
+  const onCall = (): boolean => ctx.onCall ?? callHoldsAlerts(db);
   switch (row.channel) {
     case "slack":
       return ctx.remoteConfigured === true ? DELIVER : suppress("channel_off");
     case "terminal":
-      if (onCall) return high ? HOLD : suppress("on_a_call");
+      if (onCall()) return high ? HOLD : suppress("on_a_call");
       return DELIVER;
     case "desktop": {
       if (ctx.desktopAvailable === false) return suppress("channel_off");
-      if (onCall) return high ? HOLD : suppress("on_a_call");
-      if (!high && ctx.quietNow === true) return suppress("quiet_hours");
+      if (onCall()) return high ? HOLD : suppress("on_a_call");
+      if (!high && (ctx.quietNow ?? quietHoursActive(readQuietHours(db), localMinutes(now)))) return suppress("quiet_hours");
       // The hourly cap is for medium and low banners. A high one is never dropped by it: an agent can use the cap up
       // with its own watch banners, and a suppressed row is never tried again.
       if (high) return DELIVER;

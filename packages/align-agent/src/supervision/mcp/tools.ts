@@ -7,7 +7,7 @@ import { filterSql, projectSql, resolveCwd, type Filter } from "../engine/filter
 import { refreshBlockRecord } from "../engine/block-record.ts";
 import { addGuardrail, checkGuardrails, listGuardrails, removeGuardrail, type AddGuardrailInput, type GuardrailRow } from "../engine/guardrails.ts";
 import { ingestEvent, touchSession, KINDS } from "../engine/ingest.ts";
-import { control, drain, formatMessages, guardrailContext, latchFor, openEscalation, peerLabels, steer, type MessageRow, type Mode, type SteerInput } from "../engine/mailbox.ts";
+import { control, drain, formatMessages, guardrailContext, latchFor, openEscalation, peerLabels, steer, SteerError, type MessageRow, type Mode, type SteerInput } from "../engine/mailbox.ts";
 import { diffBlobs, snapshotDrift } from "../engine/steering.ts";
 import { iso, resolveWindow, WINDOW_PATTERN, type WindowSpec } from "../time.ts";
 import { autoClassify, warmCommonRoots, bind, createProject, listProjects, merge, renameProject, setAutoClassify, unclassified } from "../engine/projects.ts";
@@ -18,6 +18,9 @@ import { NO_PRICE_HELP } from "../spend/overrides.ts";
 import { guardrailsOff, GUARDRAILS_OFF } from "../engine/block-record.ts";
 import type { Schema } from "./validate.ts";
 import type { Actor } from "../engine/confirm.ts";
+import { configuredGuardVerifier } from "../engine/mission-guard.ts";
+import { MODE_WORDS, strictHandoffText } from "../engine/mode-rules.ts";
+import { dbProofVerifier, homeProofVerifier, strictLocalMode, strictSenderFolder } from "../engine/modes.ts";
 
 /** Why local log reading is behind or stopped for a window that starts at `fromMs`, or null when it is current. */
 export type IngestNote = (fromMs: number, now: number) => string | null;
@@ -38,8 +41,9 @@ export interface ToolCtx {
    */
   session_cwd?: string | null;
   /**
-   * Who is calling, for the columns that record it (sessions.paused_by, B3). Only in-process callers that know set it
-   * (align supervise control passes human_cli or agent_cli); a request over MCP cannot, and unset reads as agent_mcp.
+   * Who is calling, for the columns that record it (sessions.paused_by, B3) and for align_steer (an agent
+   * under a strict lock cannot hand work on). Only in-process callers that know set it (align supervise
+   * control and steer pass human_cli or agent_cli); a request over MCP cannot, and unset reads as agent_mcp.
    */
   actor?: Actor;
 }
@@ -362,6 +366,9 @@ const alignCollisions: Tool = {
   },
 };
 
+/** Callers align_steer treats as the person: only in-process callers set these; a request over MCP never does. */
+const PERSON_ACTORS: ReadonlySet<string> = new Set<Actor>(["human_cli", "human_ui", "human_remote"]);
+
 const alignSteer: Tool = {
   name: "align_steer",
   description:
@@ -387,6 +394,7 @@ const alignSteer: Tool = {
       const known = ctx.db.prepare("SELECT 1 FROM sessions WHERE session_id = ?").get(a.target);
       a = { ...a, target: !known && a.target.includes("@") ? { workstream_id: a.target } : { session_id: a.target } };
     }
+    if (ctx.actor === undefined || !PERSON_ACTORS.has(ctx.actor)) refuseStrictSender(ctx);
     return steerReceipts(ctx, steer(ctx.db, { ...(a as SteerInput), from_session_id: workerSession(ctx) ?? undefined }, ctx.now));
   },
 };
@@ -400,17 +408,34 @@ function enforcement(ctx: ToolCtx, rules: { rule_type: string; enforcement: stri
   return { enforced: false, enforcement_note: GUARDRAILS_OFF };
 }
 
+/**
+ * An agent under a design-only or draft-only lock cannot hand work to other sessions, because the lock does not follow
+ * the work there (D35). Throws SteerError `strict_mode` for the session this MCP client checked in as, or, when Align
+ * does not know it, for the folder the client works in when a session there may be under such a lock (fail closed).
+ */
+function refuseStrictSender(ctx: ToolCtx): void {
+  const verifier = configuredGuardVerifier() ?? (ctx.home ? homeProofVerifier(ctx.home) : dbProofVerifier(ctx.db));
+  const session = workerSession(ctx);
+  if (session) {
+    const row = strictLocalMode(ctx.db, session, ctx.now, verifier);
+    if (row) throw new SteerError("strict_mode", strictHandoffText(row.mode));
+  } else if (ctx.session_cwd) {
+    const row = strictSenderFolder(ctx.db, ctx.session_cwd, ctx.now, verifier);
+    if (row) throw new SteerError("strict_mode", `Align could not identify the sender in a folder limited to ${MODE_WORDS[row.mode]}. Ask the person to confirm and send this handoff.`);
+  }
+}
+
 /** What a steer stored: its messages, any guardrails it attached, the escalation it answered, and receipts if made. */
 export interface SteerOutcome {
   messages: MessageRow[];
   guardrails: GuardrailRow[];
   escalation_resolved: string | null;
-  /** Delivery receipts already made, one per message in order; else made here. */
+  /** Delivery receipts already made, one per message in order (the mission steer makes its own); else made here. */
   receipts?: Receipt[];
 }
 
 /**
- * The align_steer reply for stored messages. Without receipts, each message
+ * The align_steer reply for stored messages (the default tool and the mission variant). Without receipts, each message
  * takes the delivery ladder here: busy targets get it at their next hook; idle ones are woken through their harness's
  * transport when active push is on.
  */

@@ -119,6 +119,30 @@ test("a deadline in the past reads nothing and lists every file as not read with
   assert.ok(r.actions.some((a) => a.command === "align audit --cold --window 7d"));
 });
 
+test("a mission receipt places unrecorded transcript requests by the mission's own sessions' folders", async () => {
+  const { db, home } = tmpDb();
+  const base = tmpHome();
+  const repoA = path.join(base, "work", "repo-a");
+  const repoB = path.join(base, "work", "repo-b");
+  for (const r of [repoA, repoB]) {
+    fs.mkdirSync(path.join(r, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(r, ".git", "HEAD"), "ref: refs/heads/main\n");
+  }
+  const t0 = NOW - 3_600_000;
+  db.prepare("INSERT INTO missions (mission_id, title, repo_root, created_at, updated_at) VALUES ('ms_00000000000000aa', 'Synthetic mission', ?, ?, ?)").run(repoA, t0, t0);
+  db.prepare("INSERT INTO sessions (session_id, harness, capture_tier, cwd, repo_root, workstream_id, mission_id, started_at, last_active_at, status) VALUES ('syn-mission-1', 'claude-code', 'native', ?, ?, 'ws_syn', 'ms_00000000000000aa', ?, ?, 'idle')").run(repoA, repoA, t0, t0);
+  for (const [sid, cwd, n] of [["syn-unrec-a", repoA, 2], ["syn-unrec-b", repoB, 3]] as const) {
+    claudeFile(base, sid, [user(sid, cwd, at(30)), ...Array.from({ length: n }, (_, i) => asst(sid, at(29 - i), `${sid}-${i}`))]);
+  }
+  const ro = openDbReadOnly(path.join(home, "align.db"));
+  try {
+    const r = await runAudit({ window: "7d", now: NOW, cold: true, mission: "ms_00000000000000aa" }, { db: ro, dbFile: path.join(home, "align.db"), pricesFile: "", roots: roots(base), platform: pa, readTranscripts: true });
+    assert.equal(r.coverage.unplaced_requests, 2, "only the requests in the mission's repository");
+  } finally {
+    ro.close();
+  }
+});
+
 test("the delta read stops 12,000 ms after the audit starts by default, budgetMs moves it, cold has none, and files left are time_limit", async () => {
   const base = tmpHome();
   claudeFile(base, "syn-budget", [user("syn-budget", "/synthetic/repo-a", at(10)), asst("syn-budget", at(9), "budget-r")]);

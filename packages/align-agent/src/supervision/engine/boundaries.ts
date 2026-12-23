@@ -22,6 +22,7 @@
 // Notifications and `boundaryLines(rows, true)` never carry a term.
 import { createHash, randomBytes } from "node:crypto";
 import { stmt, tx, type Db } from "../db/open.ts";
+import { MISSION_ID } from "./missions.ts";
 import { takeApproval, findApprovedForRetry, holdRefusal, openPendingAction, type CheckResult } from "./actions.ts";
 import { bindConfirmation, confirmationCovers, RELAX_FRESH_MS, type Actor, type HumanActor, type ProofVerifier, type RemoteKind } from "./confirm.ts";
 import { DEFAULT_PROTECTED_BRANCHES, DEFAULT_RM_ALLOW, TOO_LONG_SEGMENT, destructiveShell, type DestructiveHit, type DestructiveRule } from "./destructive.ts";
@@ -29,6 +30,7 @@ import type { ToolItem } from "./normalize.ts";
 import { enqueueNotification } from "./notify.ts";
 import { commitMessageSources, OUTBOUND_TEXT_MAX, payloadSha256, type OutboundCall, type OutboundChannel, type ToolCallView } from "./outbound.ts";
 import { nestedCommandsInfo } from "./shell-unwrap.ts";
+import { worktreeUnder } from "./mode-rules.ts";
 import {
   countEmDashes, findLocalPaths, maskUser, pathContext, scanSecrets, SCAN_MAX_CHARS, termMatcher, type PathContext, type SecretScan, type TermMatcher,
 } from "./text-checks.ts";
@@ -120,7 +122,6 @@ export const BOUNDARY_KINDS: readonly BoundaryKind[] = Object.freeze([
   "require_approval_external_send", "require_approval_public_push", "deny_outbound_terms",
   "deny_em_dash_external", "deny_secrets_and_local_paths", "deny_destructive_shell",
 ]);
-const MISSION_ID = /^ms_[a-f0-9]{16}$/;
 const KINDS: ReadonlySet<string> = new Set<string>(BOUNDARY_KINDS);
 const ENFORCEMENTS: ReadonlySet<string> = new Set<Enforcement>(["block", "approve", "observe"]);
 const ACTORS: ReadonlySet<string> = new Set<Actor>(["human_cli", "human_ui", "human_remote", "agent_mcp", "agent_cli", "auto_policy"]);
@@ -943,7 +944,7 @@ function applies(row: BoundaryRow, input: GuardInput, session: GuardSession, cha
     const folders = [session.repo_root, input.cwd, callDir, ...(places?.dirs ?? [])];
     // A deletion of a folder above the repository (`rm -rf /synthetic`) deletes the repository too, and so does one
     // above any of its worktrees (by repository key: a lane worktree elsewhere, a symlinked spelling).
-    const above = (r: string) => (places?.targets ?? []).some((t) => inside(r, t, os) || inside(t, r, os) || worktreeAbove(r, keyOf));
+    const above = (r: string) => (places?.targets ?? []).some((t) => inside(r, t, os) || inside(t, r, os) || worktreeAbove(r, t, keyOf));
     if (!unknown && !c.repos.some((r) => above(r) || inRepo(r, folders, session, os, keyOf))) return false;
   }
   if (channel !== null && c.channels?.length && !c.channels.includes(channel)) return false;
@@ -953,12 +954,15 @@ function applies(row: BoundaryRow, input: GuardInput, session: GuardSession, cha
 /** A folder's repository key (BoundaryEnv.repoKeyOf), memoized per check, null when unknown. */
 type KeyOf = (dir: string | null) => string | null;
 
-/**
- * Whether a worktree of repository `r` may be at or under the deleted folder: true for every repository with a key,
- * because its worktrees are not read here.
- */
-function worktreeAbove(r: string, keyOf: KeyOf): boolean {
-  return keyOf(r) !== null;
+/** Whether a worktree of repository `r` (by its key) is at or under the deleted folder `t`; true on any fault. */
+function worktreeAbove(r: string, t: string, keyOf: KeyOf): boolean {
+  const key = keyOf(r);
+  if (key === null) return false;
+  try {
+    return worktreeUnder(key, t) !== null;
+  } catch {
+    return true;
+  }
 }
 
 /**

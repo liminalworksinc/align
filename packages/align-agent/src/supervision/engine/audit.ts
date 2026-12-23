@@ -9,12 +9,18 @@
 //
 // Every threshold comes from mc-thresholds.ts. A v13 ledger works: v14 tables and columns are checked before use.
 //
-// With a list of sessions (input.sessions), every spend, waste and shipped figure counts only those sessions: ledger
-// queries take a `session_id IN (those sessions)` clause, spend comes from raw spend_events (the daily rollups have no
-// session), and transcript rows read during the audit count only when their session is one of them. Focus targets are
-// left out (they are shares of all spend), and disk space and temp folder burn still cover the whole machine. A
-// transcript request of a session the ledger never recorded is said to be left out (coverage.unplaced_requests) only
-// when its folder could be the scope's (unplacedScope).
+// With a mission (input.mission, align audit --mission), every spend, waste and shipped figure counts only the
+// sessions whose sessions.mission_id is that mission: ledger queries take a `session_id IN (that mission's sessions)`
+// clause, spend comes from raw spend_events (the daily rollups have no session), and transcript rows read during the
+// audit count only when their session is one of the mission's. Focus targets are left out (they are shares of all
+// spend), and disk space and temp folder burn still cover the whole machine.
+//
+// With a list of sessions (input.sessions: repoSessionIds, the sessions of the repository `align audit --pr-receipt`
+// or `--rubric` runs in) every figure is limited the same way. renderAuditReceipt and renderAuditRubric (PLAN PR 6 task
+// 4) show only the limited figures (spend, where, models, shipped, savings and waste), never the machine-wide ones, and
+// the CLI runs them through humanVoice and finalCheck before anything is printed or posted. A transcript request of a
+// session the ledger never recorded is said to be left out (coverage.unplaced_requests, the receipt's "Not counted"
+// line) only when its folder could be the scope's (unplacedScope): requests of other repositories are not mentioned.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -34,6 +40,7 @@ import { harnessLabel } from "./human-voice.ts";
 import {
   BLOAT_TOKENS, BLOAT_TRANSCRIPT_BYTES, EXPLORATION_FRONTIER_USD, POLL_ALERT, TEMP_BURN_USD_PER_DAY, THRASH_ALERT,
 } from "./mc-thresholds.ts";
+import { MISSION_ID, repoMissionKey } from "./missions.ts";
 import { gitCommonDirFor } from "../workstream.ts";
 import { cacheRoots, latestResourcesSnapshot, scanCachesOn, TEMP_BURN_WINDOW_MS, TempBurnTally, type CacheScan, type ResourcesSnapshot } from "./resources.ts";
 import { loadPolicy, rawCompleteSince, type RetentionPolicy } from "./retention.ts";
@@ -77,14 +84,20 @@ export interface AuditInput {
    */
   stage?: (stage: AuditStage) => void;
   /**
-   * Count only these sessions, by id. Every figure is limited to them, and focus targets are left out. An empty list
-   * counts nothing from the ledger or from transcripts.
+   * Count only this mission's sessions (an "ms_" id). The ledger must have missions (auditMissionOf finds the row);
+   * runAudit throws when it has none.
+   */
+  mission?: string;
+  /**
+   * Count only these sessions, by id (align audit --pr-receipt and --rubric inside a repository: repoSessionIds). Every
+   * figure is limited the way a mission audit's is, and focus targets are left out. Ignored when `mission` is given.
+   * An empty list counts nothing from the ledger or from transcripts.
    */
   sessions?: readonly string[];
   /**
-   * The git common dir (realpath, workstream.ts gitCommonDirFor) of the repository a `sessions` audit is about. Used
-   * only to decide which transcript rows of sessions the ledger never recorded count as left out of this audit
-   * (coverage.unplaced_requests): see unplacedScope.
+   * The git common dir (realpath, workstream.ts gitCommonDirFor) of the repository a `sessions` audit is about (align
+   * audit --pr-receipt and --rubric inside a repository). Used only to decide which transcript rows of sessions the
+   * ledger never recorded count as left out of this audit (coverage.unplaced_requests): see unplacedScope.
    */
   repo?: string;
 }
@@ -167,9 +180,19 @@ export interface RepoOutcome {
   last_activity: string;
 }
 
+/** The mission an audit was limited to. */
+export interface AuditMission {
+  id: string;
+  title: string;
+  /** Sessions the ledger holds for this mission, at any time. */
+  sessions: number;
+}
+
 export interface AuditReport {
   version: 1;
   window: { key: string; from: string; to: string };
+  /** Present only when the audit was limited to one mission (align audit --mission). */
+  mission?: AuditMission;
   mode: "hot" | "hot+delta" | "cold";
   coverage: {
     harnesses: string[];
@@ -180,10 +203,12 @@ export interface AuditReport {
     bytes_unread: number;
     compressed_unread: number;
     /**
-     * Present only in an audit limited to listed sessions, when transcript requests in the window belong to sessions
-     * the ledger has not recorded, so they could not be placed and are left out of every figure. Only a request whose
-     * folder could belong to the scope counts (unplacedScope): one with no folder, or one in the repository (or a
-     * folder) of the scope. Requests of other repositories are not this audit's and are not counted. A note says so.
+     * Present only in an audit limited to a mission or to listed sessions, when transcript requests in the window
+     * belong to sessions the ledger has not recorded, so they could not be placed and are left out of every figure.
+     * Only a request whose folder could belong to the scope counts (unplacedScope): one with no folder, or one in the
+     * repository (or a folder) of the scope. Requests of other repositories are not this audit's and are not counted,
+     * so a receipt neither overstates what it leaves out nor shows how much work happened elsewhere.
+     * The receipt and the rubric say so (receiptUnplaced); a note says so too.
      */
     unplaced_requests?: number;
     notes: string[];
@@ -294,6 +319,18 @@ function columnsOf(db: Db, table: string): Set<string> {
   } catch {
     return new Set();
   }
+}
+
+/**
+ * A mission's row for an audit, or null when the ledger has no such mission. A ledger from before missions (no missions
+ * table, or no sessions.mission_id column) has none, so this never touches a table or column the ledger lacks.
+ */
+export function auditMissionOf(db: Db, mission_id: string): AuditMission | null {
+  if (!MISSION_ID.test(mission_id) || !hasTable(db, "missions") || !hasTable(db, "sessions") || !columnsOf(db, "sessions").has("mission_id")) return null;
+  const m = stmt(db, "SELECT mission_id, title FROM missions WHERE mission_id = ?").get(mission_id) as { mission_id: string; title: string } | undefined;
+  if (!m) return null;
+  const n = stmt(db, "SELECT COUNT(*) AS n FROM sessions WHERE mission_id = ?").get(mission_id) as { n: unknown };
+  return { id: m.mission_id, title: String(m.title), sessions: num(n.n) };
 }
 
 function ledgerCaps(db: Db): Caps {
@@ -636,20 +673,29 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
   const db = deps.db;
   const caps = db ? ledgerCaps(db) : null;
 
-  // An audit limited to a list of sessions: every ledger query below gets `inScope(<session column>)` with mArgs as its
-  // last parameters. The list goes to SQLite as one JSON array.
-  const scopeIds = input.sessions ? [...new Set(input.sessions.filter((s) => typeof s === "string" && s))].sort(cmpStr) : null;
-  const scoped = scopeIds !== null;
-  const mArgs: string[] = scopeIds ? [JSON.stringify(scopeIds)] : [];
-  const inScope = (col: string): string => (scopeIds ? ` AND ${col} IN (SELECT value FROM json_each(?))` : "");
-  // The listed sessions and their transcript file names, for transcript rows and files read during the audit.
-  const scopeSessions = new Set<string>();
-  const scopeTranscripts = new Set<string>();
-  if (scopeIds) {
-    for (const id of scopeIds) scopeSessions.add(id);
+  // A mission audit, or one limited to a list of sessions (a repository's): every ledger query below gets
+  // `inMission(<session column>)` with mArgs as its last parameters. A session list goes to SQLite as one JSON array.
+  const mission = input.mission != null ? (db ? auditMissionOf(db, input.mission) : null) : null;
+  if (input.mission != null && !mission) throw new Error(`No mission ${input.mission} in this Align ledger.`);
+  const scopeIds = !mission && input.sessions ? [...new Set(input.sessions.filter((s) => typeof s === "string" && s))].sort(cmpStr) : null;
+  const scoped = !!mission || scopeIds !== null;
+  const mArgs: string[] = mission ? [mission.id] : scopeIds ? [JSON.stringify(scopeIds)] : [];
+  const inMission = (col: string): string =>
+    mission ? ` AND ${col} IN (SELECT session_id FROM sessions WHERE mission_id = ?)` : scopeIds ? ` AND ${col} IN (SELECT value FROM json_each(?))` : "";
+  // The mission's (or the listed) sessions and their transcript file names, for transcript rows and files read during
+  // the audit.
+  const missionSessions = new Set<string>();
+  const missionTranscripts = new Set<string>();
+  if (db && mission) {
+    for (const r of stmt(db, "SELECT session_id, transcript_path FROM sessions WHERE mission_id = ?").all(mission.id) as { session_id: string; transcript_path: string | null }[]) {
+      missionSessions.add(r.session_id);
+      if (r.transcript_path) missionTranscripts.add(path.basename(r.transcript_path));
+    }
+  } else if (scopeIds) {
+    for (const id of scopeIds) missionSessions.add(id);
     if (db && hasTable(db, "sessions") && columnsOf(db, "sessions").has("transcript_path")) {
       for (const r of stmt(db, "SELECT transcript_path FROM sessions WHERE session_id IN (SELECT value FROM json_each(?)) AND transcript_path IS NOT NULL").all(mArgs[0]) as { transcript_path: string }[]) {
-        scopeTranscripts.add(path.basename(r.transcript_path));
+        missionTranscripts.add(path.basename(r.transcript_path));
       }
     }
   }
@@ -669,11 +715,11 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
   if (db && caps?.spend) {
     const rawQ = (a: number, b: number): [string, unknown[]] => [
       `SELECT harness, model, ${BASIS} AS basis, COUNT(*) AS n, SUM(cost_micros) AS micros, SUM(output_tokens) AS output, SUM(${TOKENS_SQL}) AS tokens
-       FROM spend_events WHERE ts >= ? AND ts < ?${inScope("session_id")} GROUP BY 1, 2, 3`,
+       FROM spend_events WHERE ts >= ? AND ts < ?${inMission("session_id")} GROUP BY 1, 2, 3`,
       [a, b, ...mArgs],
     ];
-    const scopeRows = async (): Promise<any[]> => {
-      // Daily rollups have no session, so the listed sessions' totals come from raw spend rows (they never expire), in the
+    const missionRows = async (): Promise<any[]> => {
+      // Daily rollups have no session, so a mission's totals come from raw spend rows (they never expire), in the
       // spend pass's bounded slices with a yield after each.
       const out: any[] = [];
       for (const [a, b] of spendSlices(db, win.from, win.to)) {
@@ -684,7 +730,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
       return out;
     };
     const rows = scoped
-      ? await scopeRows()
+      ? await missionRows()
       : caps.rollupSpend
       ? windowRows(db, win, undefined, rawQ, (d0, d1) => [
           `SELECT harness, model, ${BASIS} AS basis, SUM(requests) AS n, SUM(micros) AS micros, SUM(output) AS output, SUM(input + output + cache_read + cache_write) AS tokens
@@ -722,7 +768,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
              SUM(CASE WHEN ${PROMPT_SQL} > ${BLOAT_TOKENS} THEN 1 ELSE 0 END) AS bloat_requests,
              SUM(CASE WHEN ${PROMPT_SQL} > ${BLOAT_TOKENS} THEN COALESCE(e.cost_micros, 0) ELSE 0 END) AS bloat_micros
       FROM spend_events e ${join ? "LEFT JOIN sessions s ON s.session_id = e.session_id" : ""}
-      WHERE e.ts >= ? AND e.ts < ?${inScope("e.session_id")}
+      WHERE e.ts >= ? AND e.ts < ?${inMission("e.session_id")}
       GROUP BY 1, 2, 3, 4, 5, 6`;
     // One UTC day per query, and a busy day in smaller pieces (spendSlices), with a yield after each.
     for (const [a, b] of spendSlices(db, win.from, win.to)) {
@@ -773,7 +819,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
   toScan = toScan.sort((x, y) => y.mtimeMs - x.mtimeMs || cmpStr(x.path, y.path));
   let scan: ScanResult | null = null;
   const settled: SettledRow[] = [];
-  /** An audit limited to listed sessions: transcript rows read here whose session the ledger does not know (left out). */
+  /** Mission audits: transcript rows read here whose session the ledger does not know (left out). */
   let unplaced = 0;
   const retracted = new Set<string>();
   if (toScan.length) {
@@ -786,8 +832,8 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     // yield every PRICED_ROWS_PER_YIELD rows.
     const settle = scanRowSettler(db && caps?.spend ? db : null, scan, win, now);
     let settledCount = 0;
-    // An audit limited to listed sessions keeps only rows of those sessions; a row whose session the ledger does not
-    // know yet cannot be placed, and the coverage notes say how many were left out.
+    // A mission audit (or one limited to listed sessions) keeps only rows of those sessions; a row whose session the
+    // ledger does not know yet cannot be placed in any mission, and the coverage notes say how many were left out.
     const known = new Map<string, boolean>();
     const knownSession = (sid: string): boolean => {
       let k = known.get(sid);
@@ -796,10 +842,10 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     };
     // Built on the first unrecorded row only: it reads the scope's folders and their git files.
     let mayBelong: ((row: { cwd: string | null; repo_root: string | null }) => boolean) | null = null;
-    const belongs = (row: SettledRow): boolean => (mayBelong ??= unplacedScope(db, { sessions: mArgs[0] ?? "[]" }, input.repo))(row);
+    const belongs = (row: SettledRow): boolean => (mayBelong ??= unplacedScope(db, mission ? { mission: mission.id } : { sessions: mArgs[0] ?? "[]" }, input.repo))(row);
     for (const r of scan.rows) {
       const s = settle(r);
-      if (s && scoped && !(s.session_id && scopeSessions.has(s.session_id))) {
+      if (s && scoped && !(s.session_id && missionSessions.has(s.session_id))) {
         if ((!s.session_id || !knownSession(s.session_id)) && belongs(s)) unplaced++;
       } else if (s) settled.push(s);
       if (++settledCount % PRICED_ROWS_PER_YIELD === 0) await yieldNow();
@@ -833,7 +879,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
                         ${join ? "COALESCE(e.workstream_id, s.workstream_id)" : "e.workstream_id"} AS workstream_id,
                         e.input_tokens, e.output_tokens, e.cache_read_tokens, e.cache_write_5m, e.cache_write_1h, e.cache_write_unsplit
                  FROM spend_events e ${join ? "LEFT JOIN sessions s ON s.session_id = e.session_id" : ""}
-                 WHERE e.retract_group = ? AND e.ts >= ? AND e.ts < ?${inScope("e.session_id")}`;
+                 WHERE e.retract_group = ? AND e.ts >= ? AND e.ts < ?${inMission("e.session_id")}`;
       for (const g of retracted) {
         for (const r of stmt(db, q).all(g, win.from, win.to, ...mArgs) as Record<string, unknown>[]) {
           const c = countsFrom(r as never);
@@ -886,10 +932,10 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
   if (refused.length) notes.push(`${plural(refused.length, "transcript file")} skipped: symbolic links, or files that belong to another user.`);
   if (unreadable.length) notes.push(`${plural(unreadable.length, "transcript file")} could not be read.`);
   if (scan?.gaps) notes.push(`${plural(scan.gaps, "transcript line")} skipped: longer than 512 KiB or not readable.`);
-  if (unplaced) notes.push(`${plural(unplaced, "request")} read from transcripts belong to sessions the Align ledger has not recorded yet, so they cannot be placed in the sessions this audit counts and are not counted.`);
+  if (unplaced) notes.push(`${plural(unplaced, "request")} read from transcripts belong to sessions the Align ledger has not recorded yet, so they cannot be placed in ${mission ? "this mission" : "the sessions this audit counts"} and are not counted.`);
 
   // 4. Focus rows against the person's targets.
-  // Targets are shares of all spend, so an audit limited to listed sessions (a part of it) compares none.
+  // Targets are shares of all spend, so a mission audit or one limited to listed sessions (a part of it) compares none.
   const targets: FocusTarget[] = db && !scoped ? readFocusTargets(db) : [];
   // A target names a key as the text prints it, with dashes folded (foldDashes), so a key copied from the text matches.
   const targetFor = (fk: FocusKey): number | null => targets.find((t) => targetMatches(t.match, fk))?.share ?? null;
@@ -985,7 +1031,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
   // 5b. Exploration stretches on frontier models. Read one day of stretches per query, two small queries per stretch.
   if (db && caps?.spans && caps.spend) {
     const groups = new Map<string, { fk: FocusKey; spans: number; micros: number; models: Map<string, number>; savings: DowngradeSavings }>();
-    const spanQ = `SELECT span_id, session_id, repo_root, workstream_id, cost_micros FROM exec_spans WHERE kind = 'exploration' AND cost_micros > ? AND ended_at >= ? AND ended_at < ? AND started_at < ?${inScope("session_id")}`;
+    const spanQ = `SELECT span_id, session_id, repo_root, workstream_id, cost_micros FROM exec_spans WHERE kind = 'exploration' AND cost_micros > ? AND ended_at >= ? AND ended_at < ? AND started_at < ?${inMission("session_id")}`;
     let seen = 0;
     for (const [a, b] of [...slicesOf(win.from, win.to, AUDIT_SPAN_SLICE_MS), [win.to, Number.MAX_SAFE_INTEGER] as [number, number]]) {
       const spans = stmt(db, spanQ).all(EXPLORATION_FRONTIER_USD * 1e6, a, b, win.to, ...mArgs) as { span_id: string; session_id: string; repo_root: string | null; workstream_id: string; cost_micros: number }[];
@@ -1040,15 +1086,15 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
       const k = path.basename(p);
       big.set(k, Math.max(big.get(k) ?? 0, size));
     };
-    // An audit limited to listed sessions counts only those sessions' own transcripts (by file name:
+    // A mission audit (or one limited to listed sessions) counts only those sessions' own transcripts (by file name:
     // Codex may have moved one).
-    const ofScope = (p: string): boolean => !scoped || scopeTranscripts.has(path.basename(p));
+    const ofMission = (p: string): boolean => !scoped || missionTranscripts.has(path.basename(p));
     if (db && caps?.tail) {
       for (const r of stmt(db, "SELECT path, size FROM tail_files WHERE parser = 'codex' AND size > ? AND updated_at >= ?").all(BLOAT_TRANSCRIPT_BYTES, win.from) as { path: string; size: number }[]) {
-        if (ofScope(r.path)) bump(r.path, num(r.size));
+        if (ofMission(r.path)) bump(r.path, num(r.size));
       }
     }
-    for (const w of walk) if (w.parser === "codex" && !w.compressed && w.size > BLOAT_TRANSCRIPT_BYTES && ofScope(w.path)) bump(w.path, w.size);
+    for (const w of walk) if (w.parser === "codex" && !w.compressed && w.size > BLOAT_TRANSCRIPT_BYTES && ofMission(w.path)) bump(w.path, w.size);
     if (big.size) {
       const largest = Math.max(...big.values());
       leak("context_bloat", "codex-transcripts", {
@@ -1079,7 +1125,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
   if (db && caps?.events) {
     const polls = new Map<string, number>();
     const pollQ = `SELECT session_id, target FROM exec_events WHERE ts >= ? AND ts < ? AND kind = 'shell' AND status IN ('ok','error','unconfirmed')
-                     AND (target LIKE '%sleep%' OR target LIKE '%wait%')${inScope("session_id")}`;
+                     AND (target LIKE '%sleep%' OR target LIKE '%wait%')${inMission("session_id")}`;
     for (const [a, b] of slicesOf(pollStart, win.to, AUDIT_EVENT_SLICE_MS)) {
       for (const r of stmt(db, pollQ).all(a, b, ...mArgs) as { session_id: string; target: string | null }[]) {
         if (isPollingCommand(r.target)) polls.set(r.session_id, (polls.get(r.session_id) ?? 0) + 1);
@@ -1088,7 +1134,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     }
     if (spanCounts && pollStart > win.from) {
       for (const [a, b] of slicesOf(win.from, pollStart, AUDIT_SPAN_SLICE_MS)) {
-        for (const r of stmt(db, `SELECT session_id, SUM(poll_count) AS n FROM exec_spans WHERE ended_at >= ? AND ended_at < ? AND poll_count > 0${inScope("session_id")} GROUP BY session_id`).all(a, b, ...mArgs) as { session_id: string; n: number }[]) {
+        for (const r of stmt(db, `SELECT session_id, SUM(poll_count) AS n FROM exec_spans WHERE ended_at >= ? AND ended_at < ? AND poll_count > 0${inMission("session_id")} GROUP BY session_id`).all(a, b, ...mArgs) as { session_id: string; n: number }[]) {
           polls.set(r.session_id, (polls.get(r.session_id) ?? 0) + num(r.n));
         }
         await yieldNow();
@@ -1118,7 +1164,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     // session keeps its own counts across slices, so a run that crosses an hour boundary is still one run.
     const runs = new Map<string, { file: string; repo_root: string | null; session_id: string; edits: number; sessions: Set<string> }>();
     const editQ = `SELECT session_id, repo_root, kind, target, is_test FROM exec_events
-                     WHERE ts >= ? AND ts < ? AND ((kind = 'file_edit' AND target IS NOT NULL) OR is_test = 1) AND status IN ('ok','unconfirmed')${inScope("session_id")}
+                     WHERE ts >= ? AND ts < ? AND ((kind = 'file_edit' AND target IS NOT NULL) OR is_test = 1) AND status IN ('ok','unconfirmed')${inMission("session_id")}
                      ORDER BY ts, event_id`;
     const bySession = new Map<string, Map<string, number>>();
     for (const [a, b] of slicesOf(editStart, win.to, AUDIT_EVENT_SLICE_MS)) {
@@ -1142,7 +1188,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     }
     if (spanCounts && editStart > win.from) {
       for (const [a, b] of slicesOf(win.from, editStart, AUDIT_SPAN_SLICE_MS)) {
-        for (const r of stmt(db, `SELECT session_id, repo_root, thrashed_file, max_file_edits FROM exec_spans WHERE ended_at >= ? AND ended_at < ? AND max_file_edits >= ? AND thrashed_file IS NOT NULL${inScope("session_id")}`)
+        for (const r of stmt(db, `SELECT session_id, repo_root, thrashed_file, max_file_edits FROM exec_spans WHERE ended_at >= ? AND ended_at < ? AND max_file_edits >= ? AND thrashed_file IS NOT NULL${inMission("session_id")}`)
           .all(a, b, THRASH_ALERT, ...mArgs) as { session_id: string; repo_root: string | null; thrashed_file: string; max_file_edits: number }[]) {
           const k = `${r.repo_root ?? ""}\u0000${r.thrashed_file}`;
           let run = runs.get(k);
@@ -1174,7 +1220,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     let uncounted = false;
     if (spanCounts) {
       const legacyQ = `SELECT 1 FROM exec_spans WHERE ended_at >= ? AND ended_at < ? AND poll_count = 0 AND max_file_edits = 0
-                         AND stats_json NOT LIKE '%"polls":%'${inScope("session_id")} LIMIT 1`;
+                         AND stats_json NOT LIKE '%"polls":%'${inMission("session_id")} LIMIT 1`;
       for (const [a, b] of slicesOf(win.from, Math.max(pollStart, editStart), AUDIT_SPAN_SLICE_MS)) {
         uncounted = !!stmt(db, legacyQ).get(a, b, ...mArgs);
         await yieldNow();
@@ -1224,7 +1270,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     const shippedQ = `SELECT p.session_id AS session_id, p.repo_root AS repo_root, p.workstream_id AS workstream_id, ${join ? "s.cwd" : "NULL"} AS cwd,
                              p.ended_at AS ended_at, p.status AS status, p.files_edited_json AS files, p.stats_json AS stats, ${ms} AS milestones
                       FROM exec_spans p ${join ? "LEFT JOIN sessions s ON s.session_id = p.session_id" : ""}
-                      WHERE p.ended_at >= ? AND p.ended_at < ? AND p.started_at < ?${inScope("p.session_id")} ORDER BY p.ended_at, p.span_id`;
+                      WHERE p.ended_at >= ? AND p.ended_at < ? AND p.started_at < ?${inMission("p.session_id")} ORDER BY p.ended_at, p.span_id`;
     const slices = [...slicesOf(win.from, win.to, AUDIT_SPAN_SLICE_MS), [win.to, Number.MAX_SAFE_INTEGER] as [number, number]];
     const groups = new Map<string, { fk: FocusKey; shas: Set<string>; files: Set<string>; passed: number; failed: number; last: number; lastTestOk: boolean | null }>();
     const parse = <T>(v: unknown, d: T): T => {
@@ -1313,7 +1359,9 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
 
   // 9. Actions: only commands that exist in this build.
   const actions: { command: string; why: string }[] = [];
-  const windowFlag = /^\d{1,6}[mhd]$/.test(win.label) ? ` --window ${win.label}` : "";
+  // A mission audit's own commands keep its mission.
+  const missionFlag = mission ? ` --mission ${mission.id}` : "";
+  const windowFlag = `${missionFlag}${/^\d{1,6}[mhd]$/.test(win.label) ? ` --window ${win.label}` : ""}`;
   if (mode === "hot" && unreadHot.length) {
     actions.push({ command: `align audit${windowFlag || " --spend"}`, why: "Add the transcript data the background service has not recorded yet, newest first, within about 12 seconds." });
   }
@@ -1321,7 +1369,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     actions.push({ command: `align audit --cold${windowFlag}`, why: "Read every transcript in this window, including compressed Codex rollouts, with no time limit. It can take a few minutes." });
   }
   if (leaks.length) {
-    actions.push({ command: "align audit --window 24h", why: "Run it a day after you change a model or an automation, to see whether the spend moved." });
+    actions.push({ command: `align audit${missionFlag} --window 24h`, why: "Run it a day after you change a model or an automation, to see whether the spend moved." });
   }
   if (db && rawFrom != null && rawFrom > win.from) {
     actions.push({ command: "align supervise retention status", why: `Detailed command history starts ${isoDay(rawFrom)}. It shows how long each kind of record is kept.` });
@@ -1348,6 +1396,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
   return {
     version: 1,
     window: { key: win.label, from: new Date(win.from).toISOString(), to: new Date(win.to).toISOString() },
+    ...(mission ? { mission } : {}),
     mode,
     coverage: {
       harnesses: [...tally.harnesses].sort(cmpStr),
@@ -1400,6 +1449,9 @@ export function renderAuditText(r: AuditReport): string {
   const when = (s: string): string => `${s.slice(0, 10)} ${s.slice(11, 16)} UTC`;
   out.push("align audit: read-only local scan. Nothing leaves this machine.");
   out.push(`Window: ${r.window.key} (${when(r.window.from)} to ${when(r.window.to)}). Read from ${MODE_TEXT[r.mode]}, in ${(r.coverage.elapsed_ms / 1000).toFixed(1)} s.`);
+  if (r.mission) {
+    out.push(`Mission: ${plain(r.mission.title)} (${r.mission.id}), ${plural(r.mission.sessions, "session")} on record. Spend, waste and shipped work count only this mission's sessions; disk space and temp folder burn cover the whole machine.`);
+  }
   const t = r.totals;
   const spend = [`Spend: ${money(t.priced_usd)} priced across ${plural(t.sessions, "session")}`];
   const noUsage = t.usage_not_reported_steps;
@@ -1424,7 +1476,8 @@ export function renderAuditText(r: AuditReport): string {
     }
     out.push(line);
   }
-  if (!r.focus.some((f) => f.target_pct != null)) out.push("  No focus targets set. align focus set <focus key> <percent> adds one.");
+  // Targets are shares of all spend: a mission audit compares none, so it does not suggest adding one either.
+  if (!r.mission && !r.focus.some((f) => f.target_pct != null)) out.push("  No focus targets set. align focus set <focus key> <percent> adds one.");
 
   out.push("", "SAVINGS AND WASTE");
   if (!r.leaks.length) out.push("  Nothing found in this window.");
@@ -1494,14 +1547,14 @@ function realOrNearest(p: string): string {
 /**
  * For a limited audit: whether a transcript row of a session the ledger never recorded could belong to the scope, so
  * that leaving it out is worth saying (coverage.unplaced_requests). The scope's places are the git common dirs
- * (gitCommonDirFor, realpath) of `repo` and of every folder the scope's sessions name, and those
- * folders themselves, plus for each common dir its main checkout and the managed `<parent>/<name>.worktrees` folder.
- * A row with no folder may belong (it cannot be placed anywhere). A row whose folder resolves to a common dir
+ * (gitCommonDirFor, realpath) of `repo` and of every folder the scope's sessions (and the mission row) name, and those
+ * folders themselves, plus for each common dir its main checkout and the managed `<parent>/<name>.worktrees` folder
+ * (lanes). A row with no folder may belong (it cannot be placed anywhere). A row whose folder resolves to a common dir
  * belongs only when that dir is one of the scope's. A row whose folder resolves to none (a removed worktree, a folder
  * outside git) belongs only when it lies inside one of the scope's folders. Reads git files only, never runs git.
- * scope: the listed session ids as one JSON array; null (no ledger) uses `repo` alone.
+ * scope: the mission id, or the listed session ids as one JSON array; null (no ledger) uses `repo` alone.
  */
-export function unplacedScope(db: Db | null, scope: { sessions: string } | null, repo?: string): (row: { cwd: string | null; repo_root: string | null }) => boolean {
+export function unplacedScope(db: Db | null, scope: { mission: string } | { sessions: string } | null, repo?: string): (row: { cwd: string | null; repo_root: string | null }) => boolean {
   const dirs = new Set<string>();
   const folders = new Set<string>();
   const fold = (p: string): string => (process.platform === "win32" ? p.toLowerCase() : p);
@@ -1529,8 +1582,13 @@ export function unplacedScope(db: Db | null, scope: { sessions: string } | null,
     const cols = columnsOf(db, "sessions");
     const pick = ["cwd", "repo_root"].filter((c) => cols.has(c));
     if (pick.length) {
-      const rows = stmt(db, `SELECT ${pick.join(", ")} FROM sessions WHERE session_id IN (SELECT value FROM json_each(?))`).all(scope.sessions);
+      const rows = "mission" in scope
+        ? cols.has("mission_id") ? stmt(db, `SELECT ${pick.join(", ")} FROM sessions WHERE mission_id = ?`).all(scope.mission) : []
+        : stmt(db, `SELECT ${pick.join(", ")} FROM sessions WHERE session_id IN (SELECT value FROM json_each(?))`).all(scope.sessions);
       for (const r of rows as Record<string, unknown>[]) for (const c of pick) addFolder(r[c]);
+    }
+    if ("mission" in scope && hasTable(db, "missions") && columnsOf(db, "missions").has("repo_root")) {
+      addFolder((stmt(db, "SELECT repo_root FROM missions WHERE mission_id = ?").get(scope.mission) as { repo_root?: unknown } | undefined)?.repo_root);
     }
   }
   const common = new Map<string, string | null>();
@@ -1558,7 +1616,9 @@ export const REPO_ROOTS_MAX = 5_000;
 
 /**
  * The ids of one repository's sessions, sorted: every session whose repository folder (sessions.repo_root) has this git
- * common dir (realpath, workstream.ts gitCommonDirFor: the main checkout and all its worktrees). Reads git files only and never runs git. `commonDirOf` replaces gitCommonDirFor (tests). Empty when the ledger
+ * common dir (realpath, workstream.ts gitCommonDirFor: the main checkout and all its worktrees), and every session filed
+ * under one of the repository's missions (key `git:<common dir>@<branch>`), so the sessions of a removed worktree still
+ * count. Reads git files only and never runs git. `commonDirOf` replaces gitCommonDirFor (tests). Empty when the ledger
  * has no sessions table.
  */
 export function repoSessionIds(db: Db, commonDir: string, opts: { commonDirOf?: (folder: string) => string | null; platform?: NodeJS.Platform } = {}): string[] {
@@ -1579,7 +1639,15 @@ export function repoSessionIds(db: Db, commonDir: string, opts: { commonDirOf?: 
         return false;
       }
     });
-  return (stmt(db, "SELECT session_id FROM sessions WHERE repo_root IN (SELECT value FROM json_each(?)) ORDER BY session_id").all(JSON.stringify(roots)) as { session_id: string }[]).map((r) => r.session_id);
+  const missions: string[] = [];
+  if (cols.has("mission_id") && cols.has("git_branch")) {
+    for (const r of stmt(db, "SELECT DISTINCT git_branch FROM sessions WHERE mission_id IS NOT NULL").all() as { git_branch: string | null }[]) {
+      missions.push(repoMissionKey(commonDir, "", r.git_branch, platform).mission_id);
+    }
+  }
+  const sql = `SELECT session_id FROM sessions WHERE repo_root IN (SELECT value FROM json_each(?))${missions.length ? " OR mission_id IN (SELECT value FROM json_each(?))" : ""} ORDER BY session_id`;
+  const args = missions.length ? [JSON.stringify(roots), JSON.stringify(missions)] : [JSON.stringify(roots)];
+  return (stmt(db, sql).all(...args) as { session_id: string }[]).map((r) => r.session_id);
 }
 
 // ---- fit for MCP -----------------------------------------------------------------------------------------------------

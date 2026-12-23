@@ -18,7 +18,9 @@
 - Nothing is sent to a model until the person whose work it is can decide in the browser. That decision page is not built yet, so model checks and suggestions stay off.
 - Agents can ask a goal's owner one question when their work may cross a limit, and the answer reaches the agent's next turn. It is off by default and sends no session text, file names or paths. New: `align config questions on|off`, `align questions [withdraw <id>]` and `::align question withdraw` (LIM-2505, schema 43).
 - An ask tool that finishes without a call id no longer closes a question that is waiting on a goal's owner.
-- Added `align audit --spend`: what your agents spent, where and on which models, and what to change. It reads local files only. `align focus set <focus key> <percent>` sets the share of spend you aim for.
+- Added Mission Control: locks, held sends and pushes, and `align audit --spend`.
+- Align holds a send for approval only when it can read all of it: a known form, with its text, files and destination spelled out. The approval covers exactly those, once, and the screen lists every part. Any other send is refused, with how to write it. Sends are approved on the computer.
+- Design only and draft only modes also read scripts and inline code. Gated mode refuses scripts that send. A lock that cannot be checked refuses the call.
 - Questions for a goal's owner show as waiting on the owner. Ordinary commands with long brace lists and `git push --help` are no longer refused.
 - Block rules also cover pushes and protected files reached through scripts, aliases, variables, `make`, package scripts, git hooks and inline code, and say where the action was found. They still guide an agent and are not a sandbox.
 - Path rules cover `unzip`, `wget`, `git archive`, `git grep`, `curl` key and header files, common in-place editors, and packing a folder that holds a protected file.

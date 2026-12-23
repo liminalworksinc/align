@@ -8,10 +8,18 @@ import path from "node:path";
 import type net from "node:net";
 import { loadManifests, type Manifest } from "./adapters/manifest.ts";
 import { listenAdapterBridge, readAdapterBridge } from "./adapters/mcp-bridge.ts";
-import { handleHook, parseHookInput, denyOutput, isDenyOutput } from "./hooks/handler.ts";
+import { handleHook, parseHookInput, denyOutput, isDenyOutput, type HookSink } from "./hooks/handler.ts";
+import { releaseApprovals } from "./engine/actions.ts";
 import { SteeringDelivery } from "./hooks/steering-delivery.ts";
 import { removeBlockRecord, writeBlockRecord } from "./engine/block-record.ts";
+import type { SteeringOffer } from "./workspace-hook.ts";
+import { missionEnabled, setMissionModeCheck } from "./mission-mode.ts";
+import { backfillMissionSlice, BACKFILL_WINDOW_MS } from "./engine/missions.ts";
 import { CALL_PAUSE_TEXT, localPauseReason } from "./pause.ts";
+import { v3ProofVerifier, type ClosableProofVerifier, type ProofVerifier } from "./engine/confirm.ts";
+import { guardVerifier, setGuardVerifier } from "./engine/mission-guard.ts";
+import { writeLockMirror } from "./engine/lock-mirror.ts";
+import { missionModeCheck, startLockWatch, type LockWatch } from "./engine/lock-watch.ts";
 import { latchFor, type MessageRow } from "./engine/mailbox.ts";
 import { latchDenyUncounted } from "../hooks/handlers.ts";
 import { handleMcp, hasLoadedV3 } from "./mcp/server.ts";
@@ -19,6 +27,7 @@ import { handleOtlp } from "./otlp.ts";
 import { handleProxy } from "./proxy.ts";
 import { listenIngress, type IngressOptions } from "./ingress.ts";
 import { readBody, sendJson } from "./http-io.ts";
+import { readSendEnv, SEND_ENV_HEADER } from "./engine/send-env.ts";
 import { questionRoute } from "./questions.ts";
 import { Tailer, type TailerOptions } from "./workers/tailer.ts";
 import { ingestNote } from "./workers/tailer-health.ts";
@@ -60,6 +69,19 @@ export interface DaemonContext {
     retention: (RetentionPolicy & { error: string | null; expired: number; max_slice_ms: number; last_run_at: string | null; backlog: boolean }) | null;
     vacuum: { incremental: boolean; free_mb: number; returned_mb: number; max_slice_ms: number } | null;
   };
+  /**
+   * Whether mission mode is on for this supervision home (`<home>/mission-mode.json`, read at most once every 2 s) and
+   * its proof verifies with the pinned verifier (D17, D33; a switch without one reads as off). It turns on
+   * offers of messages between agent sessions in observe mode without --steering.
+   */
+  missionOn: (now?: number) => boolean;
+  /**
+   * The person-proof verifier align-d reads every lock and approval with (B4.2, B13): v3ProofVerifier of this home
+   * pinned to the key align-d saw first (D33, lockWatch.verifier), set as the mission guard's verifier at start.
+   */
+  verifier: ProofVerifier;
+  /** The lock watch (D33): the key pin and the lock snapshot, reconciled every second and before the mission guard. */
+  lockWatch: LockWatch;
   /** The OS align-d runs as (DaemonOptions.platform.platform, default process.platform). */
   platform: NodeJS.Platform;
   /** Adds async work to the set close() waits for before it closes the ledger. */
@@ -139,7 +161,9 @@ export interface DaemonOptions {
   checkHome?: (home: string, stage: "place" | "secure") => { ok: true } | { ok: false; message: string };
   /** How often the tailer looks for new Codex rollouts in the recent day folders (default CODEX_DISCOVER_MS, 2 s). Workers only. */
   codexDiscoverMs?: number;
-  /** Tests only: turns the resources guard on. There is no switch for it yet, so without this it stays off. */
+  /** How often a mission backfill slice runs until a whole round fills nothing (default 5 s). Workers only. */
+  backfillMs?: number;
+  /** Tests only: stands in for the signed mission mode switch where the resource checks ask for it. */
   missionControlOn?: (now: number) => boolean;
 }
 
@@ -190,10 +214,27 @@ function tokenMatches(req: http.IncomingMessage, expected: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function routeTable(observeOnly: boolean, guardrails: boolean, steering: boolean, wakeHome: string | null, mcpToken: string | null = null): Map<string, Handler> {
+/**
+ * The mailbox offer reservations of one daemon: present with --steering, with terminal wake, and in observe mode (where
+ * mission mode can turn mailbox offers on without --steering).
+ */
+function steeringDeliveryFor(observeOnly: boolean, steering: boolean, wakeHome: string | null): SteeringDelivery | null {
+  return steering || wakeHome || observeOnly ? new SteeringDelivery() : null;
+}
+
+function routeTable(
+  observeOnly: boolean,
+  guardrails: boolean,
+  steering: boolean,
+  wakeHome: string | null,
+  mcpToken: string | null = null,
+  delivery: SteeringDelivery | null = steeringDeliveryFor(observeOnly, steering, wakeHome),
+): Map<string, Handler> {
   const r = new Map<string, Handler>();
-  const delivery = steering || wakeHome ? new SteeringDelivery() : null;
-  if (steering && delivery) r.set("/steering/ack", (req, res, url, ctx) => {
+  // Offers need this route to be acknowledged, so offers are only made where it exists (observe mode; --steering
+  // implies observe mode).
+  const ackable = steering || observeOnly;
+  if (ackable) r.set("/steering/ack", (req, res, url, ctx) => {
     if (req.method !== "POST") return sendJson(res, 405, { error: "POST only" });
     const token = /^\/steering\/ack\/([a-f0-9-]{36})$/.exec(url.pathname)?.[1];
     const now = Date.now();
@@ -201,7 +242,7 @@ function routeTable(observeOnly: boolean, guardrails: boolean, steering: boolean
     if (key !== undefined && (typeof key !== "string" || !/^[a-f0-9-]{36}$/.test(key))) {
       return sendJson(res, 400, { error: "invalid retry key" });
     }
-    if (!token || !delivery.acknowledge(ctx.db, token, now)) {
+    if (!token || !delivery?.acknowledge(ctx.db, token, now)) {
       return sendJson(res, 404, { error: "offer unavailable" });
     }
     sendJson(res, 200, { delivered: true });
@@ -250,11 +291,42 @@ function routeTable(observeOnly: boolean, guardrails: boolean, steering: boolean
       const readsDenial = req.headers["x-align-guardrails"] === "1";
       const enforceGuardrails = guardrails && readsDenial;
       const enforceGate = !observeOnly || readsDenial;
+      // The mission guard (B4.2, PR 3) follows the same rule as the v3 gate, whatever --guardrails says.
+      const enforceMission = enforceGate;
       const now = Date.now();
-      const result = handleHook(ctx.db, ctx.layout.home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate);
-      const adapterDenied = input.event === "pre_tool" && (enforceGuardrails || enforceGate) && isDenyOutput(input.flavor, result);
-      const offer = steering && !deniedReason && !result.stderr && !adapterDenied && req.headers["x-align-steering"] === "1"
-        ? delivery?.offer(ctx.db, input, now) : undefined;
+      const sink: HookSink = { taken: [], evaluated: false };
+      const result = handleHook(ctx.db, ctx.layout.home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate, enforceMission, { sink, sendEnv: readSendEnv(req.headers[SEND_ENV_HEADER]) });
+      /** Runs `fn` when this answer never reaches the hook client: gone already (its close may have been seen before this
+       * handler ran), or closed before the whole reply was written. */
+      const ifUndelivered = (fn: () => void): void => {
+        if (req.socket.destroyed || res.destroyed) fn();
+        else res.once("close", () => void (res.writableFinished || fn()));
+      };
+      if (sink.taken.length) {
+        // The call was let through on the person's single-use approvals. When this answer never reaches the hook client
+        // (it stopped waiting and closed its socket while align-d was busy), the call does not run there, so the
+        // approvals are given back and the person does not approve the same send again.
+        const taken = [...sink.taken];
+        ifUndelivered(() => {
+          try {
+            releaseApprovals(ctx.db, taken, now);
+          } catch {
+            /* best effort: the person approves the send again */
+          }
+        });
+      }
+      const adapterDenied = input.event === "pre_tool" && (enforceGuardrails || enforceGate || enforceMission) && isDenyOutput(input.flavor, result);
+      const offering = req.headers["x-align-steering"] === "1" && ackable && !deniedReason && !result.stderr && !adapterDenied
+        && (steering || ctx.missionOn(now));
+      let offer: SteeringOffer | undefined;
+      if (offering) {
+        // Mission mode alone offers only messages between agent sessions; the supervisor's own messages need --steering.
+        offer = delivery?.offer(ctx.db, input, now, { peerOnly: !steering });
+      }
+      // The call was checked here (B4.2): the hook client does not run its offline lock check. Only when handleHook says
+      // so (a call without a session id, or a PreToolUse the mission guard did not check, is left to that check), and
+      // never in the catch.
+      if (sink.evaluated) res.setHeader("x-align-evaluated", "1");
       // Said only when it happened: an answer that follows an error below must not read as "no rule applies".
       const checked = enforceGuardrails && input.event === "pre_tool";
       return sendJson(res, 200, { ...result, ...(offer ? { offer } : {}), ...(checked ? { guardrails_checked: true } : {}) });
@@ -345,6 +417,18 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     }
     return next;
   };
+  // D33: the key is pinned and the lock rows are snapshotted before anything reads a proof, so every reader, the guard
+  // included, uses the pinned verifier from the first hook on.
+  const baseVerifier: ClosableProofVerifier = v3ProofVerifier(lay.home);
+  const lockWatch = startLockWatch({ db, home: lay.home, base: baseVerifier });
+  const verifier: ProofVerifier = lockWatch.verifier;
+  lockWatch.useMirrorVerifier(verifier);
+  // Mission mode holds only while its proof verifies against the pinned key; every reader of missionEnabled in this
+  // process (missionOn, the MCP listing) goes through this check.
+  setMissionModeCheck(lay.home, missionModeCheck(db, lay.home, verifier, (line) => process.stderr.write(`${line}\n`)));
+  const missionOn = (now: number = Date.now()): boolean => missionEnabled(lay.home, now);
+  // Mission Control is opt-in: its resource checks run only while the person's signed switch is on.
+  const switchedOn = (now: number = Date.now()): boolean => (opts.missionControlOn ?? missionOn)(now);
   // Background async work in flight; close() waits for it so nothing touches the database after it is closed. Set up
   // before the server exists, so a request that comes in while start-up still awaits finds both.
   let stopped = false;
@@ -359,11 +443,21 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   const ctx: DaemonContext = {
     db, layout: lay, startedAt: Date.now(), manifests: loaded.manifests, manifestErrors: loaded.errors, tailer: null, prices: loadPrices(), wake,
     maintenance: { fold_started: null, retention: null, vacuum: null },
+    missionOn,
+    verifier,
+    lockWatch,
     platform,
     track,
   };
+  // The mission guard and the mission tools read proofs with align-d's verifier (B4.2), and the hook clients' offline
+  // copy of the locks starts from the ledger as it is now.
+  setGuardVerifier(verifier);
+  writeLockMirror(db, lay.home, verifier, Date.now());
   const mcpToken = opts.privateSocket ? null : (opts.mcpToken ?? env.ALIGN_MCP_TOKEN?.trim() ?? null) || null;
-  const routes = new Map([...routeTable(!!opts.privateSocket, guardrails, steering, opts.privateSocket && wake ? workspaceHome : null, mcpToken), ...(opts.routes ?? new Map())]);
+  const wakeHome = opts.privateSocket && wake ? workspaceHome : null;
+  const delivery = steeringDeliveryFor(!!opts.privateSocket, steering, wakeHome);
+  const table = [...routeTable(!!opts.privateSocket, guardrails, steering, wakeHome, mcpToken, delivery)];
+  const routes = new Map([...table, ...(opts.routes ?? new Map())]);
   if (opts.privateSocket) {
     routes.set("/questions", questionRoute(steering));
     routes.delete("/proxy");
@@ -431,13 +525,18 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+    lockWatch.stop();
+    setMissionModeCheck(lay.home, null);
     db.close();
+    if (guardVerifier() === verifier) setGuardVerifier(null);
+    baseVerifier.close();
     throw error;
   }
   const bound = opts.privateSocket ? 0 : (server.address() as net.AddressInfo).port;
   fs.writeFileSync(lay.pidFile, `${process.pid}\n`, { mode: 0o600 });
   lockFile(lay.pidFile, platform);
   const timers: NodeJS.Timeout[] = [];
+  if (lockWatch.timer) timers.push(lockWatch.timer);
   // Live v3, when `align v3 on` turned it on for this home: recover interrupted work, keep one sealed container
   // ready and poll for requests from other people. A home where v3 was set up and then turned off still gets its
   // retention sweep, so a restart after `align v3 off` never keeps stored bytes past their time. With v3 never set up
@@ -617,13 +716,13 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     }, "classifier");
     // Resources guard (spec 5.6): frontier spend from temp folders, free disk, and the cache scan when the disk is low.
     // Never inside a hook: a timer job with its own re-entry guard. A failure logs one line and the next run tries again.
-    // No notification here. close() aborts a scan in progress.
+    // No notification here (PR 5 reads the snapshots). close() aborts a scan in progress.
     const pa = platformAdapter({ env, homedir: () => env.HOME || os.homedir(), ...(opts.platform ?? {}) });
     const resourcesStop = new AbortController();
     closers.push(() => resourcesStop.abort());
     let resourcing = false;
     every(opts.resourcesMs ?? RESOURCES_INTERVAL_MS, () => {
-      if (resourcing || stopped || !opts.missionControlOn?.(Date.now())) return;
+      if (resourcing || stopped || !switchedOn()) return;
       resourcing = true;
       track(resourcesSnapshot(db, Date.now(), pa, { signal: resourcesStop.signal }).then((snap) => {
         if (!stopped) writeResourcesSnapshot(db, snap);
@@ -631,10 +730,36 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         .catch((err) => process.stderr.write(`align-d: resources check failed: ${(err as Error).message}\n`))
         .finally(() => (resourcing = false));
     }, "resources");
+    // Mission Control loops (B13). Each is a timer job, never work inside a hook; a failure logs one line and the next
+    // run tries again.
     // New Codex rollouts: the session row exists within about 2 s of the file, before the thread's first tool call.
     every(opts.codexDiscoverMs ?? CODEX_DISCOVER_MS, () => {
       if (!stopped) ctx.tailer?.discoverRecent(Date.now());
     }, "codex discovery");
+    // Sessions recorded before missions existed: 50 per slice, newest first. A slice can fill nothing while later
+    // sessions still need a mission (a run of sessions that resolve to nothing), so the loop stops only once the
+    // slices that filled nothing in a row cover every session still without one, plus one slice for the partial
+    // slice at the end of the window.
+    const BACKFILL_SLICE = 50;
+    let emptySlices = 0;
+    const backfillTimer = setInterval(() => {
+      if (stopped) return;
+      const t0 = performance.now();
+      try {
+        const now = Date.now();
+        if (backfillMissionSlice(db, now, BACKFILL_SLICE) > 0) emptySlices = 0;
+        else {
+          emptySlices++;
+          const left = (db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE mission_id IS NULL AND last_active_at >= ?").get(now - BACKFILL_WINDOW_MS) as { n: number }).n;
+          if (emptySlices * BACKFILL_SLICE >= left + BACKFILL_SLICE) clearInterval(backfillTimer);
+        }
+      } catch (err) {
+        process.stderr.write(`align-d: mission backfill failed: ${(err as Error).message}\n`);
+      }
+      slow("mission backfill", t0);
+    }, opts.backfillMs ?? 5_000);
+    backfillTimer.unref();
+    timers.push(backfillTimer);
     every(60_000, () => {
       const r = loadManifests(lay.adapters, env.HOME || os.homedir());
       ctx.manifests.clear();
@@ -666,7 +791,11 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       ingress?.server.closeAllConnections();
       if (ingress) await new Promise<void>((r) => ingress!.server.close(() => r()));
       await new Promise<void>((r) => server.close(() => r()));
+      lockWatch.stop();
+      setMissionModeCheck(lay.home, null);
       db.close();
+      if (guardVerifier() === verifier) setGuardVerifier(null);
+      baseVerifier.close();
       try {
         if (fs.readFileSync(lay.pidFile, "utf8").trim() === String(process.pid)) fs.unlinkSync(lay.pidFile);
       } catch {
