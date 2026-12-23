@@ -147,6 +147,18 @@ test("align audit usage errors exit 2: a window over 365 days, options later bui
     assert.equal(r.code, 2, args.join(" "));
     assert.match(r.stderr, args[0].startsWith("--") && args[0] !== "--window" ? new RegExp(`^align audit: unknown option ${args[0]}\\.\\n`) : /^align audit: /);
   }
+  // PR 6 options (mc-updates covers them in full): used the wrong way they are usage errors and nothing runs.
+  for (const [args, said] of [
+    [["--post-pr", "1"], "--post-pr works with --pr-receipt or --rubric."],
+    [["--pr-receipt", "--post-pr", "12345678"], "--post-pr takes a pull request number such as 12 (got 12345678)."],
+    [["--pr-receipt", "--rubric"], "--pr-receipt and --rubric are two different reports; give one."],
+    [["--rubric", "--json"], "--json does not work with --rubric."],
+  ] as const) {
+    const r = await run(h.env, "audit", "--spend", ...args);
+    assert.equal(r.code, 2, args.join(" "));
+    assert.ok(r.stderr.startsWith(`align audit: ${said}\n`), r.stderr);
+    assert.equal(r.stdout, "");
+  }
   // --mission (PR 2): an id that is not one is a usage error; a well-formed id the ledger does not hold exits 2 with
   // the same words as align handoff, and a missing value is a usage error.
   const bad = await run(h.env, "audit", "--mission", "not-a-mission");

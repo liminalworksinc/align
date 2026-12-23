@@ -1,7 +1,7 @@
-// `align audit [--window 7d] [--cold] [--json] [--mission <id>]`: what agents spent, where, on which models, what it
-// bought and what to change.
+// `align audit [--window 7d] [--cold] [--json] [--mission <id>] [--pr-receipt | --rubric] [--redact-blocked]
+// [--post-pr <n> [--allow-software-key]]`: what agents spent, where, on which models, what it bought and what to change.
 // Read-only: the ledger is opened read-only (never created or upgraded), transcripts are only read, nothing is written,
-// no program is started and nothing goes over the network.
+// no program is started and nothing goes over the network (except --post-pr, below).
 //
 // --mission <id> counts only that mission's sessions (sessions.mission_id). A ledger from before missions has none, so
 // the id is checked against the missions table only when the ledger has it (hasTable and PRAGMA table_info, c.5).
@@ -12,6 +12,17 @@
 //
 // env is the supervision environment (supervisionEnv: ALIGN_HOME is the supervision home; HOME, CLAUDE_CONFIG_DIR and
 // CODEX_HOME locate the transcripts).
+//
+// --pr-receipt and --rubric (PLAN PR 6 task 4) print the audit for other people: a pull request receipt (first line
+// AUDIT_RECEIPT_MARKER) or a review with the three sections of align update --for jira. They count only the sessions of
+// the repository this runs in (its git common dir, realpath: the main checkout and every worktree; repoSessionIds), or
+// with --mission only that mission's. Outside a git repository and without --mission they exit 2. Nothing about other
+// projects (their places, temp folder groups, paths or costs) and nothing machine-wide (disk, caches, temp folder burn)
+// is in the text, and the text passes the human-voice pipeline and its last check (update-cli.ts cleanForPeople): a
+// blocked term or a failed check exits 3 and nothing is printed or posted (--redact-blocked prints [removed] in place of
+// a blocked term instead). --post-pr <n> then posts exactly the printed
+// text as one sticky comment on pull request <n> (update-cli.ts postPrReceipt: the person, a signed confirmation of the
+// repository, pull request and text, gh, the External Action Ledger row). Without --post-pr nothing is written.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -20,17 +31,23 @@ import { loadManifests } from "./adapters/manifest.ts";
 import { openDbReadOnly, type Db } from "./db/open.ts";
 import { inlineRunner, workerRunner, type ScanRunner } from "./engine/audit-scan.ts";
 import {
-  AUDIT_DELTA_BUDGET_MS, auditMissionOf, renderAuditText, runAudit,
+  AUDIT_DELTA_BUDGET_MS, AUDIT_RECEIPT_MARKER, auditMissionOf, renderAuditReceipt, renderAuditRubric, renderAuditText, repoSessionIds, runAudit,
   type AuditStage,
 } from "./engine/audit.ts";
-import { MISSION_ID } from "./engine/missions.ts";
+import { v3ProofVerifier, confirmPreflight, type ApprovalPort, type ProofVerifier } from "./engine/confirm.ts";
+import type { HygieneOptions } from "./engine/human-voice.ts";
+import { getMission, MISSION_ID } from "./engine/missions.ts";
 import type { McIo } from "./mc-cli.ts";
+import { McStop, requirePersonFor } from "./mc-person.ts";
+import type { ExecPort } from "./platform/exec.ts";
 import { layout } from "./paths.ts";
 import { platformAdapter, type PlatformAdapter } from "./platform/os.ts";
 import { loadPriceOverrides } from "./spend/overrides.ts";
 import { loadTierOverrides, plainConfigText } from "./spend/tiers.ts";
 import { resolveWindow } from "./time.ts";
+import { blockedMatcher, cleanForPeople, postPrPreflight, postPrReceipt, prNumberOf, readStripTerms } from "./update-cli.ts";
 import { defaultRoots, type TranscriptRoots } from "./workers/transcripts.ts";
+import { gitCommonDirFor } from "./workstream.ts";
 
 export interface AuditCliDeps {
   /** Default: process.stdout and process.stderr. */
@@ -51,6 +68,18 @@ export interface AuditCliDeps {
   progressMs?: number;
   /** Clock for progress lines (default performance.now). */
   clock?: () => number;
+  /** --pr-receipt and --rubric: the folder whose repository is audited, and --post-pr's (default process.cwd()). */
+  cwd?: string;
+  /** --post-pr: whether a person runs this (default: personPresentIn, the terminal and agent markers). */
+  personPresent?: boolean;
+  /** --post-pr: the approval window (default v3ApprovalPort over <supervision home>/approvals, D32). */
+  approvalPort?: ApprovalPort;
+  /** --pr-receipt, --rubric: the verifier boundaries and the confirmation are read with (default v3ProofVerifier). */
+  verifier?: ProofVerifier;
+  /** --post-pr: the clock the approval wait is measured with (default Date.now). */
+  confirmClock?: () => number;
+  /** --post-pr: how gh runs (default realExec). */
+  exec?: ExecPort;
 }
 
 /** Milliseconds between --cold progress lines on stderr. */
@@ -58,6 +87,13 @@ export const AUDIT_PROGRESS_MS = 5_000;
 export const DEFAULT_AUDIT_WINDOW = "7d";
 /** What align audit --mission prints for an id the ledger does not hold (the same words as align handoff). */
 export const AUDIT_UNKNOWN_MISSION = "No mission with that id. Run align mission list.";
+/** What align audit --pr-receipt or --rubric prints outside a git repository without --mission (exit 2). */
+export const AUDIT_NOT_IN_REPO = "Run this inside the repository the pull request belongs to, or pass --mission <id>.";
+/**
+ * --pr-receipt or --rubric with --cold and no ledger: which sessions belong to the repository is known only from the
+ * ledger, so with none every request would be left out and the receipt would show $0 and no work.
+ */
+export const AUDIT_RECEIPT_NEEDS_LEDGER = "A receipt counts only this repository's agent sessions, and only the Align ledger records which sessions those are. There is no ledger yet, so nothing could be counted. Start the Align background service with align supervise up (or align supervise install --start), then try again.";
 
 const defaultIo: McIo = { out: (t) => process.stdout.write(t), err: (t) => process.stderr.write(t) };
 const shown = (s: string): string => s.replace(/[\p{Cc}\p{Cf}]/gu, "").slice(0, 40);
@@ -68,12 +104,17 @@ interface Parsed {
   json: boolean;
   help: boolean;
   mission: string | null;
+  prReceipt: boolean;
+  rubric: boolean;
+  postPr: number | null;
+  redactBlocked: boolean;
+  allowSoftwareKey: boolean;
 }
 
 class Usage extends Error {}
 
 function parse(argv: readonly string[]): Parsed {
-  const out: Parsed = { window: DEFAULT_AUDIT_WINDOW, cold: false, json: false, help: false, mission: null };
+  const out: Parsed = { window: DEFAULT_AUDIT_WINDOW, cold: false, json: false, help: false, mission: null, prReceipt: false, rubric: false, postPr: null, redactBlocked: false, allowSoftwareKey: false };
   const seen = new Set<string>();
   const once = (flag: string) => {
     if (seen.has(flag)) throw new Usage(`${flag} was given twice.`);
@@ -99,9 +140,28 @@ function parse(argv: readonly string[]): Parsed {
       if (value === undefined || value === "" || value.startsWith("-")) throw new Usage("--mission needs a mission id, such as one align mission list shows.");
       if (!MISSION_ID.test(value)) throw new Usage(`invalid mission id "${shown(value)}": a mission id is ms_ and 16 more characters (digits and the letters a to f), as align mission list shows them.`);
       out.mission = value;
+    } else if (a === "--pr-receipt" || a === "--rubric" || a === "--redact-blocked" || a === "--allow-software-key") {
+      once(a);
+      if (a === "--pr-receipt") out.prReceipt = true;
+      else if (a === "--rubric") out.rubric = true;
+      else if (a === "--redact-blocked") out.redactBlocked = true;
+      else out.allowSoftwareKey = true;
+    } else if (a === "--post-pr" || a.startsWith("--post-pr=")) {
+      once("--post-pr");
+      const value = a === "--post-pr" ? argv[++i] : a.slice("--post-pr=".length);
+      if (value === undefined || value === "" || value.startsWith("-")) throw new Usage("--post-pr needs a pull request number such as 12.");
+      out.postPr = prNumberOf(value, (m) => {
+        throw new Usage(m);
+      });
     } else if (a.startsWith("-")) throw new Usage(`unknown option ${shown(a.split("=")[0])}.`);
     else throw new Usage(`unexpected argument ${shown(a)}.`);
   }
+  const forPeople = out.prReceipt || out.rubric;
+  if (out.prReceipt && out.rubric) throw new Usage("--pr-receipt and --rubric are two different reports; give one.");
+  if (forPeople && out.json) throw new Usage(`--json does not work with ${out.prReceipt ? "--pr-receipt" : "--rubric"}.`);
+  if (out.postPr !== null && !forPeople) throw new Usage("--post-pr works with --pr-receipt or --rubric.");
+  if (out.redactBlocked && !forPeople) throw new Usage("--redact-blocked works with --pr-receipt or --rubric.");
+  if (out.allowSoftwareKey && out.postPr === null) throw new Usage("--allow-software-key works with --post-pr.");
   return out;
 }
 
@@ -127,11 +187,23 @@ export function coldRunner(io: McIo, opts: { threads?: number; workers?: (thread
 
 /**
  * Run `align audit <argv>`. Returns 0 with the report on stdout, 1 when the ledger is missing (default mode) or cannot
- * be read read-only, 2 on a usage error (an unknown option, a window outside 1 minute to 365 days, a mission id that is
- * not one, or a mission the ledger does not hold).
+ * be read read-only, or a --post-pr post was refused or failed, 2 on a usage error (an unknown option, a window outside
+ * 1 minute to 365 days, a mission id that is not one, a mission the ledger does not hold, or --pr-receipt or --rubric
+ * outside a git repository without --mission), 3 when a receipt or review holds a blocked term or fails the last check
+ * (nothing printed or posted).
  */
-export async function auditCommand(argv: string[], env: NodeJS.ProcessEnv, deps: AuditCliDeps = {}): Promise<0 | 1 | 2> {
+export async function auditCommand(argv: string[], env: NodeJS.ProcessEnv, deps: AuditCliDeps = {}): Promise<0 | 1 | 2 | 3> {
   const io = deps.io ?? defaultIo;
+  try {
+    return await audit(argv, env, deps, io);
+  } catch (err) {
+    if (!(err instanceof McStop)) throw err;
+    io.err(`align: ${err.message}${err.hint ? ` ${err.hint}` : ""}\n`);
+    return err.code === 3 ? 3 : err.code === 2 ? 2 : 1;
+  }
+}
+
+async function audit(argv: string[], env: NodeJS.ProcessEnv, deps: AuditCliDeps, io: McIo): Promise<0 | 1 | 2 | 3> {
   let opts: Parsed;
   const now = (deps.now ?? Date.now)();
   try {
@@ -152,6 +224,21 @@ export async function auditCommand(argv: string[], env: NodeJS.ProcessEnv, deps:
     io.out(`${commandHelp("audit")}\n`);
     return 0;
   }
+  const forPeople = opts.prReceipt || opts.rubric;
+  const platformName = process.platform;
+  // Posting is the person's own: an agent is told so before anything is read, and Windows (no approval key) is refused
+  // before anything is printed.
+  if (opts.postPr !== null) {
+    requirePersonFor("align audit --post-pr", env, deps.personPresent);
+    confirmPreflight(env, { platform: deps.approvalPort?.platform ?? platformName }, postPrPreflight("audit_post_pr"));
+  }
+  // A receipt is about one repository: the one this runs in, unless --mission names the sessions.
+  const cwd = deps.cwd ?? process.cwd();
+  const commonDir = forPeople && !opts.mission ? gitCommonDirFor(cwd) : null;
+  if (forPeople && !opts.mission && !commonDir) {
+    io.err(`align audit: ${AUDIT_NOT_IN_REPO}\n`);
+    return 2;
+  }
 
   const lay = layout(env.ALIGN_HOME ? path.resolve(env.ALIGN_HOME) : undefined);
   let db: Db | null = null;
@@ -171,6 +258,10 @@ export async function auditCommand(argv: string[], env: NodeJS.ProcessEnv, deps:
     db?.close();
     io.err(`${AUDIT_UNKNOWN_MISSION}\n`);
     return 2;
+  }
+  if (forPeople && !db) {
+    io.err(`align audit: ${AUDIT_RECEIPT_NEEDS_LEDGER}\n`);
+    return 1;
   }
 
   try {
@@ -224,11 +315,15 @@ export async function auditCommand(argv: string[], env: NodeJS.ProcessEnv, deps:
         }, Math.max(10, Math.min(1_000, Math.round(every / 5))))
       : null;
     ticker?.unref();
+    // A receipt for a repository counts only its sessions; operator jargon and blocked terms are read before anything
+    // is scanned, so a configuration that cannot be read stops the command first.
+    const sessions = commonDir ? (db ? repoSessionIds(db, commonDir) : []) : null;
+    const stripTerms = forPeople ? readStripTerms(lay.home) : [];
     try {
       const report = await runAudit(
         {
           window: opts.window, cold: opts.cold, now, budgetMs: AUDIT_DELTA_BUDGET_MS, progress,
-          ...(opts.mission ? { mission: opts.mission } : {}),
+          ...(opts.mission ? { mission: opts.mission } : sessions ? { sessions, repo: commonDir! } : {}),
           ...(opts.cold ? { sliceYield: true, stage: (next: AuditStage) => void (stage = next) } : {}),
         },
         {
@@ -236,12 +331,56 @@ export async function auditCommand(argv: string[], env: NodeJS.ProcessEnv, deps:
           runner: deps.runner ?? (opts.cold ? coldRunner(io, { threads: deps.coldThreads, workers: deps.workers }) : undefined),
         },
       );
-      io.out(opts.json ? `${JSON.stringify(report, null, 2)}\n` : renderAuditText(report));
-      return 0;
+      if (!forPeople) {
+        io.out(opts.json ? `${JSON.stringify(report, null, 2)}\n` : renderAuditText(report));
+        return 0;
+      }
+      const mission = opts.mission && db ? getMission(db, opts.mission) : null;
+      const title = mission ? mission.title : repoTitle(commonDir!);
+      const raw = opts.prReceipt
+        ? renderAuditReceipt(report, { title })
+        : `${opts.postPr !== null ? `${AUDIT_RECEIPT_MARKER}\n` : ""}${renderAuditRubric(report, { title })}`;
+      const ownVerifier = deps.verifier ? null : v3ProofVerifier(lay.home, deps.now ? { now: deps.now } : {});
+      let body: string;
+      try {
+        const o: HygieneOptions = {
+          audience: opts.prReceipt ? "pr" : "jira", home, platform: platformName, stripTerms,
+          blocked: blockedMatcher(db, deps.verifier ?? ownVerifier!, now), redactBlocked: opts.redactBlocked,
+        };
+        body = cleanForPeople(raw, o, opts.prReceipt ? "receipt" : "review");
+      } finally {
+        ownVerifier?.close();
+      }
+      io.out(body.endsWith("\n") ? body : `${body}\n`);
+      if (opts.postPr === null) return 0;
+      // The ledger is closed before the post opens it for writing.
+      db?.close();
+      db = null;
+      const folder = mission?.repo_root && isDir(mission.repo_root) ? mission.repo_root : cwd;
+      return await postPrReceipt({
+        env, home: lay.home, folder, pr: opts.postPr, marker: AUDIT_RECEIPT_MARKER, body, command: "audit_post_pr", mission_id: mission?.mission_id ?? null,
+        allowSoftwareKey: opts.allowSoftwareKey, out: io.out, err: io.err, now: deps.now ?? Date.now, platform: platformName,
+        ...(deps.approvalPort ? { approvalPort: deps.approvalPort } : {}), ...(deps.verifier ? { verifier: deps.verifier } : {}),
+        ...(deps.confirmClock ? { clock: deps.confirmClock } : {}), ...(deps.exec ? { exec: deps.exec } : {}),
+      });
     } finally {
       if (ticker) clearInterval(ticker);
     }
   } finally {
     db?.close();
+  }
+}
+
+/** The repository's name as a person knows it: the main checkout's folder name (the common dir is <main>/.git). */
+function repoTitle(commonDir: string): string {
+  const base = path.basename(commonDir);
+  return base === ".git" ? path.basename(path.dirname(commonDir)) : base.replace(/\.git$/i, "");
+}
+
+function isDir(p: string): boolean {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
   }
 }

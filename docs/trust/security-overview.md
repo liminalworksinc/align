@@ -202,7 +202,7 @@ verified loopback local endpoint (such as Ollama, vLLM, or LM Studio). Those req
 direct TLS (or loopback HTTP for local models) after local secret redaction, approval confirmation, and exact-byte
 receipt recording. Neither the hosted nor local Align server makes any model requests.
 
-Local Mission Control (the background service `align supervise up`) also runs only
+Local Mission Control (the background service `align supervise up`, with `align top` and `align open`) also runs only
 on the person's machine and makes no model call. The part that acts on its own (checking watches, asking the person's
 `gcloud` about cloud machines, showing notices, the Slack remote, the mission tools for agents) is off until the person
 runs `align mission enable` and confirms it with their approval key; the service checks that signed answer itself, so an
@@ -212,10 +212,14 @@ application data folder whose access list is narrowed to the person, then read b
 it, and refused if it names any account other than the person, SYSTEM or Administrators. <!-- packages/align-agent/src/supervision/paths.ts; packages/align-agent/src/supervision/platform/perms.ts -->
 The command line and the coding apps' hooks reach the service through a socket file in that folder, or on Windows a
 named pipe whose server must first prove it holds a secret kept in that folder, so only the same user can use it. <!-- packages/align-agent/src/supervision/platform/ipc.ts -->
+The browser view exists only after the person runs `align open`. It listens on 127.0.0.1 alone, and a browser gets in
+with a one-time code that lasts 60 seconds, is handed over in a launch file inside the supervision home rather than on
+any command line, and is traded for a session token held only in the service's memory. Every request must pass strict
+Host and Origin checks, and the page has a strict content security policy and cannot be framed. <!-- packages/align-agent/src/supervision/ui/server.ts; packages/align-agent/src/supervision/ui/web-popover.ts -->
 Agents can only tighten what their sessions may do. Loosening a lock, approving a held send or granting a pass needs the
 person's confirmation (Touch ID on a Mac, an approval key in the terminal on Linux, or for a held send or a pass only,
 the optional Slack remote below), and the background service checks that signed answer itself; Windows has no such
-confirmation yet, so loosening is refused there, and the Slack remote cannot be set up there either. <!-- packages/align-agent/src/supervision/engine/confirm.ts -->
+confirmation yet, so loosening is refused there, and the Slack remote cannot be set up there either. <!-- packages/align-agent/src/supervision/ui/routes.ts; packages/align-agent/src/supervision/ui/confirm.ts; packages/align-agent/src/supervision/engine/confirm.ts -->
 The Slack remote is off until the person runs `align remote slack setup`, which is confirmed with the approval key and
 names the workspace, the channel and the Slack users allowed to answer. After that, a press by one of those users on a
 card the service posted can approve one held send or grant a Mission Pass; it can loosen nothing else (the other

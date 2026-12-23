@@ -101,6 +101,14 @@ machines read Google Cloud through the person's own `gcloud` login; Align stores
 and changes nothing on either. The hosted server calls no new host for any of this.
 <!-- packages/align-agent/src/supervision/remote/slack.ts, remote/remote-text.ts, platform/gh.ts, platform/gcloud.ts -->
 
+Pull request receipts (`align update --post-pr`, `align audit --post-pr`) are posted only when the person runs the
+command and confirms the exact text with their approval key. The CLI then posts one comment on that pull request on
+`github.com`, and updates the same comment on the next post, through the person's own GitHub CLI (`gh`) login, from
+the person's machine. The text holds what Align recorded about the mission or repository, with secrets, email
+addresses and home folder paths removed or masked, and a term the person blocked stops it. The Slack remote likewise connects from the person's
+machine. Neither GitHub nor Slack is an Align subprocessor for this, and the hosted server calls no new host for either.
+<!-- packages/align-agent/src/supervision/engine/gh-comment.ts, update-cli.ts, audit-cli.ts, remote/slack.ts -->
+
 ## Changes to this list
 
 [LEGAL ENTITY] will update this page at least 30 days before a new subprocessor starts processing personal data, and

@@ -703,6 +703,7 @@ test("align-d on a fresh Windows home: the home check, then ipc-salt, then one p
     assert.deepEqual(w.listened, [d.socketPath], "one listen, on the salted name and never the unset one");
     assert.equal(ipcEndpoint(w.sup, "win32"), d.socketPath, "every client works out the same name");
     assert.equal(d.ctx.platform, "win32");
+    assert.equal(d.ctx.ui?.confirm.mode(), "none", "Windows without the phone remote cannot approve (D21)");
     assert.equal(fs.readFileSync(path.join(w.sup, "align-d.pid"), "utf8"), `${process.pid}\n`);
   } finally {
     await d.close();
