@@ -10,10 +10,17 @@
 // The rules are decided here from the tool call alone, so a hook process can apply them by itself: in every hook mode,
 // and when the daemon is not running. They read command lines and paths as text. A command that computes a path at
 // run time is outside what they can see, so they stop an agent that is over-eager, not a program that is hostile.
-// This module depends on nothing else in v3, because every hook process loads it.
+// This module depends on nothing else in v3, because every hook process loads it. Its imports outside node builtins
+// are engine/own-args.ts (how the CLI reads `align mode` and `align boundary` arguments) and engine/shell-unwrap.ts,
+// which import nothing themselves. shell-unwrap finds the commands hidden inside pseudo-terminal, keystroke and
+// interpreter wrappers (`script -q /dev/null align ...`, `unbuffer codex`), so rules 1 and 3 read those
+// too.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { redirectWords, scanHeredocs, shellLeadEnd } from "../engine/commands.ts";
+import { lockOwnCommand, PACKAGE_RUNNERS, packageRunnerAt, runnerScriptAt } from "../engine/own-args.ts";
+import { backtickText, caseOp, caseWord, decodeShellEscapes, dollarQuoteEnd, expansionEnd, funsubAt, funsubText, nestedCommands, newCaseTrack, WORD_BREAK, type CaseTrack } from "../engine/shell-unwrap.ts";
 
 /** Added to the MCP server's instructions while v3 is on, so "have a review model review, fix or build" maps to the tools. */
 export const V3_INSTRUCTIONS = " To have the configured review model review, fix or build something in the repository you are working in, call align_review " +
@@ -32,8 +39,6 @@ const SHELLS = new Set(["sh", "bash", "zsh", "dash", "fish"]);
 const HARMLESS = new Set(["--version", "-v", "-V", "--help", "-h", "mcp", "login", "logout", "doctor", "update", "completion"]);
 /** `align v3` commands that widen what Align may do. Each one asks the person in a window, so the person starts it. */
 const OWN_COMMANDS = new Set(["on", "resume", "limit", "approve"]);
-/** Programs that run a script file given as their first argument. */
-const SCRIPT_RUNNERS = new Set(["node", "bun", "tsx", "deno"]);
 /** A wrapper's options that take the next word as their value, so that word is not the program it runs. */
 const WRAPPER_VALUES: Readonly<Record<string, ReadonlySet<string>>> = {
   env: new Set(["-u", "--unset", "-C", "--chdir"]),
@@ -52,7 +57,12 @@ const DURATION = /^\d+(\.\d+)?[smhd]?$/;
 
 /**
  * The simple commands of one command line, each as its words. Enough of a shell reader to find program names: quotes
- * group words, a backslash escapes one character, and command substitution starts a command even inside double quotes.
+ * group words, a backslash escapes one character (a backslash-newline joins two lines), `$'...'` is decoded, a `#`
+ * that starts a word begins a comment to the end of the line, and command substitution starts a command even inside
+ * double quotes. A `${...}` is one piece of its word, read with its own quoting (shell-unwrap.ts expansionEnd), so a
+ * quote inside it (`"${x:-"it's"}"`) opens nothing over the commands after it; the commands of the substitutions inside
+ * it, and of a bash 5.3 `${ cmd; }`, are read too (R3-48). A `&` or `|` right after a `<` or `>` belongs to the
+ * redirection (`>&2`, `2>&1`, `>|`), not a new command, and so does a `&` right before a `>` (`x&>y`, F1-6).
  */
 /** Stands for the words before a command substitution, so the words after it are not read as a new program. */
 const CONTINUED = "\u0000";
@@ -63,36 +73,106 @@ export function simpleCommands(command: string): string[][] {
   let word = "";
   let started = false;
   let quote: string | null = null;
-  // One frame per open command substitution: the quote state around it, and whether a backtick opened it.
-  const outer: { quote: string | null; tick: boolean }[] = [];
+  // One frame per open `$(...)`: the quote state around it, and the case statements open in it (caseWord, caseOp), so
+  // a pattern's `)` (`$(case x in a) ...;; esac)`) does not close it and leave the quotes out of step (F1-51).
+  const outer: { quote: string | null; track: CaseTrack }[] = [];
   const endWord = (): void => { if (started || word) words.push(word); word = ""; started = false; };
   const endCommand = (): void => { endWord(); if (words.length) commands.push(words); words = []; };
+  // Just after a substitution closed: the next character continues its word (`$(x)#y` holds no comment).
+  let glued = false;
   for (let i = 0; i < command.length; i++) {
     const c = command[i];
+    const afterSubstitution = glued;
+    glued = false;
     if (quote === "'") { if (c === "'") quote = null; else word += c; continue; }
-    if (c === "$" && command[i + 1] === "(") { endCommand(); outer.push({ quote, tick: false }); quote = null; i++; continue; }
+    const frame = outer.at(-1);
+    if (frame && quote === null) {
+      // A word starts: case statements are followed (a plain word is taken whole), as the other readers do.
+      if (!started && !word && !afterSubstitution && c !== "#" && !WORD_BREAK.has(c)) {
+        const j = caseWord(command, i, frame.track);
+        if (j > i) { word = command.slice(i, j); started = true; i = j - 1; continue; }
+      }
+      // Case syntax: a pattern list's `(`, `|` and `)` open and close nothing, and its words are no command; `;;`,
+      // `;&` and `;;&` end the item's last command.
+      const skip = caseOp(command, i, frame.track);
+      if (skip) {
+        if (c === ";") endCommand();
+        else { word = ""; started = false; words = []; }
+        i += skip - 1;
+        continue;
+      }
+    }
+    if (c === "$" && command[i + 1] === "(") { endCommand(); outer.push({ quote, track: newCaseTrack() }); quote = null; i++; continue; }
+    if (c === "$" && command[i + 1] === "{") {
+      const end = expansionEnd(command, i);
+      if (end < command.length) {
+        if (funsubAt(command, i)) commands.push(...simpleCommands(funsubText(command, i, end)));
+        else commands.push(...bracedCommands(command.slice(i + 2, end)));
+        word += command.slice(i, end + 1);
+        started = true;
+        i = end;
+        continue;
+      }
+    }
     if (c === "`") {
-      endCommand();
-      const top = outer.at(-1);
-      if (top?.tick && quote === null) { quote = top.quote; outer.pop(); words = [CONTINUED]; }
-      else { outer.push({ quote, tick: true }); quote = null; }
+      // A backtick substitution runs to the next backtick that is not escaped, whatever quotes it holds: bash reads its
+      // text as a string first, so a quote inside it covers nothing after it (`` echo `echo '`; cmd; echo `'` ``, R3-9,
+      // F1-51). Its commands are read from that text after bash's unescaping (backtickText), and it is a piece of the
+      // word it is in, as a `${...}` is. One that never closes is an ordinary character (a PowerShell line continuation).
+      const end = expansionEnd(command, i);
+      if (end < command.length) {
+        commands.push(...simpleCommands(backtickText(command.slice(i + 1, end), quote === "\"")));
+        word += command.slice(i, end + 1);
+        i = end;
+      } else word += c;
+      started = true;
       continue;
     }
     if (quote === "\"") {
       if (c === "\"") quote = null;
-      else if (c === "\\" && i + 1 < command.length) word += command[++i];
+      else if (c === "\\" && i + 1 < command.length) { if (command[++i] !== "\n") word += command[i]; } // a backslash-newline joins the lines
       else word += c;
       continue;
     }
-    if (c === ")" && outer.at(-1)?.tick === false) { endCommand(); quote = outer.pop()!.quote; words = [CONTINUED]; continue; }
+    if (c === ")" && outer.length) { endCommand(); quote = outer.pop()!.quote; words = [CONTINUED]; glued = true; continue; }
+    // `$'...'` (ANSI-C quoting) is one word with its escapes decoded: `$'\''` is a quote character, not a quote.
+    if (c === "$" && command[i + 1] === "'") { const j = dollarQuoteEnd(command, i + 2); word += decodeShellEscapes(command.slice(i + 2, j), "dollar"); started = true; i = j; continue; }
+    // A comment runs to the end of the line: a `#` that starts a word. A quote inside it opens nothing. A `#` after
+    // other white space (a carriage return, a form feed) is inside a word: bash's blanks are only space and tab.
+    if (c === "#" && !started && !word && !afterSubstitution && !/[^\S \t\n]/.test(command[i - 1] ?? "")) { while (i + 1 < command.length && command[i + 1] !== "\n") i++; continue; }
     if (c === "'" || c === "\"") { quote = c; started = true; }
-    else if (c === "\\" && i + 1 < command.length) { word += command[++i]; started = true; }
+    else if (c === "\\" && i + 1 < command.length) { if (command[++i] !== "\n") { word += command[i]; started = true; } } // a backslash-newline joins the lines
+    else if ((c === "&" || c === "|") && /[<>]$/.test(word) && /[<>]/.test(command[i - 1] ?? "") && command[i - 2] !== "\\") word += c;
+    // `&>` and `&>>` are a redirection after a word too: `align&>/dev/null mode off` is `align mode off &>/dev/null`
+    // in bash and zsh (F1-6). The word before ends; the redirection is a word of its own.
+    else if (c === "&" && command[i + 1] === ">") { endWord(); word = c; }
     else if (c === ";" || c === "|" || c === "&" || c === "\n" || c === "(" || c === ")") endCommand();
     else if (/\s/.test(c)) endWord();
     else word += c;
   }
   endCommand();
   return commands;
+}
+
+/**
+ * The simple commands of the substitutions inside the text of one `${...}` (between `${` and its `}`): each `$(...)`,
+ * backtick and `${ cmd; }` in it, and those inside a `${...}` within it. Quotes inside are not followed, so a
+ * substitution in single quotes there is read too (fail closed).
+ */
+function bracedCommands(inner: string): string[][] {
+  const out: string[][] = [];
+  for (let j = 0; j < inner.length; j++) {
+    const c = inner[j];
+    if (c === "\\") { j++; continue; }
+    const paren = c === "$" && inner[j + 1] === "(" && inner[j + 2] !== "(";
+    const tick = c === "`";
+    const funsub = funsubAt(inner, j);
+    if (!paren && !tick && !funsub) continue;
+    const end = expansionEnd(inner, j);
+    out.push(...simpleCommands(funsub ? funsubText(inner, j, end) : inner.slice(j + (tick ? 1 : 2), end)));
+    j = end;
+  }
+  return out;
 }
 
 /**
@@ -103,8 +183,25 @@ export function simpleCommands(command: string): string[][] {
 function programAt(tokens: string[]): number {
   let i = 0;
   for (;;) {
-    while (i < tokens.length && ASSIGNMENT.test(tokens[i])) i++; // VAR=value before the program
+    // VAR=value and redirections before the program, in any order (`2>/dev/null align mode off`; engine/commands.ts
+    // redirectWords, R3-48).
+    for (let lead = 0; lead < 64 && i < tokens.length; lead++) {
+      const r = ASSIGNMENT.test(tokens[i]) ? 1 : redirectWords(tokens[i]);
+      if (r === 0) break;
+      i += r;
+    }
+    // Shell syntax in front of a command (engine/commands.ts shellLeadEnd): reserved words, a `function NAME` header and
+    // `coproc [NAME]`, so `function f { align mode off; }` and `coproc align mode off` name align.
+    i = shellLeadEnd(tokens, i);
     const name = path.basename(tokens[i] ?? "").replace(/^g(?=(?:env|nohup|time|nice|timeout)$)/, ""); // GNU tools from Homebrew
+    // A package runner runs the program it names (`npm exec -- align`, `pnpm dlx codex`; engine/own-args.ts
+    // packageRunnerAt, R3-67).
+    if (PACKAGE_RUNNERS.has(name)) {
+      const at = packageRunnerAt(name, tokens.slice(i + 1));
+      if (at < 0) return i;
+      i += 1 + at;
+      continue;
+    }
     if (!WRAPPERS.has(name)) return i;
     i++;
     while (i < tokens.length) { // the wrapper's own arguments
@@ -122,11 +219,26 @@ function programAt(tokens: string[]): number {
 }
 
 /**
+ * The simple commands of one command line for the own-command check: as written (a heredoc body read as commands too,
+ * fail closed), and with its heredoc bodies taken out (engine/commands.ts scanHeredocs), so a quote in a body line
+ * (`don't`, in a `git commit -F - <<'EOF'` message) cannot cover the commands after the body (R2-24). When Align could
+ * not read every heredoc the way bash does, each line is read on its own too.
+ */
+function commandReadings(command: string): string[][] {
+  const out = simpleCommands(command);
+  if (!command.includes("<<") || !command.includes("\n")) return out;
+  const scan = scanHeredocs(command, true);
+  if (scan.text !== command) out.push(...simpleCommands(scan.text));
+  if (scan.open) for (const line of scan.text.split("\n")) out.push(...simpleCommands(line));
+  return out;
+}
+
+/**
  * Each program one command line would run, with its arguments: variable assignments and wrapper words are skipped,
  * and the script of `sh -c "..."` is read as a command line of its own.
  */
 function* programs(command: string, depth = 0): Generator<{ program: string; args: string[] }> {
-  for (const tokens of simpleCommands(command)) {
+  for (const tokens of commandReadings(command)) {
     const i = programAt(tokens);
     if (i < 0) continue;
     const program = path.basename(tokens[i] ?? "").replace(/@.*$/, ""); // `npx codex@latest`
@@ -147,6 +259,19 @@ function* programs(command: string, depth = 0): Generator<{ program: string; arg
     }
     yield { program, args: tokens.slice(i + 1) };
   }
+  // The commands a wrapper runs for the agent: `script -q /dev/null env -u CLAUDECODE align fleet resume-all`,
+  // `unbuffer codex`, `tmux send-keys ... 'align mode off' Enter`, `python3 -c "import pty; pty.spawn([...])"`.
+  // nestedCommands already follows wrappers inside wrappers (to depth 3), so each text is read once, without looking
+  // through it again.
+  if (depth === 0) {
+    let texts: string[] = [];
+    try {
+      texts = nestedCommands(command);
+    } catch {
+      texts = [];
+    }
+    for (const text of texts) yield* programs(text, 1);
+  }
 }
 
 /** The external executor one shell command line would start, or null. */
@@ -160,24 +285,43 @@ export function executorLaunched(command: string): string | null {
 }
 
 /**
+ * The Mission Control command these `align` arguments make that loosens a lock, as "align <words>", or null. Read as
+ * the CLI reads them (engine/own-args.ts lockOwnCommand): `align mode --scope repo off` is `align mode off`, and an
+ * option's value is never the mode or the subcommand, so `align mode draft-only --reason off` only tightens.
+ */
+function missionOwn(args: readonly string[]): string | null {
+  const found = lockOwnCommand(args);
+  return found === null ? null : `align ${found}`;
+}
+
+/**
  * The Align command in a command line that is the person's own to run, or null: one that turns Align on, ends a
  * pause, changes the limit, answers a request or changes what a person may send, and the two that print what a tool
  * call may not have: the exact bytes of a transfer, which may be content the app asking was never approved to
  * receive, and what other people wrote about their requests, which a session shared with another workspace would
  * pass on. A session reads requests with the align_inbox tool, which knows where the session is shared.
- * Applies to both top-level commands (`align on`, `align sent --show`, `align inbox --json`) and legacy `align v3 ...`.
+ * Applies to both top-level commands (`align on`, `align sent --show`, `align inbox --json`) and legacy `align v3 ...`,
+ * and to the Mission Control commands that loosen a lock (`align approve-action`, `align mission pass`, `align mode
+ * off`, `align fleet resume-all` and the rest of own-args.ts LOCK_OWN). The command is read as typed and inside every wrapper
+ * nestedCommands sees through.
  */
 export function ownCommand(command: string): string | null {
   for (const found of programs(command)) {
     let { program, args } = found;
-    // `node /path/to/cli.js on` and `node /path/to/cli.js v3 on` are the same command.
-    if (SCRIPT_RUNNERS.has(program) && /^(cli|align)(\.[cm]?[jt]s)?$/.test(path.basename(args[0] ?? ""))) { program = "align"; args = args.slice(1); }
+    // `node /path/to/cli.js on` and `node /path/to/cli.js v3 on` are the same command, after the runner's options and
+    // subcommand too (`node --no-warnings dist/cli.js`, `deno run -A src/cli.ts`; engine/own-args.ts runnerScriptAt,
+    // R3-67). `npx @liminal/align-agent` names the package's program.
+    const script = runnerScriptAt(program, args);
+    if (script >= 0) { program = "align"; args = args.slice(script + 1); }
+    if (program === "align-agent") program = "align";
     if (program !== "align") continue;
     const legacy = args[0] === "v3";
     const sub = legacy ? args[1] : args[0];
     const rest = legacy ? args.slice(2) : args.slice(1);
     const prefix = legacy ? "align v3" : "align";
     if (sub !== undefined && OWN_COMMANDS.has(sub)) return `${prefix} ${sub}`;
+    const mission = legacy ? null : missionOwn(args);
+    if (mission) return mission;
     // `drafts <person> off`, plain `off` and a plain `sent`/`receipt` take nothing new, so they pass.
     if (sub === "off" && rest.includes("--forget-keys")) return `${prefix} off --forget-keys`;
     if (sub === "drafts" && rest.includes("on")) return `${prefix} drafts`;

@@ -12,9 +12,7 @@ import { sha256 } from "./steering.ts";
 import { pauseFile, verifyPausePath } from "../pause.ts";
 import { writeAtomic } from "../install/fsx.ts";
 import { untrusted } from "../untrusted.ts";
-
-/** Who did something, as the ledger records it. */
-export type Actor = "human_cli" | "human_ui" | "human_remote" | "agent_mcp" | "agent_cli" | "auto_policy";
+import type { Actor } from "./confirm.ts";
 
 export type Mode = "mid_turn_advisory" | "mid_turn_interrupt" | "stop_gate" | "next_turn";
 export const MODES: ReadonlySet<string> = new Set(["mid_turn_advisory", "mid_turn_interrupt", "stop_gate", "next_turn"]);

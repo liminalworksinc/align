@@ -421,6 +421,9 @@ function preTool(db: Db, home: string | null, input: HookInput, now: number, obs
       }
     }
   }
+  // A Codex code-mode script is recorded once (its nested calls fire their own hooks), but every command and file it
+  // names is checked, so a blocked git push inside the script stops the whole script.
+  const checkItems = toolItems(input, session.cwd, tool.items);
   // The v3 gate: an agent started in a shell is pointed at the Align tools, the directory holding Align's keys is
   // closed, and the commands that widen what Align may do are left to the person. The hook client has applied it
   // already and reported a denial above. This is the same check for a client that asks the daemon to decide. With
@@ -433,9 +436,7 @@ function preTool(db: Db, home: string | null, input: HookInput, now: number, obs
     }
   }
   if (!observeOnly || enforceGuardrails) {
-    // A Codex code-mode script is recorded once (its nested calls fire their own hooks), but every command and file it
-    // names is checked, so a blocked git push inside the script stops the whole script.
-    for (const it of toolItems(input, session.cwd, tool.items)) {
+    for (const it of checkItems) {
       const check = checkGuardrails(db, { session_id: input.session_id, workstream_id: session.workstream_id, repo_root: session.repo_root, cwd: callFolder(input.tool_input, input.cwd ?? session.cwd), harness: input.harness, model: input.model ?? session.model, kind: it.kind, tool_name: input.tool_name, target: it.target });
       if (check.decision === "deny") {
         record("denied", check.reason ?? "guardrail");
@@ -459,8 +460,9 @@ function postTool(db: Db, input: HookInput, now: number, observeOnly: boolean): 
   const session = ensureSession(db, input, now);
   const tool = normalizeTool(input.tool_name, input.tool_input, session.cwd);
   const code = exitCodeOf(input.tool_response);
-  // The raw arguments, as the started row and the transcript reader pass them (tailer.ts). A Codex code-mode script's
-  // arguments are its source text, not a call's, so they are left out as the tailer does.
+  // The raw arguments, as the started row and the transcript reader pass them (tailer.ts): the ledger classifies an MCP
+  // send from them (recipient, subject, payload hash). A Codex code-mode script's arguments are its source text, not a
+  // call's, so they are left out as the tailer does.
   const args = isCodeModeScript(input.tool_name, input.tool_input) ? null : input.tool_input;
   const record = toolEventRecorder(db, args, now);
   tool.items.forEach((it, i) => {
@@ -553,7 +555,8 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       return ok();
     case "session_start": {
       ensureSession(db, input, now);
-      // A compacted session starts again with source "compact": count it. Nothing reads the count yet.
+      // A compacted session starts again with source "compact": count it. Nothing reads the count yet; it is
+      // kept for a later reader.
       if (input.source === "compact") stmt(db, "UPDATE sessions SET compaction_count = compaction_count + 1 WHERE session_id = ?").run(input.session_id);
       captureRulesIfNew(db, input, now, true);
       if (observeOnly) return contextOutput(input, "");

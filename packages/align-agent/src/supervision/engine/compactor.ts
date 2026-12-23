@@ -6,8 +6,10 @@ import crypto from "node:crypto";
 import path from "node:path";
 import type { Db } from "../db/open.ts";
 import { DAY, HOUR, MIN } from "../time.ts";
+import { expireActions } from "./actions.ts";
 import { isPollingCommand } from "./commands.ts";
 import { DEFERRED_DISPATCH_TTL_MS, SCOPE_MODE_RETENTION_MS, THRASH_NUDGE } from "./mc-thresholds.ts";
+import { expireNotifications } from "./notify.ts";
 
 /**
  * Newest first for confirmations, as confirm.ts NEWEST_DECISION_ORDER orders them (kept equal there by a test; copied
@@ -486,14 +488,41 @@ export function pruneStale(db: Db, now = Date.now()): { open_calls: number; wate
 export const RESOURCES_SNAPSHOTS_KEPT = 96;
 
 /**
- * Housekeeping for the Mission Control tables, one DELETE per rule; returns what each rule removed. Kept apart from
- * pruneStale so that function's return shape stays as callers read it.
+ * Housekeeping for the Mission Control tables, one DELETE per rule; returns what each rule removed (and, for
+ * external_actions_expired and notifications_expired, how many rows it marked expired or failed). Kept apart from pruneStale so that function's
+ * return shape stays as callers read it.
  * - audit_snapshots: 'resources' keeps the newest 96; 'day:*' rows go after 400 days; any other window after 30 days;
- * - rows of the other tables (locks, notices, watches, approvals, dispatches) after 30 to 90 days. None of those tables
- *   has a writer yet, so today their rules find nothing to remove.
+ * - scope_modes: rows that ended (inactive, ended, or past their own end time) more than 90 days ago;
+ * - notifications: sent, suppressed or failed, created more than 30 days ago. PR 5: first, rows still queued 7 days after
+ *   they were queued (NOTIFY_QUEUE_MAX_MS: a high row held by a call left on, a channel nothing drains) can never be
+ *   delivered: notify.ts expireNotifications, the table's only writer (D13), marks them failed
+ *   (`notifications_expired`, rows changed), so they are deleted with the other failed rows at 30 days;
+ * - watches: finished (triggered, failed, cancelled, expired) with no activity for 30 days;
+ * - human_confirmations: older than 30 days and named by no proof column (missions.mission_pass_proof_id,
+ *   missions.verify_cmd_proof_id, scope_modes.proof_id, scope_modes.ended_proof_id,
+ *   permanent_boundaries.removed_proof_id, external_actions.approval_proof_id). The mission-mode switch file names its
+ *   proof from outside the ledger, so the newest cli_override confirmation bound to `mission_enable:` is kept too
+ *   (NEWEST_DECISION_ORDER, as the readers pick it: the one the switch names; an older, superseded enable proof is
+ *   pruned like any other). The Slack settings file names its setup proof from outside the ledger in the same way
+ *   (remote/config.ts proof_id), and align-d stops using Slack when that proof is gone, so the newest cli_override
+ *   confirmation bound to `remote_setup:` is kept as well. A mission's automatic failover switch is verified on read
+ *   through its binding (engine/failover.ts autoFailoverConfirmed), so confirmations bound to
+ *   `failover_auto_on:<mission id>` are kept while that mission's switch is on (`--auto off` revokes them).
+ * - dispatches (PR 2): finished ones whose last change is more than 30 days old: delivered, linked, spawn_failed, and
+ *   spawn_deferred (past DEFERRED_DISPATCH_TTL_MS by then); also queued ones whose mailbox message is no longer
+ *   pending (it expired or was cancelled: a message lives at most 7 days, so such a dispatch can never be delivered).
+ *   PR 4: spawning and spawned rows unchanged for 30 days are finished too. Their worker stopped counting as running
+ *   after SPAWN_LIVE_MAX_MS (24 hours, engine/dispatch.ts), the exit of one that ran was recorded (spawn_pid cleared,
+ *   an unlinked one moved to spawn_failed) by the process that started it, and one left 'spawning' never started.
+ * - external_actions (PR 4): actions.ts expireActions, the only writer of that table (D13): rows older than 180 days
+ *   are deleted (`external_actions`), and holds past PENDING_TTL_MS and unused approvals past APPROVED_TTL_MS become
+ *   'expired' (`external_actions_expired`, rows changed, not removed). It runs before the human_confirmations rule, so
+ *   a proof named only by a ledger row deleted here can go in the same sweep. blocked, denied and settled rows are
+ *   never changed, only deleted at 180 days.
  */
 export function pruneMissionControl(db: Db, now = Date.now()): {
   audit_snapshots: number; scope_modes: number; notifications: number; watches: number; human_confirmations: number; dispatches: number;
+  external_actions: number; external_actions_expired: number; notifications_expired: number;
 } {
   const changes = (sql: string, ...args: (number | string)[]): number => Number(stmt(db, sql).run(...args).changes);
   // 'day:' <= key < 'day;' is the index-friendly form of LIKE 'day:%' (';' sorts right after ':').
@@ -514,12 +543,14 @@ export function pruneMissionControl(db: Db, now = Date.now()): {
        OR (active = 1 AND ended_at IS NULL AND expires_at IS NOT NULL AND expires_at < ?)`,
     scopeCut, scopeCut,
   );
+  const notifications_expired = expireNotifications(db, now);
   const notifications = changes("DELETE FROM notifications WHERE status IN ('sent','suppressed','failed') AND created_at < ?", now - 30 * DAY);
   const watches = changes(
     `DELETE FROM watches WHERE status IN ('triggered','failed','cancelled','expired')
        AND MAX(created_at, COALESCE(triggered_at, 0), COALESCE(last_checked_at, 0), CASE WHEN status = 'expired' THEN expires_at ELSE 0 END) < ?`,
     now - 30 * DAY,
   );
+  const actions = expireActions(db, now);
   const human_confirmations = changes(
     `DELETE FROM human_confirmations WHERE MAX(created_at, COALESCE(bound_at, 0)) < ? AND confirmation_id NOT IN (
        SELECT mission_pass_proof_id FROM missions WHERE mission_pass_proof_id IS NOT NULL
@@ -547,5 +578,8 @@ export function pruneMissionControl(db: Db, now = Date.now()): {
          SELECT 1 FROM mailbox_messages m WHERE m.message_id = dispatches.message_id AND m.status = 'pending'))))`,
     dispatchCut, now - DEFERRED_DISPATCH_TTL_MS,
   );
-  return { audit_snapshots, scope_modes, notifications, watches, human_confirmations, dispatches };
+  return {
+    audit_snapshots, scope_modes, notifications, watches, human_confirmations, dispatches,
+    external_actions: actions.pruned, external_actions_expired: actions.expired, notifications_expired,
+  };
 }

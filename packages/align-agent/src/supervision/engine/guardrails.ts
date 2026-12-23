@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import type { Db } from "../db/open.ts";
 import { gitPlace, ruledRepo, ruledRepoCovers, type GitPlace, type RuledRepo } from "../block-rules.ts";
+import { otherPushTexts } from "./commands.ts";
 import { pathMatcher } from "./path-match.ts";
 import { pushHits, pushesOf } from "./push-target.ts";
 import { fileUses, shellCommands, shellPlaces, type FileUse, type ShellReading } from "./shell-actions.ts";
@@ -241,6 +242,8 @@ export function ruleMatches(g: GuardrailRow, ev: CheckInput, within: RuledRepo |
       const own = ev.kind === "git" && /^push\b/.test(ev.tool_name ?? "");
       let pushes = pushesOf(read?.commands ?? [], ev.git_branch ?? null);
       if (!pushes.length && own) pushes = pushesOf(shellCommands(`git push ${target}`, ev.cwd ?? ev.repo_root).commands, ev.git_branch ?? null);
+      // Always both readers: a push only the second one sees may stand next to an allowed one the first one sees.
+      if (read) pushes = [...pushes, ...otherPushTexts(target).flatMap((text) => pushesOf(shellCommands(text, ev.cwd ?? ev.repo_root).commands, ev.git_branch ?? null))];
       for (const push of pushes) {
         const why = within && !ruledRepoCovers(within, push.place) ? null : pushHits(push, spec);
         if (why !== null) return `${PUSH_DENIED}${writtenIn(push.via)}${why && `: ${why}`}`;

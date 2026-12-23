@@ -50,8 +50,8 @@ unverifiable. The daemon revokes all stored rules when that happens.
 ### The challenge and the decision
 
 The challenge file has the shape of the TypeScript `Challenge` type: `v` (1), `id`,
-`nonce`, `kind` (`enroll`, `repo_rule`, `person_rule`, `raise_limit`, `scope`, `resume`),
-`issuedAt` and `expiresAt` in epoch milliseconds, `policyRev`, `statement`,
+`nonce`, `kind` (`enroll`, `repo_rule`, `person_rule`, `raise_limit`, `scope`, `resume`,
+`relax`), `issuedAt` and `expiresAt` in epoch milliseconds, `policyRev`, `statement`,
 `statementSha256`, optional `detail`, and `choices` (a non-empty subset of `always` and
 `once`). The helper refuses the challenge when a field is missing, mistyped or unknown,
 when the SHA-256 of the UTF-8 statement is not `statementSha256`, when the challenge has
@@ -74,14 +74,16 @@ was about, and not only the words shown.
 ### The window
 
 One window, in front of other windows. From top to bottom: a title that depends on the
-kind; the statement as selectable plain text that is never treated as markup or links; a
-"View exact content" button when the challenge has `detail`, which reveals it in a
-monospaced read-only view; the buttons; and one line saying that the system will ask for a
-password or Touch ID. The buttons are, from the right: the standing choice when offered
-("Always for this repo", "Always", "Raise limit", "Allow", "Use this Mac" or "Resume", by
-kind), then "Allow once" when offered, then "Cancel". No approval button is bound to Return;
-Cancel has initial focus, and Escape or closing the window cancels. If the challenge expires
-while the window is open, the window closes and the result is `timeout`.
+kind (for `relax`,
+"Loosen an Align safety setting?"); the statement as selectable plain text that is never
+treated as markup or links; a "View exact content" button when the challenge has
+`detail`, which reveals it in a monospaced read-only view; the buttons; and one line
+saying that the system will ask for a password or Touch ID. The buttons are, from the
+right: the standing choice when offered ("Always for this repo", "Always", "Raise limit",
+"Allow", "Use this Mac" or "Resume", by kind), then "Allow once" when offered, then
+"Cancel". No approval button is bound to Return; Cancel has initial focus, and Escape or
+closing the window cancels. If the challenge expires while the window is open, the window
+closes and the result is `timeout`.
 
 ### Build and self-test
 

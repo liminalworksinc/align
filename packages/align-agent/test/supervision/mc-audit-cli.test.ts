@@ -9,11 +9,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { commandHelp, ADVANCED_HELP, HELP } from "../../src/commands/common.ts";
 import { openDb, type Db } from "../../src/supervision/db/open.ts";
 import { rebuildRollups } from "../../src/supervision/engine/rollup.ts";
 import { priceSpend } from "../../src/supervision/spend/record.ts";
 import { auditCommand } from "../../src/supervision/audit-cli.ts";
-import { AUDIT_DELTA_BUDGET_MS } from "../../src/supervision/engine/audit.ts";
+import { AUDIT_ACTION_VERBS, AUDIT_DELTA_BUDGET_MS } from "../../src/supervision/engine/audit.ts";
 import { platformAdapter } from "../../src/supervision/platform/os.ts";
 import { seedSession } from "./mc-support/fixtures.ts";
 import { assertNoShimRun, mcChildEnv } from "./mc-support/no-network.ts";
@@ -130,6 +131,26 @@ test("align audit on a synthetic ledger: --json and text, read-only, align.db by
   t.diagnostic(`files SQLite added next to the ledger: ${added.join(", ") || "none"}`);
   assert.equal(fs.existsSync(path.join(h.home, ".align")), false, "the workspace home is never created");
   assertNoShimRun();
+});
+
+test("align audit usage errors exit 2: a window over 365 days and options later builds add", async (t) => {
+  const h = makeHome();
+  t.after(() => fs.rmSync(h.root, { recursive: true, force: true }));
+  seedLedger(h.sup);
+  const big = await run(h.env, "audit", "--window", "400d");
+  assert.equal(big.code, 2);
+  assert.match(big.stderr, /^align audit: invalid window "400d": use a duration from 1m to 365d, such as 24h, 7d or 90d\.\n/);
+  assert.match(big.stderr, /  align audit --spend \[--window 7d\] \[--cold\] \[--json\]/);
+  assert.equal(big.stdout, "");
+  for (const args of [["--receipt-later"], ["--window"], ["extra"]]) {
+    const r = await run(h.env, "audit", "--spend", ...args);
+    assert.equal(r.code, 2, args.join(" "));
+    assert.match(r.stderr, args[0].startsWith("--") && args[0] !== "--window" ? new RegExp(`^align audit: unknown option ${args[0]}\\.\\n`) : /^align audit: /);
+  }
+  const help = await run(h.env, "audit", "--spend", "--help");
+  assert.equal(help.code, 0);
+  assert.equal(help.stdout, `${commandHelp("audit")}\n`);
+  assert.match(help.stdout, /^  align audit --spend \[--window 7d\] \[--cold\] \[--json\]\n {31}what your agents spent/);
 });
 
 test("no ledger: the default audit exits 1 with the exact message; --cold reads transcripts only and exits 0", async (t) => {
@@ -389,3 +410,64 @@ test("auditCommand without --cold reads transcripts until 12,000 ms after it sta
   assert.ok(deadlines[0] >= before + AUDIT_DELTA_BUDGET_MS && deadlines[0] <= after + AUDIT_DELTA_BUDGET_MS, `deadline ${deadlines[0] - before} ms after the start`);
 });
 
+test("every command the audit can suggest is one the align program runs: each action verb through node src/cli.ts", async (t) => {
+  // The audit's own test checks each suggestion against AUDIT_ACTION_VERBS; this checks that list against the real
+  // command routing, so a verb renamed or removed from the CLI fails here instead of printing a dead suggestion.
+  const h = makeHome();
+  t.after(() => fs.rmSync(h.root, { recursive: true, force: true }));
+  seedLedger(h.sup);
+  const notACommand = /unknown command|There is no command named|^usage: align supervise|Unknown (supervise|align) command/im;
+  /** What each verb prints when it ran (limit needs a dollar amount, so its own usage line is the proof it routed). */
+  const ran: Record<(typeof AUDIT_ACTION_VERBS)[number], { code: number; out: RegExp }> = {
+    audit: { code: 0, out: new RegExp(`^${RegExp.escape(FIRST_LINE)}`) },
+    "supervise retention status": { code: 0, out: /\S/ },
+    "supervise compact": { code: 0, out: /^align supervise compact: \d+\.\d MB -> \d+\.\d MB$/m },
+    limit: { code: 2, out: /Give the daily limit in dollars/ },
+  };
+  assert.deepEqual(Object.keys(ran).sort(), [...AUDIT_ACTION_VERBS].sort(), "every verb has a check here");
+  for (const verb of AUDIT_ACTION_VERBS) {
+    const r = await run(h.env, ...verb.split(" "), ...(verb === "audit" ? ["--spend"] : []));
+    const both = r.stdout + r.stderr;
+    assert.doesNotMatch(both, notACommand, `${verb}: ${both}`);
+    assert.equal(r.code, ran[verb].code, `${verb}: exit ${r.code}\n${both}`);
+    assert.match(both, ran[verb].out, `${verb}: ${both}`);
+  }
+  assertNoShimRun();
+});
+
+test("help: align --help lists audit, align advanced lists focus, and each command finds its lines", async (t) => {
+  const h = makeHome();
+  t.after(() => fs.rmSync(h.root, { recursive: true, force: true }));
+  const help = await run(h.env, "--help");
+  assert.equal(help.code, 0, help.stderr);
+  assert.match(help.stdout, /^  align audit --spend \[--window 7d\] \[--cold\] \[--json\]$/m);
+  assert.match(help.stdout, /^ {31}what your agents spent, where, on which models, and what to change; reads local files only$/m);
+  assert.match(help.stdout, /^  align advanced {15}workspace sharing, goals/m, "the advanced line keeps its column");
+  // Every description in the default help starts at column 31, on the command's line or the line after it.
+  for (const l of HELP.split("\n")) {
+    const same = /^(  align \S.*?\S) {2,}(\S.*)$/.exec(l);
+    if (same) assert.equal(l.length - same[2].length, 31, `description column: ${l}`);
+    if (/^ {11}\[--/.test(l)) continue; // the rest of a long line of options (align on)
+    const cont = /^( +)\S/.exec(l);
+    if (cont && cont[1].length > 2) assert.equal(cont[1].length, 31, `continuation column: ${l}`);
+  }
+  // The topology checks on the default help still hold.
+  for (const verb of ["start", "login", "install", "status", "doctor", "on", "off", "inbox", "approve", "drafts", "sent", "undo", "limit", "permissions", "advanced"]) {
+    assert.match(help.stdout, new RegExp(`  align ${verb}(?: |$)`, "m"), verb);
+  }
+  assert.match(help.stdout, /^  align sent --show <sha256>   print the exact bytes of one transfer\n  align sent --share-card/m, "the share card lines still follow --show");
+  const adv = await run(h.env, "advanced");
+  // The same placeholder name align focus --help and its errors use.
+  assert.match(adv.stdout, /^  align focus list \| set <focus key> <percent> \| clear <focus key>$/m);
+  for (const text of [help.stdout, adv.stdout, HELP, ADVANCED_HELP]) {
+    assert.doesNotMatch(text, /[\u2013\u2014]/, "no en or em dashes");
+  }
+  for (const [cmd, line] of [["audit", "  align audit --spend [--window 7d]"], ["focus", "  align focus list | set"]] as const) {
+    assert.ok(commandHelp(cmd).startsWith(line), cmd);
+    assert.notEqual(commandHelp(cmd), HELP, `${cmd} has its own lines`);
+    const r = await run(h.env, cmd, ...(cmd === "audit" ? ["--spend"] : []), "--help");
+    assert.equal(r.code, 0, r.stderr);
+    assert.ok(r.stdout.startsWith(line), `${cmd} --help: ${r.stdout}`);
+  }
+  assert.equal(fs.existsSync(path.join(h.home, ".align")), false);
+});

@@ -7,7 +7,7 @@ import { filterSql, projectSql, resolveCwd, type Filter } from "../engine/filter
 import { refreshBlockRecord } from "../engine/block-record.ts";
 import { addGuardrail, checkGuardrails, listGuardrails, removeGuardrail, type AddGuardrailInput, type GuardrailRow } from "../engine/guardrails.ts";
 import { ingestEvent, touchSession, KINDS } from "../engine/ingest.ts";
-import { control, drain, formatMessages, guardrailContext, latchFor, openEscalation, peerLabels, steer, type Actor, type MessageRow, type Mode, type SteerInput } from "../engine/mailbox.ts";
+import { control, drain, formatMessages, guardrailContext, latchFor, openEscalation, peerLabels, steer, type MessageRow, type Mode, type SteerInput } from "../engine/mailbox.ts";
 import { diffBlobs, snapshotDrift } from "../engine/steering.ts";
 import { iso, resolveWindow, WINDOW_PATTERN, type WindowSpec } from "../time.ts";
 import { autoClassify, warmCommonRoots, bind, createProject, listProjects, merge, renameProject, setAutoClassify, unclassified } from "../engine/projects.ts";
@@ -17,6 +17,7 @@ import { envelopeResult, untrusted } from "../untrusted.ts";
 import { NO_PRICE_HELP } from "../spend/overrides.ts";
 import { guardrailsOff, GUARDRAILS_OFF } from "../engine/block-record.ts";
 import type { Schema } from "./validate.ts";
+import type { Actor } from "../engine/confirm.ts";
 
 /** Why local log reading is behind or stopped for a window that starts at `fromMs`, or null when it is current. */
 export type IngestNote = (fromMs: number, now: number) => string | null;
@@ -540,7 +541,7 @@ const alignCheckin: Tool = {
     const msgs = drain(ctx.db, w.session_id, ["mid_turn_interrupt", "mid_turn_advisory", "next_turn", "stop_gate"] as Mode[], "mcp:align_checkin", ctx.now);
     const latch = latchFor(ctx.db, w.session_id);
     const g = guardrailContext(ctx.db, w.session_id);
-    // A message another agent session sent comes with its peer header and envelope, never as a bare instruction.
+    // A message another agent session sent (D36) comes with its peer header and envelope, never as a bare instruction.
     const label = peerLabels(ctx.db);
     const text = (m: MessageRow): string => (m.origin === "agent_peer" ? formatMessages([m], label) : m.body);
     return {
