@@ -305,7 +305,7 @@ export default function RelayInbox({
                 setFormDirty(false);
                 setRuleDirection("receive");
                 setRuleDraft(false);
-                setSelectedWs(e.target.value);
+                setSelectedWs(workspaces.find((w) => w.id === e.target.value)?.id);
               }}
             >
               {workspaces.map((w) => (
