@@ -44,17 +44,20 @@ export function bumpSpend(
 export function detectCollision(db: Db, e: { ts: number; session_id: string; workstream_id: string; repo_root: string | null; target: string | null; kind: string; status: string }): string | null {
   if (e.kind !== "file_edit" || !(e.status === "ok" || e.status === "unconfirmed") || !e.repo_root || !e.target) return null;
   const other = stmt(db,
-      `SELECT session_id, ts FROM exec_events WHERE repo_root = ? AND target = ? AND ts >= ? AND ts <= ?
-         AND session_id <> ? AND kind = 'file_edit' AND status IN ('ok','unconfirmed') ORDER BY ABS(ts - ?) LIMIT 1`,
+      `SELECT session_id, ts, workstream_id FROM exec_events WHERE repo_root = ? AND target = ? AND ts >= ? AND ts <= ?
+         AND session_id <> ? AND kind = 'file_edit' AND status IN ('ok','unconfirmed') ORDER BY ABS(ts - ?), ts DESC, event_id DESC LIMIT 1`,
     )
-    .get(e.repo_root, e.target, e.ts - COLLISION_WINDOW_MS, e.ts + COLLISION_WINDOW_MS, e.session_id, e.ts) as { session_id: string; ts: number } | undefined;
+    .get(e.repo_root, e.target, e.ts - COLLISION_WINDOW_MS, e.ts + COLLISION_WINDOW_MS, e.session_id, e.ts) as
+      | { session_id: string; ts: number; workstream_id: string }
+      | undefined;
   if (!other) return null;
   const [a, b] = [e.session_id, other.session_id].sort();
+  const latest = e.ts >= other.ts ? e : other;
   stmt(db,
     `INSERT INTO collisions (repo_root, target, session_a, session_b, workstream_id, first_ts, last_ts, edits) VALUES (?,?,?,?,?,?,?,2)
      ON CONFLICT DO UPDATE SET first_ts = MIN(first_ts, excluded.first_ts), last_ts = MAX(last_ts, excluded.last_ts), edits = edits + 1,
-       workstream_id = excluded.workstream_id`,
-  ).run(e.repo_root, e.target, a, b, e.workstream_id, Math.min(e.ts, other.ts), Math.max(e.ts, other.ts));
+       workstream_id = CASE WHEN excluded.last_ts > last_ts OR ? >= last_ts THEN excluded.workstream_id ELSE workstream_id END`,
+  ).run(e.repo_root, e.target, a, b, latest.workstream_id, Math.min(e.ts, other.ts), latest.ts, e.ts);
   return other.session_id;
 }
 

@@ -89,14 +89,17 @@ function check(name, ok, detail = "") {
   else fail++;
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : `  ${clip(detail)}`}`);
 }
-/** LIM-2529 acceptance checks whose enforcement isn't built yet: a miss prints PEND and doesn't fail the run, until
- *  ALIGN_ENFORCE_TRANSFER=1 (set once the enforcement side lands) makes them ordinary checks. */
-let pend = 0;
-function pending(name, ok, detail = "") {
-  if (ok || process.env.ALIGN_ENFORCE_TRANSFER === "1") return check(name, ok, detail);
-  pend++;
-  console.log(`PEND  ${name}  ${clip(detail)}`);
-}
+/** LIM-2529: the digest a transfer grant names: SHA-256 of the body's RFC 8785 canonical JSON. Written apart from the
+ *  server's and the CLI's, so the three have to agree. */
+const canonicalJson = (v) => Array.isArray(v) ? `[${v.map(canonicalJson)}]`
+  : v !== null && typeof v === "object" ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(v[k])}`)}}` : JSON.stringify(v);
+const transferDigest = (body) => createHash("sha256").update(canonicalJson(JSON.parse(JSON.stringify(body)))).digest("hex");
+/** A device asks to send exactly `body`. */
+const askGrant = (dev, ws, capability, key, epoch, body) => call(dev.who, "POST", `/api/v2/workspaces/${ws}/grants`, {
+  bearer: dev.access, body: { capability, session_key: key, ...(epoch ? { epoch_id: epoch } : {}), digest: transferDigest(body) },
+});
+/** The header a write carries. Without a grant there is none, and the server has to refuse the write by itself. */
+const grantHeader = (r) => (r.json?.grant_id ? { "align-grant": r.json.grant_id } : {});
 
 // ---- HTTP: every response is kept per caller, so the private-goal canary can be checked across all of them ----
 const seen = []; // { who, text }
@@ -160,6 +163,9 @@ let server = null;
 let stdout = ""; // the current server's standard output (Mode L prints sign-in links there)
 // Every server setting is cleared from the inherited environment, so each phase runs with exactly what it names.
 const SETTING = /^(ALIGN_|HOSTED$|AI_GATEWAY_API_KEY$|ANTHROPIC_|BETTER_AUTH_|GOOGLE_|GITHUB_)/;
+// LIM-2529: every capability the release switch knows (lib/v2/transfer-release.ts). A phase that exercises sharing above
+// metadata names them; a phase that doesn't runs with none, as a default server does.
+const ALL_TRANSFERS = "activity_names,finding,finding_delete,model_check,suggestion,excerpt";
 async function startServer(env) {
   rmSync(path.join(ROOT, "data/.secret"), { force: true });
   const clean = { ...process.env };
@@ -1181,7 +1187,7 @@ try {
   });
   await new Promise((r) => oauthStub.listen(0, "127.0.0.1", r));
   // ALIGN_LIVE_STREAMS_PER_WORKSPACE=8: the live workspace's workspace-wide stream cap (default 50), low so live: reaches it.
-  const onRun = await mustStart({ ALIGN_DATA_DIR: onDir, ALIGN_TEST_IDP: "1", ALIGN_LIVE_STREAMS_PER_WORKSPACE: "8", ALIGN_TEST_OAUTH_URL: `http://127.0.0.1:${oauthStub.address().port}`, ...ignoredInModeL });
+  const onRun = await mustStart({ ALIGN_DATA_DIR: onDir, ALIGN_TEST_IDP: "1", ALIGN_TRANSFER_CAPABILITIES: ALL_TRANSFERS, ALIGN_LIVE_STREAMS_PER_WORKSPACE: "8", ALIGN_TEST_OAUTH_URL: `http://127.0.0.1:${oauthStub.address().port}`, ...ignoredInModeL });
   dbFile = path.join(onDir, "v2", "align.sqlite");
   const mode = (p) => (statSync(p).mode & 0o777).toString(8);
   check("storage: v2 directory 0700 and database file 0600", mode(path.join(onDir, "v2")) === "700" && mode(dbFile) === "600", `${mode(path.join(onDir, "v2"))} ${mode(dbFile)}`);
@@ -1198,13 +1204,13 @@ try {
     "v2_budget_request_sessions", "v2_team_no_goal_rollups", "v2_spend_home_teams", "v2_budget_crossings", "v2_budget_stamps",
     "v2_data_restrictions", "v2_device_result_consent", "v2_analysis_findings",
     "v2_workspace_decision_services", "v2_device_excerpt_consent", "v2_session_excerpts", "v2_excerpt_readers",
-    "v2_excerpt_share_ids", "v2_excerpt_storage_cleanup", "v2_model_send_windows", "v2_model_check_blocks",
+    "v2_excerpt_share_ids", "v2_excerpt_storage_cleanup", "v2_transfer_grants", "v2_agent_questions", "v2_model_check_blocks",
     "ba_user", "ba_passkey",
   ];
-  // Local mode (Mode L) defaults to SCHEMA_VERSION (40) so Teammate Inbox works out of the box; hosted mode
+  // Local mode (Mode L) defaults to SCHEMA_VERSION (44) so Teammate Inbox works out of the box; hosted mode
   // remains pinned at STABLE_SCHEMA_VERSION (36) unless ALIGN_SCHEMA_MAX is set explicitly.
-  check(`storage: WAL, migrated to local schema ceiling (user_version ${pragmas.uv} = ${SCHEMA_VERSION}; lib/v2/core.mts SCHEMA_VERSION ${SCHEMA_VERSION} = 40), v2 tables and Better Auth tables, limits on goals and goal versions`,
-    SCHEMA_VERSION === 40 && pragmas.jm === "wal" && pragmas.uv === SCHEMA_VERSION &&
+  check(`storage: WAL, migrated to local schema ceiling (user_version ${pragmas.uv} = ${SCHEMA_VERSION}; lib/v2/core.mts SCHEMA_VERSION ${SCHEMA_VERSION} = 44), v2 tables and Better Auth tables, limits on goals and goal versions`,
+    SCHEMA_VERSION === 44 && pragmas.jm === "wal" && pragmas.uv === SCHEMA_VERSION &&
     requiredTables.every((table) => pragmas.tables.includes(table)) && limitCols.every(Boolean), `${JSON.stringify(pragmas)} ${limitCols}`);
   const launchCols = withDb((d) => [["v2_change_requests", ["launch", "approved_json", "launch_by", "launch_at"]], ["v2_change_request_revisions", ["condition", "acknowledged_by", "acknowledged_at"]]].every(([t, cols]) => cols.every((c) => d.prepare(`PRAGMA table_info(${t})`).all().some((x) => x.name === c))));
   const budgetIndexes = withDb((d) => [
@@ -1583,6 +1589,34 @@ try {
   );
   const badBearer = await call("U1", "GET", "/api/v2/directives", { bearer: "alnd_notatoken_notatoken_xx" });
   check("device: an unknown access token -> 401 invalid_token", badBearer.status === 401 && badBearer.json?.error === "invalid_token", badBearer.text);
+
+  // An agent's question to the goal's owner (LIM-2505), at the HTTP edge. What it means is in scripts/test-questions.mjs.
+  {
+    const qPath = `/api/v2/workspaces/${A}/sessions/${"q".repeat(43)}/questions`;
+    const qId = `aq_${"q".repeat(24)}`;
+    const send = (extra = {}) => call("U1", "POST", qPath, { bearer: D1.access, body: { note: "QUESTION-CANARY" }, ...extra });
+    const [browser, cookie, none] = [await send({ headers: { origin: BASE } }), await send({ cookie: U1.cookie }), await send({ bearer: undefined })];
+    const extraKey = await send();
+    const large = await send({ body: { note: "x".repeat(2000) } });
+    const withdrawn = await call("U1", "POST", `${qPath}/${qId}/withdraw`, { bearer: D1.access });
+    const byDevice = await call("U1", "GET", `/api/v2/workspaces/${A}/questions/${qId}`, { bearer: D1.access });
+    const missing = await call("U1", "GET", `/api/v2/workspaces/${A}/questions/${qId}`, { cookie: U1.cookie });
+    const crossSite = await call("U1", "POST", `/api/v2/workspaces/${A}/questions/${qId}/answer`, { cookie: U1.cookie, headers: { origin: "https://example.invalid" }, body: { action: "continue" } });
+    const deviceAnswer = await call("U1", "POST", `/api/v2/workspaces/${A}/questions/${qId}/answer`, { bearer: D1.access, body: { action: "continue" } });
+    let limited = null;
+    for (let i = 0; i < 6 && limited?.status !== 429; i++) limited = await send();
+    check(
+      "questions: only a device asks (a browser, a cookie and no token are refused), an unknown key is 400 without repeating it, a large body 413, too many 429 with a time",
+      browser.status === 403 && browser.json?.error === "browser_not_allowed" && cookie.status === 403 && cookie.json?.error === "cookies_not_allowed" && none.status === 401 && extraKey.status === 400 &&
+        !extraKey.text.includes("QUESTION-CANARY") && large.status === 413 && limited.status === 429 && limited.json?.error === "rate_limited" && limited.json?.retry_after > 0,
+      [browser, cookie, none, extraKey, large, limited].map((r) => `${r.status} ${r.text.slice(0, 120)}`).join(" | "),
+    );
+    check(
+      "questions: only a signed-in person reads or answers (a device token and another site are refused); one that is not there is 404",
+      [byDevice, deviceAnswer].every((r) => r.status === 403 && r.json?.error === "bearer_not_allowed") && crossSite.status === 403 && missing.status === 404 && withdrawn.status === 404,
+      [byDevice, deviceAnswer, crossSite, missing, withdrawn].map((r) => `${r.status} ${r.text.slice(0, 120)}`).join(" | "),
+    );
+  }
 
   // refresh: signature, rotation, reuse
   const ts = new Date().toISOString();
@@ -2305,9 +2339,20 @@ try {
     { session_key: S2a, kind: "edit", at: nowAt, repo_id: RID, path_hash: "d".repeat(32) },
     { session_key: S3a, kind: "edit", at: new Date(Date.now() - 25 * 3600 * 1000).toISOString(), repo_id: RID, path_hash: "e".repeat(32) },
   ];
-  const optSignals = (dev, ws, key, enabled) => call(dev.who, "PUT", `/api/v2/workspaces/${ws}/sessions/${key}/work-signals`, {
+  // LIM-2529: a person turns names on for a session in the browser. A device token can only turn them off.
+  const signalsOn = (u, ws, key, enabled = true) => call(u.who, "PUT", `/api/v2/workspaces/${ws}/sessions/${key}/work-signals`, {
+    cookie: u.cookie, body: { enabled },
+  });
+  const signalsByDevice = (dev, ws, key, enabled) => call(dev.who, "PUT", `/api/v2/workspaces/${ws}/sessions/${key}/work-signals`, {
     bearer: dev.access, body: { enabled },
   });
+  /** Named activity as the CLI sends it: one session and goal period, under a grant for exactly this body. */
+  const namedBody = (items, epoch) => ({ work_signals_version: 2, items: items.map((i) => ({ epoch_id: epoch, ...i })) });
+  const postNamed = async (dev, ws, epoch, items) => {
+    const body = namedBody(items, epoch);
+    const grant = await askGrant(dev, ws, "activity_names", items[0].session_key, epoch, body);
+    return call(dev.who, "POST", `/api/v2/workspaces/${ws}/activity`, { bearer: dev.access, body, headers: grantHeader(grant) });
+  };
   const restrictSharing = (user, ws, tier, blocked) => call(user.who, "PATCH", `/api/v2/workspaces/${ws}/data-sharing`, {
     cookie: user.cookie, body: { tier, blocked },
   });
@@ -2348,42 +2393,39 @@ try {
     finalClear.json?.decision_service === null && endpointAudit.length === 4 && !JSON.stringify(endpointAudit).includes(address),
     JSON.stringify({ deniedAddress, viewerAddress, badAddress, configured, cleared, readAddress, restored, finalClear, endpointAudit }));
   const signalsByDefault = await actPost(D3, [okItems[0]], { body: { items: [okItems[0]], work_signals_version: 1 } });
-  const signalsOther = await optSignals(D1, A, S3a, true);
+  const signalsOther = await signalsOn(U1, A, S3a);
+  const signalsByToken = await signalsByDevice(D3, A, S3a, true);
   const signalsAsMember = await restrictSharing(U3, A, 1, true);
   await restrictSharing(U1, A, 1, true);
-  const blockedOpt = await optSignals(D3, A, S3a, true);
+  const blockedOpt = await signalsOn(U3, A, S3a);
   const signalsBlocked = await actPost(D3, [okItems[0]], { body: { items: [okItems[0]], work_signals_version: 1 } });
   await restrictSharing(U1, A, 1, false);
   const signalsStillOff = await actPost(D3, [okItems[0]], { body: { items: [okItems[0]], work_signals_version: 1 } });
-  const optOwn = await optSignals(D3, A, S3a, true);
-  check("LIM-2526: work signals need device consent, a workspace ban wins, and removing a ban gives no consent",
+  const optOwn = await signalsOn(U3, A, S3a);
+  check("LIM-2526, LIM-2529: work signals need the session's own person in the browser (a device token gets 403 consent_requires_person), a workspace ban wins, and removing a ban gives no consent",
     [signalsByDefault, signalsBlocked, signalsStillOff].every((r) => r.json?.refused?.[0]?.reason === "work_signals_off")
+      && signalsByToken.status === 403 && signalsByToken.json?.error === "consent_requires_person"
       && signalsOther.status === 404 && signalsAsMember.status === 403 && blockedOpt.json?.enabled === false && optOwn.json?.enabled === true,
-    JSON.stringify({ signalsByDefault, signalsBlocked, signalsStillOff, optOwn }));
-  // A device carried over from schema 26 can still use the old activity request for an explicit local choice.
+    JSON.stringify({ signalsByDefault, signalsByToken, signalsBlocked, signalsStillOff, optOwn }));
+  // LIM-2529: an older CLI sends names with no grant. Its metadata still arrives; its names never do, even where an
+  // earlier schema had marked the device as already sharing them and its person has names on.
   const legacyKey = S2a;
   const legacyLabel = { ...okItems[1], session_key: legacyKey, text: "Legacy client branch label" };
+  await signalsOn(U2, A, legacyKey);
+  withDb((d) => d.prepare("UPDATE v2_devices SET legacy_work_signals = 1 WHERE id = ?").run(D2.id));
   const oldMetadata = await actPost(D2, [{ ...legacyLabel, text: null }]);
-  const upgradeAdvice = await actPost(D2, [legacyLabel]);
-  withDb((d) => {
-    if (d.prepare("PRAGMA table_info(v2_devices)").all().some((column) => column.name === "legacy_work_signals")) {
-      d.prepare("UPDATE v2_devices SET legacy_work_signals = 1 WHERE id = ?").run(D2.id);
-    }
-  });
   const oldNamed = await actPost(D2, [legacyLabel]);
-  const modernWithoutConsent = await actPost(D2, [legacyLabel], { body: { items: [legacyLabel], work_signals_version: 1 } });
-  await restrictSharing(U1, A, 1, true);
-  const blockedLegacy = await actPost(D2, [legacyLabel]);
-  await restrictSharing(U1, A, 1, false);
-  await optSignals(D2, A, legacyKey, false);
-  const optedOutLegacy = await actPost(D2, [legacyLabel]);
-  check("LIM-2526: an older paired device keeps metadata and opted-in named activity, subject to a ban and explicit opt-out",
-    oldMetadata.json?.accepted === 1 && /Update Align/.test(upgradeAdvice.json?.refused?.[0]?.reason)
-      && oldNamed.json?.accepted === 1 && modernWithoutConsent.json?.accepted === 0
-      && blockedLegacy.json?.accepted === 0 && optedOutLegacy.json?.accepted === 0,
-    [oldMetadata, upgradeAdvice, oldNamed, modernWithoutConsent, blockedLegacy, optedOutLegacy].map((r) => r.text).join(" | "));
+  const modernUngranted = await actPost(D2, [legacyLabel], { body: { items: [legacyLabel], work_signals_version: 1 } });
+  const legacyNames = withDb((d) => d.prepare("SELECT COUNT(*) AS n FROM v2_activity WHERE session_key = ? AND text IS NOT NULL").get(legacyKey).n);
+  const optedOutByToken = await signalsByDevice(D2, A, legacyKey, false);
+  check("LIM-2529: an older client keeps metadata but can't send names (told to update), and a newer one without a grant gets 409 grant_missing; nothing named is stored; a device token can still turn names off",
+    oldMetadata.json?.accepted === 1 && oldNamed.json?.accepted === 0 && /Update Align/.test(oldNamed.json?.refused?.[0]?.reason)
+      && modernUngranted.status === 409 && modernUngranted.json?.error === "grant_missing" && legacyNames === 0
+      && optedOutByToken.status === 200 && optedOutByToken.json?.enabled === false,
+    [oldMetadata, oldNamed, modernUngranted, optedOutByToken].map((r) => r.text).join(" | ") + ` ${legacyNames}`);
   withDb((d) => d.prepare("DELETE FROM v2_activity WHERE session_key = ? AND repo_id = ?").run(legacyKey, RID));
-  const ap = await actPost(D3, okItems);
+  const S3aEpoch = withDb((d) => d.prepare("SELECT epoch_id FROM v2_epochs WHERE ws_id = ? AND session_key = ? AND ends_at IS NULL").get(A, S3a)?.epoch_id);
+  const ap = await postNamed(D3, A, S3aEpoch, okItems);
   check("activity: a device posts its own sessions' items; another device's session and items older than 24 h are skipped", ap.status === 200 && ap.json.accepted === 3, ap.text);
   const apAhead = await actPost(D3, [{ ...okItems[1], at: new Date(Date.now() + 10 * 60_000).toISOString() }]);
   check(
@@ -3829,6 +3871,44 @@ try {
         `${before} | ${after} | ${deskRow} | ${granted2}`,
       );
 
+      // LIM-2529: the page `align data-sharing results on` prints, and the Sessions button for one session's names.
+      const uiKey = randomBytes(32).toString("base64url");
+      const uiSession = await call("U5", "PUT", `/api/v2/workspaces/${A}/sessions/${uiKey}`, {
+        bearer: desk.access, body: { harness: "codex", repo_key: randomBytes(32).toString("base64url"), started_at: new Date().toISOString() },
+      });
+      const uiConsent = () => withDb((d) => ({
+        results: d.prepare("SELECT count(*) AS n FROM v2_device_result_consent WHERE device_id = ?").get(desk.id).n,
+        names: d.prepare("SELECT count(*) AS n FROM v2_sessions WHERE ws_id = ? AND session_key = ? AND work_signals = 1").get(A, uiKey).n,
+      }));
+      const pressIn = (scope, label) => page.$$eval(`${scope} button`, (all, text) => all.find((b) => b.textContent.trim() === text)?.click(), label);
+      await page.goto(`${BASE}/app/devices?device=${desk.id}&share=results`, { waitUntil: "networkidle0" });
+      const choice = `li[data-device="${desk.id}"] [data-sharing-choice="results"]`;
+      const uiSteps = [uiConsent()];
+      const saidIn = (scope, text) => page.waitForFunction((sel, t) => document.querySelector(sel)?.textContent?.includes(t), { timeout: 15000 }, scope, text).then(() => true, () => false);
+      const wasOff = await saidIn(choice, "Derived findings: off");
+      await pressIn(choice, "Turn on");
+      const nowOn = await saidIn(choice, "Derived findings: on");
+      uiSteps.push(uiConsent());
+      await pressIn(choice, "Turn off");
+      const offAgain = await saidIn(choice, "Derived findings: off");
+      uiSteps.push(uiConsent());
+      const asked = [];
+      const accept = (dialog) => { asked.push(dialog.message()); void dialog.accept(); };
+      page.on("dialog", accept);
+      await page.goto(`${BASE}/app/w/${A}/sessions`, { waitUntil: "networkidle0" });
+      const offered = await saidIn("main", "Share file names");
+      await pressIn("main", "Share file names");
+      const sharing = await saidIn("main", "Stop sharing file names");
+      uiSteps.push(uiConsent());
+      page.off("dialog", accept);
+      const uiGone = await call("U5", "DELETE", `/api/v2/workspaces/${A}/sessions/${uiKey}`, { cookie: U5.cookie });
+      check(
+        "ui (Chrome, LIM-2529): the link the CLI prints opens Devices, where the person turns derived findings on and off for that device; on Sessions, Share file names says what goes and to whom before it turns names on for that one session",
+        uiSession.status === 200 && wasOff && nowOn && offAgain && offered && sharing && asked.length === 1 && asked[0].includes("File paths") && uiGone.status === 204 &&
+          JSON.stringify(uiSteps) === JSON.stringify([{ results: 0, names: 0 }, { results: 1, names: 0 }, { results: 0, names: 0 }, { results: 0, names: 1 }]),
+        `${uiSession.text} ${JSON.stringify({ wasOff, nowOn, offAgain, offered, sharing, asked, uiSteps })} ${uiGone.status}`,
+      );
+
       // C6-3, Z1 and Z2 (E2E-WEB cycle 6): U5 joins a second workspace and pairs a device that has neither.
       const u5Side = (await call("U5", "POST", "/api/v2/workspaces", { cookie: U5.cookie, body: { name: "U5 side" } })).json?.id;
       const cart = insertDevice(U5.id, "U5's zed cart");
@@ -4114,9 +4194,9 @@ try {
       // Z3 (ui): Delete shared history on a session already deleted in another tab is done: the row goes, and the page
       // says it was already deleted instead of an error.
       const z3Key = sessionKey(D5, A, "claude-code", "native-z3");
-      const z3Put = await put(D5, z3Key, { title: "Z3 history" });
+      const z3Put = await put(D5, z3Key, { repo_alias: "Z3 history" });
       const w5Key = sessionKey(D5, A, "claude-code", "native-w5");
-      const w5Put = await put(D5, w5Key, { title: "W5 next action" });
+      const w5Put = await put(D5, w5Key, { repo_alias: "W5 next action" });
       await epoch(D5, w5Key, { epoch_id: epochId(), goal_id: null, starts_at: T0, origin: "folder_rule" });
       await epoch(D5, w5Key, { epoch_id: epochId(), goal_id: null, starts_at: T0, origin: "hand" });
       page.on("dialog", (dl) => void dl.accept());
@@ -4739,12 +4819,12 @@ try {
     const c14ReqNotes = withDb((d) => d.prepare("SELECT id, note FROM v2_requests WHERE id IN (?, ?)").all(c14ReqBlank.json?.request?.id ?? "", c14Req.json?.request?.id ?? ""));
     const c14Goal = withDb((d) => d.prepare("SELECT title FROM v2_goals WHERE id = ?").get(CNG?.id ?? ""));
     check(
-      "c14 C14-1 (E2E-WEB cycle 14): a goal title, a measure, a change-request reason and a decline reason of only control characters (DEL, C0, BEL, C1 U+0085, U+0080 U+009F, NUL ESC CSI with spaces) are missing: 400 \"<field> is required\", nothing recorded; control characters inside are dropped (a title, measure and target, a reason keeping its line break, a session title and repo alias, a request note), and a session title or request note of only them is stored as none",
+      "c14 C14-1 (E2E-WEB cycle 14): a goal title, a measure, a change-request reason and a decline reason of only control characters (DEL, C0, BEL, C1 U+0085, U+0080 U+009F, NUL ESC CSI with spaces) are missing: 400 \"<field> is required\", nothing recorded; control characters inside are dropped (a title, measure and target, a reason keeping its line break, a repo alias, a request note), a request note of only them is stored as none, and a session title is never stored (LIM-2529)",
       c14Titles.every((r) => r.status === 400 && r.json?.message === "title is required") && c14Measure.status === 400 && /text is required/.test(c14Measure.json?.message ?? "") &&
         CNG?.title === "Cy's goal" && c14Goal?.title === "Cy's goal" && CNG.measures?.[0]?.text === "Latency p95" && CNG.measures[0].target === "200ms" &&
         c14Reasons.every((r) => r.status === 400 && r.json?.message === "reason is required") && c14Cr.status === 201 && c14CrRow?.reason === "Needs review\nby May" &&
         c14Declines.every((r) => r.status === 400 && r.json?.message === "reason is required") && c14CrRow?.state === "pending" &&
-        sn1Put.status === 200 && sn2Put.status === 200 && snRows.find((r) => r.session_key === SN1)?.title === null && snRows.find((r) => r.session_key === SN2)?.title === "Desk session" && snRows.every((r) => r.repo_alias === "cy-repo") &&
+        sn1Put.status === 200 && sn2Put.status === 200 && snRows.find((r) => r.session_key === SN1)?.title === null && snRows.find((r) => r.session_key === SN2)?.title === null && snRows.every((r) => r.repo_alias === "cy-repo") &&
         c14ReqBlank.status === 201 && c14Req.status === 201 && c14ReqNotes.find((r) => r.id === c14ReqBlank.json?.request?.id)?.note === null && c14ReqNotes.find((r) => r.id === c14Req.json?.request?.id)?.note === "Commit what you have",
       `${c14Titles.map((r) => r.text).join(" | ")} | ${c14Measure.text} | ${JSON.stringify(c14Goal)} | ${c14Reasons.map((r) => r.status).join(",")} ${c14Cr.text.slice(0, 200)} ${JSON.stringify(c14CrRow)} | ${c14Declines.map((r) => r.text).join(" | ")} | ${JSON.stringify(snRows)} | ${c14ReqBlank.status} ${c14Req.text.slice(0, 200)} ${JSON.stringify(c14ReqNotes)}`,
     );
@@ -5432,7 +5512,7 @@ try {
       await page.click('[data-decision="Approve only"]');
       await buttonShows("Review this decision");
       await clickButton("Review this decision");
-      await page.waitForFunction(() => document.activeElement?.tagName === "H4" && document.activeElement.textContent.startsWith("Approve only: "), { timeout: 15000 });
+      await page.waitForFunction(() => document.activeElement?.tagName === "H3" && document.activeElement.textContent.startsWith("Approve only: "), { timeout: 15000 });
       const confirmText = await page.$eval("[data-confirm]", (e) => e.innerText);
       await clickButton("Confirm: Approve only");
       await page.waitForFunction(() => [...document.querySelectorAll('[data-notice="done"]')].some((n) => n.textContent.startsWith("Recorded: you approved revision 1")) && [...document.querySelectorAll("button")].some((b) => b.textContent === "Launch v2"), { timeout: 15000 });
@@ -6328,14 +6408,11 @@ try {
   const kSC = await kShare(DKL, "claude-code", "act-c", 20 * 24, [[GW.id, 20 * 24], [null, 15 * 24]], [[1, 19 * 24]]);
   const narrowGoal = (await ka(KL, "POST", "/goals", { title: "Private activity goal", visibility: "team", team_id: TP })).json;
   const activityMoved = await kShare(DKL, "claude-code", "private-buffered-activity", 4, [[narrowGoal?.id, 4], [GW.id, 1]], []);
-  await optSignals(DKL, AK, activityMoved.key, true);
+  await signalsOn(KL, AK, activityMoved.key);
   const historicalName = "private-before-move.txt";
-  const historicalActivity = await call(DKL.who, "POST", `/api/v2/workspaces/${AK}/activity`, {
-    bearer: DKL.access, body: { work_signals_version: 2, items: [
-      { session_key: activityMoved.key, epoch_id: activityMoved.epoch, kind: "edit", at: hAgo(2),
-        repo_id: "9".repeat(32), path_hash: "8".repeat(32), path: historicalName },
-    ] },
-  });
+  const historicalActivity = await postNamed(DKL, AK, activityMoved.epoch, [
+    { session_key: activityMoved.key, kind: "edit", at: hAgo(2), repo_id: "9".repeat(32), path_hash: "8".repeat(32), path: historicalName },
+  ]);
   const outsiderActivity = await call(DKR.who, "GET", `/api/v2/workspaces/${AK}/activity`, { bearer: DKR.access });
   const audience = withDb((d) => d.prepare("SELECT goal_id, path FROM v2_activity WHERE session_key=?").get(activityMoved.key));
   check("LIM-2526: buffered named activity retains the earlier goal after a switch",
@@ -6366,13 +6443,18 @@ try {
   check("LIM-2526: demotion during an unfinished restriction request takes effect at the write",
     restrictionStatus === 403 && !blockedAfterRace?.includes(3), `${restrictionStatus} ${blockedAfterRace}`);
   const sigAt = new Date().toISOString();
-  await optSignals(DKL, AK, kSA.key, true);
+  await signalsOn(KL, AK, kSA.key);
   const resultsUrl = `/api/v2/workspaces/${AK}/sessions/${kSA.key}/analysis`;
-  const resultConsent = (enabled) => call(DKL.who, "PUT", "/api/v2/devices/self/data-sharing", { bearer: DKL.access, body: { enabled } });
+  // LIM-2529: on is the person's, in the browser. Off works from the device too.
+  const chooseSharing = (u, dev, choice, enabled) => call(u.who, "PUT", `/api/v2/devices/${dev.id}/data-sharing`, { cookie: u.cookie, body: { choice, enabled } });
+  const resultConsent = (enabled) => (enabled ? chooseSharing(KL, DKL, "results", true)
+    : call(DKL.who, "PUT", "/api/v2/devices/self/data-sharing", { bearer: DKL.access, body: { enabled } }));
   const eventsBeforeResults = withDb((d) => d.prepare("SELECT COUNT(*) AS n FROM v2_events WHERE ws_id=?").get(AK).n);
   const beforeConsent = { id: "b".repeat(32), epoch_id: kSA.epoch, goal_version: 1, limit_id: GW.limits[0].id,
     evidence: "example", digest: "f".repeat(32), turn_started_at: new Date().toISOString() };
-  const sendFinding = (body) => call(DKL.who, "POST", resultsUrl, { bearer: DKL.access, body });
+  const askFinding = (body) => askGrant(DKL, AK, "finding", kSA.key, body.epoch_id, body);
+  const putFinding = (body, grant) => call(DKL.who, "POST", resultsUrl, { bearer: DKL.access, body, headers: grantHeader(grant) });
+  const sendFinding = async (body) => putFinding(body, await askFinding(body));
   const getFinding = (dev) => call(dev.who, "GET", resultsUrl, { bearer: dev.access });
   const defaultOff = await sendFinding(beforeConsent);
   const consentOn = await resultConsent(true);
@@ -6390,6 +6472,38 @@ try {
   const viewerPreflight = await call(DKL.who, "GET", resultsUrl + "?status=1", { bearer: DKL.access });
   const viewerWrite = await sendFinding(finding);
   withDb((d) => d.prepare("UPDATE v2_members SET role = 'member' WHERE ws_id = ? AND user_id = ?").run(AK, KL.id));
+  {
+    // LIM-2529: every way a grant can fail, each beside the same write served under a good one.
+    const fresh = (c) => ({ ...finding, id: c.repeat(32), digest: "1".repeat(64).slice(0, 32), turn_started_at: new Date().toISOString() });
+    const count = () => withDb((d) => d.prepare("SELECT COUNT(*) AS n FROM v2_analysis_findings WHERE ws_id = ?").get(AK).n);
+    const start = count();
+    const one = fresh("1");
+    const none = await putFinding(one, { json: null });
+    const unknown = await putFinding(one, { json: { grant_id: "0".repeat(32) } });
+    const forOther = await putFinding({ ...one, digest: "2".repeat(32) }, await askFinding(one));
+    const wrongKind = await putFinding(one, await askGrant(DKL, AK, "activity_names", kSA.key, one.epoch_id, one));
+    const notTheirs = await askGrant(DKM, AK, "finding", kSA.key, one.epoch_id, one);
+    const late = await askFinding(one);
+    withDb((d) => d.prepare("UPDATE v2_transfer_grants SET expires_ms = 1 WHERE id = ?").run(late.json?.grant_id ?? ""));
+    const expired = await putFinding(one, late);
+    const early = await askFinding(one);
+    const blockStarted = Date.now();
+    await restrictSharing(KO, AK, 2, true);
+    const blockMs = Date.now() - blockStarted;
+    await restrictSharing(KO, AK, 2, false);
+    const voided = await putFinding(one, early);
+    const refusedCount = count();
+    const good = await askFinding(one);
+    const [served, replayed] = [await putFinding(one, good), await putFinding(one, good)];
+    const errors = [none, unknown, forOther, wrongKind, expired, voided].map((r) => `${r.status} ${r.json?.error}`);
+    check("LIM-2529: a finding without a grant, with an unknown, mismatched, wrong-kind, expired or voided one is refused (409) and nothing is stored; another device can't ask for one (404); the same finding under its own grant is stored once, and an identical retry gets the first answer",
+      errors.join() === "409 grant_missing,409 grant_missing,409 grant_mismatch,409 grant_mismatch,409 grant_expired,409 grant_void" && notTheirs.status === 404 && refusedCount === start
+        && good.status === 201 && /^[a-f0-9]{32}$/.test(good.json?.grant_id) && good.json?.expires_in_ms === 60_000
+        && served.status === 200 && replayed.status === 200 && replayed.text === served.text && count() === start + 1,
+      `${errors.join()} ${notTheirs.status} ${good.text} ${served.text} ${replayed.text} ${start} ${refusedCount} ${count()}`);
+    check("LIM-2529: a block saves at once with a grant outstanding, and lifting it does not bring the grant back", blockMs < 1000 && voided.status === 409, `${blockMs} ms ${voided.text}`);
+    withDb((d) => d.prepare("DELETE FROM v2_analysis_findings WHERE id = ?").run(one.id));
+  }
   check("LIM-2526: demoting a sharing member to viewer disables their preflight and prevents writes",
     viewerPreflight.status === 200 && viewerPreflight.json?.enabled === false && viewerWrite.status === 403,
     `${viewerPreflight.text} ${viewerWrite.text}`);
@@ -6410,7 +6524,7 @@ try {
   await resultConsent(false);
   const afterOff = await sendFinding(finding);
   check("LIM-2526: proposed tier 2 is independent of work signals, validates closed fields and requires its own consent",
-    defaultOff.status === 403 && consentOn.json?.enabled === true && rawExtra.status === 400 && wrongLimit.status === 404
+    defaultOff.status === 403 && consentOn.json?.results?.enabled === true && rawExtra.status === 400 && wrongLimit.status === 404
       && acceptedFinding.status === 200 && retriedFinding.status === 200 && changedFinding.status === 409
       && ownFindings.json?.findings?.length === 1 && Object.entries(finding).every(([k, v]) => ownFindings.json.findings[0][k] === v)
       && afterOff.status === 403,
@@ -6489,14 +6603,22 @@ try {
       id: exId(), text: `EXCERPT-CONTENT-CANARY-<b>${"z".repeat(3900)}</b>\nEXCERPT-OVERFLOW-CANARY\n`,
       purpose: "Review the invoice decision", readers: [KM.id, KV.id], hours: 2,
     };
-    const excerptDevice = (method, url, body, dev = DKL, revision = consentRevision) =>
-      call(dev.who, method, url, { bearer: dev.access, body, headers: method === "POST" && url.endsWith("/excerpts") ? { "if-match": `"${revision}"` } : {} });
+    const excerptDevice = (method, url, body, dev = DKL) =>
+      call(dev.who, method, url, { bearer: dev.access, body });
+    /** An excerpt as the CLI sends it: under a grant for exactly this selection. */
+    const sendExcerpt = async (body, { url = excerptUrl, key = kSA.key, dev = DKL, revision = consentRevision, ws = AK } = {}) =>
+      call(dev.who, "POST", url, { bearer: dev.access, body, headers: { "if-match": `"${revision}"`, ...grantHeader(await askGrant(dev, ws, "excerpt", key, null, body)) } });
     const excerptWeb = (u, method, id) =>
       call(u.who, method, id ? `${excerptList}/${id}` : excerptList, { cookie: u.cookie });
     let consentRevision = 0;
-    const excerptConsent = (enabled, revision = ++consentRevision, dev = DKL) =>
-      excerptDevice("PUT", "/api/v2/devices/self/data-sharing", { tier: 4, enabled, revision }, dev);
-    const noExcerptConsent = await excerptDevice("POST", excerptUrl, excerpt);
+    const excerptOff = (revision) => excerptDevice("PUT", "/api/v2/devices/self/data-sharing", { tier: 4, enabled: false, revision });
+    // On is the person's, in the browser. Off is sent by the device, with the next revision.
+    const excerptConsent = async (enabled) => {
+      const answer = enabled ? await chooseSharing(KL, DKL, "excerpts", true) : await excerptOff(consentRevision + 1);
+      consentRevision = enabled ? answer.json?.excerpts?.revision : answer.json?.revision;
+      return answer;
+    };
+    const noExcerptConsent = await sendExcerpt(excerpt);
     const sharingUrl = `/api/v2/workspaces/${AK}/data-sharing`;
     const modelBlock = (user, model_check_blocked) => call(user.who, "PATCH", sharingUrl, {
       cookie: user.cookie, body: { model_check_blocked },
@@ -6506,32 +6628,45 @@ try {
     });
     const deniedModelBlock = await modelBlock(KM, true);
     const hiddenModel = await excerptDevice("POST", modelUrl, undefined, DKM);
-    const modelAllowed = await excerptDevice("POST", modelUrl);
-    const grantUntil = (capability) => withDb((d) => d.prepare(
-      "SELECT until_ms FROM v2_model_send_windows WHERE ws_id = ? AND capability = ?",
-    ).get(AK, capability)?.until_ms);
-    const checkUntil = grantUntil("limit_check");
-    const veto = await modelBlock(KO, true);
-    const finishedAfterGrant = !!checkUntil && Date.now() >= checkUntil;
-    const modelBlocked = await excerptDevice("POST", modelUrl);
+    const modelRefused = await excerptDevice("POST", modelUrl);
+    const needsAuthor = (r) => r.status === 403 && r.json?.error === "author_decision_required";
+    // No route opens a direct send to a model until its author can decide in the browser, so the checks below write the
+    // permission a server that could decide would hold, and follow what ends it.
+    const permission = (capability, session = null, epoch = null) => withDb((d) => {
+      const id = randomBytes(16).toString("hex");
+      d.prepare(`INSERT INTO v2_transfer_grants (id, ws_id, device_id, session_key, epoch_id, capability, recipient, issued_ms, expires_ms)
+        VALUES (?, ?, ?, ?, ?, ?, 'workspace', ?, ?)`).run(id, AK, DKL.id, session, epoch, capability, Date.now(), Date.now() + 60_000);
+      return id;
+    });
+    const modelAllowed = permission("model_check", kSA.key, kSA.epoch);
+    /** A save that has to commit at once, whatever sends are outstanding. */
+    const timed = async (save) => {
+      const started = Date.now();
+      const answer = await save();
+      return { answer, ms: Date.now() - started };
+    };
+    const AT_ONCE = 700; // a send window lasted 750 ms and the save waited it out
+    const { answer: veto, ms: vetoMs } = await timed(() => modelBlock(KO, true));
+    const modelBlocked = await modelAnswer(permission("model_check", kSA.key, kSA.epoch));
     const suggestionBase = `${sharingUrl}?for=model-suggestion&recipient=workspace`;
     const suggestionUrl = suggestionBase + "&phase=dispatch";
     const suggestionAnswer = (revision) => excerptDevice("GET", `${suggestionBase}&phase=answer&revision=${revision}`);
-    const suggestionAllowed = await excerptDevice("GET", suggestionUrl);
-    const acceptedBeforeVeto = await suggestionAnswer(suggestionAllowed.json?.revision);
-
+    const suggestionRefused = await excerptDevice("GET", suggestionUrl);
+    const unknownRecipient = await excerptDevice("GET", `${sharingUrl}?for=model-suggestion&recipient=RECIPIENT-CANARY&phase=dispatch`);
+    const suggestionAllowed = permission("suggestion");
+    const otherRecipient = await excerptDevice("GET", `${sharingUrl}?for=model-suggestion&recipient=openai&phase=answer&revision=${suggestionAllowed}`);
+    const acceptedBeforeVeto = await suggestionAnswer(suggestionAllowed);
+    const acceptedTwice = await suggestionAnswer(suggestionAllowed);
     await modelBlock(KO, false);
-    const suggestionUntil = grantUntil("suggestion");
-    const suggestionVeto = await restrictSharing(KO, AK, 3, true);
-    const suggestionFinishedAfterGrant = !!suggestionUntil && Date.now() >= suggestionUntil;
-    const suggestionBlocked = await excerptDevice("GET", suggestionUrl);
-    const modelStillAllowed = await excerptDevice("POST", modelUrl);
+    const suggestionPending = permission("suggestion");
+    const { answer: suggestionVeto, ms: suggestionVetoMs } = await timed(() => restrictSharing(KO, AK, 3, true));
+    const suggestionBlocked = await suggestionAnswer(permission("suggestion"));
+    const modelStillAllowed = await modelAnswer(permission("model_check", kSA.key, kSA.epoch));
     await restrictSharing(KO, AK, 3, false);
 
     {
       // LIM-2529 acceptance (specs/align/transfer-authorization.md, ratified Nov 25): an agent holding only a device
-      // token must not be able to approve itself or hold off its owner. These are PEND until the enforcement side lands;
-      // ALIGN_ENFORCE_TRANSFER=1 makes them hard checks. A fresh device keeps its own consent revisions, so nothing here
+      // token must not be able to approve itself or hold off its owner. A fresh device keeps its own consent revisions, so nothing here
       // changes the state the checks around it rely on.
       // Written straight into the database (the pairing limit is spent by this point in the run), then granted the
       // workspace, the way a real pairing would.
@@ -6540,20 +6675,41 @@ try {
       const ATT = { ...attDev, who: "attacker" };
       const asAgent = (method, url, body) => call(ATT.who, method, url, { bearer: ATT.access, body });
       const selfOn = await asAgent("PUT", "/api/v2/devices/self/data-sharing", { tier: 4, enabled: true, revision: 1 });
-      pending("LIM-2529: a device token cannot turn excerpt sharing on (403 consent_requires_person)",
+      check("LIM-2529: a device token cannot turn excerpt sharing on (403 consent_requires_person)",
         selfOn.status === 403 && selfOn.json?.error === "consent_requires_person", `${selfOn.status} ${selfOn.text}`);
       await asAgent("PUT", "/api/v2/devices/self/data-sharing", { tier: 4, enabled: false, revision: 2 });
       const selfResults = await asAgent("PUT", "/api/v2/devices/self/data-sharing", { enabled: true });
-      pending("LIM-2529: a device token cannot turn derived results on (403 consent_requires_person)",
+      check("LIM-2529: a device token cannot turn derived results on (403 consent_requires_person)",
         selfResults.status === 403 && selfResults.json?.error === "consent_requires_person", `${selfResults.status} ${selfResults.text}`);
-      const unreleased = await asAgent("GET", suggestionUrl);
-      pending("LIM-2529: with ALIGN_TRANSFER_CAPABILITIES unset, a vendor suggestion is not released (403 capability_not_released)",
-        unreleased.status === 403 && unreleased.json?.error === "capability_not_released", `${unreleased.status} ${unreleased.text}`);
+      // This phase lists every capability. With the list empty the same read is refused another way: that is a hard check
+      // in the release phase below ("a vendor suggestion is not released").
+      const listed = await asAgent("GET", suggestionUrl);
+      check("LIM-2529: with the capability listed in ALIGN_TRANSFER_CAPABILITIES, a suggestion still needs its author's decision (403 author_decision_required)",
+        needsAuthor(listed), `${listed.status} ${listed.text}`);
       const grantRoute = await asAgent("POST", `/api/v2/workspaces/${AK}/grants`, { capability: "excerpt", session_key: kSA.key, digest: "0".repeat(64) });
-      pending("LIM-2529: the grant endpoint exists and refuses a device that does not own the session",
-        grantRoute.status !== 404 && grantRoute.status >= 400 && grantRoute.status < 500, `${grantRoute.status} ${grantRoute.text}`);
+      // 404 is also what a missing route answers, so its body and the same request from the session's own device count too.
+      const ownAsk = await excerptDevice("POST", `/api/v2/workspaces/${AK}/grants`, { capability: "excerpt", session_key: kSA.key, digest: "0".repeat(64) });
+      check("LIM-2529: the grant endpoint refuses a device that does not own the session (404), and tells the session's own device that its person has excerpts off (403 consent_required)",
+        grantRoute.status === 404 && grantRoute.json?.error === "not_found" && ownAsk.status === 403 && ownAsk.json?.error === "consent_required", `${grantRoute.status} ${grantRoute.text} ${ownAsk.text}`);
+      const directAsk = await excerptDevice("POST", `/api/v2/workspaces/${AK}/grants`, { capability: "model_check", session_key: kSA.key, digest: "0".repeat(64) });
+      check("LIM-2529: a grant for a direct send to a model needs its author's decision (403 author_decision_required)",
+        directAsk.status === 403 && directAsk.json?.error === "author_decision_required", directAsk.text);
+      // The person can, in the browser: only for their own device, and only with a recent sign-in.
+      const KMold = { ...KM, cookie: cookieOf((await call(KM.who, "POST", "/api/v2/auth/sign-in/email", { headers: { origin: BASE }, body: { email: KM.email, password: `pw-${KM.who}-123456` } })).setCookies) };
+      const agedKM = ageSession(KMold.cookie, 20);
+      const staleOn = await chooseSharing(KMold, ATT, "excerpts", true);
+      const staleOff = await chooseSharing(KMold, ATT, "excerpts", false);
+      const notMine = await chooseSharing(KL, ATT, "excerpts", true);
+      const readBefore = await asAgent("GET", "/api/v2/devices/self/data-sharing");
+      const personOn = await chooseSharing(KM, ATT, "excerpts", true);
+      const readAfter = await asAgent("GET", "/api/v2/devices/self/data-sharing");
+      check("LIM-2529: a person turns sharing on for their own device in the browser, with a sign-in from the last 15 minutes; an older one -> 403 reauth_required (off still works), someone else's device -> 404; the device reads the choice",
+        agedKM === 1 && staleOn.status === 403 && staleOn.json?.error === "reauth_required" && staleOff.status === 200 && notMine.status === 404
+          && readBefore.json?.excerpts?.enabled === false && personOn.status === 200 && readAfter.json?.excerpts?.enabled === true && readAfter.json?.results?.enabled === false,
+        [staleOn, staleOff, notMine, readBefore, personOn, readAfter].map((r) => `${r.status} ${r.text.slice(0, 160)}`).join(" | "));
+      await chooseSharing(KM, ATT, "excerpts", false);
       // The owner-lockout attack: the agent keeps requesting dispatch while its person revokes it. Revocation must commit
-      // at once, not wait on the agent (the migration 35 triggers that hold policy changes are to be removed).
+      // at once, not wait on the agent.
       let polling = true;
       const poll = (async () => { while (polling) { await asAgent("GET", suggestionUrl); await sleep(250); } })();
       await sleep(400);
@@ -6562,27 +6718,32 @@ try {
       const tookMs = Date.now() - started;
       polling = false;
       await poll;
-      pending("LIM-2529: an agent requesting dispatch cannot hold off its own revocation (200 in under 1 s)",
-        revoke.status === 200 && tookMs < 1000, `${revoke.status} after ${tookMs} ms ${revoke.text.slice(0, 200)}`);
-      if (revoke.status !== 200) {
+      // Revoking a device answers 204 (app/api/v2/devices/[id]/route.ts), as every other revocation check here expects.
+      check("LIM-2529: an agent requesting dispatch cannot hold off its own revocation (204 in under 1 s)",
+        revoke.status === 204 && tookMs < 1000, `${revoke.status} after ${tookMs} ms ${revoke.text.slice(0, 200)}`);
+      if (revoke.status !== 204) {
         await sleep(1000); // let the last window lapse, then clean up so later checks see the same devices
         await call(KM.who, "DELETE", `/api/v2/devices/${ATT.id}`, { cookie: KM.cookie });
       }
     }
 
     check("LIM-2528: model policy reads belong to the sharing device and honor its own owner-set block",
-      modelAllowed.json?.enabled === true && modelAllowed.json?.send_for_ms === 750
-        && modelAllowed.json?.decision_service?.revision === configured.json?.decision_service?.revision
+      needsAuthor(modelRefused) && !!configured.json?.decision_service?.revision && modelStillAllowed.json?.decision_service?.revision === configured.json.decision_service.revision
         && modelBlocked.json?.enabled === false && hiddenModel.status === 404 && deniedModelBlock.status === 403,
-      [modelAllowed, modelBlocked, hiddenModel, deniedModelBlock].map((r) => r.status).join());
-    check("LIM-2528: a model check veto save waits out a previously granted send window",
-      veto.json?.model_check_blocked === true && finishedAfterGrant);
-    check("LIM-2528: a suggestion veto save waits out its window and both blocks are independent",
-      suggestionAllowed.json?.enabled === true && suggestionVeto.json?.blocked?.includes(3) && suggestionFinishedAfterGrant
+      [modelRefused, modelBlocked, modelStillAllowed, hiddenModel, deniedModelBlock].map((r) => r.status).join());
+    check("LIM-2529: no goal title leaves for a suggestion, and only a known recipient is accepted (400, never repeated); a permission is good only for the recipient it names",
+      needsAuthor(suggestionRefused) && suggestionRefused.json?.goals === undefined && unknownRecipient.status === 400 && !unknownRecipient.text.includes("CANARY")
+        && otherRecipient.json?.enabled === false,
+      [suggestionRefused, unknownRecipient, otherRecipient].map((r) => `${r.status} ${r.text}`).join(" | "));
+    check("LIM-2529: a model check block saves at once with a send outstanding, and says how many it voided",
+      veto.json?.model_check_blocked === true && vetoMs < AT_ONCE && veto.json?.voided_sends === 1 && Date.parse(veto.json?.voided_until) > Date.now() - 60_000, `${vetoMs} ms ${veto.text}`);
+    check("LIM-2529: a suggestion block saves at once and both blocks are independent",
+      suggestionVeto.json?.voided_sends === 1 && suggestionVeto.json?.blocked?.includes(3) && suggestionVetoMs < AT_ONCE
         && suggestionBlocked.json?.enabled === false && modelStillAllowed.json?.enabled === true);
 
-    const previousAnswers = await Promise.all([modelAnswer(modelAllowed.json?.revision), suggestionAnswer(suggestionAllowed.json?.revision)]);
+    const previousAnswers = await Promise.all([modelAnswer(modelAllowed), suggestionAnswer(suggestionPending)]);
     const preReviewClients = await Promise.all([excerptDevice("POST", modelBase), excerptDevice("GET", `${sharingUrl}?for=model-suggestion`)]);
+    check("LIM-2529: a send permission is good for one answer", acceptedBeforeVeto.json?.enabled === true && acceptedTwice.json?.enabled === false, acceptedTwice.text);
     check("Saved blocks discard both outstanding answers even after the workspace unblocks",
       acceptedBeforeVeto.json?.enabled === true && previousAnswers.every((answer) => answer.json?.enabled === false),
       previousAnswers.map((answer) => answer.text).join(" "));
@@ -6593,38 +6754,33 @@ try {
     await ka(KO, "POST", `/teams/${authorizedTeam}/members`, { user_id: KL.id, role: "member" });
     await ka(KO, "POST", `/teams/${authorizedTeam}/members`, { user_id: KM.id, role: "member" });
     const teamGoal = (await ka(KM, "POST", "/goals", { title: "Private decision goal", visibility: "team", team_id: authorizedTeam })).json;
-    const memberGrant = await excerptDevice("GET", suggestionUrl);
-    const teamDispatchUntil = grantUntil("suggestion");
-    const removedTeamMember = await ka(KO, "DELETE", `/teams/${authorizedTeam}/members/${KL.id}`);
-    const finishedAfterTeamGrant = !!teamDispatchUntil && Date.now() >= teamDispatchUntil;
-    const afterRemoval = await excerptDevice("GET", suggestionUrl);
-    const afterTeamAnswer = await suggestionAnswer(memberGrant.json?.revision);
-    check("The dispatch list follows team access and a saved removal invalidates old grants",
-      memberGrant.json?.goals?.some(({ id, title }) => id === teamGoal.id && title === teamGoal.title)
-      && removedTeamMember.status === 204 && finishedAfterTeamGrant && afterRemoval.json?.enabled === true
-      && !afterRemoval.json?.goals?.some(({ id }) => id === teamGoal.id) && afterTeamAnswer.json?.enabled === false,
-      [memberGrant, removedTeamMember, afterRemoval, afterTeamAnswer].map((r) => r.status).join(" "));
-    // Let this last dispatch window end before later fixture updates.
-    await sleep(Math.max(0, grantUntil("suggestion") - Date.now() + 10));
+    const memberGrant = permission("suggestion");
+    const { answer: removedTeamMember, ms: removalMs } = await timed(() => ka(KO, "DELETE", `/teams/${authorizedTeam}/members/${KL.id}`));
+    const afterTeamAnswer = await suggestionAnswer(memberGrant);
+    check("A saved team removal invalidates a suggestion's outstanding permission",
+      !!teamGoal?.id && removedTeamMember.status === 204 && removalMs < AT_ONCE && afterTeamAnswer.json?.enabled === false,
+      [removedTeamMember, afterTeamAnswer].map((r) => r.status).join(" "));
 
-    const olderRevision = ++consentRevision;
+    const firstOn = await excerptConsent(true);
+    const olderRevision = consentRevision;
     const off = await excerptConsent(false);
-    const staleOn = await excerptConsent(true, olderRevision);
-    check("LIM-2528: a tier 4 request arriving out of order cannot undo a newer opt-out",
-      off.status === 200 && off.json?.revision === consentRevision && staleOn.status === 200 && staleOn.json?.enabled === false
-        && (await excerptDevice("GET", excerptUrl)).json?.enabled === false, `${off.text} ${staleOn.text}`);
-    await excerptConsent(true);
+    const secondOn = await excerptConsent(true);
+    const lateOff = await excerptOff(olderRevision);
+    check("LIM-2528: an off arriving out of order does not undo a newer choice, and answers with the current revision",
+      firstOn.status === 200 && off.status === 200 && off.json?.enabled === false && off.json?.revision === olderRevision + 1 && secondOn.json?.excerpts?.revision === olderRevision + 2
+        && lateOff.status === 200 && lateOff.json?.enabled === true && lateOff.json?.revision === olderRevision + 2
+        && (await excerptDevice("GET", excerptUrl)).json?.enabled === true, [firstOn, off, secondOn, lateOff].map((r) => r.text).join(" "));
     const roster = await excerptDevice("GET", excerptUrl);
     const hiddenRoster = await excerptDevice("GET", excerptUrl, undefined, DKM);
-    const staleExcerptConsent = await excerptDevice("POST", excerptUrl, excerpt, DKL, olderRevision);
+    const staleExcerptConsent = await sendExcerpt(excerpt, { revision: olderRevision });
     check("An excerpt upload under an earlier consent revision is refused",
       staleExcerptConsent.status === 409 && staleExcerptConsent.json?.error === "excerpt_preview_expired", staleExcerptConsent.text);
-    const foreignReader = await excerptDevice("POST", excerptUrl, { ...excerpt, readers: [U1.id] });
-    const invalidExpiry = await excerptDevice("POST", excerptUrl, { ...excerpt, hours: 0 });
-    const invalidPurpose = await excerptDevice("POST", excerptUrl, { ...excerpt, purpose: "" });
-    const extraField = await excerptDevice("POST", excerptUrl, { ...excerpt, transcript: "RAW-CANARY" });
+    const foreignReader = await sendExcerpt({ ...excerpt, readers: [U1.id] });
+    const invalidExpiry = await sendExcerpt({ ...excerpt, hours: 0 });
+    const invalidPurpose = await sendExcerpt({ ...excerpt, purpose: "" });
+    const extraField = await sendExcerpt({ ...excerpt, transcript: "RAW-CANARY" });
     await restrictSharing(KO, AK, 4, true);
-    const blockedExcerpt = await excerptDevice("POST", excerptUrl, excerpt);
+    const blockedExcerpt = await sendExcerpt(excerpt);
     await restrictSharing(KO, AK, 4, false);
     check("LIM-2528: excerpt upload independently checks consent, workspace veto, named members and closed fields",
       noExcerptConsent.status === 403 && blockedExcerpt.status === 403 && hiddenRoster.status === 404
@@ -6633,53 +6789,50 @@ try {
         && roster.json?.readers?.some((r) => r.id === KV.id),
       [noExcerptConsent, blockedExcerpt, hiddenRoster, foreignReader, invalidExpiry, invalidPurpose, extraField].map((r) => r.status).join());
 
-    const excerptGrant = await excerptDevice("GET", excerptUrl + "?phase=dispatch");
-    const excerptUntil = grantUntil("excerpt");
-    const excerptVeto = await restrictSharing(KO, AK, 4, true);
-    const clearedDispatch = await excerptDevice("GET", excerptUrl + "?phase=dispatch");
-    check("A saved excerpt block outlasts its dispatch grants and refuses new ones",
-      excerptGrant.json?.send_for_ms === 750 && !!excerptUntil && Date.now() >= excerptUntil
-      && excerptVeto.json?.blocked?.includes(4) && clearedDispatch.json?.enabled === false);
+    const heldGrant = await askGrant(DKL, AK, "excerpt", kSA.key, null, excerpt);
+    const { answer: excerptVeto, ms: excerptVetoMs } = await timed(() => restrictSharing(KO, AK, 4, true));
+    const askBlocked = await askGrant(DKL, AK, "excerpt", kSA.key, null, excerpt);
+    const sendHeld = await call(DKL.who, "POST", excerptUrl, { bearer: DKL.access, body: excerpt, headers: { "if-match": `"${consentRevision}"`, ...grantHeader(heldGrant) } });
+    check("LIM-2529: an excerpt block saves at once, voids the grant already issued (409 grant_void, nothing stored) and refuses new ones (403 consent_required)",
+      heldGrant.status === 201 && excerptVeto.json?.blocked?.includes(4) && excerptVetoMs < AT_ONCE && sendHeld.status === 409 && sendHeld.json?.error === "grant_void"
+        && askBlocked.status === 403 && askBlocked.json?.error === "consent_required"
+        && withDb((d) => d.prepare("SELECT COUNT(*) AS n FROM v2_session_excerpts WHERE id = ?").get(excerpt.id).n) === 0,
+      `${excerptVetoMs} ms ${[heldGrant, sendHeld, askBlocked].map((r) => r.text).join(" ")}`);
     await restrictSharing(KO, AK, 4, false);
 
-    const roleGrant = await excerptDevice("POST", modelUrl);
-    const roleUntil = grantUntil("limit_check");
-    const demotion = await ka(KO, "POST", `/members/${KL.id}`, { role: "viewer" });
-    const roleWaited = Date.now() >= roleUntil;
+    const roleGrant = permission("model_check", kSA.key, kSA.epoch);
+    const { answer: demotion, ms: demotionMs } = await timed(() => ka(KO, "POST", `/members/${KL.id}`, { role: "viewer" }));
     const deniedGrant = await excerptDevice("POST", modelUrl);
     await ka(KO, "POST", `/members/${KL.id}`, { role: "member" });
-    const answerUrl = (url, revision) => url.replace("phase=dispatch", "phase=answer") + `&revision=${revision}`;
-    const deniedRoleAnswer = await excerptDevice("POST", answerUrl(modelUrl, roleGrant.json?.revision));
-    check("LIM-2528: a role change waits for the dispatch boundary and invalidates the earlier answer",
-      roleGrant.json?.enabled === true && demotion.status === 200 && roleWaited && deniedGrant.status === 403
+    const namesAfterRole = withDb((d) => d.prepare("SELECT COUNT(*) AS n FROM v2_sessions WHERE ws_id = ? AND user_id = ? AND work_signals = 1").get(AK, KL.id).n);
+    const namesAgain = await signalsOn(KL, AK, kSA.key);
+    check("LIM-2529: a person made a viewer and a member again shares no file names until they turn them on again in the browser",
+      namesAfterRole === 0 && namesAgain.json?.enabled === true, `${namesAfterRole} ${namesAgain.text}`);
+    const deniedRoleAnswer = await modelAnswer(roleGrant);
+    check("LIM-2528: a role change commits at once and invalidates the earlier answer",
+      demotion.status === 200 && demotionMs < AT_ONCE && deniedGrant.status === 403
         && deniedRoleAnswer.json?.enabled === false, [demotion, deniedGrant, deniedRoleAnswer].map((r) => r.status).join(" "));
     const stopping = await kShare(DKL, "claude-code", "model-stop-dispatch", 4, [[GW.id, 4]], []);
-    const stopUrl = `/api/v2/workspaces/${AK}/sessions/${stopping.key}/model-check?epoch=${stopping.epoch}&phase=dispatch`;
-    const stopGrant = await excerptDevice("POST", stopUrl);
-    const stopUntil = grantUntil("limit_check");
-    const stopped = await ka(KL, "POST", `/sessions/${stopping.key}/stop-sharing`);
-    const stoppedWaited = Date.now() >= stopUntil;
-    const deniedStopAnswer = await excerptDevice("POST", answerUrl(stopUrl, stopGrant.json?.revision));
-    check("LIM-2528: a session stop waits for an outstanding dispatch window and invalidates its answer",
-      stopGrant.json?.enabled === true && stopped.status === 200 && stoppedWaited && deniedStopAnswer.json?.enabled === false,
+    const stopGrant = permission("model_check", stopping.key, stopping.epoch);
+    const { answer: stopped, ms: stopMs } = await timed(() => ka(KL, "POST", `/sessions/${stopping.key}/stop-sharing`));
+    const deniedStopAnswer = await excerptDevice("POST", `/api/v2/workspaces/${AK}/sessions/${stopping.key}/model-check?epoch=${stopping.epoch}&phase=answer&revision=${stopGrant}`);
+    check("LIM-2528: a session stop commits at once with a send outstanding and invalidates its answer",
+      stopped.status === 200 && stopMs < AT_ONCE && deniedStopAnswer.json?.enabled === false,
       [stopped, deniedStopAnswer].map((r) => r.status).join(" "));
     withDb((d) => d.prepare("DELETE FROM v2_sessions WHERE ws_id=? AND session_key=?").run(AK, stopping.key));
-    const uploaded = await excerptDevice("POST", excerptUrl, excerpt);
-    const retry = await excerptDevice("POST", excerptUrl, excerpt);
-    const editedRetry = await excerptDevice("POST", excerptUrl, { ...excerpt, purpose: "Different purpose" });
+    const uploaded = await sendExcerpt(excerpt);
+    const retry = await sendExcerpt(excerpt);
+    const editedRetry = await sendExcerpt({ ...excerpt, purpose: "Different purpose" });
     const sharerExcerpt = await excerptWeb(KL, "GET", excerpt.id);
     const namedExcerpt = await excerptWeb(KM, "GET", excerpt.id);
-    const decisionBeforeChange = await excerptDevice("POST", modelUrl);
-    const expectedSaveAfter = grantUntil("limit_check");
+    const decisionBeforeChange = permission("model_check", kSA.key, kSA.epoch);
     const replacement = { decision_service_url: "https://changed-decision.example.test/" };
-    const changeAddress = () => call(KO.who, "PATCH", sharingUrl, { cookie: KO.cookie, body: replacement })
-      .then((r) => ({ status: r.status, endedAt: Date.now() }));
-    const repeatedSaves = await Promise.all([changeAddress(), changeAddress()]);
-    const answerAfterChange = await excerptDevice("POST", modelUrl.replace("phase=dispatch", "phase=answer")
-      + `&revision=${decisionBeforeChange.json?.revision}`);
-    check("LIM-2528: repeated identical recipient saves both wait for the active grant and invalidate its answer",
-      repeatedSaves.every(({ status, endedAt }) => status === 200 && endedAt >= expectedSaveAfter)
-        && answerAfterChange.json?.enabled === false, JSON.stringify(repeatedSaves));
+    const changeAddress = () => call(KO.who, "PATCH", sharingUrl, { cookie: KO.cookie, body: replacement });
+    const { answer: repeatedSaves, ms: savesMs } = await timed(() => Promise.all([changeAddress(), changeAddress()]));
+    const answerAfterChange = await modelAnswer(decisionBeforeChange);
+    check("LIM-2528: repeated identical recipient saves both commit at once and invalidate the outstanding answer",
+      repeatedSaves.every(({ status }) => status === 200) && savesMs < AT_ONCE
+        && answerAfterChange.json?.enabled === false, `${savesMs} ms ${repeatedSaves.map((r) => r.status)}`);
     const viewerExcerpt = await excerptWeb(KV, "GET", excerpt.id);
     const ownerExcerpt = await excerptWeb(KO, "GET", excerpt.id);
     const ownerExcerptList = await excerptWeb(KO, "GET");
@@ -6697,8 +6850,8 @@ try {
       [uploaded, retry, editedRetry, sharerExcerpt, namedExcerpt, viewerExcerpt, ownerExcerpt, namedRevoke, ownerRevoke].map((r) => r.status).join());
     const expires = { ...excerpt, id: exId(), hours: 1, purpose: "Access expiry case", text: "ACCESS-EXPIRY-CANARY" };
     const scheduled = { ...excerpt, id: exId(), hours: 1, purpose: "Scheduled expiry case", text: "SCHEDULED-EXPIRY-CANARY" };
-    await excerptDevice("POST", excerptUrl, expires);
-    await excerptDevice("POST", excerptUrl, scheduled);
+    await sendExcerpt(expires);
+    await sendExcerpt(scheduled);
     await excerptConsent(false);
     const inLiveFiles = (file, passage) => [file, `${file}-wal`].some((f) => existsSync(f) && readFileSync(f).includes(passage));
     withDb((d) => d.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get());
@@ -6750,7 +6903,7 @@ try {
       beforeRevoke && revokeCanaries.every((canary) => !inLiveFiles(dbFile, canary)));
     const revokedRead = await excerptWeb(KV, "GET", excerpt.id);
     await excerptConsent(true);
-    const noResurrection = await excerptDevice("POST", excerptUrl, excerpt);
+    const noResurrection = await sendExcerpt(excerpt);
     const past = new Date(Date.now() - 1_000).toISOString();
     withDb((d) => d.prepare("UPDATE v2_session_excerpts SET expires_at = ? WHERE id = ?").run(past, expires.id));
     const beforeExpiry = inLiveFiles(dbFile, expires.text);
@@ -6796,7 +6949,7 @@ try {
       const auditGone = !excerptRetentionDb.prepare("SELECT 1 FROM v2_audit WHERE object_id IN (?, ?)").get(...auditTargets);
       // Match just these two shares to the archived database after its real retention pass.
       if (auditGone) withDb((d) => d.prepare("DELETE FROM v2_audit WHERE object_id IN (?, ?)").run(...auditTargets));
-      const responses = await Promise.all([excerpt, expires].map((share) => excerptDevice("POST", excerptUrl, share)));
+      const responses = await Promise.all([excerpt, expires].map((share) => sendExcerpt(share)));
       check("LIM-2528: revoked and expired share ids remain unavailable after audit pruning",
         auditGone && responses.every((r) => r.status === 404)
           && (await excerptWeb(KV, "GET", expires.id)).status === 404 && (await excerptWeb(KV, "GET", excerpt.id)).status === 404,
@@ -6826,10 +6979,11 @@ try {
     const rejoinShare = { ...excerpt, id: exId(), text: "REJOIN-EXCERPT-CANARY", readers: [reader.id], hours: 1 };
     const shareForDeletion = { ...rejoinShare, id: exId(), text: " ", purpose: "📌".repeat(81) };
     const rejoinRead = (person) => rejoinWeb(person, "GET", `/excerpts/${rejoinShare.id}`);
-    const pairedConsent = await excerptConsent(true, 1, dev);
-    const created = await excerptDevice("POST", rejoinUrl, rejoinShare, dev, pairedConsent.json?.revision);
+    const pairedConsent = await chooseSharing(sharer, dev, "excerpts", true);
+    const pairedRevision = pairedConsent.json?.excerpts?.revision;
+    const created = await sendExcerpt(rejoinShare, { url: rejoinUrl, key: session.key, dev, revision: pairedRevision, ws: rejoinWs });
     const active = await rejoinRead(reader);
-    const readableBlank = await excerptDevice("POST", rejoinUrl, shareForDeletion, dev, pairedConsent.json?.revision);
+    const readableBlank = await sendExcerpt(shareForDeletion, { url: rejoinUrl, key: session.key, dev, revision: pairedRevision, ws: rejoinWs });
     const blankRead = await rejoinWeb(reader, "GET", `/excerpts/${shareForDeletion.id}`);
     const blankRevoke = await rejoinWeb(sharer, "DELETE", `/excerpts/${shareForDeletion.id}`);
     const staleRevoke = await rejoinWeb(sharer, "DELETE", `/excerpts/${shareForDeletion.id}`);
@@ -6841,7 +6995,7 @@ try {
     const endingUrl = `${rejoinBase}/sessions/${ending.key}/excerpts`;
     const afterStop = { ...rejoinShare, id: exId(), text: "EXCERPT-STOP-TEST" };
     const afterHistory = { ...rejoinShare, id: exId(), text: "EXCERPT-DELETE-TEST" };
-    const endingShare = (body) => excerptDevice("POST", endingUrl, body, dev, pairedConsent.json?.revision);
+    const endingShare = (body) => sendExcerpt(body, { url: endingUrl, key: ending.key, dev, revision: pairedRevision, ws: rejoinWs });
     const endingOne = await endingShare(afterStop);
     const endingTwo = await endingShare(afterHistory);
     const endedShare = await rejoinWeb(sharer, "POST", `/sessions/${ending.key}/stop-sharing`, {});
@@ -6867,7 +7021,7 @@ try {
       && rejoinedSharer.status === 200 && afterSharerRejoins.status === 404 && !inLiveFiles(dbFile, rejoinShare.text),
       [created, active, removedReader, rejoinedReader, readAfterRejoin, sharerStillHas, removedSharer, rejoinedSharer, afterSharerRejoins].map((r) => r.status).join());
     const pinnedShare = { ...excerpt, id: exId(), text: "PINNED-WAL-CANARY" };
-    await excerptDevice("POST", excerptUrl, pinnedShare);
+    await sendExcerpt(pinnedShare);
     const pin = new DatabaseSync(dbFile, { readOnly: true });
     try {
       pin.exec("BEGIN");
@@ -6898,20 +7052,15 @@ try {
       && GW.limits[0].example_within === "I will leave the invoice route alone."
       && invalidAnchor.status === 400 && invalidAnchor.json?.message?.includes("File path anchors"),
     invalidAnchor.text);
-  const sig = await call("KL", "POST", `/api/v2/workspaces/${AK}/activity`, {
-    bearer: DKL.access,
-    body: {
-      items: [
-        { session_key: kSA.key, kind: "edit", at: sigAt, repo_id: "a".repeat(32), path_hash: "2".repeat(32), path: "src/sso.ts" },
-        { session_key: kSA.key, kind: "edit", at: sigAt, repo_id: "a".repeat(32), path_hash: "2".repeat(32), path: "src/sso.ts" },
-        { session_key: kSA.key, kind: "claim", at: sigAt, repo_id: "a".repeat(32), path_hash: "2".repeat(32), path: "src/sso.ts", text: `claim ${ACT_CANARY}` },
-        { session_key: kSA.key, kind: "edit", at: sigAt, repo_id: "a".repeat(32), path_hash: "3".repeat(32), path: "src/login.ts" },
-        { session_key: kSA.key, kind: "edit", at: sigAt, repo_id: "a".repeat(32), path_hash: "4".repeat(32) },
-        { session_key: kSA.key, kind: "commit", at: sigAt, repo_id: "a".repeat(32), text: `Commit subject ${ACT_CANARY}` },
-        { session_key: kSA.key, kind: "task", at: sigAt, repo_id: "a".repeat(32), text: `Task label ${ACT_CANARY}` },
-      ],
-    },
-  });
+  const sig = await postNamed(DKL, AK, kSA.epoch, [
+    { session_key: kSA.key, kind: "edit", at: sigAt, repo_id: "a".repeat(32), path_hash: "2".repeat(32), path: "src/sso.ts" },
+    { session_key: kSA.key, kind: "edit", at: sigAt, repo_id: "a".repeat(32), path_hash: "2".repeat(32), path: "src/sso.ts" },
+    { session_key: kSA.key, kind: "claim", at: sigAt, repo_id: "a".repeat(32), path_hash: "2".repeat(32), path: "src/sso.ts", text: `claim ${ACT_CANARY}` },
+    { session_key: kSA.key, kind: "edit", at: sigAt, repo_id: "a".repeat(32), path_hash: "3".repeat(32), path: "src/login.ts" },
+    { session_key: kSA.key, kind: "edit", at: sigAt, repo_id: "a".repeat(32), path_hash: "4".repeat(32) },
+    { session_key: kSA.key, kind: "commit", at: sigAt, repo_id: "a".repeat(32), text: `Commit subject ${ACT_CANARY}` },
+    { session_key: kSA.key, kind: "task", at: sigAt, repo_id: "a".repeat(32), text: `Task label ${ACT_CANARY}` },
+  ]);
   check("activity setup: two sessions bound to the goal now (Claude Code with usage 30 minutes ago, Codex with usage 3 hours ago), one bound 20 to 15 days ago, and work signals", !!GW?.id && kSA.accepted === 1 && kSB.accepted === 1 && kSC.accepted === 1 && sig.json?.accepted === 7, `${kSA.accepted} ${kSB.accepted} ${kSC.accepted} ${sig.text}`);
   const actOf = (u, g = GW.id) => ka(u, "GET", `/goals/${g}/activity`);
   const av = {};
@@ -6924,7 +7073,7 @@ try {
   );
   check(
     "goal activity: the detail (top files from work signals, path-hash-only files counted as hidden, the reader's own sessions) is for the goal's team and workspace owners; a member of another team and a person in no team see counts only (detail null)",
-    JSON.stringify(a0.detail?.files) === JSON.stringify(["src/sso.ts", "src/login.ts"]) && a0.detail.files_hidden === 1 && a0.detail.mine.length === 1 && a0.detail.mine[0].session_key === kSB.key && a0.detail.mine[0].harness === "codex" &&
+    JSON.stringify(a0.detail?.files) === JSON.stringify(["src/sso.ts", "src/login.ts"]) && a0.detail.files_hidden === 1 && a0.detail.file_count === 3 && a0.detail.mine.length === 1 && a0.detail.mine[0].session_key === kSB.key && a0.detail.mine[0].harness === "codex" &&
       av.KL.json?.detail?.mine.length === 1 && av.KL.json.detail.mine[0].session_key === kSA.key && av.KO.json?.detail?.mine.length === 0 && av.KO.json.detail.files.length === 2 &&
       av.KR.status === 200 && av.KR.json.sessions === 2 && av.KR.json.detail === null && av.KN.json?.detail === null && av.KV.json?.detail?.files?.length === 2,
     `${JSON.stringify(a0.detail)} ${JSON.stringify(av.KL.json?.detail)} ${av.KR.text} ${av.KN.text}`,
@@ -7657,7 +7806,7 @@ try {
         const noWrite = (await read(cr1.id)).json;
         check(
           "ui (Chrome, decide): Review this decision moves focus to the confirmation heading, shows the condition and that Align re-reads before sending; Back keeps what was typed; nothing is sent before Confirm",
-          fC.tag === "H4" && /^Accept if…: Cut checkout latency/.test(fC.text) && conf.includes(COND) && /Align reads the request again before sending/.test(conf) && kept[0] === COND && noWrite?.revision === 1 && noWrite.state === "pending",
+          fC.tag === "H3" && /^Accept if…: Cut checkout latency/.test(fC.text) && conf.includes(COND) && /Align reads the request again before sending/.test(conf) && kept[0] === COND && noWrite?.revision === 1 && noWrite.state === "pending",
           `${JSON.stringify(fC)} ${conf.slice(0, 700)} ${JSON.stringify(kept)}`,
         );
         await press(po, cr1.id, "Review this decision");
@@ -8147,9 +8296,9 @@ try {
     const views = { QO: await list(QO), QM: await list(QM), QX: await list(QX), QV: await list(QV) };
     const rpOf = (v) => v.json?.requests?.find((r) => r.id === rp.json?.request?.id);
     check(
-      "requests list: anyone who reads the goal reads it, newest first; the workspace owner sees every session's row and can send; the sessions' owner sees their own rows (with titles) but can't send; another member and a viewer see the counts and no rows",
+      "requests list: anyone who reads the goal reads it, newest first; the workspace owner sees every session's row and can send; the sessions' owner sees their own rows (no title is ever stored: LIM-2529) but can't send; another member and a viewer see the counts and no rows",
       Object.values(views).every((v) => v.status === 200) && views.QO.json.requests[0].id === sw.json.request.id && views.QO.json.can_send === true && rpOf(views.QO)?.sessions.length === 2 && views.QO.json.sessions.length === 1 &&
-        views.QM.json.can_send === false && views.QM.json.sessions === null && rpOf(views.QM)?.sessions.length === 2 && rpOf(views.QM).sessions.every((s) => s.mine && s.title?.startsWith("REQ-TITLE")) &&
+        views.QM.json.can_send === false && views.QM.json.sessions === null && rpOf(views.QM)?.sessions.length === 2 && rpOf(views.QM).sessions.every((s) => s.mine && s.title === null) &&
         rpOf(views.QX)?.sessions.length === 0 && rpOf(views.QX).counts.pending === 2 && rpOf(views.QV)?.sessions.length === 0 && views.QV.json.can_send === false && !views.QO.text.includes("REQ-TITLE"),
       JSON.stringify(Object.fromEntries(Object.entries(views).map(([k, v]) => [k, v.text.slice(0, 160)]))),
     );
@@ -9282,6 +9431,20 @@ try {
       `${cr.status} ${ap.status} lag=${lag} ${JSON.stringify(sM.events.slice(mark)).slice(0, 400)}`,
     );
 
+    // -- LIM-2516: asks are a live view. An ask recorded names "asks" on the owner's stream; a goal no ask names doesn't --
+    const LT = (await la(LO, "POST", "/teams", { name: "Floor team" })).json?.id;
+    const askMark = sO.events.length;
+    const askNew = await la(LM, "POST", "/asks", { team_id: LT, text: "Live: check the floor plan", source: { kind: "manual", date: "2026-11-13" } });
+    const oAsk = await sO.next((e) => e.event === "change" && e.data.views.includes("asks"), 3000, askMark);
+    const goalMark = sO.events.length;
+    const askFree = await la(LO, "POST", "/goals", { title: "A goal no ask names", visibility: "workspace" });
+    const oGoal = await sO.next((e) => e.event === "change" && e.data.views.includes("goals"), 3000, goalMark);
+    check(
+      "live (LIM-2516): asks are one of the stream's views: a member recording an ask names \"asks\" on the owner's stream (never the ask's words), and a new goal no ask names moves \"goals\" without \"asks\"",
+      !!LT && askNew.status === 201 && !!oAsk && !JSON.stringify(sO.events).includes("check the floor plan") && askFree.status === 201 && !!oGoal && !oGoal.data.views.includes("asks"),
+      `${LT} ${askNew.status} ${askNew.text?.slice(0, 160)} ${JSON.stringify(oAsk)} ${askFree.status} ${JSON.stringify(oGoal)}`,
+    );
+
     // -- another workspace's events never arrive; nor does a change the reader can't read --
     const s2 = await stream(LX, LW2);
     await s2.next((e) => e.event === "hello");
@@ -9483,6 +9646,284 @@ try {
           cr2.status === 201 && ap2.status === 200 && liveAll.every(Boolean) && !!deciding && arrivedA !== null && arrivedA < 2000 && !!drawn && !!rowBefore && seenC !== null && seenC < 2000 && rowAfter !== rowBefore && presenceB === "1 agent session is working toward this goal now (yours)",
           `${cr2.status} ${ap2.status} live=${liveAll} deciding=${!!deciding} A=${arrivedA} drawn=${!!drawn} C=${seenC} [${rowBefore?.slice(0, 80)}] -> [${rowAfter?.slice(0, 80)}] presence=${presenceB}`,
         );
+
+        // ==== live:surfaces (LIM-2516) ====
+        // The goal page, the Requests tab, the Asks tab and Home's Needs list while someone else changes the workspace.
+        // "Another window" is the API with that person's cookie: a write the page under test did not make itself.
+        // Every step waits on what the page shows or on a response, never on a fixed time. A (Lia, the owner) reads the
+        // goal page; B (Leo) his own goal's page; C (Lia) the Requests tab, the Asks tab, then Home; D is Lia's Home in
+        // a window whose stream can't be had.
+        {
+          const ok = (pr) => pr.then(() => true).catch(() => false);
+          const fine = (r) => r.status >= 200 && r.status < 300;
+          // Go to a workspace page and wait for its stream: once GET …/stream has answered 200 the server is
+          // subscribed to the workspace's writes, so a write after that reaches the page.
+          const openLive = async (pg, url) => {
+            const opened = ok(pg.waitForResponse((r) => new URL(r.url()).pathname === `/api/v2/workspaces/${LW}/stream` && r.status() === 200, { timeout: 25000 }));
+            await pg.goto(url, { waitUntil: "networkidle0" });
+            return opened;
+          };
+          const versionOf = async (g) => (await la(LO, "GET", `/goals/${g}`)).json?.goal?.version;
+          const propose = async (g, title, reason) => la(LM, "POST", `/goals/${g}/change-requests`, { base_version: await versionOf(g), changes: { title }, reason });
+          const crDo = (u, g, id, action, body = {}) => la(u, "POST", `/goals/${g}/change-requests/${id}/${action}`, body);
+          const G2 = v2.json?.id; // "Measure the live floor", Lia's, readable by the workspace
+
+          // -- the goal page: a version saved elsewhere, an untouched form, a half-typed one, a request, a hold --
+          const liveA = await openLive(pA, `${BASE}/app/w/${LW}/goals/${LG.id}`);
+          await pA.waitForSelector("#new-version input", { timeout: 15000 });
+          const formTitle = () => pA.$eval("#new-version input", (el) => el.value).catch(() => null);
+          const v0 = await versionOf(LG.id);
+          const savedA = await la(LO, "POST", `/goals/${LG.id}/versions`, { version: v0, title: "Saved in another window" });
+          const followed = await ok(pA.waitForFunction(() => document.querySelector("h1")?.textContent === "Saved in another window" && document.querySelector("#new-version input")?.value === "Saved in another window", { timeout: 8000 }));
+          const quietFollow = !(await pA.$("[data-version-behind]"));
+          const typed = " (my half-typed edit)";
+          await pA.click("#new-version input");
+          await pA.keyboard.press("End");
+          await pA.keyboard.type(typed);
+          await pA.waitForFunction((t) => document.querySelector("#new-version input")?.value.endsWith(t), { timeout: 5000 }, typed);
+          const savedB = await la(LO, "POST", `/goals/${LG.id}/versions`, { version: v0 + 1, title: "Saved again elsewhere" });
+          const behind = await ok(pA.waitForFunction(() => !!document.querySelector("[data-version-behind]") && document.querySelector("h1")?.textContent === "Saved again elsewhere", { timeout: 8000 }));
+          const kept = await formTitle();
+          const stillTyping = await pA.evaluate(() => document.activeElement === document.querySelector("#new-version input"));
+          const behindSaid = await pA.$eval("[data-version-behind] p", (el) => el.textContent.trim()).catch(() => null);
+          const saveOff = await pA.evaluate(() => [...document.querySelectorAll("#new-version button[type=submit]")].filter((b) => b.textContent.startsWith("Save version")).every((b) => b.disabled));
+          await pA.evaluate(() => document.querySelector("[data-version-behind] button")?.click());
+          const restarted = await ok(pA.waitForFunction(() => document.querySelector("#new-version input")?.value === "Saved again elsewhere" && !document.querySelector("[data-version-behind]"), { timeout: 5000 }));
+          const saveOn = await pA.evaluate(() => [...document.querySelectorAll("#new-version button[type=submit]")].some((b) => b.textContent.startsWith("Save version") && !b.disabled));
+          check(
+            "live surfaces (LIM-2516, goal page): a version saved in another window shows within moments without a reload. An untouched New version form follows it and says nothing. A half-typed one keeps its text and the cursor, says the goal is now the newer version and won't save over it (Save off), and Start again opens it on the newer version",
+            liveA && fine(savedA) && followed && quietFollow && fine(savedB) && behind && kept === `Saved in another window${typed}` && stillTyping &&
+              behindSaid === `This goal is now version ${v0 + 2}. Your edit started from version ${v0 + 1}, so Align won't save it over the newer one. Your text stays here to copy.` && saveOff && restarted && saveOn,
+            `live=${liveA} ${savedA.status} followed=${followed} quiet=${quietFollow} ${savedB.status} ${savedB.text?.slice(0, 120)} behind=${behind} kept=${kept} typing=${stillTyping} said=${behindSaid} saveOff=${saveOff} restarted=${restarted} saveOn=${saveOn}`,
+          );
+
+          const crG = await propose(LG.id, "Ship the live floor, seen on its page", "Goal page: arrive without a reload");
+          const crShown = await ok(pA.waitForSelector(`[data-cr="${crG.json?.id}"][data-cr-view="open"]`, { timeout: 8000 }));
+          const crGone = await crDo(LM, LG.id, crG.json?.id, "withdraw", { revision: 1 });
+          const crClosed = await ok(pA.waitForSelector(`[data-cr="${crG.json?.id}"][data-cr-view="record"]`, { timeout: 8000 }));
+          const liveB = await openLive(pB, `${BASE}/app/w/${LW}/goals/${LMG?.id}`);
+          await pB.waitForFunction((t) => document.querySelector("h1")?.textContent === t, { timeout: 15000 }, LMG?.title);
+          const bannerFirst = !!(await pB.$("[data-hold-banner]"));
+          const held = await la(LO, "PUT", `/goals/${LMG?.id}/hold`, { reason: "Live: held from another window" });
+          const bannerOn = await ok(pB.waitForFunction(() => document.querySelector("[data-hold-banner]")?.textContent.includes("held from another window"), { timeout: 8000 }));
+          const released = await la(LO, "DELETE", `/goals/${LMG?.id}/hold`);
+          const bannerOff = await ok(pB.waitForFunction(() => !document.querySelector("[data-hold-banner]"), { timeout: 8000 }));
+          check(
+            "live surfaces (LIM-2516, goal page): a change request sent in another window appears in the goal's list and, withdrawn there, turns into its record in place; a hold placed by the owner shows on the goal's page in its owner's window, and goes when it is released",
+            crG.status === 201 && crShown && fine(crGone) && crClosed && liveB && !bannerFirst && fine(held) && bannerOn && fine(released) && bannerOff,
+            `${crG.status} shown=${crShown} ${crGone.status} closed=${crClosed} live=${liveB} first=${bannerFirst} ${held.status} ${held.text?.slice(0, 120)} on=${bannerOn} ${released.status} off=${bannerOff}`,
+          );
+
+          // -- the Requests tab: changed elsewhere, new, two inside 8 seconds, the person's own approval, the filter --
+          const cr3 = await propose(LG.id, "Ship the live floor, desk edition", "Desk: withdrawn elsewhere");
+          const crE = await propose(G2, "Measure the live floor, with a link", "Desk: approved from the row");
+          const crEev = await la(LM, "POST", `/goals/${G2}/change-requests/${crE.json?.id}/evidence`, { kind: "doc", url: "https://docs.example.com/live-surfaces", label: "The plan" });
+          const liveC = await openLive(pC, `${BASE}/app/w/${LW}/requests`);
+          await pC.waitForSelector(`[data-row="${cr3.json?.id}"]`, { timeout: 15000 });
+          await pC.waitForSelector(`[data-row="${crE.json?.id}"]`, { timeout: 15000 });
+          const caption = () => pC.$eval("[data-desk] caption", (el) => el.textContent).catch(() => null);
+          const deskSaid = () => pC.$eval("[data-desk-fresh]", (el) => el.textContent.trim()).catch(() => null);
+          const firstMarks = await pC.$$eval("[data-desk] [data-fresh]", (els) => els.length);
+          const captionFirst = await caption();
+          // How long each row's mark showed, and every row that was ever marked.
+          await pC.evaluate(() => {
+            window.__marks = { ever: [], lasted: {} };
+            const since = new Map();
+            const scan = () => {
+              const now = new Set([...document.querySelectorAll("[data-desk] [data-row]")].filter((r) => r.querySelector("[data-fresh]")).map((r) => r.getAttribute("data-row")));
+              for (const id of now)
+                if (!since.has(id)) {
+                  since.set(id, performance.now());
+                  window.__marks.ever.push(id);
+                }
+              for (const [id, t] of since)
+                if (!now.has(id)) {
+                  window.__marks.lasted[id] = performance.now() - t;
+                  since.delete(id);
+                }
+            };
+            new MutationObserver(scan).observe(document.body, { childList: true, subtree: true });
+          });
+          const wd3 = await crDo(LM, LG.id, cr3.json?.id, "withdraw", { revision: 1 });
+          const marked3 = await ok(pC.waitForSelector(`[data-row="${cr3.json?.id}"] [data-fresh="changed"]`, { timeout: 8000 }));
+          const row3 = await pC.$eval(`[data-row="${cr3.json?.id}"]`, (el) => el.closest("tr")?.innerText ?? "").catch(() => null);
+          const said3 = await deskSaid();
+          const fade = await pC.$eval(`[data-row="${cr3.json?.id}"] [data-fresh]`, (el) => getComputedStyle(el).animationName).catch(() => null);
+          const cr4 = await propose(LG.id, "Ship the live floor, another ask", "Desk: a new one arrives");
+          const marked4 = await ok(pC.waitForSelector(`[data-row="${cr4.json?.id}"] [data-fresh="new"]`, { timeout: 8000 }));
+          const said4 = await deskSaid();
+          const captionHeld = await caption();
+          // Lia's own approval, from the row: recorded, and never marked as someone else's change.
+          const clicked = await pC.evaluate((id) => {
+            const b = [...(document.querySelector(`[data-row="${id}"]`)?.closest("tr")?.querySelectorAll("button") ?? [])].find((x) => x.textContent === "Approve only");
+            b?.click();
+            return !!b;
+          }, crE.json?.id);
+          const recorded = await ok(pC.waitForSelector(`[data-row="${crE.json?.id}"] [data-row-notice="done"]`, { timeout: 8000 }));
+          // Approved: the row no longer offers Approve only.
+          const approvedShown = await ok(pC.waitForFunction((id) => ![...(document.querySelector(`[data-row="${id}"]`)?.closest("tr")?.querySelectorAll("button") ?? [])].some((x) => /^Approv/.test(x.textContent)), { timeout: 8000 }, crE.json?.id));
+          // Until the desk's reads after that approval are done (its own, and the one its echo on the stream asks for):
+          // the open stream is the one request left.
+          await pC.waitForNetworkIdle({ idleTime: 600, concurrency: 1, timeout: 10000 }).catch(() => undefined);
+          const gone = await ok(pC.waitForFunction(() => !document.querySelector("[data-desk] [data-fresh]"), { timeout: 20000 }));
+          const marks = await pC.evaluate(() => window.__marks);
+          const about8 = (ms) => typeof ms === "number" && ms > 7000 && ms < 11000;
+          const kept3 = !!(await pC.$(`[data-row="${cr3.json?.id}"]`));
+          const pick = (label) => pC.evaluate((l) => [...document.querySelectorAll("[data-desk] [role=radio]")].find((b) => b.textContent.startsWith(l))?.click(), label);
+          await pick("All");
+          await pC.waitForFunction(() => document.querySelector("[data-desk] caption")?.textContent.includes("All"), { timeout: 5000 });
+          await pick("Waiting on me");
+          const left3 = await ok(pC.waitForFunction((gone3, here4) => !document.querySelector(`[data-row="${gone3}"]`) && !!document.querySelector(`[data-row="${here4}"]`), { timeout: 5000 }, cr3.json?.id, cr4.json?.id));
+          check(
+            "live surfaces (LIM-2516, Requests): nothing is marked on the first read. A request withdrawn in another window stays in view under Waiting on me, in its new state, marked \"Changed just now\" and said once (\"1 request changed just now.\"); a request sent meanwhile arrives marked \"New\" (\"1 new decision waits on you.\") and the filter stays put; each mark lasts about 8 seconds on its own clock; the withdrawn row leaves once the filter is changed",
+            cr3.status === 201 && liveC && firstMarks === 0 && /Waiting on me/.test(captionFirst ?? "") && fine(wd3) && marked3 && /Withdrawn/i.test(row3 ?? "") && /Changed just now/i.test(row3 ?? "") && said3 === "1 request changed just now." && fade === "al-fresh" &&
+              cr4.status === 201 && marked4 && said4 === "1 new decision waits on you." && /Waiting on me/.test(captionHeld ?? "") && gone && about8(marks?.lasted?.[cr3.json?.id]) && about8(marks?.lasted?.[cr4.json?.id]) && kept3 && left3,
+            `${cr3.status} live=${liveC} first=${firstMarks} [${captionFirst}] ${wd3.status} marked3=${marked3} row3=[${row3?.replace(/\n/g, " | ").slice(0, 200)}] said3=${said3} fade=${fade} ${cr4.status} marked4=${marked4} said4=${said4} held=[${captionHeld}] gone=${gone} marks=${JSON.stringify(marks)} kept3=${kept3} left3=${left3}`,
+          );
+          check(
+            "live surfaces (LIM-2516, Requests): a request the approver approves from its own row (Approve only) is recorded and shown approved, and is never marked as changed by someone else, though the stream reports that write too",
+            crE.status === 201 && fine(crEev) && clicked && recorded && approvedShown && Array.isArray(marks?.ever) && !marks.ever.includes(crE.json?.id),
+            `${crE.status} ${crEev.status} ${crEev.text?.slice(0, 120)} clicked=${clicked} recorded=${recorded} approved=${approvedShown} ever=${JSON.stringify(marks?.ever)}`,
+          );
+
+          // -- the Asks tab: an ask recorded elsewhere, and one accepted elsewhere under a half-written note --
+          const liveAsks = await openLive(pC, `${BASE}/app/w/${LW}/asks`);
+          await pC.waitForSelector(`[data-ask="${askNew.json?.id}"]`, { timeout: 15000 });
+          const askLive = await la(LM, "POST", "/asks", { team_id: LT, text: "Live: the asks tab hears this", source: { kind: "manual", date: "2026-11-13" } });
+          const askCard = `[data-ask="${askLive.json?.id}"]`;
+          const askSeen = await ok(pC.waitForSelector(askCard, { timeout: 8000 }));
+          await pC.evaluate((sel) => [...document.querySelectorAll(`${sel} button`)].find((b) => b.textContent === "Came up again")?.click(), askCard);
+          const noteOpen = await ok(pC.waitForSelector(`${askCard} textarea`, { timeout: 5000 }));
+          const note = "It came up again at the floor review";
+          if (noteOpen) await pC.type(`${askCard} textarea`, note);
+          const askAccepted = await la(LO, "POST", `/asks/${askLive.json?.id}/accept`, {});
+          const acceptedShown = await ok(pC.waitForFunction((sel) => /accepted/.test(document.querySelector(sel)?.textContent ?? ""), { timeout: 8000 }, askCard));
+          const noteKept = await pC.$eval(`${askCard} textarea`, (el) => el.value).catch(() => null);
+          const noteFocused = await pC.evaluate((sel) => document.activeElement === document.querySelector(`${sel} textarea`), askCard);
+          check(
+            "live surfaces (LIM-2516, Asks): an ask a member records in another window shows on the owner's open Asks tab without a reload; when it is accepted elsewhere while the owner is writing \"Came up again\" on it, the card says accepted and the half-written note and the cursor are still in its form",
+            liveAsks && askLive.status === 201 && askSeen && noteOpen && fine(askAccepted) && acceptedShown && noteKept === note && noteFocused,
+            `live=${liveAsks} ${askLive.status} seen=${askSeen} open=${noteOpen} ${askAccepted.status} ${askAccepted.text?.slice(0, 120)} accepted=${acceptedShown} kept=${noteKept} focused=${noteFocused}`,
+          );
+
+          // Leo then withdraws that ask while Lia is still writing: it leaves "Waiting on you" for "Others" and takes no
+          // more notes, and her words must not go with it.
+          const askCardNow = () =>
+            pC.evaluate((sel) => {
+              const card = document.querySelector(sel);
+              const box = card?.querySelector("textarea");
+              const button = (t) => [...(card?.querySelectorAll("button") ?? [])].find((b) => b.textContent === t);
+              return {
+                section: card?.closest("section")?.querySelector("h2")?.textContent ?? null,
+                note: box?.value ?? null, editable: !!box && !box.disabled && !box.readOnly, typing: !!box && document.activeElement === box,
+                said: card?.querySelector("[data-mention-form] [role=status]")?.textContent ?? null,
+                saveOff: button("Save")?.disabled ?? null, discard: !!button("Discard this note"), again: !!button("Came up again"), focus: document.activeElement === card,
+              };
+            }, askCard);
+          const press = (label) => pC.evaluate((sel, t) => [...document.querySelectorAll(`${sel} button`)].find((b) => b.textContent === t)?.click(), askCard, label);
+          await pC.evaluate((sel) => [...document.querySelectorAll(`${sel} [data-mention-form] input`)].at(-1).focus(), askCard);
+          await pC.keyboard.type("Floor review");
+          await pC.focus(`${askCard} textarea`);
+          const beforeClose = await askCardNow();
+          const askWithdrawn = await la(LM, "POST", `/asks/${askLive.json?.id}/withdraw`, {});
+          const closedShown = await ok(pC.waitForSelector(`${askCard} [data-mention-form="closed"]`, { timeout: 8000 }));
+          await pC.keyboard.press("End");
+          await pC.keyboard.type(", twice");
+          const closed = await askCardNow();
+          await press("Discard this note");
+          const discarded = await ok(pC.waitForFunction((sel) => !document.querySelector(`${sel} [data-mention-form]`), { timeout: 5000 }, askCard));
+          const afterDiscard = await askCardNow();
+          const askMentions = (await la(LO, "GET", "/asks")).json?.asks?.find((x) => x.id === askLive.json?.id)?.mentions?.length;
+          check(
+            "live surfaces (LIM-2516, Asks): when the person who recorded an ask withdraws it while the owner is writing \"Came up again\" on it, the form stays where it was with the words and the cursor in it, still editable to copy; it says who withdrew the ask and that the note won't be recorded, Save is off, and Discard this note closes it, records nothing and leaves the keyboard on the ask",
+            beforeClose.saveOff === false && beforeClose.said === "" && beforeClose.section === "Waiting on you" && fine(askWithdrawn) && closedShown &&
+              closed.note === `${note}, twice` && closed.editable && closed.typing && closed.section === "Waiting on you" && closed.saveOff === true && closed.discard && !closed.again &&
+              closed.said === `This ask was withdrawn by ${LM.name}, so Align won't record this note. Your text stays here to copy.` &&
+              discarded && afterDiscard.section === "Others" && afterDiscard.focus && askMentions === 0,
+            `${JSON.stringify(beforeClose)} ${askWithdrawn.status} ${JSON.stringify(closed)} discarded=${discarded} ${JSON.stringify(afterDiscard)} mentions=${askMentions}`,
+          );
+          // An ask closed and opened again while the note waits: the same words can be saved after all.
+          const askBack = await la(LM, "POST", "/asks", { team_id: LT, text: "Live: closed, then opened again", source: { kind: "manual", date: "2026-11-13" } });
+          const backCard = `[data-ask="${askBack.json?.id}"]`;
+          await pC.waitForSelector(backCard, { timeout: 8000 });
+          await pC.evaluate((sel) => [...document.querySelectorAll(`${sel} button`)].find((b) => b.textContent === "Came up again")?.click(), backCard);
+          await pC.type(`${backCard} textarea`, note);
+          await pC.evaluate((sel) => [...document.querySelectorAll(`${sel} [data-mention-form] input`)].at(-1).focus(), backCard);
+          await pC.keyboard.type("Floor review");
+          const declinedAsk = await la(LO, "POST", `/asks/${askBack.json?.id}/decline`, {});
+          const backClosed = await ok(pC.waitForSelector(`${backCard} [data-mention-form="closed"]`, { timeout: 8000 }));
+          const backSaid = await pC.$eval(`${backCard} [data-mention-form] [role=status]`, (el) => el.textContent).catch(() => null);
+          const reopened = await la(LO, "POST", `/asks/${askBack.json?.id}/reopen`, {});
+          const backOpen = await ok(pC.waitForSelector(`${backCard} [data-mention-form="open"]`, { timeout: 8000 }));
+          await pC.evaluate((sel) => [...document.querySelectorAll(`${sel} button`)].find((b) => b.textContent === "Save")?.click(), backCard);
+          const backSaved = await ok(pC.waitForFunction((sel) => !document.querySelector(`${sel} [data-mention-form]`) && /came up again once/.test(document.querySelector(sel)?.textContent ?? ""), { timeout: 8000 }, backCard));
+          const kept2 = (await la(LO, "GET", "/asks")).json?.asks?.find((x) => x.id === askBack.json?.id)?.mentions?.[0];
+          check(
+            "live surfaces (LIM-2516, Asks): a note held by a declined ask can be saved once the ask is opened again, with the words typed before",
+            askBack.status === 201 && fine(declinedAsk) && backClosed && backSaid === "This ask was declined by you, so Align won't record this note. Your text stays here to copy." && fine(reopened) && backOpen && backSaved && kept2?.text === note && kept2?.source_title === "Floor review",
+            `${askBack.status} ${declinedAsk.status} closed=${backClosed} said=${backSaid} ${reopened.status} open=${backOpen} saved=${backSaved} ${JSON.stringify(kept2)}`,
+          );
+
+          // -- Home: new in Needs you (reduced motion), a row that leaves while marked, and a window with no stream --
+          await pC.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+          const liveHome = await openLive(pC, `${BASE}/app/w/${LW}`);
+          await pC.waitForSelector("[data-needs] li", { timeout: 15000 });
+          // Its own context, so its own window: a second tab in C's window would put C in the background, where Chrome
+          // stops the animation frames these waits poll on.
+          const cD = await browser.createBrowserContext();
+          const pD = await cD.newPage();
+          await pD.setCookie(...asCookies(LO));
+          await pD.setViewport({ width: 1440, height: 900 });
+          await pD.setRequestInterception(true);
+          let streamsRefused = 0;
+          pD.on("request", (r) => {
+            if (new URL(r.url()).pathname.endsWith("/stream")) {
+              streamsRefused++;
+              void r.abort();
+            } else void r.continue();
+          });
+          await pD.goto(`${BASE}/app/w/${LW}`, { waitUntil: "networkidle0" });
+          await pD.waitForSelector("[data-needs] li", { timeout: 15000 });
+          // The page asks for its stream about a second after its reads go quiet: wait for that attempt to be refused.
+          const refused = await ok(pD.waitForFunction(() => document.querySelector("[data-live-status]")?.getAttribute("data-live-status") !== "connecting", { timeout: 20000 }));
+          const homeFirst = await pC.$$eval("[data-needs] [data-fresh]", (els) => els.length);
+          const cr5 = await propose(G2, "Measure the live floor, Home edition", "Home: mark me new");
+          // The request's row: the list's own row that links to its review.
+          const needRow = (id) => [...document.querySelectorAll("[data-needs] ol > li")].some((li) => li.querySelector(`a[href*=".${id}"]`));
+          const needRows = () => [...document.querySelectorAll("[data-needs] ol > li")].map((li) => `${li.querySelector("[data-fresh]")?.getAttribute("data-fresh") ?? "-"} ${li.querySelector("a")?.getAttribute("href")?.split(".").pop()?.slice(-6)} ${li.innerText.replace(/\n/g, " ").slice(0, 50)}`);
+          const tHome = Date.now();
+          const homeMarked = await ok(pC.waitForFunction((id) => !![...document.querySelectorAll("[data-needs] ol > li")].find((li) => li.querySelector(`a[href*=".${id}"]`))?.querySelector('[data-fresh="new"]'), { timeout: 15000 }, cr5.json?.id));
+          const homeMs = Date.now() - tHome;
+          const homeRows = await pC.evaluate(needRows);
+          const homeSaid = await pC.$eval("[data-needs-fresh]", (el) => el.textContent.trim()).catch(() => null);
+          const still = await pC.$eval("[data-needs] [data-fresh]", (el) => getComputedStyle(el).animationName).catch(() => null);
+          // The window with no stream hasn't heard; it reads when the person comes back to it, and marks nothing.
+          const offBefore = await pD.evaluate(needRow, cr5.json?.id);
+          await pD.evaluate(() => window.dispatchEvent(new Event("focus")));
+          const offSeen = await ok(pD.waitForFunction(needRow, { timeout: 8000 }, cr5.json?.id));
+          const offMarks = await pD.$$eval("[data-needs] [data-fresh]", (els) => els.length);
+          // Withdrawn while its mark still shows: the row leaves Needs you and takes the mark with it.
+          const wd5 = await crDo(LM, G2, cr5.json?.id, "withdraw", { revision: 1 });
+          const tLeft = Date.now();
+          const left5 = await ok(pC.waitForFunction((id) => ![...document.querySelectorAll("[data-needs] ol > li")].some((li) => li.querySelector(`a[href*=".${id}"]`)), { timeout: 15000 }, cr5.json?.id));
+          const leftMs = Date.now() - tLeft;
+          const leftRows = await pC.evaluate(needRows);
+          const strays = await pC.$$eval("[data-needs] [data-fresh]", (els) => els.length);
+          const heading = await pC.$eval("h1", (el) => el.textContent).catch(() => null);
+          await pD.close();
+          await pC.emulateMediaFeatures([]);
+          check(
+            "live surfaces (LIM-2516, Home): nothing is marked on the first read; a change request sent in another window arrives in Needs you marked \"New\" and the list says \"1 new thing needs you.\"; with reduced motion the mark shows without its fade; withdrawn while still marked, the row leaves and no mark is left behind",
+            liveHome && homeFirst === 0 && cr5.status === 201 && homeMarked && homeSaid === "1 new thing needs you." && still === "none" && fine(wd5) && left5 && strays === 0 && /need/.test(heading ?? ""),
+            `live=${liveHome} first=${homeFirst} ${cr5.status} ${cr5.json?.id?.slice(-6)} marked=${homeMarked} in ${homeMs}ms rows=${JSON.stringify(homeRows)} said=${homeSaid} anim=${still} ${wd5.status} left=${left5} in ${leftMs}ms rows=${JSON.stringify(leftRows)} strays=${strays} h1=${heading}`,
+          );
+          check(
+            "live surfaces (LIM-2516, Home with no stream): a window whose stream is refused keeps working as before: it doesn't hear of the new request, reads it when the person comes back to the window, and marks nothing",
+            refused && streamsRefused > 0 && offBefore === false && offSeen && offMarks === 0,
+            `refused=${refused} streams=${streamsRefused} before=${offBefore} seen=${offSeen} marks=${offMarks}`,
+          );
+        }
+        // ==== end live:surfaces ====
       } finally {
         await browser.close();
       }
@@ -15598,6 +16039,40 @@ try {
         `${landingRes?.status()} ${errors.join(" | ")}`,
       );
 
+      // Tabs by keyboard: one tab stop per set; the arrow keys, Home and End move and select, wrapping at the ends, and
+      // the panel is named by its tab. The public site (site/) carries the same preview and an install switcher.
+      const tabKeys = async (list) => {
+        const now = () =>
+          page.evaluate((sel) => {
+            const tabs = [...document.querySelectorAll(`${sel} [role=tab]`)];
+            const at = tabs.findIndex((t) => t.getAttribute("aria-selected") === "true");
+            const panel = document.getElementById(tabs[at]?.getAttribute("aria-controls") ?? "");
+            return { at, focus: tabs.indexOf(document.activeElement), stops: tabs.filter((t) => t.tabIndex === 0).length, panel: panel?.getAttribute("role") === "tabpanel" && panel.getAttribute("aria-labelledby") === tabs[at].id && panel.getClientRects().length > 0 };
+          }, list);
+        await page.focus(`${list} [role=tab][aria-selected=true]`);
+        const seen = [await now()];
+        for (const key of ["ArrowRight", "ArrowRight", "ArrowRight", "ArrowLeft", "Home", "End"]) {
+          await page.keyboard.press(key);
+          seen.push(await now());
+        }
+        return { ok: seen.map((x) => x.at).join() === "0,1,2,0,2,0,2" && seen.every((x) => x.focus === x.at && x.stops === 1 && x.panel), seen: JSON.stringify(seen) };
+      };
+      const landingTabs = await tabKeys("[data-landing-demo] [role=tablist]");
+      await page.focus("[data-demo-tab=inbox]");
+      await page.keyboard.press("Home");
+      const pressDemo = (action) => page.click(`[data-demo-action=${action}]`);
+      await pressDemo("approve");
+      const demoSaid = await page.$eval("[data-demo-said]", (el) => el.textContent);
+      await pressDemo("next-launch");
+      const demoFocus = await page.evaluate(() => document.activeElement?.getAttribute("data-demo-tab"));
+      await page.goto(pathToFileURL(path.join(ROOT, "site/index.html")).href, { waitUntil: "domcontentloaded" });
+      const siteTabs = [await tabKeys(".install-tabs"), await tabKeys(".step-tabs")];
+      check(
+        "tabs (Chrome): on the landing preview, the public site's preview and its install switcher, the arrow keys, Home and End move between tabs and select them, with one tab stop per set and a panel named by its tab; the landing preview says a decision to a screen reader, and its Next button leaves the keyboard on the step it opens",
+        landingTabs.ok && siteTabs.every((t) => t.ok) && demoSaid === "Approved rev 1 by you (not launched)" && demoFocus === "launch",
+        `${landingTabs.seen} ${siteTabs.map((t) => t.seen).join(" ")} said=${demoSaid} focus=${demoFocus}`,
+      );
+
       const handoffRes = await page.goto(`${BASE}/app/h/nonexistent-token`, { waitUntil: "networkidle0" });
       await page.waitForFunction(() => document.body.innerText.includes("This handoff link is not valid"), { timeout: 10000 });
       const handoffText = await page.evaluate(() => document.body.innerText);
@@ -15616,6 +16091,29 @@ try {
         inboxRes?.status() === 200 && inboxText.includes("Teammate inbox") && errors.length === 0,
         `${inboxRes?.status()} ${errors.join(" | ")}`,
       );
+
+      const lostRes = await page.goto(`${BASE}/setup`, { waitUntil: "networkidle0" });
+      const lost = await page.evaluate(() => ({ title: document.title, h1: [...document.querySelectorAll("h1")].filter((e) => e.getClientRects().length).map((e) => e.textContent).join(), back: !!document.querySelector('main a[href="/app"]') }));
+      check(
+        "not found (Chrome): an address with no page answers 404 and says \"Page not found\" in the app's own page, with a link to the person's workspaces",
+        lostRes?.status() === 404 && lost.title === "Page not found · Align" && lost.h1 === "Page not found" && lost.back,
+        `${lostRes?.status()} ${JSON.stringify(lost)}`,
+      );
+
+      // Every page names itself in the browser's title: fixed words, never "Align" alone, and never a goal, person or
+      // workspace name (titles land in browser history and on shared screens).
+      const titled = (await call("U1", "GET", `/api/v2/workspaces/${A}/goals`, { cookie: U1.cookie })).json?.goals?.[0];
+      const titles = {};
+      for (const p of ["/", "/trust", "/privacy", "/app", "/app/account", "/app/devices", "/app/device", "/app/inbox", "/app/request-access", "/app/h/nonexistent-token", ...["", "/goals", `/goals/${titled?.id}`, "/requests", "/alignments", "/asks", "/sessions", "/sessions/excerpts", "/apps", "/people", "/spend", "/record", "/dependencies", "/work"].map((t) => `/app/w/${A}${t}`)]) {
+        await page.goto(`${BASE}${p}`, { waitUntil: "domcontentloaded" });
+        titles[p] = await page.title();
+      }
+      const named = Object.entries(titles);
+      check(
+        "page titles (Chrome): every page's title says which page it is (\"Goals · Align\"), no two workspace pages share one, and none names a goal",
+        named.every(([p, t]) => (p === "/" ? /^Align · ./.test(t) : /^.+ · Align$/.test(t))) && new Set(named.filter(([p]) => p.startsWith("/app/w/")).map(([, t]) => t)).size === 14 && !!titled?.title && !named.some(([, t]) => t.includes(titled.title)),
+        `${titled?.title} ${JSON.stringify(titles)}`,
+      );
     } finally {
       await browser.close();
     }
@@ -15627,6 +16125,172 @@ try {
   check(`canary: the private goal's text appears in none of ${seen.filter((s) => s.who !== "U2").length} responses to anyone but its owner (workspace owner included); its owner sees it`, leaks.length === 0 && ownerSaw, leaks.map((l) => `${l.who} ${l.p}`).join(" | "));
   await stopServer();
   oauthStub.close();
+
+  // ======== phase release: the transfer release switch (LIM-2529), Mode L ========
+  // specs/align/transfer-authorization.md "Released only when switched on". One fresh data directory, two servers on
+  // it. The first lists every capability in ALIGN_TRANSFER_CAPABILITIES and each request above metadata succeeds. The
+  // second lists none: the same device sends the same requests, each is refused, nothing is stored, and metadata,
+  // deletion and every "off" still work. Paired this way, a refusal can't pass because the request was wrong anyway.
+  const relDir = path.join(tmpRoot, "release");
+  const relEnv = { ALIGN_DATA_DIR: relDir, ALIGN_TEST_IDP: "1" };
+  await mustStart({ ...relEnv, ALIGN_TRANSFER_CAPABILITIES: ALL_TRANSFERS });
+  dbFile = path.join(relDir, "v2", "align.sqlite");
+  try {
+    const RO = await signUp("RO", "Rae Owner", "rae.owner@release.example.test");
+    const RM = await signUp("RM", "Rio Member", "rio.member@release.example.test");
+    const RW = (await call("RO", "POST", "/api/v2/workspaces", { cookie: RO.cookie, body: { name: "Release switch" } })).json?.id;
+    const rw = (u, method, p, body) => call(u.who, method, `/api/v2/workspaces/${RW}${p}`, { cookie: u.cookie, ...(body !== undefined ? { body } : {}) });
+    const invited = await rw(RO, "POST", "/invites", { email: RM.email, role: "member" });
+    await call("RM", "POST", `/api/v2/invites/${invited.json?.token}/accept`, { cookie: RM.cookie, body: {} });
+    const RG = (await rw(RO, "POST", "/goals", { title: "Release switch goal", visibility: "workspace",
+      limits: [{ type: "out_of_scope", text: "Leave billing alone.", path_anchors: ["services/billing/**"],
+        example_crossing: "I will alter the invoice route.", example_within: "I will leave the invoice route alone." }] })).json;
+    await rw(RO, "PATCH", "/data-sharing", { decision_service_url: "https://decision.example.test/v1/systemone" });
+    const RD = kDevice(RO, RW);
+    const rs = await kShare(RD, "claude-code", "release-a", 1, [[RG?.id, 1]], [[1, 0.5]], RW);
+    const dev = (method, url, body, headers) =>
+      call(RD.who, method, url, { bearer: RD.access, ...(body !== undefined ? { body } : {}), ...(headers ? { headers } : {}) });
+    const sess = `/api/v2/workspaces/${RW}/sessions/${rs.key}`;
+    const consent = (body) => dev("PUT", "/api/v2/devices/self/data-sharing", body);
+    const choose = (choice) => chooseSharing(RO, RD, choice, true);
+
+    // One request per capability, sent identically to both servers.
+    const item = (hash, named) => ({ session_key: rs.key, kind: "edit", at: new Date().toISOString(), repo_id: "a".repeat(32),
+      path_hash: hash.repeat(32), path: named ? "src/release/switch.ts" : null, epoch_id: rs.epoch });
+    // A write above metadata asks for its grant first, then goes out with whatever it was given: with nothing released
+    // that is none, and the server has to refuse the write itself.
+    const asked = [];
+    const withGrant = async (capability, url, body, headers = {}) => {
+      const grant = await askGrant(RD, RW, capability, rs.key, capability === "excerpt" ? null : rs.epoch, body);
+      asked.push(grant);
+      return dev("POST", url, body, { ...headers, ...grantHeader(grant) });
+    };
+    const activityUrl = `/api/v2/workspaces/${RW}/activity`;
+    const activity = (items) => dev("POST", activityUrl, { items, work_signals_version: 2 });
+    const namedActivity = (items) => withGrant("activity_names", activityUrl, { items, work_signals_version: 2 });
+    const namesOn = () => signalsOn(RO, RW, rs.key);
+    const namesByToken = () => dev("PUT", `${sess}/work-signals`, { enabled: true });
+    const findingStatus = () => dev("GET", `${sess}/analysis?status=1&epoch=${rs.epoch}`);
+    const findingDispatch = () => dev("GET", `${sess}/analysis?phase=dispatch&epoch=${rs.epoch}`);
+    const sendFinding = (id) => withGrant("finding", `${sess}/analysis`, { id: id.repeat(32), epoch_id: rs.epoch, goal_version: 1,
+      limit_id: RG?.limits?.[0]?.id, evidence: "example", digest: "f".repeat(32), turn_started_at: new Date().toISOString() });
+    const excerptRoster = () => dev("GET", `${sess}/excerpts`);
+    const excerptDispatch = () => dev("GET", `${sess}/excerpts?phase=dispatch`);
+    const sendExcerpt = () => withGrant("excerpt", `${sess}/excerpts`, { id: `ex_${randomBytes(16).toString("hex")}`,
+      text: "RELEASE-SWITCH-EXCERPT the invoice route stays as it is", purpose: "Review the invoice decision", readers: [RM.id], hours: 1 },
+    { "if-match": '"1"' });
+    const modelDispatch = () => dev("POST", `${sess}/model-check?epoch=${rs.epoch}&phase=dispatch`);
+    const suggestionDispatch = () => dev("GET", `/api/v2/workspaces/${RW}/data-sharing?for=model-suggestion&recipient=workspace&phase=dispatch`);
+    const stored = () => withDb((d) => ({
+      findings: d.prepare("SELECT COUNT(*) AS n FROM v2_analysis_findings WHERE ws_id = ?").get(RW).n,
+      names: d.prepare("SELECT COUNT(*) AS n FROM v2_activity WHERE ws_id = ? AND (path IS NOT NULL OR text IS NOT NULL)").get(RW).n,
+      hashes: d.prepare("SELECT COUNT(*) AS n FROM v2_activity WHERE ws_id = ? AND path IS NULL AND text IS NULL").get(RW).n,
+      excerpts: d.prepare("SELECT COUNT(*) AS n FROM v2_session_excerpts WHERE ws_id = ?").get(RW).n,
+      grants: d.prepare("SELECT COUNT(*) AS n FROM v2_transfer_grants WHERE ws_id = ?").get(RW).n,
+    }));
+    const notReleased = (r) => r.status === 403 && r.json?.error === "capability_not_released";
+    const said = (...rs) => rs.map((r) => `${r.status} ${r.text.slice(0, 160)}`).join(" | ");
+
+    // -- every capability listed: each request is accepted --
+    const onNames = await namesOn();
+    const onNamed = await namedActivity([item("b", true)]);
+    const tokenNames = await namesByToken();
+    const tokenResults = await consent({ enabled: true });
+    const onResults = await choose("results");
+    await sleep(20); // a finding's turn must start after the consent
+    const onStatus = await findingStatus();
+    const onDispatch = await findingDispatch();
+    const onFinding = await sendFinding("c");
+    const tokenExcerpts = await consent({ tier: 4, enabled: true, revision: 1 });
+    const onExcerpts = await choose("excerpts");
+    const onRoster = await excerptRoster();
+    const onExcerptDispatch = await excerptDispatch();
+    const onExcerpt = await sendExcerpt();
+    const onModel = await modelDispatch();
+    const onSuggestion = await suggestionDispatch();
+    const before = stored();
+    check("release switch, every capability listed: a device token still can't turn any of them on (403 consent_requires_person); each write got its own grant",
+      [tokenNames, tokenResults, tokenExcerpts].every((r) => r.status === 403 && r.json?.error === "consent_requires_person") && asked.length === 3 && asked.every((g) => g.status === 201),
+      said(tokenNames, tokenResults, tokenExcerpts, ...asked));
+    check("release switch, every capability listed: a session turns file names on and a named activity item is stored",
+      onNames.status === 200 && onNames.json?.enabled === true && onNamed.json?.accepted === 1 && onNamed.json?.refused?.length === 0 && before.names === 1,
+      `${said(onNames, onNamed)} ${JSON.stringify(before)}`);
+    check("release switch, every capability listed: a finding's status and write are served, and the older send-permission read answers 200 with the status alone",
+      onResults.status === 200 && onStatus.json?.enabled === true && onDispatch.status === 200 && onDispatch.json?.enabled === true && onDispatch.json?.send_for_ms === undefined && onFinding.status === 200 && before.findings === 1,
+      `${said(onResults, onStatus, onDispatch, onFinding)} ${JSON.stringify(before)}`);
+    check("release switch, every capability listed: an excerpt's roster and write are served, and the older send-permission read answers 200 with the roster alone",
+      onExcerpts.status === 200 && onRoster.json?.enabled === true && onExcerptDispatch.status === 200 && onExcerptDispatch.json?.enabled === true && onExcerptDispatch.json?.send_for_ms === undefined && onExcerpt.status === 200 && before.excerpts === 1,
+      `${said(onExcerpts, onRoster, onExcerptDispatch, onExcerpt)} ${JSON.stringify(before)}`);
+    check("release switch, every capability listed: a model limit check and a goal suggestion still get no send permission until their author can decide (403 author_decision_required)",
+      [onModel, onSuggestion].every((r) => r.status === 403 && r.json?.error === "author_decision_required" && r.json?.revision === undefined),
+      `${said(onModel, onSuggestion)} ${JSON.stringify(before)}`);
+
+    // -- the same data, a server that lists nothing --
+    await stopServer();
+    await mustStart(relEnv);
+    asked.length = 0;
+    const offNames = await namesOn();
+    const offTokenNames = await namesByToken();
+    const offNamed = await namedActivity([item("d", true)]);
+    const offHashes = await activity([item("e", false)]);
+    const offStatus = await findingStatus();
+    const offDispatch = await findingDispatch();
+    const offResults = await choose("results");
+    const offFinding = await sendFinding("d");
+    const offRoster = await excerptRoster();
+    const offExcerptDispatch = await excerptDispatch();
+    const offExcerpt = await sendExcerpt();
+    const offModel = await modelDispatch();
+    const offSuggestion = await suggestionDispatch();
+    const after = stored();
+    check("release switch, nothing listed: turning file names on is refused (403 capability_not_released); a named item is refused as work_signals_off and not stored; the same item as hashes only is stored; the name stored before is cleared at the start, and its item stays as a hash",
+      notReleased(offNames) && offTokenNames.status === 403 && offNamed.status === 200 && offNamed.json?.accepted === 0 && offNamed.json?.refused?.[0]?.reason === "work_signals_off"
+        && offHashes.json?.accepted === 1 && after.names === 0 && after.hashes === before.hashes + before.names + 1,
+      `${said(offNames, offNamed, offHashes)} ${JSON.stringify({ before, after })}`);
+    check("release switch, nothing listed: a finding's status reads off, and its send permission and its write are refused (403 capability_not_released); no finding is stored",
+      offStatus.status === 200 && offStatus.json?.enabled === false && notReleased(offDispatch) && notReleased(offFinding) && after.findings === before.findings,
+      `${said(offStatus, offDispatch, offFinding)} ${JSON.stringify({ before, after })}`);
+    check("release switch, nothing listed: the excerpt roster reads off with no readers, and its send permission and its write are refused (403 capability_not_released); no excerpt is stored",
+      offRoster.status === 200 && offRoster.json?.enabled === false && offRoster.json?.readers?.length === 0 && notReleased(offExcerptDispatch) && notReleased(offExcerpt)
+        && !offExcerpt.text.includes("RELEASE-SWITCH-EXCERPT") && after.excerpts === before.excerpts,
+      `${said(offRoster, offExcerptDispatch, offExcerpt)} ${JSON.stringify({ before, after })}`);
+    check("release switch, nothing listed: a model limit check gets no send permission (403 capability_not_released)", notReleased(offModel), said(offModel));
+    check("LIM-2529: with ALIGN_TRANSFER_CAPABILITIES unset, a vendor suggestion is not released (403 capability_not_released)", notReleased(offSuggestion), said(offSuggestion));
+    check("release switch, nothing listed: no grant is given for any kind (403 capability_not_released, no grant row), and a person can't turn one on in the browser either",
+      asked.length === 3 && asked.every(notReleased) && notReleased(offResults) && after.grants <= before.grants, `${said(...asked, offResults)} ${JSON.stringify({ before, after })}`);
+
+    // -- what must keep working on a server that has released nothing: metadata, deletion and every "off" --
+    const offShare = await kShare(RD, "claude-code", "release-b", 1, [[RG?.id, 1]], [[1, 0.5]], RW);
+    const namesOff = await dev("PUT", `${sess}/work-signals`, { enabled: false });
+    const resultsOff = await consent({ enabled: false });
+    const excerptsOff = await consent({ tier: 4, enabled: false, revision: 2 });
+    const ownExcerpt = await rw(RO, "GET", `/excerpts/${onExcerpt.json?.id}`);
+    const revoked = await rw(RO, "DELETE", `/excerpts/${onExcerpt.json?.id}`);
+    const deleted = await dev("DELETE", `${sess}/analysis`);
+    const stopped = await rw(RO, "POST", `/sessions/${rs.key}/stop-sharing`, {});
+    const unpaired = await call("RO", "DELETE", `/api/v2/devices/${RD.id}`, { cookie: RO.cookie });
+    const end = stored();
+    check("release switch, nothing listed: metadata is still shared (a new session, its goal binding and its usage row)", offShare.accepted === 1, JSON.stringify(offShare));
+    check("release switch, nothing listed: every sharing choice can still be turned off (file names for a session, findings and excerpts for a device)",
+      namesOff.status === 200 && namesOff.json?.enabled === false && resultsOff.status === 200 && resultsOff.json?.enabled === false
+        && excerptsOff.status === 200 && excerptsOff.json?.enabled === false,
+      said(namesOff, resultsOff, excerptsOff));
+    check("release switch, nothing listed: what was shared before can still be read by its sharer and taken back (the excerpt is revoked, the findings are deleted)",
+      ownExcerpt.status === 200 && ownExcerpt.text.includes("RELEASE-SWITCH-EXCERPT") && revoked.status === 204 && deleted.status === 204
+        && end.findings === 0 && end.excerpts === 0,
+      `${said(ownExcerpt, revoked, deleted)} ${JSON.stringify(end)}`);
+    check("release switch, nothing listed: a person can still stop sharing a session and revoke the device",
+      stopped.status >= 200 && stopped.status < 300 && unpaired.status === 204, said(stopped, unpaired));
+
+    // -- the setting itself --
+    await stopServer();
+    const typo = await startServer({ ...relEnv, ALIGN_TRANSFER_CAPABILITIES: "finding, findings" });
+    check("release switch: a server refuses to start with a capability name it doesn't know (a misspelt name would otherwise read as switched on)",
+      !typo.started && typo.stderr().includes("ALIGN_TRANSFER_CAPABILITIES names findings"), typo.started ? "it started" : typo.stderr().slice(-300));
+  } catch (e) {
+    check("release switch: setup and requests", false, e.stack ?? String(e));
+  }
+  await stopServer();
 
   // ======== phase retention: account deletion, workspace soft delete and restore, and the retention job ========
   // Mode L with the test IdP on a fresh data directory. The job runs as the operator runs it, node scripts/retention.mjs
@@ -16577,7 +17241,7 @@ try {
       device_paired: ["workspaces"], first_session_captured: ["harness"], member_first_session_captured: ["harness"], first_session_bound: ["harness", "authority"], second_member_joined: [],
       first_change_request: [], first_approval: [], first_directive: ["kind"], first_mcp_read: ["client"], loi_sent: ["note_ref"], loi_signed: ["note_ref", "verified_original"],
       first_ask: [], first_limit: [], value_card_viewed: [], value_reported: ["estimate"], follow_up_clicked: [], first_request: ["type"], first_hold: [], first_launch: [],
-      first_expectation: [], outcome_reported: ["outcome"], first_reading: [], first_precedent_shown: [], measure_source_reading: ["source"], goal_list_reviewed: [],
+      first_expectation: [], outcome_reported: ["outcome"], first_reading: [], first_precedent_shown: [], measure_source_reading: ["source"], goal_list_reviewed: [], agent_question_rate_limited: ["count"],
     };
     const offList = q("SELECT name, props FROM v2_events").filter((r) => !ALLOWED[r.name] || Object.keys(JSON.parse(r.props)).some((k) => !ALLOWED[r.name].includes(k)));
     check(
@@ -16715,6 +17379,7 @@ try {
     ["an unknown ALIGN_CREATION", { ALIGN_CREATION: "invite-only" }, "ALIGN_CREATION must be codes, open or closed"],
     ["a cap that is not a positive whole number", { ALIGN_MAX_MEMBERS: "0" }, "ALIGN_MAX_MEMBERS must be a positive whole number"],
     ["a Turnstile site key without its secret key", { ALIGN_TURNSTILE_SITE_KEY: "site" }, "ALIGN_TURNSTILE_SITE_KEY and ALIGN_TURNSTILE_SECRET_KEY must be set together"],
+    ["a capability in ALIGN_TRANSFER_CAPABILITIES (LIM-2529: nothing above metadata is released when hosted)", { ALIGN_TRANSFER_CAPABILITIES: "finding" }, "ALIGN_TRANSFER_CAPABILITIES must be empty when hosted"],
     ["an http ALIGN_TURNSTILE_VERIFY_URL", { ALIGN_TURNSTILE_SITE_KEY: "site", ALIGN_TURNSTILE_SECRET_KEY: "secret", ALIGN_TURNSTILE_VERIFY_URL: "http://127.0.0.1:1/siteverify" }, "ALIGN_TURNSTILE_VERIFY_URL must be an https URL"],
   ];
   for (const [what, delta, needle] of refusals) {
@@ -17499,10 +18164,17 @@ try {
   const hostedFinding = await hosted("POST", hostedAnalysis, { headers: hostedHeaders, body: {
     ...finding, turn_started_at: new Date().toISOString(),
   } });
+  // The same three reads and writes on a local server that lists findings and one that lists nothing are pinned in
+  // phase release above, so docs/v2/WIRE.md holds for both.
+  const hostedDispatch = await hosted("GET", hostedAnalysis + "?phase=dispatch", { headers: hostedHeaders });
+  const hostedGrant = await hosted("POST", `/api/v2/workspaces/${W1id}/grants`, { headers: hostedHeaders,
+    body: { capability: "finding", session_key: sessionKey(gDev, W1id, "claude-code", "s1"), epoch_id: epochId(), digest: "0".repeat(64) } });
+  check("LIM-2529: hosted findings: a dispatch and a grant request -> 403 capability_not_released, like every other kind; the plain status read stays 200 {available: false, enabled: false}",
+    [hostedDispatch, hostedGrant].every((r) => r.status === 403 && r.json?.error === "capability_not_released"), `${hostedDispatch.text} ${hostedGrant.text}`);
   check("LIM-2526: hosted Align refuses derived-result consent and writes, and tells clients the tier is unavailable",
-    hostedConsent.status === 403 && hostedConsent.json?.error === "results_unavailable"
+    hostedConsent.status === 403 && hostedConsent.json?.error === "consent_requires_person"
       && hostedStatus.json?.enabled === false && hostedStatus.json?.available === false
-      && hostedFinding.status === 403 && hostedFinding.json?.error === "results_unavailable",
+      && hostedFinding.status === 403 && hostedFinding.json?.error === "capability_not_released",
     [hostedConsent, hostedStatus, hostedFinding].map((r) => r.text).join(" | "));
   // Retained Mode L policy fixture. No requests go to this address.
   const retainedAddress = "http://127.0.0.1:9001/v1/systemone";
@@ -17514,10 +18186,27 @@ try {
     hosted("GET", hostedSharing + "?for=model-suggestion&recipient=workspace&phase=dispatch", { headers: hostedHeaders }),
     hosted("POST", hostedAnalysis.replace(/analysis$/, "model-check?phase=dispatch&epoch=unused"), { headers: hostedHeaders }),
   ]);
-  check("Hosted mode hides a retained local HTTP recipient from both decision capabilities",
-    retainedPolicy.json?.decision_service === null && [retainedSuggestion, retainedCheck].every((response) => response.status === 200
-      && response.json?.enabled === false && !response.text.includes(retainedAddress)),
+  check("Hosted mode hides a retained local HTTP recipient from both decision capabilities, and gives neither a send permission (LIM-2529: 403 capability_not_released)",
+    retainedPolicy.json?.decision_service === null && [retainedSuggestion, retainedCheck].every((response) => response.status === 403
+      && response.json?.error === "capability_not_released" && !response.text.includes(retainedAddress)),
     [retainedPolicy, retainedSuggestion, retainedCheck].map((response) => response.text).join(" "));
+  // LIM-2529: hosted releases nothing above metadata. Findings are above.
+  const hostedSession = hostedAnalysis.replace(/\/analysis$/, "");
+  const hostedNamesOn = await hosted("PUT", `${hostedSession}/work-signals`, { headers: hostedHeaders, body: { enabled: true } });
+  const hostedNamed = await hosted("POST", `/api/v2/workspaces/${W1id}/activity`, { headers: hostedHeaders, body: { work_signals_version: 2, items: [
+    { session_key: sessionKey(gDev, W1id, "claude-code", "s1"), kind: "edit", at: new Date().toISOString(), repo_id: "a".repeat(32), path_hash: "b".repeat(32), path: "src/hosted.ts", epoch_id: epochId() },
+  ] } });
+  const hostedExcerptDispatch = await hosted("GET", `${hostedSession}/excerpts?phase=dispatch`, { headers: hostedHeaders });
+  const hostedExcerpt = await hosted("POST", `${hostedSession}/excerpts`, { headers: { ...hostedHeaders, "if-match": '"1"' }, body: {
+    id: `ex_${"a".repeat(32)}`, text: "HOSTED-EXCERPT-CANARY", purpose: "Review", readers: ["someone"], hours: 1,
+  } });
+  check("LIM-2529: hosted Align releases nothing above metadata: file names can't be turned on and a named activity item is refused; an excerpt gets no send permission and its write is refused before it is stored (403 capability_not_released)",
+    hostedNamesOn.status === 403 && hostedNamesOn.json?.error === "consent_requires_person"
+      && hostedNamed.status === 200 && hostedNamed.json?.accepted === 0 && hostedNamed.json?.refused?.[0]?.reason === "work_signals_off"
+      && [hostedExcerptDispatch, hostedExcerpt].every((r) => r.status === 403 && r.json?.error === "capability_not_released")
+      && withDb((d) => d.prepare("SELECT COUNT(*) AS n FROM v2_session_excerpts").get().n === 0
+        && d.prepare("SELECT COUNT(*) AS n FROM v2_activity WHERE path IS NOT NULL OR text IS NOT NULL").get().n === 0),
+    [hostedNamesOn, hostedNamed, hostedExcerptDispatch, hostedExcerpt].map((r) => `${r.status} ${r.text.slice(0, 120)}`).join(" | "));
   const hostedGoals = `/api/v2/workspaces/${W1id}/goals`;
   const hostedCiSource = { repository: "team/release", branch: "main", check: "Build" };
   const hostedReadingGoal = await gPost(hostedGoals, { title: "Hosted readings", measures: [
@@ -17539,7 +18228,7 @@ try {
   });
   check("LIM-2524: hosted Align accepts configured CI and command readings while refusing derived findings",
     hostedReadingGoal.status === 201 && hostedCredential.status === 201 && hostedCi.status === 201 &&
-      hostedCommand.status === 200 && hostedReading.status === 201 && hostedFinding.json?.error === "results_unavailable",
+      hostedCommand.status === 200 && hostedReading.status === 201 && hostedFinding.json?.error === "capability_not_released",
     [hostedReadingGoal, hostedCredential, hostedCi, hostedCommand, hostedReading].map((r) => r.status).join(", "));
   // -- durable limits: per-address code sends (5 an hour, hosted) and Better Auth's per-client limit survive a restart --
   const rl = [];
@@ -17593,6 +18282,5 @@ try {
   rmSync(tmpRoot, { recursive: true, force: true });
 }
 
-if (pend) console.log(`\n${pend} LIM-2529 acceptance checks pending (enforcement not built yet; ALIGN_ENFORCE_TRANSFER=1 makes them hard)`);
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

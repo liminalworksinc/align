@@ -79,8 +79,7 @@
           type="button"
           class="theme-toggle"
           data-theme-toggle
-          aria-label="Switch color theme"
-          aria-pressed="false"
+          aria-label="Obsidian theme. Switch to the light theme"
         >
           <span class="theme-dot" aria-hidden="true"></span>
           <span data-theme-label>Obsidian</span>
@@ -141,7 +140,7 @@
         </div>
 
         <!-- 1-click Install Tabs -->
-        <div class="install-card" aria-label="Install Align">
+        <div class="install-card" role="group" aria-label="Install Align">
           <div class="install-header">
             <span class="eyebrow-label">Quick install · Node.js 24+ · MIT License</span>
             <div class="install-tabs" role="tablist" aria-label="Install method">
@@ -149,7 +148,10 @@
                 type="button"
                 role="tab"
                 class="install-tab"
+                id="install-tab-homebrew"
                 aria-selected="true"
+                aria-controls="install-panel"
+                tabindex="0"
                 data-install-tab="homebrew"
               >
                 Homebrew
@@ -158,7 +160,10 @@
                 type="button"
                 role="tab"
                 class="install-tab"
+                id="install-tab-cli"
                 aria-selected="false"
+                aria-controls="install-panel"
+                tabindex="-1"
                 data-install-tab="cli"
               >
                 CLI only
@@ -167,7 +172,10 @@
                 type="button"
                 role="tab"
                 class="install-tab"
+                id="install-tab-studio"
                 aria-selected="false"
+                aria-controls="install-panel"
+                tabindex="-1"
                 data-install-tab="studio"
               >
                 Full local studio
@@ -175,17 +183,19 @@
             </div>
           </div>
 
-          <div class="install-cmd-row">
-            <div class="install-cmd-wrap">
-              <code class="install-cmd" data-install-code><span class="prompt-sigil">$</span>brew install liminalworksinc/tap/align</code>
+          <div role="tabpanel" id="install-panel" aria-labelledby="install-tab-homebrew">
+            <div class="install-cmd-row">
+              <div class="install-cmd-wrap">
+                <code class="install-cmd" data-install-code><span class="prompt-sigil">$</span>brew install liminalworksinc/tap/align</code>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" data-install-copy>
+                Copy
+              </button>
             </div>
-            <button type="button" class="btn btn-secondary btn-sm" data-install-copy>
-              Copy
-            </button>
+            <p class="install-note" data-install-note>
+              macOS Homebrew tap: installs the zero-dependency align CLI and universal Touch ID confirm helper.
+            </p>
           </div>
-          <p class="install-note" data-install-note>
-            macOS Homebrew tap: installs the zero-dependency align CLI and universal Touch ID confirm helper.
-          </p>
         </div>
       </div>
     </section>
@@ -210,7 +220,10 @@
           type="button"
           role="tab"
           class="step-tab"
+          id="demo-tab-approve"
           aria-selected="true"
+          aria-controls="demo-panel-goal"
+          tabindex="0"
           data-demo-tab="approve"
           data-completed="false"
         >
@@ -225,7 +238,10 @@
           type="button"
           role="tab"
           class="step-tab"
+          id="demo-tab-launch"
           aria-selected="false"
+          aria-controls="demo-panel-goal"
+          tabindex="-1"
           data-demo-tab="launch"
           data-completed="false"
         >
@@ -240,7 +256,10 @@
           type="button"
           role="tab"
           class="step-tab"
+          id="demo-tab-inbox"
           aria-selected="false"
+          aria-controls="demo-panel-inbox"
+          tabindex="-1"
           data-demo-tab="inbox"
           data-completed="false"
         >
@@ -253,7 +272,7 @@
       </div>
 
       <!-- Step 1 & Step 2 workspace split -->
-      <div class="demo-grid" data-pane-main>
+      <div class="demo-grid" role="tabpanel" id="demo-panel-goal" aria-labelledby="demo-tab-approve" data-pane-main>
         <!-- Left card: Proposal, budget cap, and Launch/Hold controls -->
         <div class="demo-card">
           <div class="demo-card-head">
@@ -295,7 +314,7 @@
           </div>
 
           <!-- Budget cap and spend meter -->
-          <div class="spend-meter" aria-label="Team budget and spend meter">
+          <div class="spend-meter" role="group" aria-label="Team budget and spend meter">
             <div class="spend-meter-top">
               <span class="eyebrow-label">Monthly team budget cap</span>
               <span class="pill pill-watch" data-budget-badge>80% notice · $240 / $300 UTC</span>
@@ -345,13 +364,13 @@
             </div>
           </div>
 
-          <div class="decision-strip">
+          <div class="decision-strip" role="status">
             Decision record: <strong data-decision-record>Waiting for Security lead review</strong>
           </div>
         </div>
 
         <!-- Right pane: Live agent monitor + fail-closed hook output + audit stream -->
-        <div class="demo-terminal" aria-live="polite">
+        <div class="demo-terminal">
           <div class="term-head">
             <div class="term-agent">
               <span class="dot dot-green" data-agent-dot aria-hidden="true"></span>
@@ -375,7 +394,7 @@
 
           <div class="audit-stream">
             <p class="eyebrow-label">Live audit stream</p>
-            <ul class="audit-list" data-audit-list></ul>
+            <ul class="audit-list" data-audit-list tabindex="0" aria-label="Live audit stream"></ul>
           </div>
 
           <p class="term-foot">
@@ -385,14 +404,14 @@
       </div>
 
       <!-- Step 3: Teammate Inbox & Touch ID draft-branch preview -->
-      <div class="demo-grid hidden" data-pane-inbox>
+      <div class="demo-grid hidden" role="tabpanel" id="demo-panel-inbox" aria-labelledby="demo-tab-inbox" data-pane-inbox>
         <div class="demo-card">
           <div class="demo-card-head">
             <div>
               <p class="eyebrow-label">Teammate inbox · Incoming edit request</p>
               <h3 class="demo-card-title">Add SOC 2 pen-test window check to self-serve signup route</h3>
             </div>
-            <span class="pill pill-pending" data-inbox-status>Waiting for Touch ID</span>
+            <span role="status"><span class="pill pill-pending" data-inbox-status>Waiting for Touch ID</span></span>
           </div>
 
           <div class="inset-box">
@@ -447,7 +466,7 @@
           </div>
         </div>
 
-        <div class="demo-terminal" aria-live="polite">
+        <div class="demo-terminal">
           <div class="term-head">
             <div class="term-agent">
               <span class="dot dot-blue" data-inbox-dot aria-hidden="true"></span>

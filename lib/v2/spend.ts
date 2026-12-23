@@ -89,7 +89,7 @@ export function spend(pp: PolicyPrincipal, by: SpendBy, from: string | null, to:
   const goals = new Map(all<GoalRow>("SELECT * FROM v2_goals WHERE ws_id = ?", pp.wsId).map((g) => [g.id, g]));
   const pods = new Map(all<{ id: string; name: string }>("SELECT id, name FROM v2_pods WHERE ws_id = ?", pp.wsId).map((p) => [p.id, p.name]));
   const sessions = new Map(
-    all<{ session_key: string; title: string | null; repo_alias: string | null; harness: string }>("SELECT session_key, title, repo_alias, harness FROM v2_sessions WHERE ws_id = ? AND user_id = ?", pp.wsId, pp.userId).map((s) => [s.session_key, s]),
+    all<{ session_key: string; repo_alias: string | null; harness: string }>("SELECT session_key, repo_alias, harness FROM v2_sessions WHERE ws_id = ? AND user_id = ?", pp.wsId, pp.userId).map((s) => [s.session_key, s]),
   );
 
   const total = emptySums();
@@ -116,7 +116,7 @@ export function spend(pp: PolicyPrincipal, by: SpendBy, from: string | null, to:
         continue;
       }
       const mine = r.session_owner === pp.userId ? sessions.get(r.session_key) : undefined;
-      if (mine) add(bucket(`session:${r.session_key}`, "session", mine.title || mine.repo_alias || `${mine.harness} session`, { session_key: r.session_key }), r);
+      if (mine) add(bucket(`session:${r.session_key}`, "session", mine.repo_alias || `${mine.harness} session`, { session_key: r.session_key }), r);
       else add(bucket("others", "others", "Other people's sessions"), r);
       continue;
     }

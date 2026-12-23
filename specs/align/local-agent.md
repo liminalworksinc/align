@@ -166,10 +166,10 @@ the supervisor records only the path of the paired agent's home and reads the si
 
 | Command | Does |
 | --- | --- |
-| `align on [--provider <openai\|anthropic\|openai-compatible>] [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]` | Sets up and turns on BYOK provider, approval key, zero-Docker `patch_worktree` or sealed-container sandbox, and Teammate Inbox |
+| `align on [--provider <openai\|anthropic\|openai-compatible>] [--base-url <url>] [--model <id>] [--key-file <path>] [--allow-software-key] [--skip-image] [--no-requests]` | Sets up and turns on BYOK provider, approval key, zero-Docker `patch_worktree` or sealed-container sandbox, and Teammate Inbox |
 | `align off [--forget-keys]` | Ends every rule, stops containers, turns requests off; keeps the record |
 | `align status [--json]` | Unified read-only summary across paired workspaces, hooks, BYOK provider, limits, rules, sandbox tier, Teammate Inbox, and approval window latency |
-| `align ask <email> [--change] [--files <path>...] [--workspace <name>] [--cwd <dir>] [--hours <n>] "<summary>"` | Sends a redacted review or edit request to a teammate or mints a zero-bytes-at-rest `/app/h/<token>` handoff invite link. The person at the computer approves each one in the Align window first |
+| `align ask <email> [--change \| --message] [--files <path>...] [--workspace <name\|id>] [--cwd <dir>] [--hours <n>] "<summary>"` | Sends a redacted review, an edit request or a message to a teammate through a zero-bytes-at-rest `/app/h/<token>` handoff invite link. The person at the computer approves each one in the Align window first |
 | `align pause`, `align resume` | Stops everything at once; resume shows the approval window, then allows new work and restarts nothing |
 | `align sent [--since <Nh\|Nd>] [--conversation <id>] [--show <sha256>] [--share-card [<sha256>]] [--json]` | Reviews, edits and teammate requests that were sent (shared-session data is not listed), with exact bytes (`--show`) or zero-code Markdown PR safety receipt (`--share-card`); alias `align receipt` |
 | `align undo [--cwd <folder>]` | Reverses the most recent applied sandbox change in that repository |
@@ -244,7 +244,7 @@ fails when a test fails or was skipped.
 | --- | --- | --- |
 | `align login [--server <url>] [--name <device name>]` | Pair this device (device-code flow, key-bound tokens; approving needs a recent sign-in) | - |
 | `align logout` | Revoke this device on the server (which ends its shared sessions there); wipe tokens and the device key; end this machine's shares | - |
-| `align status` | Identity, last sync, hook install state and hash, outbox, shares, unpriced rows, latches | no |
+| `align status` | Identity, last sync, hook install state and hash, outbox, shares, unpriced rows and the models without a price, latches | no |
 | `align sessions [--all] [--json]` | Local sessions with tokens, basis and list-price estimate | no |
 | `align goals [--workspace <name\|id>] [--refresh] [--json]` | Cached goal feed (`--refresh` refetches) | for `--refresh` |
 | `align share <session\|--latest> [--cwd <dir>] --workspace W --goal <ref\|none> [--alias <name>] [--from start\|now] [--signals] [--yes]` | Share one session | yes |
@@ -284,6 +284,7 @@ In a session the user can type `::align status`, `::align goals`, `::align share
 `ALIGN_HOME` (default `~/.align`, mode 0700, must be owned by the current user) holds `config.json`,
 `credentials.json` (0600), `device_key` (Ed25519 PKCS#8 PEM, 0600), `device_secret` (32 random bytes, 0600, never
 sent), `align.db` (SQLite, WAL), `rules.json` (folder rules), `me.json`, `install.json`, `last-sync.json`,
+`commits-notice.json` (each person's answer to the notice about commits, per workspace; `work-record`),
 `hot/<lid>.json` and `injected/<lid>.json` (per-session state for hooks), `latch/<lid>.json` (stop latches),
 `latch/<lid>.hold.json` (goal holds), `context-cost/<lid>.jsonl` (append-only returned-text counts),
 `spool/` (hook records waiting for the next sync, ingested by one process at a time under `spool/.ingest.lock`, which
@@ -961,8 +962,9 @@ while a logout's revoke waits for the server, `Last sync:` (and `Server:     unr
 `partial (n/m)` or `not installed`; a Claude Code plugin an older Align wrote reads `installed by an older Align (<why>)`
 when its `PreToolUse` lacks `--post-tool-use`, and a partial one `partial (n/m; <why>)`, where `<why>` is `edits in its
 sessions are confirmed from the files' content, not by Claude Code; run \`align install\``, A2-local-1; `align doctor`
-warns with the same words, and the hook file hash state `ok`, `missing`, `modified since install` or `not installed`), `Outbox:`, `Shares:`, `Unpriced:` and,
-when any session is stopped, `Stop latch:` lines, when any session is held, `Goal hold:  <n> session(s) paused on
+warns with the same words, and the hook file hash state `ok`, `missing`, `modified since install` or `not installed`), `Outbox:`, `Shares:`, `Unpriced:`,
+when a model has no price, `No price:` (up to five models by request count, each with its count; Antigravity checkpoints, which
+carry no model name, are left out; `--json` has every model as `workspace.unpricedModels`) and, when any session is stopped, `Stop latch:` lines, when any session is held, `Goal hold:  <n> session(s) paused on
 "<title>"` (counting sessions, not holds; each adding `; <k> can't be lifted from the web any more (sharing ended):
 \`align stop-sharing <session>\` unblocks each` when some of those shares ended, and `; <k> of them on a goal whose hold
 was released on the web since, a release that can't reach them` when the cached goals say such a goal is held no more,
@@ -1601,6 +1603,7 @@ record. Codex hosted tools do not reach `PreToolUse`, so no rule covers them.
 wrappers with their options (`sudo`, `env`, `timeout`, `nice`, `time`, `nohup`, `xargs` and others), inside `if`, loops,
 `case`, functions, groups, subshells and substitutions, and in literal text given to a shell (`bash -c`, `eval`, `trap`,
 `watch`, `parallel`, a heredoc or pipe into `bash`). A heredoc body that is not given to a shell, quoted text, comments and arguments SHALL NOT count.
+`git push --help` and `git push -h` print help and SHALL NOT count.
 
 A rule that names branches or remotes SHALL be checked against what the push would update: every refspec, `HEAD`, a
 deletion, and, when the command names no branch, the checked-out branch and the push settings in the repository's and the
@@ -1616,19 +1619,53 @@ These also count: what `tar` and `zip` pack (a read) and the archive they write 
 contents `git show`, `cat-file`, `diff`, `log -p` and `blame` print, files `curl` uploads or saves, the `--env-file` of any
 program, and a link to a protected file or folder (a read).
 
-Path rules know a list of common programs. A file opened by any other program, or by a script, is not seen.
+So does packing or copying (`tar`, `zip`, `cp -r`, `rsync`, `scp -r`, `git archive`) a folder that holds a protected one, unless the
+command leaves it out; what `unzip` and `wget` write; the key, header and cookie files `curl`, `wget` and `ssh` are told to read; and
+the files `git grep` is given. The files named to `prettier --write`, `eslint --fix`, `black`, `yq -i`, `patch`, `sponge` and `ex` count as edited.
 
 A command over 1 MB or nested more than 40 levels deep SHALL be denied where such a rule covers it.
 
-Not recognized: a program or folder held in a variable, git and shell aliases, script files, `make` and package scripts,
-code given to other interpreters (`python -c`), commands on another machine (`ssh`), wrapper programs not listed in
-`engine/shell-actions.ts`, a file reached only by a wildcard or a recursive read of a folder above it, and, for a rule on
-a repository the session is not in, a `workdir` inside a Codex code-mode script.
+These rules SHALL also be checked against what the command makes run, read from files and never run:
+
+- variables, arrays, loops and arguments whose value the same command sets, also through `xargs`, `find -exec` and `parallel -a FILE`;
+- functions and shell aliases of the same command, the `alias` lines of the person's shell startup files, and git aliases, from
+  `git -c`, `git config` earlier in the command, or the config files;
+- shell scripts (`./x.sh`, `bash x.sh`, `source x`, a program whose first line names a shell), with their arguments, also
+  when the same command wrote the script;
+- the recipes of a `make` target and what it needs, and package scripts of npm, pnpm, yarn and bun with their `pre` and `post` scripts;
+- the text of every readable file that reaches a shell through a pipe of `cat`, `sed`, `awk`, `head`, `tail`, `tr`, `grep`, `sort`, `envsubst`,
+  `base64 -d` and the like. What a filter changes or leaves out is not worked out: all of the file counts;
+- brace lists (`{git,push}`, `git {push,origin}`, `{1..5}`), up to 200 words for each. Past that, a list that names the program or git's subcommand
+  SHALL be denied as a push that cannot be read, and so SHALL a branch list where the rule names branches;
+- git hooks a git command runs, and commands in git settings and variables such as `core.sshCommand` and `GIT_EDITOR`;
+- code for Python, Node, Perl, Ruby, PHP and awk, on the command line, in a heredoc or in a script file. It is not parsed: a
+  protected path beside something that opens or changes files, or `git push` given to something that starts programs, counts.
+
+The reason SHALL say where the action stands, such as `(in ./deploy.sh)`. A value that cannot be told follows the rule for
+an unreadable push above; a path that cannot be told is allowed. Both ways of an `if` count, and so does each branch of a `case` its value may take, so
+a script with a covered action in the way not taken is denied. A file over 128 KB, files past the first 160 or past 256 KB of text for one
+command, and scripts more than 8 deep are not read, and what they do is allowed. `deny_cmd_pattern` SHALL match the command as typed, and nothing it runs.
+
+Rules catch ordinary commands. They are not a sandbox. A program that puts the action together while it runs is not
+caught. Also not seen: compiled programs and programs found on the PATH, modules a script imports, functions in shell
+startup files, a script nobody can read before it runs (`curl ... | sh`, which is allowed), text a filter makes inside `$( )`, task runners other than `make` and package scripts, commands on another machine (`ssh`), wrapper programs
+not listed in `engine/shell-actions.ts`, the files a patch names itself (`git apply`, `patch -p1 < x.diff`), a file reached only by a wildcard or a recursive read of a folder above it
+(`grep -r x .`, `prettier --write .`), in-place editors other than those above (`ruff`, `gofmt -w`, `rustfmt`, `isort` and others), and, for a rule on a repository the session is not in, a `workdir` inside a Codex code-mode script.
 
 #### Scenario: The same push, written another way
 
 - **WHEN** a block rule denies pushes, or pushes to `main`, and an agent uses any of the forms in the test's tables (test `supervision/block-rule-forms`)
 - **THEN** every push the rule names is denied, and every other command, such as a push of `feature/x`, runs
+
+#### Scenario: The action is in a script, an alias or other code
+
+- **WHEN** the push or the protected path is reached through any of the forms in the test's tables (test `supervision/block-rule-indirect`)
+- **THEN** it is denied when the rule covers it, and the same form with an action no rule covers runs
+
+#### Scenario: Ordinary commands in a repository that also has scripts that push
+
+- **WHEN** the 292 ordinary commands of the test run under a push, a branch and two path rules (test `supervision/block-rule-ordinary`)
+- **THEN** none is denied but the one listed there, a script with a push in the way of an `if` that is not taken
 
 #### Scenario: A push whose branch cannot be read
 
@@ -2998,20 +3035,33 @@ take the model from `turn_context`, fold subagent and `guardian_review` threads 
 
 The `align sync` pass SHALL price each request with integer picodollar math from the price table
 in `packages/align-agent/src/shared/prices.ts` (its version is stored with each estimate), rounding half up to micro-USD
-once per request. Model ids SHALL match exactly, apart from a documented thinking-level suffix and the date of a dated
-snapshot. A request the provider reports as fast mode SHALL use the published fast mode price where there is one, and a
-published price change SHALL apply from its date by the time the request ran. The pass SHALL leave
+once per request. Model ids SHALL match exactly, apart from a documented thinking-level suffix (also after a one-word
+Gemini name, `gemini-helium-medium`) and the date of a dated snapshot. A name no first-party page prices or explains, such as
+`gemini-4-hydrogen-tiered-high`, SHALL stay unpriced. A request the provider reports as fast mode SHALL use the published fast mode price where there is one, and a
+published price change SHALL apply from its date (UTC) by the time the request ran, and one card MAY hold several in turn. The pass SHALL leave
 rows unpriced (`est_list_usd_micros` null) with reason `unknown_model`, `untyped_cache_write` (an Anthropic cache
 write without the 5m/1h split), `long_context_unmodeled` (OpenAI input above 272,000 tokens for a model without a published second rate card),
 `auto_review_unpriced` or `invalid_counters`. Claude Haiku 5.5 SHALL switch to its second rate card above a
 100,000-token prompt. After a price table update, rows not yet uploaded that an older table left unpriced SHALL be
-priced once; a row that had a price SHALL keep it. The basis SHALL be `api_usd` for Claude Code sessions started with `ANTHROPIC_API_KEY`,
+priced once; a row that had a price SHALL keep it. `prices.json` in the background service's home SHALL price an exact model
+name in that service's own records only, including rows it stored earlier without a price: `align sync` SHALL NOT read it, so
+it changes no estimate a workspace is sent. The brief, `align_spend` and `align status` SHALL name the models that have no price. The basis SHALL be `api_usd` for Claude Code sessions started with `ANTHROPIC_API_KEY`,
 `ANTHROPIC_AUTH_TOKEN` or a Bedrock/Vertex/Foundry flag, otherwise `subscription_included` when `.claude.json` has
 `oauthAccount`, otherwise `api_usd`; for Codex `subscription_included` when `auth.json` has `auth_mode: "chatgpt"`,
 otherwise `api_usd` when it has `auth_mode: "apikey"` or a non-empty `OPENAI_API_KEY` string, otherwise
 `subscription_included` when it has `tokens` (so a ChatGPT login whose `OPENAI_API_KEY` is null or empty still counts
 as a subscription), else `unknown` (also when `auth.json` is missing or unreadable); for the other harnesses `api_usd` when the session was
 started with a provider key, else `unknown`. Estimates SHALL be labelled as list-price estimates, never as money spent.
+
+#### Scenario: A dated price change
+
+- **WHEN** a `gemini-4-carbon` request runs on November 30, 2026 and another on December 1 (test `metering` "Gemini 4 Carbon and Argon cost half until November 30, 2026, cached input included")
+- **THEN** the first is priced at $2 in, $10 out and $0.10 cached per million tokens, and the second at $4, $20 and $0.20
+
+#### Scenario: A model without a price
+
+- **WHEN** requests ran on `gemini-4-hydrogen-tiered-high` (tests `supervision/followups` "a model Align has no price for is named in the brief and in align_spend, and prices.json prices that exact name" and `metering` "align status names the models without a price, and prices.json does not change what a workspace is sent")
+- **THEN** the brief, `align_spend` and `align status` name the model and its request count; a card for that exact name in the service's `prices.json` prices its earlier and later requests there; and the rows `align sync` uploads stay unpriced
 
 #### Scenario: Cache-write tiers
 
@@ -3285,11 +3335,11 @@ block tier 3 goal suggestions and model limit checks independently.
 
 | Tier | Data and recipient | Consent and availability |
 | --- | --- | --- |
-| 0. Metadata | Usage counts, model, estimates, session and repo keys, binding metadata, and existing activity hashes, to the Align workspace | Sharing a session |
-| 1. Work signals | Repo-relative paths, commit subjects, task or claim labels and branch name, to Align and people who can read the bound goal | Explicit `--signals` on this machine for a session or folder. The machine owner can turn it off independently. |
-| 2. Derived results (proposed) | A finding id, the binding spending period, goal version and limit id, fixed evidence label, keyed digest and turn start time, to the local Align server for inspection from this machine | Mode L only, after explicit `align data-sharing results on` on this machine. Only findings for turns started after the current consent qualify. Hosted Align refuses this tier. |
+| 0. Metadata | Usage counts, model, estimates, session and repo keys, binding metadata, existing activity hashes, and, once the person accepts the notice about commits, for each commit the session makes its SHA, patch id (stored only in a keyed form), spending period, goal version in context, model and time, to the Align workspace | Sharing a session |
+| 1. Work signals | Repo-relative paths, commit subjects, task or claim labels and branch name, to Align and people who can read the bound goal | Explicit `--signals` on this machine for a session or folder, and the session's own person pressing "Share file names" for it in the browser. Each upload carries a grant. Either side can turn it off independently. |
+| 2. Derived results (proposed) | A finding id, the binding spending period, goal version and limit id, fixed evidence label, keyed digest and turn start time, to the local Align server for inspection from this machine | Mode L only, after the device's own person turns it on in the browser (`align data-sharing results on` prints the page). Each upload carries a grant. Only findings for turns started after the current consent qualify. Hosted Align refuses this tier. |
 | 3. Model input (proposed) | Level 1 sends a short question with candidate goal ids and titles through a fork to the session’s existing provider. Level 2 sends candidate goal ids and titles, the chosen repo alias if known, the branch if known, and the first prompt to the selected decision provider for goal suggestions. The independent Level 2 limit check sends a bounded final reply and applicable limit wording and types to the owner-configured workspace decision service. | Separate, default-off choices on each machine, subject to the workspace restriction. The external recipient must be named at opt-in. |
-| 4. Deliberate excerpt (proposed) | A person's chosen text to Align for named workspace readers, with a purpose and expiry | Separate, default-off machine choice and a preview and confirmation per excerpt. |
+| 4. Deliberate excerpt (proposed) | A person's chosen text to Align for named workspace readers, with a purpose and expiry | Separate, default-off choice for the machine, made in the browser, and a preview and confirmation per excerpt on a terminal. Each upload carries a grant. |
 | 5. Central logs (proposed) | Full transcripts | Forbidden in hosted workspaces. Mode L may read and retain transcripts locally with separate consent. This phase reads the original files and keeps references and results. |
 
 Outside the explicit tier 3 and 4 transfers below, prompts, replies, tool arguments and results, file contents and
@@ -3310,8 +3360,9 @@ the agent and server SHALL withhold names and keep eligible activity hashes. A s
 retry the eligible hash without names. An existing session SHALL keep its recorded work-signal choice when a
 folder rule changes. A queued folder share without a recorded choice MAY use only its matching workspace rule.
 Queue entries introduced by a newer client SHALL survive an older client opening and syncing the same database.
-The server SHALL enforce the workspace prohibition and device consent
-independently of the client. The CLI SHALL use the preflight to keep findings local when uploads are unavailable
+The server SHALL enforce the workspace prohibition and the person's consent
+independently of the client, SHALL refuse a device token that turns consent on, and SHALL store nothing above tier 0
+unless its capability is released ([transfer authorization](transfer-authorization.md)). The CLI SHALL use the preflight to keep findings local when uploads are unavailable
 and say that hosted Align cannot receive them. Only explicitly confirmed tier 4 excerpt text may be uploaded. Align SHALL accept no model inputs or transcripts.
 
 Explicit automated measure readings SHALL follow the source consent and access rules in Goals and Proposals.
@@ -3357,8 +3408,8 @@ was already deleted completes the request. The original transcript stays under t
 control. Deleted analysis SHALL supply no history, suggestion, excerpt source or pending model result.
 A locally recorded deletion SHALL keep the same turn cutoff on every retry and settle when an authorized
 pairing receives acknowledgement that the original sharer's history has already been deleted. Derived-result
-consent SHALL require active sign-in. An offline opt-out followed by opt-in SHALL start a new server consent
-period. An upload with a definitive refusal SHALL report the refusal separately from an unknown outcome.
+consent SHALL be read from Align, where the person gives it in the browser. An offline opt-out SHALL hold on this
+machine at once, reach Align at the next sync, and end the consent period; an older answer from Align SHALL NOT undo it. An upload with a definitive refusal SHALL report the refusal separately from an unknown outcome.
 After sign-out the CLI and hooks SHALL suppress workspace-derived analysis and suggestions while retaining access
 to workspace-independent local analysis. The analysis projection SHALL contain only the results needed for notices.
 Local checks and delivery of findings and queued deletions SHALL make progress independently of decision calls.
@@ -3597,9 +3648,9 @@ so it can be distinguished from unknown evidence. Only the tier 2 finding record
 
 ### Requirement: Preview and confirm a deliberate excerpt
 
-Under the proposed rule in ADR 0008, `align data-sharing excerpts on` SHALL enable the option for this pairing
-and `off` SHALL disable new uploads locally as soon as requested and at Align when accepted. Choices on
-the same pairing SHALL be ordered when issued, so a delayed request or response cannot overwrite a newer choice.
+Under the proposed rule in ADR 0008, `align data-sharing excerpts on` SHALL print the page where the device's person
+turns the option on, and change nothing. `off` SHALL disable new uploads locally as soon as requested and at Align when
+accepted. Choices on the same pairing SHALL be ordered, so a delayed request or response cannot overwrite a newer choice.
 `align excerpt readers <session>` SHALL list choices from the session's
 current workspace. For a locally recorded completed turn of their own shared session, a person MAY select an
 exact substring of a recorded prompt or reply, including prompt text alongside an attachment. A recorded turn
@@ -3611,16 +3662,16 @@ literal text that resembles it. The send SHALL require an explicit confirmation 
 to all of those choices, the pairing, session and turn. Confirmations expire after ten minutes. Changed input
 or an expired confirmation requires a new preview. The machine SHALL recheck the exact selection's analysis
 source, unexpired confirmation and the pairing's consent revision immediately before upload, including after
-reader lookup or refresh and on every retry. The CLI SHALL obtain a short dispatch
-grant for the confirmed excerpt and may only start sending within that window. A saved workspace block
+reader lookup or refresh and on every retry. The CLI SHALL obtain a single-use grant for exactly the confirmed
+excerpt and may only start sending before it expires. A saved workspace block
 SHALL prevent a new excerpt send. The server SHALL require the current consent revision on the upload. Analysis deletion or renewed consent
 invalidates the old preview, even if the selection still exists in the original transcript. Neither the excerpt nor its confirmation SHALL be sent by sync or kept in the sync queue. The server
 SHALL enforce tier 4 permission independently.
 
 #### Scenario: A delayed opt-in
 
-- **WHEN** an opt-in request or response is delayed and a later opt-out succeeds
-- **THEN** the older command cannot turn sharing back on locally or at Align
+- **WHEN** an answer that says excerpts are on is delayed and a later opt-out succeeds
+- **THEN** the older answer cannot turn sharing back on locally or at Align
 
 #### Scenario: Invisible text in a selection
 
@@ -3913,7 +3964,7 @@ normalized git remote, or the local folder when there is none), and `edit` and `
 (file reads stay local). Both are SHA-256 with no secret, so teammates' machines get the same value for the same
 repository and file; someone who holds them could check a guessed remote and path against them; repo-relative `path`, commit subjects, task labels, claim reasons and a `branch <name>` task (except
 `main`, `master`, `trunk`, `develop`, `dev`) SHALL be sent only when work signals are on for that session (`--signals`
-on `align share`, or on the matching folder rule when the share was saved). The `align share` previews SHALL state that file changes and claims can send hashes with work signals off and say that `--signals` shares paths and labels with
+on `align share`, or on the matching folder rule when the share was saved) and its person has allowed them in the browser. Items with names go up in batches of one session and spending period, each under its own grant; without a grant the same items go up as hashes. The `align share` previews SHALL state that file changes and claims can send hashes with work signals off and say that `--signals` shares paths and labels with
 people who can read the goal. In-session previews SHALL use the same work-signal wording. The pass SHALL fetch `GET
 .../activity?after=<cursor>` into `~/.align/feeds/activity-<ws>.json`, keeping other machines' items from the last 6
 hours (at most 1,000); this machine's own items are never kept, since they are never shown back and would push other
@@ -3961,7 +4012,7 @@ people's recent work out of the 1,000 (A2-local-8).
 
 #### Scenario: Names only under consent
 
-- **WHEN** one repo is shared by folder rule with `--signals` and another without, and each session edits `src/sso.ts` and commits (test `e2e` "pod activity: uploaded inside the sync pass ...")
+- **WHEN** one repo is shared by folder rule with `--signals` and another without, the person allows names in the browser, and each session edits `src/sso.ts` and commits (test `e2e` "pod activity: uploaded inside the sync pass ...")
 - **THEN** the first uploads `path: "src/sso.ts"`, the commit subject, its `::align task` label and `branch feat/sso`; the second uploads `path: null`, a 32-hex `path_hash`, a null commit text and no task; and no upload contains an absolute path
 
 ### Requirement: Unshared sessions are never credited
@@ -4263,6 +4314,296 @@ next to a session shared in the same folder in the last 24 hours, `Align: this f
 - **WHEN** an unshared session starts twice in a repo whose remote matches a goal anchor (test `hooks` "anchor suggestion is user-only, for unshared sessions")
 - **THEN** the first start returns a `systemMessage` with `matches goal "Ship the v2 onboarding flow"` and no `hookSpecificOutput`, and the second prints nothing
 
+### Requirement: A finding may ask the goal's owner (proposed)
+
+Status: **PROPOSED, not ratified. Built as a proposal, off by default, not released** (LIM-2505; founder rulings of Dec 11, 2026, "redo, don't port" and
+"Metadata only"). It supersedes "The agent asks the goal's owner about drift" drafted on PR #78, which was never
+merged. The server side, the question's fields, the answers and every choice still open are in `directives` under
+"Proposed: an agent's question to the goal's owner", and where the build differs is there under "As built". With
+either switch off, "Local drift notice" and "Limit evidence and feedback" above describe everything a finding does. This requirement and the five after it follow the
+ruling that there is one asking path, through the local supervisor's existing `align_ask`, `align_checkin` and
+mailbox. That has a cost, stated here and put to the founder in `directives`: the supervisor is opt-in and needs an
+explicit start, so a machine that does not run it asks nothing.
+
+After the local analysis (or the reply-only check) records findings, the `align sync` pass MAY queue one question to
+the goal's owner for a session, and SHALL do so only while all of these hold:
+
+- the session is shared and its open epoch is bound to the finding's goal;
+- the machine's owner has run `align config questions on` (`"questions": true` in `config.json`; absent means off),
+  and `align config drift off` is not set, since with the check off there is no finding to ask about;
+- the device is signed in and the cached goals feed says the workspace lets agents ask goal owners (it carries that
+  switch as it carries the steering switch);
+- the local supervisor is running, knows the session by its harness session id, and has steering turned on for it,
+  so that an answer has a way back;
+- the session's person does not own the goal;
+- the limit's id, type, text, path anchors and examples are the same in the goal version the session held when its
+  epoch opened (`directives` "A goal's owner cannot probe a session through its limits");
+- the stretch meets the evidence bar (an `example` or `wording` stretch spans at least two turns);
+- the session has no question waiting, no question for the same goal and limit is inside its repeat window, and the
+  machine knows of fewer than 3 questions from it on that goal in the last 7 days.
+
+Otherwise the finding stays what it is today, a local notice, and the machine SHALL make no request about it. A turn
+with no finding SHALL produce no request: the machine never reports that a turn was checked and found clean.
+`align config questions on` SHALL be refused, changing nothing, when the CLI runs inside an agent (the environment
+markers `agentMayRead` already recognizes), and `align config questions off` SHALL always work.
+
+The question SHALL be built from the local finding records only as the projection `directives` specifies: a fresh
+random id, the epoch, goal, goal version, limit id and type, one evidence label, one reason, and the stretch's two
+times and three counts. The sync pass SHALL serialize nothing else, whatever the session's work-signal choice is, and
+SHALL NOT read the transcript, the reply, a path or a digest while building it. It SHALL keep the question in the
+existing offline queue, send it with its original id, and before each send or retry check again that every condition
+above still holds and that no finding in the stretch is more than 24 hours old, dropping it otherwise.
+
+A finding counts as asked only when the server answered 201 or 200 for a question that covers it. The sync pass SHALL
+act on each other answer as follows, and SHALL log each refusal once as `questions: the server refused <code>`:
+
+| Answer | What the machine does |
+| --- | --- |
+| 400 `clock_skew` | Corrects its clock offset from `server_time` and sends once more with the same id |
+| 409 `question_suppressed` or 429 with a `retry_after` | Leaves the findings unasked. After that time, findings still under 24 hours old may go in a new question with a new id |
+| 409 `question_suppressed` with no `retry_after` | Leaves the findings unasked and asks nothing more about that limit in this epoch |
+| 409 `question_open` | Leaves the findings unasked until the waiting question closes |
+| Any other 4xx | Leaves the findings unasked and does not send that question again |
+| No answer, or a 5xx | Retries with the same id |
+
+`align questions` SHALL list, offline, the questions this machine sent, with their limit, state and when they expire.
+`::align question withdraw` and `align questions withdraw <id>` SHALL withdraw the session's waiting question after
+telling the developer that the goal's owner will see it as withdrawn. Nothing else SHALL withdraw one: `::align drift
+wrong` and `::align drift missed` SHALL keep their feedback on the machine and send nothing, whether or not a question
+is waiting. Asking SHALL never deny, delay or slow a tool call or a turn.
+
+When a question was sent, the local drift notice at the next prompt SHALL add one fixed sentence, shown to the user
+only: `Align asked <owner's first name>, who owns the goal, whether to go on. It sent which limit and when, and
+nothing the agent wrote, no file names and no paths. \`align config questions off\` turns asking off.` The limit check
+itself, its word rule, its caps and its feedback commands are unchanged.
+
+#### Scenario: Private or unshared session
+
+- **WHEN** an unshared session, and a session whose sharing was stopped, each end a turn whose reply crosses a limit of a cached goal
+- **THEN** neither produces a finding upload or a question, and a server that logs every request sees none from that machine to a `questions` route
+
+#### Scenario: Analysis off, and asking off by default
+
+- **WHEN** a shared, bound session's reply crosses a limit in two turns on a machine that never ran `align config questions on`; then with questions on and `align config drift off`
+- **THEN** the first case shows the notice and queues no question; the second records no finding, shows no notice and queues no question
+
+#### Scenario: An agent tries to turn asking on
+
+- **WHEN** a coding agent runs `align config questions on` through its shell tool
+- **THEN** the CLI exits non-zero, `config.json` is unchanged, and the message names the person who must run it
+
+#### Scenario: No finding
+
+- **WHEN** a shared, bound session with every condition met ends ten turns that cross no limit
+- **THEN** the machine makes no request to a `questions` route, and the server holds no row, event or counter that changed because of those turns
+
+#### Scenario: No supervisor running
+
+- **WHEN** every other condition holds and the local supervisor is not running, or is running with steering off for the session
+- **THEN** the finding is a local notice only, no question is queued, and `align questions` says asking needs the supervisor with steering on
+
+#### Scenario: One question, then quiet
+
+- **WHEN** a shared session bound to a goal with the limit Must not "Drop the old ledger cluster before the cutover." edits a file under that limit's path anchor (a `tool` finding), then crosses the same limit and a second limit in later turns before any answer
+- **THEN** one question is sent after the first turn with evidence `tool` and reason `crossed`; the later findings show their local notices and send nothing; the request body holds no path, file name, reply text or digest
+
+#### Scenario: A refusal with a retry time
+
+- **WHEN** a question is refused 409 `question_suppressed` with `retry_after` six hours ahead, and the same limit is crossed again four hours later
+- **THEN** nothing is sent before that time; after it one new question with a new id covers the findings under 24 hours old; the refused findings were never listed as asked
+
+#### Scenario: Marking a notice wrong sends nothing
+
+- **WHEN** a question is waiting and the developer types `::align drift wrong` on the notice behind it
+- **THEN** the feedback is recorded locally, no request is made, the question stays `open` on the server, and only `::align question withdraw` closes it
+
+### Requirement: An owner question is an escalation in the supervisor's ledger (proposed)
+
+Status: **PROPOSED, not ratified. Built as a proposal, off by default, not released** (LIM-2505).
+
+A machine SHALL keep the state of a question to a goal's owner in one place: an escalation in the local supervisor's
+ledger, next to the escalations a worker opens with `align_ask`. The supervisor's ledger schema
+(`supervision/db/schema.ts`) SHALL move to its next version, and opening an older ledger SHALL upgrade it without
+losing a row:
+
+- `escalations.kind` SHALL admit `owner_question` beside `decision_fork`, `permission_block` and `clarification`. The
+  column has a check constraint, so the upgrade rebuilds the table.
+- `escalations` SHALL gain nullable `question_id` (the `aq_` id) and `expires_at`, set only for `owner_question`.
+- `mailbox_messages` SHALL gain `origin`, `supervisor` for every existing and locally sent message and `workspace`
+  for an owner's answer, and nullable `directive_id`.
+
+The escalation's text SHALL be written on the machine by Align from the limit, and SHALL stay in the local ledger.
+The workspace side SHALL keep no second record of the question's state: a finding record gains the id of the
+question that covered it, and the offline queue holds the question only until it is sent.
+
+The sync pass has no link to the supervisor today. It SHALL get one, over the supervisor's private socket and only
+while that socket passes the existing private-socket check, with four calls: open an `owner_question` escalation for
+a session when the server accepted its question; hand over an owner's answer (next requirements); read whether a
+handed-over message was delivered; and close an escalation that expired, was withdrawn or was superseded. The
+supervisor SHALL still work without workspace sign-in, and workspace sync SHALL still work without the supervisor;
+only asking needs both.
+
+The worker's `align_ask` SHALL stay local: its `question`, `options` and `cwd` are free text, SHALL remain in the
+supervisor's ledger, and SHALL never create or add to a question to a goal's owner.
+
+#### Scenario: An older ledger is upgraded
+
+- **WHEN** a ledger at the current schema version holds two open `clarification` escalations and three pending mailbox messages, and the upgraded supervisor opens it twice
+- **THEN** all five rows are present and unchanged apart from `origin` `supervisor` on the messages, the stored schema version is the new one after the first open, the second open changes nothing, and an `owner_question` escalation can then be inserted
+
+#### Scenario: Two kinds of open question in one list
+
+- **WHEN** a worker has called `align_ask` with a clarification, and the server has accepted a question to the goal's owner for the same session
+- **THEN** `align supervise` lists two open escalations for the session, one `clarification` and one `owner_question` with its `question_id` and `expires_at`; the server holds one question with no text; and no file in the workspace state directory holds the question's state
+
+### Requirement: An owner question outlives prompts and never marks the session waiting (proposed)
+
+Status: **PROPOSED, not ratified. Built as a proposal, off by default, not released** (LIM-2505).
+
+Three things the supervisor does to every open escalation today would break an owner question, and SHALL NOT apply to
+kind `owner_question`:
+
+- The prompt hook dismisses every open escalation of a session at each user prompt, on the grounds that the worker got
+  its answer in the harness. An `owner_question` SHALL stay open across prompts: its answer comes from another person,
+  hours later.
+- Opening an escalation sets the session to `waiting_for_input`, and a session in that state is refused a terminal
+  wake. Opening an `owner_question` SHALL leave the session's status as it was, and the check that returns a session
+  to `active` when its last open escalation closes SHALL ignore `owner_question` rows.
+- A reply marks an escalation `answered` and closed. See the next requirement.
+
+No list or count SHALL say that an `owner_question` waits on the person at this machine. Where a
+list needs it, it SHALL read as waiting on the goal's owner.
+
+An `owner_question` SHALL close only by the workspace's final answer, by reaching its `expires_at`, by the developer's
+withdrawal, or because the session's epoch ended; the last three set it `dismissed`.
+
+#### Scenario: A prompt does not close it
+
+- **WHEN** a session has one open `clarification` and one open `owner_question`, and the user submits a prompt
+- **THEN** the `clarification` reads `dismissed` and the `owner_question` still reads `open`
+
+#### Scenario: The session is not waiting
+
+- **WHEN** an `owner_question` is opened for an active session, and the supervisor later tries a terminal wake for a queued message
+- **THEN** the session's status is still `active`, the wake is not refused with "session is waiting for input", and closing the `owner_question` changes no status
+
+### Requirement: Only the workspace's answer resolves an owner question (proposed)
+
+Status: **PROPOSED, not ratified. Built as a proposal, off by default, not released** (LIM-2505).
+
+A local supervisor SHALL NOT answer for the owner. `align_steer` with `reply_to_escalation_id` naming an
+`owner_question` escalation SHALL be refused with `escalation_not_local`, writing nothing. A local supervisor MAY
+still send that session its own messages, which keep `origin` `supervisor` and are never reported to the workspace as
+an answer.
+
+An owner's answer SHALL enter the mailbox only through the sync pass's hand-over call, never through `align_steer`.
+That call SHALL accept a reply to an `owner_question` while it is open, more than once: a `defer` answer SHALL add a
+message, leave the escalation `open` and move its `expires_at` to the question's new expiry; a `continue` or `dismiss`
+answer SHALL add a message and set it `answered`. A hand-over for an escalation that is closed SHALL be refused, and
+the sync pass SHALL then tell the user only. Messages with `origin` `workspace` SHALL NOT count toward, or be refused
+by, the limit of two steering messages per session in ten minutes, which exists for local supervisors.
+
+#### Scenario: Defer, then Continue
+
+- **WHEN** Dana defers a question and answers Continue two days later, and the machine syncs after each
+- **THEN** the first hand-over adds one message and the escalation reads `open` with a later `expires_at`; the second adds one more and it reads `answered`; neither is refused as already closed
+
+#### Scenario: A local supervisor tries to answer
+
+- **WHEN** a supervising session on the same machine calls `align_steer` with `reply_to_escalation_id` set to an `owner_question`, and then without it
+- **THEN** the first call is refused `escalation_not_local` and the escalation is unchanged; the second delivers an ordinary supervisor message, and the server's question still reads `open`
+
+#### Scenario: Supervisor messages do not crowd out the owner
+
+- **WHEN** a local supervisor has sent a session two messages in the last five minutes and the owner's Continue then arrives
+- **THEN** the hand-over is accepted and the message is queued
+
+### Requirement: A workspace answer is delivered once through the mailbox, under its own heading (proposed)
+
+Status: **PROPOSED, not ratified. Built as a proposal, off by default, not released** (LIM-2505).
+
+A `continue`, `defer` or `dismiss` answer arrives as an `answer` directive (`directives`). The sync pass SHALL store it
+once and queue `received` as for any directive, and SHALL then hand the supervisor one mailbox message for the
+session: `origin` `workspace`, the directive's id, mode `next_turn`, replying to the session's `owner_question`, and
+expiring 7 days after the hand-over, the mailbox's longest lifetime. While the supervisor is not running, the sync
+pass SHALL keep the directive and try the hand-over again at later passes, until the question's `expires_at`.
+
+The worker SHALL receive the message where it already receives mailbox messages: in `pending_steering` at its next
+`align_checkin`, with `origin` `workspace`, or in the prompt hook's drain, whichever comes first. The mailbox's single
+delivery transition keeps it from arriving twice, and there is no other channel to the model. The message SHALL be
+headed `[Align workspace: answer from <owner's name>, who owns goal "<title>", id <message id>]`, and the heading
+"Align supervisor message" SHALL be used only for messages whose `origin` is `supervisor`. A coding app may repeat a
+delivered message inside a later prompt: Align SHALL recognize it by the heading and its message id, whatever the names in the
+heading hold, SHALL NOT deliver it again, and SHALL NOT record it as the user's words.
+
+The body SHALL be Align's fixed wording per action, built on the machine from the directive's typed fields and the
+limit text of the goal version the machine holds (the limit is named by type only when the machine no longer holds
+it): for `continue`, that the goal's owner has seen the question and the session may carry on under the goal, whose
+limit still applies; for `defer`, that the owner has seen it and will answer later and nothing changes until then;
+for `dismiss`, that the owner marked the finding as wrong and nothing changes. It SHALL contain no text the owner
+typed.
+
+The sync pass SHALL queue `applied` for the directive only after it reads from the supervisor that the message was
+delivered. The user SHALL be told who answered what by a sync-time notice at the next prompt ("Sync-time outcomes
+reach the user as notices"); that notice goes to the person, not the model, and is the one part of an answer that
+does not travel through the mailbox. An answer about a goal the session is no longer bound to, or about a limit no
+longer in the goal version it holds, SHALL NOT be handed over: it reaches the user only. A `dismiss` SHALL record the
+same local feedback as `::align drift wrong` for the findings behind the question, for that goal version, and SHALL
+upload nothing about it. A workspace stop or goal hold SHALL still be applied before any message is delivered, as
+"Local supervision runs through the existing CLI" requires.
+
+#### Scenario: A headless worker gets the answer at its next check-in
+
+- **WHEN** a worker driven only through MCP has an open `owner_question`, Dana answers Continue on the web, and the machine syncs
+- **THEN** the worker's next `align_checkin` returns one `pending_steering` message with `origin` `workspace`, headed `[Align workspace: answer from Dana Lee, who owns goal "Ship the v2 onboarding flow", ...]`, with `reply_to_escalation_id` set; the escalation reads `answered`; one `applied` receipt is queued at the next sync; and a second check-in returns nothing
+
+#### Scenario: The prompt hook gets there first
+
+- **WHEN** the message is pending and the session's user submits a prompt before the worker checks in
+- **THEN** the hook's drain delivers it under the workspace heading and marks it delivered, the user's notice names Dana and the answer, the model sees the answer once, and a later `align_checkin` returns nothing
+
+#### Scenario: The supervisor stops after the hand-over
+
+- **WHEN** an answer's message is pending and the supervisor is stopped for a day, then started again
+- **THEN** the message is still pending and is delivered at the next check-in or prompt after the restart; until then the server shows `received` and no `applied`; had the supervisor stayed down for 7 days, the message would read `expired`, no `applied` would ever be queued, and the user would be told the answer did not reach the agent
+
+#### Scenario: The answer is about a goal the session left
+
+- **WHEN** Dana answers Continue seconds before Lena rebinds the session to another goal, and the directive arrives after the rebinding
+- **THEN** no mailbox message is created, Lena sees a notice that Dana answered a question about the earlier goal, and `received` is queued without `applied`
+
+#### Scenario: Dismiss marks the finding wrong on this machine only
+
+- **WHEN** Dana chooses Dismiss finding for a question raised from two `wording` findings
+- **THEN** `align analysis show` lists both findings with wrong feedback for that goal version, a repeat of the same evidence shows no notice, a different crossing sentence for the same limit is still told, and no request carries the feedback
+
+### Requirement: Steer and Switch goal arrive on the existing request path (proposed)
+
+Status: **PROPOSED, not ratified. Built as a proposal, off by default, not released** (LIM-2505).
+
+A Steer or Switch goal answer is an existing `replan` or `switch_goal` request (`directives`), and it SHALL reach the
+session as every request does today: through the workspace prompt hook at the next `UserPromptSubmit`, with the
+existing wording, sanitizer, accept and decline commands and receipts ("Requests reach a running session at its next
+prompt"). It SHALL NOT also be placed in the mailbox. This is a plain exception to one asking path, kept because the
+ruling to reuse requests and the ruling to have one path cannot both hold for these two answers without changing how
+requests are delivered; the choice is in `directives`' table. Its consequence is the same as for any request today: a
+worker that has no prompt hook and only checks in does not receive a Steer or a Switch goal.
+
+When the sync pass stores a `request` directive whose `request.in_answer_to` names a question with an open
+`owner_question` escalation, it SHALL set that escalation `answered`, recording the request's id and adding no
+message. The request's existing context wording SHALL gain one clause naming the limit the question was about, built
+from the limit text the machine holds.
+
+#### Scenario: Steer reaches the prompt, not the mailbox
+
+- **WHEN** Dana answers Steer with a note, the machine syncs mid-turn, a tool is called and the user then submits two prompts
+- **THEN** `PreToolUse` prints nothing, the first prompt returns the replan's `systemMessage` and one context block with the replan wording, the limit clause and the note quoted as data, the second prompt prints nothing, the `owner_question` reads `answered`, the mailbox holds no message with `origin` `workspace` for it, and the request waits for the developer's accept as any replan does
+
+#### Scenario: A check-in only worker and a Steer
+
+- **WHEN** a worker with no prompt hook has an open `owner_question` and Dana answers Steer
+- **THEN** its `align_checkin` returns no workspace message, the request reads `received` and not answered on the server, and the panel shows it as "Receipt" with later behaviour "Not observed"
+
 ## Open questions
 
 3. **Latency budget.** The harness `timeout` is 5 s, the internal deadline is 300 ms, and `align doctor` and the
@@ -4389,6 +4730,11 @@ a retry. A reply that arrives after the local permission changes SHALL not be re
 - `packages/align-agent/src/shared/anchors.ts`
 - `packages/align-agent/src/shared/asks.ts`
 - `packages/align-agent/src/shared/drift.ts`
+- `packages/align-agent/src/supervision/db/schema.ts`
+- `packages/align-agent/src/supervision/daemon.ts`
+- `packages/align-agent/src/supervision/engine/mailbox.ts`
+- `packages/align-agent/src/supervision/hooks/handler.ts`
+- `packages/align-agent/src/supervision/mcp/tools.ts`
 - `packages/align-agent/src/shared/envelope.ts`
 - `packages/align-agent/src/shared/fsx.ts`
 - `packages/align-agent/src/shared/goaltree.ts`

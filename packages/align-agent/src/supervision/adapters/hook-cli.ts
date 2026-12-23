@@ -49,7 +49,7 @@ export async function adapterHook(home: string, operatorHome: string, args: stri
   const gate = preTool && gateArmed(home)
     ? gateCall(home, { tool_name: normalized.tool_name ?? null, tool_input: normalized.tool_input, cwd: normalized.cwd ?? process.cwd() }) : null;
   const mustCheck = preTool && !paused && !gate && blockRuleMayApply(home, normalized.session_id,
-    [...(normalized.cwd ? [normalized.cwd] : []), ...callPlaces(normalized.tool_name, normalized.tool_input, normalized.cwd)]);
+    () => [...(normalized.cwd ? [normalized.cwd] : []), ...callPlaces(normalized.tool_name, normalized.tool_input, normalized.cwd)]);
   let reply;
   try {
     reply = await observeHook(state.socket, id, event, raw, paused ? "pause" : gate ? "gate" : null, recordsCompletion, preTool, !paused && !gate,

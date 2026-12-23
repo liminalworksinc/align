@@ -296,7 +296,9 @@ test("config loads Anthropic keys with 0600 + O_NOFOLLOW, preserves OpenAI legac
 
   // Anthropic key file checks mode 0600 and O_NOFOLLOW
   const anthKey = providerKeyPath(v3Dir, "anthropic");
-  fs.writeFileSync(anthKey, "synthetic-anth-key\n", { mode: 0o644 });
+  fs.writeFileSync(anthKey, "synthetic-anth-key\n", { mode: 0o600 });
+  // Creation respects the process umask. Set the rejected mode explicitly.
+  fs.chmodSync(anthKey, 0o644);
   assert.equal(readProviderKey(v3Dir, "anthropic", {}), null, "world-readable anthropic.key rejected");
   fs.chmodSync(anthKey, 0o600);
   assert.equal(readProviderKey(v3Dir, "anthropic", {}), "synthetic-anth-key");

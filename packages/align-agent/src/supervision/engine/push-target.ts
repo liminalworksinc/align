@@ -1,9 +1,9 @@
 // Where a `git push` would go: the remotes and branches it names, or that git would pick when it names none. Read from
 // the command's text and, for the parts git fills in, from the repository's HEAD and config files. Git is never run.
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { gitPlace, gitPlaceOf, type GitPlace } from "../block-rules.ts";
+import { configFor, inForce, readConfig, readSmall, type Config } from "./git-config.ts";
 import { CURRENT, SUBTREE, UNKNOWN, hasOption, isPush, parseOptions, valueOf, type ShellCommand, type Word } from "./shell-actions.ts";
 
 export interface Push {
@@ -15,10 +15,11 @@ export interface Push {
   branches: string[];
   /** Why it may update other branches too, or null. */
   open: string | null;
+  /** Where the push is written, when that is not the command line itself (ShellCommand.via). */
+  via?: string;
 }
 
 const PUSH = { short: "o", long: ["push-option", "receive-pack", "exec", "repo", "recurse-submodules"] };
-const MAX_CONFIG = 1024 * 1024;
 const MAX_PACKED = 8 * 1024 * 1024;
 
 const NO_BRANCH = "it uses the checked-out branch, and Align could not tell which one that is";
@@ -41,7 +42,7 @@ export function pushesOf(commands: readonly ShellCommand[], branch: string | nul
     places.set(at, place);
     const key = place?.gitDir ?? "";
     const now = switched.get(key) ?? [headBranch(place) ?? (place || !c.dir ? null : branch)];
-    if (pushes) out.push(resolvePush(c, place, now, configFor(c, place, files)));
+    if (pushes) out.push({ ...resolvePush(c, place, now, configFor(place, c.git.config, files)), ...(c.via && { via: c.via }) });
     else {
       const next = switchedTo(c, place, now);
       if (next) switched.set(key, next);
@@ -54,14 +55,6 @@ function placeOf(c: ShellCommand): GitPlace | null {
   try {
     if (c.git?.gitDir) return gitPlaceOf(path.dirname(c.git.gitDir), c.git.gitDir);
     return c.dir ? gitPlace(c.dir) : null;
-  } catch {
-    return null;
-  }
-}
-
-function readSmall(file: string, max: number): string | null {
-  try {
-    return fs.statSync(file).size <= max ? fs.readFileSync(file, "utf8") : null;
   } catch {
     return null;
   }
@@ -97,67 +90,6 @@ function isBranch(place: GitPlace, name: string): boolean {
   if (["heads", ...remotes.map((r) => `remotes/${r}`)].some((under) => fs.existsSync(path.join(refs, under, name)))) return true;
   const packed = readSmall(path.join(place.common, "packed-refs"), MAX_PACKED) ?? "";
   return packed.includes(` refs/heads/${name}\n`) || packed.split(`/${name}\n`).slice(0, -1).some((before) => / refs\/remotes\/[^/\n]+$/.test(before.slice(-300)));
-}
-
-// ---- Config ---------------------------------------------------------------------------------------------------------
-
-/** Values by lower-case `section.` + subsection + `.key`, in the order git reads them. */
-type Config = Map<string, { value: string; maybe: boolean }[]>;
-
-function configFor(c: ShellCommand, place: GitPlace | null, read: Map<string, Config>): Config {
-  const key = place?.gitDir ?? "";
-  const onDisk = read.get(key) ?? configFiles(place);
-  read.set(key, onDisk);
-  const config: Config = new Map(onDisk);
-  for (const [name, value] of c.git!.config) {
-    const m = /^([^.]+)\.(?:(.*)\.)?([^.]+)$/.exec(name);
-    if (m) put(config, m[1], m[2], m[3], value, false);
-  }
-  return config;
-}
-
-function configFiles(place: GitPlace | null): Config {
-  const config: Config = new Map();
-  const home = os.homedir();
-  const files = ["/etc/gitconfig", "/opt/homebrew/etc/gitconfig", "/usr/local/etc/gitconfig", path.join(process.env.XDG_CONFIG_HOME || path.join(home, ".config"), "git", "config"), path.join(home, ".gitconfig")];
-  if (place) files.push(path.join(place.common, "config"), path.join(place.gitDir, "config.worktree"));
-  for (const file of files) readConfig(file, config, false, 0);
-  return config;
-}
-
-function put(config: Config, section: string, sub: string | undefined, key: string, value: string, maybe: boolean): void {
-  const k = `${section.toLowerCase()}.${sub === undefined ? "" : sub + "."}${key.toLowerCase()}`;
-  config.set(k, [...(config.get(k) ?? []), { value, maybe }]);
-}
-
-/** `maybe`: read through an includeIf, whose condition Align does not judge. */
-function readConfig(file: string, config: Config, maybe: boolean, depth: number): void {
-  const text = depth > 4 ? null : readSmall(file, MAX_CONFIG);
-  if (text === null) return;
-  let section = "";
-  let sub: string | undefined;
-  for (const line of text.split("\n")) {
-    const head = /^\s*\[\s*([\w.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]/.exec(line);
-    if (head) {
-      section = head[1];
-      sub = head[2]?.replace(/\\(.)/g, "$1");
-    }
-    const m = /^\s*([A-Za-z][\w-]*)\s*(?:=\s*(.*))?$/.exec(head ? line.slice(head[0].length) : line);
-    if (!m) continue;
-    const value = m[2] === undefined ? "true" : [...m[2].matchAll(/"((?:[^"\\]|\\.)*)"?|([#;].*)|([^"#;]+)/g)].map((x) => (x[2] ? "" : (x[1] ?? x[3]))).join("").trim();
-    put(config, section, sub, m[1], value, maybe);
-    if (/^include(if)?$/i.test(section) && m[1].toLowerCase() === "path") {
-      const to = value.startsWith("~/") ? path.join(os.homedir(), value.slice(2)) : path.resolve(path.dirname(file), value);
-      readConfig(to, config, maybe || section.length > 7, depth + 1);
-    }
-  }
-}
-
-/** The values that may be in force: the last certain one, and every later one that depends on a condition. */
-function inForce(config: Config, key: string): string[] {
-  const all = config.get(key) ?? [];
-  const from = all.findLastIndex((v) => !v.maybe);
-  return all.slice(Math.max(from, 0)).map((v) => v.value);
 }
 
 // ---- Resolving ------------------------------------------------------------------------------------------------------

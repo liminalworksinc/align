@@ -1,6 +1,7 @@
 import { createPublicKey, verify } from "node:crypto";
 import { randomInt } from "node:crypto";
 import { config } from "../config";
+import { deviceSharingChoices } from "./data-sharing";
 import { all, audit, get, LIVE_WS, run, tx } from "./db";
 import { V2Error, badRequest, conflict } from "./errors";
 import { event } from "./events";
@@ -529,6 +530,7 @@ export function listDevices(userId: string) {
   return rows.map((d) => ({
     ...d,
     workspaces: all<{ id: string; name: string }>("SELECT w.id, w.name FROM v2_device_grants g JOIN v2_workspaces w ON w.id = g.ws_id WHERE g.device_id = ? AND w.deleted_at IS NULL ORDER BY w.name", d.id),
+    sharing: d.revoked_at ? null : deviceSharingChoices(d.id),
   }));
 }
 

@@ -61,6 +61,12 @@ step health node --test --test-reporter=tap scripts/test-health.mjs
 # The read-only goal registry snapshot against the real migrations and goal code (no server).
 step goal-registry node scripts/test-goal-registry.mjs
 step budgets node scripts/test-budgets.mjs
+# Stamps against the real domain modules and migrations (no server).
+step stamps node --test --test-reporter=tap scripts/test-stamps.mjs
+# LIM-2529: every route a device token can call, and every MCP tool, is classed by what it may carry (no server).
+step transfer-routes node scripts/test-transfer-routes.mjs
+# Agents' questions to goal owners: every rule, against the real migrations and transactions (no server).
+step questions node --test --test-reporter=tap scripts/test-questions.mjs
 # The live relay's database rules and approval format against the local agent's own code, and the backup, migrate
 # and restore drill over every schema step from 36 (no server).
 step live-relay-schema node --test --test-reporter=tap scripts/test-v3-live-relay-schema.mjs
@@ -100,7 +106,7 @@ else skip test-image "no running Docker daemon"
 fi
 
 # ---- one node:test-style total (so `npm test` reports an exact count to tools that read it, e.g. litai) ----
-# Each static step counts as one test, and so do the steps without a count of their own; paste-lines, test-admin, invite-races, server-load, budgets, test-v2, test-oauth, test-agent-live and align-agent contribute their
+# Each static step counts as one test, and so do the steps without a count of their own; paste-lines, test-admin, invite-races, server-load, budgets, transfer-routes, test-v2, test-oauth, test-agent-live and align-agent contribute their
 # own counts from their logs.
 TOTAL_PASS=0; TOTAL_FAIL=0
 for s in lint typecheck syntax check-docs check-gates stage-pages; do
@@ -117,11 +123,12 @@ count "$LOGDIR/paste-lines.log" '^test-paste-lines: ([0-9]+) passed, ([0-9]+) fa
 count "$LOGDIR/test-admin.log" '^test-admin: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/goal-registry.log" '^test-goal-registry: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/budgets.log" '^test-budgets: ([0-9]+) passed, ([0-9]+) failed$'
+count "$LOGDIR/transfer-routes.log" '^test-transfer-routes: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/server-load.log" '^test-server-load: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/invite-races.log" '^test-invite-races: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/test-install.log" '^Summary: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/test-agent-live.log" '^([0-9]+) passed, ([0-9]+) failed$'
-for s in decision-inbox health access mcp-authority live-relay-schema migration-drill live-relay live-relay-agents handoff-invites; do # node:test steps report "# pass N" and "# fail N"
+for s in decision-inbox health access questions mcp-authority stamps live-relay-schema migration-drill live-relay live-relay-agents handoff-invites; do # node:test steps report "# pass N" and "# fail N"
   TAP_PASS="$(sed -nE 's/^# pass ([0-9]+)$/\1/p' "$LOGDIR/$s.log" 2>/dev/null)"
   TAP_FAIL="$(sed -nE 's/^# fail ([0-9]+)$/\1/p' "$LOGDIR/$s.log" 2>/dev/null)"
   if [[ -n "$TAP_PASS" && -n "$TAP_FAIL" ]]; then

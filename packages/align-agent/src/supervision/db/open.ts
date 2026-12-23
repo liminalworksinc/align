@@ -22,8 +22,10 @@ export function openDb(file: string): Db {
   ensureHome(dir);
   if (!fs.existsSync(file)) fs.closeSync(fs.openSync(file, "a", 0o600));
   lockFile(file);
-  const db = new DatabaseSync(file, { timeout: 5000 });
-  assertOwnDatabase(db, file);
+  return openChecked(file, false);
+}
+
+function initializeWritable(db: Db, file: string): void {
   // Free pages go back to the file system in small background steps (see vacuumSlice). The mode can only be chosen
   // before the first table exists; an existing database is converted by a full rewrite (v12, align compact).
   if (!(db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get())) db.exec("PRAGMA auto_vacuum=INCREMENTAL;");
@@ -35,7 +37,40 @@ export function openDb(file: string): Db {
   // Bounded ANALYZE: optimize on a multi-GB database would otherwise scan whole indexes and stall align-d for seconds.
   db.exec("PRAGMA analysis_limit=400; PRAGMA optimize=0x10002;");
   for (const suffix of ["-wal", "-shm"]) lockFile(file + suffix);
-  return db;
+}
+
+/**
+ * Open an existing Align database for reading only, or return null when the file does not exist. It never creates the
+ * file, never runs the schema or a migration and never writes, so a reader leaves
+ * the ledger as it found it and also works on an older schema: check hasTable and PRAGMA table_info before touching
+ * newer tables or columns.
+ */
+export function openDbReadOnly(file: string): Db | null {
+  if (!fs.existsSync(file)) return null;
+  return openChecked(file, true);
+}
+
+/** The caller owns the connection only after initialization succeeds. */
+function openChecked(file: string, readOnly: boolean): Db {
+  const db = new DatabaseSync(file, { readOnly, timeout: 5000 });
+  try {
+    assertOwnDatabase(db, file);
+    if (readOnly) db.exec("PRAGMA query_only=1;");
+    else initializeWritable(db, file);
+    return db;
+  } catch (error) {
+    try {
+      if (db.isOpen) db.close();
+    } catch {
+      // Preserve the ownership or migration error that prevented opening.
+    }
+    throw error;
+  }
+}
+
+/** Whether the database has a table with this name. */
+export function hasTable(db: Db, name: string): boolean {
+  return db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined;
 }
 
 /**
@@ -58,6 +93,7 @@ export function migrate(db: Db): void {
     const cols = (db.prepare(`PRAGMA table_info(${c.table})`).all() as { name: string }[]).map((r) => r.name);
     if (!cols.includes(c.column)) db.exec(c.ddl);
   }
+  admitOwnerQuestions(db); // v14: before the indexes, one of which is over a column it adds
   db.exec(POST_MIGRATION);
   const stored = Number((db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value: string } | undefined)?.value ?? SCHEMA_VERSION);
   if (stored < 4) reclassifyCommands(db); // v3, v4: command classification rules changed
@@ -245,6 +281,41 @@ function retailAntigravity(db: Db): void {
     }
     db.prepare("DELETE FROM tail_files WHERE parser = 'antigravity'").run();
     if (ids.length) rebuildRollups(db);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+
+/** v14: `owner_question` in the kind constraint, which SQLite can only change by a rebuild, and its two columns. */
+function admitOwnerQuestions(db: Db): void {
+  const sql = (db.prepare("SELECT sql FROM sqlite_master WHERE name = 'escalations'").get() as { sql: string } | undefined)?.sql ?? "";
+  if (sql.includes("'owner_question'")) return;
+  const columns = "escalation_id, session_id, harness, workstream_id, kind, question_text, options_json, context_span_id, status, answer_message_id, created_at, resolved_at";
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec(`CREATE TABLE escalations_v14 (
+      escalation_id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      harness TEXT NOT NULL,
+      workstream_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('decision_fork','permission_block','clarification','owner_question')),
+      question_text TEXT NOT NULL,
+      options_json TEXT,
+      context_span_id TEXT,
+      status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','answered','dismissed')),
+      answer_message_id TEXT,
+      created_at INTEGER NOT NULL,
+      resolved_at INTEGER,
+      question_id TEXT,
+      expires_at INTEGER
+    );
+    INSERT INTO escalations_v14 (${columns}) SELECT ${columns} FROM escalations ORDER BY rowid;
+    DROP TABLE escalations;
+    ALTER TABLE escalations_v14 RENAME TO escalations;
+    CREATE INDEX IF NOT EXISTS escalations_status ON escalations(status, created_at);
+    CREATE INDEX IF NOT EXISTS escalations_session ON escalations(session_id);`);
     db.exec("COMMIT");
   } catch (err) {
     db.exec("ROLLBACK");

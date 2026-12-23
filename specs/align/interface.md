@@ -82,6 +82,11 @@ so a v1 invite link leads to sign-in and the creation-code field. It SHALL serve
 - **WHEN** anyone opens `/` in Mode L or hosted
 - **THEN** the response is 200 with zero cookies and renders the public landing page and interactive Northstar preview with links to `/app/sign-in`, `/privacy`, and `/trust`
 
+#### Scenario: The preview by keyboard
+
+- **WHEN** a person moves through the Northstar preview's three steps with the keyboard (`scripts/test-v2.mjs` "tabs (Chrome): ...")
+- **THEN** the steps are one tab stop; the left and right arrow keys, Home and End move to a step and show it, wrapping at the ends; the panel is named by its step; a decision in the preview is said once to a screen reader; and a **Next** button leaves the keyboard on the step it opens. The public site's copy of the preview and its install switcher (`site/`) work the same way
+
 #### Scenario: Retired pages
 
 - **WHEN** someone opens `/setup` or `/w/<id>`, or `/new` in Mode L
@@ -521,6 +526,11 @@ the workspace no longer theirs (deleted, left or removed from in another tab: 40
 any more (it was deleted, or you left it or were removed from it), so the device was given nothing."), or the device
 given that workspace meanwhile (409 `already_granted`, "This device already has this workspace") SHALL show the server's
 message and read both lists again after any 404 or 409, so the row shows what is true now.
+For a live device whose server has released them, the row SHALL show **Derived findings** and **Excerpts** with whether
+each is on, what it shares, and a button that turns it on or off (`PUT /api/v2/devices/<id>/data-sharing`,
+[transfer authorization](transfer-authorization.md) "A person turns consent on"). The page the CLI prints
+(`?device=<id>&share=results|excerpts`) SHALL mark that choice and never turn it on by itself, and SHALL say so when the
+server has not released it. Sign in again SHALL return to the same address.
 
 #### Scenario: Give a device a workspace
 
@@ -823,8 +833,8 @@ Server-Sent Events stream per workspace and tab, `GET /api/v2/workspaces/<ws>/st
 viewers; a non-member `404`, an `Authorization` header `403 bearer_not_allowed`; at most 4 streams of one person on one
 workspace, and a cap per workspace and per server well under what the server takes in all, so streams never crowd out
 ordinary requests; one more is `429 too_many_streams`). The stream SHALL carry no content of its own: after a write to the workspace
-it reads the person's own views again (the Home, the change requests, the goals feed, the sessions, the alignments and
-presence) and names the ones that moved for that person (`change`), and the page reads those again through the reads it
+it reads the person's own views again (the Home, the change requests, the goals feed, the sessions, the alignments, the
+asks and presence) and names the ones that moved for that person (`change`), and the page reads those again through the reads it
 already makes, so the stream shows nobody anything their reads would not. A write to another workspace, or one the
 person can't read, SHALL send them nothing, and no event id SHALL let them count such writes: an id is an opaque token
 of their own stream, never a counter. A browser that reconnects with `Last-Event-ID` SHALL be told what moved meanwhile,
@@ -832,6 +842,27 @@ or to read everything again when the id is unknown (a restart). A keep-alive com
 15 seconds keeps proxies from closing it; every 30 seconds the stream checks the sign-in and membership again and ends
 with `gone` when either is lost. A page whose stream can't be opened or keeps failing SHALL say so in its header
 ("Updates when you act or reload") and keep its reads as before; one with a stream says "Live".
+
+The Requests tab, the goal page (the goal, its hold, its change requests, its Agents on this goal card and its Agent
+activity card) and the Asks tab SHALL read again when their views move, as the Home does (LIM-2516). A live read SHALL
+never blank what is on screen or take away what the person is doing: a filter, a search, an open form and its text
+stay. On the Asks tab a half-written "Came up again" note stays in its form when someone else decides or adds to that
+ask, and the ask keeps its place on the tab until the form is closed. When that decision means the ask takes no more
+notes (done, declined, withdrawn), the form SHALL stay open with its text editable and copyable, say why ("This ask was
+<marked done, declined or withdrawn> by <name>, so Align won't record this note. Your text stays here to copy."), have
+its Save off, and offer **Discard this note** (**Close** with nothing written); if the ask is reopened, Save is back. On the goal page, a New version form holding an edit SHALL stay on the version it opened on when a newer version
+lands: it says "This goal is now version <n>. Your edit started from version <m>, so Align won't save it over the newer
+one. Your text stays here to copy.", its Save is off, and **Start again from version <n>** opens it on the newer
+version; an untouched form simply follows the goal. An answer to a request on someone else's agent session moves none
+of the reader's views, so the Agents on this goal card shows it at its next read.
+
+On Home's Needs list and the Requests tab, a row that a live read added or changed SHALL be marked "New" or "Changed
+just now" for about 8 seconds, each mark for its own 8 seconds, and the list SHALL say it once politely to a screen
+reader ("1 new decision waits on you.", "1 request changed just now.", "1 new thing needs you."). Nothing is marked on
+the first read, on a reload, without a stream, or for what the person did on that page: a read that follows the page's
+own write within 3 seconds marks nothing, even if someone else's change arrived with it. With reduced motion the mark
+appears without its fade. On the Requests tab every row on screen when a live read is asked for stays in view, in its
+new state, and the filter stays where it was, until the person changes the filter or the search.
 
 An approval SHALL be seen travelling: on the review's lane map, the card the request moved to lights and the line it came
 along draws itself; on Home's goal lines and the Work page's sessions panel, the live presence line shows a member or
@@ -858,6 +889,26 @@ Presence names no person, key or title. With reduced motion the states show with
 
 - **WHEN** a stream drops and the browser reconnects with the last event id after a change it missed
 - **THEN** the new stream's `hello` names the views that moved; with an id the server doesn't know, `resync: true`
+
+#### Scenario: Changed in another window (`scripts/test-v2.mjs` "live surfaces (LIM-2516, Requests): ...")
+
+- **WHEN** an approver has the Requests tab open on "Waiting on me", a request on it is withdrawn in another window, and another request is sent
+- **THEN** the withdrawn request's row stays in view in its new state, marked "Changed just now", until the filter changes; the new request arrives marked "New" and the tab says "1 new decision waits on you."; each mark is gone after about 8 seconds; a request the approver approves from the row itself is never marked
+
+#### Scenario: An edit and a newer version (`scripts/test-v2.mjs` "live surfaces (LIM-2516, goal page): ...")
+
+- **WHEN** a goal's owner has the goal page open and a version of the goal is saved in another window, first with the New version form untouched, then while typing in it
+- **THEN** the untouched form follows the new version; the edited form keeps the typed text, says the goal is now the newer version, won't save over it, and **Start again** opens it on the newer version; the heading follows both times
+
+#### Scenario: An ask recorded elsewhere (`scripts/test-v2.mjs` "live surfaces (LIM-2516, Asks): ...")
+
+- **WHEN** a workspace owner has the Asks tab open, a member records an ask in another window, and the ask is accepted elsewhere while the owner is writing "Came up again" on it
+- **THEN** the ask shows without a reload, then shows as accepted, and the half-written note is still in its form
+
+#### Scenario: An ask closed under a half-written note (`scripts/test-v2.mjs` "live surfaces (LIM-2516, Asks): when the person who recorded an ask withdraws it ...")
+
+- **WHEN** the person who recorded an ask withdraws it while a workspace owner is writing "Came up again" on it
+- **THEN** the card stays under its heading, the form keeps the words and the cursor and says who withdrew the ask, Save is off, and **Discard this note** closes the form, records nothing, leaves the keyboard on the ask's card and lets the card move to the section it now belongs to
 
 #### Scenario: A paused session
 
@@ -1778,7 +1829,7 @@ form and workspace owners an import.
 #### Scenario: Came up again
 
 - **WHEN** a person presses **Came up again**
-- **THEN** a form with When (a date), What was said (up to 300 characters) and Where (up to 120) posts `{date, text, source_title}` to `.../asks/<id>/mention`
+- **THEN** a form with When (a date), What was said (up to 300 characters) and Where (up to 120) posts `{date, text, source_title}` to `.../asks/<id>/mention`; when the ask closes under the open form, "An ask closed under a half-written note" says what happens
 
 #### Scenario: Record an ask
 
@@ -1789,6 +1840,32 @@ form and workspace owners an import.
 
 - **WHEN** a workspace owner opens "Import asks (JSON, at most 60)", pastes a list of asks (or `{"asks": [...]}`) and presses **Import**
 - **THEN** the help names each field (a team by `team`, its name, or `team_id`) and lists "Teams here: <name> (team_id <id>), …", the page posts `{asks}` to `POST .../asks/import` and shows "Imported: <created> new, <merged> came up again, <unchanged> already recorded."
+
+### Requirement: Agents asking panel (proposed)
+
+Status: **PROPOSED, not ratified. Built as a proposal, off by default, not released** (LIM-2505). This is a stub; the behaviour it shows is
+specified in `directives` under "Proposed: an agent's question to the goal's owner", and the choices still open are
+listed there.
+
+The Asks tab SHALL show an "Agents asking" panel above the asks, from `GET /api/v2/workspaces/<ws>/questions`, only to
+a person who has at least one question to read (the owner of a goal a question is about, or the person whose session
+asked), and SHALL show nothing, not an empty panel, to anyone else. Each card SHALL show the goal's title, the limit's
+type and text as the server holds them for the question's goal version, the asker's name, the evidence label and the
+reason in fixed words, the stretch as counts and two times, the state with its closed reason in fixed words, and for
+each of the facts in `directives` "Six facts are recorded apart" one line with its evidence class label
+(`app/app/_ui/ds/evidence-label.tsx`). It SHALL show no file name, path, branch, commit, excerpt or text from the
+session, because the server holds none. To the goal's owner a card in state `open` or `deferred` SHALL offer
+**Continue**, **Steer**, **Switch goal**, **Defer** and **Dismiss finding**, with a note field of at most 280
+characters on Steer and Switch goal and a goal picker on Switch goal; to the asker, and to a goal owner whose role is
+viewer, it SHALL offer no answer button. When a Steer or Switch goal is refused because a request of that type is
+already waiting on the goal, the card SHALL say so in the request path's own words and keep the question open. No
+card SHALL say that an agent followed, complied with or ignored an answer, and the panel SHALL fit a 390 pixel wide
+screen.
+
+#### Scenario: The owner and the asker see the same question differently
+
+- **WHEN** Lena's session has an open question on Dana Lee's goal "Ship the v2 onboarding flow", and Dana, Lena, Milo (a member) and a viewer each open the Asks tab
+- **THEN** Dana sees the card with the five buttons and "Shown to Dana" once it has loaded; Lena sees the same card with no buttons and the line "Waiting for Dana, not yet answered"; Milo and the viewer see no "Agents asking" panel at all
 
 ### Requirement: Agent activity on the goal page
 
@@ -2001,6 +2078,17 @@ The app SHALL show a plain error page for any render error, without the error me
 - **WHEN** an `/app` page or the consent page is waiting for the server
 - **THEN** it shows "Loading Align…" (whole page) or "Loading…" (one card) instead of an empty screen, and an API error shows the server's message in red
 
+### Requirement: A page for an address with no page
+
+In Mode L an address with no page SHALL answer 404 with "Page not found", what to try, and a link to the person's
+workspaces, in the app's own look. It SHALL NOT say whether something exists that the person can't see. A hosted server
+answers an address outside its allowlist, and either mode a refused live relay page, with the plain 404 it gave before.
+
+#### Scenario: An address with no page
+
+- **WHEN** someone opens `/setup` in Mode L (`scripts/test-v2.mjs` "not found (Chrome): ...")
+- **THEN** the answer is 404 and the page says "Page not found", "Nothing is at this address, or part of the link is missing. Open the link again from where you got it." and links to `/app`
+
 ### Requirement: Form fields are named by their labels
 
 Every labelled field in the web app (a text field, a text area or a select under a visible label) SHALL have as its
@@ -2011,6 +2099,28 @@ never be part of its name.
 
 - **WHEN** a screen reader reaches the invite form's Role select or the Team select
 - **THEN** it reads "Role" or "Team (optional)", not "Role Member Viewer (read only) Owner"
+
+### Requirement: Text is readable on every surface
+
+In both themes, text SHALL have a contrast of at least 4.5:1 with what is behind it (3:1 for large text), counting the
+tint of a selected, changed or status surface. The approved tint SHALL sit on the panel surface, and quiet text on a
+tinted row SHALL use the second text colour.
+
+#### Scenario: A changed measure in the light theme
+
+- **WHEN** a person reads a decision's added measure and its target in the light theme
+- **THEN** the target on the tinted row is at least 4.5:1, where the quiet text colour there would be 4.16:1
+
+### Requirement: Every page names itself
+
+Every page SHALL set a browser title that says which page it is, "<page> · Align" ("Goals · Align", "Sign in · Align"),
+so tabs, history and a screen reader can tell pages apart. A title SHALL be fixed words: never a goal, person or
+workspace name, which would land in browser history and on shared screens.
+
+#### Scenario: Two tabs of one workspace
+
+- **WHEN** a person has the Goals page and the Asks page open (`scripts/test-v2.mjs` "page titles (Chrome): ...")
+- **THEN** the tabs read "Goals · Align" and "Asks · Align"
 
 ### Requirement: No prerender errors in the server log
 
@@ -2058,6 +2168,17 @@ pills with their own colors: "accepted by the developer" green, "declined" red a
   that person out would tell the requester, who can see the dependency and the people, exactly who can't see it, which
   "Nobody approves or launches a dependency they can't see" forbids; an unnamed "someone who can see every goal it
   depends on" says the same thing whenever the set is small. No safe wording is chosen yet, so the full set stays.
+
+### Requirement: File names on Sessions
+
+For the person's own shared session, when the server has released file names, Sessions SHALL offer **Share file names**,
+state in a confirmation what is sent and who can see it, and turn names on for that session only. A session whose names
+are on SHALL offer **Stop sharing file names**, whatever the server has released.
+
+#### Scenario: Turning on what the CLI asked for
+
+- **WHEN** a person opens the page `align data-sharing results on` printed and presses **Turn on**, then opens Sessions, presses **Share file names** and confirms (`scripts/test-v2.mjs` "ui (Chrome, LIM-2529): ...")
+- **THEN** opening the pages changed nothing, derived findings are on for that device only, and names are on for that session only
 
 ### Requirement: Deliberate excerpts on Sessions
 

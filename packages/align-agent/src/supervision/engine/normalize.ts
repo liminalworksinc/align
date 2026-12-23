@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { EventKind } from "./ingest.ts";
 import { gitSubcommands, segments, shellWriteTargets, tokens } from "./commands.ts";
+import { fileUses, shellCommands } from "./shell-actions.ts";
 
 export interface ToolItem {
   kind: EventKind;
@@ -74,7 +75,11 @@ function shellItems(cmd: string | null, cwd?: string | null): ToolItem[] {
     const p = f.startsWith("~/") ? path.join(process.env.HOME ?? "", f.slice(2)) : resolvePath(f, cwd);
     if (p && !items.some((it) => it.target === p)) items.push({ kind: "file_edit", target: p, via: "shell" });
   }
-  return items;
+  if (items.length === 1 || !cwd || !cmd!.includes("<<")) return items;
+  // A heredoc inside quotes can pass for a file written here when it is text for another machine: `colima ssh -- sh -c "cat > /opt/x <<E ..."`.
+  const { commands, complete } = shellCommands(cmd!, cwd, false);
+  const written = new Set(commands.flatMap(fileUses).filter((u) => u.op === "edit").map((u) => u.path));
+  return complete ? items.filter((it) => !it.via || written.has(it.target!)) : items;
 }
 
 /** Read a JS string literal (or array of them) that starts at text[i]. Template literals are kept raw. */

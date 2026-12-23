@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { listAlignments } from "./alignments";
+import { listAsksFrom, storedAsks } from "./asks";
 import { listChangeRequests } from "./changes";
 import { all, get, onWsChange, openDb } from "./db";
 import { V2Error } from "./errors";
@@ -8,6 +9,7 @@ import { workspaceHome } from "./home";
 import { webAuth } from "./http";
 import { sha256hex } from "./ids";
 import type { PolicyPrincipal } from "./policy";
+import { questionsFor } from "./questions";
 import { everyonesSessions, FUTURE_SKEW_MS, mySessions } from "./sessions";
 import { enter } from "./workspaces";
 
@@ -16,10 +18,10 @@ import { enter } from "./workspaces";
 //
 // What a stream says is computed from the reader's own reads, never from the write that caused it: after a write to the
 // workspace (lib/v2/db.ts touchWs, at COMMIT), each open stream reads its reader's views again (the Home, the change
-// requests, the goals feed, the sessions, the alignments, and presence below) and sends `change` with the names of the
-// views that differ for that reader. So a stream carries no content of its own and tells a reader only what their own
-// reads would show them a moment later: a change they can't read moves none of their views and sends nothing. Another
-// workspace's writes never reach the stream at all (the listeners are per workspace).
+// requests, the goals feed, the sessions, the alignments, the asks, and presence below) and sends `change` with the
+// names of the views that differ for that reader. So a stream carries no content of its own and tells a reader only what
+// their own reads would show them a moment later: a change they can't read moves none of their views and sends nothing.
+// Another workspace's writes never reach the stream at all (the listeners are per workspace).
 //
 // Resume: every event has an id that means nothing outside this reader's stream: a random token, never a counter, so
 // no reader can count writes they can't see (audit M1, LIM-2503). The server keeps, per reader, which views it sent
@@ -31,9 +33,10 @@ import { enter } from "./workspaces";
 //
 // One write wakes every open stream of its workspace, and SQLite here is synchronous, so the reads are arranged to let
 // ordinary requests through: the streams read one at a time, each in its own turn of the event loop, and what does not
-// depend on who reads (which sessions Align heard from, the owners' list of everyone's sessions) is read once for all of
-// them, as are the views of one person with several tabs, for as long as nothing in the database changed (`shared`).
-// What differs by reader (goals they can read, their own sessions) is always worked out for that reader.
+// depend on who reads (which sessions Align heard from, the owners' list of everyone's sessions, the workspace's asks as
+// stored) is read once for all of them, as are the views of one person with several tabs, for as long as nothing in the
+// database changed (`shared`). What differs by reader (goals and asks they can read, their own sessions) is always
+// worked out for that reader.
 //
 // Caps, so streams never crowd out ordinary requests on one machine (founder ruling 2026-11-11): STREAM_CAP per person
 // per workspace, a workspace-wide cap and a total for the process (ALIGN_LIVE_STREAMS_PER_WORKSPACE, default 50;
@@ -61,7 +64,7 @@ export const streamsTotal = () => envInt("ALIGN_LIVE_STREAMS_TOTAL", 200);
 /** An event id: random, opaque, never derived from a counter. */
 const newEventId = () => randomBytes(12).toString("base64url");
 
-export const LIVE_VIEWS = ["home", "changes", "goals", "sessions", "alignments", "presence"] as const;
+export const LIVE_VIEWS = ["home", "changes", "goals", "sessions", "alignments", "asks", "questions", "presence"] as const;
 export type LiveView = (typeof LIVE_VIEWS)[number];
 
 interface LiveState {
@@ -236,6 +239,9 @@ function readViews(pp: PolicyPrincipal): Views {
     goals: h(() => goalsFeed(pp).version),
     sessions: h(() => [mySessions(pp), pp.wsRole === "owner" ? shared(`everyone\0${pp.wsId}`, () => sha256hex(JSON.stringify(everyonesSessions(pp)))) : null]),
     alignments: h(() => listAlignments(pp)),
+    // Every ask the reader can read, as the Asks tab lists them (LIM-2516): the Home counts only the ones waiting on them.
+    asks: h(() => listAsksFrom(pp, shared(`asks\0${pp.wsId}`, () => storedAsks(pp.wsId)))),
+    questions: h(() => questionsFor(pp)),
     presence: h(() => (presence = presenceFor(pp, undefined, () => shared(`heard\0${pp.wsId}`, () => heardSessions(pp.wsId, Date.now()))))),
   };
   return { hashes, presence };

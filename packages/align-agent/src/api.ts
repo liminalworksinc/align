@@ -341,21 +341,35 @@ export interface Refused {
  * silently (C3-4). Returns the answer (null when the server could not be reached) and the items still refused.
  */
 export async function postTimed<T extends { at: string }>(ctx: Ctx, path: string, field: string, items: T[], what: string,
-  extra: Record<string, unknown> = {}, prepare?: () => Promise<(item: T) => T | null>): Promise<{ r: Resp | null; refused: Refused[] }> {
-  const send = async (list: T[]) => {
+  extra: Record<string, unknown> = {}, prepare?: (item: T) => T | null,
+  authorize?: (body: Record<string, unknown>) => Promise<{ headers: Record<string, string>; live: () => boolean } | Resp>): Promise<{ r: Resp | null; refused: Refused[] }> {
+  const send = async (list: T[]): Promise<{ r: Resp | null; refused: Refused[] }> => {
     let sent: number[] = [];
-    const makeItem = await prepare?.();
-    const r = await api(ctx, "POST", path, { redirect: "error", bodyAtSend: () => {
+    const makeBody = (): Record<string, unknown> => {
       sent = [];
       const offset = clockOffset(ctx.home);
       const batch = list.flatMap((item, index) => {
-        const ready = makeItem ? makeItem(item) : item;
+        const ready = prepare ? prepare(item) : item;
         if (!ready) return [];
         sent.push(index);
         return [{ ...ready, at: serverIso(ready.at, offset, true) }];
       });
       return { ...extra, [field]: batch };
+    };
+    // A batch that needs a grant is fixed before the grant is asked for, and sent as it was or not at all.
+    const fixed = authorize ? makeBody() : null;
+    const permission = fixed ? await authorize!(fixed).catch(() => null) : null;
+    if (fixed && !permission) return { r: null, refused: [] };
+    if (permission && "status" in permission) return { r: permission, refused: [] };
+    let withdrawn = false;
+    const r = await api(ctx, "POST", path, { redirect: "error", ...(permission ? { headers: permission.headers } : {}), bodyAtSend: () => {
+      if (!fixed) return makeBody();
+      withdrawn = !permission!.live();
+      if (withdrawn) throw new Error("Sharing changed before this was sent.");
+      return fixed;
     } }).catch(() => null);
+    // Turned off here, or expired, on the way: nothing was sent, as if Align had refused the grant.
+    if (withdrawn) return { r: { status: 409, json: { error: "grant_void" }, clockOffsetMs: null } as unknown as Resp, refused: [] };
     const refused = Array.isArray(r?.json?.refused) ? (r.json.refused as Refused[]).flatMap(({ index, reason }) =>
       sent[index] === undefined ? [] : [{ index: sent[index], reason }]) : [];
     return { r, refused: [...refused, ...list.flatMap((_, index) => sent.includes(index) ? [] : [{ index, reason: "not_sent" }])] };

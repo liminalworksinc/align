@@ -25,18 +25,23 @@ import { layout, localId } from "./shared/layout.ts";
 import type { AnalysisExtension, AnalysisNotice, AnalysisTurn, Evidence } from "./shared/analysis.ts";
 import { invalidatePastOffer, type SuggestionOrigin, type SuggestionReply, type SuggestionStage } from "./shared/goal-suggestions.ts";
 import type { Harness, Limit, SpoolRecord } from "./shared/types.ts";
+import { grantRefused, readSharingChoices, requestGrant } from "./transfer.ts";
 
 const MAX_JOBS = 8;
 const MAX_SEND = 8;
 const RUN_MS = 3000;
 const SEND_TIMEOUT = 750;
 const CONSENT = "analysis_results_consent";
+const CHOICES_READ = "sharing_choices_read";
+const CHOICES_EVERY_MS = 5 * 60_000;
 const MAX_MODEL_SEND_MS = 1500;
 const modelConsentKey = (ws: string) => `analysis_model_check_consent:${ws}`;
 const MODEL_CHECK = { kind: "model_check", tier: 3, recipient: "provider" } as const satisfies AnalysisExtension;
 type WorkspaceService = Extract<DecisionService, { provider: "workspace" }>;
 type ModelConsent = { service: WorkspaceService; device: string; enabledFrom: string };
-type Consent = { device: string; enabledFrom: string | null; pending: boolean; sendOff?: boolean; order?: number };
+/** Derived results: `enabledFrom` is the person's choice in the browser as Align last reported it. `pending` is an off
+ *  made here that Align has not acknowledged. */
+type Consent = { device: string; enabledFrom: string | null; pending: boolean };
 type Scope = { ws: string; key: string; device: string; server?: string };
 type Wire = { id: string; epoch_id: string; goal_version: number; limit_id: string; evidence: Evidence; digest: string; turn_started_at: string };
 type Source = { turn: Pick<AnalysisTurn, "root" | "at" | "transcript" | "endOffset">; harness: Harness; native: string };
@@ -275,41 +280,26 @@ function addModelFindings(ctx: Ctx, job: Job, input: JobInput, checked: Limit[],
   return added;
 }
 
+/** Deliver an off that Align has not acknowledged. Nothing here can turn sharing on. */
 async function syncConsent(ctx: Ctx, deadline: number) {
   const consent = consentOf(ctx);
-  if (consent?.pending && consent.device === currentDevice(ctx) && Date.now() < deadline) {
-    const current = () => {
-      const choice = consentOf(ctx);
-      return choice?.device === consent.device && choice.order === consent.order && choice.enabledFrom === consent.enabledFrom;
-    };
-    const send = async (enabled: boolean) => api(ctx, "PUT", "/api/v2/devices/self/data-sharing", {
-      bodyAtSend: () => {
-        if (!current()) throw new Error("A newer sharing choice replaced this request.");
-        return { enabled };
-      },
-      timeoutMs: timeout(deadline), deadline, redirect: "error",
-    });
-    if (consent.sendOff) {
-      const off = await send(false);
-      if (!current() || off.status !== 200 || off.json?.enabled !== false) return;
-      consent.sendOff = false;
-      kvSet(ctx.db, CONSENT, JSON.stringify(consent));
-      if (!consent.enabledFrom) {
-        kvSet(ctx.db, CONSENT, JSON.stringify({ ...consent, pending: false }));
-        return;
-      }
-    }
-    const res = await send(!!consent.enabledFrom);
-    if (!current()) return;
-    if (res.status === 403 && res.json?.error === "results_unavailable") {
-      tx(ctx.db, () => {
-        kvSet(ctx.db, CONSENT, JSON.stringify({ ...consent, enabledFrom: null, pending: false }));
-        ctx.db.prepare("DELETE FROM sharing_outbox WHERE kind = 'analysis_put'").run();
-      });
-      return "unavailable" as const;
-    }
-    if (res.status === 200 && res.json?.enabled === !!consent.enabledFrom) kvSet(ctx.db, CONSENT, JSON.stringify({ ...consent, pending: false }));
-  }
+  if (!consent?.pending || consent.device !== currentDevice(ctx) || Date.now() >= deadline) return;
+  const res = await api(ctx, "PUT", "/api/v2/devices/self/data-sharing", {
+    body: { enabled: false }, timeoutMs: timeout(deadline), deadline, redirect: "error",
+  });
+  if (res.status === 200 && res.json?.enabled === false) kvSet(ctx.db, CONSENT, JSON.stringify({ ...consent, pending: false }));
+}
+
+/** Take up what the person chose in the browser. An off made here wins until Align has it. */
+export async function refreshResultsChoice(ctx: Ctx, deadline = Date.now() + SEND_TIMEOUT): Promise<void> {
+  const choices = await readSharingChoices(ctx, { timeoutMs: timeout(deadline), deadline });
+  if (!choices) return;
+  tx(ctx.db, () => {
+    const current = consentOf(ctx);
+    if (current?.pending && current.device === choices.device) return;
+    kvSet(ctx.db, CONSENT, JSON.stringify({ device: choices.device, enabledFrom: choices.results.enabled ? choices.results.since : null, pending: false } satisfies Consent));
+    if (!choices.results.enabled) ctx.db.prepare("DELETE FROM sharing_outbox WHERE kind = 'analysis_put'").run();
+  });
 }
 
 /** A later check or goal suggestion must declare its tier here before receiving input. */
@@ -441,24 +431,18 @@ export async function setGoalSuggestionConsent(ctx: Ctx, recipient: AnalysisExte
   }
 }
 
-export async function setResultsEnabled(ctx: Ctx, enabled: boolean): Promise<"saved" | "pending" | "unavailable"> {
+/** Off here at once, then at Align (now, or at the next sync). */
+export async function turnResultsOff(ctx: Ctx): Promise<"saved" | "pending"> {
   const device = currentDevice(ctx);
-  if (enabled && (!device || !signedIn(ctx.home))) throw new Error("Sign in on this machine before sharing derived results.");
   tx(ctx.db, () => {
-    const current = consentOf(ctx);
-    const enabledFrom = enabled ? (current?.device === device ? current?.enabledFrom : null) ?? new Date().toISOString() : null;
-    const owner = device ?? current?.device;
-    if (owner) kvSet(ctx.db, CONSENT, JSON.stringify({
-      device: owner, enabledFrom, pending: true, order: (current?.order ?? 0) + 1,
-      sendOff: !enabled || (current?.device === owner && (current.sendOff || (current.pending && !current.enabledFrom))),
-    } satisfies Consent));
-    if (!enabled) ctx.db.prepare("DELETE FROM sharing_outbox WHERE kind = 'analysis_put'").run();
+    const owner = device ?? consentOf(ctx)?.device;
+    if (owner) kvSet(ctx.db, CONSENT, JSON.stringify({ device: owner, enabledFrom: null, pending: true } satisfies Consent));
+    ctx.db.prepare("DELETE FROM sharing_outbox WHERE kind = 'analysis_put'").run();
   });
   const unlock = await waitForAnalysisLease(ctx);
   const unbind = bindDevice(ctx, device);
   try {
-    if (stillBound(ctx) && signedIn(ctx.home)
-      && await syncConsent(ctx, Date.now() + SEND_TIMEOUT).catch(() => undefined) === "unavailable") return "unavailable";
+    if (stillBound(ctx) && signedIn(ctx.home)) await syncConsent(ctx, Date.now() + SEND_TIMEOUT).catch(() => undefined);
     return consentOf(ctx)?.pending ? "pending" : "saved";
   } finally {
     unbind();
@@ -481,22 +465,16 @@ async function putResult(ctx: Ctx, row: QueuedRow, scope: Scope, wire: Wire, dea
   const epoch = ctx.db.prepare("SELECT synced FROM epochs WHERE epoch_id=? AND local_id=?").get(wire.epoch_id, row.local_id) as { synced: number } | undefined;
   if (epoch?.synced !== 1) return !epoch || epoch.synced < 0 ? "denied" : "retry";
   const url = base(scope);
-  const policyUrl = `${url}?status=1&epoch=${encodeURIComponent(wire.epoch_id)}`;
-  const remaining = decisionWindowStart();
-  const permission = await api(ctx, "GET", `${policyUrl}&phase=dispatch`, { timeoutMs: timeout(deadline), deadline, redirect: "error" });
   const definitive = (status: number) => status >= 400 && status < 500 && status !== 429;
-  if (permission.status !== 200) return definitive(permission.status) ? "denied" : "retry";
-  const status = permission.json;
-  if (status?.available !== true || status.enabled !== true || !startedAfterConsent(wire.turn_started_at, status.enabled_since)) return "denied";
-  const duration = decisionWindow(permission);
-  const revision = status.revision;
-  if (!duration || typeof revision !== "string" || !/^[a-f0-9]{32}$/.test(revision)) return "denied";
+  const { grant, status } = await requestGrant(ctx, scope.ws, { capability: "finding", session_key: scope.key, epoch_id: wire.epoch_id }, wire,
+    { timeoutMs: timeout(deadline), deadline });
+  if (!grant) return definitive(status) ? "denied" : "retry";
   let cancelled = false;
   let sent;
   try {
-    sent = await api(ctx, "POST", url, { body: wire, timeoutMs: timeout(deadline), deadline, redirect: "error",
+    sent = await api(ctx, "POST", url, { body: wire, headers: grant.headers, timeoutMs: timeout(deadline), deadline, redirect: "error",
       dispatch: (send) => {
-        if (!allowed() || remaining(duration) <= 0) {
+        if (!allowed() || !grant.live()) {
           cancelled = !allowed();
           throw new Error("Sharing changed before sending the finding.");
         }
@@ -510,12 +488,11 @@ async function putResult(ctx: Ctx, row: QueuedRow, scope: Scope, wire: Wire, dea
     throw e;
   }
   if (sent.status === 200 && allowed() && Object.keys(wire).every((key) => sent.json?.[key] === wire[key as keyof Wire])) {
-    const answer = await api(ctx, "GET", `${policyUrl}&phase=answer&revision=${revision}`, { timeoutMs: timeout(deadline), deadline, redirect: "error" });
-    if (answer.status !== 200 || answer.json?.enabled !== true || !allowed()) return "retry";
     ctx.db.prepare("UPDATE analysis_copies SET acknowledged=1 WHERE local_id=? AND workspace=? AND session_key=? AND id=?")
       .run(row.local_id, scope.ws, scope.key, wire.id);
     return "sent";
   }
+  if (grantRefused(sent)) return "retry"; // nothing was stored: the next pass asks again, or finds it was turned off
   return definitive(sent.status) ? "refused" : "retry";
 }
 
@@ -578,6 +555,11 @@ async function runLocalAnalysis(ctx: Ctx, deadline: number): Promise<number> {
   const unbind = bindDevice(ctx);
   try {
     const jobs = ctx.db.prepare("SELECT * FROM analysis_jobs WHERE next_at<=? ORDER BY ended_at LIMIT ?").all(Date.now(), MAX_JOBS) as Job[];
+    if (signedIn(ctx.home) && Date.now() - Number(kvGet(ctx.db, CHOICES_READ) ?? 0) >= CHOICES_EVERY_MS
+      && jobs.some((job) => (JSON.parse(job.input) as JobInput).turn.binding)) {
+      kvSet(ctx.db, CHOICES_READ, String(Date.now()));
+      await refreshResultsChoice(ctx, Math.min(deadline, Date.now() + SEND_TIMEOUT)).catch(() => undefined);
+    }
     for (const job of jobs) {
       if (Date.now() >= deadline) break;
       const input = JSON.parse(job.input) as JobInput;

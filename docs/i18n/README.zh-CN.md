@@ -9,7 +9,7 @@
 
 <p align="center">
   <strong>让每个编程 Agent 始终按已批准的计划前进。</strong><br>
-  面向 Claude Code、Codex、Antigravity、Cursor 与 Gemini CLI 的版本化团队目标、多模型提供商 BYOK 代码审查、支持跨系统审批的零 Docker 与封闭容器可撤销沙盒，以及多人协作的队友收件箱（Teammate Inbox）。
+  计划只需改一次。Align 会把它送达团队共享的 Claude Code、Codex、Cursor、Gemini CLI 与 Antigravity 会话，并能在 Agent 下一次修改之前让它停下。
 </p>
 
 <p align="center">
@@ -17,9 +17,6 @@
   <a href="https://github.com/liminalworksinc/align/stargazers"><img src="https://img.shields.io/github/stars/liminalworksinc/align?style=flat-square&logo=github" alt="GitHub stars"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT"></a>
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
-  <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-5%20Coding%20Harnesses-111827?style=flat-square" alt="支持 Claude Code、Codex、Antigravity、Cursor 与 Gemini CLI"></a>
-  <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protocol: MCP + OAuth"></a>
-  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Ed25519%20TTY-0F766E?style=flat-square" alt="Local-First: SQLite + macOS Touch ID 与 Linux/SSH Ed25519 TTY"></a>
 </p>
 
 <p align="center">
@@ -27,108 +24,65 @@
 </p>
 
 <p align="center">
-  <a href="#see-it-in-action">实景预览</a> · <a href="#quick-start">快速开始</a> · <a href="#how-it-works">工作原理</a> · <a href="#why-align">为什么选择 Align</a> · <a href="../../packages/align-agent/README.md">CLI 与命令</a> · <a href="../MCP.md">MCP</a> · <a href="../OPERATIONS.md">运维与自托管</a> · <a href="../../SECURITY.md">安全与信任</a>
+  <a href="#quick-start">快速开始</a> · <a href="#why-align">为什么选择 Align</a> · <a href="#how-it-works">工作原理</a> · <a href="#what-align-does-not-do-yet">限制</a> · <a href="../user/getting-started.md">文档</a>
 </p>
-
----
 
 <a id="see-it-in-action"></a>
-## 实景预览
-
-**公开首页与可交互的 Northstar 控制闭环预览（`/`）：**
-
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="../assets/preview-landing-light.png">
-    <img src="../assets/preview-landing-dark.png" alt="Align 公开首页与可交互的 Northstar 控制闭环预览" width="100%">
-  </picture>
+  <img src="../assets/align-control-loop.gif" alt="一项计划变更先被批准，再发布到正在运行的 Claude Code 会话，随后目标被暂停，Agent 的下一次修改因此被阻止。最后，队友的修改落地到一个草稿分支。" width="100%">
 </p>
 
-**多人协作的队友收件箱（`/app/inbox`）与 4 项日常工作循环导航：**
+<p align="center"><sub>使用示例数据的交互式预览：批准计划变更，发布到运行中的会话，然后暂停目标。Agent 的下一次修改会被拒绝。</sub></p>
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="../assets/preview-inbox-light.png">
-    <img src="../assets/preview-inbox-dark.png" alt="Align 队友收件箱与 4 项日常工作循环导航" width="100%">
-  </picture>
-</p>
+<a id="try-it-on-your-own-sessions-first"></a>
+## 先用自己的会话试试
 
----
+`align audit` 读取你电脑上已有的 Claude Code 和 Codex 日志，显示你反复给出的指令。它不需要账号、服务器或 API 密钥，不发送任何内容，也不写入任何内容。
+
+```sh
+# macOS，使用 Homebrew
+brew install liminalworksinc/tap/align
+
+# 或 macOS / Linux，使用 Node.js 24+
+curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash -s -- --cli-only
+```
+
+```sh
+align audit --show-text
+```
+
+以下是部分输出，来自五个虚构的会话：
+
+```text
+Sessions read: 5 (5 Claude Code, 0 Codex) from 5 log files.
+Possible corrections: 3 (1 facts, 1 redo, 1 scope).
+
+Instructions you keep repeating:
+- "verify before relying on it": stated 4 times across 4 sessions.
+- In your words, "Don't edit the lockfile.": 4 times across 4 sessions.
+```
+
+它只对你输入的文字做模式匹配，所以请把这些次数当作值得查看的提示，而不是测量结果。[审计的工作方式](../../packages/align-agent/README.md#local-audit-align-audit)
 
 <a id="why-align"></a>
 ## 为什么选择 Align？
 
-编程 Agent 跑得很快，而团队计划变化得更快。缺少统一的控制层时，运行中的会话容易偏离昨天的旧规格，代码改动未经审查就直接落地，Token 消耗直到月底收到账单才浮出水面，跨队友的 Agent 协作则沦为在 Slack 里互相粘贴 diff。
+你会对一个 Agent 重复同样的话，团队就会对所有 Agent 重复同样的话。计划在 Slack 或文档里变了，已经在运行的会话却还在按旧计划开发。
 
-| 痛点 | 没有 Align | 使用 Align |
-| --- | --- | --- |
-| **Agent 偏离目标** | 计划变更停留在 Slack 或 Notion 里，运行中的会话仍在按昨天的旧规格写代码。 | 不可变的版本化目标、明确的审批人集合、每次读取均留有送达回执，并跨 Claude Code、Codex、Antigravity、Cursor 与 Gemini CLI 实时下发重规划（replan）、暂停（hold）或停止（stop）指令。 |
-| **无保护的直接修改与审查** | 一次性 Shell 执行直接改写工作区，没有审计记录也无法回滚。 | 多模型提供商 BYOK 代码审查（Anthropic、OpenAI 或本地 OpenAI 兼容端点）、零 Docker 的 `patch_worktree` 或封闭容器沙盒编辑，经跨系统本地审批确认（macOS Touch ID 或 Linux/SSH Ed25519 TTY；浏览器登录支持 WebAuthn 通行密钥），按字节记录回执（`align sent --share-card`），并可通过 `align undo` 一键撤销。 |
-| **Token 开销不透明** | 看不清哪些目标在消耗 Token，也无法及时察觉团队何时超出月度预算。 | 按官方标价在本地计量对话记录消耗（对云端不透明的客户端诚实标注未计量状态）、目标级 Agent 时间目标占比，以及带 80% / 100% 提醒的团队月度预算。 |
-| **在聊天软件里复制粘贴 diff** | 队友通过聊天工具来回传补丁，很容易互相覆盖本地工作文件。 | 多人协作的 **Teammate Inbox**（`/app/inbox`）与静态零字节留存的 `/app/h/<token>` 交接邀请链接，支持单次批准、保存长期权限，或将收到的修改落地到新的草稿分支（`align drafts`）。 |
-
----
-
-## Align 现已提供的能力
-
-<table>
-  <tr>
-    <td><b>版本化目标与提案</b></td>
-    <td>为公司与团队定义清晰的目标，包含负责人、衡量指标与约束边界（<code>must</code>、<code>must not</code>、<code>out of scope</code>）。任何人都可以在<b>目标提案</b>（<code>/app/w/&lt;ws&gt;/requests</code>）中发起变更，仅审批人集合有权决定（其他人将收到 HTTP 403），且<b>批准不等于上线</b>：在审批人正式发布更新前，已连接的会话仍停留在当前版本。目标的负责人也可以不经提案直接保存新版本，该目标的会话会在下一轮收到。</td>
-  </tr>
-  <tr>
-    <td><b>覆盖 5 大编程客户端的实时 Hooks</b></td>
-    <td>使用零依赖的 <code>align</code> CLI 配对你的电脑，接入 <b>Claude Code</b>、<b>OpenAI Codex</b>、<b>Antigravity</b>、<b>Cursor</b> 与 <b>Gemini CLI</b>（以及 OpenCode）。离线 Hooks 在 300 ms 截止时间内完成运行，在本地计量 Token 消耗，如实汇报客户端能力与执行边界状态，并在下一次提示词或工具调用时送达已发布的目标变更、replan / checkpoint / switch-goal 请求、停止指令以及默认阻断（fail-closed）的目标暂停指令。</td>
-  </tr>
-  <tr>
-    <td><b>多模型提供商 BYOK、零 Docker 沙盒与跨系统审批</b></td>
-    <td>运行 <code>align on</code>，即可通过直连 TLS 接入 <b>Anthropic</b>、<b>OpenAI</b> 或<b>本地 / OpenAI 兼容</b> BYOK 端点（提示词从不经由 Align 中转）。开箱即可启用<b>零 Docker</b> 的 Tier 1（<code>patch_worktree</code>）模式，也可升级为无网络的 Tier 2 封闭容器模式（<code>align sandbox setup</code>）。所有敏感传输均在本地通过 <b>macOS Touch ID</b>（Secure Enclave P-256）或 Linux/SSH <b>Ed25519 TTY 软件密钥</b>完成授权（浏览器登录支持 <b>WebAuthn 通行密钥</b>），逐字节记录于 <code>align sent</code>，可通过 <code>align sent --share-card</code> 导出可直接贴入 PR 的 Markdown 回执卡片，用 <code>align limit</code> 设置消费上限，并用 <code>align undo</code> 干净回滚。</td>
-  </tr>
-  <tr>
-    <td><b>多人协作 Teammate Inbox 与 <code>/app/h/&lt;token&gt;</code> 交接</b></td>
-    <td>通过 <code>align ask</code>、<code>/app/inbox</code> 或 <code>align inbox</code> 在队友之间收发代码审查与编辑请求。可将静态零字节留存的 <code>/app/h/&lt;token&gt;</code> 交接邀请链接分享给尚未加入工作区的队友（在双方均确认前不会上传任何源码字节），支持单次批准、按仓库或队友保存权限、拒绝，或将收到的修改直接落地到新的草稿分支（<code>align drafts</code>），完全不触碰当前工作区文件。</td>
-  </tr>
-  <tr>
-    <td><b>Agent 时间分配与团队预算</b></td>
-    <td>为目标配置版本化的 Agent 时间目标占比，在 Spend 页面追踪近 7 天与近 6 周的实际消耗，并可选择性地引导新会话避开已超配额的目标（<a href="../ALLOCATION_EXPERIMENT.md">查看详情</a>）。支持按 UTC 结算的月度团队预算、额度分配、CSV 导出，以及不中断工作的 80% / 100% 预警通知。</td>
-  </tr>
-  <tr>
-    <td><b>只读 OAuth MCP</b></td>
-    <td>让 AI 应用通过 OAuth 连接至 <code>/api/mcp</code>，以当前登录用户身份读取目标、约束、提案、决策记录、指令、团队请求与简报。所有 MCP 工具均无法创建、修改或批准目标；按需开启 <code>changes:evidence</code> 后可附加带来源标记的证据链接（<a href="../MCP.md">配置指南</a>）。</td>
-  </tr>
-  <tr>
-    <td><b>本地优先与内置信任页面</b></td>
-    <td>默认运行在本地 <code>127.0.0.1:3100</code>，仅依赖单个 SQLite 文件且无需外部账号或数据库（开箱即启用 Teammate Inbox）；也可通过托管模式（<code>HOSTED=1</code>）自托管部署，内置 Turnstile、通行密钥（Passkeys）、Google/GitHub OAuth、邮箱验证码、自动数据保留策略，以及直接由 <code>docs/trust/</code> 构建的实时 <code>/privacy</code> 与 <code>/trust</code> 页面。</td>
-  </tr>
-</table>
-
----
-
-<a id="how-it-works"></a>
-## 工作原理
-
-```mermaid
-flowchart LR
-    People["团队与审批人 (/app)"] --> Proposals["版本化目标与提案"]
-    People --> Inbox["队友收件箱 (/app/inbox & /app/h/token)"]
-    Proposals -- "发布 / 暂停 / 停止" --> CLI["align CLI 与 Hooks (本地 SQLite)"]
-    Proposals -- "只读 OAuth" --> MCP["/api/mcp (MCP Server)"]
-    Inbox <--> CLI
-    CLI <--> Agents["Claude Code, Codex, Antigravity, Cursor, Gemini CLI"]
-    CLI -- "Touch ID / Ed25519 TTY" --> Sandbox["BYOK 审查与零 Docker / 容器沙盒"]
-    MCP -. "目标、约束、简报" .-> Agents
-```
-
-1. **人在 Web 应用中做决策。** 目标包含不可变的版本号、衡量指标、约束边界与目标时间占比。审批人对提案做出决定，并自行选择何时向运行中的会话发布更新。
-2. **本地 Hooks 让会话保持同步。** 覆盖 Claude Code、Codex、Antigravity、Cursor 与 Gemini CLI 的离线 Hooks 仅读取本地文件（从不发起网络请求），在 300 ms 内退出，并在后台触发一次轻量级单轮 `align sync`。停止与目标暂停在同步送达本机后即默认阻断（fail-closed）；在此之前的一次工具调用仍会执行。
-3. **敏感的本地操作始终受控。** 直连 BYOK 代码审查（Anthropic、OpenAI 或本地端点）、零 Docker 或封闭容器沙盒编辑，以及 `/app/h/<token>` 队友交接均需人工审批确认（macOS Touch ID 或 Linux/SSH Ed25519 TTY；WebAuthn 通行密钥用于浏览器登录），保留完整的本地回执（`align sent --share-card`），并可干净地撤销。
-
----
+| 没有 Align | 使用 Align |
+| --- | --- |
+| **Agent 偏离目标。** 运行中的会话仍按昨天的规格工作。 | 目标有版本、负责人和限制。审批人发布新版本后，共享到该目标的会话会在下一次提示时收到（在 Cursor 中是下一次工具调用之后）。 |
+| **想让 Agent 停下，得先找到它的终端。** | 在 Web 应用中暂停目标或停止共享会话。Agent 所在的电脑同步之后，本地 hook 会阻止它的下一次工具调用。 |
+| **Agent 的修改难以追溯和撤销。** | 沙盒修改需要你的批准，会留下记录实际发送内容的回执，并可用 `align undo` 撤销。 |
+| **队友在聊天里粘贴 diff。** | 把审查或修改请求发送到队友的收件箱。收到的修改可以落地到草稿分支，不影响对方的工作文件。 |
+| **看到账单才知道 Token 花了多少。** | 按目标查看用量（按官方标价估算），并设置团队月度预算，在 80% 和 100% 时提醒。 |
 
 <a id="quick-start"></a>
 ## 快速开始
 
 需要 **Node.js 24 或更高版本**以及 git。一切都在你的电脑上运行，无需任何外部账号。首次运行会下载依赖包，需要几分钟。安装脚本会获取最新的发布版本并用提交 ID 校验；再次运行即可更新。
+
+**1. 安装 CLI 和 Web 应用。**
 
 ```sh
 # macOS 或 Linux：align CLI 与本地 Web 应用，位于 ~/.align-app
@@ -141,77 +95,99 @@ brew install liminalworksinc/tap/align
 curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash -s -- --app-only
 ```
 
+如果你已经在[上文](#try-it-on-your-own-sessions-first)安装了 CLI，只需运行带 `--app-only` 的那一行，它会补装 Web 应用。如果用 curl 安装后 shell 找不到 `align`，请把 `~/.local/bin` 加入 `PATH`。
+
+**2. 启动 Web 应用。**
+
 ```sh
-# 1. 启动本地 Web 应用（监听 127.0.0.1:3100，数据保存在 data/ 目录的单个 SQLite 文件中）
 cd ~/.align-app
 npm run quickstart    # 自动安装依赖、启动 Align 并打开预填登录链接
-# 或手动运行：npm ci && npm run dev
 ```
 
-首次启动时，Align 会在 `/` 提供免登录可交互的公开预览，同时创建一个 **Local owner** 账号（`owner@align.localhost`），并在终端打印一次性登录链接（同时保存在 `data/v2/sign-in.txt`）。打开该链接即可创建工作区，或先体验内置的 **Northstar** 示例工作区。
+首次启动时，Align 会在 `/` 提供免登录可交互的公开预览，同时创建一个 **Local owner** 账号（`owner@align.localhost`），并在终端打印一次性登录链接（同时保存在 `data/v2/sign-in.txt`）。打开该链接即可创建工作区，或先体验内置的 **Northstar** 示例工作区。请让应用保持运行。
+
+**3. 在第二个终端中连接你的编码 Agent。**
 
 ```sh
-# 2. 在另一个终端中，将 align CLI 与本地服务器配对
 align login --server http://127.0.0.1:3100   # 在 /app/device 页面确认设备码
 align install                                # 为检测到的客户端安装 hooks（Claude Code、Codex、Antigravity、Cursor、Gemini CLI）
+```
 
-# 3. 将某个文件夹的新会话共享到一个目标。在此之前，不会有任何内容送达代理，也不会发送任何会话数据
+**4. 把一个文件夹中的新会话共享到某个目标。** 只有共享的会话才会收到计划更新、暂停和停止。这里的名称来自示例工作区，请换成你自己的。
+
+```sh
 cd ~/your-project
 align goals                                  # 可选择的目标
 align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # 显示将要发送的内容
 align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # 正式开启
 ```
 
-现在在该文件夹中启动新的 Claude Code 或 Codex 会话：会话一开始就带有目标、衡量指标与限制。在 Codex 中，请先打开 `/hooks` 并信任 Align 的 Hooks。
+现在在该文件夹中启动新的 Claude Code 或 Codex 会话：会话一开始就带有目标、衡量指标与限制。在 Codex 中，请先打开 `/hooks` 并信任 Align 的 Hooks。如果只想共享当前会话，请在其中输入 `::align share`。`align unshare --dir` 会移除文件夹规则。
+
+**5. 可选：开启代码审查、沙盒修改和队友请求。**
 
 ```sh
-# 4. 可选：模型审查、沙箱修改、审批与 Teammate Inbox。会要求输入模型提供商的 API 密钥
 align on --provider anthropic                # 或 openai（默认），或配合 --base-url 与 --model 使用 openai-compatible
                                              # 在 Linux 上请加上 --allow-software-key
 align supervise up                           # 上述审查与收件箱使用的服务，请保持运行
 ```
 
+用 Ctrl+C 停止该服务；0.5.0 之后的版本也可以在任意终端运行 `align supervise stop`。
+
 如需完整上手指南（通行密钥、邀请队友、MCP 配置与日常工作流），请参阅 [docs/user/getting-started.md](../user/getting-started.md)。如需了解环境变量、数据保留策略、团队预算、测试套件与自托管部署（`HOSTED=1`），请参阅 [docs/OPERATIONS.md](../OPERATIONS.md)。
 
----
+<a id="how-it-works"></a>
+## 工作原理
+
+```mermaid
+flowchart LR
+    Team["你的团队"] -- "提议并批准" --> Goals["版本化目标"]
+    Goals -- "发布、暂停、停止" --> CLI["align CLI 与 hooks<br/>在每台电脑上"]
+    CLI <--> Agents["Claude Code, Codex, Cursor,<br/>Gemini CLI, Antigravity"]
+    Goals -. "只读 MCP" .-> Apps["其他 AI 应用"]
+```
+
+1. **由人做决定。** 任何人都可以提议修改目标，只有该目标的审批人可以接受。**批准不等于发布：** 在审批人发布新版本之前，共享会话会停留在当前版本。目标负责人也可以不经提案直接保存新版本，相关会话会在下一轮收到。
+2. **由本地 hooks 送达。** Hooks 只读取本地文件，从不访问网络，时限为 300 ms。更新由后台的一次短同步获取。暂停和停止会阻止工具调用，直到被解除。它们在同步送达电脑之后才生效，所以在此之前的一次工具调用仍会执行。
+3. **离开你电脑的内容由你批准。** 代码审查、沙盒修改和队友请求都需要你确认：macOS 上使用 Touch ID，Linux 和 SSH 上使用本地密钥。对信任的人和仓库，你可以保存权限。
+
+**你的提示词和模型流量从不经过 Align。** 会话在你共享之前保持私有，共享时默认只发送元数据。Web 应用所用的框架 Next.js 会向其开发商发送使用情况报告，除非将其关闭：0.5.0 之后的版本会关闭它，在 0.5.0 及更早版本中请设置 `NEXT_TELEMETRY_DISABLED=1`。请参阅[安全概览](../trust/security-overview.md)和[隐私政策](../trust/privacy-policy.md)。
+
+<a id="what-align-does-not-do-yet"></a>
+## Align 目前做不到的事
+
+- **它不检查工作成果。** Align 记录哪些目标已送达、已读取，不记录 Agent 是否达成目标。证据链接会标明由谁添加，但不经核实。
+- **它只能更新或停止你通过 `align` CLI 共享的会话。** 仅通过 MCP 连接的 AI 应用可以读取目标，但 Align 无法停止它，也无法知道它依据的是哪个版本。
+- **各个 Agent 的支持程度不同。** 例如，Codex 托管的 `WebSearch` 会绕过 hook；Cursor 不显示队友的请求，其 Token 用量也无法在本地计量。参见[各 Agent 的支持情况](../../packages/align-agent/HARNESS_FACTS.md)。
+- **目标限制和阻止规则不是安全边界。** 目标的限制只作为上下文提供给 Agent，不会阻止任何操作。你可以添加的本地阻止规则只读取 Agent 写出的命令，看不到脚本、别名或其他程序随后做了什么。对于不允许推送的分支，请在 Git 托管平台上使用分支保护。
+- **目标决策记录没有加密签名。** 它们保存在 Align 的数据库中，与用于批准传输的本地签名是两回事。
+- **尚无外部团队对它做过独立评估。** 参见[路线图](../roadmap/active-work.md)。
 
 ## CLI 速览
 
-用于本地协同、隐私控制、预算管理与队友协作的顶层命令（运行 `align advanced` 查看底层命令；仍保留 `align v3 <subcommand>` 前缀作为兼容别名）：
+<details>
+<summary>常用命令</summary>
 
 | 命令 | 说明 |
 | --- | --- |
 | `align status` | 汇总已配对工作区、活跃 Hooks、审查记录、Teammate Inbox 与本地服务的统一只读状态（支持 `--json`） |
 | `align doctor` | 检查本地状态存储、客户端 Hook 探针、审批密钥状态及可选的在线连通性（`--fix`、`--online`） |
+| `align audit` | 读取你在本机最近的编码会话，列出你反复说的话和可能纠正过 Agent 的地方，并给出一项可以尝试的改动（`--last <n>`、`--days <n>`、`--show-text`、`--json`）。`--since <date>` 比较某次改动前后的日子。不发送也不写入任何内容 |
 | `align on` | 配置跨系统审批（macOS Touch ID 或 Linux/SSH Ed25519 TTY）、BYOK 模型提供商（Anthropic / OpenAI / 本地端点）、零 Docker 或封闭容器沙盒以及 Teammate Inbox |
-| `align ask <email> --files <path> "<summary>"` | 向队友发送脱敏代码审查或 `--change` 修改请求，或生成静态零字节留存的 `/app/h/<token>` 交接邀请链接 |
+| `align ask <email> [--files <path>...] "<summary>"` | 为队友创建交接链接：默认为代码审查，也可用 `--change` 或 `--message`（`--files` 选择要包含的内容）。每一次都要先由你在 Align 窗口中批准 |
 | `align sent` | 列出从本机发出的审查、修改与队友请求（`align sent --show <sha256>` 可逐字节查看原始内容；`align sent --share-card` 可输出不含源码的 Markdown PR 安全回执卡片）。共享会话的数据不在此列表中：`align sessions` 会显示哪些会话已共享 |
 | `align undo` | 撤销当前代码仓库中最近一次应用的沙盒编辑 |
 | `align inbox` | 查看收到与发出的队友代码审查及编辑请求（与 `/app/inbox` 同步） |
-| `align approve <id>` | 批准某条队友请求（另提供 `align decline`、`align withdraw`） |
+| `align approve [<id>]` | 答复队友请求（`rq_...`）；0.5.0 之后的版本还可以在你自己的终端中签署编码应用在 Linux 或 SSH 上等待的批准（`ap_...`）；不带 id 时列出等待中的项目（另见 `align decline`、`align withdraw`） |
 | `align drafts <person> on` | 将某位队友发来的编辑请求落地到新的草稿分支，不改动当前工作区文件 |
 | `align permissions` | 查看或撤销针对某个仓库或队友保存的权限 |
 | `align limit <dollars>` | 设置每日消费上限（单位：美元） |
 | `align budget` | 查看当前目录所属团队的 UTC 月度预算（使用 `align budget request` 提交预算审批请求） |
 | `align data-sharing` | 检查并控制允许离开本机的元数据、`--signals`、派生发现或摘录内容 |
 
-完整 CLI 参考手册、会话内联命令 `::align` 以及可选的本地监督功能（`align supervise`），请参阅 [packages/align-agent/README.md](../../packages/align-agent/README.md)。
+</details>
 
----
-
-## 为信任而建，拒绝概念炒作
-
-**默认保护会话隐私。** 模型提供商的请求流量从不经过 Align。在你显式共享（`align share` 或 `::align share`）之前，所有会话都完全留在你的本机。默认共享仅发送元数据；附带仓库相对路径与标签需要开启 `--signals`，派生的约束检查发现默认关闭（且在托管模式下仅限本地保留），而主动摘录则需要单独开启，并明确确认摘录片段、受众、用途与过期时间。原始对话记录始终保留在原文件中。
-
-**Align 目前尚未做的事情：**
-
-- **不验证证据或交付结果。** 证据链接仅按添加者身份标注（`self-reported` 或 `agent-reported`），不会做事实校验。Align 记录的是目标读取与送达回执，而不是判断 Agent 的产出是否真正达成了目标。
-- **目标更新与暂停指令仅触达通过 `align` CLI 连接的会话，并如实披露各客户端边界。** 更新、请求、停止与暂停指令只对运行了 CLI hooks 的 Claude Code、Codex、Antigravity、Cursor 与 Gemini CLI 会话生效（已知局限会在界面中明确披露，例如 Codex 托管的 `WebSearch` 会绕过 `PreToolUse`，以及 Cursor 的 Token 消耗在本地标注为未计量）。仅通过 MCP 连接的 AI 应用可以读取目标，但无法被 Align 停止。
-- **无法知晓 MCP 应用具体依据哪个目标版本执行了操作。** Home 与 Apps 页面只展示应用最近一次连接和最近一次读取目标的时间，而不追踪应用内部如何使用这些目标。
-- **目标决策记录尚未进行加密签名。** 工作区决策记录存储在 Align 数据库中，暂未附带外部密码学签名（与用于本地传输和队友收件箱审批的 macOS Touch ID 硬件和 Linux/SSH Ed25519 软件密钥审批签名，以及用于浏览器登录的 WebAuthn 通行密钥相互独立，界面与回执中从不混淆）。
-- **尚未有外部团队完成独立评估。** Align 正在为 Phase A 外部试点团队做准备（参见 [docs/HOSTING.md](../HOSTING.md) 与 [docs/roadmap/active-work.md](../roadmap/active-work.md)）。
-
----
+运行 `align advanced` 查看更底层的命令，或参阅[完整 CLI 参考](../../packages/align-agent/README.md)。
 
 ## 文档与架构
 
@@ -225,8 +201,6 @@ align supervise up                           # 上述审查与收件箱使用的
 | 行为规范文档 | [`specs/align/spec.md`](../../specs/align/spec.md) · [Agent 时间分配实验](../ALLOCATION_EXPERIMENT.md) |
 | 安全、隐私与漏洞披露 | [安全概览](../trust/security-overview.md) · [隐私政策](../trust/privacy-policy.md) · [SECURITY.md](../../SECURITY.md) |
 | 参与贡献与多语言翻译 | [CONTRIBUTING.md](../../CONTRIBUTING.md) · [行为准则](../../CODE_OF_CONDUCT.md) |
-
----
 
 ## 社区与贡献
 

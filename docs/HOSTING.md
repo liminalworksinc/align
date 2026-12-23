@@ -22,7 +22,7 @@ retention schedule in [RETENTION.md](RETENTION.md), which the server applies its
 
 | Area | HOSTED=1 behaviour |
 |---|---|
-| Routes | Exact `/` (public landing and interactive Northstar preview), `/app*` (including `/app/h/<token>` shareable handoff invites when `ALIGN_V3_RELAY=1`), `/api/v2/*`, `/api/mcp`, `/oauth/*`, `/.well-known/*`, `/api/oauth/*`, exactly `/privacy` and `/trust` (the public trust pages, built from `docs/trust` and `docs/RETENTION.md`), and Next's static assets. `/new` redirects to `https://<host>/app`. **Every other path is 404** `{"error":"Not found"}`, so a route added later stays closed until it is added to `proxy.ts`. |
+| Routes | Exact `/` (public landing and interactive Northstar preview), `/app*` (including `/app/h/<token>`, the shareable links for a person, when `ALIGN_V3_RELAY=1`), `/api/v2/*`, `/api/mcp`, `/oauth/*`, `/.well-known/*`, `/api/oauth/*`, exactly `/privacy` and `/trust` (the public trust pages, built from `docs/trust` and `docs/RETENTION.md`), and Next's static assets. `/new` redirects to `https://<host>/app`. **Every other path is 404** `{"error":"Not found"}`, so a route added later stays closed until it is added to `proxy.ts`. |
 | Hosts | Only the host names in `ALIGN_HOSTS` are served. Every other Host gets 421, loopback included. |
 | Proxy | Without `X-Forwarded-Proto: https`, 403 `{"error":"Use https"}`. Without `Fly-Client-IP`, 403 `{"error":"Use the public address"}`. |
 | Sign-in | Email one-time codes through an HTTPS email API, and Google or GitHub when configured; passkeys (added from `/app/account`) with the `ALIGN_PUBLIC_ORIGIN` host as relying party. No account is made at startup. Under `ALIGN_CREATION=codes` (default), an email code creates an account only for a pending invite, an unused creation code bound to the address, or `ALIGN_FIRST_OWNER_EMAIL` while the server has no account. Under `ALIGN_CREATION=open`, any non-disposable email address may create an account by email code (guarded by Turnstile when configured). The test identity provider is refused. |
@@ -47,6 +47,8 @@ ever kept a refused process up, `proxy.ts` would still answer 503 to everything.
 - A way to sign in: all three of `ALIGN_EMAIL_API_URL` (https), `ALIGN_EMAIL_API_KEY` and `ALIGN_EMAIL_FROM`, or
   Google's or GitHub's client id and secret (each pair together).
 - `ALIGN_SESSION_MAX_DAYS`, when set: a whole number of days from 1 to 365.
+- `ALIGN_TRANSFER_CAPABILITIES` must be empty or unset: hosted releases nothing above metadata until each item's author
+  can decide it in the browser (`docs/v2/WIRE.md`, "The release switch").
 - These must be unset: `ALIGN_TEST_IDP`, `ALIGN_TEST_NOW`, `ALIGN_TEST_OAUTH_URL`, `ALIGN_LOCAL_OWNER_EMAIL`.
   `ALIGN_PUBLIC=1` is refused in every mode.
 - When set: `ALIGN_CREATION` is `codes`, `open` or `closed`; each cap is a positive whole number; the two Turnstile keys
@@ -76,7 +78,7 @@ built image.
 | `GOOGLE_CLIENT_ID`/`_SECRET`, `GITHUB_CLIENT_ID`/`_SECRET` | `fly secrets` | optional, each pair together. The callback URLs are `https://<host>/api/v2/auth/callback/google` and `/github`. |
 | `ALIGN_CREATION` | `fly.toml` | optional: `codes` (default), `open`, or `closed` to stop new workspaces without a deploy (`fly secrets set ALIGN_CREATION=closed` restarts the machine with it) |
 | `ALIGN_V3_RELAY` | `fly.toml` | optional in hosted mode (default off when `HOSTED=1`, on in local mode): set `"1"` to enable Teammate Inbox (`/app/inbox`, `/app/relay`), `/app/approval-key`, and `/app/h/<token>` handoff invites |
-| `ALIGN_SCHEMA_MAX` | `fly.toml` | optional in hosted mode (defaults to `36` when `HOSTED=1`): set `"40"` to migrate through schema 40 (6-harness capabilities, multi-algorithm approval keys, handoff invites, and the owners' setting for inviting people from outside) |
+| `ALIGN_SCHEMA_MAX` | `fly.toml` | optional in hosted mode (defaults to `36` when `HOSTED=1`): set `"44"` to also clear sharing choices made before a person had to make them in the browser (required by `ALIGN_TRANSFER_CAPABILITIES`); `"43"` to add agent questions to goal owners (proposed, not released); `"42"` to make product events keep their workspace and actor; set `"41"` to add stamps (which goal version a commit was made under); below it the server answers stamp uploads `409 stamps_unavailable` and they wait on each machine; set `"40"` to migrate through schema 40 (6-harness capabilities, multi-algorithm approval keys, handoff invites, and the owners' setting for inviting people from outside); `fly.toml` stays at 40 |
 | `ALIGN_MAX_WORKSPACES`, `ALIGN_MAX_OWNED_WORKSPACES`, `ALIGN_MAX_MEMBERS`, `ALIGN_MAX_SESSIONS_PER_DEVICE_DAY` | `fly.toml` | optional caps (code defaults 100, 2, 25, 500). `fly.toml` leaves them unset; the Phase A values are in the table below |
 | `ALIGN_LIVE_STREAMS_TOTAL`, `ALIGN_LIVE_STREAMS_PER_WORKSPACE` | `fly.toml` | optional SSE stream caps (code defaults 200, 50). `fly.toml` leaves them unset, under `soft_limit = 250` / `hard_limit = 300`; the Phase A values are in the table below |
 | `ALIGN_TURNSTILE_SITE_KEY` | `fly.toml` | optional: the Turnstile widget's site key (set the secret key too) |

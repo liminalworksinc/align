@@ -2,6 +2,7 @@ import { secret } from "../secret";
 import { get, sql, tx } from "./db";
 import { deleteExpiredExcerpts } from "./excerpt-retention.mts";
 import * as core from "./retention-core.mts";
+import { released } from "./transfer-release";
 import { LIVE_RELAY_SCHEMA } from "./v3-relay-policy.mts";
 import { expireLiveHandoffs } from "./v3-relay-retention.mts";
 
@@ -39,7 +40,7 @@ export const pseudonymise = (wsId: string, userId: string, at: string) => core.p
 /** Directives left with no recipient. */
 export const deleteOrphanDirectives = () => core.deleteOrphanDirectives(sql);
 /** The schedule as of `now` on the app's database (each step in its own tx(); a dry run rolls back). */
-export const runRetention = (now: Date, o: { dryRun?: boolean } = {}) => core.runRetention(sql, tx, now, { ...o, secret: secret() });
+export const runRetention = (now: Date, o: { dryRun?: boolean } = {}) => core.runRetention(sql, tx, now, { ...o, secret: secret(), namesReleased: released("activity_names") });
 
 const g = globalThis as unknown as { __alignRetention?: ReturnType<typeof setInterval> };
 

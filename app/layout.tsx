@@ -8,7 +8,9 @@ const spaceGrotesk = Space_Grotesk({ variable: "--font-space-grotesk", subsets: 
 const spaceMono = Space_Mono({ variable: "--font-space-mono", subsets: ["latin"], weight: ["400", "700"] });
 
 export const metadata: Metadata = {
-  title: "Align",
+  // Each page names itself ("Goals · Align"), so tabs, history and a screen reader can tell pages apart. The titles are
+  // fixed words: never a goal, person or workspace name, which would land in browser history and shared screens.
+  title: { default: "Align", template: "%s · Align" },
   description: "Goals that change only with their owners' approval, and the coding agents working on them kept current.",
 };
 

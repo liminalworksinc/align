@@ -19,6 +19,9 @@ export const ROUND_WINDOW_MS = 10 * MIN;
 export const DEFAULT_TTL_MIN = 60;
 const MAX_BODY_CHARS = 8000;
 
+/** Where a message came from: null is Align's own supervisor channel. */
+export type MessageOrigin = "workspace";
+
 export interface SteerInput {
   target: { session_id: string } | { workstream_id: string };
   mode: Mode;
@@ -47,6 +50,10 @@ export interface MessageRow {
   delivered_at: number | null;
   delivery_channel: string | null;
   expires_at: number | null;
+  /** NULL for Align's own messages; "workspace" for a goal owner's answer, handed over by `align sync`. Absent on rows built by hand. */
+  origin?: MessageOrigin | null;
+  /** The workspace directive an owner's answer came in; NULL for everything else. */
+  directive_id?: string | null;
 }
 
 export class SteerError extends Error {
@@ -59,9 +66,10 @@ export class SteerError extends Error {
 
 const LIVE = "('active','waiting_for_input','paused','idle')";
 
+/** Messages a local supervisor sent the session in the window. A goal owner's answer does not count toward the limit. */
 function roundsFor(db: Db, session_id: string, now: number): number {
   return (
-    stmt(db, "SELECT COUNT(*) AS n FROM mailbox_messages WHERE to_session_id = ? AND created_at > ? AND status <> 'cancelled'")
+    stmt(db, "SELECT COUNT(*) AS n FROM mailbox_messages WHERE to_session_id = ? AND created_at > ? AND status <> 'cancelled' AND origin IS NOT 'workspace'")
       .get(session_id, now - ROUND_WINDOW_MS) as { n: number }
   ).n;
 }
@@ -96,6 +104,7 @@ export function steer(db: Db, s: SteerInput, now = Date.now()): { messages: Mess
     if (s.reply_to_escalation_id) {
       const esc = stmt(db, "SELECT * FROM escalations WHERE escalation_id = ?").get(s.reply_to_escalation_id) as any;
       if (!esc) throw new SteerError("unknown_escalation", `no escalation "${s.reply_to_escalation_id}"`);
+      if (esc.kind === "owner_question") throw new SteerError("escalation_not_local", `escalation ${esc.escalation_id} is a question to the goal's owner; only their answer in the workspace resolves it`);
       if (esc.status !== "open") throw new SteerError("escalation_closed", `escalation ${esc.escalation_id} is already ${esc.status}`);
       if (!sessions.some((x) => x.session_id === esc.session_id)) {
         const row = stmt(db, "SELECT session_id, workstream_id, repo_root FROM sessions WHERE session_id = ?").get(esc.session_id) as any;
@@ -173,10 +182,19 @@ export function drain(db: Db, session_id: string, modes: readonly Mode[], channe
   });
 }
 
-/** Align message ids quoted in text a session received ("[Align supervisor message, normal priority, id m_...]"). */
+/**
+ * Align message ids quoted in text a session received: the supervisor header ("[Align supervisor message, normal
+ * priority, id m_...]") and the heading of a goal owner's answer ("[Align workspace: answer from ..., who owns goal
+ * "...", id m_...]", handOverAnswer), whose goal title may hold a bracket. The SendMessage relay confirmation reads
+ * these, so a relayed answer is not injected again.
+ */
 export function quotedMessageIds(text: string | null | undefined): string[] {
-  if (!text || !text.includes("Align supervisor")) return [];
-  return [...new Set([...text.matchAll(/\[Align supervisor[^\]]*?,\s*id\s+(m_[0-9a-f]+)\]/g)].map((m) => m[1]))];
+  if (!text || !["Align supervisor", ANSWER_HEADER].some((h) => text.includes(h))) return [];
+  const heads = [
+    /\[Align supervisor[^\]]*?,\s*id\s+(m_[0-9a-f]+)\]/g,
+    /\[Align workspace: answer from [^\n]{1,1000}?", id (m_[0-9a-f]+)\]/g,
+  ];
+  return [...new Set(heads.flatMap((re) => [...text.matchAll(re)].map((m) => m[1])))];
 }
 
 /**
@@ -201,10 +219,15 @@ export function pendingFor(db: Db, session_id: string, now = Date.now()): Messag
     .all(session_id, now) as unknown as MessageRow[];
 }
 
-/** Text the worker sees. Supervisor messages are labeled as such; they are instructions from the user's supervisor. */
+/** How the heading of a goal owner's answer starts (handOverAnswer). */
+const ANSWER_HEADER = "Align workspace: answer from";
+
+/** Text the worker sees. Supervisor messages are labeled as such; they are instructions from the user's supervisor. A goal
+ *  owner's answer carries its own heading in its body (`handOverAnswer`), so it never reads as the supervisor's. */
 export function formatMessages(msgs: MessageRow[]): string {
   return msgs
     .map((m) => {
+      if (m.origin === "workspace") return m.body;
       const head = m.mode === "mid_turn_interrupt" ? "Align supervisor interrupt" : m.mode === "stop_gate" ? "Align supervisor: before you stop" : "Align supervisor message";
       const reply = m.reply_to_escalation_id ? ` (answer to your question ${m.reply_to_escalation_id})` : "";
       return `[${head}${reply}, ${m.priority} priority, id ${m.message_id}]\n${m.body}`;
@@ -222,7 +245,7 @@ export function control(db: Db, home: string | null, c: { session_id: string; ac
   if (!exists) throw new SteerError("unknown_session", `no session "${c.session_id}"`);
   return tx(db, () => {
     if (c.action === "cancel_pending_steer") {
-      const n = Number(stmt(db, "UPDATE mailbox_messages SET status = 'cancelled' WHERE status = 'pending' AND to_session_id = ?").run(c.session_id).changes);
+      const n = Number(stmt(db, "UPDATE mailbox_messages SET status = 'cancelled' WHERE status = 'pending' AND origin IS NOT 'workspace' AND to_session_id = ?").run(c.session_id).changes);
       return { session_id: c.session_id, action: c.action, cancelled: n };
     }
     const paused = c.action === "pause" ? 1 : 0;
@@ -250,6 +273,7 @@ export function latchFor(db: Db, session_id: string): { paused: boolean; reason:
 
 // ---- Escalations -------------------------------------------------------------------------------------------------
 
+/** What a worker escalates to its supervisor. `owner_question` rows are opened by `openOwnerQuestion` only. */
 export type EscalationKind = "decision_fork" | "permission_block" | "clarification";
 
 export function openEscalation(
@@ -267,12 +291,16 @@ export function openEscalation(
   return id;
 }
 
-/** The worker got its answer some other way (the user replied in the harness UI): close its open escalations. */
+/**
+ * The worker got its answer some other way (the user replied in the harness UI): close its open escalations. Never a
+ * question to the goal's owner: another person answers that one, in the workspace, possibly days later. This holds with
+ * or without `onlyId`, and matters most without it: a harness that reports no call id closes everything else here.
+ */
 export function resolveOpenEscalations(db: Db, session_id: string, how: "answered" | "dismissed", now = Date.now(), onlyId?: string): number {
   const n = Number(
     (onlyId
-      ? stmt(db, "UPDATE escalations SET status = ?, resolved_at = ? WHERE session_id = ? AND status = 'open' AND escalation_id = ?").run(how, now, session_id, onlyId)
-      : stmt(db, "UPDATE escalations SET status = ?, resolved_at = ? WHERE session_id = ? AND status = 'open'").run(how, now, session_id)
+      ? stmt(db, "UPDATE escalations SET status = ?, resolved_at = ? WHERE session_id = ? AND status = 'open' AND kind <> 'owner_question' AND escalation_id = ?").run(how, now, session_id, onlyId)
+      : stmt(db, "UPDATE escalations SET status = ?, resolved_at = ? WHERE session_id = ? AND status = 'open' AND kind <> 'owner_question'").run(how, now, session_id)
     ).changes,
   );
   refreshWaiting(db, session_id);
@@ -280,8 +308,99 @@ export function resolveOpenEscalations(db: Db, session_id: string, how: "answere
 }
 
 function refreshWaiting(db: Db, session_id: string): void {
-  const open = stmt(db, "SELECT 1 FROM escalations WHERE session_id = ? AND status = 'open' LIMIT 1").get(session_id);
+  const open = stmt(db, "SELECT 1 FROM escalations WHERE session_id = ? AND status = 'open' AND kind <> 'owner_question' LIMIT 1").get(session_id);
   if (!open) stmt(db, "UPDATE sessions SET status = 'active' WHERE session_id = ? AND status = 'waiting_for_input'").run(session_id);
+}
+
+// ---- Questions to the goal's owner --------------------------------------------------------------------------------
+// `align sync` opens one when the workspace accepted a question, hands over the owner's answer, and closes one that
+// expired, was withdrawn or was superseded. The session never waits on it: its status stays as it is.
+
+export interface OwnerQuestion {
+  question_id: string;
+  session_id: string;
+  /** Written on this machine from the limit's own text. */
+  question: string;
+  expires_at: number;
+}
+
+/** The escalation of a question the workspace accepted. Repeating the call returns the same one. */
+export function openOwnerQuestion(db: Db, q: OwnerQuestion, now = Date.now()): string {
+  return tx(db, () => {
+    const had = stmt(db, "SELECT escalation_id, session_id FROM escalations WHERE question_id = ?").get(q.question_id) as { escalation_id: string; session_id: string } | undefined;
+    if (had) {
+      if (had.session_id !== q.session_id) throw new SteerError("question_conflict", "this question belongs to another session");
+      return had.escalation_id;
+    }
+    const s = stmt(db, "SELECT harness, workstream_id FROM sessions WHERE session_id = ?").get(q.session_id) as { harness: string; workstream_id: string } | undefined;
+    if (!s) throw new SteerError("unknown_session", `no session "${q.session_id}"`);
+    const id = `esc_${crypto.randomBytes(8).toString("hex")}`;
+    stmt(db,
+      `INSERT INTO escalations (escalation_id, session_id, harness, workstream_id, kind, question_text, status, created_at, question_id, expires_at)
+       VALUES (?,?,?,?,'owner_question',?,'open',?,?,?)`,
+    ).run(id, q.session_id, s.harness, s.workstream_id, q.question.slice(0, 4000), now, q.question_id, q.expires_at);
+    return id;
+  });
+}
+
+export interface OwnerAnswer {
+  question_id: string;
+  directive_id: string;
+  action: "continue" | "defer" | "dismiss";
+  /** The heading's two names, cleaned by the caller. The body is Align's own words, never the owner's. */
+  owner: string;
+  goal_title: string;
+  body: string;
+  /** Defer only: when the question's longer wait ends. */
+  expires_at?: number;
+}
+
+/** How long an owner's answer waits for the session: the mailbox's longest lifetime. */
+export const ANSWER_TTL_MS = 7 * 24 * 60 * MIN;
+
+/**
+ * Queue a goal owner's answer for the session, once per directive. Continue and Dismiss close the question; Defer leaves
+ * it open with a later expiry. An answer to a question that is closed or out of time is refused.
+ */
+export function handOverAnswer(db: Db, a: OwnerAnswer, now = Date.now()): { message_id: string; status: string } {
+  return tx(db, () => {
+    const had = stmt(db, "SELECT message_id, status FROM mailbox_messages WHERE directive_id = ?").get(a.directive_id) as { message_id: string; status: string } | undefined;
+    if (had) return had;
+    const esc = stmt(db, "SELECT escalation_id, session_id, workstream_id, status, expires_at FROM escalations WHERE question_id = ?").get(a.question_id) as
+      | { escalation_id: string; session_id: string; workstream_id: string; status: string; expires_at: number }
+      | undefined;
+    if (!esc) throw new SteerError("unknown_escalation", "no such question");
+    if (esc.status !== "open" || esc.expires_at <= now) throw new SteerError("escalation_closed", "the question is closed");
+    const id = `m_${crypto.randomBytes(8).toString("hex")}`;
+    const body = `[${ANSWER_HEADER} ${a.owner}, who owns goal "${a.goal_title}", id ${id}]\n${a.body}`;
+    stmt(db,
+      `INSERT INTO mailbox_messages (message_id, to_session_id, to_workstream_id, reply_to_escalation_id, mode, priority, body, body_sha256, round_num, status, created_at, expires_at, origin, directive_id)
+       VALUES (?,?,?,?,'next_turn','normal',?,?,0,'pending',?,?,'workspace',?)`,
+    ).run(id, esc.session_id, esc.workstream_id, esc.escalation_id, body, sha256(body), now, now + ANSWER_TTL_MS, a.directive_id);
+    if (a.action === "defer") {
+      if (a.expires_at && a.expires_at > esc.expires_at) stmt(db, "UPDATE escalations SET expires_at = ? WHERE escalation_id = ?").run(a.expires_at, esc.escalation_id);
+    } else {
+      stmt(db, "UPDATE escalations SET status = 'answered', answer_message_id = ?, resolved_at = ? WHERE escalation_id = ?").run(id, now, esc.escalation_id);
+    }
+    return { message_id: id, status: "pending" };
+  });
+}
+
+/** Close an open question: `dismissed`, or `answered` when the answer came as a request (Steer, Switch goal), whose id is
+ *  recorded. True when this call closed it. */
+export function closeOwnerQuestion(db: Db, question_id: string, requestId: string | null = null, now = Date.now()): boolean {
+  return Number(
+    stmt(db, "UPDATE escalations SET status = ?, answer_message_id = ?, resolved_at = ? WHERE question_id = ? AND status = 'open'")
+      .run(requestId ? "answered" : "dismissed", requestId, now, question_id).changes,
+  ) === 1;
+}
+
+/** Whether an answer reached the session: `expired` once its time is up undelivered, null for one never handed over. */
+export function answerDelivery(db: Db, directive_id: string, now = Date.now()): { status: string; delivered_at: number | null } | null {
+  const m = stmt(db, "SELECT status, delivered_at, expires_at FROM mailbox_messages WHERE directive_id = ?").get(directive_id) as
+    | { status: string; delivered_at: number | null; expires_at: number }
+    | undefined;
+  return m ? { status: m.status === "pending" && m.expires_at <= now ? "expired" : m.status, delivered_at: m.delivered_at } : null;
 }
 
 export function guardrailContext(db: Db, session_id: string): { rules: GuardrailRow[]; text: string } {

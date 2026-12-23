@@ -2,6 +2,7 @@ import { resolveHotAdapter } from "./adapters/hot.ts";
 import { matchRule, readRules } from "./shared/rules.ts";
 import { recordSuggestionReply } from "./goal-suggestions.ts";
 import { recordAnalysis, runAnalysis } from "./analysis.ts";
+import { runQuestions, withdrawQuestion } from "./questions.ts";
 import { takeLease } from "./lease.ts";
 // Spool ingest, outbox flush, epoch assignment, usage upload and the one-pass sync that hooks start in the background.
 // Only shared sessions ever reach the server.
@@ -36,6 +37,7 @@ import { endEpochs, ensureSession, epochFor, getSession, recordRootTurn } from "
 import { addNotice, addShareNotice, catchUpOtherBuilds, getShare, renderHot, snapshot, stopOutlivesShare } from "./hot.ts";
 import { clean, otherWorkspaceWords, outOfReachWords, requestShortId } from "./shared/envelope.ts";
 import { refreshSessionBudgets } from "./budgets.ts";
+import { collectStamps, uploadStamps } from "./stamps.ts";
 import { applyShare, bind, endedUnread, endShareRemoved, endShareSignedOutByServer, endShareStoppedByPerson, endSharesIfSignedOut, enqueue, forgetShare, markStopped, notePriorShare, planShare, SHARE_UNREAD_WORDS, sharedBefore, stopSharing, stoppedByPerson } from "./share.ts";
 import { hasWorkspace, loadFeed, loadMe, refreshFeed, refreshMe, resolveGoal, resolveWorkspace } from "./goals.ts";
 import { cancelledBinding, pauseNotice, pollDirectives } from "./directives.ts";
@@ -156,6 +158,9 @@ function applySpool(ctx: Ctx, r: SpoolRecord): string | null {
     case "drift_feedback":
       recordAnalysis(ctx, r);
       return null;
+    case "question_withdraw":
+      withdrawQuestion(ctx, r.local_id);
+      return null;
     case "session_start": {
       const lid = ensureSession(ctx.db, r.harness, r.native_id, { cwd: r.cwd, ts: r.ts });
       ctx.db
@@ -196,6 +201,9 @@ function applySpool(ctx: Ctx, r: SpoolRecord): string | null {
           const g = loadFeed(ctx.home, share.workspace_id)?.goals.find((x) => x.id === r.goal_id);
           goalJson = g ? JSON.stringify(snapshot(g)) : null;
         }
+        ctx.db
+          .prepare("UPDATE epochs SET limits=? WHERE epoch_id=?")
+          .run(goalJson ? JSON.stringify((JSON.parse(goalJson) as GoalSnapshot).limits ?? []) : null, r.epoch_id);
         ctx.db
           .prepare("UPDATE shares SET binding_epoch=?, binding_goal=?, goal_id=?, goal_json=?, state=CASE WHEN state='suspended' THEN 'shared' ELSE state END WHERE local_id=?")
           .run(r.epoch_id, r.goal_id, r.goal_id, goalJson, lid);
@@ -960,6 +968,16 @@ export async function syncOnce(ctx: Ctx, opts: { tailBudgetMs: number; refreshFe
     } catch {
       /* best effort */
     }
+    // Which goal version each commit was made under (LIM-2510). Receipts go first: the server checks versions by them.
+    try {
+      collectStamps(ctx);
+    } catch (e) {
+      ctx.log(`stamps: this pass recorded none: ${(e as Error).name}`);
+    }
+    res.sent += (await flushOutbox(ctx)).sent;
+    guard();
+    await uploadStamps(ctx).catch((e) => ctx.log(`stamps: not sent this pass: ${(e as Error).name}`));
+    guard();
     res.activity = await uploadActivity(ctx).catch(() => 0);
     guard();
     for (const ws of refresh) await fetchPod(ctx, ws).catch(() => 0);
@@ -1019,6 +1037,11 @@ export async function syncOnce(ctx: Ctx, opts: { tailBudgetMs: number; refreshFe
     if (!res.aborted) {
       res.sent += await runAnalysis(ctx).catch(() => {
         ctx.log("Local analysis will retry at the next sync.");
+        return 0;
+      });
+      // After the limit check, so a question goes out in the pass that found the conflict.
+      res.sent += await runQuestions(ctx).catch(() => {
+        ctx.log("Questions to goal owners will retry at the next sync.");
         return 0;
       });
       try {

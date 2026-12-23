@@ -74,7 +74,7 @@ function ConnectedApps({ ws, apps }: { ws: string; apps: { everyone: boolean; it
         <EvidenceLabel kind="unobserved" detail="no app connected" />
         <p className="text-[13px] text-(--text-2)">
           {apps.everyone ? "No AI app is connected to this workspace" : "You haven't connected an AI app here"}, so Align has observed no agent reading this goal.{" "}
-          <Link href={`/app/w/${ws}/apps`} className="text-(--accent-text) underline-offset-4 hover:underline">
+          <Link href={`/app/w/${ws}/apps`} className="text-(--accent-text) underline underline-offset-4">
             Connect an agent
           </Link>
         </p>

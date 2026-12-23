@@ -7,6 +7,8 @@ import { canReadGoal, type PolicyPrincipal } from "./policy";
 import type { DevicePrincipal } from "./devices";
 import { displayName } from "./display-name";
 import { principalIn } from "./workspaces";
+import { answerWire, type AnswerJson } from "./questions";
+import { hasQuestions } from "./questions-store";
 import { expireStoppedSessionTargets, holdWire, requestReceipt, requestWire, type HoldJson, type RequestJson } from "./requests";
 
 // Directives: what reaches local agents. Only structured content: ratified goal fields, enumerated states and
@@ -14,7 +16,7 @@ import { expireStoppedSessionTargets, holdWire, requestReceipt, requestWire, typ
 // alignment notes or counters. Rows are written inside the transaction of the change that caused them (callers run
 // these functions inside tx()); devices fetch them by cursor.
 
-export type DirectiveKind = "goal_version" | "binding_changed" | "binding_suspended" | "stop" | "resume" | "request" | "hold" | "release";
+export type DirectiveKind = "goal_version" | "binding_changed" | "binding_suspended" | "stop" | "resume" | "request" | "hold" | "release" | "answer";
 export interface Binding {
   goal_id: string | null;
   // binding_suspended: "cancel_pending" when the session never opened the binding it is losing (LIM-2441): its machine
@@ -33,15 +35,17 @@ interface DirectiveRow {
   binding_json: string | null;
   request_json: string | null;
   hold_json: string | null;
+  answer_json?: string | null;
   created_at: string;
 }
 
-/** What a request, hold or release directive carries besides its kind: the goal it is about (no snapshot) and the
- *  request reference or the hold's who, why and when. */
+/** What a request, hold, release or answer directive carries besides its kind: the goal it is about (no snapshot) and
+ *  the request reference, the hold's who, why and when, or the goal owner's answer to an agent's question. */
 export interface DirectiveExtra {
   goalId: string;
   request?: RequestJson;
   hold?: HoldJson;
+  answer?: AnswerJson;
 }
 
 /** Write one directive and its targets. No targets, no directive. */
@@ -61,6 +65,8 @@ export function writeDirective(ws: string, kind: DirectiveKind, sessionKeys: str
     extra?.hold ? JSON.stringify(extra.hold) : null,
     nowIso(),
   );
+  // The column exists from migration 43 on, and only a question's answer, which needs that migration, fills it.
+  if (extra?.answer) run("UPDATE v2_directives SET answer_json = ? WHERE id = ?", JSON.stringify(extra.answer), id);
   for (const k of keys) run("INSERT INTO v2_directive_targets (ws_id, directive_id, session_key) VALUES (?, ?, ?)", ws, id, k);
   touchWs(ws);
   // The workspace's first directive that reached a session (no actor: several actions write directives).
@@ -140,6 +146,7 @@ function serialize(dev: DevicePrincipal, d: DirectiveRow, keys: string[]) {
     // Only on the kinds that carry them, so the other kinds' shape is unchanged.
     ...(d.kind === "request" ? { request: d.request_json ? requestWire(pp, JSON.parse(d.request_json) as RequestJson) : null } : {}),
     ...(d.kind === "hold" || d.kind === "release" ? { hold: d.hold_json && d.goal_id ? holdWire(pp, d.kind, d.goal_id, JSON.parse(d.hold_json) as HoldJson) : null } : {}),
+    ...(d.kind === "answer" ? { answer: d.answer_json ? answerWire(JSON.parse(d.answer_json) as AnswerJson) : null } : {}),
   };
 }
 
@@ -150,7 +157,7 @@ export function directivesFor(dev: DevicePrincipal, cursor: number, limit = 100)
   const ws = [...dev.grants];
   if (!ws.length) return [];
   const rows = all<DirectiveRow & { keys: string }>(
-    `SELECT d.seq, d.id, d.ws_id, d.kind, d.goal_id, d.goal_json, d.binding_json, d.request_json, d.hold_json, d.created_at, group_concat(t.session_key, ' ') AS keys
+    `SELECT d.seq, d.id, d.ws_id, d.kind, d.goal_id, d.goal_json, d.binding_json, d.request_json, d.hold_json, ${hasQuestions() ? "d.answer_json, " : ""}d.created_at, group_concat(t.session_key, ' ') AS keys
      FROM v2_directives d
      JOIN v2_directive_targets t ON t.directive_id = d.id
      JOIN v2_sessions s ON s.ws_id = t.ws_id AND s.session_key = t.session_key

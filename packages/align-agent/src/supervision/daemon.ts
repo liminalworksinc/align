@@ -19,6 +19,7 @@ import { handleOtlp } from "./otlp.ts";
 import { handleProxy } from "./proxy.ts";
 import { listenIngress, type IngressOptions } from "./ingress.ts";
 import { readBody, sendJson } from "./http-io.ts";
+import { questionRoute } from "./questions.ts";
 import { Tailer, type TailerOptions } from "./workers/tailer.ts";
 import { ingestNote } from "./workers/tailer-health.ts";
 import { loadPriceOverrides, type OverrideState } from "./spend/overrides.ts";
@@ -291,6 +292,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   const mcpToken = opts.privateSocket ? null : (opts.mcpToken ?? env.ALIGN_MCP_TOKEN?.trim() ?? null) || null;
   const routes = new Map([...routeTable(!!opts.privateSocket, guardrails, steering, opts.privateSocket && wake ? workspaceHome : null, mcpToken), ...(opts.routes ?? new Map())]);
   if (opts.privateSocket) {
+    routes.set("/questions", questionRoute(steering));
     routes.delete("/proxy");
     routes.delete("/v1/traces");
   }

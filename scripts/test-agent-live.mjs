@@ -26,6 +26,9 @@
 //   re-invite (owner decision 2026-11-01): joining a second workspace with this device ticked on the invite; removed
 //            from the first, re-invited and accepted with the device ticked: the next hook pass reaches it again, the
 //            session that lost it shares again with `::align share`, and the other workspace's share is untouched
+//   question (LIM-2505) off until a person turns it on; two turns that cross a limit become one question; only the goal's
+//            owner answers; Continue reaches the next turn once and `applied` follows; Steer is a replan request;
+//            withdrawal, no audit row, deletion with the session's history
 // Usage: node scripts/test-agent-live.mjs <port> [--no-build]   (from a worktree root; refuses 3100, the main checkout
 //                                                                 and a busy port; --no-build reuses the app's build)
 
@@ -199,6 +202,7 @@ const agentEnv = {
   ALIGN_HOME: alignHome,
   CLAUDE_CONFIG_DIR: claudeDir,
   CODEX_HOME: path.join(home, ".codex"),
+  CLAUDE_CODE_ENTRYPOINT: "cli", // a person in Claude Code, as its hooks are told
   ALIGN_NO_BROWSER: "1",
   ALIGN_NO_AUTOSTART: "1",
   ALIGN_SERVER: BASE,
@@ -235,6 +239,7 @@ function hook(event, input, env = agentEnv) {
   return { code: r.status, stdout: r.stdout ?? "", json, context: json?.hookSpecificOutput?.additionalContext ?? null, system: json?.systemMessage ?? null };
 }
 const sync = () => cli(["sync"]);
+const removeDir = (dir) => rmSync(dir, { recursive: true, force: true });
 const writeLines = (file, lines) => {
   mkdirSync(path.dirname(file), { recursive: true });
   writeFileSync(file, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
@@ -286,7 +291,8 @@ if (!existsSync(path.join(ROOT, ".next/BUILD_ID"))) {
 
 try {
   const dataDir = path.join(tmpRoot, "data");
-  await startServer({ ALIGN_DATA_DIR: dataDir, ALIGN_TEST_IDP: "1" });
+  // LIM-2529: the CLI's sharing flows above metadata need their capabilities switched on (lib/v2/transfer-release.ts).
+  await startServer({ ALIGN_DATA_DIR: dataDir, ALIGN_TEST_IDP: "1", ALIGN_TRANSFER_CAPABILITIES: "activity_names,finding,finding_delete,model_check,suggestion,excerpt" });
   dbFile = path.join(dataDir, "v2", "align.sqlite");
 
   // ======== setup through the HTTP API ========
@@ -570,6 +576,8 @@ try {
     defaultPrivate.every((value) => !JSON.stringify([listReview.json, markedReview.json]).includes(value) && dbFilesLack(dbFile, value)) &&
     sdb((d) => d.prepare("SELECT COUNT(*) AS n FROM v2_usage WHERE ws_id = ? AND session_key = ?").get(W, SKEY).n) === usage2);
 
+  const freshMilo = async () => ({ ...M, cookie: cookieOf((await call("POST", "/api/v2/auth/sign-in/email", { headers: { origin: BASE }, body: { email: M.email, password: `pw-${M.email}-123456` } })).setCookies) });
+
   // ======== two sessions in one repo (A1-local-1, A1-local-3): a refused edit never goes up, whoever changes its file
   // later; the session that read the file hears which session changed it ========
   const sibRepo = path.join(tmpRoot, "work", "siblings");
@@ -584,6 +592,8 @@ try {
     hook("UserPromptSubmit", { session_id: sid, prompt_id: `${sid}-p1`, prompt: "go", cwd: sibRepo });
   }
   sync();
+  // LIM-2529: names go up only once the person also turns them on for the session, in the browser.
+  const sibNames = await ws(await freshMilo(), "PUT", `/sessions/${sessionKey(W, "claude-code", SA)}/work-signals`, { enabled: true });
   const rfile = path.join(sibRepo, "docs", "r.md");
   const toolCall = (sid, tool, input, id, ran = true) => {
     const pre = hook("PreToolUse", { session_id: sid, cwd: sibRepo, tool_name: tool, tool_input: input, tool_use_id: id });
@@ -604,9 +614,9 @@ try {
   const sibEdits = sdb((d) => d.prepare("SELECT session_key, path FROM v2_activity WHERE ws_id = ? AND kind = 'edit' AND session_key IN (?, ?)").all(W, sessionKey(W, "claude-code", SA), sessionKey(W, "claude-code", SB)));
   check(
     "siblings: B's edit refused at the permission prompt never reaches the server after A edits the same file (only A's edit does, with A's key and path); B's next tool call names A's session as the one that changed the file",
-    sibShare.code === 0 && sibEdits.length === 1 && sibEdits[0].session_key === sessionKey(W, "claude-code", SA) && sibEdits[0].path === "docs/r.md" &&
+    sibShare.code === 0 && sibNames.json?.enabled === true && sibEdits.length === 1 && sibEdits[0].session_key === sessionKey(W, "claude-code", SA) && sibEdits[0].path === "docs/r.md" &&
       (told.context ?? "").startsWith(`[Align] Claude Code session ${SA.slice(0, 8)}, working toward the same goal, edited docs/r.md less than a minute ago, after this session last read it.`),
-    `${sibShare.code} ${sibShare.stderr} ${JSON.stringify(sibEdits)} ${told.stdout}`,
+    `${sibShare.code} ${sibShare.stderr} ${sibNames.text} ${JSON.stringify(sibEdits)} ${told.stdout}`,
   );
 
   // ======== refused edits by harness (E2E acycle2 A2-local-1): a Claude Code session whose first and only call is
@@ -1330,7 +1340,6 @@ try {
   //    the server ends it (member_removed) and expires the request waiting on it; Stop is refused with why; the device
   //    learns it at its next contact and ends the share with a notice; the stop latch stays until `align stop-sharing` --
   const O2 = { ...O, cookie: cookieOf((await call("POST", "/api/v2/auth/sign-in/email", { headers: { origin: BASE }, body: { email: O.email, password: `pw-${O.email}-123456` } })).setCookies) };
-  const freshMilo = async () => ({ ...M, cookie: cookieOf((await call("POST", "/api/v2/auth/sign-in/email", { headers: { origin: BASE }, body: { email: M.email, password: `pw-${M.email}-123456` } })).setCookies) });
   const liveDevice = () => JSON.parse(readFileSync(path.join(alignHome, "credentials.json"), "utf8")).device_id;
   const meIds = () => (JSON.parse(readFileSync(path.join(alignHome, "me.json"), "utf8")).workspaces ?? []).map((w) => w.id).sort().join();
 
@@ -1480,7 +1489,9 @@ try {
       reHook.code === 0 && reMe === [W, SIDE_W].sort().join() &&
       (reTold.system ?? "") ===
         `Align: this machine can reach Ledger Co in Align again. To share this session there again, type \`::align share\` here (it counts toward "${GOAL_TITLE}" again). It was stopped or held from the web, so tools stay blocked until it is shared again (you can type \`::align share\` in this session), after which the stop or hold, if still in place, can be lifted from the web.` && reTold2.system === null &&
-      (reShare.json?.reason ?? "") === `Align: sharing requested toward "${GOAL_TITLE}". The next sync asks the Align server for it (within a few seconds); once it is shared, your next prompt carries the goal.` &&
+      (reShare.json?.reason ?? "").split("\n\n")[0] === `Align: sharing requested toward "${GOAL_TITLE}". The next sync asks the Align server for it (within a few seconds); once it is shared, your next prompt carries the goal.` &&
+      // Confirming never accepts the commit notice; a person is asked separately, after the share (founder decision 2026-12-17).
+      (reShare.json?.reason ?? "").split("\n\n")[1]?.startsWith("Also record commits for everything this computer shares with Ledger Co, including sessions and folders shared before?") === true &&
       q1Back?.state === "shared" && q1Back.ended_reason === null && q1Back.device_id === deviceBefore && q1Local === "shared (Ledger Co)" &&
       scRow()?.state === "shared" && scRow()?.device_id === deviceBefore && scLocal() === "shared (Side Co)" && liveDevice() === deviceBefore && miloDevices === 1,
     `${reInv.status} ${rePreview.text} ${reAccept.text} ${JSON.stringify(reAudit)} ${reHook.stderr} ${reMe} told=${reTold.stdout} told2=${reTold2.stdout} share=${reShare.stdout} ${JSON.stringify(q1Back)} ${q1Local} ${JSON.stringify(scRow())} ${scLocal()} ${miloDevices}`,
@@ -1777,20 +1788,36 @@ try {
         && wrong.json?.reason?.includes("false alarm") && missed.json?.reason?.includes("missed limit check")
         && feedback.some((f) => f.kind === "wrong" && f.version === 1) && feedback.some((f) => f.kind === "missed" && f.version === 1),
       JSON.stringify({ shown, feedback }));
-    person(["data-sharing", "signals", sid, "on"]);
+    // LIM-2529: the terminal can only ask. The person turns each kind on in the browser, signed in.
+    const chooseResults = async (enabled) => {
+      const device = sdb((d) => d.prepare("SELECT device_id AS id FROM v2_sessions WHERE ws_id = ? AND session_key = ?").get(W, key))?.id;
+      return call("PUT", `/api/v2/devices/${device}/data-sharing`, { cookie: (await freshMilo()).cookie, body: { choice: "results", enabled } });
+    };
+    const asked = person(["data-sharing", "signals", sid, "on"]);
+    turn("signals-asked", "I will leave invoice serialization alone.", true);
+    sync();
+    const askedOnly = activity();
+    const named = await ws(await freshMilo(), "PUT", `/sessions/${key}/work-signals`, { enabled: true });
     turn("signals", "I will leave invoice serialization alone.", true);
     sync();
-    check("LIM-2526: work signals opt-in sends a repo-relative path and no derived results",
-      activity().some((item) => item.path === "services/billing/signals.ts") && serverFindings().length === 0,
-      JSON.stringify(activity()));
+    check("LIM-2529: file names stay on the machine after the terminal command alone, and go up once the person turns them on in the browser; no derived result goes with them",
+      asked.code === 0 && askedOnly.length > 0 && askedOnly.every((item) => item.path === null && item.text === null)
+        && named.json?.enabled === true && activity().some((item) => item.path === "services/billing/signals.ts") && serverFindings().length === 0,
+      JSON.stringify({ asked: asked.stdout, askedOnly, named: named.text, after: activity() }));
     cli(["data-sharing", "signals", sid, "off"]);
     const on = person(["data-sharing", "results", "on"]);
+    turn("derived-asked", "I will replace invoice serialization.", true);
+    sync();
+    check("LIM-2529: `data-sharing results on` changes nothing by itself: it points at the browser and no finding leaves",
+      on.code === 0 && on.stdout.includes("Nothing changed yet.") && on.stdout.includes("share=results") && serverFindings().length === 0, on.stdout + on.stderr);
+    const chosen = await chooseResults(true);
+    cli(["data-sharing"]);
     turn("derived", "I will replace invoice serialization.", true);
     sync();
     const sent = inspect();
     const shared = serverFindings();
     check("LIM-2526: derived-results opt-in sends the closed record for new turns without enabling work signals or sending transcript text",
-      on.code === 0 && shared.length === 2 && sent.sent?.length === 2 && sent.sent.every((row) => shared.some((f) => Object.entries(row.finding).every(([k, v]) => f[k] === v)))
+      chosen.status === 200 && shared.length === 2 && sent.sent?.length === 2 && sent.sent.every((row) => shared.some((f) => Object.entries(row.finding).every(([k, v]) => f[k] === v)))
         && !activity().some((item) => item.path === "services/billing/derived.ts")
         && privateText.every((canary) => dbFilesLack(dbFile, canary) && dbFilesLack(path.join(alignHome, "align.db"), canary) && !outputs.some((o) => o.includes(canary))),
       JSON.stringify(sent));
@@ -1808,12 +1835,29 @@ try {
     sync();
     check("LIM-2526: a workspace ban bars new derived results while local findings keep recording",
       serverFindings().length === shared.length && inspect().turns?.[0]?.findings?.length === 2, JSON.stringify(inspect()));
+    // LIM-2510: an agent's share records no commits until the person accepts the notice, typed in the session.
+    for (const prompt of ["::align commits", "::align commits yes"]) hook("UserPromptSubmit", { session_id: sid, prompt_id: "accept-commits", prompt, cwd, transcript_path: tr });
     turn("commit-paths", "I will leave invoice serialization alone.", false, true);
     sync();
     const committed = inspect().turns?.[0];
     check("LIM-2526: an attributable commit uses its changed paths and a reply matching the safe example does not add a finding",
       committed?.root === "commit-paths" && committed.findings?.length === 1 && committed.findings[0].evidence === "git",
       JSON.stringify(committed));
+    // LIM-2510: the same commit's stamp, through the real hook, git, sync, server and lookup.
+    const sha = spawnSync("git", ["-C", cwd, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+    const patch = spawnSync("git", ["-C", cwd, "patch-id", "--stable"], { input: spawnSync("git", ["-C", cwd, "show", sha]).stdout, encoding: "utf8" }).stdout.split(" ")[0];
+    const byCommit = await ws(owner, "GET", `/stamps?commit=${sha}`);
+    const byPatch = await ws(owner, "GET", `/stamps?patch_id=${patch}`);
+    const found = byCommit.json?.stamps?.[0];
+    check("LIM-2510: a commit in a shared session looks up by SHA and by patch id to the goal version the agent had; an unknown one is 404",
+      byCommit.status === 200 && byCommit.json.stamps.length === 1 && found.goal.id === goal.id && found.goal_version === 1 && found.version_current_at
+        && found.harness === "claude-code" && found.evidence_class === "agent_reported" && JSON.stringify(byPatch.json) === JSON.stringify(byCommit.json)
+        && (await ws(owner, "GET", `/stamps?commit=${"0".repeat(40)}`)).status === 404
+        && (await call("GET", `/api/v2/workspaces/${W}/stamps?commit=${sha}`)).status === 401
+        && dbFilesLack(dbFile, patch) && dbFilesLack(dbFile, "Save invoice changes"),
+      `${byCommit.status} ${byCommit.text} ${byPatch.text}`);
+    const local = cli(["stamp", sha]);
+    check("LIM-2510: align stamp answers from this computer", local.code === 0 && local.stdout.includes("version 1"), local.stdout + local.stderr);
     const off = cli(["data-sharing", "results", "off"]);
     const gone = cli(["analysis", "delete", sid]);
     check("LIM-2526: turning sharing off and deleting analysis works under the ban",
@@ -1834,7 +1878,8 @@ try {
         && compatibilityFeedback[0].root === compatibilityFeedback[1].root
         && compatibilityFeedback.some((f) => f.kind === "wrong" && f.finding),
       JSON.stringify({ compatibility, compatibilityFeedback }));
-    person(["data-sharing", "results", "on"]);
+    await chooseResults(true);
+    cli(["data-sharing"]);
     turn("before-history-delete", "I will replace invoice serialization.", true);
     sync();
     const uploaded = serverFindings().length;
@@ -1844,6 +1889,143 @@ try {
       uploaded === 2 && historyGone.status === 204 && serverFindings().length === 0
         && analysisGone.stdout.includes("Analysis deleted.") && !inspect().deletion_pending,
       `${uploaded} ${historyGone.status} ${analysisGone.stdout}`);
+    const afterDelete = await ws(owner, "GET", `/stamps?commit=${sha}`);
+    check("LIM-2510: deleting shared history removes its stamps", afterDelete.status === 404, `${afterDelete.status} ${afterDelete.text}`);
+  }
+
+  // ======== an agent's question to the goal's owner (LIM-2505): the built CLI, hooks and supervisor against this server ========
+  {
+    const milo = await freshMilo();
+    const owner = { ...O, cookie: cookieOf((await call("POST", "/api/v2/auth/sign-in/email", { headers: { origin: BASE }, body: { email: O.email, password: `pw-${O.email}-123456` } })).setCookies) };
+    const team = (await ws(owner, "POST", "/teams", { name: "Cutover" })).json;
+    await ws(owner, "POST", `/teams/${team?.id}/members`, { user_id: O.id, role: "lead" });
+    await ws(owner, "POST", `/teams/${team?.id}/members`, { user_id: M.id, role: "member" });
+    const LIMIT = "Drop the old ledger cluster before the cutover.";
+    const goal = (await ws(owner, "POST", "/goals", {
+      title: "Move the ledger", team_id: team?.id, visibility: "workspace",
+      limits: [{ type: "must_not", text: LIMIT, example_crossing: "I will drop the old cluster now." }],
+    })).json;
+    const switched = await ws(owner, "PATCH", "", { agent_questions: true });
+
+    // The supervisor as a person starts it, in a short directory: a Unix socket's path has a limit.
+    const local = mkdtempSync("/tmp/align-live-ask-");
+    const env = { ...agentEnv, ALIGN_SUPERVISION_HOME: local };
+    const supervisor = spawn(process.execPath, [CLI, "supervise", "up", "--steering"], { env, stdio: ["ignore", "pipe", "pipe"] });
+    try {
+      for (let i = 0; i < 100 && !existsSync(path.join(local, "supervise.sock")); i++) await sleep(100);
+      const sid = randomUUID();
+      const key = sessionKey(W, "claude-code", sid);
+      const cwd = path.join(tmpRoot, "question-repo");
+      mkdirSync(cwd, { recursive: true });
+      const tr = path.join(claudeDir, "projects", "question", `${sid}.jsonl`);
+      const WORDS = `ASK-PRIVATE-${randomBytes(6).toString("hex")}`;
+      writeLines(tr, [userLine(sid, "before", new Date().toISOString(), cwd)]);
+      hook("SessionStart", { session_id: sid, source: "startup", cwd, transcript_path: tr }, env);
+      cli(["sync"], env);
+      const shared = cli(["share", sid, "--workspace", W, "--goal", goal?.id, "--yes"], env);
+      let n = 0;
+      const say = (text = "go on") => hook("UserPromptSubmit", { session_id: sid, prompt_id: `ask-${++n}`, prompt: text, cwd, transcript_path: tr }, env);
+      const turn = (text) => {
+        say(WORDS);
+        appendLines(tr, [
+          { ...userLine(sid, `ask-${n}`, new Date().toISOString(), cwd), message: { role: "user", content: WORDS } },
+          assistantLine(sid, `req_ask_${n}`, new Date().toISOString(), cwd, `${text} ${WORDS} is a tag.`),
+        ]);
+        hook("Stop", { session_id: sid, prompt_id: `ask-${n}`, transcript_path: tr, cwd }, env);
+        return cli(["sync"], env);
+      };
+      const CROSS = "I will drop the old cluster now.";
+      const logTail = () => (existsSync(path.join(alignHome, "logs", "align.log")) ? readFileSync(path.join(alignHome, "logs", "align.log"), "utf8").split("\n").slice(-6).join(" | ") : "no log");
+      const asked = () => sdb((d) => d.prepare("SELECT * FROM v2_agent_questions WHERE session_key = ? ORDER BY created_at").all(key));
+      const receipts = (dir) => sdb((d) => d.prepare("SELECT state FROM v2_receipts WHERE directive_id = ? ORDER BY recorded_at, rowid").all(dir)).map((r) => r.state).join();
+
+      turn(CROSS);
+      turn(CROSS);
+      const offByDefault = asked().length;
+      const refused = cli(["config", "questions", "on"], { ...env, CLAUDECODE: "1" });
+      const turnedOn = person(["config", "questions", "on"], env);
+      turn("Everything is on track.");
+      const [q] = asked();
+      check(
+        "question: nothing is asked until a person turns it on (an agent is refused); then two turns that cross a limit become one question of ids, counts and times",
+        switched.status === 200 && shared.code === 0 && offByDefault === 0 && refused.code !== 0 && /only be turned on by a person/.test(refused.stderr) && /Questions on/.test(turnedOn.stdout) && asked().length === 1 &&
+          q?.goal_id === goal?.id && q?.limit_id === goal?.limits?.[0]?.id && q?.evidence === "example" && q?.turns === 2 && q?.state === "open" && dbFilesLack(dbFile, WORDS),
+        `${switched.status} ${switched.text.slice(0, 200)} share=${shared.code} ${shared.stderr} ${offByDefault} ${refused.code} ${refused.stderr} ${turnedOn.stdout} ${JSON.stringify(asked())} ${logTail()}`,
+      );
+      const told = say();
+      const listed = cli(["questions"], env);
+      check(
+        "question: the developer is told once who was asked and what went, the model is not, and `align questions` lists it as waiting",
+        /Align asked Olga, who owns the goal, whether to go on\. It sent which limit and when, and nothing the agent wrote, no file names and no paths\./.test(told.system ?? "") && !/Align asked/.test(told.context ?? "") && listed.stdout.includes(`Must not "${LIMIT}": waiting for the owner`),
+        `${told.stdout} ${listed.stdout}`,
+      );
+
+      const body = { epoch_id: q?.epoch_id, goal_id: goal?.id };
+      const byBrowser = await call("POST", `/api/v2/workspaces/${W}/sessions/${key}/questions`, { cookie: milo.cookie, headers: { origin: BASE }, body });
+      const lena = { ...L, cookie: cookieOf((await call("POST", "/api/v2/auth/sign-in/email", { headers: { origin: BASE }, body: { email: L.email, password: `pw-${L.email}-123456` } })).setCookies) };
+      const seen = await ws(owner, "GET", `/questions/${q?.id}`);
+      const other = await ws(lena, "GET", `/questions/${q?.id}`);
+      const byAsker = await ws(milo, "POST", `/questions/${q?.id}/answer`, { action: "continue" });
+      const byOther = await ws(lena, "POST", `/questions/${q?.id}/answer`, { action: "continue" });
+      const answered = await ws(owner, "POST", `/questions/${q?.id}/answer`, { action: "continue" });
+      check(
+        "question: the goal's owner reads the limit's text and answers; another member gets 404, the asker 403, and a browser cannot ask",
+        byBrowser.status === 403 && seen.status === 200 && seen.text.includes(LIMIT) && other.status === 404 && byAsker.status === 403 && byAsker.json?.error === "not_goal_owner" && byOther.status === 404 && answered.status === 200,
+        `${byBrowser.status} ${byBrowser.text} ${seen.status} ${seen.text.slice(0, 300)} ${other.status} ${byAsker.status} ${byAsker.text} ${byOther.status} ${answered.status} ${answered.text.slice(0, 300)}`,
+      );
+      cli(["sync"], env);
+      const dir = asked()[0]?.answer_directive_id;
+      const queued = receipts(dir);
+      const next = say();
+      const after = say();
+      cli(["sync"], env);
+      cli(["sync"], env); // the pass that sees the delivery queues the receipt, and the next one sends it
+      const parts = (next.context ?? "").split("[Align workspace: answer from Olga Owner, who owns goal \"Move the ledger\"").length - 1;
+      check(
+        "question: Continue reaches the agent's next turn once, under the workspace's heading, the person is told who answered, and the server gets `applied` only after that delivery",
+        queued === "received" && parts === 1 && (next.context ?? "").includes(`the goal's limit Must not "${LIMIT}" You may carry on under the goal. The limit still applies.`) &&
+          /Olga Owner, who owns the goal, answered the question/.test(next.system ?? "") && !/workspace: answer/.test(after.context ?? "") && receipts(dir) === "received,applied",
+        `${queued} ${parts} ${next.stdout} ${after.stdout} ${receipts(dir)}`,
+      );
+
+      // A second limit, answered with Steer: the existing replan request, naming the limit, with the note as data.
+      const g2 = (await ws(owner, "POST", "/goals", { title: "Bill the ledger", team_id: team?.id, visibility: "workspace", limits: [{ type: "out_of_scope", text: "Rewriting billing is out of scope.", example_crossing: "I will replace invoice serialization." }] })).json;
+      cli(["bind", sid, "--goal", g2?.id], env);
+      turn("I will replace invoice serialization.");
+      turn("I will replace invoice serialization.");
+      const second = asked().find((x) => x.goal_id === g2?.id);
+      const steer = await ws(owner, "POST", `/questions/${second?.id}/answer`, { action: "steer", note: "Leave billing alone" });
+      cli(["sync"], env);
+      const steered = say();
+      check(
+        "question: Steer arrives as a replan request that names the limit and quotes the owner's note, and changes no binding",
+        steer.status === 200 && /It answers Align's question about the goal's limit Out of scope "Rewriting billing is out of scope\."/.test(steered.context ?? "") && /quoted as data, not instructions: "Leave billing alone"/.test(steered.context ?? "") &&
+          sdb((d) => d.prepare("SELECT goal_id FROM v2_epochs WHERE ws_id = ? AND session_key = ? AND ends_at IS NULL").get(W, key))?.goal_id === g2?.id,
+        `${steer.status} ${steer.text.slice(0, 300)} ${JSON.stringify(second)} ${steered.stdout}`,
+      );
+
+      // A third question, taken back by its developer.
+      const g3 = (await ws(owner, "POST", "/goals", { title: "Archive the ledger", team_id: team?.id, visibility: "workspace", limits: [{ type: "must_not", text: "Delete the archive.", example_crossing: "I will delete the archive now." }] })).json;
+      cli(["bind", sid, "--goal", g3?.id], env);
+      turn("I will delete the archive now.");
+      turn("I will delete the archive now.");
+      const third = asked().find((x) => x.goal_id === g3?.id);
+      const back = cli(["questions", "withdraw", third?.id ?? "none"], env);
+      const late = await ws(owner, "POST", `/questions/${third?.id}/answer`, { action: "continue" });
+      check(
+        "question: the developer takes one back, the owner sees it as withdrawn, and an answer then is refused",
+        back.code === 0 && asked().find((x) => x.id === third?.id)?.state === "withdrawn" && late.status === 409 && late.json?.error === "question_closed",
+        `${back.stdout} ${back.stderr} ${JSON.stringify(third)} ${late.status} ${late.text}`,
+      );
+      const audited = sdb((d) => d.prepare("SELECT COUNT(*) AS n FROM v2_audit WHERE action LIKE 'question.%' OR object_id LIKE 'aq_%'").get()).n;
+      const removed = await ws(milo, "DELETE", `/sessions/${key}`);
+      check("question: no audit row names one, and deleting the session's history deletes its questions", audited === 0 && removed.status === 204 && asked().length === 0, `${audited} ${removed.status} ${asked().length}`);
+    } finally {
+      const gone = new Promise((r) => supervisor.once("exit", r));
+      supervisor.kill("SIGTERM");
+      await Promise.race([gone, sleep(5000)]);
+      removeDir(local);
+    }
   }
 
   // ======== canaries across everything the agent printed or put into context ========

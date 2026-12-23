@@ -3,6 +3,7 @@
 // request handler over a SYNTHETIC repository of ordinary size. Run alone (npm run test:supervision:perf), because
 // other tests running beside it change the numbers.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -52,7 +53,14 @@ async function codingApp(rt: V3Runtime, clientName: string) {
 
 // ---- Acceptance 3: what Align adds before the model is called ------------------------------------------------------
 
-/** A synthetic project of ordinary size: 600 source files, about 2.4 MB, one of them with an uncommitted edit. */
+/**
+ * A synthetic project of ordinary size: 600 source files, about 2.4 MB, one of them with an uncommitted edit.
+ *
+ * Its files are dated a minute back and the index is refreshed once, as in a real checkout, whose files are older than
+ * its index. Made in one go, every file has the same second as the index, so git reads all of them again to tell
+ * whether they changed (seedIndex in snapshot/git.ts keeps that check on purpose). The first request after setup, and
+ * every request while the index stays that way, would then be timed reading 600 files the case says are unchanged.
+ */
 function ordinaryRepo(): ReturnType<typeof syntheticRepo> {
   const files: Record<string, string> = {};
   for (let i = 0; i < 600; i++) {
@@ -62,6 +70,9 @@ function ordinaryRepo(): ReturnType<typeof syntheticRepo> {
   }
   files["src/app.ts"] = APP;
   const repo = syntheticRepo(scratch, files);
+  const before = new Date(Date.now() - 60_000);
+  for (const rel of repo.git("ls-files", "-z").split("\0")) if (rel) fs.utimesSync(path.join(repo.root, rel), before, before);
+  repo.git("update-index", "-q", "--refresh");
   repo.write("src/area3/module3.ts", `${repo.read("src/area3/module3.ts")}export const edited = true;\n`);
   return repo;
 }
@@ -127,6 +138,50 @@ const WINDOW_RUNS = 30;
 const WINDOW_P50_LIMIT_MS = 350;
 const WINDOW_P95_LIMIT_MS = 400;
 
+// Most of that time is git: a first request starts about 23 short git commands and a later one about 21, a few ms each
+// on a machine with spare cores. On a busy machine every process slows by about the same factor, so, as
+// test/serial/latency.test.ts does for hooks, each run is paired with a bare git command set that Align has no part in,
+// started the way Align starts git (the program itself, not the PATH launcher). Each limit grows by the factor the
+// same percentile of bare git slowed by. A slower Align still fails: the factor comes from bare git alone. Past a bare
+// p95 of TOO_BUSY_BARE_GIT_P95_MS the case is skipped with its numbers, never passed.
+/** About as many commands as a request starts, so one slow command weighs the same in both. */
+const BARE_GIT_COMMANDS = 20;
+/**
+ * p50 and p95 of BARE_GIT_COMMANDS bare git commands on a machine with spare cores, with some room: measured about 50
+ * and 52 to 69 ms on the development machine, so there both limits stay exactly as written.
+ */
+const QUIET_BARE_GIT_P50_MS = 65;
+const QUIET_BARE_GIT_P95_MS = 80;
+/** Bare git p95 above which the machine is too busy for the run to say anything about Align (3 times quiet). */
+const TOO_BUSY_BARE_GIT_P95_MS = 240;
+
+let bareGitProgram: string | null = null;
+/** Time for BARE_GIT_COMMANDS `git rev-parse` runs in the repository, outside any request. */
+function bareGitMs(repo: ReturnType<typeof syntheticRepo>): number {
+  bareGitProgram ??= path.join(execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim(), "git");
+  const started = performance.now();
+  for (let i = 0; i < BARE_GIT_COMMANDS; i++) {
+    execFileSync(bareGitProgram, ["rev-parse", "--verify", "-q", "HEAD"], { cwd: repo.root, stdio: ["ignore", "pipe", "pipe"] });
+  }
+  return performance.now() - started;
+}
+
+/** The RULE-4 limits, each grown by how much the same percentile of bare git slowed, or a skip on a machine too busy. */
+function assertWindowLimits(tcase: { diagnostic(message: string): void; skip(message?: string): void }, label: string, ms: number[], bare: number[]): void {
+  const { p50, p95 } = report(label, ms);
+  const sorted = [...bare].sort((a, b) => a - b);
+  const b50 = percentile(sorted, 0.5);
+  const b95 = percentile(sorted, 0.95);
+  const limit50 = WINDOW_P50_LIMIT_MS * Math.max(1, b50 / QUIET_BARE_GIT_P50_MS);
+  const limit95 = WINDOW_P95_LIMIT_MS * Math.max(1, b95 / QUIET_BARE_GIT_P95_MS);
+  const line = `p50 ${p50.toFixed(0)} ms, p95 ${p95.toFixed(0)} ms; bare git p50 ${b50.toFixed(1)} ms, p95 ${b95.toFixed(1)} ms; limits ${limit50.toFixed(0)} and ${limit95.toFixed(0)} ms`;
+  console.log(`${label}: ${line}`);
+  tcase.diagnostic(line);
+  if (b95 > TOO_BUSY_BARE_GIT_P95_MS) return tcase.skip(`machine too busy to measure the time to the window: ${line}`);
+  assert.ok(p50 < limit50, `p50 was ${p50.toFixed(0)} ms: ${line}`);
+  assert.ok(p95 < limit95, `p95 was ${p95.toFixed(0)} ms: ${line}`);
+}
+
 /** Time from the tool call to the challenge being handed to the window program, for one request that needs it. */
 async function toWindow(s: Stack, repo: ReturnType<typeof syntheticRepo>, prompt: string, app: Awaited<ReturnType<typeof codingApp>>): Promise<number> {
   let handed = 0;
@@ -145,11 +200,12 @@ async function toWindow(s: Stack, repo: ReturnType<typeof syntheticRepo>, prompt
   }
 }
 
-test(`RULE-4, first use: the first request in a repository reaches the window program in under ${WINDOW_P50_LIMIT_MS} ms at p50 and ${WINDOW_P95_LIMIT_MS} ms at p95, over ${WINDOW_RUNS} runs`, async () => {
+test(`RULE-4, first use: the first request in a repository reaches the window program in under ${WINDOW_P50_LIMIT_MS} ms at p50 and ${WINDOW_P95_LIMIT_MS} ms at p95, over ${WINDOW_RUNS} runs`, async (t) => {
   const s = await makeStack(scratch, { limits: { turnsPerConversation: 1000, dailyMicros: 1_000_000_000 } });
   const repo = ordinaryRepo();
   const worked = snapshotCounts.classified, readBack = snapshotCounts.reused, filesRead = snapshotCounts.filesRead;
   const ms: number[] = [];
+  const bare: number[] = [];
   for (let n = 0; n < WINDOW_RUNS; n++) {
     // As on first use: Align holds nothing about this repository, its last commit is one Align has not seen, the
     // session is new, and one file has an edit that is not committed.
@@ -157,30 +213,29 @@ test(`RULE-4, first use: the first request in a repository reaches the window pr
     repo.git("commit", "-q", "-a", "-m", `Synthetic commit ${n}`);
     repo.write("src/area3/module3.ts", `${repo.read("src/area3/module3.ts")}export const first${n} = ${n};\n`);
     const app = await codingApp(s.rt, "antigravity-client");
+    bare.push(bareGitMs(repo));
     ms.push(await toWindow(s, repo, `Review the change, pass ${n}.`, app));
   }
   assert.equal(s.helper.calls.length, WINDOW_RUNS, "one window for each request");
   assert.deepEqual([snapshotCounts.classified - worked, snapshotCounts.reused - readBack], [WINDOW_RUNS, 0], "every run worked the repository out from nothing");
   assert.equal(snapshotCounts.filesRead - filesRead, WINDOW_RUNS * 601, "by reading each of its files once");
-  const { p50, p95 } = report("first use, tool call to window program, 601 files", ms);
-  assert.ok(p50 < WINDOW_P50_LIMIT_MS, `p50 was ${p50.toFixed(0)} ms`);
-  assert.ok(p95 < WINDOW_P95_LIMIT_MS, `p95 was ${p95.toFixed(0)} ms`);
+  assertWindowLimits(t, "first use, tool call to window program, 601 files", ms, bare);
 });
 
-test(`RULE-4, later: a request that needs approval in a repository Align has seen reaches the window program in under ${WINDOW_P50_LIMIT_MS} ms at p50 and ${WINDOW_P95_LIMIT_MS} ms at p95, over ${WINDOW_RUNS} runs`, async () => {
+test(`RULE-4, later: a request that needs approval in a repository Align has seen reaches the window program in under ${WINDOW_P50_LIMIT_MS} ms at p50 and ${WINDOW_P95_LIMIT_MS} ms at p95, over ${WINDOW_RUNS} runs`, async (t) => {
   const s = await makeStack(scratch, { limits: { turnsPerConversation: 1000, dailyMicros: 1_000_000_000 } });
   const app = await codingApp(s.rt, "antigravity-client");
   const repo = ordinaryRepo();
   await toWindow(s, repo, "Review the change.", app); // the first use, measured above
   const ms: number[] = [];
+  const bare: number[] = [];
   for (let n = 0; n < WINDOW_RUNS; n++) {
     repo.write("src/area3/module3.ts", `${repo.read("src/area3/module3.ts")}export const pass${n} = ${n};\n`);
+    bare.push(bareGitMs(repo));
     ms.push(await toWindow(s, repo, `Review the change, pass ${n}.`, app));
   }
   assert.equal(s.helper.calls.length, WINDOW_RUNS + 1, "one window for each request");
-  const { p50, p95 } = report("later, tool call to window program, 601 files", ms);
-  assert.ok(p50 < WINDOW_P50_LIMIT_MS, `p50 was ${p50.toFixed(0)} ms`);
-  assert.ok(p95 < WINDOW_P95_LIMIT_MS, `p95 was ${p95.toFixed(0)} ms`);
+  assertWindowLimits(t, "later, tool call to window program, 601 files", ms, bare);
 });
 
 const fixAdd = (from: string, to: string): Stack["replies"] => [

@@ -14,7 +14,7 @@ import { readJson } from "./shared/fsx.ts";
 import { storedText, type ReleaseReaches, type ShareFacts, type ShareNow } from "./shared/ended.ts";
 import { isShareStateNotice, noticeKind } from "./shared/notices.ts";
 import { NEWEST_BUILD, selfBuild, WRITER_GEN, type BuildMark } from "./build.ts";
-import type { EndedWhy, GoalSnapshot, HoldLatch, HotRequest, HotState, Latch, MeFile, RequestState, ShareState } from "./shared/types.ts";
+import type { EndedWhy, GoalSnapshot, HoldLatch, HotRequest, HotState, Latch, Limit, MeFile, RequestState, ShareState } from "./shared/types.ts";
 import type { EpochOrigin } from "./shared/epoch-origin.ts";
 
 export { snapshot };
@@ -109,6 +109,13 @@ const CONTEXT_KINDS = new Set(["goal_version", "binding_changed", "binding_suspe
 /** Answered and withdrawn requests stay in the hot file this long, so the hooks can still tell the session. */
 const REQUEST_KEEP_MS = 14 * 86_400_000;
 
+/** The limit behind the question a Steer or Switch goal request answers, from this machine's own copy of the goal. */
+function requestAbout(ctx: Ctx, lid: string, question: string): Pick<Limit, "type" | "text"> | undefined {
+  const row = ctx.db.prepare("SELECT q.limit_id, e.limits FROM owner_questions q JOIN epochs e ON e.epoch_id=q.epoch_id WHERE q.id=? AND q.local_id=?").get(question, lid) as { limit_id: string; limits: string | null } | undefined;
+  const limit = row?.limits ? (JSON.parse(row.limits) as Limit[]).find((l) => l.id === row.limit_id) : undefined;
+  return limit && { type: limit.type, text: limit.text };
+}
+
 function hotRequests(ctx: Ctx, lid: string): HotRequest[] {
   const since = new Date(Date.now() - REQUEST_KEEP_MS).toISOString();
   const rows = ctx.db
@@ -116,7 +123,11 @@ function hotRequests(ctx: Ctx, lid: string): HotRequest[] {
     .all(lid, since) as { json: string; state: RequestState; answered_at: string | null; directive_id: string }[];
   return rows
     .reverse()
-    .map((r) => ({ ...(JSON.parse(r.json) as Omit<HotRequest, "state" | "answered_at">), state: r.state, answered_at: r.answered_at, directive_id: r.directive_id }));
+    .map((r) => {
+      const q = JSON.parse(r.json) as Omit<HotRequest, "state" | "answered_at">;
+      const about = typeof q.in_answer_to === "string" ? requestAbout(ctx, lid, q.in_answer_to) : undefined;
+      return { ...q, ...(about ? { about } : {}), state: r.state, answered_at: r.answered_at, directive_id: r.directive_id };
+    });
 }
 
 /** Holds a release lifted on this session (newest 10). */

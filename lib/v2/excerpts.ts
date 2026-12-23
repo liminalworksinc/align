@@ -1,5 +1,5 @@
 import { all, audit, get, run, sql, tx } from "./db";
-import { currentDeviceWorkspace, dispatchRevisionMatches, grantDispatchWindow, tierBlocked } from "./data-sharing";
+import { currentDeviceWorkspace, tierBlocked } from "./data-sharing";
 import type { DevicePrincipal } from "./devices";
 import { badRequest, conflict, forbidden, notFound } from "./errors";
 import { event } from "./events";
@@ -9,6 +9,9 @@ import { scheduleOptionalSessionExpiry } from "./retention";
 import type { PolicyPrincipal } from "./policy";
 import { ownSession } from "./sessions";
 import { isBlankText } from "./text-core.mts";
+import { needReleased } from "./transfer-gate";
+import { consumeGrant, rememberResult } from "./transfer-grants";
+import { released } from "./transfer-release";
 import type { Body } from "./validate";
 import { memberName, memberPrincipal, need } from "./workspaces";
 
@@ -36,12 +39,12 @@ function view(row: Omit<Excerpt, "session_key" | "text">, userId: string) {
   return { ...summary, shared_by: memberName(shared_by), can_revoke: shared_by === userId };
 }
 
-function excerptPolicy(pp: PolicyPrincipal, dev: DevicePrincipal, key: string) {
+export function excerptPolicy(pp: PolicyPrincipal, dev: DevicePrincipal, key: string) {
   const current = currentDeviceWorkspace(pp, dev);
   const session = ownSession(current, dev, key);
   need(current, "session.share");
   const revision = get<{ revision: number }>("SELECT revision FROM v2_device_excerpt_consent WHERE device_id = ? AND enabled = 1", dev.deviceId)?.revision;
-  return { enabled: session.state === "shared" && !tierBlocked(pp.wsId, 4) && revision !== undefined, revision };
+  return { enabled: released("excerpt") && session.state === "shared" && !tierBlocked(pp.wsId, 4) && revision !== undefined, revision };
 }
 
 export function excerptReaders(pp: PolicyPrincipal, dev: DevicePrincipal, key: string) {
@@ -52,17 +55,6 @@ export function excerptReaders(pp: PolicyPrincipal, dev: DevicePrincipal, key: s
       FROM v2_members m JOIN ba_user u ON u.id = m.user_id
       WHERE m.ws_id = ? AND m.user_id <> ? ORDER BY u.name, u.id`, pp.wsId, pp.userId) : [],
   };
-}
-
-export async function excerptDispatch(pp: PolicyPrincipal, dev: DevicePrincipal, key: string,
-  phase: "dispatch" | "answer", revision: string | null) {
-  return tx(() => {
-    const choices = excerptReaders(pp, dev, key);
-    if (!choices.enabled) return choices;
-    if (phase === "answer") return dispatchRevisionMatches(pp.wsId, "excerpt", revision)
-      ? choices : { enabled: false, readers: [] };
-    return { ...choices, ...grantDispatchWindow(pp.wsId, "excerpt") };
-  });
 }
 
 function selection(b: Body) {
@@ -94,13 +86,22 @@ async function expire(ws: string) {
   }
 }
 
-export async function shareExcerpt(pp: PolicyPrincipal, dev: DevicePrincipal, key: string, b: Body, ifMatch: string | null) {
+export async function shareExcerpt(pp: PolicyPrincipal, dev: DevicePrincipal, key: string, b: Body, ifMatch: string | null, grant: string | null) {
   await expire(pp.wsId);
   const shared = await tx(() => {
     const { enabled, revision } = excerptPolicy(pp, dev, key);
+    needReleased("excerpt");
+    if (!enabled && grant === null) throw forbidden("excerpts_off", "Sharing excerpts is off.");
+    // Before the settings are applied, so a change made after the grant answers grant_void.
+    const { replay } = consumeGrant(pp.wsId, dev, "excerpt", key, grant, b);
+    if (replay) return replay as { id: string; expires_at: string };
     if (!enabled) throw forbidden("excerpts_off", "Sharing excerpts is off.");
     if (ifMatch !== `"${revision}"`) throw conflict("excerpt_preview_expired", "The sharing choice changed. Preview the excerpt again.");
     const input = selection(b);
+    const done = (result: { id: string; expires_at: string }) => {
+      rememberResult(grant!, result);
+      return result;
+    };
     const at = nowIso();
     const { id, text, purpose, readers, hours } = input;
     for (const reader of readers) {
@@ -115,7 +116,7 @@ export async function shareExcerpt(pp: PolicyPrincipal, dev: DevicePrincipal, ke
         || audience.length !== readers.length || !audience.every(({ user_id }) => readers.includes(user_id))) {
         throw conflict("excerpt_changed", "The excerpt or its sharing details changed. Preview a new share.");
       }
-      return { id, expires_at: old.expires_at };
+      return done({ id, expires_at: old.expires_at });
     }
     if (!run("INSERT INTO v2_excerpt_share_ids (id, ws_id) VALUES (?, ?) ON CONFLICT(id) DO NOTHING", id, pp.wsId)) throw notFound();
     const expires_at = new Date(Date.parse(at) + hours * HOUR_MS).toISOString();
@@ -124,7 +125,7 @@ export async function shareExcerpt(pp: PolicyPrincipal, dev: DevicePrincipal, ke
     for (const reader of readers) run("INSERT INTO v2_excerpt_readers VALUES (?, ?, ?)", pp.wsId, id, reader);
     audit(pp.wsId, pp.userId, "session_excerpt.shared", id, at);
     event("session_excerpt_shared", { ws: pp.wsId, user: pp.userId, at });
-    return { id, expires_at };
+    return done({ id, expires_at });
   });
   scheduleOptionalSessionExpiry();
   return shared;

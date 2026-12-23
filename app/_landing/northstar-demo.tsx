@@ -1,5 +1,5 @@
 "use client";
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
   NORTHSTAR_COMPANY_GOAL,
   NORTHSTAR_PREVIEW_INBOX,
@@ -19,16 +19,20 @@ const STEP_LIST: { id: DemoStep; num: string; label: string }[] = [
   { id: "inbox", num: "3", label: "Teammate inbox" },
 ];
 
-function StatusPill({
-  tone,
-  children,
-}: {
-  tone: "pending" | "approved" | "launched" | "declined" | "receipt" | "neutral";
-  children: ReactNode;
-}) {
+type Tone = "pending" | "approved" | "launched" | "declined" | "receipt" | "neutral";
+const INBOX_WORD: Record<InboxState, string> = {
+  waiting: "Waiting for Touch ID",
+  landed: "Landed on draft branch",
+  always: "Always allow (draft branches)",
+  declined: "Declined · 0 bytes uploaded",
+  undone: "Rolled back via align undo",
+};
+const INBOX_TONE: Record<InboxState, Tone> = { waiting: "pending", landed: "approved", always: "launched", declined: "declined", undone: "neutral" };
+
+function StatusPill({ tone, children }: { tone: Tone; children: ReactNode }) {
   const styles = {
     pending: "border-(--st-pending) bg-(--st-pending-soft) text-(--st-pending)",
-    approved: "border-(--st-approved) bg-(--st-approved-soft) text-(--st-approved)",
+    approved: "border-(--st-approved) tint-approved text-(--st-approved)",
     launched: "border-(--st-launched) bg-(--st-launched-soft) text-(--st-launched)",
     declined: "border-(--st-declined) bg-(--st-declined-soft) text-(--st-declined)",
     receipt: "border-(--ev-receipt) bg-(--ev-receipt-soft) text-(--ev-receipt)",
@@ -54,7 +58,30 @@ export function NorthstarDemo({ footer }: { footer: ReactNode }) {
   const [held, setHeld] = useState(false);
   const [inbox, setInbox] = useState<InboxState>("waiting");
 
+  const tabs = useRef(new Map<DemoStep, HTMLButtonElement>());
+  /** Show a step and put the keyboard on its tab: from the arrow keys, and from a Next button that leaves with its step. */
+  const goTo = (id: DemoStep) => {
+    setStep(id);
+    tabs.current.get(id)?.focus();
+  };
+  // One tab stop; the arrow keys, Home and End move between the steps and show them (the ARIA tabs pattern).
+  const onTabKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    const at = STEP_LIST.findIndex((s) => s.id === step);
+    const last = STEP_LIST.length - 1;
+    const to = { ArrowRight: at === last ? 0 : at + 1, ArrowLeft: at === 0 ? last : at - 1, Home: 0, End: last }[e.key];
+    if (to === undefined || e.ctrlKey || e.metaKey || e.altKey) return;
+    e.preventDefault();
+    goTo(STEP_LIST[to].id);
+  };
+
   const sessionVersion = proposal === "launched" ? "v2" : "v1";
+  const record = held
+    ? "Goal held by you (agents paused fail-closed)"
+    : proposal === "launched"
+      ? "Approved rev 1 -> Launched v2 by you"
+      : proposal === "approved"
+        ? "Approved rev 1 by you (not launched)"
+        : "Waiting for Security lead review";
   const receiptState = held ? "enforced" : proposal === "launched" ? "applied" : "received";
 
   const approveProposal = () => {
@@ -104,7 +131,7 @@ export function NorthstarDemo({ footer }: { footer: ReactNode }) {
       </div>
 
       {/* 3-step segmented switcher */}
-      <div role="tablist" aria-label="Preview steps" className="mb-5 grid gap-2 sm:grid-cols-3">
+      <div role="tablist" aria-label="Preview steps" onKeyDown={onTabKey} className="mb-5 grid gap-2 sm:grid-cols-3">
         {STEP_LIST.map((item) => {
           const active = step === item.id;
           const completed =
@@ -116,7 +143,14 @@ export function NorthstarDemo({ footer }: { footer: ReactNode }) {
               key={item.id}
               type="button"
               role="tab"
+              id={`demo-tab-${item.id}`}
+              ref={(el) => {
+                if (el) tabs.current.set(item.id, el);
+                else tabs.current.delete(item.id);
+              }}
               aria-selected={active}
+              aria-controls="demo-panel"
+              tabIndex={active ? 0 : -1}
               onClick={() => setStep(item.id)}
               data-demo-tab={item.id}
               className={`flex min-h-[44px] items-center justify-between gap-2 rounded-(--radius-s) border px-3 py-2 text-left text-[14px] transition-[background-color,border-color,color] ${
@@ -131,7 +165,7 @@ export function NorthstarDemo({ footer }: { footer: ReactNode }) {
                     active
                       ? "bg-(--accent) text-(--text-on-accent)"
                       : completed
-                        ? "bg-(--st-approved-soft) text-(--st-approved)"
+                        ? "tint-approved text-(--st-approved)"
                         : "bg-(--bg-raised) text-(--text-3)"
                   }`}
                 >
@@ -147,7 +181,13 @@ export function NorthstarDemo({ footer }: { footer: ReactNode }) {
         })}
       </div>
 
+      {/* What just happened, said once to a screen reader: the buttons change words and colours all over the pane. */}
+      <p role="status" className="sr-only" data-demo-said>
+        {step === "inbox" ? INBOX_WORD[inbox] : record}
+      </p>
+
       {/* Main interactive split pane */}
+      <div role="tabpanel" id="demo-panel" aria-labelledby={`demo-tab-${step}`}>
       {step !== "inbox" ? (
         <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]">
           {/* Left: Goal proposal & launch / hold controls */}
@@ -183,7 +223,7 @@ export function NorthstarDemo({ footer }: { footer: ReactNode }) {
                     <span className="font-mono text-[12px] text-(--text-3)">{m.target}</span>
                   </li>
                 ))}
-                <li className="flex flex-wrap justify-between gap-2 rounded-[6px] border border-(--st-approved)/40 bg-(--st-approved-soft) px-2 py-1 text-(--text-1)">
+                <li className="flex flex-wrap justify-between gap-2 rounded-[6px] border border-(--st-approved)/40 tint-approved px-2 py-1 text-(--text-1)">
                   <span>+ {NORTHSTAR_PROPOSED_MEASURE.text}</span>
                   <span className="font-mono text-[12px] text-(--st-approved)">{NORTHSTAR_PROPOSED_MEASURE.target}</span>
                 </li>
@@ -209,13 +249,13 @@ export function NorthstarDemo({ footer }: { footer: ReactNode }) {
                     {proposal === "pending" ? "Approve proposal" : "Approved (rev 1)"}
                   </button>
                   {proposal !== "pending" && (
-                    <button type="button" className={secondaryBtn} onClick={() => setStep("launch")} data-demo-action="next-launch">
+                    <button type="button" className={secondaryBtn} onClick={() => goTo("launch")} data-demo-action="next-launch">
                       Next: Launch v2 or hold -&gt;
                     </button>
                   )}
                 </div>
                 {proposal === "approved" && (
-                  <p className="rounded-(--radius-s) border border-(--st-approved)/40 bg-(--st-approved-soft) px-3 py-2 text-[13px] text-(--text-1)" data-demo-status="approved-not-launched">
+                  <p className="rounded-(--radius-s) border border-(--st-approved)/40 tint-approved px-3 py-2 text-[13px] text-(--text-1)" data-demo-status="approved-not-launched">
                     Recorded: <strong className="font-semibold">Approved, not yet launched.</strong> Running sessions on the right stay on <code className="font-mono">v1</code> until you explicitly launch <code className="font-mono">v2</code>.
                   </p>
                 )}
@@ -245,7 +285,7 @@ export function NorthstarDemo({ footer }: { footer: ReactNode }) {
                   >
                     {held ? "Release hold" : "Hold goal"}
                   </button>
-                  <button type="button" className={secondaryBtn} onClick={() => setStep("inbox")} data-demo-action="next-inbox">
+                  <button type="button" className={secondaryBtn} onClick={() => goTo("inbox")} data-demo-action="next-inbox">
                     Next: Teammate inbox -&gt;
                   </button>
                 </div>
@@ -262,15 +302,7 @@ export function NorthstarDemo({ footer }: { footer: ReactNode }) {
             {/* Compact decision record strip */}
             <div className="mt-auto border-t border-(--line) pt-2.5 font-mono text-[12px] text-(--text-3)">
               <span>Decision record: </span>
-              <span className="text-(--text-2)">
-                {held
-                  ? "Goal held by you (agents paused fail-closed)"
-                  : proposal === "launched"
-                    ? "Approved rev 1 -> Launched v2 by you"
-                    : proposal === "approved"
-                      ? "Approved rev 1 by you (not launched)"
-                      : "Waiting for Security lead review"}
-              </span>
+              <span className="text-(--text-2)">{record}</span>
             </div>
           </div>
 
@@ -354,11 +386,7 @@ export function NorthstarDemo({ footer }: { footer: ReactNode }) {
                 <p className="al-lbl">Teammate inbox · Incoming {NORTHSTAR_PREVIEW_INBOX.action}</p>
                 <h3 className="mt-0.5 text-[18px] font-semibold text-(--text-1)">{NORTHSTAR_PREVIEW_INBOX.summary}</h3>
               </div>
-              {inbox === "waiting" && <StatusPill tone="pending">Waiting for Touch ID</StatusPill>}
-              {inbox === "landed" && <StatusPill tone="approved">Landed on draft branch</StatusPill>}
-              {inbox === "always" && <StatusPill tone="launched">Always allow (draft branches)</StatusPill>}
-              {inbox === "declined" && <StatusPill tone="declined">Declined · 0 bytes uploaded</StatusPill>}
-              {inbox === "undone" && <StatusPill tone="neutral">Rolled back via align undo</StatusPill>}
+              <StatusPill tone={INBOX_TONE[inbox]}>{INBOX_WORD[inbox]}</StatusPill>
             </div>
 
             <div className="rounded-(--radius-s) border border-(--line) bg-(--bg-inset) p-3 text-[13px]">
@@ -445,7 +473,7 @@ export function NorthstarDemo({ footer }: { footer: ReactNode }) {
 
             {(inbox === "landed" || inbox === "always") && (
               <div className="flex flex-col gap-2 text-[12px]" data-demo-inbox-state={inbox}>
-                <div className="rounded-(--radius-s) border border-(--st-approved)/50 bg-(--st-approved-soft) p-3 text-(--text-1)">
+                <div className="rounded-(--radius-s) border border-(--st-approved)/50 tint-approved p-3 text-(--text-1)">
                   <p className="font-semibold text-(--st-approved)">Touch ID verified (Secure Enclave P-256)</p>
                   <p className="mt-1 text-(--text-2)">Key: {NORTHSTAR_PREVIEW_INBOX.keyFingerprint}</p>
                   <p className="text-(--text-2)">Draft branch: {NORTHSTAR_PREVIEW_INBOX.draftBranch}</p>
@@ -480,6 +508,8 @@ export function NorthstarDemo({ footer }: { footer: ReactNode }) {
           </div>
         </div>
       )}
+
+      </div>
 
       {/* Mode-aware footer */}
       <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-(--line) pt-4">

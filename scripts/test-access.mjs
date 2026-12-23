@@ -2,7 +2,7 @@
 // What ends when a person's access does, against the real migrations, Better Auth and the server's own code, in this
 // process (no build, no port): invites, device pairings, authorization codes and CI reading credentials after a removal,
 // a demotion, an account deletion and signing out everywhere; the Better Auth routes that are served; the shape of
-// display names; and what a directive names to its reader. All accounts, devices and tokens are test data.
+// display names; what a directive names to its reader; and that sharing choices and deleted findings do not come back. All accounts, devices and tokens are test data.
 // Usage: node --test scripts/test-access.mjs
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
@@ -44,13 +44,15 @@ registerHooks({
 for (const k of Object.keys(process.env)) if (/^(ALIGN_|HOSTED$|BETTER_AUTH_|GOOGLE_|GITHUB_)/.test(k)) delete process.env[k];
 const dir = mkdtempSync(path.join(os.tmpdir(), "align-access-"));
 const ORIGIN = "http://127.0.0.1:3780";
-Object.assign(process.env, { ALIGN_DATA_DIR: dir, ALIGN_TEST_IDP: "1", ALIGN_TEST_OAUTH_URL: "http://127.0.0.1:9", PORT: "3780" });
+Object.assign(process.env, { ALIGN_DATA_DIR: dir, ALIGN_TEST_IDP: "1", ALIGN_TEST_OAUTH_URL: "http://127.0.0.1:9", PORT: "3780", ALIGN_TRANSFER_CAPABILITIES: "activity_names,finding,model_check,suggestion,excerpt" });
 
 const db = await import("../lib/v2/db.ts");
 const { ready } = await import("../lib/v2/init.ts");
 const auth = await import("../lib/v2/auth.ts");
 const authRoute = await import("../app/api/v2/auth/[...all]/route.ts");
 const account = await import("../lib/v2/account.ts");
+const activity = await import("../lib/v2/activity.ts");
+const sharing = await import("../lib/v2/data-sharing.ts");
 const devices = await import("../lib/v2/devices.ts");
 const directives = await import("../lib/v2/directives.ts");
 const goals = await import("../lib/v2/goals.ts");
@@ -59,6 +61,8 @@ const oauth = await import("../lib/oauth/server.ts");
 const readings = await import("../lib/v2/readings.ts");
 const sources = await import("../lib/v2/measure-sources.ts");
 const sessions = await import("../lib/v2/sessions.ts");
+const { requestGrant } = await import("../lib/v2/transfer-requests.ts");
+const { transferDigest } = await import("../lib/v2/transfer-grants.ts");
 const ws = await import("../lib/v2/workspaces.ts");
 
 before(ready);
@@ -368,6 +372,122 @@ test("a directive's goal names only the goals its reader can read", async () => 
   assert.deepEqual(forMember.goal.depends_on, [shared.id]);
   assert.equal(JSON.stringify(forMember).includes(hidden.id), false);
   assert.deepEqual([...forOwner.goal.depends_on].sort(), [hidden.id, shared.id].sort());
+});
+
+// ---- sharing choices and deleted findings ----
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** A member with a paired device sharing a session on a goal, and every kind of sharing turned on in the browser. */
+async function sharer() {
+  const [owner, who] = [await person(), await person()];
+  const w = await workspace(owner);
+  await join(w, owner, who, "member");
+  const goal = await goals.createGoal(as(w, who), { title: "Shared plan", visibility: "workspace", limits: [{ type: "must_not", text: "Leave the ledger alone." }] });
+  const x = { owner, who, w, goal, key: randomBytes(32).toString("base64url"), dev: await pair(who, [w]) };
+  x.names = () => db.get("SELECT work_signals AS n FROM v2_sessions WHERE ws_id = ? AND session_key = ?", w, x.key).n === 1;
+  x.choices = () => {
+    const { results, excerpts } = sharing.deviceSharingChoices(x.dev.deviceId);
+    return [x.names(), results.enabled, excerpts.enabled];
+  };
+  x.share = async () => {
+    await sessions.putSession(as(w, who), x.dev, x.key, { harness: "codex", repo_key: "r".repeat(43), started_at: new Date().toISOString() });
+    x.epoch = `ep_${randomBytes(20).toString("hex")}`;
+    await sessions.openBindingEpoch(as(w, who), x.dev, x.key, { epoch_id: x.epoch, goal_id: goal.id, starts_at: new Date().toISOString(), cause: "manual" });
+  };
+  x.allow = async () => {
+    await sharing.setWorkSignals(as(w, who), who.web, x.key, { enabled: true });
+    for (const choice of ["results", "excerpts"]) await sharing.setSharingInBrowser(x.dev.deviceId, who.id, { choice, enabled: true });
+    assert.deepEqual(x.choices(), [true, true, true]);
+    await wait(5);
+  };
+  x.grant = async (capability, body) => (await requestGrant(as(w, who), x.dev, { capability, session_key: x.key, epoch_id: x.epoch, digest: transferDigest(body) })).grant_id;
+  x.finding = async () => {
+    const body = { id: randomBytes(16).toString("hex"), epoch_id: x.epoch, goal_version: 1, limit_id: goal.limits[0].id, evidence: "tool", digest: "d".repeat(32), turn_started_at: new Date().toISOString() };
+    const grant = await x.grant("finding", body);
+    x.put = () => sharing.putFinding(as(w, who), x.dev, x.key, body, grant);
+    assert.deepEqual(await x.put(), body);
+    assert.deepEqual(await x.put(), body, "an identical retry gets the first answer");
+    return body;
+  };
+  x.copies = () => db.all("SELECT result_json FROM v2_transfer_grants WHERE ws_id = ? AND capability = 'finding'", w).length;
+  await x.share();
+  await x.allow();
+  return x;
+}
+
+// How a share ends or its person loses the role, and how the device shares the session again without the browser.
+const STOPS = {
+  "stops sharing it on the machine": async (x) => sessions.stopSharing(as(x.w, x.who), x.dev, x.key),
+  "is made a viewer and a member again": async (x) => {
+    for (const role of ["viewer", "member"]) await ws.setMemberRole(as(x.w, x.owner), x.who.id, role);
+  },
+  "is removed and let back in": async (x) => {
+    await ws.removeMember(as(x.w, x.owner), x.who.id);
+    assert.deepEqual(x.choices(), [false, false, false], "a removal turns every choice off");
+    const { token } = await ws.createInvite(as(x.w, x.owner), x.who.email, "member");
+    await ws.acceptInvite(token, x.who, true, [x.dev.deviceId]);
+    x.dev.grants.add(x.w);
+  },
+  "revokes the device and pairs it again": async (x) => {
+    await devices.revokeDevice(x.dev.deviceId, "revoked_on_web", x.who.id);
+    x.dev = await pair(x.who, [x.w]);
+  },
+};
+for (const [how, stop] of Object.entries(STOPS)) {
+  test(`file names stay off when a session is shared again after its person ${how}`, async () => {
+    const x = await sharer();
+    await stop(x);
+    const again = await refusal(x.share());
+    if (how.startsWith("stops")) assert.equal(again.code, "sharing_stopped");
+    assert.equal(x.names(), false);
+    const body = { work_signals_version: 2, items: [{ session_key: x.key, epoch_id: x.epoch, kind: "edit", at: new Date().toISOString(), repo_id: "a".repeat(16), path_hash: "b".repeat(16), path: "src/CANARY.ts" }] };
+    const denied = await refusal((async () => activity.ingestActivity(as(x.w, x.who), x.dev, body, await x.grant("activity_names", body)))());
+    assert.ok(denied.status >= 400, "no permission for names without a new choice in the browser");
+    assert.equal(db.get("SELECT COUNT(*) AS n FROM v2_activity WHERE ws_id = ? AND path IS NOT NULL", x.w).n, 0);
+  });
+}
+
+test("a deleted finding leaves no copy, and its permission can't bring it back", async () => {
+  const x = await sharer();
+  await x.finding();
+  assert.equal(x.copies(), 1);
+  assert.doesNotMatch(db.get("SELECT result_json AS r FROM v2_transfer_grants WHERE ws_id = ? AND capability = 'finding'", x.w).r, /digest|dddd/);
+  await sharing.deleteFindings(as(x.w, x.who), x.dev, x.key, null);
+  assert.equal(x.copies(), 0);
+  assert.deepEqual([(await refusal(x.put())).status, (await refusal(x.put())).code], [410, "finding_gone"]);
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM v2_analysis_findings WHERE ws_id = ?", x.w).n, 0);
+});
+for (const [how, end] of Object.entries({
+  "stops sharing": (x) => sessions.stopSharing(as(x.w, x.who), x.who.web, x.key),
+  "revokes the device": (x) => devices.revokeDevice(x.dev.deviceId, "revoked_on_web", x.who.id),
+  "is removed": (x) => ws.removeMember(as(x.w, x.owner), x.who.id),
+  "deletes their account": (x) => account.deleteAccount(x.who.web, x.who.email),
+})) {
+  test(`a finding's used permission goes when its person ${how}`, async () => {
+    const x = await sharer();
+    await x.finding();
+    await end(x);
+    assert.equal(x.copies(), 0);
+    assert.ok((await refusal(x.put())).status >= 400);
+  });
+}
+
+test("nothing is sent to a model until its author can decide, and only known recipients are named", async () => {
+  const x = await sharer();
+  const suggest = (phase, revision, recipient) => refusal(sharing.suggestionSendWindow(as(x.w, x.who), x.dev, phase, revision, recipient));
+  for (const r of [
+    await suggest("dispatch", null, "openai"),
+    await suggest("dispatch", null, "workspace"),
+    await refusal(sharing.modelSendWindow(as(x.w, x.who), x.dev, x.key, "dispatch", null, x.epoch)),
+  ]) assert.deepEqual([r.status, r.code], [403, "author_decision_required"]);
+  const other = await suggest("dispatch", null, "CANARY project name");
+  assert.equal(other.status, 400);
+  assert.doesNotMatch(other.message, /CANARY/);
+  // A permission from before this rule still belongs to the recipient it was given for.
+  const id = "c".repeat(32);
+  db.run("INSERT INTO v2_transfer_grants (id, ws_id, device_id, capability, recipient, issued_ms, expires_ms) VALUES (?, ?, ?, 'suggestion', 'openai', ?, ?)", id, x.w, x.dev.deviceId, Date.now(), Date.now() + 60_000);
+  assert.deepEqual((await suggest("answer", id, "google")).value.enabled, false);
+  assert.deepEqual((await suggest("answer", id, "openai")).value.enabled, true);
+  assert.deepEqual((await suggest("answer", id, "openai")).value.enabled, false);
 });
 
 // ---- the client address ----

@@ -442,6 +442,18 @@ test("cmdAsk waits for the sender's approval, then stores the redacted blob loca
     assert.match(rendered, /0 bytes uploaded yet/);
     assert.match(rendered, /https:\/\/app\.align\.dev\/app\/h\/T{43}/);
     assert.equal(rendered.includes("\u2014"), false);
+    // `align handoff` is the mission handoff now: align ask's own messages call its result a shareable link.
+    assert.match(rendered, /^Shareable link ready \(0 bytes uploaded yet\)\./);
+    assert.doesNotMatch(rendered, /handoff/i);
+    const big = "relay notes line\n".repeat(20_000);
+    fs.writeFileSync(path.join(repoDir, "big.log"), big);
+    assert.throws(() => prepareLocalHandoffBundle({ action: "review", summary: "check", files: ["big.log"], cwd: repoDir }), (err: Error) =>
+      /^File exceeds the maximum size for a shared link \(\d+ bytes\): big\.log$/.test(err.message) && !/handoff/i.test(err.message));
+    const half = big.slice(0, Math.floor(big.length * 0.6));
+    fs.writeFileSync(path.join(repoDir, "part-a.log"), half);
+    fs.writeFileSync(path.join(repoDir, "part-b.log"), half);
+    assert.throws(() => prepareLocalHandoffBundle({ action: "review", summary: "check", files: ["part-a.log", "part-b.log"], cwd: repoDir }), (err: Error) =>
+      /^The redacted files and summary for the link must be between 1 and \d+ bytes/.test(err.message) && !/handoff/i.test(err.message));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

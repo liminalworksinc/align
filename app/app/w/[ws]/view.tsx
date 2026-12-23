@@ -103,11 +103,15 @@ export default function Home({ me, ws, creation }: { me: Me; ws: string; creatio
   // decision made in another window shows here within about a second. Without the stream the page keeps the reads below.
   const live = useLive(ws);
   const { reload: reloadFeed } = feed;
+  // A live re-read also bumps liveToken, so the Needs list marks what it adds or changes (LIM-2516). The asks view is
+  // here because the list shows asks in every state, and the Home read counts only those waiting on this person.
+  const [liveToken, setLiveToken] = useState(0);
   const reloadLive = useCallback(() => {
+    setLiveToken((t) => t + 1);
     reloadAll();
     reloadFeed();
   }, [reloadAll, reloadFeed]);
-  useLiveReload(ws, ["home", "changes", "goals", "alignments"], reloadLive);
+  useLiveReload(ws, ["home", "changes", "goals", "alignments", "asks"], reloadLive);
   useLiveReload(ws, ["sessions"], sessions.reload);
   // "Since you last looked" reads again once a minute while Home stays open (specs/align/interface.md, Workspace Home),
   // and the Needs-you list with it, so its count never trails what Since shows (PR 68 audit Low 2).
@@ -176,7 +180,7 @@ export default function Home({ me, ws, creation }: { me: Me; ws: string; creatio
         {h?.goals && h.apps && <FirstRun ws={ws} onSeen={reloadAll} onSettled={onFirstRunSettled} me={me.id} hasGoals={h.goals.length > 0} creation={creation} />}
 
         <div className={quietList ? "hidden" : "contents"}>
-          <NeedsList key={JSON.stringify([ws, me.id])} ws={ws} me={me.id} selected={selected} onCount={onCount} reloadToken={reloadToken} onItems={setItems} decided={decided} onOutcomeReported={reloadAll} />
+          <NeedsList key={JSON.stringify([ws, me.id])} ws={ws} me={me.id} selected={selected} onCount={onCount} reloadToken={reloadToken} liveToken={liveToken} onItems={setItems} decided={decided} onOutcomeReported={reloadAll} />
         </div>
         {/* Shown once the Needs list above it has been read (its count is known). The Home read lands a moment before
             the list's own reads, and the link used to appear under the one-line "Reading what needs you…", then drop by

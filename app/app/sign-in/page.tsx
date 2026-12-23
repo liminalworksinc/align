@@ -1,7 +1,10 @@
+import type { Metadata } from "next";
 import { Suspense } from "react";
 import { redirect } from "next/navigation";
 import { currentUser, param, safeNext, signInOptions } from "../_ui/server";
 import SignIn from "./view";
+
+export const metadata: Metadata = { title: "Sign in" };
 
 export default function Page({ searchParams }: PageProps<"/app/sign-in">) {
   return (

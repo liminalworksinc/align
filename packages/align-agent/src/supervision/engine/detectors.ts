@@ -70,9 +70,26 @@ export function waitingForInput(db: Db, f: Filter | undefined, cfg: DetectorConf
   const w = filterSql(f, "", ["repo_root"]);
   const quiet = quietQuestion(now);
   const rows = stmt(db, `SELECT *, ${quiet.sql} AS quiet, (SELECT last_active_at FROM sessions s WHERE s.session_id = escalations.session_id) AS last_active_at
-      FROM escalations WHERE status = 'open'${w.sql} ORDER BY quiet, created_at DESC LIMIT ?`)
-    .all(...quiet.args, ...w.args, cfg.per_detector_limit) as any[];
-  return rows.map((r) => ({
+      FROM escalations WHERE status = 'open' AND (expires_at IS NULL OR expires_at > ?)${w.sql} ORDER BY kind = 'owner_question', quiet, created_at DESC LIMIT ?`)
+    .all(...quiet.args, now, ...w.args, cfg.per_detector_limit) as any[];
+  return rows.map((r) => (r.kind === "owner_question" ? {
+    // Nothing here waits on the person at this computer: the goal's owner answers it in the workspace.
+    type: "waiting_for_input",
+    severity: "low",
+    ts: iso(r.created_at),
+    session_id: r.session_id,
+    workstream_id: r.workstream_id,
+    detail: {
+      escalation_id: r.escalation_id,
+      kind: r.kind,
+      harness: r.harness,
+      question: untrusted(`escalation:${r.escalation_id}`, String(r.question_text).slice(0, 600)),
+      options: [],
+      question_id: r.question_id,
+      expires_at: iso(r.expires_at),
+      hint: "asked of the goal's owner, who answers in the workspace; the session goes on meanwhile",
+    },
+  } : {
     type: "waiting_for_input",
     severity: r.quiet ? "low" : "high",
     ts: iso(r.created_at),
@@ -126,7 +143,7 @@ export function blockedSessions(db: Db, now: number, f: Filter | undefined, cfg:
   const w = blockedFilterSql(f);
   const rows = stmt(db,
       `SELECT b.* FROM agent_blocked b WHERE b.seen_at >= ?
-         AND NOT EXISTS (SELECT 1 FROM escalations e WHERE e.session_id = b.session_id AND e.status = 'open')${w.sql}
+         AND NOT EXISTS (SELECT 1 FROM escalations e WHERE e.session_id = b.session_id AND e.status = 'open' AND e.kind <> 'owner_question')${w.sql}
        ORDER BY (b.ask_kind NOT IN ('needs_input','question')), (b.ask_kind = 'unstated'), b.first_seen_at DESC LIMIT ?`,
     )
     .all(now - BLOCKED_FRESH_MS, ...w.args, cfg.per_detector_limit) as any[];

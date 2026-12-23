@@ -44,6 +44,9 @@ function Inlines({ c }: { c: Inline[] }) {
   );
 }
 
+/** The words of an inline run, without its marks. */
+const plain = (c: Inline[]): string => c.map((x) => ("v" in x ? x.v : plain(x.c))).join("").trim();
+
 const HEADING_CLASS = ["", "font-display text-[34px] leading-none", "mt-10 text-[24px] font-semibold", "mt-8 text-[19px] font-semibold", "mt-6 text-[16px] font-semibold", "mt-4 text-[15px] font-semibold", "mt-4 text-[15px]"];
 
 function ListView({ l }: { l: List }) {
@@ -81,15 +84,20 @@ export function DocBlocks({ blocks, shift = 0 }: { blocks: Block[]; shift?: numb
             return <ListView key={i} l={b} />;
           case "table":
             return (
-              <div key={i} className="mb-5 overflow-x-auto">
+              // On a phone a wide table scrolls sideways: it takes focus, so the arrow keys scroll it, and is named by its columns.
+              <div key={i} role="group" aria-label={`Table: ${b.head.map(plain).filter(Boolean).join(", ")}`} tabIndex={0} className="mb-5 overflow-x-auto">
                 <table className="w-full border-collapse text-left text-[14px]">
                   <thead>
                     <tr>
-                      {b.head.map((c, j) => (
-                        <th key={j} className="border-b border-(--edge) px-2 py-2 align-bottom font-semibold text-(--text-1)">
-                          <Inlines c={c} />
-                        </th>
-                      ))}
+                      {b.head.map((c, j) => {
+                        // A corner with no words is no header.
+                        const Cell = plain(c) ? "th" : "td";
+                        return (
+                          <Cell key={j} className="border-b border-(--edge) px-2 py-2 align-bottom font-semibold text-(--text-1)">
+                            <Inlines c={c} />
+                          </Cell>
+                        );
+                      })}
                     </tr>
                   </thead>
                   <tbody>
@@ -108,7 +116,7 @@ export function DocBlocks({ blocks, shift = 0 }: { blocks: Block[]; shift?: numb
             );
           case "code":
             return (
-              <pre key={i} className="mb-4 overflow-x-auto rounded-(--radius-s) border border-(--line) bg-(--bg-inset) p-3 font-mono text-[13px] text-(--text-1)">
+              <pre key={i} tabIndex={0} className="mb-4 overflow-x-auto rounded-(--radius-s) border border-(--line) bg-(--bg-inset) p-3 font-mono text-[13px] text-(--text-1)">
                 {b.v}
               </pre>
             );

@@ -1,7 +1,10 @@
+import type { Metadata } from "next";
 import { Suspense } from "react";
 import { inWorkspace, requireUser } from "../../../_ui/server";
 import { NotInWorkspace } from "../../../_ui/missing";
 import Requests from "./view";
+
+export const metadata: Metadata = { title: "Goal proposals" };
 
 export default function Page({ params }: PageProps<"/app/w/[ws]/requests">) {
   return (

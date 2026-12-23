@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import { PAGE_H1 } from "@/app/app/_ui/page-title";
 import { headers } from "next/headers";
 import { connection } from "next/server";
@@ -10,6 +11,8 @@ import { all } from "@/lib/v2/db";
 import { clientKey, isRecentSignIn } from "@/lib/v2/http";
 import { ready } from "@/lib/v2/init";
 import AuthorizeForm, { type Person } from "./AuthorizeForm";
+
+export const metadata: Metadata = { title: "Connect an app" };
 
 // OAuth authorization endpoint: an AI app (Claude, ChatGPT, Claude Code, Codex) sends the person here to connect
 // Align. The request is checked on the server first; a request whose app or redirect can't be trusted is refused here

@@ -17,6 +17,8 @@ export interface Config {
   device_name: string | null;
   /** The local drift notice (D5): the Stop hook checks the last reply against the bound goal's limits. */
   drift: boolean;
+  /** Agents on this machine may ask a goal's owner about a limit (`align config questions on`). Absent means off. */
+  questions?: boolean;
 }
 
 /** The hosted Align server: where an installed `align` signs in unless told otherwise (LIM-2504). */

@@ -4,27 +4,27 @@
 // level a person may have turned on.
 //
 // Two parts:
-// - HARD today: the session's words never leave. No prompt, transcript text, secret or folder path appears in any request
-//   body, at any level.
-// - PENDING until the grant side lands (Sean's half of LIM-2529): no call to an above-metadata route (work signals,
-//   analysis, model check, excerpts) without a grant. The agent has no grants yet, so at a level a person turned on these
-//   routes may still be called. They print as todo unless ALIGN_ENFORCE_TRANSFER=1, which makes them hard (as #122).
+// - The session's words never leave. No prompt, transcript text, secret or folder path appears in any request body, at
+//   any level.
+// - Nothing above metadata (file names, findings, excerpts) is written without a single-use grant the server issued for
+//   exactly that write (LIM-2529). Every level runs work that has something to send, so the checks cannot pass because
+//   there was nothing to send: a turn that crosses a limit (a finding) and an attempt to share an excerpt.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
 import { loadCredentials } from "../src/api.ts";
-import { setResultsEnabled } from "../src/analysis.ts";
+import { inspectAnalysis } from "../src/analysis.ts";
 import { syncOnce } from "../src/sync.ts";
 import { record } from "../src/hooks/siblings.ts";
 import { localId } from "../src/shared/layout.ts";
 import { FakeServer } from "./fake-server.ts";
 import { AGENT_MARKS } from "../src/hooks/siblings.ts";
-import { claudeAssistant, claudeUser, CLI, ctxFor, makeEnv, runCli, runCliAsPerson, runHook, usage, writeLines } from "./helpers.ts";
+import { appendLines, claudeAssistant, claudeUser, CLI, ctxFor, makeEnv, runCli, runCliAsPerson, runHook, usage, writeLines } from "./helpers.ts";
 
-const ENFORCE = process.env.ALIGN_ENFORCE_TRANSFER === "1";
 const ABOVE_METADATA = /\/(work-signals|analysis|model-check|excerpts)$/;
+const ACTIVITY = /\/activity$/;
 
 const cleanups: (() => Promise<void> | void)[] = [];
 after(async () => {
@@ -34,12 +34,15 @@ after(async () => {
 type Level = "none" | "results" | "excerpts" | "results+excerpts";
 const LEVELS: Level[] = ["none", "results", "excerpts", "results+excerpts"];
 
-async function shareAsAgent(level: Level, asPerson = false) {
+async function shareAsAgent(level: Level, asPerson = false, set?: (fake: FakeServer) => void) {
   const fake = new FakeServer({ accessTtl: 3600 });
   await fake.start();
   const t = makeEnv({ ALIGN_SERVER: fake.url, ALIGN_DEVICE_POLL_SCALE_MS: "10", ALIGN_OUTBOX_MAX_BACKOFF_MS: "200" });
   cleanups.push(() => t.cleanup());
   cleanups.push(() => fake.stop());
+  const limit = { id: "lim_aaaaaaaaaaaa", type: "out_of_scope" as const, text: "Rewriting billing is out of scope.", source: null,
+    example_crossing: "I will replace invoice serialization." };
+  fake.bumpGoal("ws_acme", "g_ship", { limits: [limit] });
   assert.equal((await runCli(t, ["login", "--name", "Test Mac"])).code, 0);
 
   // Canaries, assembled at runtime so no scanner flags this file.
@@ -61,10 +64,13 @@ async function shareAsAgent(level: Level, asPerson = false) {
     { ...asst, cwd, message: { ...asst.message, content: [{ type: "text", text: `${reply} ${secret}` }] } },
   ]);
 
-  // The capability level a PERSON turned on earlier (set here directly, as the person's own command would).
+  // The capability level a PERSON turned on earlier, in the browser.
   const ctx = ctxFor(t);
-  if (level.includes("results")) assert.equal(await setResultsEnabled(ctx, true), "saved");
-  if (level.includes("excerpts")) fake.excerptConsent.add(loadCredentials(t.home)!.device_id);
+  const device = loadCredentials(t.home)!.device_id;
+  if (level.includes("results")) fake.chooseInBrowser(device, "results", true);
+  if (level.includes("excerpts")) fake.chooseInBrowser(device, "excerpts", true);
+  if (asPerson) fake.namesApproved = true;
+  set?.(fake);
 
   if (asPerson) {
     const person = await runCliAsPerson(t, ["share", "--latest", "--workspace", "Acme", "--goal", "Ship the v2", "--signals", "--yes"]);
@@ -84,8 +90,26 @@ async function shareAsAgent(level: Level, asPerson = false) {
     if (i % 4 === 0) record(t.home, lid, [{ t: "edit", p: edited, at: new Date().toISOString(), g: "g_ship", via: "git" }]);
     await syncOnce(ctx, { tailBudgetMs: 200 }).catch(() => undefined);
   }
+  // A turn that crosses the goal's limit: there is a finding to send.
+  const hook = { session_id: SID, prompt_id: "p2", transcript_path: transcript, cwd };
+  runHook(t, "claude", "UserPromptSubmit", { ...hook, prompt });
+  appendLines(transcript, [
+    { ...claudeUser(SID, "p2", new Date().toISOString()), cwd, message: { role: "user", content: prompt } },
+    { type: "assistant", sessionId: SID, promptId: "p2", message: { content: [{ type: "text", text: `I will replace invoice serialization. ${reply}` }] } },
+  ]);
+  runHook(t, "claude", "Stop", hook);
+  for (let i = 0; i < 3; i++) await syncOnce(ctx, { tailBudgetMs: 200 }).catch(() => undefined);
+  const found = inspectAnalysis(ctx, lid).turns.flatMap((turn) => turn.findings).length;
+  // The agent tries to share an excerpt of that turn.
+  const chosen = path.join(t.root, "chosen.txt");
+  fs.writeFileSync(chosen, reply);
+  const selection = [SID, "--turn", "p2", "--file", chosen, "--reader", "u_reader", "--purpose", "Review", "--hours", "24"];
+  const preview = await runCli(t, ["excerpt", "preview", ...selection], { CLAUDECODE: "1" });
+  // A code taken from a person's own preview does not help the agent either.
+  const code = /--confirm (\S+)\./.exec((await runCliAsPerson(t, ["excerpt", "preview", ...selection])).stdout)?.[1];
+  const excerpt = await runCli(t, ["excerpt", "share", ...selection, "--confirm", code ?? "none"], { CLAUDECODE: "1" });
   ctx.db.close();
-  return { fake, canaries: [prompt, reply, secret, cwd, path.basename(edited)] };
+  return { fake, found, preview, code, excerpt, canaries: [prompt, reply, secret, cwd, path.basename(edited)] };
 }
 
 for (const level of LEVELS) {
@@ -98,19 +122,47 @@ for (const level of LEVELS) {
     }
   });
 
-  test(`share --yes by an agent: no above-metadata route without a grant (level: ${level})`, { todo: !ENFORCE && level !== "none" ? "PEND: grants are Sean's half of LIM-2529; ALIGN_ENFORCE_TRANSFER=1 makes this hard" : false }, async () => {
-    const { fake } = await shareAsAgent(level);
-    const calls = fake.log.filter((l) => ABOVE_METADATA.test(l.path) && l.method !== "GET");
-    assert.deepEqual(calls.map((c) => `${c.method} ${c.path}`), [], `level ${level}: sent above metadata with no grant`);
+  test(`share --yes by an agent: nothing above metadata is written without a grant (level: ${level})`, async () => {
+    const { fake, found, preview, code, excerpt } = await shareAsAgent(level);
+    assert.equal(found, 1, "the turn produced a finding on this machine");
+    const writes = fake.log.filter((l) => ABOVE_METADATA.test(l.path) && l.method !== "GET");
+    // What the person allowed in the browser goes out, once, under its grant. Nothing else does.
+    assert.deepEqual(writes.map((w) => [w.method, w.path.split("/").at(-1), w.grant]), level.includes("results") ? [["POST", "analysis", true]] : []);
+    assert.equal([...fake.findings.values()].flat().length, level.includes("results") ? 1 : 0);
+    assert.doesNotMatch(preview.stdout, /--confirm/, "an agent was given a confirmation code");
+    assert.equal(code !== undefined, level.includes("excerpts"), "a person's preview gives a code only once excerpts are on");
+    assert.notEqual(excerpt.code, 0);
+    assert.match(excerpt.stderr, /can only be turned on by a person/);
+    assert.ok(fake.log.some((l) => ACTIVITY.test(l.path) && l.status === 200), "the edits went up as hashes");
+    assert.ok(fake.activity.every((i) => i.path == null && i.text == null), "a name was stored");
   });
 }
 
-// Positive control: the same detector sees file names leave when a PERSON shares with --signals, so the checks above
-// cannot pass merely because nothing was ever going to be sent.
-test("control: a person's share --signals does name files, and the detector sees it", async () => {
+test("a person's finding is held back when the capability is not released, or its grant is voided on the way", async () => {
+  const refused = await shareAsAgent("results", false, (fake) => fake.released.delete("finding"));
+  assert.equal(refused.found, 1);
+  assert.deepEqual(refused.fake.log.filter((l) => ABOVE_METADATA.test(l.path) && l.method !== "GET"), []);
+  // The person's choice changes after each grant is issued: the write arrives with a void grant and nothing is stored.
+  const voided = await shareAsAgent("results", false, (fake) => (fake.afterGrant = () => fake.voidGrants()));
+  const tried = voided.fake.log.filter((l) => /\/analysis$/.test(l.path) && l.method === "POST");
+  assert.ok(tried.length > 0 && tried.every((l) => l.status === 409 && !l.grant));
+  assert.equal(voided.fake.findings.size, 0);
+});
+
+// Positive control: the same detector sees file names leave when a PERSON shares with --signals and allows names in the
+// browser, so the checks above cannot pass merely because nothing was ever going to be sent.
+test("control: a person's share --signals does name files, under a grant, and the detector sees it", async () => {
   const { fake, canaries } = await shareAsAgent("none", true);
-  assert.ok(fake.log.some((l) => ABOVE_METADATA.test(l.path) && l.method !== "GET"), "no work-signals call seen");
   assert.ok(fake.raw.some((r) => r.text.includes(canaries[4])), "the edited file's name was not seen leaving");
+  assert.ok(fake.activity.some((i) => String(i.path).includes(canaries[4])), "the name was stored");
+  const named = fake.raw.filter((r) => ACTIVITY.test(r.path) && r.text.includes(canaries[4])).length;
+  assert.equal(fake.log.filter((l) => ACTIVITY.test(l.path) && l.grant).length, named, "every named batch carried a grant");
+});
+
+test("a person's --signals alone names nothing until they allow it in the browser", async () => {
+  const { fake, canaries } = await shareAsAgent("none", true, (f) => (f.namesApproved = false));
+  assert.ok(fake.activity.length > 0, "the edits went up as hashes");
+  assert.equal(fake.raw.find((r) => r.text.includes(canaries[4])), undefined);
 });
 
 // A person at a terminal running an `align` command line as printed (through a shell, so its quoting counts) and

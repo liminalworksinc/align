@@ -111,8 +111,8 @@ const ActivityGoalOut = z.object({
   /** Only for the goal's owner, members and leads of its team, and workspace owners; else null. */
   detail: z
     .object({
-      files: z.array(UT),
-      files_hidden: z.number(),
+      /** How many files, never which: a connected app is a reader no release or grant names (LIM-2529). */
+      files: z.number(),
       mine: z.array(z.object({ session_key: z.string(), harness: z.enum(CANONICAL_HARNESSES), state: z.string(), last_activity_at: z.string().nullable() })),
     })
     .nullable(),
@@ -138,7 +138,7 @@ function activityOut(pp: PolicyPrincipal, g: GoalRow, a: GoalActivity): z.infer<
     },
     last_activity_at: a.last_activity_at,
     evidence_class: a.evidence_class === "agent_reported" ? "agent_reported" : "not_observed",
-    detail: d && { files: d.files.map(ut), files_hidden: d.files_hidden, mine: d.mine.map((m) => ({ session_key: m.session_key, harness: m.harness, state: m.state, last_activity_at: m.last_activity_at })) },
+    detail: d && { files: d.file_count, mine: d.mine.map((m) => ({ session_key: m.session_key, harness: m.harness, state: m.state, last_activity_at: m.last_activity_at })) },
   };
 }
 const EXTRA_HARNESS_LABELS = [
@@ -155,7 +155,7 @@ const harnessSummary = (by: z.infer<typeof ActivityGoalOut>["by_harness"]) => {
   return parts.join(", ");
 };
 const activityLine = (a: z.infer<typeof ActivityGoalOut>) =>
-  `- goal ${a.goal.id} ${tag(a.goal.title.untrusted_text)}: ${count(a.sessions, "session")} (${harnessSummary(a.by_harness)}), ${a.active_now} active now, last activity ${a.last_activity_at ?? "none"} (${a.evidence_class === "agent_reported" ? "agent reported" : "not observed"})${a.detail ? `; files ${a.detail.files.map((f) => tag(f.untrusted_text)).join(", ") || "none shown"}${a.detail.files_hidden ? ` (+${a.detail.files_hidden} without a path)` : ""}; ${a.detail.mine.length} of yours` : ""}`;
+  `- goal ${a.goal.id} ${tag(a.goal.title.untrusted_text)}: ${count(a.sessions, "session")} (${harnessSummary(a.by_harness)}), ${a.active_now} active now, last activity ${a.last_activity_at ?? "none"} (${a.evidence_class === "agent_reported" ? "agent reported" : "not observed"})${a.detail ? `; ${count(a.detail.files, "file")}; ${a.detail.mine.length} of yours` : ""}`;
 
 // ---------- align_get_brief ----------
 
@@ -280,7 +280,7 @@ export function registerGoalSummaryTools(server: McpServer) {
     {
       title: "Get agent activity toward goals",
       description:
-        "Shared coding sessions working toward each goal you can read over the last 14 days: session counts, active sessions, breakdown by coding app, and last activity time (from connected session metadata and usage times, never from what agents wrote). Each goal's evidence_class is agent_reported (reported by the Align CLI on developers' computers) or not_observed (no activity in the window). For your own and your teams' goals (or all goals for workspace owners), this also includes recently touched file paths and your own sessions. unbound counts your shared sessions not connected to a goal. Pass goal_id for a single goal.",
+        "Shared coding sessions working toward each goal you can read over the last 14 days: session counts, active sessions, breakdown by coding app, and last activity time (from connected session metadata and usage times, never from what agents wrote). Each goal's evidence_class is agent_reported (reported by the Align CLI on developers' computers) or not_observed (no activity in the window). For your own and your teams' goals (or all goals for workspace owners), this also includes how many files they touched recently (a count, never file names) and your own sessions. unbound counts your shared sessions not connected to a goal. Pass goal_id for a single goal.",
       inputSchema: z.object({ goal_id: z.string().max(64).optional(), ...wsInput }),
       outputSchema: ActivityOut,
       annotations: READ_ONLY,

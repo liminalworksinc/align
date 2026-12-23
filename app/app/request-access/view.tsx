@@ -21,7 +21,7 @@ const SIZES: [string, string][] = [
 // LIM-2472 (stream R): token-only styling in both themes; each interest is a whole-row choice at least 44px tall.
 const CHOICE = "flex min-h-[44px] cursor-pointer gap-2.5 rounded-(--radius-s) border p-3 text-[15px]";
 // Selected or not, one border colour and one background each (two border colours on one element let the CSS order pick).
-const CHOICE_ON = "border-(--accent-text) bg-(--accent-soft)";
+const CHOICE_ON = "border-(--accent-text) bg-(--accent-soft) [--text-3:var(--text-2)]";
 const CHOICE_OFF = "border-(--line-strong) bg-(--bg-inset)";
 
 export default function RequestAccess({

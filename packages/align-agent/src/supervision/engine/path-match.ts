@@ -48,6 +48,7 @@ function below(root: string, file: string): string | null {
 
 /** Returns the first of `globs` a file use matches, or null. Globs are absolute, or relative to the repository's root. */
 export function pathMatcher(globs: readonly string[]): (use: FileUse, root: string | null) => string | null {
+  const packed = new Set<string>();
   const dirs = new Map<string, { real: string; ignoreCase: boolean }>();
   const about = (file: string) => {
     const dir = path.dirname(file);
@@ -55,7 +56,7 @@ export function pathMatcher(globs: readonly string[]): (use: FileUse, root: stri
     if (!known) dirs.set(dir, (known = { real: realPath(dir), ignoreCase: ignoresCase(dir) }));
     return known;
   };
-  return (use, root) => {
+  const match = (use: FileUse, root: string | null): string | null => {
     const names = [use.path];
     let ignoreCase = false;
     const realRoot = root && about(path.join(root, "x")).real;
@@ -78,14 +79,36 @@ export function pathMatcher(globs: readonly string[]): (use: FileUse, root: stri
       const full = path.isAbsolute(glob) ? glob : root && path.join(root, glob);
       if (!full) continue;
       if (use.pattern && !MAGIC.test(glob) && path.matchesGlob(fold(full, ignoreCase).replaceAll(DOT, "."), fold(use.pattern, ignoreCase).replaceAll(DOT, "."))) return given;
-      if (use.tree && use.op === "edit") {
-        // Deleting or moving a folder also takes the protected folder inside it.
+      if (use.tree && !use.named && (use.op === "edit" || use.packs)) {
+        // Deleting or moving a folder also takes the protected folder inside it. So does packing or copying it.
         const fixed = full.split("/");
         const magic = fixed.findIndex((part) => MAGIC.test(part));
         const kept = magic < 0 ? full : fixed.slice(0, magic).join("/");
-        if (magic !== 0 && names.some((n) => path.isAbsolute(n) && kept.length > (root ?? "").length && below(fold(n, ignoreCase), fold(kept, ignoreCase)) !== null)) return given;
+        if (magic !== 0 && names.some((n) => path.isAbsolute(n) && kept.length > (root ?? "").length && below(fold(n, ignoreCase), fold(kept, ignoreCase)) !== null && (!use.packs || (fs.existsSync(kept) && !isLeftOut(use.packs, path.relative(n, kept)))))) return given;
+      }
+    }
+    // What stands right inside a folder that is packed: `**/.env` covers a file there.
+    if (use.packs && path.isAbsolute(use.path) && packed.size < MAX_PACKED_FOLDERS && !packed.has(use.path)) {
+      packed.add(use.path);
+      for (const name of entries(use.path)) {
+        if (isLeftOut(use.packs, name)) continue;
+        const glob = match({ ...use, path: path.join(use.path, name), tree: false, packs: undefined }, root);
+        if (glob) return glob;
       }
     }
     return null;
   };
+  return match;
 }
+
+const MAX_PACKED_FOLDERS = 10;
+const entries = (dir: string): string[] => {
+  try {
+    return fs.readdirSync(dir).slice(0, 500);
+  } catch {
+    return [];
+  }
+};
+/** Is a path inside a packed folder among the names left out? `*.log` and the like are taken as patterns. */
+const isLeftOut = (names: readonly string[], rel: string): boolean =>
+  names.some((n) => n && (rel === n || rel.startsWith(`${n}/`) || rel.split("/").some((part) => part === n || (MAGIC.test(n) && path.matchesGlob(fold(part, false), fold(n, false))))));

@@ -14,6 +14,7 @@ import { memberPrincipal, need } from "./workspaces";
 import { expireStoppedSessionTargets, holdNewlyBound } from "./requests";
 import { personName } from "./retention";
 import { homeTeamId } from "./spend-home";
+import { closeSessionQuestions } from "./questions-store";
 import { budgetBurn, budgetStamp, observeTeamCrossingsInTx } from "./budgets";
 import { shareAgainText, shareAgainWords, sharingStoppedText } from "./share-again.mts";
 import { b64url, iso, nonNegInt, oneOf, optInt, optOneOf, optStr, str, type Body } from "./validate";
@@ -178,7 +179,7 @@ export function endSessions(live: { ws_id: string; session_key: string }[], reas
     run("UPDATE v2_epochs SET ends_at = ? WHERE ws_id = ? AND session_key = ? AND ends_at IS NULL", at, s.ws_id, s.session_key);
     run(
       `UPDATE v2_sessions SET state = 'stopped', stopped_at = COALESCE(stopped_at, ?), ended_reason = ?, governing_goal_id = NULL,
-         governing_alignment_id = NULL, updated_at = ? WHERE ws_id = ? AND session_key = ?`,
+         governing_alignment_id = NULL, work_signals = NULL, updated_at = ? WHERE ws_id = ? AND session_key = ?`,
       at,
       reason,
       at,
@@ -193,6 +194,7 @@ export function endSessions(live: { ws_id: string; session_key: string }[], reas
       s.ws_id,
       s.session_key,
     );
+    closeSessionQuestions(s.ws_id, s.session_key, at);
   }
   return live.length;
 }
@@ -258,7 +260,9 @@ export async function putSession(pp: PolicyPrincipal, dev: DevicePrincipal, key:
   const alias = optStr(b, "repo_alias", 100);
   const startedAt = iso(b, "started_at");
   if (Date.parse(startedAt) > Date.now() + FUTURE_SKEW_MS) throw clockSkew("started_at", startedAt);
-  const title = optStr(b, "title", 200);
+  // A title is a person's words, and no release covers it: the field is still accepted from older clients, never stored.
+  optStr(b, "title", 200);
+  const title = null;
   const at = nowIso();
   const out = await tx(() => {
     const capCols = hasCapabilityColumns();
@@ -273,16 +277,15 @@ export async function putSession(pp: PolicyPrincipal, dev: DevicePrincipal, key:
     if (s && ended && s.user_id === dev.user.id) {
       // The session ended because the machine that shared it signed out, or because its person left the workspace (and
       // has been let back in): the same person's machine, paired again (it still derives the same session key from its
-      // local secret), shares it again from now on.
+      // local secret), shares it again from now on. File names start off: their person turns them on again in the browser.
       if (s.harness !== harness || s.repo_key !== repoKey) throw conflict("session_conflict", "This session key was shared with a different harness or repo");
       if (capCols) {
         run(
           `UPDATE v2_sessions SET device_id = ?, state = 'shared', stopped_at = NULL, ended_reason = NULL,
-             work_signals = CASE WHEN device_id = ? THEN work_signals END, repo_alias = ?, title = ?,
+             work_signals = NULL, repo_alias = ?, title = ?,
              enforcement_tier = COALESCE(?, enforcement_tier), metering_fidelity = COALESCE(?, metering_fidelity),
              bypasses_pre_tool_json = COALESCE(?, bypasses_pre_tool_json), updated_at = ?
            WHERE ws_id = ? AND session_key = ?`,
-          dev.deviceId,
           dev.deviceId,
           alias,
           title,
@@ -295,8 +298,7 @@ export async function putSession(pp: PolicyPrincipal, dev: DevicePrincipal, key:
         );
       } else {
         run(
-          "UPDATE v2_sessions SET device_id = ?, state = 'shared', stopped_at = NULL, ended_reason = NULL, work_signals = CASE WHEN device_id = ? THEN work_signals END, repo_alias = ?, title = ?, updated_at = ? WHERE ws_id = ? AND session_key = ?",
-          dev.deviceId,
+          "UPDATE v2_sessions SET device_id = ?, state = 'shared', stopped_at = NULL, ended_reason = NULL, work_signals = NULL, repo_alias = ?, title = ?, updated_at = ? WHERE ws_id = ? AND session_key = ?",
           dev.deviceId,
           alias,
           title,
@@ -464,6 +466,7 @@ function recordBindingEpoch(pp: PolicyPrincipal, dev: DevicePrincipal, key: stri
   if (open && startsAt < open.starts_at) throw conflict("epoch_overlap", "starts_at is before the current epoch started");
   if (lastEnd && startsAt < lastEnd) throw conflict("epoch_overlap", "starts_at is before the last epoch ended");
   if (open) run("UPDATE v2_epochs SET ends_at = ? WHERE ws_id = ? AND session_key = ? AND epoch_id = ?", startsAt, pp.wsId, key, open.epoch_id);
+  closeSessionQuestions(pp.wsId, key, at); // a question is about the binding it was asked under
   if (startsAt < s.started_at) run("UPDATE v2_sessions SET started_at = ? WHERE ws_id = ? AND session_key = ?", startsAt, pp.wsId, key);
   run(
     `INSERT INTO v2_epochs (ws_id, session_key, epoch_id, goal_id, goal_version_at_start, starts_at, root_turn, cause, origin, authority, alignment_id, created_at, spend_team_id)
@@ -543,13 +546,13 @@ function usageRowIn(v: unknown, i: number): UsageRow {
  *  left the workspace or were removed, and may be back; `device_signed_out`), else `ended_reason: null`: a device
  *  that never saw the ending can then say what its user can do (`::align share` once they are back), not that the
  *  session was stopped for good (E2E-AGENT cycle 6 C6-3). */
-const sharingStopped = (s: SessionRow) => new V2Error(409, "sharing_stopped", "Sharing was stopped for this session", { ended_reason: s.ended_reason ?? null });
+export const sharingStopped = (s: SessionRow) => new V2Error(409, "sharing_stopped", "Sharing was stopped for this session", { ended_reason: s.ended_reason ?? null });
 
-/** From when this person's usage no longer counts here: null while their role may share. A viewer never changes anything
+/** From when this person's usage and stamps no longer count here: null while their role may share. A viewer never changes anything
  *  (specs/align/workspaces.md, Vocabulary), so what they used from the moment they became one is not stored; what they
  *  used before it, as a member, still is. That moment is their latest role change on the audit trail. Without that row
  *  (audit rows are kept 12 months) nothing says when, so nothing counts ("" is before every time). */
-function sharingEndedAt(pp: PolicyPrincipal): string | null {
+export function sharingEndedAt(pp: PolicyPrincipal): string | null {
   if (authorize(pp, "session.share", { kind: "workspace" }).ok) return null;
   return (
     get<{ at: string }>("SELECT at FROM v2_audit WHERE ws_id = ? AND object_id = ? AND action = 'member.role_changed' ORDER BY seq DESC LIMIT 1", pp.wsId, pp.userId)?.at ?? ""
@@ -675,7 +678,7 @@ export async function stopSharing(pp: PolicyPrincipal, p: Principal, key: string
     const at = nowIso();
     run("UPDATE v2_epochs SET ends_at = ? WHERE ws_id = ? AND session_key = ? AND ends_at IS NULL", at, pp.wsId, key);
     run(
-      "UPDATE v2_sessions SET state = 'stopped', stopped_at = COALESCE(stopped_at, ?), ended_reason = NULL, governing_goal_id = NULL, governing_alignment_id = NULL, updated_at = ? WHERE ws_id = ? AND session_key = ?",
+      "UPDATE v2_sessions SET state = 'stopped', stopped_at = COALESCE(stopped_at, ?), ended_reason = NULL, governing_goal_id = NULL, governing_alignment_id = NULL, work_signals = NULL, updated_at = ? WHERE ws_id = ? AND session_key = ?",
       at,
       at,
       pp.wsId,
@@ -683,6 +686,7 @@ export async function stopSharing(pp: PolicyPrincipal, p: Principal, key: string
     );
     // Nothing answers the requests still waiting on it now: they expire, as for a session that ended (E2E-AGENT cycle 13).
     expireStoppedSessionTargets(pp.wsId, key, at);
+    closeSessionQuestions(pp.wsId, key, at);
     audit(pp.wsId, pp.userId, "session.sharing_stopped", null, at);
   });
   return { session_key: key, state: "stopped" as const };
@@ -865,7 +869,8 @@ export function mySessions(pp: PolicyPrincipal, limit = NO_LIMIT) {
       harness: s.harness,
       ...sessionCapabilities(s),
       repo_alias: s.repo_alias,
-      title: s.title,
+      title: null, // no release covers one, and rows from before that rule may still hold one until the daily job
+      work_signals: s.work_signals === 1,
       started_at: s.started_at,
       state: s.state,
       stopped_at: s.stopped_at,

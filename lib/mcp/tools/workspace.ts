@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { readableAsks, type AskState, type AskView } from "../../v2/asks";
 import { all, get } from "../../v2/db";
-import { goalSnapshot, type Binding, type DirectiveKind } from "../../v2/directives";
+import { goalSnapshot, type Binding } from "../../v2/directives";
 import { V2Error } from "../../v2/errors";
 import { limitsOf, type Limit } from "../../v2/goal-limits";
 import { bindableFor, goalObj, goalRow, visibleGoals, type GoalRow } from "../../v2/goals";
@@ -55,9 +55,13 @@ const HoldOut = z.object({
   reason: UT.nullable().optional(),
   at: z.string(),
 });
+/** The kinds apps are given. The query asks for these alone, so a kind only the `align` agent gets (`answer`, a goal
+ *  owner's answer to an agent's question: specs/align/directives.md "Who reads a question"), or one added later, is left
+ *  out instead of failing the whole list on the output schema. */
+const APP_KINDS = ["goal_version", "binding_changed", "binding_suspended", "stop", "resume", "request", "hold", "release"] as const;
 const DirectiveOut = z.object({
   id: z.string(),
-  kind: z.enum(["goal_version", "binding_changed", "binding_suspended", "stop", "resume", "request", "hold", "release"]),
+  kind: z.enum(APP_KINDS),
   created_at: z.string(),
   session_keys: z.array(z.string()),
   binding: z.object({ goal_id: z.string().nullable(), effective: z.string(), cause: z.string() }).nullable(),
@@ -71,7 +75,7 @@ const DirectivesOut = z.object({ workspace: WorkspaceOut, directives: z.array(Di
 
 interface DirectiveRow {
   id: string;
-  kind: DirectiveKind;
+  kind: (typeof APP_KINDS)[number];
   goal_id: string | null;
   goal_json: string | null;
   binding_json: string | null;
@@ -167,10 +171,11 @@ export function registerWorkspaceTools(server: McpServer) {
          FROM v2_directives d
          JOIN v2_directive_targets t ON t.directive_id = d.id
          JOIN v2_sessions s ON s.ws_id = t.ws_id AND s.session_key = t.session_key
-         WHERE d.ws_id = ? AND s.user_id = ?
+         WHERE d.ws_id = ? AND s.user_id = ? AND d.kind IN (${APP_KINDS.map(() => "?").join(",")})
          GROUP BY d.seq ORDER BY d.seq DESC LIMIT 50`,
         pp.wsId,
         pp.userId,
+        ...APP_KINDS,
       );
       const directives = rows.map((d) => ({
         id: d.id,

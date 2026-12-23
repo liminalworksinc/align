@@ -1,24 +1,28 @@
 // Governance commands: data-sharing consents, local config, stop latches/goal holds, and goal requests.
 import fs from "node:fs";
 import { signalsAllowed } from "../activity.ts";
-import { analysisSharingAllowed, configuredModelCheck, modelConsentPreview, setGoalSuggestionConsent, setModelChecks, setResultsEnabled } from "../analysis.ts";
+import { analysisSharingAllowed, configuredModelCheck, modelConsentPreview, refreshResultsChoice, setGoalSuggestionConsent, setModelChecks, turnResultsOff } from "../analysis.ts";
 import { api, bindDevice, loadCredentials, signedIn } from "../api.ts";
 import { saveConfig, type Ctx } from "../context.ts";
 import { kvGet, kvSet } from "../db.ts";
 import { DECISION_PROVIDERS, decisionService, sameDecisionService, type DecisionService } from "../decision-model.ts";
-import { excerptSharingOn, setExcerptSharing, terminalText } from "../excerpts.ts";
+import { excerptSharingOn, refreshExcerptChoice, terminalText, turnExcerptsOff } from "../excerpts.ts";
 import { suggestionConsent } from "../goal-suggestions.ts";
 import { loadMe, resolveWorkspace } from "../goals.ts";
 import { endedByLogin, endedState, getShare, releaseOf } from "../hot.ts";
+import { askingOn, listQuestions, runQuestions, withdrawQuestion } from "../questions.ts";
 import { answerable, answerRequest, listRequests, stateWords } from "../requests.ts";
 import { ENDED_UNREAD, endSharesIfSignedOut, enqueue } from "../share.ts";
+import { answerCommits, COMMITS_LIMITS, COMMITS_OFF, COMMITS_ON, COMMITS_PREVIEW, commitsAccepted, commitsKept, commitsUnanswered } from "../shared/commits-notice.ts";
 import { endedWhyWords, latchWayOut, shareAgainWords } from "../shared/ended.ts";
 import { clean, requestShortId } from "../shared/envelope.ts";
 import { layout } from "../shared/layout.ts";
 import type { RequestState, WireRequest } from "../shared/types.ts";
 import { ingestSpool } from "../sync.ts";
+import { approvalLink } from "../transfer.ts";
 import {
   commandHelp,
+  confirm,
   feedHolds,
   needLogin,
   needPerson,
@@ -32,20 +36,29 @@ import {
   UsageError,
 } from "./common.ts";
 
+/** Only a person can turn sharing on, in the browser: this prints where, and changes nothing. */
+async function turnOnInBrowser(ctx: Ctx, share: "results" | "excerpts", what: string): Promise<void> {
+  needPerson(what);
+  await needLogin(ctx);
+  out(`Nothing changed yet. Turn this on in your browser, while signed in to Align as this machine's owner:\n  ${approvalLink(ctx, share)}`);
+}
+
 export async function cmdDataSharing(ctx: Ctx, args: string[]): Promise<void> {
   let workspace = ctx.config.default_workspace;
   const workspaceFlag = args.indexOf("--workspace");
   if (workspaceFlag >= 0) {
-    if (!["decision-model", "model"].includes(args[0]) || workspaceFlag !== args.length - 2) throw new UsageError(commandHelp("data-sharing"));
+    if (!["commits", "decision-model", "model"].includes(args[0]) || workspaceFlag !== args.length - 2) throw new UsageError(commandHelp("data-sharing"));
     workspace = args[workspaceFlag + 1];
     args = args.slice(0, workspaceFlag);
   }
   const ws = resolveWorkspace(ctx.home, workspace);
   if (!args.length) {
+    if (signedIn(ctx.home)) await Promise.all([refreshResultsChoice(ctx), refreshExcerptChoice(ctx)]).catch(() => undefined);
     const server = loadCredentials(ctx.home)?.server_url ?? ctx.config.server_url;
     out(`0  Metadata. Sharing a session sends usage counts, model, estimates, binding details and hashes to Align at ${server}. Use align stop-sharing <session> to stop.`);
+    out(`   Commits. Off until you accept it for a workspace${ws ? `; ${commitsAccepted(ctx.home, ws.id) === null ? "off" : "on"} for ${ws.name}` : ""}. ${COMMITS_PREVIEW} Use align data-sharing commits on|off.`);
     out("1  Work signals. Off unless chosen for a session or folder. Repo-relative paths, commit subjects, task or claim labels and branch names go to Align and people who can read the goal. Use align data-sharing signals <session> off for a session, or replace a folder rule without --signals for future sessions. Turn off work signals separately for each existing session.");
-    out(`2  Derived results (proposed). ${analysisSharingAllowed(ctx, 2) ? "On" : "Off"} on this machine. Only a local Align server (local mode) can receive finding ids, binding and limit ids, goal versions, turn start times, evidence labels and keyed digests. Only the sharing device can read them and they expire after 30 days. Findings stay on this machine with hosted Align. Use align data-sharing results off to turn it off.`);
+    out(`2  Derived results (proposed). ${analysisSharingAllowed(ctx, 2) ? "On" : "Off"} on this machine. Only a local Align server (local mode) can receive finding ids, binding and limit ids, goal versions, turn start times, evidence labels and keyed digests. Only the sharing device can read them and they expire after 30 days. Findings stay on this machine with hosted Align. You turn it on in your browser: align data-sharing results on prints the page. Use align data-sharing results off to turn it off.`);
     out(`3  Session question (proposed). ${suggestionConsent(ctx, "session") ? "On" : "Off"}. A fork can send eligible goal ids and titles and use tokens only when the original provider and account are known and can be kept for the fork. Turn off with align data-sharing session-question off.`);
     const choices = (loadMe(ctx.home)?.workspaces ?? []).flatMap(({ id, name }) => {
       const suggestion = suggestionConsent(ctx, "provider", id)?.service;
@@ -93,14 +106,37 @@ export async function cmdDataSharing(ctx: Ctx, args: string[]): Promise<void> {
         enqueue(ctx, session.local_id, "work_signals_off", { ws: share.workspace_id, session_key: share.session_key });
         await tryFlush(ctx);
       }
-      return out(`Work signals ${choice} for this session on this machine. The workspace can block them.`);
+      if (choice === "off") return out("Work signals off for this session.");
+      return out(`Work signals are allowed from this machine for this session. Names leave it only after you also press "Share file names" for the session in your browser${share ? `:\n  ${loadCredentials(ctx.home)?.server_url ?? ctx.config.server_url}/app/w/${share.workspace_id}/sessions` : ", once it is shared."}`);
     }
   }
+  if (option === "commits" && !choice && (!ref || ref === "on" || ref === "off")) {
+    if (!ws) throw new UsageError("Choose a workspace with --workspace <name>.");
+    if (ref === "on") needPerson("Recording commits");
+    if (ref) await needLogin(ctx);
+    if (ref !== "off") {
+      out(COMMITS_PREVIEW);
+      out(COMMITS_LIMITS);
+    }
+    if (!ref) {
+      const now = commitsAccepted(ctx.home, ws.id) !== null ? "On" : commitsUnanswered(ctx.home, ws.id) ? "Not answered, so nothing is recorded" : "Off";
+      return out(`${now} for what this computer shares with ${ws.name}. Use align data-sharing commits on|off.`);
+    }
+    if (ref === "on" && !(await confirm(`Record this for what this computer shares with ${ws.name}?`, false))) {
+      // A no to a question not answered before is kept, so it is not asked again. One already answered stays as it was.
+      if (!commitsUnanswered(ctx.home, ws.id)) return out("Not changed.");
+      answerCommits(ctx.home, ws.id, false);
+      return out(`${COMMITS_OFF} ${ws.name}. You won't be asked again; the same command turns it on later.`);
+    }
+    // Turning it off always works; a question no person has answered stays open, since nothing is recorded meanwhile.
+    if (ref === "off" && !personPresent() && commitsUnanswered(ctx.home, ws.id)) return out(`${COMMITS_OFF} ${ws.name}. A person has not answered the notice yet.`);
+    answerCommits(ctx.home, ws.id, ref === "on");
+    return out(ref === "on" ? `${COMMITS_ON} ${ws.name}.` : `${COMMITS_OFF} ${ws.name}.${commitsKept(ctx.home, ws.id)}`);
+  }
   if (option === "results" && (ref === "on" || ref === "off") && !choice) {
-    if (ref === "on") needPerson("Derived results");
-    const status = await setResultsEnabled(ctx, ref === "on");
-    if (status === "unavailable") return out("Hosted Align cannot receive derived findings. They stay on this machine.");
-    return out(`Derived results ${ref} on this machine.${status === "pending" ? " The server has not acknowledged the choice. The next sync retries." : ""}`);
+    if (ref === "on") return turnOnInBrowser(ctx, "results", "Derived results");
+    const status = await turnResultsOff(ctx);
+    return out(`Derived results off on this machine.${status === "pending" ? " The server has not acknowledged the choice. The next sync retries." : ""}`);
   }
   if (option === "session-question" && (ref === "on" || ref === "off") && !choice) {
     if (ref === "on") needPerson("Session questions");
@@ -159,9 +195,9 @@ export async function cmdDataSharing(ctx: Ctx, args: string[]): Promise<void> {
     }
   }
   if (option === "excerpts" && (ref === "on" || ref === "off") && !choice) {
-    if (ref === "on") needPerson("Excerpt sharing");
-    const saved = await setExcerptSharing(ctx, ref === "on");
-    return out(`Excerpt sharing ${ref} on this machine.${saved ? "" : " Sign in and repeat this command to also turn it off at Align."}`);
+    if (ref === "on") return turnOnInBrowser(ctx, "excerpts", "Excerpt sharing");
+    const told = await turnExcerptsOff(ctx);
+    return out(`Excerpt sharing off on this machine.${told ? "" : " Sign in and repeat this command to also turn it off at Align."}`);
   }
   throw new UsageError(commandHelp("data-sharing"));
 }
@@ -171,6 +207,7 @@ export async function cmdConfig(ctx: Ctx, argv: string[]): Promise<void> {
   const [key, value] = argv;
   if (!key) {
     out(`drift  ${ctx.config.drift === false ? "off" : "on"}   (a user-only note when the agent's reply may conflict with its goal's limits)`);
+    out(`questions  ${askingOn(ctx.home) ? "on" : ctx.config.questions ? "off while drift is off" : "off"}   (ask the goal's owner once when work may conflict with a limit: which limit and when, no text and no paths)`);
     out(`server ${ctx.config.server_url}`);
     const def = ctx.config.default_workspace;
     if (def) {
@@ -179,12 +216,21 @@ export async function cmdConfig(ctx: Ctx, argv: string[]): Promise<void> {
     }
     return;
   }
-  if (key !== "drift" || (value !== "on" && value !== "off")) throw new UsageError("usage: align config drift on|off");
+  if ((key !== "drift" && key !== "questions") || (value !== "on" && value !== "off")) throw new UsageError("usage: align config drift|questions on|off");
+  if (key === "questions") {
+    if (value === "on") needPerson("Asking goal owners");
+    saveConfig(ctx.home, { questions: value === "on" });
+    return out(
+      value === "on"
+        ? "Questions on: when a shared session's work may conflict with a limit of its goal, Align may ask the goal's owner once. It sends which limit, how it was found, counts and times, and nothing the agent wrote, no file names and no paths. It asks only where the workspace allows it and the local supervisor runs with steering on. `align questions` lists what was sent."
+        : "Questions off: Align asks goal owners nothing from this machine. `align questions withdraw <id>` takes back one that is waiting.",
+    );
+  }
   saveConfig(ctx.home, { drift: value === "on" });
   out(
     value === "on"
       ? "Drift notice on: after each turn of a shared session whose goal has limits, the reply is checked on this machine and you see a note if it may conflict with one. The reply stays on this machine."
-      : "Drift notice off.",
+      : "Drift notice off. With the check off, Align asks goal owners nothing either.",
   );
 }
 
@@ -237,6 +283,30 @@ export async function cmdLatch(ctx: Ctx, argv: string[]): Promise<void> {
     );
   }
   for (const f of fromFeed) out(`${f.local_id.slice(0, 8)} ${f.harness} HELD on goal "${clean(f.goal_title, 80)}" (held in Align's cached goals; the hold reaches this session at the next sync) (all tools blocked)`);
+}
+
+/** `align questions`: what this machine asked goal owners, with the state the local supervisor holds. No network. */
+export async function cmdQuestions(ctx: Ctx, argv: string[]): Promise<void> {
+  const [sub, ref] = argv.filter((a) => a !== "--json");
+  const json = argv.includes("--json");
+  if (sub && (sub !== "withdraw" || !ref)) throw new UsageError("usage: align questions [--json] | align questions withdraw <id>");
+  ingestSpool(ctx);
+  const { questions, canAsk } = await listQuestions(ctx);
+  if (sub) {
+    const want = ref.toLowerCase().replace(/^aq_/, "");
+    const hits = questions.filter((q) => q.open && q.id.slice(3).startsWith(want));
+    if (hits.length !== 1) throw new UsageError(hits.length ? `"${ref}" matches ${hits.length} questions; use more characters` : `no waiting question matches "${ref}"; run \`align questions\``);
+    out(`Taking back question ${hits[0].id.slice(3, 9)} about the limit ${hits[0].limit}. The goal's owner will see it as withdrawn.`);
+    withdrawQuestion(ctx, hits[0].local_id, hits[0].id);
+    await runQuestions(ctx).catch((e) => ctx.log(`questions: ${(e as Error).message}`));
+    const waits = ctx.db.prepare("SELECT 1 FROM sharing_outbox WHERE kind='question_withdraw' AND json_extract(payload, '$.id')=?").get(hits[0].id);
+    return out(waits ? "Not sent yet; `align sync` tries again." : "Done.");
+  }
+  if (json) return out(JSON.stringify(questions, null, 2));
+  for (const q of questions) out(`${q.id.slice(3, 9)} ${q.local_id.slice(0, 8)} ${q.limit}: ${q.state} (asked ${shortTime(q.created_at)}${q.open ? `, until ${shortTime(q.expires_at)}` : ""})`);
+  if (!questions.length) out("This machine has asked goal owners nothing.");
+  if (!askingOn(ctx.home)) out("Asking is off. A person turns it on with `align config questions on`.");
+  else if (!canAsk) out("Asking needs the local supervisor running with steering on.");
 }
 
 /** `align requests`: what people who can approve a session's goal asked of it, and the developer's answers. */

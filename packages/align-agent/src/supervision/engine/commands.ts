@@ -5,7 +5,7 @@ import { isPush, shellCommands } from "./shell-actions.ts";
 // Deterministic shell-command analysis: segment splitting, a stable "command prefix" for spin-loop grouping, test-run
 // detection, git subcommand extraction, and the files a command writes. Block rules read commands with shell-actions.ts.
 
-const WRAPPERS = new Set(["sudo", "command", "exec", "env", "nohup", "time", "xargs", "nice", "doas"]);
+const WRAPPERS = new Set(["sudo", "command", "exec", "env", "nohup", "time", "xargs", "nice", "doas", "genv", "gnohup", "gtime", "gxargs", "gnice"]);
 const ENV_ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 /**
@@ -199,7 +199,7 @@ export function gitSubcommands(cmd: string | null | undefined): string[] {
 
 /** Does the command line push to a git remote, in any form Align can read (shell-actions.ts)? */
 export function isGitPush(cmd: string | null | undefined): boolean {
-  return !!cmd && shellCommands(cmd).commands.some(isPush);
+  return !!cmd && shellCommands(cmd, null, false).commands.some(isPush);
 }
 
 const VERIFY_AT =

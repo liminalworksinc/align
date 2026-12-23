@@ -132,11 +132,14 @@ function gitCommandName(args: readonly string[]): string {
   return args[0] ?? "command";
 }
 
+/** A git command that ran into the time limit. It says nothing about the repository. */
+class GitTimeout extends Error {}
+
 /** Why a command failed, in one line. */
 function failedWith(args: readonly string[], error: unknown): Error {
   const name = gitCommandName(args);
   if ((error as NodeJS.ErrnoException).code === "ETIMEDOUT") {
-    return new Error(`git ${name} took longer than ${gitTimeoutMs / 1000} seconds and was stopped.`);
+    return new GitTimeout(`git ${name} took longer than ${gitTimeoutMs / 1000} seconds and was stopped.`);
   }
   const { stderr } = failure(error);
   return new Error(`git ${name} failed: ${stderr.split("\n")[0] || "no message"}`);
@@ -629,7 +632,8 @@ function locate(repoRoot: string): { readonly top: string; readonly baseCommit: 
       top: rows[0], baseCommit: rows[5],
       layout: { gitDir: rows[1], commonDir: path.resolve(from, rows[2]), index: path.resolve(from, rows[3]), objects: path.resolve(from, rows[4]) },
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof GitTimeout) throw error;
     return null;
   }
 }
@@ -644,7 +648,8 @@ export function identify(repoRoot: string): { readonly top: string; readonly rep
   else {
     try {
       top = line(git(repoRoot, plain, ["rev-parse", "--show-toplevel"]));
-    } catch {
+    } catch (error) {
+      if (error instanceof GitTimeout) throw error;
       top = "";
     }
     if (!top) {
@@ -653,7 +658,8 @@ export function identify(repoRoot: string): { readonly top: string; readonly rep
     }
     try {
       baseCommit = line(git(top, plain, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]));
-    } catch {
+    } catch (error) {
+      if (error instanceof GitTimeout) throw error;
       baseCommit = "";
     }
     if (!/^[0-9a-f]{40,64}$/.test(baseCommit)) {
@@ -680,7 +686,8 @@ export function identify(repoRoot: string): { readonly top: string; readonly rep
 
 /**
  * Which repository holds `dir`: its top folder, its identity and its current commit. The identity is the same from any
- * folder or worktree of the repository. Throws `not_a_repo` or `no_commits`. Reads only.
+ * folder or worktree of the repository. Throws `not_a_repo` or `no_commits`, or a plain error when git runs out of time.
+ * Reads only.
  */
 export function repoIdentity(repoRoot: string): { readonly top: string; readonly repoId: string; readonly baseCommit: string } {
   const { top, repoId, baseCommit } = identify(repoRoot);

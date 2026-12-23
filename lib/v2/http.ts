@@ -31,7 +31,7 @@ const STATIC_ROUTE_SEGMENTS = new Set([
   "api", "v2", "v3", "oauth", "mcp", "workspaces", "goals", "sessions", "invites", "handoff-invites",
   "requests", "rules", "poll", "health", "me", "devices", "teams", "pods", "budgets", "spend", "relay",
   "directory", "account", "approval-key", "confirm", "accept", "upload", "claim", "stream", "activity",
-  "excerpts", "analysis", "findings", "directives", "receipts", "epochs", "steering", "asks", "alignments",
+  "excerpts", "analysis", "findings", "directives", "receipts", "epochs", "steering", "stamps", "asks", "alignments", "questions", "answer", "withdraw",
   "changes", "change-requests", "evidence", "readings", "expectations", "outcomes", "reallocations",
   "data-sharing", "access-requests", "self", "work-signals", "model-check", "command-reading", "approve",
   "apps", "members", "audit", "home", "passkeys", "sign-out-everywhere", "restore", "deleted", "token",
@@ -178,6 +178,14 @@ export function requireSameSite(req: Request) {
   if (!originMatchesHost(req)) throw new V2Error(403, "cross_site", "This request came from another site");
   const site = req.headers.get("sec-fetch-site");
   if (site && site !== "same-origin" && site !== "none") throw new V2Error(403, "cross_site", "This request came from another site");
+}
+
+/** The cookie path for a read that records something (a question's owner was shown it). A browser sends no Origin on a
+ *  same-origin GET, so only fetch metadata is checked: a page on another site can't make the read happen. */
+export async function webRead(req: Request): Promise<WebPrincipal> {
+  const site = req.headers.get("sec-fetch-site");
+  if (site && site !== "same-origin" && site !== "none") throw new V2Error(403, "cross_site", "This request came from another site");
+  return webAuth(req);
 }
 
 /** CSRF guard for non-/api/v2 cookie-authenticated JSON writes: requires application/json, loopback (or hosted allowlisted) Host, and same-origin Origin. */

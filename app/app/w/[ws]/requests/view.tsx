@@ -16,11 +16,18 @@ export default function Requests({ me, ws }: { me: Me; ws: string }) {
   // Stable: the Drawer re-takes focus whenever onClose changes, which would pull it off a notice.
   const closeReview = useCallback(() => setReview(null), [setReview]);
   const changed = useCallback(() => setReloadToken((t) => t + 1), []);
-  useLiveReload(ws, ["changes", "home"], changed);
+  // A read for a move on the live stream also bumps liveToken, so the desk can mark what that read adds or changes
+  // (LIM-2516). A decision made in this page's own drawer goes through `changed` alone and marks nothing.
+  const [liveToken, setLiveToken] = useState(0);
+  const changedLive = useCallback(() => {
+    setLiveToken((t) => t + 1);
+    changed();
+  }, [changed]);
+  useLiveReload(ws, ["changes", "home"], changedLive);
   return (
     <Shell me={me} ws={ws} tab="Proposals">
       <h1 className={`${PAGE_H1} mb-5`}>Goal proposals</h1>
-      <Desk ws={ws} me={me.id} selectedId={review?.id ?? null} reloadToken={reloadToken} />
+      <Desk ws={ws} me={me.id} selectedId={review?.id ?? null} reloadToken={reloadToken} liveToken={liveToken} />
       <BudgetRequestsTab ws={ws} reloadToken={reloadToken} />
       {/* The drawers break words only where needed, so a short label ("Close", "Esc") never splits at 320. */}
       <div className="[overflow-wrap:break-word]">

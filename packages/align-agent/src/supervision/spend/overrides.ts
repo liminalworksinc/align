@@ -6,6 +6,10 @@ import type { Db } from "../db/open.ts";
 import { parsePriceFile, priceRow, setPriceOverrides } from "./prices.ts";
 import { repriceUnknown } from "./record.ts";
 
+/** What a person can do about models Align has no list price for. */
+export const NO_PRICE_HELP =
+  "Align has no list price for these models: their requests keep exact tokens and are left out of dollar totals. To price one here, add its exact name to prices.json in the background service's home (~/.align-local unless ALIGN_SUPERVISION_HOME is set). This does not change the estimates sent to a workspace.";
+
 export interface OverrideState {
   file: string;
   loaded: boolean;

@@ -1,5 +1,5 @@
 import { all, get, run, touchWs, tx } from "./db";
-import { badRequest } from "./errors";
+import { badRequest, conflict } from "./errors";
 import { nowIso } from "./ids";
 import { goalObj, goalRow } from "./goals";
 import { canReadGoal, type PolicyPrincipal } from "./policy";
@@ -7,6 +7,8 @@ import { sessionRow } from "./sessions";
 import type { DevicePrincipal } from "./devices";
 import { need } from "./workspaces";
 import { currentDeviceWorkspace, tierBlocked } from "./data-sharing";
+import { consumeGrant, rememberResult } from "./transfer-grants";
+import { released } from "./transfer-release";
 import { cleanProse, isBlankText } from "./text-core.mts";
 import { personName } from "./retention";
 import { SESSION_KEY_RE, type Body } from "./validate";
@@ -57,20 +59,27 @@ function shortText(v: unknown): string | null {
  *  index with why: `clock_skew` (more than 5 minutes ahead of this server's clock; `server_time` says what it reads),
  *  `too_old` (more than a day back) or `not_shared` (an unknown, foreign or no longer shared session), so a device
  *  never loses them silently (C3-4). */
-export async function ingestActivity(pp: PolicyPrincipal, dev: DevicePrincipal, b: Body) {
+export async function ingestActivity(pp: PolicyPrincipal, dev: DevicePrincipal, b: Body, grantId: string | null = null) {
   const items = b.items;
   if (!Array.isArray(items)) throw badRequest("items must be a list");
   if (items.length > MAX_ITEMS) throw badRequest(`items: at most ${MAX_ITEMS}`);
   const now = Date.now();
   let accepted = 0;
   const refused: { index: number; reason: "clock_skew" | "too_old" | "not_shared" | "work_signals_off" | "Update Align to keep sharing paths and labels" }[] = [];
-  await tx(() => {
+  return tx(() => {
     const current = currentDeviceWorkspace(pp, dev);
     need(current, "session.share");
+    // LIM-2529: a batch that names files or carries labels is stored only under the grant given for exactly this body,
+    // so a late one is refused whole once anything changed (409), and the CLI sends it again as hashes only.
+    const first = items.find((it) => it && typeof it === "object") as Body | undefined;
+    const granted = grantId === null ? null
+      : { ...consumeGrant(pp.wsId, dev, "activity_names", String(first?.session_key), grantId, b), session: String(first?.session_key) };
+    if (granted?.replay) return granted.replay as { accepted: number; refused: typeof refused; server_time: string };
     touchWs(pp.wsId);
     const legacy = b.work_signals_version === undefined;
-    const wasPaired = legacy && !!get("SELECT 1 FROM v2_devices WHERE id = ? AND legacy_work_signals = 1", dev.deviceId);
-    const blocked = tierBlocked(pp.wsId, 1);
+    // LIM-2529: with names not released, a named item is refused like an owner's block. The reason stays
+    // `work_signals_off` because that is the one the CLI resends as hashes only, so metadata keeps arriving.
+    const blocked = tierBlocked(pp.wsId, 1) || !released("activity_names");
     for (const [index, raw] of items.entries()) {
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw badRequest("each item must be an object");
       const it = raw as Body;
@@ -103,11 +112,15 @@ export async function ingestActivity(pp: PolicyPrincipal, dev: DevicePrincipal, 
           AND (ends_at IS NULL OR ends_at > ?) AND (? IS NULL OR epoch_id = ?)
         ORDER BY starts_at DESC LIMIT 1`, pp.wsId, key, atIso, atIso,
       b.work_signals_version === 2 ? String(it.epoch_id) : null, b.work_signals_version === 2 ? String(it.epoch_id) : null);
-      const allowed = s.work_signals === 1 || (s.work_signals === null && wasPaired);
+      const allowed = s.work_signals === 1;
       const named = path !== null || text !== null;
+      if (named && allowed && !blocked && !legacy) {
+        if (!granted) throw conflict("grant_missing", "Naming files or work needs permission for this batch. Nothing was stored.");
+        if (granted.session !== key || granted.epoch !== it.epoch_id) throw conflict("grant_mismatch", "The permission was given for a different session or goal period. Nothing was stored.");
+      }
       const goal = named && epoch?.goal_id ? goalRow(pp.wsId, epoch.goal_id) : null;
-      if (named && (blocked || !allowed || !epoch || (epoch.goal_id && (!goal || !canReadGoal(current, goalObj(goal)))))) {
-        const reason = legacy && !blocked && s.work_signals === null ? "Update Align to keep sharing paths and labels" : "work_signals_off";
+      if (named && (blocked || !allowed || legacy || !epoch || (epoch.goal_id && (!goal || !canReadGoal(current, goalObj(goal)))))) {
+        const reason = legacy && !blocked ? "Update Align to keep sharing paths and labels" : "work_signals_off";
         refused.push({ index, reason });
         continue;
       }
@@ -130,11 +143,14 @@ export async function ingestActivity(pp: PolicyPrincipal, dev: DevicePrincipal, 
       accepted++;
     }
     run("DELETE FROM v2_activity WHERE ws_id = ? AND expires_at < ?", pp.wsId, nowIso());
+    const result = { accepted, refused, server_time: new Date(now).toISOString() };
+    if (granted) rememberResult(grantId!, result);
+    return result;
   });
-  return { accepted, refused, server_time: new Date(now).toISOString() };
 }
 
-/** Unexpired activity after `after` (a seq cursor) on goals this caller may read; unbound sessions only their own. */
+/** Names stored while the server released them, or before it had the switch, are not served once it releases none.
+ *  Unexpired activity after `after` (a seq cursor) on goals this caller may read; unbound sessions only their own. */
 export function activityFor(pp: PolicyPrincipal, after: number) {
   need(pp, "workspace.read");
   const rows = all<ActivityRow>(
@@ -154,6 +170,7 @@ export function activityFor(pp: PolicyPrincipal, after: number) {
     }
     return readable.get(goalId)!;
   };
+  const names = released("activity_names");
   const items = rows
     .filter((r) => canSee(r.goal_id, r.user_id))
     .map((r) => ({
@@ -166,8 +183,8 @@ export function activityFor(pp: PolicyPrincipal, after: number) {
       repo_id: r.repo_id,
       kind: r.kind,
       path_hash: r.path_hash,
-      path: r.path,
-      text: r.text,
+      path: names ? r.path : null,
+      text: names ? r.text : null,
       at: r.at,
       expires_at: r.expires_at,
     }));

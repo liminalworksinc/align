@@ -64,6 +64,8 @@ export interface RequestJson {
   request_id: string;
   cancelled: boolean;
   reason?: CancelReason;
+  /** The agent's question this request answers (lib/v2/questions.ts): served only to the asking session's own device. */
+  in_answer_to?: string;
 }
 /** v2_directives.hold_json: who held (or released) the goal, why, and when. */
 export interface HoldJson {
@@ -125,6 +127,14 @@ const OPEN_TARGET = "t.state IN ('sent','received')";
 
 /** POST …/goals/{goal}/requests { type, note?, session_keys?, target_goal_id? } -> 201 { request }. */
 export async function sendRequest(pp: PolicyPrincipal, goalId: string, b: Body) {
+  const write = requestWriter(pp, goalId, b);
+  const { id } = await tx(() => write());
+  return { request: requestView(pp, visibleGoal(pp, goalId), requestRow(pp.wsId, id)!) };
+}
+
+/** Check a request's body and return what writes it, to be called inside a tx(): the one path for a request a person
+ *  sends and for a Steer or Switch goal answer to an agent's question (`inAnswerTo`), so both follow the same rules. */
+export function requestWriter(pp: PolicyPrincipal, goalId: string, b: Body, inAnswerTo?: string): () => { id: string; directive_id: string } {
   const g = visibleGoal(pp, goalId);
   requireSender(pp, g, "send a request to its agents");
   const type = oneOf(b, "type", REQUEST_TYPES);
@@ -137,8 +147,8 @@ export async function sendRequest(pp: PolicyPrincipal, goalId: string, b: Body) 
     if (tid === g.id) throw badRequest("target_goal_id must be another goal");
     target = visibleGoal(pp, tid);
   } else if (b.target_goal_id !== undefined && b.target_goal_id !== null) throw badRequest("target_goal_id goes only with switch_goal");
-  const at = nowIso();
-  const id = await tx(() => {
+  return () => {
+    const at = nowIso();
     const live = goalRow(pp.wsId, g.id)!;
     if (live.status !== "active") throw conflict("wrong_state", "This goal is achieved or dropped, so it takes no requests.");
     const onGoal = goalTargets(pp.wsId, g.id);
@@ -161,7 +171,7 @@ export async function sendRequest(pp: PolicyPrincipal, goalId: string, b: Body) 
     if (sent >= REQUESTS_PER_HOUR) throw new V2Error(429, "rate_limited", "Too many requests sent in the last hour, try again later");
     const rid = newId("rq");
     const role: SenderRole = approvalSet(live).includes(pp.userId) ? "approver" : "owner";
-    const dir = writeDirective(pp.wsId, "request", targets, null, null, { goalId: g.id, request: { request_id: rid, cancelled: false } })!;
+    const dir = writeDirective(pp.wsId, "request", targets, null, null, { goalId: g.id, request: { request_id: rid, cancelled: false, ...(inAnswerTo ? { in_answer_to: inAnswerTo } : {}) } })!;
     run(
       `INSERT INTO v2_requests (id, ws_id, goal_id, type, target_goal_id, goal_version, note, sender_id, sender_role, directive_id, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -180,9 +190,8 @@ export async function sendRequest(pp: PolicyPrincipal, goalId: string, b: Body) 
     for (const k of targets) run("INSERT INTO v2_request_targets (ws_id, request_id, session_key, state, updated_at) VALUES (?, ?, ?, 'sent', ?)", pp.wsId, rid, k, at);
     audit(pp.wsId, pp.userId, "request.sent", rid, at);
     event("first_request", { ws: pp.wsId, user: pp.userId, props: { type }, at });
-    return rid;
-  });
-  return { request: requestView(pp, g, requestRow(pp.wsId, id)!) };
+    return { id: rid, directive_id: dir };
+  };
 }
 
 /** DELETE …/requests/{id}: the sender or a workspace owner withdraws it. Sessions that have not answered get a
@@ -238,7 +247,6 @@ interface TargetRow {
   user_id: string;
   repo_alias: string | null;
   harness: string;
-  title: string | null;
   started_at: string;
 }
 
@@ -246,7 +254,7 @@ interface TargetRow {
  *  row (owner, repository alias, state); anyone else who reads the goal sees their own sessions' rows and the counts. */
 function requestView(pp: PolicyPrincipal, g: GoalRow, r: RequestRow, approvers = approvalSet(g)) {
   const rows = all<TargetRow>(
-    `SELECT t.session_key, t.state, t.ended_reason, s.state AS session_state, t.auto_accepted, t.updated_at, s.user_id, s.repo_alias, s.harness, s.title, s.started_at
+    `SELECT t.session_key, t.state, t.ended_reason, s.state AS session_state, t.auto_accepted, t.updated_at, s.user_id, s.repo_alias, s.harness, s.started_at
      FROM v2_request_targets t JOIN v2_sessions s ON s.ws_id = t.ws_id AND s.session_key = t.session_key
      WHERE t.request_id = ? ORDER BY t.session_key`,
     r.id,
@@ -289,7 +297,7 @@ function requestView(pp: PolicyPrincipal, g: GoalRow, r: RequestRow, approvers =
         mine: t.user_id === pp.userId,
         repo_alias: t.repo_alias,
         harness: t.harness,
-        title: t.user_id === pp.userId ? t.title : null,
+        title: null,
         /** When the session started: with the key's end, it tells two of one person's sessions in one repository apart (X4). */
         started_at: t.started_at,
         state: t.state,
@@ -311,15 +319,15 @@ export function listRequests(pp: PolicyPrincipal, goalId: string) {
   const sender = canSend(pp, g);
   const sessions = sender
     ? goalTargets(pp.wsId, g.id).map((k) => {
-        const s = get<{ user_id: string; repo_alias: string | null; harness: string; title: string | null; started_at: string }>(
-          "SELECT user_id, repo_alias, harness, title, started_at FROM v2_sessions WHERE ws_id = ? AND session_key = ?",
+        const s = get<{ user_id: string; repo_alias: string | null; harness: string; started_at: string }>(
+          "SELECT user_id, repo_alias, harness, started_at FROM v2_sessions WHERE ws_id = ? AND session_key = ?",
           pp.wsId,
           k,
         )!;
-        // The start time (and, on the sender's own sessions, the title) tells two sessions of one person in one
-        // repository apart in the switch-goal picker. A title is shown only to the session's owner, as on its rows.
+        // The start time tells two sessions of one person in one repository apart in the switch-goal picker. `title` stays
+        // on the wire as null: Align keeps none.
         const mine = s.user_id === pp.userId;
-        return { session_key: k, owner: person(s.user_id), mine, repo_alias: s.repo_alias, harness: s.harness, title: mine ? s.title : null, started_at: s.started_at };
+        return { session_key: k, owner: person(s.user_id), mine, repo_alias: s.repo_alias, harness: s.harness, title: null, started_at: s.started_at };
       })
     : null;
   return { requests: rows.map((r) => requestView(pp, g, r, approvers)), can_send: sender && g.status === "active", sessions, hold: holdView(pp, g) };
@@ -346,6 +354,8 @@ export function requestWire(pp: PolicyPrincipal, j: RequestJson) {
     sender: sender(r),
     note: r.note,
     created_at: r.created_at,
+    // Only on a request that answers a question, so every other request's shape is unchanged.
+    ...(j.in_answer_to ? { in_answer_to: j.in_answer_to } : {}),
   };
 }
 

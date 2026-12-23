@@ -395,6 +395,7 @@ export async function cmdStatus(ctx: Ctx, argv: string[] = []): Promise<void> {
   const devName = meNow?.device?.id === c?.device_id ? meNow?.device?.name : null;
   const shares = ctx.db.prepare("SELECT state, COUNT(*) AS n FROM shares GROUP BY state").all() as { state: string; n: number }[];
   const unpriced = ctx.db.prepare("SELECT unpriced, COUNT(*) AS n FROM requests WHERE unpriced IS NOT NULL GROUP BY unpriced").all() as { unpriced: string; n: number }[];
+  const noPrice = ctx.db.prepare("SELECT model, COUNT(*) AS n FROM requests WHERE unpriced='unknown_model' AND model<>'antigravity-checkpoint' GROUP BY model ORDER BY n DESC, model").all() as { model: string; n: number }[];
   const latched = (ctx.db.prepare("SELECT COUNT(*) AS n FROM latches WHERE stopped=1").get() as { n: number }).n;
   const holds = ctx.db.prepare("SELECT local_id, goal_id, json FROM holds WHERE held=1").all() as { local_id: string; goal_id: string; json: string }[];
   const fromFeed = feedHolds(ctx);
@@ -428,6 +429,7 @@ export async function cmdStatus(ctx: Ctx, argv: string[] = []): Promise<void> {
             outboxPending: outboxDepth(ctx),
             shares: Object.fromEntries(shares.map((s) => [s.state, s.n])),
             unpriced: Object.fromEntries(unpriced.map((u) => [u.unpriced, u.n])),
+            unpricedModels: Object.fromEntries(noPrice.map((m) => [m.model, m.n])),
             latchedSessions: latched,
             heldSessions: new Set([...holds.map((h) => h.local_id), ...fromFeed.map((f) => f.local_id)]).size,
             pendingRequests: pending,
@@ -470,6 +472,9 @@ export async function cmdStatus(ctx: Ctx, argv: string[] = []): Promise<void> {
   out(`  Outbox:     ${outboxDepth(ctx)} pending`);
   out(`  Shares:     ${shares.length ? shares.map((s) => `${s.n} ${s.state}`).join(", ") : "none (all sessions private)"}`);
   out(`  Unpriced:   ${unpriced.length ? unpriced.map((u) => `${u.n} ${u.unpriced}`).join(", ") : "0"}`);
+  if (noPrice.length) {
+    out(`  No price:   ${noPrice.slice(0, 5).map((m) => `${clean(m.model, 60)} (${m.n})`).join(", ")}${noPrice.length > 5 ? `, and ${noPrice.length - 5} more models` : ""}; their tokens are counted and their cost is left out of every estimate`);
+  }
   const unread = signedIn(ctx.home) && !!kvGet(ctx.db, ENDED_UNREAD);
   const stuck = (e: { stuck: number; again: number; release: number; login: number; stop: boolean }) =>
     (e.again ? `; ${e.again} can be shared again (${unread ? "run `align sync` first, then " : ""}\`::align share\` in the session), after which the web can lift it` : "") +

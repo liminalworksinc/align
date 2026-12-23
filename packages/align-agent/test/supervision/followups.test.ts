@@ -17,6 +17,7 @@ import { parsePriceFile, setPriceOverrides } from "../../src/supervision/spend/p
 import { recordSpend, priceSpend } from "../../src/supervision/spend/record.ts";
 import { loadPriceOverrides } from "../../src/supervision/spend/overrides.ts";
 import { plain, renderBrief } from "../../src/supervision/brief-cli.ts";
+import { callTool } from "../../src/supervision/mcp/server.ts";
 import { Tailer } from "../../src/supervision/workers/tailer.ts";
 
 const ws = (b: any, id = "repo@main") => b.workstreams.find((w: any) => w.id === id);
@@ -217,6 +218,39 @@ test("prices.json prices new models, reprices earlier unknown_model rows, and un
     // New rows use the override immediately; reloading an unchanged file is a no-op.
     assert.equal(priceSpend({ request_key: "x", ts: T0, harness: "h", provider: "openai", model: "synthetic-new-model", output_tokens: 1_000_000 }).cost_micros, 10_000_000);
     assert.equal(loadPriceOverrides(db, file, st), st);
+  } finally {
+    setPriceOverrides({}, null);
+  }
+});
+
+test("a model Align has no price for is named in the brief and in align_spend, and prices.json prices that exact name", async () => {
+  const { db, home } = tmpDb();
+  const name = "gemini-4-hydrogen-tiered-high";
+  put(db, { at: T0, session_id: "ag", harness: "antigravity" });
+  const row = (k: string, model: string) => recordSpend(db, { request_key: k, ts: T0, session_id: "ag", harness: "antigravity", provider: "google", model, input_tokens: 1_000_000, output_tokens: 0 });
+  row("a", name);
+  row("b", name);
+  row("c", "synthetic-other-model");
+  row("d", "antigravity-checkpoint");
+  const spend = async () => JSON.parse((await callTool({ db, home, mcp_session_id: null, now: T0 + MIN }, "align_spend", { window: "2h" })).content[0].text);
+  const before = await spend();
+  assert.deepEqual(before.unpriced_models, [{ model: name, reason: "unknown_model", requests: 2 }, { model: "synthetic-other-model", reason: "unknown_model", requests: 1 }]);
+  assert.match(before.price_note, /^Align has no list price .*prices\.json/);
+  const b = brief(db, { window: "2h" }, T0 + MIN) as any;
+  assert.deepEqual(b.summary.spend.unpriced_models, [{ model: name, requests: 2 }, { model: "synthetic-other-model", requests: 1 }]);
+  assert.match(renderBrief(b), /3 requests unpriced \(gemini-4-hydrogen-tiered-high 2, synthetic-other-model 1\)/);
+  const file = path.join(home, "prices.json");
+  fs.writeFileSync(file, JSON.stringify({ [name]: { provider: "google", input: 1.5, output: 7.5, cache_read: 0.075 } }));
+  try {
+    assert.equal(loadPriceOverrides(db, file).repriced, 2);
+    row("e", name);
+    const after = await spend();
+    assert.equal(after.totals.estimated_usd, 4.5);
+    assert.deepEqual(after.unpriced_models, [{ model: "synthetic-other-model", reason: "unknown_model", requests: 1 }]);
+    fs.writeFileSync(file, JSON.stringify({ "synthetic-other-model": { provider: "google", input: 1, output: 1, cache_read: 1 } }));
+    loadPriceOverrides(db, file);
+    const all = await spend();
+    assert.deepEqual([all.unpriced_models, all.price_note], [undefined, undefined]);
   } finally {
     setPriceOverrides({}, null);
   }

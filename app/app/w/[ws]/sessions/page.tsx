@@ -1,7 +1,10 @@
+import type { Metadata } from "next";
 import { Suspense } from "react";
 import { inWorkspace, requireUser } from "../../../_ui/server";
 import { NotInWorkspace } from "../../../_ui/missing";
 import Sessions from "./view";
+
+export const metadata: Metadata = { title: "Shared sessions" };
 
 export default function Page({ params }: PageProps<"/app/w/[ws]/sessions">) {
   return (

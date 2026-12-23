@@ -71,7 +71,7 @@ On Linux, add `--allow-software-key`: approvals are then signed with a key kept 
 
 - `align status` to check active settings, limits, saved permissions, and connected hooks.
 - `align doctor` to verify local state stores, harness hook probes, and approval key status.
-- `align ask <email> --files <path> "<summary>"` to send a redacted review or `--change` request or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link. It needs `align on`, and you approve each one in the Align window first.
+- `align ask <email> [--files <path>...] "<summary>"` to create a zero-bytes-at-rest `/app/h/<token>` handoff invite link for a redacted review, or for an edit request with `--change` or a message with `--message`. It needs `align on`, and you approve each one in the Align window first.
 - `align sent` to inspect the reviews, edits and teammate requests sent off your computer; data from shared sessions is not in this list, and `align sessions` shows which are shared (`align sent --show <sha256>` prints exact bytes; `align sent --share-card <sha256>` prints a zero-code Markdown PR safety receipt).
 - `align undo --cwd <dir>` to reverse the most recent sandbox edit applied to a repository.
 - `align inbox` to view code reviews and edit requests between teammates (or open `/app/inbox` in the web app).

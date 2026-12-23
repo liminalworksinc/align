@@ -7,8 +7,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Ctx } from "./context.ts";
-import { api, clockOffset, postTimed } from "./api.ts";
-import { decisionWindow, decisionWindowStart } from "./decision-model.ts";
+import { api, clockOffset, postTimed, type Resp } from "./api.ts";
 import { kvGet, kvSet } from "./db.ts";
 import { epochFor, getSession } from "./ledger.ts";
 import { activityBase, confirming, liveGoalId, madeActs, pathHash, rawActs, record, relTo, repoIdentity, type Act, type PodFeed, type RemoteItem } from "./hooks/siblings.ts";
@@ -20,6 +19,7 @@ import { getShare } from "./hot.ts";
 import { matchRule, readRules } from "./shared/rules.ts";
 import { layout } from "./shared/layout.ts";
 import type { HotState, InjectedState } from "./shared/types.ts";
+import { grantRefused, requestGrant } from "./transfer.ts";
 
 const KEEP_MS = 6 * 3_600_000;
 const DEFAULT_BRANCHES = new Set(["main", "master", "trunk", "develop", "dev"]);
@@ -412,22 +412,6 @@ export async function uploadActivity(ctx: Ctx): Promise<number> {
     const canName = () => shared() && signalsAllowed(ctx, s.local_id);
     const named = canName();
     const branchChanged = repo.branch && !DEFAULT_BRANCHES.has(repo.branch) && kvGet(ctx.db, `act_branch:${s.local_id}`) !== repo.branch;
-    const grantNames = async (epochs: string[]) => {
-      if (!epochs.length || !canName()) return () => false;
-      try {
-        const remaining = decisionWindowStart();
-        const query = new URLSearchParams({ phase: "dispatch" });
-        for (const epoch of epochs) query.append("epoch", epoch);
-        const permission = await api(ctx, "PUT", `/api/v2/workspaces/${encodeURIComponent(s.workspace_id)}/sessions/${encodeURIComponent(s.session_key)}/work-signals?${query}`, {
-          bodyAtSend: () => ({ enabled: canName() }), timeoutMs: 1500, redirect: "error",
-        });
-        const duration = decisionWindow(permission);
-        const readable = new Set(Array.isArray(permission.json?.epochs) ? permission.json.epochs : []);
-        return (epoch: string) => readable.has(epoch) && duration > 0 && remaining(duration) > 0 && canName();
-      } catch {
-        return () => false;
-      }
-    };
     const items: Item[] = [];
     const base = { session_key: s.session_key, repo_id: repo.repo_id };
     // The branch name is a useful default label, except for the default branch, which says nothing about the work.
@@ -448,30 +432,37 @@ export async function uploadActivity(ctx: Ctx): Promise<number> {
       return { ...item, path: null, text: null };
     };
     const url = `/api/v2/workspaces/${encodeURIComponent(s.workspace_id)}/activity`;
-    for (let i = 0; i < items.length && ok; i += BATCH) {
-      const batch = items.slice(i, i + BATCH).map((item) => {
-        const epoch = epochFor(ctx.db, s.local_id, null, item.at);
-        return { ...item, epoch_id: epoch?.workspace_id === s.workspace_id && epoch.synced === 1 ? epoch.epoch_id : null };
+    const protocol = { work_signals_version: 2 };
+    const post = (list: Item[], epoch: string | null) => postTimed<Item>(ctx, url, "items", list, "activity", protocol, (item) => (shared() ? item : null),
+      epoch === null ? undefined : async (body) => {
+        const { grant, status, error } = await requestGrant(ctx, s.workspace_id, { capability: "activity_names", session_key: s.session_key, epoch_id: epoch }, body, { timeoutMs: 1500 });
+        return grant ? { headers: grant.headers, live: () => grant.live() && canName() } : { status, json: { error }, clockOffsetMs: null } as unknown as Resp;
       });
-      const protocol = { work_signals_version: 2 };
-      const { r, refused } = await postTimed<Item>(ctx, url, "items", batch, "activity", protocol, async () => {
-        const epochs = [...new Set(batch.flatMap((item) => item.epoch_id && (item.path != null || item.text != null) ? [item.epoch_id] : []))];
-        const namesCurrent = await grantNames(epochs);
-        return (item) => shared() ? (item.epoch_id && namesCurrent(item.epoch_id) ? item : metadata(item)) : null;
-      });
-      ok = !!r && r.status >= 200 && r.status < 300;
+    // Names go up in batches of one goal period, each under its own grant. Anything else goes up as hashes only.
+    const groups = new Map<string | null, Item[]>();
+    for (const item of items) {
+      const epoch = epochFor(ctx.db, s.local_id, null, item.at);
+      const epoch_id = epoch?.workspace_id === s.workspace_id && epoch.synced === 1 ? epoch.epoch_id : null;
+      const names = epoch_id !== null && canName() && (item.path != null || item.text != null);
+      const ready = names ? item : metadata(item);
+      if (ready) groups.set(names ? epoch_id : null, [...(groups.get(names ? epoch_id : null) ?? []), { ...ready, epoch_id }]);
+    }
+    const batches = [...groups].flatMap(([epoch, list]) => Array.from({ length: Math.ceil(list.length / BATCH) }, (_, i) => ({ epoch, batch: list.slice(i * BATCH, (i + 1) * BATCH) })));
+    for (const { epoch, batch } of batches) {
+      if (!ok) break;
+      const { r, refused } = await post(batch, epoch);
+      // No grant, or one that no longer holds: nothing was stored, and the same work goes up without its names.
+      const unnamed = epoch !== null && (grantRefused(r) || r?.status === 403 || r?.status === 404);
+      ok = unnamed || (!!r && r.status >= 200 && r.status < 300);
       if (!ok) continue;
-      sent += batch.length - refused.length;
-      const hashOnly = refused.filter(({ reason }) => reason === "work_signals_off").flatMap(({ index }) => {
-        const item = metadata(batch[index]);
-        return item ? [item] : [];
-      });
+      if (!unnamed) sent += batch.length - refused.length;
+      const hashOnly = (unnamed ? batch : refused.filter(({ reason }) => reason === "work_signals_off").map(({ index }) => batch[index])).flatMap((item) => metadata(item) ?? []);
       if (hashOnly.length) {
-        const retry = await postTimed(ctx, url, "items", hashOnly, "activity", protocol, async () => (item) => shared() ? item : null);
+        const retry = await post(hashOnly, null);
         ok = !!retry.r && retry.r.status >= 200 && retry.r.status < 300;
         if (ok) sent += hashOnly.length - retry.refused.length;
       }
-      if (ok && repo.branch && branchChanged && batch.some((item, index) =>
+      if (ok && !unnamed && repo.branch && branchChanged && batch.some((item, index) =>
         item.kind === "task" && item.text === `branch ${repo.branch}` && !refused.some((x) => x.index === index))) {
         kvSet(ctx.db, `act_branch:${s.local_id}`, repo.branch);
       }

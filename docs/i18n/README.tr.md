@@ -9,7 +9,7 @@
 
 <p align="center">
   <strong>Her kodlama ajanını onaylanan planda tutun.</strong><br>
-  Sürümlenmiş ekip hedefleri, çok sağlayıcılı BYOK incelemeleri, çapraz işletim sistemi onaylı Docker'sız ve mühürlü konteyner geri alınabilir sandbox'ları ve Claude Code, Codex, Antigravity, Cursor ile Gemini CLI için çok oyunculu Teammate Inbox.
+  Planı bir kez değiştirin. Align onu ekibinizin paylaştığı Claude Code, Codex, Cursor, Gemini CLI ve Antigravity oturumlarına ulaştırır ve bir ajanı sonraki düzenlemesinden önce durdurabilir.
 </p>
 
 <p align="center">
@@ -17,9 +17,6 @@
   <a href="https://github.com/liminalworksinc/align/stargazers"><img src="https://img.shields.io/github/stars/liminalworksinc/align?style=flat-square&logo=github" alt="GitHub yıldızları"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT"></a>
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24+"></a>
-  <a href="../../packages/align-agent/README.md"><img src="https://img.shields.io/badge/Works%20with-5%20Coding%20Harnesses-111827?style=flat-square" alt="Claude Code, Codex, Antigravity, Cursor ve Gemini CLI ile uyumlu"></a>
-  <a href="../MCP.md"><img src="https://img.shields.io/badge/Protocol-MCP%20%2B%20OAuth-2563EB?style=flat-square" alt="Protokol: MCP + OAuth"></a>
-  <a href="../OPERATIONS.md"><img src="https://img.shields.io/badge/Local--First-SQLite%20%2B%20Touch%20ID%20%2F%20Ed25519%20TTY-0F766E?style=flat-square" alt="Yerel Öncelikli: SQLite + macOS Touch ID ve Linux/SSH Ed25519 TTY"></a>
 </p>
 
 <p align="center">
@@ -27,108 +24,65 @@
 </p>
 
 <p align="center">
-  <a href="#see-it-in-action">Uygulamada Görün</a> · <a href="#quick-start">Hızlı Başlangıç</a> · <a href="#how-it-works">Nasıl Çalışır</a> · <a href="#why-align">Neden Align</a> · <a href="../../packages/align-agent/README.md">CLI ve Komutlar</a> · <a href="../MCP.md">MCP</a> · <a href="../OPERATIONS.md">Operasyonlar ve Self-Hosting</a> · <a href="../../SECURITY.md">Güvenlik ve Güven</a>
+  <a href="#quick-start">Hızlı Başlangıç</a> · <a href="#why-align">Neden Align</a> · <a href="#how-it-works">Nasıl Çalışır</a> · <a href="#what-align-does-not-do-yet">Sınırlar</a> · <a href="../user/getting-started.md">Belgeler</a>
 </p>
-
----
 
 <a id="see-it-in-action"></a>
-## Uygulamada görün
-
-**Herkese açık açılış sayfası ve etkileşimli Northstar kontrol döngüsü önizlemesi (`/`):**
-
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="../assets/preview-landing-light.png">
-    <img src="../assets/preview-landing-dark.png" alt="Align herkese açık açılış sayfası ve etkileşimli Northstar kontrol döngüsü önizlemesi" width="100%">
-  </picture>
+  <img src="../assets/align-control-loop.gif" alt="Bir plan değişikliği onaylanır, çalışan bir Claude Code oturumuna yayınlanır ve ardından hedef duraklatılır; böylece ajanın sonraki düzenlemesi engellenir. Sonra bir ekip arkadaşının düzenlemesi taslak dala iner." width="100%">
 </p>
 
-**4 öğeli günlük döngü çalışma alanı gezinmesine sahip çok oyunculu Teammate Inbox (`/app/inbox`):**
+<p align="center"><sub>Örnek verilerle etkileşimli önizleme: bir plan değişikliğini onaylayın, çalışan bir oturuma yayınlayın, ardından hedefi duraklatın. Ajanın sonraki düzenlemesi reddedilir.</sub></p>
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="../assets/preview-inbox-light.png">
-    <img src="../assets/preview-inbox-dark.png" alt="Align Teammate Inbox ve 4 öğeli günlük döngü çalışma alanı gezinmesi" width="100%">
-  </picture>
-</p>
+<a id="try-it-on-your-own-sessions-first"></a>
+## Önce kendi oturumlarınızda deneyin
 
----
+`align audit`, bilgisayarınızda zaten bulunan Claude Code ve Codex günlüklerini okur ve hangi talimatları tekrarladığınızı gösterir. Hesap, sunucu veya API anahtarı gerekmez. Hiçbir şey göndermez ve hiçbir şey yazmaz.
+
+```sh
+# Homebrew ile macOS
+brew install liminalworksinc/tap/align
+
+# veya Node.js 24+ ile macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash -s -- --cli-only
+```
+
+```sh
+align audit --show-text
+```
+
+Beş uydurma oturumdan alınan çıktının bir bölümü:
+
+```text
+Sessions read: 5 (5 Claude Code, 0 Codex) from 5 log files.
+Possible corrections: 3 (1 facts, 1 redo, 1 scope).
+
+Instructions you keep repeating:
+- "verify before relying on it": stated 4 times across 4 sessions.
+- In your words, "Don't edit the lockfile.": 4 times across 4 sessions.
+```
+
+Yazdıklarınızda örüntü arar; bu yüzden sayıları ölçüm olarak değil, bakmanız için bir ipucu olarak görün. [Denetim nasıl çalışır](../../packages/align-agent/README.md#local-audit-align-audit)
 
 <a id="why-align"></a>
 ## Neden Align?
 
-Kodlama ajanları hızlı hareket eder, planlar ise daha da hızlı değişir. Ortak bir kontrol katmanı olmadan oturumlar dünün spesifikasyonundan sapar, düzenlemeler inceleme olmadan uygulanır, token tüketimi fatura gelene kadar görünmez kalır ve ekip arkadaşları arasındaki ajan çalışmaları Slack'te diff yapıştırmaya dönüşür.
+Siz bir ajana aynı şeyi tekrarlıyorsanız, ekip bunu bütün ajanlara tekrarlıyordur. Planlar Slack'te veya bir belgede değişir, zaten çalışan oturumlar ise eski planı uygulamaya devam eder.
 
-| Sorun | Align olmadan | Align ile |
-| --- | --- | --- |
-| **Ajan sapması** | Plan değişiklikleri Slack veya Notion'da kalırken çalışan oturumlar eski spesifikasyonu geliştirmeye devam eder. | Değişmez sürümlenmiş hedefler, açık onay grupları, her okumada teslimat makbuzları ve Claude Code, Codex, Antigravity, Cursor ile Gemini CLI genelinde canlı yeniden planlama, duraklatma (hold) veya durdurma yönergeleri. |
-| **Kontrolsüz düzenlemeler ve incelemeler** | Tek seferlik kabuk komutları denetim kaydı veya geri alma olmadan çalışma ağacınızı değiştirir. | Çok sağlayıcılı BYOK incelemeleri (Anthropic, OpenAI veya yerel OpenAI uyumlu uç noktalar), çapraz işletim sistemi yerel onaylı (macOS Touch ID veya Linux/SSH Ed25519 TTY; tarayıcı oturumu için WebAuthn passkey'ler) Docker'sız `patch_worktree` veya mühürlü konteyner sandbox düzenlemeleri, bayt bayt makbuzlar (`align sent --share-card`) ve anında `align undo`. |
-| **Görünmeyen harcamalar** | Hangi hedeflerin token harcadığı veya ekibin aylık bütçeyi ne zaman aştığı görünmez. | Liste fiyatı üzerinden yerel transkript ölçümü (bulut tarafı kapalı olan harness'lar için dürüst "ölçülmedi" etiketleriyle), hedef bazlı ajan süresi hedef payları ve %80 / %100 bildirimli aylık ekip bütçeleri. |
-| **Slack kopyala-yapıştır incelemeleri** | Ekip arkadaşları sohbet üzerinden yamalar paylaşır ve birbirlerinin çalışma dosyalarını ezer. | Tek seferlik onay, izin kaydetme veya gelen düzenlemeleri yeni bir taslak dalına (`align drafts`) aktarma için çok oyunculu **Teammate Inbox** (`/app/inbox`) ve durgun veride sıfır baytlı `/app/h/<token>` devir davet bağlantıları. |
-
----
-
-## Align bugün neler sunuyor
-
-<table>
-  <tr>
-    <td><b>Sürümlenmiş hedefler ve teklifler</b></td>
-    <td>Açık sahipleri, ölçütleri ve sınırları (<code>must</code>, <code>must not</code>, <code>out of scope</code>) olan şirket ve ekip hedefleri tanımlayın. Herkes <b>Goal proposals</b> (<code>/app/w/&lt;ws&gt;/requests</code>) üzerinden değişiklik önerebilir, kararı yalnızca onay grubu verir (diğer herkes için HTTP 403) ve <b>onaylamak yayınlamak değildir</b>: bir onaylayıcı güncellemeyi yayınlayana kadar bağlı oturumlar mevcut sürümde kalır. Hedefin sahibi, öneri olmadan doğrudan yeni bir sürüm de kaydedebilir; hedefin oturumları bunu bir sonraki turda alır.</td>
-  </tr>
-  <tr>
-    <td><b>5 kodlama harness'ında canlı hook'lar</b></td>
-    <td><b>Claude Code</b>, <b>OpenAI Codex</b>, <b>Antigravity</b>, <b>Cursor</b> ve <b>Gemini CLI</b> (ayrıca OpenCode) bağlantısı için bilgisayarınızı sıfır bağımlılıklı <code>align</code> CLI ile eşleştirin. Çevrimdışı hook'lar 300 ms sürenin altında çalışarak yerel token kullanımını ölçer, yetenek ve yaptırım durumunu dürüstçe raporlar ve bir sonraki istemde veya araç çağrısında yayınlanan hedef farklarını, replan/checkpoint/switch-goal isteklerini, durdurmaları ve fail-closed hedef duraklatmalarını (hold) iletir.</td>
-  </tr>
-  <tr>
-    <td><b>Çok sağlayıcılı BYOK, Docker'sız sandbox ve çapraz OS onayı</b></td>
-    <td>Doğrudan TLS üzerinden <b>Anthropic</b>, <b>OpenAI</b> veya <b>yerel / OpenAI uyumlu</b> BYOK uç noktalarıyla <code>align on</code> çalıştırın (istemler asla Align üzerinden vekil olarak geçmez). <b>Docker'sız</b> Tier 1 (<code>patch_worktree</code>) modunda anında başlayın veya ağsız Tier 2 mühürlü konteynere (<code>align sandbox setup</code>) yükseltin. Her hassas aktarım yerel olarak <b>macOS Touch ID</b> (Secure Enclave P-256) veya Linux/SSH <b>Ed25519 TTY yazılım anahtarı</b> ile onaylanır (tarayıcı oturumu <b>WebAuthn passkey</b> destekler), <code>align sent</code> içinde bayt bayt kaydedilir, <code>align sent --share-card</code> ile PR'a hazır Markdown kartları dışa aktarır, <code>align limit</code> ile harcamayı sınırlar ve <code>align undo</code> ile temizce geri alınır.</td>
-  </tr>
-  <tr>
-    <td><b>Çok oyunculu Teammate Inbox ve <code>/app/h/&lt;token&gt;</code> devirleri</b></td>
-    <td><code>align ask</code>, <code>/app/inbox</code> veya <code>align inbox</code> ile ekip arkadaşları arasında kod incelemeleri ve düzenleme istekleri gönderip alın. Çalışma alanınızda henüz bulunmayan ekip arkadaşlarınızla durgun veride sıfır baytlı <code>/app/h/&lt;token&gt;</code> devir davet bağlantıları paylaşın (iki taraf da onaylayana kadar tek bir kaynak baytı yüklenmez), tek seferlik onaylayın, repo/ekip arkadaşı izni kaydedin, reddedin veya gelen düzenlemeleri çalışma ağacınıza dokunmadan yeni bir taslak dalına (<code>align drafts</code>) aktarın.</td>
-  </tr>
-  <tr>
-    <td><b>Ajan süresi dağılımı ve ekip bütçeleri</b></td>
-    <td>Hedeflere sürümlenmiş ajan süresi hedef payları ekleyin, Spend ekranında son 7 günlük ve 6 haftalık gerçekleşenleri takip edin ve isteğe bağlı olarak yeni oturumları hedefini aşan hedeflerden uzaklaştırın (<a href="../ALLOCATION_EXPERIMENT.md">ayrıntılar</a>). Aylık UTC ekip bütçeleri, ek ödenekler, CSV dışa aktarımları ve engelleyici olmayan %80 / %100 bildirimleri ayarlayın.</td>
-  </tr>
-  <tr>
-    <td><b>Salt okunur OAuth MCP</b></td>
-    <td>Bağlı kullanıcı adına hedefleri, sınırları, teklifleri, karar kayıtlarını, yönergeleri, ekip isteklerini ve özetleri okumak için yapay zeka uygulamalarını OAuth üzerinden <code>/api/mcp</code> uç noktasına bağlayın. Hiçbir MCP aracı hedef oluşturamaz, düzenleyemez veya onaylayamaz; isteğe bağlı <code>changes:evidence</code> etiketli kanıt bağlantıları ekler (<a href="../MCP.md">kurulum</a>).</td>
-  </tr>
-  <tr>
-    <td><b>Yerel öncelikli yapı ve yerleşik güven sayfaları</b></td>
-    <td>Tek bir SQLite dosyası ile, harici hesap veya veritabanı olmadan yerel olarak <code>127.0.0.1:3100</code> üzerinde çalışır (Teammate Inbox varsayılan olarak etkindir) veya barındırılan modda (<code>HOSTED=1</code>) Turnstile, passkey'ler, Google/GitHub OAuth, e-posta kodları, otomatik veri saklama ve <code>docs/trust/</code> kaynağından oluşturulan canlı <code>/privacy</code> ile <code>/trust</code> sayfalarıyla self-host edilebilir.</td>
-  </tr>
-</table>
-
----
-
-<a id="how-it-works"></a>
-## Nasıl Çalışır
-
-```mermaid
-flowchart LR
-    People["Ekip ve Onaylayıcılar (/app)"] --> Proposals["Sürümlenmiş Hedefler ve Teklifler"]
-    People --> Inbox["Teammate Inbox (/app/inbox & /app/h/token)"]
-    Proposals -- "Yayınla / duraklat / durdur" --> CLI["align CLI ve Hook'lar (Yerel SQLite)"]
-    Proposals -- "Salt okunur OAuth" --> MCP["/api/mcp (MCP Sunucusu)"]
-    Inbox <--> CLI
-    CLI <--> Agents["Claude Code, Codex, Antigravity, Cursor, Gemini CLI"]
-    CLI -- "Touch ID / Ed25519 TTY" --> Sandbox["BYOK İncelemeleri ve Docker'sız / Konteyner Sandbox"]
-    MCP -. "Hedefler, sınırlar, özetler" .-> Agents
-```
-
-1. **Kararları web uygulamasında insanlar verir.** Hedefler değişmez sürümler, ölçütler, sınırlar ve hedef payları taşır. Onaylayıcılar tekliflere karar verir ve bunların çalışan oturumlara ne zaman yayınlanacağını seçer.
-2. **Yerel hook'lar oturumları senkronize tutar.** Claude Code, Codex, Antigravity, Cursor ve Gemini CLI genelindeki çevrimdışı hook'lar yalnızca yerel dosyaları okur (asla ağa çıkmaz), 300 ms içinde sonlanır ve arka planda tek geçişli kısa bir `align sync` tetikler. Durdurmalar ve hedef duraklatmaları, bir eşitleme onları bilgisayara getirdiği andan itibaren engeller (fail-closed); hemen öncesindeki araç çağrısı yine çalışır.
-3. **Hassas yerel işlemler kapı arkasında kalır.** Doğrudan BYOK incelemeleri (Anthropic, OpenAI veya yerel uç noktalar), Docker'sız veya mühürlü konteyner sandbox düzenlemeleri ve `/app/h/<token>` ekip arkadaşı devirleri insan onayı (macOS Touch ID veya Linux/SSH Ed25519 TTY; tarayıcı oturumu için WebAuthn passkey'ler) gerektirir, eksiksiz yerel makbuzlar kaydeder (`align sent --share-card`) ve temiz biçimde geri alınır.
-
----
+| Align olmadan | Align ile |
+| --- | --- |
+| **Ajanlar plandan sapar.** Çalışan oturumlar dünkü tanıma göre çalışmayı sürdürür. | Hedeflerin sürümleri, sorumluları ve sınırları vardır. Bir onaylayıcı yeni sürümü yayınladığında, o hedef için paylaşılan oturumlar bunu bir sonraki istemde alır (Cursor'da bir sonraki araç çağrısından sonra). |
+| **Bir ajanı durdurmak için önce terminalini bulmanız gerekir.** | Web uygulamasından bir hedefi duraklatın veya paylaşılan bir oturumu durdurun. Ajanın bilgisayarı eşitlendikten sonra yerel hook bir sonraki araç çağrısını engeller. |
+| **Ajan düzenlemelerini izlemek ve geri almak zordur.** | Sandbox düzenlemeleri onayınızı gerektirir, tam olarak neyin gönderildiğini gösteren bir makbuz bırakır ve `align undo` ile geri alınır. |
+| **Ekip arkadaşları sohbete diff yapıştırır.** | Bir ekip arkadaşının gelen kutusuna inceleme veya düzenleme isteği gönderin. Gelen düzenlemeler, çalışma dosyalarından ayrı bir taslak dala inebilir. |
+| **Token harcaması ancak faturada görünür.** | Hedef bazında kullanımı liste fiyatıyla tahmini olarak görün ve %80 ile %100'de bildirim veren aylık ekip bütçeleri belirleyin. |
 
 <a id="quick-start"></a>
 ## Hızlı Başlangıç
 
 **Node.js 24 veya üzeri** ve git gerektirir. Her şey bilgisayarınızda çalışır ve harici hesap gerekmez. İlk çalıştırma paketleri indirir ve birkaç dakika sürer. Kurulum betiği yayımlanan son sürümü alır ve commit kimliğiyle doğrular; yeniden çalıştırmak onu günceller.
+
+**1. CLI'ı ve web uygulamasını kurun.**
 
 ```sh
 # macOS veya Linux: align CLI ve yerel web uygulaması, ~/.align-app içinde
@@ -141,77 +95,99 @@ brew install liminalworksinc/tap/align
 curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash -s -- --app-only
 ```
 
+CLI'ı [yukarıda](#try-it-on-your-own-sessions-first) zaten kurduysanız yalnızca `--app-only` içeren satırı çalıştırın: web uygulamasını ekler. curl ile kurulumdan sonra kabuğunuz `align` komutunu bulamazsa `~/.local/bin` dizinini `PATH` değişkeninize ekleyin.
+
+**2. Web uygulamasını başlatın.**
+
 ```sh
-# 1. Yerel web uygulamasını başlatın (127.0.0.1:3100 adresine bağlanır, data/ altında tek SQLite dosyası)
 cd ~/.align-app
 npm run quickstart    # bağımlılıkları kurar, Align'ı başlatır ve ön doldurulmuş giriş bağlantısını açar
-# veya manuel olarak: npm ci && npm run dev
 ```
 
-İlk başlatmada Align `/` adresinde etkileşimli herkese açık önizlemeyi sunar (giriş gerekmez), bir **Local owner** hesabı (`owner@align.localhost`) oluşturur ve terminalinize tek kullanımlık bir giriş bağlantısı yazdırır (aynı zamanda `data/v2/sign-in.txt` dosyasına kaydedilir). Bir çalışma alanı oluşturmak veya yerleşik **Northstar** örnek çalışma alanını incelemek için bu bağlantıyı açın.
+İlk başlatmada Align `/` adresinde etkileşimli herkese açık önizlemeyi sunar (giriş gerekmez), bir **Local owner** hesabı (`owner@align.localhost`) oluşturur ve terminalinize tek kullanımlık bir giriş bağlantısı yazdırır (aynı zamanda `data/v2/sign-in.txt` dosyasına kaydedilir). Bir çalışma alanı oluşturmak veya yerleşik **Northstar** örnek çalışma alanını incelemek için bu bağlantıyı açın. Uygulamayı çalışır durumda bırakın.
+
+**3. İkinci bir terminalde kodlama ajanlarınızı bağlayın.**
 
 ```sh
-# 2. Başka bir terminalde align CLI'yi yerel sunucunuzla eşleştirin
 align login --server http://127.0.0.1:3100   # kodu /app/device adresinde onaylayın
 align install                                # algılanan harness'lar için hook'ları kurun (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
+```
 
-# 3. Bir klasörün yeni oturumlarını bir hedefle paylaşın. O zamana kadar ajanınıza hiçbir şey ulaşmaz ve hiçbir oturum verisi gönderilmez
+**4. Bir klasörün yeni oturumlarını bir hedef için paylaşın.** Plan güncellemelerini, duraklatmaları ve durdurmaları yalnızca paylaşılan oturumlar alır. Buradaki adlar örnek çalışma alanındandır; kendi adlarınızı kullanın.
+
+```sh
 cd ~/your-project
 align goals                                  # seçebileceğiniz hedefler
 align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # ne gönderileceğini gösterir
 align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # etkinleştirir
 ```
 
-Şimdi o klasörde yeni bir Claude Code veya Codex oturumu başlatın: hedef, ölçütleri ve sınırlarıyla açılır. Codex'te önce `/hooks` ekranını açıp Align hook'larına güvenin.
+Şimdi o klasörde yeni bir Claude Code veya Codex oturumu başlatın: hedef, ölçütleri ve sınırlarıyla açılır. Codex'te önce `/hooks` ekranını açıp Align hook'larına güvenin. Yalnızca içinde bulunduğunuz oturumu paylaşmak için oturuma `::align share` yazın. `align unshare --dir` klasör kuralını kaldırır.
+
+**5. İsteğe bağlı: incelemeleri, sandbox düzenlemelerini ve ekip arkadaşı isteklerini açın.**
 
 ```sh
-# 4. İsteğe bağlı: model incelemeleri, sandbox düzenlemeleri, onay ve Teammate Inbox. Sağlayıcının API anahtarını sorar
 align on --provider anthropic                # ya da openai (varsayılan), ya da --base-url ve --model ile openai-compatible
                                              # Linux'ta --allow-software-key ekleyin
 align supervise up                           # bu incelemelerin ve gelen kutusunun kullandığı servis; açık bırakın
 ```
 
+Hizmeti Ctrl+C ile veya 0.5.0'dan sonraki sürümlerde herhangi bir terminalden `align supervise stop` ile durdurun.
+
 Tam adım adım kılavuz (passkey'ler, ekip arkadaşlarını davet etme, MCP kurulumu ve günlük kullanım) için [docs/user/getting-started.md](../user/getting-started.md) belgesine bakın. Ortam değişkenleri, veri saklama, ekip bütçeleri, testler ve self-hosting (`HOSTED=1`) için [docs/OPERATIONS.md](../OPERATIONS.md) belgesine bakın.
 
----
+<a id="how-it-works"></a>
+## Nasıl Çalışır
+
+```mermaid
+flowchart LR
+    Team["Ekibiniz"] -- "öner ve onayla" --> Goals["Sürümlenmiş hedefler"]
+    Goals -- "yayınla, duraklat, durdur" --> CLI["align CLI ve hook'lar<br/>her bilgisayarda"]
+    CLI <--> Agents["Claude Code, Codex, Cursor,<br/>Gemini CLI, Antigravity"]
+    Goals -. "salt okunur MCP" .-> Apps["Diğer yapay zeka uygulamaları"]
+```
+
+1. **Kararı insanlar verir.** Bir hedefte değişikliği herkes önerebilir. Yalnızca o hedefin onaylayıcıları kabul edebilir. **Onaylamak yayınlamak değildir:** bir onaylayıcı yeni sürümü yayınlayana kadar paylaşılan oturumlar mevcut sürümde kalır. Hedefin sorumlusu, teklif olmadan yeni bir sürümü doğrudan da kaydedebilir; oturumlar bunu bir sonraki turda alır.
+2. **Teslimatı yerel hook'lar yapar.** Hook'lar yalnızca yerel dosyaları okur, ağa asla çıkmaz ve 300 ms süre sınırına sahiptir. Güncellemeleri arka planda kısa bir eşitleme getirir. Duraklatmalar ve durdurmalar kaldırılana kadar araç çağrılarını engeller. Bir eşitleme onları bilgisayara getirdikten sonra geçerli olurlar; bu yüzden hemen öncesindeki araç çağrısı yine çalışır.
+3. **Bilgisayarınızdan çıkanı siz onaylarsınız.** İncelemeler, sandbox düzenlemeleri ve ekip arkadaşlarına giden istekler, macOS'ta Touch ID ile, Linux ve SSH'de yerel bir anahtarla onayınızı gerektirir. Güvendiğiniz kişiler ve depolar için izin kaydedebilirsiniz.
+
+**İstemleriniz ve model trafiğiniz asla Align üzerinden geçmez.** Oturumlar siz paylaşana kadar gizli kalır ve paylaşım varsayılan olarak yalnızca meta veri gönderir. Web uygulamasının çatısı olan Next.js, kapatılmadıkça üreticisine kullanım raporları gönderir: 0.5.0'dan sonraki sürümler bunları kapatır, 0.5.0 ve öncesinde `NEXT_TELEMETRY_DISABLED=1` ayarlamanız gerekir. [Güvenlik özetine](../trust/security-overview.md) ve [gizlilik politikasına](../trust/privacy-policy.md) bakın.
+
+<a id="what-align-does-not-do-yet"></a>
+## Align'ın henüz yapmadıkları
+
+- **Yapılan işi denetlemez.** Align hangi hedeflerin teslim edilip okunduğunu kaydeder, ajanın onları karşılayıp karşılamadığını kaydetmez. Kanıt bağlantılarında kimin eklediği yazar, ancak doğrulanmazlar.
+- **Yalnızca `align` CLI ile paylaştığınız oturumları güncelleyebilir veya durdurabilir.** Sadece MCP ile bağlanan bir yapay zeka uygulaması hedefleri okuyabilir, ancak Align onu durduramaz ve hangi sürüme göre hareket ettiğini bilemez.
+- **Kapsam ajana göre değişir.** Örneğin Codex'in barındırılan `WebSearch` aracı hook'u atlar. Cursor ekip arkadaşlarının isteklerini göstermez ve token kullanımı yerel olarak ölçülemez. [Her ajanın neyi desteklediğine](../../packages/align-agent/HARNESS_FACTS.md) bakın.
+- **Hedef sınırları ve engelleme kuralları bir güvenlik sınırı değildir.** Bir hedefin sınırları ajana bağlam olarak ulaşır ve hiçbir şeyi engellemez. Ekleyebileceğiniz yerel engelleme kuralları ajanın yazdığı komutu okur; sonrasında bir betiğin, takma adın veya başka bir programın ne yaptığını görmez. Push yapılmaması gereken bir dal için Git barındırıcınızın dal korumasını kullanın.
+- **Hedef karar kayıtları kriptografik olarak imzalanmaz.** Align'ın veritabanında tutulurlar. Bu, aktarımları onaylamak için kullanılan yerel imzalardan ayrıdır.
+- **Henüz hiçbir dış ekip bağımsız bir değerlendirme yapmadı.** [Yol haritasına](../roadmap/active-work.md) bakın.
 
 ## Bir bakışta CLI
 
-Yerel koordinasyon, gizlilik, bütçeler ve ekip arkadaşı iş akışları için üst düzey komutlar (daha alt düzey komutlar için `align advanced` çalıştırın; `align v3 <subcommand>` ön eki uyumluluk takma adı olarak kullanılabilir kalmaya devam eder):
+<details>
+<summary>Sık kullanılan komutlar</summary>
 
 | Komut | Ne yapar |
 | --- | --- |
 | `align status` | Eşleştirilmiş çalışma alanları, etkin hook'lar, incelemeler, Teammate Inbox ve yerel servis genelinde birleşik salt okunur özet (`--json` destekli) |
 | `align doctor` | Yerel durum depolarını, harness hook yoklamalarını, onay anahtarı durumunu ve isteğe bağlı çevrimiçi bağlantıyı doğrular (`--fix`, `--online`) |
+| `align audit` | Bu makinedeki son kodlama oturumlarınızı okur; neleri tekrarladığınızı ve ajanı nerede düzeltmiş olabileceğinizi, denenecek bir değişiklikle birlikte yazdırır (`--last <n>`, `--days <n>`, `--show-text`, `--json`). `--since <date>`, yaptığınız bir değişikliğin öncesindeki ve sonrasındaki günleri karşılaştırır. Hiçbir şey gönderilmez veya yazılmaz |
 | `align on` | Çapraz OS onayını (macOS Touch ID veya Linux/SSH Ed25519 TTY), BYOK sağlayıcısını (Anthropic / OpenAI / yerel), Docker'sız veya mühürlü konteyner sandbox'ı ve Teammate Inbox'ı yapılandırır |
-| `align ask <email> --files <path> "<summary>"` | Bir ekip arkadaşına maskelenmiş inceleme veya `--change` isteği gönderir ya da durgun veride sıfır baytlı `/app/h/<token>` devir davet bağlantısı üretir |
+| `align ask <email> [--files <path>...] "<summary>"` | Bir ekip arkadaşı için devir bağlantısı oluşturur: varsayılan olarak inceleme, ya da `--change` veya `--message` (`--files` nelerin ekleneceğini seçer). Her birini önce Align penceresinde siz onaylarsınız |
 | `align sent` | Bilgisayarınızdan dışarı gönderilen incelemeleri, düzenlemeleri ve ekip arkadaşı isteklerini listeler (`align sent --show <sha256>` tam baytları yazdırır; `align sent --share-card` kod içermeyen PR güvenlik makbuzu Markdown kartı üretir). Paylaşılan oturumların verileri bu listede yoktur: hangilerinin paylaşıldığını `align sessions` gösterir |
 | `align undo` | Mevcut depoda uygulanan en son sandbox düzenlemesini geri alır |
 | `align inbox` | Gelen ve giden ekip arkadaşı kod incelemelerini ve düzenleme isteklerini görüntüler (`/app/inbox` ile aynıdır) |
-| `align approve <id>` | Bir ekip arkadaşı isteğini onaylar (ayrıca bkz. `align decline`, `align withdraw`) |
+| `align approve [<id>]` | Bir ekip arkadaşı isteğini (`rq_...`) yanıtlar veya 0.5.0'dan sonraki sürümlerde, Linux'ta ya da SSH üzerinden bir kodlama uygulamasının beklediği onayı (`ap_...`) kendi terminalinizde imzalar; id verilmezse bekleyenleri listeler (ayrıca bkz. `align decline`, `align withdraw`) |
 | `align drafts <person> on` | Bir ekip arkadaşının gelen düzenleme isteklerini çalışma dosyalarınıza dokunmadan yeni bir taslak dalına indirir |
 | `align permissions` | Bir depo veya ekip arkadaşı için kayıtlı izinleri listeler veya iptal eder |
 | `align limit <dollars>` | Günlük harcama limitinizi USD cinsinden ayarlar |
 | `align budget` | Klasörünüzün UTC aylık ekip bütçesini inceler (`align budget request` onay için istek oluşturur) |
 | `align data-sharing` | Makinenizden hangi meta verilerin, `--signals` verilerinin, türetilmiş bulguların veya alıntıların çıkabileceğini inceleyip kontrol eder |
 
-Eksiksiz CLI referansı, satır içi `::align` oturum komutları ve isteğe bağlı yerel denetim (`align supervise`) için [packages/align-agent/README.md](../../packages/align-agent/README.md) dosyasına bakın.
+</details>
 
----
-
-## Abartı değil, güven için tasarlandı
-
-**Varsayılan olarak oturum gizliliği.** Sağlayıcı trafiği asla Align üzerinden geçmez. Oturumlar, siz açıkça paylaşana kadar (`align share` veya `::align share`) makinenizde gizli kalır. Paylaşım varsayılan olarak yalnızca meta verileri gönderir; depoya göreli yollar ve etiketler için `--signals` gerekir, türetilmiş sınır bulguları varsayılan olarak kapalıdır (ve barındırılan modda yalnızca yerel kalır), bilinçli alıntılar ise ayrı bir katılım (opt-in) ile pasaj, hedef kitle, amaç ve son kullanma süresinin açık onayını gerektirir. Transkript içeriği özgün dosyalarında kalır.
-
-**Align henüz neleri yapmaz:**
-
-- **Kanıtları veya sonuçları doğrulamaz.** Kanıt bağlantıları bunları kimin eklediğine göre etiketlenir (`self-reported` veya `agent-reported`) ve hiçbir zaman kontrol edilmez. Align hedef okumalarını ve teslimat makbuzlarını kaydeder; ajanın çalışmasının hedefi karşılayıp karşılamadığını ölçmez.
-- **Hedef güncellemeleri ve duraklatmalar yalnızca `align` CLI üzerinden bağlı oturumlara ulaşır ve her harness için dürüst sınırlar taşır.** Güncellemeler, istekler, durdurmalar ve duraklatmalar CLI hook'ları çalıştıran Claude Code, Codex, Antigravity, Cursor ve Gemini CLI oturumlarına ulaşır (Codex barındırılan `WebSearch` aracının `PreToolUse` kancasını atlaması ve Cursor token kullanımının yerel olarak ölçülmemiş işaretlenmesi gibi bilinen sınırlamalar arayüzde açıkça gösterilir). Yalnızca MCP üzerinden bağlı bir yapay zeka uygulaması hedefleri okuyabilir, ancak Align tarafından durdurulamaz.
-- **Bir MCP uygulamasının hangi hedef sürümüne göre hareket ettiğini bilmez.** Home ve Apps ekranları bir uygulamanın en son ne zaman bağlandığını ve hedefleri en son ne zaman okuduğunu gösterir, bunları nasıl kullandığını değil.
-- **Hedef karar kayıtları kriptografik olarak imzalanmaz.** Çalışma alanı karar kayıtları harici imza olmadan Align veritabanında tutulur (aktarımlar ve Teammate Inbox onayları için kullanılan yerel macOS Touch ID donanım ve Linux/SSH Ed25519 yazılım anahtarı onay imzalarından ve tarayıcı oturumu için kullanılan WebAuthn passkey'lerden ayrıdır; arayüzde veya makbuzlarda asla karıştırılmaz).
-- **Henüz hiçbir dış ekip bağımsız bir değerlendirme tamamlamamıştır.** Align, Aşama A dış pilot ekipleri için hazırlanmaktadır (bkz. [docs/HOSTING.md](../HOSTING.md) ve [docs/roadmap/active-work.md](../roadmap/active-work.md)).
-
----
+Daha alt düzey komutlar için `align advanced` çalıştırın veya [tam CLI başvurusuna](../../packages/align-agent/README.md) bakın.
 
 ## Belgeler ve Mimari
 
@@ -225,8 +201,6 @@ Eksiksiz CLI referansı, satır içi `::align` oturum komutları ve isteğe bağ
 | Davranışsal spesifikasyonlar | [`specs/align/spec.md`](../../specs/align/spec.md) · [Allocation Experiment](../ALLOCATION_EXPERIMENT.md) |
 | Güvenlik, gizlilik ve güvenlik açığı bildirimleri | [Security Overview](../trust/security-overview.md) · [Privacy Policy](../trust/privacy-policy.md) · [SECURITY.md](../../SECURITY.md) |
 | Katkıda bulunma ve çeviriler | [CONTRIBUTING.md](../../CONTRIBUTING.md) · [Code of Conduct](../../CODE_OF_CONDUCT.md) |
-
----
 
 ## Topluluk ve Katkı
 

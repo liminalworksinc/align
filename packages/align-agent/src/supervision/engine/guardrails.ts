@@ -203,16 +203,22 @@ function pathReason(spec: { globs: string[]; ops: string[] }, uses: readonly Fil
   const wanted = uses.filter((u) => spec.ops.includes(u.op));
   if (wanted.length > MAX_FILES && !within) return `it names more than ${MAX_FILES} files, too many for Align to check`;
   const matcher = pathMatcher(spec.globs);
+  const seen = new Set<string>();
   for (const use of wanted.slice(0, MAX_FILES)) {
+    const key = `${use.op}${use.tree}${!!use.packs}${!!use.named}${use.pattern ?? ""}\0${use.path}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     const place = within && placeAt(use.path);
     if (within && !ruledRepoCovers(within, place)) continue;
     // A glob is relative to the repository: the ruled one, in the worktree the file is in.
     const glob = matcher(use, place?.root ?? root);
-    if (glob) return `${use.op} of ${clip((use.pattern ?? use.path).replace(/[\uE000-\uE002]/g, "?"))} matches denied path glob "${glob}"`;
+    if (glob) return `${use.op} of ${clip((use.pattern ?? use.path).replace(/[\uE000-\uE002]/g, "?"))} matches denied path glob "${glob}"${writtenIn(use.via)}`;
   }
   return null;
 }
 
+/** Tells an agent that ran `npm run release` where the action is. */
+const writtenIn = (via: string | undefined): string => (via ? ` (in ${clip(via.replace(/[\uE000-\uE007]/g, "?"))})` : "");
 const clip = (s: string): string => (s.length > 300 ? s.slice(0, 297) + "..." : s);
 
 /** Commands of a tool call, read once for all rules. */
@@ -237,7 +243,7 @@ export function ruleMatches(g: GuardrailRow, ev: CheckInput, within: RuledRepo |
       if (!pushes.length && own) pushes = pushesOf(shellCommands(`git push ${target}`, ev.cwd ?? ev.repo_root).commands, ev.git_branch ?? null);
       for (const push of pushes) {
         const why = within && !ruledRepoCovers(within, push.place) ? null : pushHits(push, spec);
-        if (why !== null) return why ? `${PUSH_DENIED}: ${why}` : PUSH_DENIED;
+        if (why !== null) return `${PUSH_DENIED}${writtenIn(push.via)}${why && `: ${why}`}`;
       }
       return null;
     }

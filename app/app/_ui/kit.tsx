@@ -39,15 +39,31 @@ export function labelledFieldError(message: string | null, field: string, label:
 /** Reads and writes in flight through api(), and when the last one settled: the live stream (_ui/live.ts) opens once
  *  the page's own reads have gone quiet, so it never competes with them. `inApiFetch` prevents live.ts's window.fetch
  *  wrapper from double-counting requests already tracked here. */
-export const apiActivity = { inflight: 0, settledAt: 0, inApiFetch: 0 };
+export const apiActivity = { inflight: 0, settledAt: 0, inApiFetch: 0, writing: 0, wroteAt: 0 };
+
+/** How long after one of the page's own writes a move on the live stream is taken as that write's echo. */
+const OWN_WRITE_MS = 3000;
+
+/** True while the page is writing through api(), and for a moment after: the workspace's stream reports the person's
+ *  own writes like anyone else's, and a list that marks what others changed (_ui/fresh.ts) must not mark those. A
+ *  forecast (…/preview) is a POST that records nothing, so it doesn't count. */
+export function ownWriteRecent(): boolean {
+  return apiActivity.writing > 0 || Date.now() - apiActivity.wroteAt < OWN_WRITE_MS;
+}
 
 export async function api<T = unknown>(path: string, init?: { method?: string; body?: unknown; headers?: Record<string, string> }): Promise<T> {
+  const write = (init?.method ?? (init?.body !== undefined ? "POST" : "GET")) !== "GET" && !path.endsWith("/preview");
   apiActivity.inflight++;
+  if (write) apiActivity.writing++;
   try {
     return await apiCall<T>(path, init);
   } finally {
     apiActivity.inflight = Math.max(0, apiActivity.inflight - 1);
     apiActivity.settledAt = Date.now();
+    if (write) {
+      apiActivity.writing = Math.max(0, apiActivity.writing - 1);
+      apiActivity.wroteAt = Date.now();
+    }
   }
 }
 
@@ -345,6 +361,8 @@ export function Shell({ me, ws, tab, children }: { me: { id?: string; name: stri
           // A link in the sheet closes it, so the page it opens starts with the navigation folded away.
           <div
             id="ca-menu"
+            role="region"
+            aria-label="Menu"
             ref={sheet}
             onClick={(e) => (e.target as HTMLElement).closest("a") && setMenu(false)}
             className="flex flex-col border-b border-(--line) bg-(--bg-inset) px-3 py-3 lg:hidden"
@@ -410,6 +428,7 @@ export function Btn({
   kind = "primary",
   disabled,
   type = "button",
+  expanded,
   ref,
 }: {
   children: ReactNode;
@@ -417,6 +436,8 @@ export function Btn({
   kind?: "primary" | "secondary" | "danger";
   disabled?: boolean;
   type?: "button" | "submit";
+  /** For a button that shows or hides something: whether it is showing (aria-expanded). */
+  expanded?: boolean;
   /** For a page that moves focus to the button (the change request's "Review this decision"). */
   ref?: Ref<HTMLButtonElement>;
 }) {
@@ -432,6 +453,7 @@ export function Btn({
       type={type}
       onClick={onClick}
       disabled={disabled}
+      aria-expanded={expanded}
       className={`max-w-full rounded-[10px] border px-3.5 py-2 text-[15px] font-medium transition-[color,background-color,border-color,opacity] [overflow-wrap:normal] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--focus) disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-[44px] ${k}`}
     >
       {children}
